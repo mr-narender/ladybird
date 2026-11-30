@@ -132,7 +132,7 @@ impl ReplacedContentStyle {
             } => style
                 .font()
                 .first_available_font()
-                .map_or((0.0, 0.0), |font| font.character_advances()),
+                .map_or((0.0, 0.0), |font| font.facts().character_advances),
             _ => (0.0, 0.0),
         };
         Self {
@@ -1323,6 +1323,10 @@ impl<'pass> NodeFacts<'pass> {
 
     pub(crate) fn is_svg_clip_box(&self) -> bool {
         self.data().kind.get() == NodeKind::SVGClipBox
+    }
+
+    pub(crate) fn is_svg_resource_box(&self) -> bool {
+        kind_is_svg_resource_box(self.data().kind.get())
     }
 
     pub(crate) fn is_flow_layout_participant(&self) -> bool {

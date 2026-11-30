@@ -16,7 +16,6 @@ class HTMLAreaElement final
     : public HTMLElement
     , public HTMLHyperlinkElementUtils {
     WEB_WRAPPABLE(HTMLAreaElement, HTMLElement);
-    GC_DECLARE_ALLOCATOR(HTMLAreaElement);
 
 public:
     virtual ~HTMLAreaElement() override;
@@ -31,10 +30,12 @@ public:
     ShapeState shape_state() const;
     Vector<double> shape_coords() const;
 
-private:
-    HTMLAreaElement(DOM::Document&, DOM::QualifiedName);
+    // The first img element in tree order that uses the image map this area belongs to, and matches the predicate.
+    GC::Ptr<HTMLImageElement> first_associated_image(Function<bool(HTMLImageElement&)> const& predicate) const;
 
-    virtual bool is_html_area_element() const override { return true; }
+private:
+    explicit HTMLAreaElement(DOM::RustMadePrefix);
+
     virtual void visit_edges(Cell::Visitor&) override;
 
     virtual Optional<URL::Origin> extract_an_origin() const final { return hyperlink_element_utils_extract_an_origin(); }
@@ -64,12 +65,5 @@ private:
 
     GC::Ptr<DOM::DOMTokenList> m_rel_list;
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<HTML::HTMLAreaElement>() const { return is_html_area_element(); }
 
 }

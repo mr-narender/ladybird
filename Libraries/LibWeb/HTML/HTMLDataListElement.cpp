@@ -7,34 +7,15 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/HTMLDataListElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
-#include <LibWeb/HTML/HTMLOptionElement.h>
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(HTMLDataListElement);
-
-HTMLDataListElement::HTMLDataListElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : HTMLElement(document, move(qualified_name))
+HTMLDataListElement::HTMLDataListElement(DOM::RustMadePrefix prefix)
+    : HTMLElement(prefix)
 {
 }
 
 HTMLDataListElement::~HTMLDataListElement() = default;
-
-void HTMLDataListElement::visit_edges(Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    visitor.visit(m_options);
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#dom-datalist-options
-GC::Ref<DOM::HTMLCollection> HTMLDataListElement::options()
-{
-    // The options IDL attribute must return an HTMLCollection rooted at the datalist node, whose filter matches option elements.
-    if (!m_options) {
-        m_options = DOM::HTMLCollection::create(*this, DOM::HTMLCollection::Scope::Descendants, GC::create_function(GC::Heap::the(), [](Element const& element) { return is<HTML::HTMLOptionElement>(element); }), DOM::HTMLCollection::AttributeInvalidationType::None);
-    }
-    return *m_options;
-}
 
 void HTMLDataListElement::inserted()
 {

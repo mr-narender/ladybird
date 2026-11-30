@@ -14,6 +14,7 @@
  */
 
 #include <AK/NeverDestroyed.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibJS/Runtime/Date.h>
@@ -33,8 +34,6 @@
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleValues/ColorFunctionStyleValue.h>
 #include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
-#include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
-#include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ElementFactory.h>
@@ -44,7 +43,6 @@
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Editing/EditingHistory.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/Dates.h>
 #include <LibWeb/HTML/DecodedImageData.h>
@@ -98,8 +96,6 @@ bool is_integral_multiple(double value, double step)
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(HTMLInputElement);
-
 static GC::Ref<DOM::Event> create_event_for_element(HTMLElement& element, Utf16FlyString const& event_name, DOM::EventInit const& event_init = {})
 {
     return DOM::Event::create(
@@ -108,8 +104,8 @@ static GC::Ref<DOM::Event> create_event_for_element(HTMLElement& element, Utf16F
         HighResolutionTime::current_high_resolution_time(relevant_global_object(element)));
 }
 
-HTMLInputElement::HTMLInputElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : HTMLElement(document, move(qualified_name))
+HTMLInputElement::HTMLInputElement(DOM::RustMadePrefix prefix)
+    : HTMLElement(prefix)
 {
 }
 
@@ -406,30 +402,30 @@ FileFilter HTMLInputElement::parse_accept_attribute() const
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#show-the-picker,-if-applicable
-static void show_the_picker_if_applicable(HTMLInputElement& element)
+void HTMLInputElement::show_the_picker_if_applicable()
 {
     // To show the picker, if applicable for an input element element:
 
     // 1. If element's relevant global object does not have transient activation, then return.
-    auto* relevant_window = window_from_global_object(relevant_global_object(element));
+    auto* relevant_window = window_from_global_object(relevant_global_object(*this));
     if (!relevant_window)
         return;
     if (!relevant_window->has_transient_activation())
         return;
 
     // 2. If element is not mutable, then return.
-    if (!element.is_mutable())
+    if (!is_mutable())
         return;
 
     // 3. Consume user activation given element's relevant global object.
     relevant_window->consume_user_activation();
 
     // 4. If element does not support a picker, then return.
-    if (!element.supports_a_picker())
+    if (!supports_a_picker())
         return;
 
     // 5. If element is an input element and element's type attribute is in the File Upload state, then run these steps in parallel:
-    if (element.type_state() == HTMLInputElement::TypeAttributeState::FileUpload) {
+    if (type_state() == TypeAttributeState::FileUpload) {
         // NOTE: These steps cannot be fully implemented here, and must be done in the PageClient when the response comes back from the PageHost
         //       See: ViewImplementation::on_request_file_picker, Page::did_request_file_picker(), Page::file_picker_closed()
 
@@ -444,12 +440,12 @@ static void show_the_picker_if_applicable(HTMLInputElement& element)
             //    Files can be from the filesystem or created on the fly, e.g., a picture taken from a camera connected
             //    to the user's device.
             // 2. Wait for the user to have made their selection.
-            auto accepted_file_types = element.parse_accept_attribute();
-            auto allow_multiple_files = element.has_attribute(HTML::AttributeNames::multiple) ? AllowMultipleFiles::Yes : AllowMultipleFiles::No;
-            auto weak_element = GC::Weak<HTMLInputElement> { element };
+            auto accepted_file_types = parse_accept_attribute();
+            auto allow_multiple_files = has_attribute(HTML::AttributeNames::multiple) ? AllowMultipleFiles::Yes : AllowMultipleFiles::No;
+            auto weak_element = GC::Weak<HTMLInputElement> { *this };
 
-            element.set_is_open(true);
-            element.document().page().did_request_file_picker(weak_element, accepted_file_types, allow_multiple_files);
+            set_is_open(true);
+            document().page().did_request_file_picker(weak_element, accepted_file_types, allow_multiple_files);
         }
         // 4. If dismissed is true or if the user dismissed the prompt without changing their selection,
         //    then queue an element task on the user interaction task source given element to fire an event named cancel at element,
@@ -469,15 +465,15 @@ static void show_the_picker_if_applicable(HTMLInputElement& element)
     //    (If this closes a file selection picker, then per the above that will lead to firing either input and change
     //    events, or a cancel event.)
     else {
-        if (element.type_state() == HTMLInputElement::TypeAttributeState::Color) {
-            auto weak_element = GC::Weak<HTMLInputElement> { element };
-            element.set_is_open(true);
-            element.document().page().did_request_color_picker(weak_element, element.value_as_color());
-        } else if (element.has_date_picker()) {
-            auto weak_element = GC::Weak<HTMLInputElement> { element };
-            element.set_is_open(true);
-            element.document().page().did_request_date_picker(weak_element, element.type().to_utf16_string(), element.value(),
-                element.get_attribute(AttributeNames::min).value_or({}), element.get_attribute(AttributeNames::max).value_or({}));
+        if (type_state() == TypeAttributeState::Color) {
+            auto weak_element = GC::Weak<HTMLInputElement> { *this };
+            set_is_open(true);
+            document().page().did_request_color_picker(weak_element, value_as_color());
+        } else if (has_date_picker()) {
+            auto weak_element = GC::Weak<HTMLInputElement> { *this };
+            set_is_open(true);
+            document().page().did_request_date_picker(weak_element, type().to_utf16_string(), value(),
+                get_attribute(AttributeNames::min).value_or({}), get_attribute(AttributeNames::max).value_or({}));
         }
     }
 }
@@ -507,7 +503,7 @@ WebIDL::ExceptionOr<void> HTMLInputElement::show_picker()
     }
 
     // 4. Show the picker, if applicable, for this.
-    show_the_picker_if_applicable(*this);
+    show_the_picker_if_applicable();
     return {};
 }
 
@@ -554,7 +550,7 @@ WebIDL::ExceptionOr<void> HTMLInputElement::run_input_activation_behavior(DOM::E
         // 3. Submit the element's form owner from the element with userInvolvement set to event's user navigation involvement.
         TRY(form->submit_form(*this, { .user_involvement = user_navigation_involvement(event) }));
     } else if (type_state() == TypeAttributeState::FileUpload || type_state() == TypeAttributeState::Color) {
-        show_the_picker_if_applicable(*this);
+        show_the_picker_if_applicable();
     }
     // https://html.spec.whatwg.org/multipage/input.html#image-button-state-(type=image):input-activation-behavior
     else if (type_state() == TypeAttributeState::ImageButton) {
@@ -1392,8 +1388,8 @@ void HTMLInputElement::create_text_input_shadow_tree()
             }),
             0, Utf16FlyString {}, &HTML::relevant_realm(*this));
         auto step_up_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*up_callback_function, HTML::relevant_realm(*this));
-        m_up_button_element->add_event_listener_without_options(UIEvents::EventNames::mousedown, DOM::IDLEventListener::create(step_up_callback));
-        m_up_button_element->add_event_listener_without_options(UIEvents::EventNames::mouseup, DOM::IDLEventListener::create(mouseup_callback));
+        m_up_button_element->add_event_listener(UIEvents::EventNames::mousedown, DOM::IDLEventListener::create(step_up_callback), {});
+        m_up_button_element->add_event_listener(UIEvents::EventNames::mouseup, DOM::IDLEventListener::create(mouseup_callback), {});
 
         // Down button
         m_down_button_element = MUST(DOM::create_element(document(), HTML::TagNames::button, Namespace::HTML));
@@ -1419,8 +1415,8 @@ void HTMLInputElement::create_text_input_shadow_tree()
             }),
             0, Utf16FlyString {}, &HTML::relevant_realm(*this));
         auto step_down_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*down_callback_function, HTML::relevant_realm(*this));
-        m_down_button_element->add_event_listener_without_options(UIEvents::EventNames::mousedown, DOM::IDLEventListener::create(step_down_callback));
-        m_down_button_element->add_event_listener_without_options(UIEvents::EventNames::mouseup, DOM::IDLEventListener::create(mouseup_callback));
+        m_down_button_element->add_event_listener(UIEvents::EventNames::mousedown, DOM::IDLEventListener::create(step_down_callback), {});
+        m_down_button_element->add_event_listener(UIEvents::EventNames::mouseup, DOM::IDLEventListener::create(mouseup_callback), {});
     }
 
     if (has_date_picker()) {
@@ -1445,12 +1441,12 @@ void HTMLInputElement::create_text_input_shadow_tree()
 
         auto open_picker_function = JS::NativeFunction::create(
             HTML::relevant_realm(*this), GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(GC::Heap::the(), GC::captures(*this), [](auto& self, JS::VM&) {
-                show_the_picker_if_applicable(self);
+                self.show_the_picker_if_applicable();
                 return JS::js_undefined();
             }),
             0, Utf16FlyString {}, &HTML::relevant_realm(*this));
         auto open_picker_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*open_picker_function, HTML::relevant_realm(*this));
-        picker_indicator->add_event_listener_without_options(UIEvents::EventNames::click, DOM::IDLEventListener::create(open_picker_callback));
+        picker_indicator->add_event_listener(UIEvents::EventNames::click, DOM::IDLEventListener::create(open_picker_callback), {});
     }
 
     update_text_input_shadow_tree();
@@ -1498,14 +1494,14 @@ void HTMLInputElement::create_file_input_shadow_tree()
     m_file_label->set_attribute_value(HTML::AttributeNames::style, "padding-left: 4px;"_utf16);
 
     auto on_button_click = GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(GC::Heap::the(), GC::captures(*this), [](auto& self, JS::VM&) {
-        show_the_picker_if_applicable(self);
+        self.show_the_picker_if_applicable();
         return JS::js_undefined();
     });
 
     auto& realm = HTML::relevant_realm(*this);
     auto on_button_click_function = JS::NativeFunction::create(realm, on_button_click, 0, Utf16FlyString {}, &realm);
     auto on_button_click_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(on_button_click_function, realm);
-    m_file_button->add_event_listener_without_options(UIEvents::EventNames::click, DOM::IDLEventListener::create(on_button_click_callback));
+    m_file_button->add_event_listener(UIEvents::EventNames::click, DOM::IDLEventListener::create(on_button_click_callback), {});
 
     update_file_input_shadow_tree();
 
@@ -1665,8 +1661,8 @@ void HTMLInputElement::start_slider_drag(CSSPixelPoint viewport_position)
     m_slider_drag_mouseup_listener = DOM::IDLEventListener::create(GC::Heap::the().allocate<WebIDL::CallbackType>(*mouseup_callback_function, realm));
 
     auto& window = relevant_window(*this);
-    window.add_event_listener_without_options(UIEvents::EventNames::mousemove, *m_slider_drag_mousemove_listener);
-    window.add_event_listener_without_options(UIEvents::EventNames::mouseup, *m_slider_drag_mouseup_listener);
+    window.add_event_listener(UIEvents::EventNames::mousemove, m_slider_drag_mousemove_listener, {});
+    window.add_event_listener(UIEvents::EventNames::mouseup, m_slider_drag_mouseup_listener, {});
 }
 
 void HTMLInputElement::set_slider_value_from_position(CSSPixelPoint viewport_position)
@@ -1691,9 +1687,9 @@ void HTMLInputElement::end_slider_drag()
 {
     auto& window = relevant_window(*this);
     if (m_slider_drag_mousemove_listener)
-        window.remove_event_listener_without_options(UIEvents::EventNames::mousemove, *m_slider_drag_mousemove_listener);
+        window.remove_event_listener(UIEvents::EventNames::mousemove, m_slider_drag_mousemove_listener, {});
     if (m_slider_drag_mouseup_listener)
-        window.remove_event_listener_without_options(UIEvents::EventNames::mouseup, *m_slider_drag_mouseup_listener);
+        window.remove_event_listener(UIEvents::EventNames::mouseup, m_slider_drag_mouseup_listener, {});
     m_slider_drag_mousemove_listener = nullptr;
     m_slider_drag_mouseup_listener = nullptr;
 }
@@ -1827,6 +1823,8 @@ void HTMLInputElement::suggestions_source_element_did_change()
 
 void HTMLInputElement::did_receive_focus()
 {
+    web_authentication_field_received_focus(document().last_focus_trigger());
+
     if (!m_date_time_fields.is_empty()) {
         // NB: Keyboard focus starts at the first field; a click picks the field it lands on.
         if (document().last_focus_trigger() == FocusTrigger::Key)
@@ -2699,77 +2697,6 @@ EventResult HTMLInputElement::handle_return_key(Utf16FlyString const&)
     else
         commit_pending_changes();
     return EventResult::Handled;
-}
-
-bool HTMLInputElement::is_presentational_hint(Utf16FlyString const& name) const
-{
-    if (Base::is_presentational_hint(name))
-        return true;
-
-    if (type_state() != TypeAttributeState::ImageButton)
-        return false;
-
-    return first_is_one_of(name,
-        HTML::AttributeNames::align,
-        HTML::AttributeNames::border,
-        HTML::AttributeNames::height,
-        HTML::AttributeNames::hspace,
-        HTML::AttributeNames::vspace,
-        HTML::AttributeNames::width);
-}
-
-void HTMLInputElement::apply_presentational_hints(Vector<CSS::StyleProperty>& properties) const
-{
-    Base::apply_presentational_hints(properties);
-
-    if (type_state() != TypeAttributeState::ImageButton)
-        return;
-
-    for_each_attribute([&](Utf16FlyString const& name, Utf16View value) {
-        if (name == HTML::AttributeNames::align) {
-            // https://html.spec.whatwg.org/multipage/rendering.html#attributes-for-embedded-content-and-images
-            // When an embed, iframe, img, or object element, or an input element whose type attribute is in the Image Button state,
-            // has an align attribute whose value is an ASCII case-insensitive match for the string "center" or the string "middle",
-            // the user agent is expected to act as if the element's 'vertical-align' property was set to a value that aligns the
-            // vertical middle of the element with the parent element's baseline.
-            if (value.equals_ignoring_ascii_case(u"center"sv) || value.equals_ignoring_ascii_case(u"middle"sv))
-                properties.append({ .property_id = CSS::PropertyID::VerticalAlign, .value = CSS::KeywordStyleValue::create(CSS::Keyword::LibwebBaselineMiddle) });
-        } else if (name == HTML::AttributeNames::border) {
-            if (auto parsed_value = parse_non_negative_integer(value); parsed_value.has_value()) {
-                auto width_style_value = CSS::LengthStyleValue::create(CSS::Length::make_px(*parsed_value));
-                properties.append({ .property_id = CSS::PropertyID::BorderTopWidth, .value = width_style_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderRightWidth, .value = width_style_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderBottomWidth, .value = width_style_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderLeftWidth, .value = width_style_value });
-
-                auto border_style_value = CSS::KeywordStyleValue::create(CSS::Keyword::Solid);
-                properties.append({ .property_id = CSS::PropertyID::BorderTopStyle, .value = border_style_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderRightStyle, .value = border_style_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderBottomStyle, .value = border_style_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderLeftStyle, .value = border_style_value });
-            }
-        } else if (name == HTML::AttributeNames::height) {
-            if (auto parsed_value = parse_dimension_value(value)) {
-                properties.append({ .property_id = CSS::PropertyID::Height, .value = *parsed_value });
-            }
-        }
-        // https://html.spec.whatwg.org/multipage/rendering.html#attributes-for-embedded-content-and-images:maps-to-the-dimension-property
-        else if (name == HTML::AttributeNames::hspace) {
-            if (auto parsed_value = parse_dimension_value(value)) {
-                properties.append({ .property_id = CSS::PropertyID::MarginLeft, .value = *parsed_value });
-                properties.append({ .property_id = CSS::PropertyID::MarginRight, .value = *parsed_value });
-            }
-        } else if (name == HTML::AttributeNames::vspace) {
-            if (auto parsed_value = parse_dimension_value(value)) {
-                properties.append({ .property_id = CSS::PropertyID::MarginTop, .value = *parsed_value });
-                properties.append({ .property_id = CSS::PropertyID::MarginBottom, .value = *parsed_value });
-            }
-        } else if (name == HTML::AttributeNames::width) {
-            if (auto parsed_value = parse_dimension_value(value)) {
-                properties.append({ .property_id = CSS::PropertyID::Width, .value = *parsed_value });
-            }
-        }
-    });
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#the-input-element%3Aconcept-node-clone-ext

@@ -1042,7 +1042,7 @@ pub(crate) struct StaleWalkFacts {
 }
 
 /// How many interned names one SVG element's attribute publication can name.
-const PUBLISHED_REFERENCE_ATOM_COUNT: usize = 5;
+const PUBLISHED_REFERENCE_ATOM_COUNT: usize = 7;
 
 /// The counters sets and the generated content of the elements, while a resolution of counters or generated content
 /// holds them apart from the arena.
@@ -3789,20 +3789,39 @@ impl LayoutNodeArena {
         }
     }
 
-    /// Replace only the four names a graphics element's style carries. An element that has not
-    /// published its attributes yet has no place to put them, and will carry them itself when it
-    /// does: the publication is made when the style tree names the element.
+    /// Replace only the four names a graphics element's style carries.
     pub(crate) fn set_style_node_svg_style_references(&mut self, style_node: StyleNodeID, references: [u32; 4]) {
         let published = &mut self.style_node_tables.svg_attribute_facts;
-        let Some(facts) = published.get_mut(&style_node) else {
+        if references == [0; 4] && !published.contains_key(&style_node) {
             return;
-        };
+        }
+        let facts = published.get_or_insert_with(style_node, Default::default);
         let replaced = Self::published_reference_atoms(facts);
         [
             facts.mask_reference_atom,
             facts.clip_path_reference_atom,
             facts.fill_reference_atom,
             facts.stroke_reference_atom,
+        ] = references;
+        let retained = Self::published_reference_atoms(facts);
+        self.retain_published_reference_atoms(retained, replaced);
+    }
+
+    /// Replace only the clip paths the styles of an element's `::before` and `::after` name.
+    pub(crate) fn set_style_node_pseudo_element_clip_path_references(
+        &mut self,
+        style_node: StyleNodeID,
+        references: [u32; 2],
+    ) {
+        let published = &mut self.style_node_tables.svg_attribute_facts;
+        if references == [0; 2] && !published.contains_key(&style_node) {
+            return;
+        }
+        let facts = published.get_or_insert_with(style_node, Default::default);
+        let replaced = Self::published_reference_atoms(facts);
+        [
+            facts.before_clip_path_reference_atom,
+            facts.after_clip_path_reference_atom,
         ] = references;
         let retained = Self::published_reference_atoms(facts);
         self.retain_published_reference_atoms(retained, replaced);
@@ -3825,8 +3844,8 @@ impl LayoutNodeArena {
             && self.with_style_store(|engine| engine.first_element_child(style_node).is_some())
     }
 
-    /// The names a publication holds a sweep retention on: the one an `href` names, and the four
-    /// a graphics element's style names.
+    /// The names a publication holds a sweep retention on: the one an `href` names, the four
+    /// a graphics element's style names, and the two the styles of its `::before` and `::after` name.
     fn published_reference_atoms(
         facts: &super::svg_formatting_context::FfiSvgAttributeFacts,
     ) -> [u32; PUBLISHED_REFERENCE_ATOM_COUNT] {
@@ -3836,6 +3855,8 @@ impl LayoutNodeArena {
             facts.clip_path_reference_atom,
             facts.fill_reference_atom,
             facts.stroke_reference_atom,
+            facts.before_clip_path_reference_atom,
+            facts.after_clip_path_reference_atom,
         ]
     }
 
@@ -7014,14 +7035,33 @@ pub extern "C" fn render_state_layout_is_up_to_date(host: &DocumentHost) -> bool
     host.ask(here, |state| state.arena_mut().layout_is_up_to_date(false))
 }
 
-/// Whether the host knows, without asking, that the layout of `host`'s document is not up to date: a frame brings
-/// layout it waits for, or what it knows of the render state says so.
+/// What the host knows, without asking, keeps the layout of a document from being up to date.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FfiKnownLayoutStaleness {
+    /// Nothing the host knows of: only the render state can tell whether layout is up to date.
+    NoneKnown,
+    /// A frame is still being rendered off the main thread, or a layout round rendered with it isn't taken in yet.
+    FrameInFlight,
+    /// The render state's layout is out of date.
+    LayoutOutOfDate,
+    /// The layout tree's update marks ask for a build.
+    TreeNeedsBuild,
+}
+
+/// What the host knows, without asking, keeps the layout of `host`'s document from being up to date, if anything.
 #[unsafe(no_mangle)]
-pub extern "C" fn render_state_layout_is_known_stale(host: &DocumentHost) -> bool {
+pub extern "C" fn render_state_known_layout_staleness(host: &DocumentHost) -> FfiKnownLayoutStaleness {
     let Some(here) = host.layout_waits_for_no_frame() else {
-        return true;
+        return FfiKnownLayoutStaleness::FrameInFlight;
     };
-    known_layout_is_up_to_date(host, &here) == Some(false)
+    match known_layout_is_up_to_date(host, &here) {
+        Some(false) if host.known_layout_up_to_date_unless_built() == Some(true) => {
+            FfiKnownLayoutStaleness::TreeNeedsBuild
+        }
+        Some(false) => FfiKnownLayoutStaleness::LayoutOutOfDate,
+        _ => FfiKnownLayoutStaleness::NoneKnown,
+    }
 }
 
 /// Refreshes the text content and replaced-content facts of every node enrolled since the last
@@ -7125,6 +7165,9 @@ pub(crate) fn flex_or_grid_item_flag(
 ) -> Option<Option<NodeFlag>> {
     if !super::node_facts::kind_is_box(data.kind.get()) {
         return None;
+    }
+    if super::node_facts::kind_is_svg_resource_box(data.kind.get()) {
+        return Some(None);
     }
     Some(flex_or_grid_item_flag_of_child(
         item_flag_of_children(parent_data, parent_style, parent_writing_mode),

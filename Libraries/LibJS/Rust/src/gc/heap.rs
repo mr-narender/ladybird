@@ -10,11 +10,11 @@ use core::mem::offset_of;
 use core::ptr::NonNull;
 use std::collections::HashMap;
 
-use super::capi::{self, GCAllocator, GCGatherRootsCallback, GCHeap, GCLayout};
+use libgc_api::capi::{self, GCAllocator, GCGatherRootsCallback, GCHeap, GCLayout};
+
 use super::class::{BLOCK_CLASS_OFFSET, BLOCK_CLASS_TAIL_TAG, BLOCK_SIZE, CellTypeInfo, Class, GcCell, MIN_CELL_SIZE};
 use super::class_id::{CLASS_COUNT, ClassId};
 use super::defer_gc::DeferGc;
-use super::weak::WEAK_IMPL_POINTER_OFFSET;
 use crate::build_configuration::{HEAP_REGION_OFFSET_MASK, PRIMITIVE_STORAGE_CAGE_OFFSET_MASK};
 use crate::layout::cell::{CellHeader, Gc};
 
@@ -32,6 +32,8 @@ pub struct Heap {
     shared_class_allocators: RefCell<HashMap<usize, SharedClassAllocator, foldhash::fast::RandomState>>,
     /// The size classes of each class, by class id, out of line, as few classes have any.
     size_class_tables: Box<[OnceCell<SizeClassTable>; CLASS_COUNT]>,
+    /// The allocator of large cells of each class, by class id, out of line, as few classes have any.
+    large_allocators: Box<[OnceCell<LargeAllocator>; CLASS_COUNT]>,
     inline_allocation_info: InlineAllocationInfo,
     /// LibGC's count of deferrals, and whether a collection waits for it to reach zero.
     deferrals: NonNull<usize>,
@@ -113,6 +115,12 @@ impl PartialEq for RuntimeClassAllocator {
 
 impl Eq for RuntimeClassAllocator {}
 
+/// The allocator of the large cells of a class, see gc_allocator_set_large(), with the type info it was created with.
+struct LargeAllocator {
+    allocator: HeapAllocator,
+    _type_info: Box<CellTypeInfo>,
+}
+
 /// One size class of a class whose cells end in a variable-size part, like an array of trailing values: an allocator of
 /// its own, whose cells are larger than the type of the class. It belongs to the heap that created it and lives as long
 /// as it. LibGC dispatches through the class's type info with the size class's cell size, so gc_cell_type_info() of
@@ -183,6 +191,7 @@ impl Heap {
             runtime_class_allocators: RefCell::default(),
             shared_class_allocators: RefCell::default(),
             size_class_tables: Box::new([const { OnceCell::new() }; CLASS_COUNT]),
+            large_allocators: Box::new([const { OnceCell::new() }; CLASS_COUNT]),
             inline_allocation_info: InlineAllocationInfo {
                 allocated_bytes_since_last_gc: counter(layout.heap_allocated_bytes_since_last_gc_offset),
                 gc_bytes_threshold: counter(layout.heap_gc_bytes_threshold_offset),
@@ -693,6 +702,94 @@ impl Heap {
         }
     }
 
+    /// Allocates a large cell of `T`'s class, with `size` bytes, a size that gc_large_cell_capacity() gave, so that the
+    /// cell takes all of its blocks: the `T` that `build` makes, and copies of `tail` for the rest. It never collects
+    /// garbage, as gc_heap_allocate_large_storage_cell() says, and never moves.
+    pub fn allocate_large_storage<T: GcCell, E: Copy>(
+        &self,
+        size: usize,
+        build: impl FnOnce(&DeferGc<'_>) -> T,
+        tail: E,
+    ) -> Gc<T> {
+        const {
+            assert!(
+                size_of::<E>() > 0 && align_of::<E>() <= 8 && align_of::<T>() <= 8,
+                "the tail starts 8-byte aligned"
+            );
+        }
+        let class = T::CLASS;
+        assert!(
+            capi::gc_large_cell_capacity(size) == size,
+            "a large cell takes all of its blocks"
+        );
+        let tail_size = size - size_of::<T>();
+        assert!(
+            size_of::<T>().is_multiple_of(8) && tail_size.is_multiple_of(size_of::<E>()),
+            "the tail of a large cell is a whole number of values"
+        );
+        let allocator = self.large_allocators[class.id as usize]
+            .get_or_init(|| self.create_large_allocator(class))
+            .allocator;
+        let defer_gc = DeferGc::of_heap(self);
+        let cell = build(&defer_gc);
+        // SAFETY: The heap and the allocator are live, and the allocator hands out large cells.
+        let storage =
+            unsafe { capi::gc_heap_allocate_large_storage_cell(self.raw.as_ptr(), allocator.raw.as_ptr(), size) };
+        let storage = NonNull::new(storage).expect("LibGC allocates the cell").cast::<T>();
+        let initialize_tail = |tail_start: *mut u8| {
+            let tail_start = tail_start.cast::<E>();
+            for index in 0..tail_size / size_of::<E>() {
+                // SAFETY: The cell has tail_size bytes beyond the T, which starts 8-byte aligned.
+                unsafe { tail_start.add(index).write(tail) };
+            }
+        };
+        // SAFETY: LibGC returned uninitialized storage of `size` bytes, aligned for any cell, and the tail initializer
+        //         writes every byte beyond the T.
+        let cell = unsafe { Self::write_cell(storage, cell, initialize_tail) };
+        drop(defer_gc);
+        cell
+    }
+
+    #[cold]
+    fn create_large_allocator(&self, class: &'static Class) -> LargeAllocator {
+        assert!(
+            !class.is_derived_at_run_time() && !class.shares_allocator() && class.id != ClassId::EmbedderCell,
+            "{} has large cells of its own",
+            class.name
+        );
+        // NB: The cell size of an allocator of large cells is the smallest size of its cells, which LibGC keeps at
+        //     least MIN_CELL_SIZE, the size of a free cell.
+        let type_info = Box::new(CellTypeInfo {
+            cell_size: class.type_info.cell_size.max(MIN_CELL_SIZE as u32),
+            ..class.type_info
+        });
+        let name = class.name;
+        // SAFETY: The heap destroys the allocator before the type info, and the class lives forever.
+        let raw = unsafe {
+            capi::gc_allocator_create(
+                &raw const *type_info,
+                name.as_ptr().cast(),
+                name.len(),
+                core::ptr::from_ref(class).cast(),
+            )
+        };
+        let raw = NonNull::new(raw).expect("LibGC creates the allocator");
+        // SAFETY: The allocator is live and has not allocated yet.
+        unsafe {
+            if class.is_traced_on_owner_thread_only() {
+                capi::gc_allocator_set_traced_on_owner_thread_only(raw.as_ptr());
+            }
+            capi::gc_allocator_set_large(raw.as_ptr());
+        }
+        LargeAllocator {
+            allocator: HeapAllocator {
+                raw,
+                local_free_list: core::ptr::null_mut(),
+            },
+            _type_info: type_info,
+        }
+    }
+
     #[inline(always)]
     fn allocator_for(&self, class: &'static Class) -> HeapAllocator {
         let slot = &self.allocators[class.id as usize];
@@ -846,61 +943,34 @@ impl Drop for Heap {
                     capi::gc_allocator_destroy(size_class.allocator.raw.as_ptr());
                 }
             }
+            for large in self.large_allocators.iter().filter_map(OnceCell::get) {
+                capi::gc_allocator_destroy(large.allocator.raw.as_ptr());
+            }
         }
     }
 }
 
+// NB: The cell header the runtime reads is that of libgc_api, which checks it.
+const _: () = assert!(
+    offset_of!(CellHeader, identity_hash_state) == libgc_api::layout::CELL_IDENTITY_HASH_STATE_OFFSET
+        && offset_of!(CellHeader, state) == libgc_api::layout::CELL_STATE_OFFSET
+        && offset_of!(CellHeader, kind) == libgc_api::layout::CELL_KIND_OFFSET
+);
+
 /// Checks the layouts this crate mirrors against the LibGC it is linked with, and returns LibGC's layout.
 fn check_layout() -> GCLayout {
-    let mut layout = GCLayout::default();
-    capi::gc_get_layout(&mut layout, size_of::<GCLayout>());
+    let layout = libgc_api::layout::check_layout();
     let expect = |what: &str, actual: u64, expected: u64| {
         assert!(
             actual == expected,
             "LibGC's {what} is {actual}, the Rust runtime expects {expected}"
         );
     };
-    expect(
-        "visitor marker offset",
-        layout.visitor_marker_offset.into(),
-        super::visitor::VISITOR_MARKER_OFFSET as u64,
-    );
-    expect(
-        "cell state offset",
-        layout.cell_state_offset.into(),
-        offset_of!(CellHeader, state) as u64,
-    );
-    expect(
-        "cell kind offset",
-        layout.cell_kind_offset.into(),
-        offset_of!(CellHeader, kind) as u64,
-    );
     expect("block size", layout.block_size.into(), BLOCK_SIZE as u64);
-    expect(
-        "identity hash state offset",
-        layout.identity_hash_state_offset.into(),
-        crate::layout_forward::IDENTITY_HASH_STATE_OFFSET as u64,
-    );
-    expect(
-        "identity hash state offset in the cell header",
-        layout.identity_hash_state_offset.into(),
-        offset_of!(CellHeader, identity_hash_state) as u64,
-    );
-    expect(
-        "identity hash bits",
-        u64::from(layout.identity_hash_hashed) | (u64::from(layout.identity_hash_moved) << 8),
-        u64::from(crate::layout_forward::IDENTITY_HASH_HASHED)
-            | (u64::from(crate::layout_forward::IDENTITY_HASH_MOVED) << 8),
-    );
     expect(
         "block foreign type offset",
         layout.block_foreign_type_offset.into(),
         BLOCK_CLASS_OFFSET as u64,
-    );
-    expect(
-        "cell type info size",
-        layout.cell_type_info_size.into(),
-        size_of::<CellTypeInfo>() as u64,
     );
     expect(
         "heap region offset mask",
@@ -911,11 +981,6 @@ fn check_layout() -> GCLayout {
         "primitive storage cage offset mask",
         layout.primitive_storage_cage_offset_mask,
         PRIMITIVE_STORAGE_CAGE_OFFSET_MASK,
-    );
-    expect(
-        "weak impl pointer offset",
-        layout.weak_impl_pointer_offset.into(),
-        WEAK_IMPL_POINTER_OFFSET as u64,
     );
     layout
 }

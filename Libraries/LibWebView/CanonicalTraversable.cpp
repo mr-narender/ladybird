@@ -584,7 +584,7 @@ void CanonicalTraversable::remove(CanonicalNavigable& navigable)
     // Whether a process may capture audio depends on the documents it hosts.
     for (auto const& page : { host, reporting_page }) {
         if (page && page->is_open())
-            page->client().update_audio_capture_permission();
+            page->client().update_capture_permissions();
     }
 }
 
@@ -1949,6 +1949,14 @@ void CanonicalTraversable::did_receive_child_navigable_unload_request(WebContent
     unload_a_document_and_its_descendants(*navigable, source_page, Web::HTML::ChildNavigableDestruction::Yes, [source_page = NonnullRefPtr<WebContentPage>(source_page), navigable_id] {
         source_page->async_continue_child_navigable_destruction(navigable_id);
     });
+}
+
+void CanonicalTraversable::replace_populated_document_of_history_jobs(CanonicalNavigable const& navigable, CanonicalDocument const& populated_document, NonnullRefPtr<CanonicalDocument> replacement)
+{
+    for (auto& entry : m_history_operations) {
+        if (auto* changing_navigable = entry.value->pending_changing_job(navigable.id()); changing_navigable && changing_navigable->populated_document == &populated_document)
+            changing_navigable->populated_document = replacement;
+    }
 }
 
 void CanonicalTraversable::end_history_jobs(CanonicalNavigable const& navigable, CanonicalDocument const* populated_document)

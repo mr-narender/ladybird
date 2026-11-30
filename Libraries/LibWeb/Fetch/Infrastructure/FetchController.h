@@ -9,21 +9,21 @@
 #include <AK/Badge.h>
 #include <AK/HashMap.h>
 #include <AK/WeakPtr.h>
+#include <LibFetch/Fetch/Engine/FetchByteChannel.h>
+#include <LibFetch/Fetch/Engine/FetchExecutor.h>
+#include <LibFetch/Fetch/Engine/Ids.h>
+#include <LibFetch/Fetch/Engine/NetworkActivity.h>
+#include <LibFetch/Fetch/Engine/NetworkInterception.h>
+#include <LibFetch/Fetch/Infrastructure/FetchControlBlock.h>
+#include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
+#include <LibFetch/Fetch/Infrastructure/NetworkObservation.h>
 #include <LibGC/Function.h>
 #include <LibGC/Ptr.h>
 #include <LibJS/Forward.h>
 #include <LibJS/Heap/Cell.h>
 #include <LibJS/Runtime/VM.h>
 #include <LibWeb/Export.h>
-#include <LibWeb/Fetch/Engine/FetchByteChannel.h>
-#include <LibWeb/Fetch/Engine/FetchExecutor.h>
-#include <LibWeb/Fetch/Engine/Ids.h>
-#include <LibWeb/Fetch/Engine/NetworkActivity.h>
-#include <LibWeb/Fetch/Engine/NetworkInterception.h>
-#include <LibWeb/Fetch/Infrastructure/FetchControlBlock.h>
 #include <LibWeb/Fetch/Infrastructure/FetchControllerRegistry.h>
-#include <LibWeb/Fetch/Infrastructure/FetchTimingInfo.h>
-#include <LibWeb/Fetch/Infrastructure/NetworkObservation.h>
 #include <LibWeb/Fetch/Infrastructure/Task.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/EventLoop/Task.h>
@@ -129,19 +129,16 @@ public:
     [[nodiscard]] Engine::FetchExecutor& started_fetch_executor() const;
 
     void stop_fetch();
+    void stop_request();
     void set_stop_steps(GC::Ref<GC::Function<void()>> stop_steps) { m_stop_steps = stop_steps; }
 
-    u64 next_fetch_task_id() { return m_next_fetch_task_id++; }
-    void fetch_task_queued(u64 fetch_task_id, HTML::TaskID event_id);
-    void fetch_task_complete(u64 fetch_task_id);
+    void queue_fetch_task(GC::Ref<GC::Function<void()>>);
 
 private:
     explicit FetchController(FetchControllerRegistry&);
 
     virtual void visit_edges(JS::Cell::Visitor&) override;
     virtual void finalize() override;
-
-    void stop_request();
 
     WeakPtr<FetchControllerRegistry> m_registry;
     FetchControllerToken m_token;

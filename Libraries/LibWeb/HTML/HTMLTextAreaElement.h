@@ -12,7 +12,6 @@
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16View.h>
 #include <LibCore/Timer.h>
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/HTML/AutocompleteElement.h>
@@ -27,7 +26,6 @@ class WEB_API HTMLTextAreaElement final
     , public FormAssociatedTextControlElement
     , public AutocompleteElement {
     WEB_WRAPPABLE(HTMLTextAreaElement, HTMLElement);
-    GC_DECLARE_ALLOCATOR(HTMLTextAreaElement);
     AUTOCOMPLETE_ELEMENT(HTMLElement, HTMLTextAreaElement);
 
 public:
@@ -79,9 +77,6 @@ public:
     virtual void form_associated_element_attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
 
     virtual void children_changed(ChildrenChangedMetadata const&) override;
-
-    // https://www.w3.org/TR/html-aria/#el-textarea
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::textbox; }
 
     Utf16String default_value() const;
     void set_default_value(Utf16View);
@@ -154,13 +149,11 @@ public:
     Optional<Utf16String> placeholder_value() const;
 
 private:
-    HTMLTextAreaElement(DOM::Document&, DOM::QualifiedName);
+    explicit HTMLTextAreaElement(DOM::RustMadePrefix);
 
     virtual EventResult handle_return_key(Utf16FlyString const& ui_input_type) override;
 
-    virtual bool is_html_textarea_element() const final { return true; }
     virtual void visit_edges(Cell::Visitor&) override;
-    virtual CSS::ElementBoxKind box_kind() const override;
 
     void set_raw_value(Utf16String);
     bool replace_value(Utf16View);
@@ -195,12 +188,5 @@ private:
     // NB: A missing value means that no uncommitted user edit remains.
     Optional<Utf16String> m_value_before_first_user_edit;
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<HTML::HTMLTextAreaElement>() const { return is_html_textarea_element(); }
 
 }

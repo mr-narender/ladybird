@@ -11,7 +11,6 @@
 #include <AK/Utf16View.h>
 #include <LibGC/Heap.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
-#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/Invalidation/FormControlInvalidator.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
@@ -35,10 +34,8 @@
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(HTMLTextAreaElement);
-
-HTMLTextAreaElement::HTMLTextAreaElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : HTMLElement(document, move(qualified_name))
+HTMLTextAreaElement::HTMLTextAreaElement(DOM::RustMadePrefix prefix)
+    : HTMLElement(prefix)
 {
 }
 
@@ -66,6 +63,8 @@ void HTMLTextAreaElement::visit_edges(Cell::Visitor& visitor)
 
 void HTMLTextAreaElement::did_receive_focus()
 {
+    web_authentication_field_received_focus(document().last_focus_trigger());
+
     if (!m_text_node)
         return;
     m_text_node->set_needs_repaint(InvalidateDisplayList::PaintCommands);
@@ -674,11 +673,6 @@ Optional<Utf16String> HTMLTextAreaElement::placeholder_value() const
     if (!has_attribute(HTML::AttributeNames::placeholder))
         return {};
     return get_attribute_value(HTML::AttributeNames::placeholder);
-}
-
-CSS::ElementBoxKind HTMLTextAreaElement::box_kind() const
-{
-    return CSS::ElementBoxKind::TextArea;
 }
 
 }
