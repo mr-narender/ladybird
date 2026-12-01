@@ -22,6 +22,7 @@
 #include <LibCore/Timer.h>
 #include <LibFetch/Fetch/Fetching/NetworkBodyPump.h>
 #include <LibFetch/Fetch/Infrastructure/NetworkPartitionKey.h>
+#include <LibFetch/Loader/ContentBlocker.h>
 #include <LibFetch/Loader/LoaderConfig.h>
 #include <LibGC/Heap.h>
 #include <LibGC/RootVector.h>
@@ -119,7 +120,6 @@
 #include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Layout/TreeBuilderRustFFI.h>
 #include <LibWeb/Layout/Viewport.h>
-#include <LibWeb/Loader/ContentBlocker.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/MediaCapture/EncodedVideoSource.h>
 #include <LibWeb/MediaCapture/MediaStreamTrack.h>
@@ -935,6 +935,24 @@ void Internals::send_key(HTML::HTMLElement& target, Utf16String const& key_name,
     for (u32 press = 0; press < repeat_count; ++press)
         page().handle_keydown(key_code, modifiers, 0, press > 0, false);
     page().handle_keyup(key_code, modifiers, 0, false);
+}
+
+void Internals::send_key_at_position(HTML::HTMLElement& target, Utf16String const& position_key_name, Utf16String const& character, WebIDL::UnsignedShort modifiers)
+{
+    auto physical_key = UIEvents::key_code_from_string(position_key_name.utf16_view());
+    u32 code_point = 0;
+    for (auto c : character) {
+        code_point = c;
+        break;
+    }
+    auto key_code = UIEvents::code_point_to_key_code(code_point);
+    // With Ctrl, a letter key types the control character for that letter, as the UI reports it.
+    if ((modifiers & UIEvents::Mod_Ctrl) && is_ascii_alpha(code_point))
+        code_point = to_ascii_uppercase(code_point) - '@';
+    target.focus();
+
+    page().handle_keydown(key_code, modifiers, code_point, false, false, false, {}, false, {}, physical_key);
+    page().handle_keyup(key_code, modifiers, code_point, false, physical_key);
 }
 
 void Internals::paste(HTML::HTMLElement& target, Utf16String const& text)
@@ -2265,6 +2283,8 @@ String Internals::dump_accessibility_node_data(GC::Ref<DOM::Node> node)
             builder.appendff(" span={}x{}", data.details->column_span, data.details->row_span);
         if (data.details->cell_column_index != -1)
             field("column_index"sv, data.details->cell_column_index);
+        if (data.details->table_row_index != -1)
+            field("row_index"sv, data.details->table_row_index);
         if (data.details->table_row_count != -1 || data.details->table_column_count != -1)
             builder.appendff(" table={}x{}", data.details->table_row_count, data.details->table_column_count);
         if (data.details->table_caption_id != -1)

@@ -3663,10 +3663,10 @@ impl LayoutNodeArena {
         answer
     }
 
-    pub(crate) fn svg_attribute_facts(&self, id: NodeSlotId) -> super::svg_formatting_context::FfiSvgAttributeFacts {
+    pub(crate) fn svg_attribute_facts(&self, id: NodeSlotId) -> &super::svg_formatting_context::FfiSvgAttributeFacts {
         match self.node_style_node(id) {
             Some(style_node) => self.style_node_svg_attribute_facts(style_node),
-            None => Default::default(),
+            None => &super::svg_formatting_context::DEFAULT_SVG_ATTRIBUTE_FACTS,
         }
     }
 
@@ -3676,12 +3676,11 @@ impl LayoutNodeArena {
     pub(crate) fn style_node_svg_attribute_facts(
         &self,
         style_node: StyleNodeID,
-    ) -> super::svg_formatting_context::FfiSvgAttributeFacts {
+    ) -> &super::svg_formatting_context::FfiSvgAttributeFacts {
         self.style_node_tables
             .svg_attribute_facts
             .get(&style_node)
-            .copied()
-            .unwrap_or_default()
+            .unwrap_or(&super::svg_formatting_context::DEFAULT_SVG_ATTRIBUTE_FACTS)
     }
 
     /// The parsed MathML attributes of the element a row is built for. A row built for no MathML element answers
@@ -5880,6 +5879,21 @@ impl LayoutNodeArena {
         self.with_style_store(|engine| LineBreakLanguage::from_tag(engine.text_line_break_language_tag(node)))
     }
 
+    /// The language whose case mapping the small capitals of the text follow: the one its text-transform maps case in.
+    pub(crate) fn text_case_language(&self, id: NodeSlotId) -> libgfx_rust::font::CaseLanguage {
+        use libgfx_rust::font::CaseLanguage;
+        if self.data(id).kind.get() == NodeKind::GeneratedTextNode {
+            return self
+                .generated_text_language_tag(id)
+                .as_deref()
+                .map_or(CaseLanguage::Default, CaseLanguage::from_tag);
+        }
+        let Some(node) = self.node_style_node(id).filter(|node| node.text_index().is_some()) else {
+            return CaseLanguage::Default;
+        };
+        self.with_style_store(|engine| CaseLanguage::from_tag(engine.text_language_tag(node)))
+    }
+
     pub(crate) fn set_text_content(&mut self, id: NodeSlotId, content: TextContent) {
         let mut state = self.text_node_state_mut(id);
         if let Some(previous) = state.content.as_mut()
@@ -6266,6 +6280,7 @@ impl LayoutNodeArena {
     }
 
     /// The row of the node `id` names, or `None` once the node is gone.
+    #[inline(always)]
     pub(crate) fn live_row(&self, id: NodeSlotId) -> Option<LiveRow<'_>> {
         self.slot_is_live(id).then(|| LiveRow {
             data: self.data(id),

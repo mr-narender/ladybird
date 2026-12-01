@@ -34,6 +34,9 @@
 
 namespace Web::HTML {
 
+// NB: Keep the element from growing; its state moves to Rust over time.
+static_assert(sizeof(HTMLTextAreaElement) <= 440);
+
 HTMLTextAreaElement::HTMLTextAreaElement(DOM::RustMadePrefix prefix)
     : HTMLElement(prefix)
 {
@@ -169,9 +172,14 @@ WebIDL::ExceptionOr<void> HTMLTextAreaElement::cloned(DOM::Node& copy, bool subt
     return {};
 }
 
-void HTMLTextAreaElement::form_associated_element_was_inserted()
+void HTMLTextAreaElement::inserted()
 {
+    Base::inserted();
     create_shadow_tree_if_needed();
+
+    // Whether the placeholder shows is decided by the control's value, which the element keeps in the shadow tree
+    // that was just built. The state published as the element connected was read before that existed.
+    CSS::Invalidation::invalidate_style_after_placeholder_shown_change(*this);
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-defaultvalue
@@ -343,13 +351,6 @@ WebIDL::Long HTMLTextAreaElement::max_length() const
     return -1;
 }
 
-WebIDL::ExceptionOr<void> HTMLTextAreaElement::set_max_length(WebIDL::Long value)
-{
-    // The maxLength IDL attribute must reflect the maxlength content attribute, limited to only non-negative numbers.
-    set_attribute_value(HTML::AttributeNames::maxlength, Utf16String::from_utf8(TRY(convert_non_negative_integer_to_string(value))));
-    return {};
-}
-
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#setting-minimum-input-length-requirements:-the-minlength-attribute
 bool HTMLTextAreaElement::suffering_from_being_too_short() const
 {
@@ -387,15 +388,8 @@ WebIDL::Long HTMLTextAreaElement::min_length() const
     return -1;
 }
 
-WebIDL::ExceptionOr<void> HTMLTextAreaElement::set_min_length(WebIDL::Long value)
-{
-    // The minLength IDL attribute must reflect the minlength content attribute, limited to only non-negative numbers.
-    set_attribute_value(HTML::AttributeNames::minlength, Utf16String::from_utf8(TRY(convert_non_negative_integer_to_string(value))));
-    return {};
-}
-
 // https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-cols
-unsigned HTMLTextAreaElement::cols() const
+WebIDL::UnsignedLong HTMLTextAreaElement::cols() const
 {
     // The cols and rows attributes are limited to only positive numbers with fallback. The cols IDL attribute's default value is 20.
     if (auto cols_string = get_attribute(HTML::AttributeNames::cols); cols_string.has_value()) {
@@ -403,14 +397,6 @@ unsigned HTMLTextAreaElement::cols() const
             return *cols;
     }
     return 20;
-}
-
-void HTMLTextAreaElement::set_cols(WebIDL::UnsignedLong cols)
-{
-    if (cols == 0 || cols > 2147483647)
-        cols = 20;
-
-    set_attribute_value(HTML::AttributeNames::cols, Utf16String::number(cols));
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-rows
@@ -422,14 +408,6 @@ WebIDL::UnsignedLong HTMLTextAreaElement::rows() const
             return *rows;
     }
     return 2;
-}
-
-void HTMLTextAreaElement::set_rows(WebIDL::UnsignedLong rows)
-{
-    if (rows == 0 || rows > 2147483647)
-        rows = 2;
-
-    set_attribute_value(HTML::AttributeNames::rows, Utf16String::number(rows));
 }
 
 WebIDL::UnsignedLong HTMLTextAreaElement::selection_start_binding() const
@@ -579,8 +557,12 @@ void HTMLTextAreaElement::children_changed(ChildrenChangedMetadata const& metada
     }
 }
 
-void HTMLTextAreaElement::form_associated_element_attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const&)
+void HTMLTextAreaElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
 {
+    Base::attribute_changed(name, old_value, value, namespace_);
+    if (namespace_.has_value())
+        return;
+
     if (name == HTML::AttributeNames::placeholder) {
         if (m_placeholder_text_node)
             m_placeholder_text_node->set_data(value.has_value() ? value->utf16_view() : u""sv);

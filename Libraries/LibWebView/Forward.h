@@ -40,6 +40,7 @@ class DefaultBrowser;
 class DownloadStore;
 class ExternalURLHandler;
 class FaviconStore;
+class FileSystemStore;
 class FontService;
 class FontServiceHost;
 class HistoryStore;
@@ -89,6 +90,7 @@ struct UpdateCheckResult;
 struct WebContentOptions;
 class WebContentPage;
 
+enum class IsPrivate : u8;
 enum class UpdateCheckTrigger : u8;
 
 }

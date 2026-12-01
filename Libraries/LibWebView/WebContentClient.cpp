@@ -34,6 +34,7 @@
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/CookieJar.h>
+#include <LibWebView/FileSystemStore.h>
 #include <LibWebView/GamepadManager.h>
 #include <LibWebView/HSTSStore.h>
 #include <LibWebView/HelperProcess.h>
@@ -52,6 +53,20 @@
 #include <LibWebView/WorkerAgentManager.h>
 
 namespace WebView {
+
+Messages::WebContentClient::DidRequestFileSystemOperationResponse WebContentClient::did_request_file_system_operation(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Web::FileSystem::Request request)
+{
+    if (auto* page = this->page(page_id))
+        return page->did_request_file_system_operation(move(environment_id), move(request));
+
+    // NB: A document that is unloaded because its page was closed releases its locks once the page is closed here.
+    //     The locks are those of this connection, whatever the storage key of the environment is.
+    if (request.operation == Web::FileSystem::Operation::ReleaseEnvironment) {
+        if (auto* store = session().file_system_store.ptr())
+            return store->handle_request({}, bit_cast<FlatPtr>(this), environment_id, request);
+    }
+    return Web::FileSystem::Response::failure(Web::FileSystem::Error::Failed);
+}
 
 Messages::WebContentClient::DidAddBlobUrlEntryResponse WebContentClient::did_add_blob_url_entry(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry)
 {
@@ -199,6 +214,9 @@ void WebContentClient::connect_test_endpoint(NonnullOwnPtr<IPC::Transport> trans
 void WebContentClient::remove_blob_url_entries()
 {
     m_session->blob_url_store->remove_entries_added_by(WeakPtr<WebContentClient> { *this });
+    // NB: The locks that the process took on file entries go with it as well.
+    if (m_session->file_system_store)
+        m_session->file_system_store->release_handles_owned_by(bit_cast<FlatPtr>(this));
 }
 
 HashTable<WebContentClient*>& WebContentClient::clients()
@@ -408,7 +426,7 @@ WebContentPage& WebContentClient::open_initial_page_for_new_top_level_traversabl
 
     // A tab's first process creates its traversable, in the page that displays the tab.
     VERIFY(m_initial_top_level_history_entry.has_value());
-    auto& traversable = CanonicalTraversable::create_a_new_top_level_traversable(m_root_navigable_id, {}, m_initial_top_level_history_entry.release_value(), m_initial_top_level_document_id);
+    auto& traversable = CanonicalTraversable::create_a_new_top_level_traversable(m_root_navigable_id, {}, m_initial_top_level_history_entry.release_value(), m_initial_top_level_document_id, m_initial_top_level_environment_id.release_value());
     auto& page = open_page_for_new_top_level_traversable(initial_page_id, traversable);
     page.async_set_browsing_context_group(traversable.active_browsing_context().group()->id());
     return page;

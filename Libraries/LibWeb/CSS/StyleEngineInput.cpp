@@ -791,8 +791,8 @@ static void record_subtree_arrivals(DOM::Document& document, ReadonlySpan<Pendin
                 element->set_style_node_id(identity);
                 style_computer.register_style_node(identity, *element);
                 Layout::publish_table_spans(*element);
-                if (auto* frameset = as_if<HTML::HTMLFrameSetElement>(*element))
-                    frameset->publish_layout_data();
+                if (is<HTML::HTMLFrameSetElement>(*element))
+                    DOM::RustFFI::rust_html_frameset_element_publish_layout_data(element);
                 if (element->is_size_query_container() || element->style_depends_on_size_container_query())
                     element->publish_size_container_query_facts();
             } else {
@@ -1553,7 +1553,7 @@ static void publish_element_replaced_content_input(DOM::Element& element, StyleE
             break;
         }
         auto number_size = input->number_input_size_in_characters();
-        set_replaced_content_input(style_engine, node, kind, 0, number_size.value_or(input->size()), number_size.has_value());
+        set_replaced_content_input(style_engine, node, kind, 0, number_size.value_or(input->size()), number_size.has_value(), input->should_apply_middle_ellipsis());
         return;
     }
     if (auto const* video = as_if<HTML::HTMLVideoElement>(element)) {
@@ -1836,14 +1836,15 @@ void record_top_layer_changed(DOM::Document& document)
     Vector<StyleNodeID, 8> identities;
     identities.ensure_capacity(members.size());
     auto& style_engine = document.style_computer().style_engine();
-    for (auto const& member : members) {
-        if (member->style_node_id() != no_style_node) {
-            identities.unchecked_append(member->style_node_id());
+    for (auto const& node : members) {
+        auto& member = as<DOM::Element>(*node);
+        if (member.style_node_id() != no_style_node) {
+            identities.unchecked_append(member.style_node_id());
             continue;
         }
         // A member is rendered whatever display:none subtree it is in, so the children it waits with arrive.
-        if (member->is_connected())
-            release_waiting_children_holding(*member, style_engine);
+        if (member.is_connected())
+            release_waiting_children_holding(member, style_engine);
     }
     StyleEngineFFI::style_engine_set_top_layer_elements(document.style_computer().style_engine().host(), identities.span());
 }

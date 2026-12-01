@@ -22,6 +22,7 @@
 #include <LibFetch/Fetch/Fetching/NetworkBodyPump.h>
 #include <LibFetch/Fetch/Fetching/NetworkObserverHooks.h>
 #include <LibFetch/Fetch/Fetching/RefCountedFlag.h>
+#include <LibFetch/Fetch/Fetching/RequestHeaders.h>
 #include <LibFetch/Fetch/Infrastructure/FetchParams.h>
 #include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/CORS.h>
@@ -81,10 +82,6 @@
 #include <LibWebCommon/SecureContexts/AbstractOperations.h>
 
 namespace Web::Fetch::Fetching {
-
-// https://fetch.spec.whatwg.org/#document-accept-header-value
-// The document `Accept` header value is `text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8`.
-constexpr auto document_accept_header_value = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"sv;
 
 // AD-HOC: Reads one chunk of a response body's readable byte stream and forwards it into another readable byte stream,
 //         running processResponseEndOfBody once the stream has no more chunks. See finish_fetch_response_handover().
@@ -156,19 +153,6 @@ static GC::Ptr<Infrastructure::Body> create_body_view(JS::Realm& realm, Infrastr
     auto length = body->length();
     response.set_body(Infrastructure::ResponseBody { Infrastructure::ResponseBody::ReadThroughStream {}, length });
     return create_body_from_channel(realm, nullptr, move(channel));
-}
-
-// https://fetch.spec.whatwg.org/#concept-fetch
-// NB: The WebSocket opening handshake does not go through fetch yet, so it runs this step on its own.
-void append_accept_language_header_if_missing(Infrastructure::Request& request, LoaderConfig const& loader_config)
-{
-    if (!request.header_list()->contains("Accept-Language"sv)) {
-        StringBuilder accept_language;
-        accept_language.join(","sv, loader_config.preferred_languages);
-
-        auto header = HTTP::Header::isomorphic_encode("Accept-Language"sv, accept_language.string_view());
-        request.header_list()->append(move(header));
-    }
 }
 
 // https://fetch.spec.whatwg.org/#concept-fetch
@@ -250,10 +234,13 @@ GC::Ref<Infrastructure::FetchController> fetch(JS::Realm& realm, Infrastructure:
         fetch_params->set_blob_url_entry(move(blob_url_entry));
     }
 
+    // 10. Run the WebDriver BiDi clone network request body steps with request.
+    // FIXME: Run the WebDriver BiDi clone network request body steps.
+
     auto local_client = HTML::settings_object_of_fetch_client(client);
     auto* client_window = local_client ? HTML::window_from_global_object(local_client->global_object()) : nullptr;
 
-    // 10. If all of the following conditions are true:
+    // 11. If all of the following conditions are true:
     if (
         // - request’s URL’s scheme is an HTTP(S) scheme
         Infrastructure::is_http_or_https_scheme(request.url().scheme())
@@ -310,67 +297,23 @@ GC::Ref<Infrastructure::FetchController> fetch(JS::Realm& realm, Infrastructure:
             fetch_params->set_preloaded_response_candidate(Infrastructure::FetchParams::PreloadedResponseCandidatePendingTag {});
     }
 
-    // 11. If request’s header list does not contain `Accept`, then:
-    if (!request.header_list()->contains("Accept"sv)) {
-        // 1. Let value be `*/*`.
-        auto value = "*/*"sv;
+    // 12. If request’s header list does not contain `Accept`, then:
+    append_accept_header_if_missing(request);
 
-        // 2. If request’s initiator is "prefetch", then set value to the document `Accept` header value.
-        if (request.initiator() == Infrastructure::Request::Initiator::Prefetch) {
-            value = document_accept_header_value;
-        }
+    // 13. If request’s header list does not contain `Accept-Language` and request’s client is non-null:
+    // FIXME: Append the WebDriver BiDi emulated language for request’s client.
 
-        // 3. Otherwise, the user agent should set value to the first matching statement, if any, switching on request’s destination:
-        else if (request.destination().has_value()) {
-            switch (*request.destination()) {
-            // -> "document"
-            // -> "frame"
-            // -> "iframe"
-            case Infrastructure::Request::Destination::Document:
-            case Infrastructure::Request::Destination::Frame:
-            case Infrastructure::Request::Destination::IFrame:
-                // the document `Accept` header value
-                value = document_accept_header_value;
-                break;
-            // -> "image"
-            case Infrastructure::Request::Destination::Image:
-                // `image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5`
-                // AD-HOC: The spec default omits AVIF, JPEG XL and WebP, so CDNs that perform format negotiation do not
-                //         send them, and potentially fall back to non alpha-preserving formats.
-                //         Spec issue: https://github.com/whatwg/fetch/issues/1740
-                value = "image/avif,image/jxl,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5"sv;
-                break;
-            // -> "json"
-            case Infrastructure::Request::Destination::JSON:
-                // `application/json,*/*;q=0.5`
-                value = "application/json,*/*;q=0.5"sv;
-                break;
-            // -> "style"
-            case Infrastructure::Request::Destination::Style:
-                // `text/css,*/*;q=0.1`
-                value = "text/css,*/*;q=0.1"sv;
-                break;
-            default:
-                break;
-            }
-        }
-
-        // 4. Append (`Accept`, value) to request’s header list.
-        auto header = HTTP::Header::isomorphic_encode("Accept"sv, value);
-        request.header_list()->append(move(header));
-    }
-
-    // 12. If request’s header list does not contain `Accept-Language`, then user agents should append
+    // 14. If request’s header list does not contain `Accept-Language`, then user agents should append
     //     (`Accept-Language, an appropriate header value) to request’s header list.
     append_accept_language_header_if_missing(request, fetch_params->loader_config());
 
-    // 13. If request’s internal priority is null, then use request’s priority, initiator, destination, and
+    // 15. If request’s internal priority is null, then use request’s priority, initiator, destination, and
     //     render-blocking in an implementation-defined manner to set request’s internal priority to an
     //     implementation-defined object.
     // NOTE: The user-agent-defined object could encompass stream weight and dependency for HTTP/2, and equivalent
     //       information used to prioritize dispatch and processing of HTTP/1 fetches.
 
-    // 14. If request is a subresource request, then:
+    // 16. If request is a subresource request, then:
     if (request.is_subresource_request()) {
         // 1. Let record be a new fetch record whose request is request and controller is fetchParams’s controller.
         auto record = Infrastructure::FetchRecord::create(request, controller);
@@ -395,10 +338,10 @@ GC::Ref<Infrastructure::FetchController> fetch(JS::Realm& realm, Infrastructure:
     if (Core::StatsLog::the() && client_window && request.is_subresource_request())
         begin_rendering_pending_operation(controller.ptr(), client_window->associated_document(), RenderingPendingReason::ResourceFetchesInFlight);
 
-    // 15. Run main fetch given fetchParams.
+    // 17. Run main fetch given fetchParams.
     main_fetch(fetch_params, ContentSecurityPolicy::violation_reporter_for_request(realm, request), agent.fetch_executor->known_hsts_host_provider());
 
-    // 16. Return fetchParams’s controller.
+    // 18. Return fetchParams’s controller.
     return controller;
 }
 
@@ -930,7 +873,7 @@ void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> con
                 // NB: process_body() reads the body's source itself and ignores the bytes passed here.
                 success_steps->function()({});
                 if (network_transport.has_value())
-                    network_transport->handle->post_stop(controller->started_fetch_executor());
+                    network_transport->handle->post_stop();
             } else {
                 auto reader = body_view->stream()->get_a_reader();
                 if (reader.is_exception()) {
@@ -963,12 +906,13 @@ GC::Ptr<Infrastructure::Body> adopt_navigation_response_body(JS::Realm& realm, I
     HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
     // Only the bytes the navigation sniffs are delivered until it decides what the response becomes.
-    auto body_pump = NetworkBodyPump::create(nullptr, Engine::FetchBodyDeliveryGate::NavigationHold::Held, nullptr);
+    auto body_pump = NetworkBodyPump::create(nullptr, Engine::FetchBodyDeliveryGate::NavigationHold::Held);
     body_pump->set_response(response);
 
     auto network_transport = Engine::NetworkTransportHandle::create(*request);
     body_pump->delivery_gate()->attach_transport(network_transport);
     auto& fetch_executor = *HTML::relevant_agent(realm.global_object()).fetch_executor;
+    network_transport->set_control_executor(fetch_executor);
     Engine::Command::NavigationBodyAdopted adopted { network_transport, body_pump->delivery_gate() };
     fetch_executor.post(move(adopted));
 

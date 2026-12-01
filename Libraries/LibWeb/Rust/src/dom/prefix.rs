@@ -43,8 +43,6 @@
 //! | HTMLElementPrefix | form_associated_element_vtable | the vtable pointer of HTML::HTMLElement's HTML::FormAssociatedElement base | FormAssociatedElement without virtual functions |
 //! | HTMLElementPrefix | content_editable_state | HTML::HTMLElement::m_content_editable_state, a ContentEditableState | the editing state in Rust |
 //! | HTMLElementPrefix | click_in_progress | HTML::HTMLElement::m_click_in_progress, a bool | HTMLElement's state in Rust |
-//! | HTMLElementPrefix | popover_visibility_state | HTML::HTMLElement::m_popover_visibility_state, a PopoverVisibilityState | the popover state in Rust |
-//! | HTMLElementPrefix | popover_showing_or_hiding | HTML::HTMLElement::m_popover_showing_or_hiding, a bool | the popover state in Rust |
 //! | MathMLElementPrefix | global_event_handlers_vtable | the vtable pointer of MathML::MathMLElement's HTML::GlobalEventHandlers base | GlobalEventHandlers without virtual functions |
 //! | DocumentPrefix | global_event_handlers_vtable | the vtable pointer of DOM::Document's HTML::GlobalEventHandlers base | GlobalEventHandlers without virtual functions |
 //!
@@ -82,6 +80,7 @@ use super::node_core::NodeType;
 use super::node_core::ParentNodeCore;
 use super::node_core::TextCore;
 use super::slots::ShadowRootCore;
+use crate::css::style::pipeline::Record;
 
 /// The prefix `P` of the object whose cell starts at `cell`, read for `'a`.
 ///
@@ -301,7 +300,7 @@ pub struct ElementPrefix {
     animation_style_generation: OpaqueCxx<u64, 1>,
     animation_subtree_style_generation: OpaqueCxx<u64, 1>,
     published_presentational_hint_properties: OpaqueCxx<u64, 3>,
-    style_flags: OpaqueCxx<u8, 3>,
+    style_flags: OpaqueCxx<u8, 2>,
     /// DOM::Element::m_custom_element_state, a CustomElementState, which C++ keeps as the element's custom element state
     /// changes, and which Rust reads and writes as it clones an element.
     /// https://dom.spec.whatwg.org/#concept-element-custom-element-state
@@ -310,7 +309,7 @@ pub struct ElementPrefix {
     lang_value: OpaqueCxx<u64, 1>,
 }
 
-/// The start of every HTML::HTMLElement. Rust reads none of it.
+/// The start of every HTML::HTMLElement.
 #[derive(Trace)]
 #[repr(C)]
 pub struct HTMLElementPrefix {
@@ -319,9 +318,18 @@ pub struct HTMLElementPrefix {
     form_associated_element_vtable: OpaqueCxx<u64, 1>,
     content_editable_state: OpaqueCxx<u8, 1>,
     click_in_progress: OpaqueCxx<u8, 1>,
-    popover_visibility_state: OpaqueCxx<u8, 1>,
-    popover_showing_or_hiding: OpaqueCxx<u8, 1>,
+    /// HTML::HTMLElement::m_popover_visibility_state, POPOVER_VISIBILITY_STATE_HIDDEN or
+    /// POPOVER_VISIBILITY_STATE_SHOWING, which Rust writes and the style engine reads in C++, see html/popover.rs.
+    /// https://html.spec.whatwg.org/multipage/popover.html#popover-visibility-state
+    pub(crate) popover_visibility_state: Cell<u8>,
+    /// HTML::HTMLElement::m_popover_showing_or_hiding, which only Rust reads and writes.
+    /// https://html.spec.whatwg.org/multipage/popover.html#popover-showing-or-hiding
+    pub(crate) popover_showing_or_hiding: Cell<bool>,
 }
+
+/// The popover visibility states, as HTML::HTMLElement::PopoverVisibilityState numbers them.
+pub(crate) const POPOVER_VISIBILITY_STATE_HIDDEN: u8 = 0;
+pub(crate) const POPOVER_VISIBILITY_STATE_SHOWING: u8 = 1;
 
 /// The start of every MathML::MathMLElement.
 #[derive(Trace)]
@@ -422,7 +430,7 @@ impl ElementPrefix {
             animation_style_generation: OpaqueCxx::new([0]),
             animation_subtree_style_generation: OpaqueCxx::new([0]),
             published_presentational_hint_properties: OpaqueCxx::new([0; 3]),
-            style_flags: OpaqueCxx::new([0; 3]),
+            style_flags: OpaqueCxx::new([0; 2]),
             custom_element_state: Cell::new(CUSTOM_ELEMENT_STATE_UNDEFINED),
             inline_style: OpaqueCxx::new([0]),
             lang_value: OpaqueCxx::new([0]),
@@ -452,10 +460,25 @@ impl ElementPrefix {
                 && self.animation_style_generation.holds([0])
                 && self.animation_subtree_style_generation.holds([0])
                 && self.published_presentational_hint_properties.holds([0; 3])
-                && self.style_flags.holds([0; 3])
+                && self.style_flags.holds([0; 2])
                 && self.custom_element_state.get() == CUSTOM_ELEMENT_STATE_UNDEFINED
                 && self.inline_style.holds([0])
                 && self.lang_value.holds([0])
+        }
+    }
+
+    /// The record DOM::Element::m_installed_style, a CSS::InstalledStyle, holds a reference to, or none while it holds
+    /// no style.
+    ///
+    /// # Safety
+    ///
+    /// The prefix must be that of a live element C++ constructed, or whose prefix Rust made, on which C++ installs no
+    /// style during the borrow.
+    pub(super) unsafe fn installed_style(&self) -> Option<&Record> {
+        // SAFETY: Guaranteed by the caller: the member is a pointer to a record the element keeps alive, or null.
+        unsafe {
+            let [record] = self.installed_style.read();
+            core::ptr::with_exposed_provenance::<Record>(record as usize).as_ref()
         }
     }
 
@@ -573,8 +596,8 @@ impl HTMLElementPrefix {
             form_associated_element_vtable: OpaqueCxx::new([form_associated_element_vtable]),
             content_editable_state: OpaqueCxx::new([CONTENT_EDITABLE_STATE_INHERIT]),
             click_in_progress: OpaqueCxx::new([0]),
-            popover_visibility_state: OpaqueCxx::new([0]),
-            popover_showing_or_hiding: OpaqueCxx::new([0]),
+            popover_visibility_state: Cell::new(POPOVER_VISIBILITY_STATE_HIDDEN),
+            popover_showing_or_hiding: Cell::new(false),
         }
     }
 
@@ -597,8 +620,8 @@ impl HTMLElementPrefix {
                     .holds([form_associated_element_vtable])
                 && self.content_editable_state.holds([CONTENT_EDITABLE_STATE_INHERIT])
                 && self.click_in_progress.holds([0])
-                && self.popover_visibility_state.holds([0])
-                && self.popover_showing_or_hiding.holds([0])
+                && self.popover_visibility_state.get() == POPOVER_VISIBILITY_STATE_HIDDEN
+                && !self.popover_showing_or_hiding.get()
         }
     }
 }
@@ -781,7 +804,7 @@ const _: () = assert!(
         && offset_of!(ElementPrefix, animation_subtree_style_generation) == 248
         && offset_of!(ElementPrefix, published_presentational_hint_properties) == 256
         && offset_of!(ElementPrefix, style_flags) == 280
-        && offset_of!(ElementPrefix, custom_element_state) == 283
+        && offset_of!(ElementPrefix, custom_element_state) == 282
         && offset_of!(ElementPrefix, inline_style) == 284
         && offset_of!(ElementPrefix, lang_value) == 288
 );

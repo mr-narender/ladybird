@@ -344,17 +344,6 @@ struct UnloadOfReplacedDocument {
 
 using PolicyControlledFeature = PermissionsPolicy::PolicyControlledFeature;
 
-struct PendingFullscreenEvent {
-    enum class Type {
-        Change,
-        Error,
-    } type;
-    GC::Ref<Element> element;
-    Fullscreen::RequestType request_type;
-
-    void visit_edges(GC::Cell::Visitor&) const;
-};
-
 // NB: libweb_rust allocates, traces and destroys every document, and makes the prefix of each, over which C++
 //     constructs the rest, see Rust/src/dom/node_objects.rs.
 class WEB_API Document
@@ -551,9 +540,6 @@ public:
     HTML::HTMLHtmlElement* html_element();
     HTML::HTMLHeadElement* head();
     GC::Ptr<HTML::HTMLTitleElement> title_element();
-
-    Utf16FlyString dir() const;
-    void set_dir(Utf16View);
 
     HTML::HTMLElement* body();
 
@@ -1121,7 +1107,7 @@ public:
     SVG::SVGUseElement::DocumentUseElementList& svg_use_elements() { return m_svg_use_elements; }
 
     bool has_completed_style_update() const { return m_has_completed_style_update; }
-    bool has_dirty_style_attributes() const { return !m_elements_with_dirty_style_attributes.is_empty(); }
+    bool has_dirty_style_attributes() const { return !m_elements_with_dirty_style_attributes.is_empty() || !m_elements_with_dirty_svg_presentation_attribute_style.is_empty(); }
     // Whether a style update would report the style attributes it left out while nothing read them.
     bool has_unreported_style_attributes_to_report() const;
     // Whether a tree scope's counter styles may have moved since a style update last settled every scope's.
@@ -1144,6 +1130,8 @@ public:
     void settle_elements_whose_assigned_slot_changed(AssignedSlotChanges, Layout::BegunRead const&, Function<void(Element&)> const& compose_element);
     void set_has_completed_style_update() { m_has_completed_style_update = true; }
     void mark_style_attribute_dirty(Element&);
+    void mark_svg_presentation_attribute_style_dirty(SVG::SVGElement&);
+    void flush_dirty_svg_presentation_attribute_styles();
     void synchronize_dirty_style_attributes();
     void flush_deferred_style_change_event();
     // Whether the style engine may have a deferred style change event to consume, which libweb_rust reads before it
@@ -1508,9 +1496,6 @@ public:
     // https://drafts.csswg.org/css-anchor-position-1/#determining
     AnchorNameMap& anchor_name_map() { return m_anchor_name_map; }
 
-    void add_form_associated_element_with_form_attribute(HTML::FormAssociatedElement&);
-    void remove_form_associated_element_with_form_attribute(HTML::FormAssociatedElement&);
-
     HTML::RadioButtonGroupRegistry& ensure_radio_button_group_registry();
 
     bool design_mode_enabled_state() const { return m_design_mode_enabled; }
@@ -1626,30 +1611,22 @@ public:
             callback(const_cast<ShadowRoot&>(shadow_root));
     }
 
-    void add_an_element_to_the_top_layer(GC::Ref<Element>);
-    void request_an_element_to_be_remove_from_the_top_layer(GC::Ref<Element>);
-    void remove_an_element_from_the_top_layer_immediately(GC::Ref<Element>);
-    void process_top_layer_removals();
+    // https://drafts.csswg.org/css-position-4/#document-top-layer
+    // NB: libweb_rust keeps the top layer, see Rust/src/dom/top_layer.rs. Its members are elements, which the caller
+    //     reads while the top layer does not change.
+    ReadonlySpan<GC::Member<Node>> top_layer_elements() const
+    {
+        if (!has_top_layer_elements())
+            return {};
+        size_t count = 0;
+        auto const* elements = RustFFI::rust_dom_top_layer_elements(this, &count);
+        return { elements, count };
+    }
 
-    OrderedHashTable<GC::Ref<Element>> const& top_layer_elements() const { return m_top_layer_elements; }
-    bool top_layer_pending_removals_contains(GC::Ref<Element> element) const { return m_top_layer_pending_removals.contains(element); }
+    bool has_top_layer_elements() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS; }
 
-    // AD-HOC: These lists are managed dynamically instead of being generated as needed.
-    // Spec issue: https://github.com/whatwg/html/issues/11007
-    Vector<GC::Ref<HTML::HTMLElement>>& showing_auto_popover_list() { return m_showing_auto_popover_list; }
-    Vector<GC::Ref<HTML::HTMLElement>>& showing_hint_popover_list() { return m_showing_hint_popover_list; }
-    Vector<GC::Ref<HTML::HTMLElement>> const& showing_auto_popover_list() const { return m_showing_auto_popover_list; }
-    Vector<GC::Ref<HTML::HTMLElement>> const& showing_hint_popover_list() const { return m_showing_hint_popover_list; }
-
-    GC::Ptr<HTML::HTMLElement> topmost_auto_or_hint_popover();
-
-    void set_popover_pointerdown_target(GC::Ptr<HTML::HTMLElement> target) { m_popover_pointerdown_target = target; }
-    GC::Ptr<HTML::HTMLElement> popover_pointerdown_target() { return m_popover_pointerdown_target; }
-
-    Vector<GC::Ref<HTML::HTMLDialogElement>>& open_dialogs_list() { return m_open_dialogs_list; }
-
-    void set_dialog_pointerdown_target(GC::Ptr<HTML::HTMLDialogElement> target) { m_dialog_pointerdown_target = target; }
-    GC::Ptr<HTML::HTMLDialogElement> dialog_pointerdown_target() { return m_dialog_pointerdown_target; }
+    // Notes that the element joined or left the top layer, for the layout tree update to plan its box again.
+    void append_pending_top_layer_membership_change(Element& element) { m_elements_with_pending_top_layer_membership_change.append(element); }
 
     size_t transition_generation() const { return m_transition_generation; }
     void begin_style_stabilization_epoch();
@@ -1846,9 +1823,10 @@ public:
     void add_render_blocking_element(GC::Ref<Element>);
     void remove_render_blocking_element(GC::Ref<Element>);
 
+    // NB: libweb_rust keeps the fullscreen state of documents and elements, see Rust/src/dom/fullscreen.rs.
     // https://fullscreen.spec.whatwg.org/#run-the-fullscreen-steps
     void run_fullscreen_steps();
-    void append_pending_fullscreen_change(PendingFullscreenEvent::Type type, GC::Ref<Element> element, Fullscreen::RequestType request_type);
+    void append_pending_fullscreen_change(RustFFI::PendingFullscreenEventType type, GC::Ref<Element> element, Fullscreen::RequestType request_type);
 
     void fullscreen_element_within_doc(GC::Ref<Element> element, Fullscreen::RequestType request_type);
     GC::Ptr<Element> fullscreen_element() const;
@@ -1902,7 +1880,7 @@ public:
     QuerySelectorResultCache& query_selector_result_cache();
 
     // Whether the aria-labelledby or aria-describedby of an element in the tree of root references id.
-    bool tree_references_id_from_aria(Node const& root, Utf16FlyString const& id) const;
+    bool tree_references_element_from_aria(Node const& root, Element const&) const;
 
     GC::Ptr<HTML::CustomElementRegistry> custom_element_registry() const;
     void set_custom_element_registry(GC::Ptr<HTML::CustomElementRegistry>);
@@ -2275,6 +2253,7 @@ private:
     // NB: Declared beside the flags above, so that they pack without padding.
     bool m_suppresses_attribute_style_invalidation { false };
     GC::WeakHashSet<Element> m_elements_with_dirty_style_attributes;
+    GC::WeakHashSet<SVG::SVGElement> m_elements_with_dirty_svg_presentation_attribute_style;
     // Elements whose style attribute a style update left out of sync with their inline style, as nothing of the style
     // engine read it then.
     GC::WeakHashSet<Element> m_elements_with_unreported_style_attributes;
@@ -2476,8 +2455,6 @@ private:
     Optional<MonotonicTime> m_compositor_animation_wakeup_deadline;
     RefPtr<Core::Timer> m_compositor_animation_observation_timer;
     bool m_force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing { false };
-    Vector<Compositing::RustFFI::NodeSlotId> m_layout_nodes_with_forced_compositor_effects_layer;
-    Vector<Compositing::RustFFI::NodeSlotId> m_layout_nodes_with_forced_compositor_background_color_frame;
 
     bool m_temporary_document_for_fragment_parsing { false };
 
@@ -2525,8 +2502,6 @@ private:
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scripts-may-run-for-the-newly-created-document
     bool m_ready_to_run_scripts { false };
     GC::Ptr<GC::Function<void()>> m_deferred_parser_start;
-
-    Vector<HTML::FormAssociatedElement*> m_form_associated_elements_with_form_attribute;
 
     GC::Ptr<HTML::RadioButtonGroupRegistry> m_radio_button_group_registry;
 
@@ -2605,21 +2580,7 @@ private:
     u64 m_style_environment_version { 0 };
     u64 m_next_counter_style_environment_identity { 1 };
 
-    // https://drafts.csswg.org/css-position-4/#document-top-layer
-    // Documents have a top layer, an ordered set containing elements from the document.
-    // Elements in the top layer do not lay out normally based on their position in the document;
-    // instead they generate boxes as if they were siblings of the root element.
-    OrderedHashTable<GC::Ref<Element>> m_top_layer_elements;
-    OrderedHashTable<GC::Ref<Element>> m_top_layer_pending_removals;
     Vector<GC::Ref<Element>> m_elements_with_pending_top_layer_membership_change;
-
-    Vector<GC::Ref<HTML::HTMLElement>> m_showing_auto_popover_list;
-    Vector<GC::Ref<HTML::HTMLElement>> m_showing_hint_popover_list;
-
-    GC::Ptr<HTML::HTMLElement> m_popover_pointerdown_target;
-
-    Vector<GC::Ref<HTML::HTMLDialogElement>> m_open_dialogs_list;
-    GC::Ptr<HTML::HTMLDialogElement> m_dialog_pointerdown_target;
 
     // https://dom.spec.whatwg.org/#document-allow-declarative-shadow-roots
     HTML::HTMLParser::AllowDeclarativeShadowRoots m_allow_declarative_shadow_roots { HTML::HTMLParser::AllowDeclarativeShadowRoots::No };
@@ -2719,14 +2680,12 @@ private:
 
     // The ids that aria-labelledby and aria-describedby reference in a tree, validated lazily against the tree's
     // dom_tree_version. Computing accessible names asks this for the parent and the ancestors of every text node.
-    struct IdsReferencedFromAria {
+    struct ElementsReferencedFromAria {
         u64 dom_tree_version { 0 };
         HashTable<Utf16FlyString> ids;
+        HashTable<UniqueNodeID> explicitly_set_elements;
     };
-    mutable GC::WeakHashMap<Node, IdsReferencedFromAria> m_ids_referenced_from_aria;
-
-    // https://fullscreen.spec.whatwg.org/#list-of-pending-fullscreen-events
-    Vector<PendingFullscreenEvent> m_pending_fullscreen_events;
+    mutable GC::WeakHashMap<Node, ElementsReferencedFromAria> m_elements_referenced_from_aria;
 
     // https://w3c.github.io/picture-in-picture/#picture-in-picture-element
     GC::Ptr<Element> m_picture_in_picture_element;

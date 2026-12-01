@@ -18,7 +18,6 @@
 #include <LibWeb/HTML/AutocompleteElement.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLElement.h>
-#include <LibWeb/HTML/PopoverTargetAttributes.h>
 #include <LibWeb/Layout/ImageProvider.h>
 #include <LibWeb/WebIDL/DOMException.h>
 #include <LibWebCommon/HTML/ColorPickerUpdateState.h>
@@ -64,7 +63,6 @@ class WEB_API HTMLInputElement final
     : public HTMLElement
     , public FormAssociatedTextControlElement
     , public Layout::ImageProvider
-    , public PopoverTargetAttributes
     , public AutocompleteElement {
     WEB_WRAPPABLE(HTMLInputElement, HTMLElement);
     AUTOCOMPLETE_ELEMENT(HTMLElement, HTMLInputElement);
@@ -75,14 +73,14 @@ public:
     virtual CSS::ElementBoxKind box_kind() const override;
     virtual void set_being_activated(bool) override;
 
-    enum class TypeAttributeState {
+    enum class TypeAttributeState : u8 {
 #define __ENUMERATE_HTML_INPUT_TYPE_ATTRIBUTE(_, state) state,
         ENUMERATE_HTML_INPUT_TYPE_ATTRIBUTES
 #undef __ENUMERATE_HTML_INPUT_TYPE_ATTRIBUTE
     };
 
     Utf16FlyString type() const;
-    TypeAttributeState type_state() const { return m_type; }
+    TypeAttributeState type_state() const { return static_cast<TypeAttributeState>(class_state()); }
     void set_type(Utf16View);
 
     Utf16String default_value() const { return get_attribute_value(HTML::AttributeNames::value); }
@@ -106,7 +104,7 @@ public:
     void set_user_validity(bool);
 
     void commit_pending_changes();
-    void clear_search_value(Badge<HTMLButtonElement>);
+    void clear_search_value();
     bool has_uncommitted_changes() { return m_has_uncommitted_changes; }
 
     void ensure_user_agent_shadow_tree(Badge<Internals::Internals>) { create_shadow_tree_if_needed(); }
@@ -160,20 +158,18 @@ public:
     GC::Ptr<FileAPI::FileList> files();
     void set_files(GC::Ptr<FileAPI::FileList>);
 
+    bool should_apply_middle_ellipsis() const;
+
     FileFilter parse_accept_attribute() const;
 
     WebIDL::Long max_length() const;
-    WebIDL::ExceptionOr<void> set_max_length(WebIDL::Long);
-
     WebIDL::Long min_length() const;
 
-    virtual bool suffering_from_being_too_long() const override;
-    virtual bool suffering_from_being_too_short() const override;
-    WebIDL::ExceptionOr<void> set_min_length(WebIDL::Long);
+    bool suffering_from_being_too_long() const;
+    bool suffering_from_being_too_short() const;
 
     WebIDL::UnsignedLong size() const;
     Optional<u32> number_input_size_in_characters() const;
-    WebIDL::ExceptionOr<void> set_size(WebIDL::UnsignedLong value);
 
     WebIDL::UnsignedLong height() const;
     void set_height(WebIDL::UnsignedLong value);
@@ -187,18 +183,7 @@ public:
     };
     SelectedCoordinate selected_coordinate() const { return m_selected_coordinate; }
 
-    Optional<double> value_as_date() const;
-    WebIDL::ExceptionOr<void> set_value_as_date(Optional<double>);
-    GC::Ptr<JS::Object> value_as_date_object(JS::Object& relevant_global_object) const;
-    WebIDL::ExceptionOr<void> set_value_as_date_object(GC::Ptr<JS::Object>);
-
     Color value_as_color() const;
-
-    double value_as_number() const;
-    WebIDL::ExceptionOr<void> set_value_as_number(double value);
-
-    WebIDL::ExceptionOr<void> step_up(WebIDL::Long n = 1);
-    WebIDL::ExceptionOr<void> step_down(WebIDL::Long n = 1);
 
     enum class StepDirection : u8 {
         Up,
@@ -209,6 +194,7 @@ public:
         Yes,
     };
     void step_for_user_interaction(StepDirection, CommitChange);
+    bool before_stepping_by_user_interaction(Utf16String const& value_as_string);
 
     WebIDL::ExceptionOr<void> show_picker();
 
@@ -218,26 +204,8 @@ public:
     // https://html.spec.whatwg.org/multipage/semantics-other.html#concept-element-disabled
     virtual bool is_focusable() const override;
 
-    // ^FormAssociatedElement
-    virtual bool is_form_associated_element() const override { return true; }
-
-    // https://html.spec.whatwg.org/multipage/forms.html#category-listed
-    virtual bool is_listed() const override { return true; }
-
-    // https://html.spec.whatwg.org/multipage/forms.html#category-submit
-    virtual bool is_submittable() const override { return true; }
-
-    // https://html.spec.whatwg.org/multipage/forms.html#category-reset
-    virtual bool is_resettable() const override { return true; }
-
-    // https://html.spec.whatwg.org/multipage/forms.html#category-autocapitalize
-    virtual bool is_autocapitalize_and_autocorrect_inheriting() const override { return true; }
-
     // https://html.spec.whatwg.org/multipage/forms.html#concept-button
-    virtual bool is_button() const override;
-
     // https://html.spec.whatwg.org/multipage/forms.html#concept-submit-button
-    virtual bool is_submit_button() const override;
     static bool is_submit_button(TypeAttributeState);
 
     bool is_single_line() const;
@@ -245,17 +213,15 @@ public:
     virtual void reset_algorithm() override;
     virtual void clear_algorithm() override;
 
-    virtual void form_associated_element_was_inserted() override;
-    virtual void form_associated_element_was_removed(DOM::Node*) override;
-    virtual void form_associated_element_was_moved(GC::Ptr<DOM::Node>) override;
-    virtual void form_associated_element_form_owner_changed() override;
-    virtual void form_associated_element_attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
+    virtual void inserted() override;
+    virtual void removed_from(IsSubtreeRoot, DOM::Node* old_ancestor, DOM::Node& old_root) override;
+    virtual void moved_from(IsSubtreeRoot, GC::Ptr<DOM::Node> old_ancestor) override;
+
+    // NB: libweb_rust calls this as the form owner changes, see Rust/src/html/form_owner.rs.
+    void form_owner_changed();
+    virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
 
     virtual WebIDL::ExceptionOr<void> cloned(Node&, bool) const override;
-
-    // ^HTMLElement
-    // https://html.spec.whatwg.org/multipage/forms.html#category-label
-    virtual bool is_labelable() const override { return type_state() != TypeAttributeState::Hidden; }
 
     virtual Optional<ARIA::Role> default_role() const override;
 
@@ -267,10 +233,6 @@ public:
 
     bool has_input_activation_behavior() const;
     bool change_event_applies() const;
-    bool value_as_date_applies() const;
-    bool value_as_number_applies() const;
-    bool step_applies() const;
-    bool step_up_or_down_applies() const;
     bool select_applies() const;
     bool selection_or_range_applies() const;
     bool selection_direction_applies() const;
@@ -304,23 +266,14 @@ public:
     virtual GC::Ptr<DOM::Text> form_associated_element_to_text_node() override { return m_text_node; }
     virtual GC::Ptr<DOM::Element> text_control_scroll_container() override { return m_inner_text_element; }
 
-    // https://html.spec.whatwg.org/multipage/input.html#has-a-periodic-domain/
-    bool has_periodic_domain() const { return type_state() == HTMLInputElement::TypeAttributeState::Time; }
-    // https://html.spec.whatwg.org/multipage/input.html#has-a-reversed-range
-    bool has_reversed_range() const;
-
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#definitions
-    virtual bool suffering_from_being_missing() const override;
-    virtual bool suffering_from_a_type_mismatch() const override;
-    virtual bool suffering_from_a_pattern_mismatch() const override;
-    virtual bool suffering_from_an_underflow() const override;
-    virtual bool suffering_from_an_overflow() const override;
-    virtual bool suffering_from_a_step_mismatch() const override;
-    virtual bool suffering_from_bad_input() const override;
+    bool suffering_from_being_missing() const;
+    bool suffering_from_a_type_mismatch() const;
+    bool suffering_from_a_pattern_mismatch() const;
+    bool suffering_from_bad_input() const;
 
     virtual bool is_mutable() const override;
     virtual bool uses_button_layout() const override;
-    virtual bool is_devolvable_widget() const override;
     bool is_allowed_to_be_readonly() const;
 
 private:
@@ -354,29 +307,13 @@ private:
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void adopted_from(DOM::Document&) override;
 
-    Optional<double> convert_time_string_to_number(Utf16View input) const;
     Optional<double> convert_string_to_number(Utf16View input) const;
     Utf16String convert_number_to_string(double input) const;
 
-    WebIDL::ExceptionOr<Optional<double>> convert_string_to_date(Utf16View input) const;
-    WebIDL::ExceptionOr<Optional<double>> convert_string_to_date(Utf16String const& input) const;
-    Utf16String convert_date_to_string(double input) const;
-
     Optional<double> min() const;
     Optional<double> max() const;
-    double default_step() const;
-    double step_scale_factor() const;
-    Optional<double> allowed_value_step() const;
-    double step_base() const;
-    enum class StepTrigger : u8 {
-        Script,
-        UserInteraction,
-    };
-    enum class StepResult : u8 {
-        NotStepped,
-        Stepped,
-    };
-    WebIDL::ExceptionOr<StepResult> step_up_or_down(bool is_down, WebIDL::Long n, StepTrigger = StepTrigger::Script);
+    bool is_valid_value_string(Utf16String const&) const;
+    void step_for_range_key(bool is_down, i32 n);
 
     static TypeAttributeState parse_type_attribute(Utf16View);
 
@@ -510,7 +447,6 @@ private:
     // https://html.spec.whatwg.org/multipage/input.html#concept-input-type-file-selected
     GC::Ptr<FileAPI::FileList> m_selected_files;
 
-    TypeAttributeState m_type { TypeAttributeState::Text };
     Utf16String m_value;
 
     Utf16String m_last_src_value;
@@ -521,9 +457,6 @@ private:
 
     void signal_a_type_change();
 
-    bool is_number_underflowing(double number) const;
-    bool is_number_overflowing(double number) const;
-    bool is_number_mismatching_step(double number) const;
     bool is_in_same_radio_button_group_as(HTML::HTMLInputElement const&) const;
 };
 

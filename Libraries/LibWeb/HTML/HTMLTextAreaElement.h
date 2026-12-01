@@ -45,36 +45,13 @@ public:
     virtual void did_lose_focus() override;
     virtual void did_receive_focus() override;
 
-    // ^FormAssociatedElement
-    virtual bool is_form_associated_element() const override { return true; }
-
-    // ^FormAssociatedElement
-    // https://html.spec.whatwg.org/multipage/forms.html#category-listed
-    virtual bool is_listed() const override { return true; }
-
-    // https://html.spec.whatwg.org/multipage/forms.html#category-submit
-    virtual bool is_submittable() const override { return true; }
-
-    // https://html.spec.whatwg.org/multipage/forms.html#category-reset
-    virtual bool is_resettable() const override { return true; }
-
-    // https://html.spec.whatwg.org/multipage/forms.html#category-autocapitalize
-    virtual bool is_autocapitalize_and_autocorrect_inheriting() const override { return true; }
-
-    // https://html.spec.whatwg.org/multipage/forms.html#category-label
-    virtual bool is_labelable() const override { return true; }
-
-    // https://html.spec.whatwg.org/multipage/rendering.html#the-textarea-element-2
-    // The textarea element is a devolvable widget [...]
-    virtual bool is_devolvable_widget() const override { return true; }
-
     virtual void reset_algorithm() override;
     virtual void clear_algorithm() override;
 
     virtual WebIDL::ExceptionOr<void> cloned(Node&, bool) const override;
 
-    virtual void form_associated_element_was_inserted() override;
-    virtual void form_associated_element_attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
+    virtual void inserted() override;
+    virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
 
     virtual void children_changed(ChildrenChangedMetadata const&) override;
 
@@ -102,19 +79,13 @@ public:
     u32 text_length() const;
 
     WebIDL::Long max_length() const;
-    WebIDL::ExceptionOr<void> set_max_length(WebIDL::Long);
-
     WebIDL::Long min_length() const;
 
-    virtual bool suffering_from_being_too_long() const override;
-    virtual bool suffering_from_being_too_short() const override;
-    WebIDL::ExceptionOr<void> set_min_length(WebIDL::Long);
+    bool suffering_from_being_too_long() const;
+    bool suffering_from_being_too_short() const;
 
     WebIDL::UnsignedLong cols() const;
-    void set_cols(unsigned);
-
     WebIDL::UnsignedLong rows() const;
-    void set_rows(WebIDL::UnsignedLong);
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectionstart
     WebIDL::UnsignedLong selection_start_binding() const;
@@ -138,7 +109,7 @@ public:
     virtual GC::Ptr<DOM::Element> text_control_scroll_container() override { return this; }
 
     // https://html.spec.whatwg.org/multipage/form-elements.html#the-textarea-element%3Asuffering-from-being-missing
-    virtual bool suffering_from_being_missing() const override;
+    bool suffering_from_being_missing() const;
 
     // https://html.spec.whatwg.org/multipage/form-elements.html#the-textarea-element:concept-fe-mutable
     virtual bool is_mutable() const override;
