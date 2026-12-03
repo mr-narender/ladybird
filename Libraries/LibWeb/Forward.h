@@ -108,10 +108,7 @@ class TimelineView;
 
 namespace Web::ARIA {
 
-class AriaData;
 class ARIAMixin;
-
-enum class StateAndProperties;
 
 }
 
@@ -157,7 +154,6 @@ enum class RequestDuplex : u8;
 enum class RequestMode : u8;
 enum class RequestPriority : u8;
 enum class RequestRedirect : u8;
-enum class ResizeObserverBoxOptions : u8;
 enum class ResponseType : u8;
 enum class ServiceWorkerState : u8;
 enum class ServiceWorkerUpdateViaCache : u8;
@@ -480,12 +476,9 @@ class HTMLCollection;
 class IDLEventListener;
 class LiveNodeList;
 class MutationObserver;
-class MutationRecord;
 class NamedNodeMap;
 class Node;
-class NodeFilter;
 class NodeIdentity;
-class NodeIterator;
 class NodeList;
 class ParentNode;
 class Position;
@@ -501,7 +494,6 @@ class StaticRange;
 class SubtreeInsertionScope;
 class SyntheticPseudoElement;
 class Text;
-class TreeWalker;
 class XMLDocument;
 
 enum class QuirksMode;
@@ -653,7 +645,6 @@ class CanvasHost;
 class CanvasRenderingContext2D;
 class CheckUnloadingCanceledState;
 class ClassicScript;
-class CloseEvent;
 class CustomElementDefinition;
 class CustomElementRegistry;
 class CustomStateSet;
@@ -768,21 +759,15 @@ class MimeTypeArray;
 class ModuleMap;
 class Navigable;
 class NavigableContainer;
-class NavigateEvent;
 class Navigation;
 struct NavigationAPIMethodTracker;
-class NavigationActivation;
-class NavigationDestination;
-class NavigationHistoryEntry;
 class NavigationObserver;
-class NavigationTransition;
 class Navigator;
 class OffscreenCanvas;
 class OffscreenCanvasRenderingContext2D;
 class PluginArray;
 class PreloadEntry;
 struct PreloadKey;
-class RadioButtonGroupRegistry;
 class RadioNodeList;
 class RemoteNavigable;
 class RemoteWindow;
@@ -795,10 +780,7 @@ class SharedWorker;
 class SharedWorkerGlobalScope;
 class Storage;
 class TextTrack;
-class TextTrackCue;
-class TextTrackCueList;
 class TextTrackList;
-class TextTrackObserver;
 class Timer;
 class TimeRanges;
 class UserActivation;
@@ -821,7 +803,6 @@ class WorkletEnvironmentSettingsObject;
 class WorkletGlobalScope;
 class WorkerLocation;
 class WorkerNavigator;
-class XMLSerializer;
 
 using CanvasColorType = Bindings::CanvasColorType;
 using CanvasDirection = Bindings::CanvasDirection;
@@ -844,7 +825,6 @@ struct NavigationParams;
 struct PreparedNavigation;
 struct PaintConfig;
 struct PolicyContainer;
-struct RemoteClientNavigation;
 struct SourceSnapshotParams;
 struct ToggleTaskTracker;
 
@@ -873,7 +853,6 @@ class WebUI;
 namespace Web::IntersectionObserver {
 
 class IntersectionObserver;
-class IntersectionObserverEntry;
 
 }
 
@@ -1004,14 +983,6 @@ class IdleDeadline;
 
 }
 
-namespace Web::ResizeObserver {
-
-class ResizeObserver;
-
-using ObservedBox = Bindings::ResizeObserverBoxOptions;
-
-}
-
 namespace Web::ResourceTiming {
 
 class PerformanceResourceTiming;
@@ -1056,7 +1027,6 @@ class WritableStream;
 
 namespace Web::StorageAPI {
 
-class NavigatorStorage;
 class StorageManager;
 
 }
@@ -1222,19 +1192,6 @@ namespace Web::WebLocks {
 
 class Lock;
 class LockManager;
-class NavigatorLocks;
-
-}
-
-namespace Web::WebSockets {
-
-class WebSocket;
-
-}
-
-namespace Web::WebVTT {
-
-class VTTCue;
 
 }
 
@@ -1255,14 +1212,5 @@ class TrustedScript;
 class TrustedScriptURL;
 class TrustedTypePolicy;
 class TrustedTypePolicyFactory;
-
-}
-
-namespace Web::XPath {
-
-class XPathEvaluator;
-class XPathExpression;
-class XPathNSResolver;
-class XPathResult;
 
 }

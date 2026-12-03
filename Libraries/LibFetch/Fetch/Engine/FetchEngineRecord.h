@@ -25,11 +25,11 @@
 #include <LibFetch/Fetch/Engine/EngineEventSink.h>
 #include <LibFetch/Fetch/Engine/FetchBodyDeliveryGate.h>
 #include <LibFetch/Fetch/Engine/FetchByteChannel.h>
-#include <LibFetch/Fetch/Engine/Ids.h>
-#include <LibFetch/Fetch/Engine/NetworkActivity.h>
 #include <LibFetch/Fetch/Engine/NetworkActivityObservers.h>
 #include <LibFetch/Fetch/Engine/NetworkLoader.h>
 #include <LibFetch/Fetch/Engine/NetworkTransportHandle.h>
+#include <LibWebCommon/Fetch/Engine/Ids.h>
+#include <LibWebCommon/Fetch/Engine/NetworkActivity.h>
 
 namespace Web::Fetch::Infrastructure {
 
@@ -61,10 +61,10 @@ public:
     [[nodiscard]] EngineEventSink& event_sink() { return *m_event_sink; }
 
     // Reports what happened to one of the fetch's RequestServer requests to the agent that started the fetch.
-    void report_network_activity(RequestId request_id, Event::TransportActivity::Activity activity)
+    void report_network_activity(RequestId request_id, TransportId transport_id, Event::TransportActivity::Activity activity)
     {
         ASSERT(is_on_owner_thread());
-        m_event_sink->handle_event(Event::TransportActivity { .request_id = request_id, .activity = move(activity) });
+        m_event_sink->handle_event(Event::TransportActivity { .request_id = request_id, .transport_id = transport_id, .activity = move(activity) });
     }
 
     void report_network_activity(Event::FetchNetworkActivity activity)

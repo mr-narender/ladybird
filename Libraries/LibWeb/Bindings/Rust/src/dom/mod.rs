@@ -32,7 +32,13 @@ pub(crate) mod event;
 #[cfg(not(test))]
 pub(crate) mod event_target;
 #[cfg(not(test))]
+pub(crate) mod mutation_observer;
+#[cfg(not(test))]
+pub(crate) mod mutation_record;
+#[cfg(not(test))]
 pub(crate) mod node;
+#[cfg(not(test))]
+pub(crate) mod node_iterator;
 #[cfg(not(test))]
 pub(crate) mod processing_instruction;
 #[cfg(not(test))]
@@ -41,3 +47,5 @@ pub(crate) mod range;
 pub(crate) mod shadow_root;
 #[cfg(not(test))]
 pub(crate) mod text;
+#[cfg(not(test))]
+pub(crate) mod tree_walker;

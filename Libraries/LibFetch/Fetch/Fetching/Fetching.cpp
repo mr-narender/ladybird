@@ -1111,16 +1111,6 @@ NonnullRefPtr<PendingResponse> scheme_fetch(Infrastructure::FetchParams const& f
         if (!browser_initiated_navigation && !origin_is_allowed())
             return error;
 
-        // NB: A navigation's population steps run in the process with its source document, which can host web content.
-        //     That process does not read the file a navigation names: the UI process reads it, and hands it to the
-        //     process creating the document, with the response's headers. A navigation's request has the reserved
-        //     client its document is to have; an object element's own fetch, also in "navigate" mode, has none.
-        if (request->current_url().scheme() == "file"sv && request->mode() == Infrastructure::Request::Mode::Navigate && request->reserved_client_snapshot()) {
-            auto response = Infrastructure::Response::create();
-            response->set_status_message("OK"sv);
-            return PendingResponse::create(fetch_params, response);
-        }
-
         // Allow file:// pages to load subresources (scripts, styles, fonts, etc.) from other file:// URLs,
         // but block the fetch() API and other requests without a destination from reading arbitrary files.
         // Requests made via fetch() have an empty destination, so we use that to distinguish between
@@ -2306,7 +2296,7 @@ NonnullRefPtr<PendingResponse> nonstandard_resource_loader_file_or_http_network_
                 .headers = response_headers.headers(),
                 .cache_state = cache_state,
             };
-            engine_record->report_network_activity(network_transport->request_id(), move(headers));
+            engine_record->report_network_activity(network_transport->request_id(), network_transport->id(), move(headers));
         }
 
         if (pending_response->is_resolved()) {
@@ -2391,7 +2381,7 @@ NonnullRefPtr<PendingResponse> nonstandard_resource_loader_file_or_http_network_
             auto const* file_backed_slice = data.file_backed_slice();
             auto bytes = file_backed_slice ? file_backed_slice->slice : MUST(Core::ImmutableBytes::copy(data.bytes()));
             Engine::Event::TransportActivity::ResponseBodyBytes body_bytes { move(bytes) };
-            engine_record->report_network_activity(network_transport->request_id(), move(body_bytes));
+            engine_record->report_network_activity(network_transport->request_id(), network_transport->id(), move(body_bytes));
         }
 
         if (!whole_body_transport->is_attached()) {
@@ -2447,7 +2437,7 @@ NonnullRefPtr<PendingResponse> nonstandard_resource_loader_file_or_http_network_
                 .timing_info = timing_info,
                 .network_error = network_request_end->network_error,
             };
-            engine_record->report_network_activity(network_request_end->request_id, move(finished));
+            engine_record->report_network_activity(network_request_end->request_id, network_request_end->transport_id, move(finished));
         }
 
         if (!success || !whole_body_transport->is_attached()) {
@@ -2473,7 +2463,7 @@ NonnullRefPtr<PendingResponse> nonstandard_resource_loader_file_or_http_network_
         : Requests::RequestClient::TransferLease::No;
     auto network_transport = network_loader.load(load_request, move(on_headers_received), move(on_data_received), move(on_cached_body_available), move(on_complete), transfer_lease);
     if (network_transport) {
-        engine_record->report_network_activity(network_transport->request_id(), network_request_started(load_request, *request));
+        engine_record->report_network_activity(network_transport->request_id(), network_transport->id(), network_request_started(load_request, *request));
         body_pump->delivery_gate()->attach_transport(*network_transport);
         engine_record->add_network_transport(*network_transport, *body_pump->delivery_gate());
         network_transport->set_on_teardown([body_pump, load](Requests::Request::TeardownReason reason) {

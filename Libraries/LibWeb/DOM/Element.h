@@ -801,13 +801,17 @@ public:
 
     bool check_visibility(CheckVisibilityOptions const&);
 
-    void register_intersection_observer(Badge<IntersectionObserver::IntersectionObserver>, GC::Ref<IntersectionObserver::IntersectionObserver>);
-    void unregister_intersection_observer(Badge<IntersectionObserver::IntersectionObserver>, GC::Ref<IntersectionObserver::IntersectionObserver>);
     // Whether an intersection observer of any document observes the element.
     bool is_intersection_observation_target() const;
 
-    void register_resize_observer(Badge<ResizeObserver::ResizeObserver>, GC::Ref<ResizeObserver::ResizeObserver>);
-    void unregister_resize_observer(Badge<ResizeObserver::ResizeObserver>, GC::Ref<ResizeObserver::ResizeObserver>);
+    // The intersection observers that observe the element, a cell of the Rust implementation of IntersectionObserver,
+    // or null.
+    GC::Ptr<GC::ForeignCell> intersection_observer_registrations() const;
+    void set_intersection_observer_registrations(GC::Ref<GC::ForeignCell>);
+
+    // The resize observers that observe the element, a cell of the Rust implementation of ResizeObserver, or null.
+    GC::Ptr<GC::ForeignCell> resize_observer_registrations() const;
+    void set_resize_observer_registrations(GC::Ref<GC::ForeignCell>);
 
     CSSPixelPoint scroll_offset(Optional<CSS::PseudoElement> type) const;
     void store_scroll_offset(Badge<HTML::LocalNavigable>, Optional<CSS::PseudoElement> type, CSSPixelPoint offset);
@@ -833,7 +837,6 @@ public:
     };
     Directionality directionality() const;
     Optional<Directionality> directionality_unless_from_parent() const;
-    bool is_auto_directionality_form_associated_element() const;
 
     Optional<Utf16FlyString> const& id() const { return m_element_core.id; }
     Optional<Utf16FlyString> name() const;
@@ -1024,10 +1027,6 @@ private:
     void replace_installed_style(Layout::BegunRead const&, CSS::InstalledStyle);
 
     void enqueue_an_element_on_the_appropriate_element_queue();
-
-    Optional<Directionality> auto_directionality() const;
-    Optional<Directionality> contained_text_auto_directionality(bool can_exclude_root) const;
-    Directionality parent_directionality() const;
 
     // The state that names the element, whose layout libweb_rust defines (see Rust/src/dom/element_core.rs), which reads
     // it in place.

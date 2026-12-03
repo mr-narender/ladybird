@@ -76,6 +76,7 @@ unsafe extern "C" {
         event: *mut c_void,
     ) -> bool;
     fn web_bindings_event_canceled(event: *mut c_void) -> bool;
+    fn web_bindings_event_set_canceled(event: *mut c_void);
     fn web_bindings_event_dispatched(event: *mut c_void) -> bool;
     fn web_bindings_event_type(event: *mut c_void) -> usize;
     fn web_bindings_event_is_trusted(event: *mut c_void) -> bool;
@@ -234,6 +235,16 @@ impl CppEvent {
         Self(CppCell::from_lent(event))
     }
 
+    /// An Event of LibWeb's C++ code, which this keeps alive.
+    ///
+    /// # Safety
+    ///
+    /// `event` must be a live Event.
+    pub(crate) unsafe fn from_raw(event: *mut c_void) -> Self {
+        // SAFETY: The caller passes a live Event.
+        Self(unsafe { CppCell::from_raw(event) })
+    }
+
     pub(crate) fn create(realm: Gc<Realm>, r#type: &str, bubbles: bool, cancelable: bool, composed: bool) -> Self {
         // SAFETY: The realm is live, the type is lent for the call, and LibWeb returns a live event.
         Self(unsafe {
@@ -329,6 +340,12 @@ impl CppEvent {
     pub(crate) fn canceled(&self) -> bool {
         // SAFETY: The event is live.
         unsafe { web_bindings_event_canceled(self.as_ptr()) }
+    }
+
+    /// Sets the canceled flag, https://dom.spec.whatwg.org/#canceled-flag
+    pub(crate) fn set_canceled(&self) {
+        // SAFETY: The event is live.
+        unsafe { web_bindings_event_set_canceled(self.as_ptr()) };
     }
 
     /// https://dom.spec.whatwg.org/#dispatch-flag

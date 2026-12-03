@@ -461,7 +461,10 @@ void {initialize_constructor}(JSVM*, void* realm, JSObject* constructor);
             )
     if interface.constructors:
         out.write(f"JSCompletion {construct}(JSVM*, JSObject* constructor, JSObject* new_target);\n")
-    if has_cpp_ancestor:
+    # NB: The hooks of a legacy platform object with indexed properties keep the C++ object that a wrapper owns as its
+    #     wrappable alive, so an interface that inherits from one implemented in C++ can have its own indexed
+    #     properties, which the wrappers of the branch below read.
+    if has_cpp_ancestor and not (supports_indexed_properties and indexed_interface is interface):
         if supports_indexed_properties or named_properties is not None:
             raise UnsupportedByRustBindings(
                 f"{interface.path}: {interface.name} supports indexed or named properties and inherits from an "
@@ -498,6 +501,11 @@ constexpr JSHostClass {wrapper_host_class_symbol(interface)} = JS::make_host_cla
 """
             )
     elif named_properties is not None:
+        if has_cpp_ancestor:
+            raise UnsupportedByRustBindings(
+                f"{interface.path}: {interface.name} supports named properties and inherits from an interface "
+                "implemented in C++, which the Rust bindings do not handle yet"
+            )
         write_cpp_named_properties(out, includes, interface, parent_host_class, named_properties, indexed_interface)
     elif not supports_indexed_properties:
         out.write(
@@ -512,6 +520,11 @@ constexpr JSHostClass {wrapper_host_class_symbol(interface)} = JS::make_host_cla
 """
         )
     else:
+        if has_cpp_ancestor and has_indexed_property_setter:
+            raise UnsupportedByRustBindings(
+                f"{interface.path}: {interface.name} has an indexed property setter and inherits from an interface "
+                "implemented in C++, which the Rust bindings do not handle yet"
+            )
         includes.add("LibWeb/Bindings/PlatformObject.h")
         legacy_info = f"{wrapper_name(interface)}_legacy_platform_object_info"
         setter_functions = ""
@@ -1226,8 +1239,9 @@ RUST_BINDINGS_IMPORTS = """    #![allow(unused_imports)]
         sequence_from_js, sequence_to_js, to_array_buffer_view, to_boolean, to_buffer_source, to_byte_string, to_cpp_interface,
         to_cpp_interface_in_union, to_dom_string,
         to_dom_string_treating_null_as_empty, to_double, to_float, to_long, to_long_enforcing_range, to_long_long,
-        to_long_long_clamping, to_long_long_enforcing_range, to_object, to_promise, to_shared_array_buffer, to_short, to_typed_array,
+        to_long_long_clamping, to_long_long_enforcing_range, to_object, to_octet, to_promise, to_shared_array_buffer, to_short, to_typed_array,
         to_unrestricted_double, to_unrestricted_float, to_unsigned_long, to_unsigned_long_clamping, to_unsigned_short,
+        to_unsigned_short_clamping,
         to_unsigned_long_enforcing_range,
         to_unsigned_long_long, to_unsigned_long_long_enforcing_range, to_usv_string, to_window_proxy,
         window_proxy_from_object, window_proxy_to_js,
@@ -1238,7 +1252,7 @@ RUST_BINDINGS_IMPORTS = """    #![allow(unused_imports)]
         define_indexed_properties_iterator,
         define_interface_object_properties, define_operation, define_to_string_tag, define_unimplemented_property,
         define_value_iterator_properties, entry_point_arguments, implementation_if, implementation_of,
-        SecurityCheckType, prototype_from_new_target, realm_exposes_experimental_member, realm_is_secure_context,
+        navigator_compatibility_mode_is, NavigatorCompatibilityMode, SecurityCheckType, prototype_from_new_target, realm_exposes_experimental_member, realm_is_secure_context,
         realm_is_window, set_dictionary_member, set_interface_prototype_object_prototype, this_cpp_object, this_object,
         to_interface,
     };
@@ -2755,8 +2769,9 @@ pub(crate) mod definitions {
         sequence_to_js, throw_no_union_types_matched, to_array_buffer_view, to_boolean, to_buffer_source,
         to_byte_string, to_cpp_interface, to_cpp_interface_in_union,
         to_dom_string, to_dom_string_treating_null_as_empty, to_double, to_enumeration_value, to_float, to_long,
-        to_long_enforcing_range, to_long_long, to_long_long_enforcing_range, to_object, to_shared_array_buffer, to_short, to_typed_array,
+        to_long_enforcing_range, to_long_long, to_long_long_enforcing_range, to_object, to_octet, to_shared_array_buffer, to_short, to_typed_array,
         to_unrestricted_double, to_unrestricted_float, to_unsigned_long, to_unsigned_long_clamping, to_unsigned_short,
+        to_unsigned_short_clamping,
         to_unsigned_long_enforcing_range,
         to_unsigned_long_long, to_unsigned_long_long_enforcing_range, to_usv_string, to_window_proxy,
         window_proxy_from_object, window_proxy_to_js,
@@ -3121,6 +3136,11 @@ def check_rust_members_of_interface(interface: Interface, context: GenerationCon
         if "ImplementedIn" in member.extended_attributes:
             fail(member.name, "the Rust bindings implement no static member of an interface implemented in C++ yet")
     has_default_to_json = any(operation_is_default_to_json(operation) for operation in interface.regular_operations)
+    mixin_member_names = {
+        member.name
+        for mixin in context.mixins.values()
+        for member in mixin.regular_attributes + mixin.regular_operations
+    }
     rust_operation_names = set()
     for member in interface.regular_attributes + interface.regular_operations:
         implemented_in = member.extended_attributes.get("ImplementedIn")
@@ -3132,6 +3152,9 @@ def check_rust_members_of_interface(interface: Interface, context: GenerationCon
         if implemented_in != "Rust":
             fail(member.name, "the only value is Rust")
         if is_implemented_in_rust(interface):
+            # NB: A member of a mixin is [ImplementedIn=Rust] for the C++ interfaces that include the mixin.
+            if member.name in mixin_member_names:
+                continue
             fail(member.name, "the interface is implemented in Rust as a whole")
         if interface.is_namespace or "Global" in interface.extended_attributes:
             fail(member.name, "the interface is a namespace or a global interface")

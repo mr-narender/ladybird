@@ -45,8 +45,6 @@
 #include <LibMediaClient/Client.h>
 #include <LibMediaCodecs/CodedFrame.h>
 #include <LibURL/Parser.h>
-#include <LibWeb/ARIA/AriaData.h>
-#include <LibWeb/ARIA/StateAndProperties.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/Bindings/Internals.h>
 #include <LibWeb/Bindings/Intrinsics.h>
@@ -1495,7 +1493,11 @@ void Internals::simulate_drop(double x, double y)
 
 void Internals::clear_storage_for_testing(Utf16String const& type)
 {
-    auto storage_endpoint = type == "session"_utf16 ? StorageAPI::StorageEndpointType::SessionStorage : StorageAPI::StorageEndpointType::LocalStorage;
+    auto storage_endpoint = StorageAPI::StorageEndpointType::LocalStorage;
+    if (type == "session"_utf16)
+        storage_endpoint = StorageAPI::StorageEndpointType::SessionStorage;
+    else if (type == "media-device-id"_utf16)
+        storage_endpoint = StorageAPI::StorageEndpointType::MediaDeviceIdSalt;
     page().client().page_did_request_clear_storage_for_testing(storage_endpoint, window().associated_document().relevant_settings_object());
 }
 
@@ -1571,6 +1573,7 @@ bool Internals::set_disk_cache_enabled_for_navigations(bool enabled)
 {
     auto was_enabled = Web::Fetch::Fetching::disk_cache_enabled_for_navigations_for_testing();
     Web::Fetch::Fetching::set_disk_cache_enabled_for_navigations_for_testing(enabled);
+    page().client().page_did_set_disk_cache_enabled_for_navigations_for_testing(enabled);
     return was_enabled;
 }
 
@@ -1652,6 +1655,8 @@ WebIDL::ExceptionOr<void> Internals::set_site_compatibility_data(Utf16String con
         return window().principal_realm().vm().throw_completion<JS::InternalError>(Utf16String::formatted("Could not set site compatibility data: {}", data.error()));
 
     Web::set_site_compatibility_data(data.release_value());
+    page().client().page_did_set_site_compatibility_data_for_testing(json.value());
+    page().invalidate_user_style();
     return {};
 }
 
@@ -1981,8 +1986,13 @@ Utf16String Internals::get_computed_label(DOM::Element& element)
 
 Utf16String Internals::get_computed_aria_level(DOM::Element& element)
 {
-    auto aria_data = MUST(ARIA::AriaData::build_data(element));
-    return MUST(ARIA::state_or_property_to_string_value(ARIA::StateAndProperties::AriaLevel, *aria_data));
+    // NB: This is how the aria-level state serializes: its integer value, or the empty string when it has none.
+    auto aria_level = element.aria_level_or_default_semantics();
+    if (!aria_level.has_value())
+        return {};
+    if (auto level = aria_level->to_number<i32>(); level.has_value())
+        return Utf16String::number(*level);
+    return {};
 }
 
 void Internals::set_accessibility_focus_target(DOM::Element& element)

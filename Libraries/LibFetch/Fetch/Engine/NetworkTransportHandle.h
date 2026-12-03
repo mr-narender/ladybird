@@ -11,8 +11,8 @@
 #include <AK/ThreadSafeWeakable.h>
 #include <LibFetch/Export.h>
 #include <LibFetch/Fetch/Engine/FetchBodyDeliveryGate.h>
-#include <LibFetch/Fetch/Engine/Ids.h>
 #include <LibRequests/Request.h>
+#include <LibWebCommon/Fetch/Engine/Ids.h>
 
 namespace Web::Fetch::Engine {
 
@@ -26,6 +26,7 @@ public:
     virtual ~NetworkTransportHandle() override;
 
     [[nodiscard]] RequestId request_id() const { return RequestId { m_request->id() }; }
+    [[nodiscard]] NonnullRefPtr<Requests::Request> const& request() const { return m_request; }
     [[nodiscard]] TransportId id() const { return m_id; }
 
     // The key another client adopts the request by, while this process holds its lease.

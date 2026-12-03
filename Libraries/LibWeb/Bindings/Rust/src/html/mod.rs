@@ -7,14 +7,18 @@
 //! The 2D canvas contexts, with the attributes and operations of each of their mixins in the module of its IDL file,
 //! the objects that they draw with, the images that they and WebGL read and write the pixels of, and the operations of
 //! a path that Path2D and the contexts share. The state that the contexts share is in crate::canvas_2d. The message
-//! ports and channels of web messaging, the broadcast channels, server-sent events, Web Storage and the cues of text
-//! tracks are here as well.
+//! ports and channels of web messaging, the broadcast channels, server-sent events, Web Storage and the text, audio
+//! and video tracks of media elements are here as well.
 
 pub(crate) mod canvas_path;
 pub(crate) mod color_stops;
 pub(crate) mod predefined_color_space;
 
 // What follows runs on the JS runtime, which the tests of the crate do not link.
+#[cfg(not(test))]
+pub(crate) mod audio_track;
+#[cfg(not(test))]
+pub(crate) mod audio_track_list;
 #[cfg(not(test))]
 pub(crate) mod bar_prop;
 #[cfg(not(test))]
@@ -60,6 +64,8 @@ pub(crate) mod canvas_text_drawing_styles;
 #[cfg(not(test))]
 pub(crate) mod canvas_transform;
 #[cfg(not(test))]
+pub(crate) mod close_event;
+#[cfg(not(test))]
 pub(crate) mod close_watcher;
 #[cfg(not(test))]
 pub(crate) mod command_event;
@@ -84,6 +90,8 @@ pub(crate) mod event_source;
 #[cfg(not(test))]
 pub(crate) mod exports;
 #[cfg(not(test))]
+pub(crate) mod external;
+#[cfg(not(test))]
 pub(crate) mod form_associated_element;
 #[cfg(not(test))]
 pub(crate) mod form_data_event;
@@ -93,6 +101,8 @@ pub(crate) mod form_submission;
 pub(crate) mod global_event_handlers;
 #[cfg(not(test))]
 pub(crate) mod hash_change_event;
+#[cfg(not(test))]
+pub(crate) mod history;
 #[cfg(not(test))]
 pub(crate) mod html_anchor_element;
 #[cfg(not(test))]
@@ -160,6 +170,8 @@ pub(crate) mod image_data;
 #[cfg(not(test))]
 pub(crate) mod media_error;
 #[cfg(not(test))]
+pub(crate) mod media_track;
+#[cfg(not(test))]
 pub(crate) mod message_channel;
 #[cfg(not(test))]
 pub(crate) mod message_event;
@@ -172,11 +184,27 @@ pub(crate) mod mime_type_array;
 #[cfg(not(test))]
 pub(crate) mod navigable;
 #[cfg(not(test))]
+pub(crate) mod navigate_event;
+#[cfg(not(test))]
+pub(crate) mod navigation;
+#[cfg(not(test))]
+pub(crate) mod navigation_activation;
+#[cfg(not(test))]
 pub(crate) mod navigation_current_entry_change_event;
+#[cfg(not(test))]
+pub(crate) mod navigation_destination;
+#[cfg(not(test))]
+pub(crate) mod navigation_history_entry;
+#[cfg(not(test))]
+pub(crate) mod navigation_precommit_controller;
+#[cfg(not(test))]
+pub(crate) mod navigation_transition;
 #[cfg(not(test))]
 pub(crate) mod navigation_type;
 #[cfg(not(test))]
 pub(crate) mod navigator;
+#[cfg(not(test))]
+pub(crate) mod navigator_mixins;
 #[cfg(not(test))]
 pub(crate) mod numbers;
 #[cfg(not(test))]
@@ -206,6 +234,8 @@ pub(crate) mod sanitizer;
 #[cfg(not(test))]
 pub(crate) mod sanitizer_configuration;
 #[cfg(not(test))]
+pub(crate) mod session_history_entry;
+#[cfg(not(test))]
 pub(crate) mod storage;
 #[cfg(not(test))]
 pub(crate) mod storage_event;
@@ -214,17 +244,33 @@ pub(crate) mod structured_serialize;
 #[cfg(not(test))]
 pub(crate) mod submit_event;
 #[cfg(not(test))]
+pub(crate) mod text_control;
+#[cfg(not(test))]
 pub(crate) mod text_metrics;
 #[cfg(not(test))]
+pub(crate) mod text_track;
+#[cfg(not(test))]
 pub(crate) mod text_track_cue;
+#[cfg(not(test))]
+pub(crate) mod text_track_cue_list;
+#[cfg(not(test))]
+pub(crate) mod text_track_list;
+#[cfg(not(test))]
+pub(crate) mod time_ranges;
 #[cfg(not(test))]
 pub(crate) mod toggle_event;
 #[cfg(not(test))]
 pub(crate) mod track_event;
 #[cfg(not(test))]
+pub(crate) mod user_activation;
+#[cfg(not(test))]
 pub(crate) mod validity_state;
 #[cfg(not(test))]
 pub(crate) mod video_playback_quality;
+#[cfg(not(test))]
+pub(crate) mod video_track;
+#[cfg(not(test))]
+pub(crate) mod video_track_list;
 #[cfg(not(test))]
 pub(crate) mod visibility_state;
 #[cfg(not(test))]
@@ -233,3 +279,9 @@ pub(crate) mod visibility_state_entry;
 pub(crate) mod window;
 #[cfg(not(test))]
 pub(crate) mod window_or_worker_global_scope;
+#[cfg(not(test))]
+pub(crate) mod worker_location;
+#[cfg(not(test))]
+pub(crate) mod worker_navigator;
+#[cfg(not(test))]
+pub(crate) mod xml_serializer;

@@ -5,11 +5,9 @@ set(SOURCES
     Animations/AnimationEffect.cpp
     Animations/NamedTimelines.cpp
     Animations/RecordHandles.cpp
-    ARIA/AriaData.cpp
     ARIA/ARIAMixin.cpp
     ARIA/AttributeNames.cpp
     ARIA/Roles.cpp
-    ARIA/StateAndProperties.cpp
     Bindings/AudioConstructor.cpp
     Bindings/HostDefined.cpp
     Bindings/ImageConstructor.cpp
@@ -186,14 +184,11 @@ set(SOURCES
     DOM/IDLEventListener.cpp
     DOM/LiveNodeList.cpp
     DOM/MutationObserver.cpp
-    DOM/MutationRecord.cpp
     DOM/MutationType.cpp
     DOM/NamedNodeMap.cpp
     DOM/Node.cpp
     DOM/NodeClassSteps.cpp
-    DOM/NodeFilter.cpp
     DOM/NodeIdentity.cpp
-    DOM/NodeIterator.cpp
     DOM/NodeList.cpp
     DOM/NodeObjects.cpp
     DOM/ParentNode.cpp
@@ -211,7 +206,6 @@ set(SOURCES
     DOM/SubtreeInsertionScope.cpp
     DOM/StyleElementBase.cpp
     DOM/Text.cpp
-    DOM/TreeWalker.cpp
     DOM/Utils.cpp
     DOM/XMLDocument.cpp
     DOMURL/DOMURL.cpp
@@ -285,14 +279,11 @@ set(SOURCES
     Geometry/DOMRect.cpp
     Geometry/DOMRectList.cpp
     Geometry/DOMRectReadOnly.cpp
-    GPC/GlobalPrivacyControl.cpp
     HighResolutionTime/TimeOrigin.cpp
     HTML/AbstractWorker.cpp
     HTML/BitmapDecodedImageData.cpp
     HTML/AnimationFrameCallbackDriver.cpp
     HTML/AttributeNames.cpp
-    HTML/AudioTrack.cpp
-    HTML/AudioTrackList.cpp
     HTML/AutocompleteElement.cpp
     HTML/AutoplaySettings.cpp
     HTML/BarProp.cpp
@@ -306,7 +297,6 @@ set(SOURCES
     HTML/Canvas/SerializeBitmap.cpp
     HTML/CanvasRenderingContext2D.cpp
     HTML/CheckUnloadingCanceledState.cpp
-    HTML/CloseEvent.cpp
     HTML/CommandEvent.cpp
     HTML/CORSSettingAttribute.cpp
     HTML/CrossOrigin/AbstractOperations.cpp
@@ -368,7 +358,6 @@ set(SOURCES
     HTML/HTMLOrSVGScriptElement.cpp
     HTML/HTMLScriptElement.cpp
     HTML/HTMLSelectElement.cpp
-    HTML/HTMLSourceElement.cpp
     HTML/HTMLStyleElement.cpp
     HTML/HTMLTextAreaElement.cpp
     HTML/HTMLTrackElement.cpp
@@ -390,23 +379,13 @@ set(SOURCES
     HTML/Navigable.cpp
     HTML/NavigableContainer.cpp
     HTML/NavigateParams.cpp
-    HTML/NavigateEvent.cpp
     HTML/Navigation.cpp
-    HTML/NavigationActivation.cpp
-    HTML/NavigationCurrentEntryChangeEvent.cpp
-    HTML/NavigationDestination.cpp
-    HTML/NavigationHistoryEntry.cpp
     HTML/NavigationSourceSnapshot.cpp
     HTML/NavigationObserver.cpp
     HTML/NavigationParams.cpp
     HTML/NavigationParamsDescriptor.cpp
-    HTML/NavigationPrecommitController.cpp
-    HTML/NavigationTransition.cpp
     HTML/Navigator.cpp
     HTML/NavigatorBeacon.cpp
-    HTML/NavigatorConcurrentHardware.cpp
-    HTML/NavigatorDeviceMemory.cpp
-    HTML/NavigatorID.cpp
     HTML/Numbers.cpp
     HTML/OffscreenCanvas.cpp
     HTML/OffscreenCanvasRenderingContext2D.cpp
@@ -425,7 +404,6 @@ set(SOURCES
     HTML/PotentialCORSRequest.cpp
     HTML/PreloadEntry.cpp
     HTML/PromiseRejectionEvent.cpp
-    HTML/RadioButtonGroupRegistry.cpp
     HTML/RadioNodeList.cpp
     HTML/RemoteNavigable.cpp
     HTML/RemoteWindow.cpp
@@ -460,7 +438,6 @@ set(SOURCES
     HTML/AnimatedDecodedImageData.cpp
     HTML/SharedWorker.cpp
     HTML/SharedWorkerGlobalScope.cpp
-    HTML/SourceSet.cpp
     HTML/SourceSnapshotParams.cpp
     HTML/TargetSnapshotParams.cpp
     HTML/Storage.cpp
@@ -474,10 +451,7 @@ set(SOURCES
     HTML/TextDirective.cpp
     HTML/TextDirectiveGenerator.cpp
     HTML/TextTrack.cpp
-    HTML/TextTrackCue.cpp
-    HTML/TextTrackCueList.cpp
     HTML/TextTrackList.cpp
-    HTML/TextTrackObserver.cpp
     HTML/Timer.cpp
     HTML/TimeRanges.cpp
     HTML/ToggleEvent.cpp
@@ -488,8 +462,6 @@ set(SOURCES
     HTML/UniversalGlobalScope.cpp
     HTML/ValidityState.cpp
     HTML/VideoPlaybackQuality.cpp
-    HTML/VideoTrack.cpp
-    HTML/VideoTrackList.cpp
     HTML/VisibilityStateEntry.cpp
     HTML/WebViewHints.cpp
     HTML/Window.cpp
@@ -504,7 +476,6 @@ set(SOURCES
     HTML/WorkerNavigator.cpp
     HTML/Worklet.cpp
     HTML/WorkletGlobalScope.cpp
-    HTML/XMLSerializer.cpp
     IndexedDB/IDBFactory.cpp
     IndexedDB/Inspection.cpp
     IndexedDB/RustIntegration.cpp
@@ -515,7 +486,6 @@ set(SOURCES
     Internals/InternalsBase.cpp
     Internals/WebUI.cpp
     IntersectionObserver/IntersectionObserver.cpp
-    IntersectionObserver/IntersectionObserverEntry.cpp
     LargestContentfulPaint/LargestContentfulPaint.cpp
     Layout/Box.cpp
     Layout/ImageProvider.cpp
@@ -597,10 +567,7 @@ set(SOURCES
     Platform/ThreadPoolWork.cpp
     Platform/Timer.cpp
     RequestIdleCallback/IdleDeadline.cpp
-    ResizeObserver/ResizeObservation.cpp
     ResizeObserver/ResizeObserver.cpp
-    ResizeObserver/ResizeObserverEntry.cpp
-    ResizeObserver/ResizeObserverSize.cpp
     ResourceTiming/PerformanceResourceTiming.cpp
     Selection/Selection.cpp
     Selection/CaretNavigation.cpp
@@ -617,7 +584,6 @@ set(SOURCES
     ServiceWorker/ServiceWorkerRecord.cpp
     ServiceWorker/ServiceWorkerRegistration.cpp
     Speech/SpeechSynthesis.cpp
-    StorageAPI/NavigatorStorage.cpp
     StorageAPI/StorageAreaMirrorClient.cpp
     StorageAPI/StorageKey.cpp
     StorageAPI/StorageManager.cpp
@@ -744,7 +710,6 @@ set(SOURCES
     ViewTransition/ViewTransition.cpp
     WebLocks/AbstractOperations.cpp
     WebLocks/LockManager.cpp
-    WebLocks/NavigatorLocks.cpp
     WebAssembly/WebAssembly.cpp
     WebAuthentication/Ceremony.cpp
     WebAudio/AnalyserNode.cpp
@@ -818,18 +783,12 @@ set(SOURCES
     WebRTC/KeyFrameRequestEvent.cpp
     WebRTC/WebRTCAgent.cpp
     WebSockets/WebSocket.cpp
-    WebVTT/Parser.cpp
     WebVTT/VTTCue.cpp
     XHR/FormData.cpp
     XHR/XMLHttpRequest.cpp
     XLink/AttributeNames.cpp
     XML/XMLDocumentBuilder.cpp
     XML/XMLFragmentParser.cpp
-    XPath/XPath.cpp
-    XPath/XPathEvaluator.cpp
-    XPath/XPathExpression.cpp
-    XPath/XPathNSResolver.cpp
-    XPath/XPathResult.cpp
 )
 
 
@@ -956,6 +915,7 @@ sync_rust_crate_ffi_headers(
         HTML/HTMLQuoteElement.h
         HTML/HTMLSelectedContentElement.h
         HTML/HTMLSlotElement.h
+        HTML/HTMLSourceElement.h
         HTML/HTMLSpanElement.h
         HTML/HTMLSummaryElement.h
         HTML/HTMLTableCaptionElement.h
