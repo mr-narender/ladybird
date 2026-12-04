@@ -11,7 +11,6 @@
 #include <AK/StringBuilder.h>
 #include <LibGC/Heap.h>
 #include <LibJS/Runtime/AbstractOperations.h>
-#include <LibJS/Runtime/ECMAScriptFunctionObject.h>
 #include <LibJS/Runtime/ExternalMemory.h>
 #include <LibJS/Runtime/GlobalEnvironment.h>
 #include <LibJS/Runtime/NativeFunction.h>
@@ -19,7 +18,7 @@
 #include <LibJS/Runtime/PrimitiveString.h>
 #include <LibJS/Runtime/VM.h>
 #include <LibJS/Runtime/Value.h>
-#include <LibJS/RustIntegration.h>
+#include <LibJS/ScriptCompilation.h>
 #include <LibWeb/Bindings/EventTarget.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/Wrappable.h>
@@ -37,7 +36,6 @@
 #include <LibWeb/Gamepad/EventNames.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/BeforeUnloadEvent.h>
-#include <LibWeb/HTML/CloseWatcherManager.h>
 #include <LibWeb/HTML/ErrorEvent.h>
 #include <LibWeb/HTML/EventHandler.h>
 #include <LibWeb/HTML/EventNames.h>
@@ -50,84 +48,21 @@
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/Navigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/ExceptionReporter.h>
+#include <LibWeb/HTML/Storage.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/UIEvents/EventNames.h>
 #include <LibWeb/UIEvents/KeyboardEvent.h>
-#include <LibWeb/UIEvents/PointerEvent.h>
+#include <LibWeb/UIEvents/MouseEvent.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWebCommon/UIEvents/KeyCode.h>
 
 namespace Web::Bindings {
-
-// https://dom.spec.whatwg.org/#concept-flatten-options
-static bool flatten_event_listener_options(Variant<EventListenerOptions, bool> const& options)
-{
-    // 1. If options is a boolean, then return options.
-    if (options.has<bool>())
-        return options.get<bool>();
-
-    // 2. Return options["capture"].
-    return options.get<EventListenerOptions>().capture;
-}
-
-static bool flatten_event_listener_options(Variant<AddEventListenerOptions, bool> const& options)
-{
-    // 1. If options is a boolean, then return options.
-    if (options.has<bool>())
-        return options.get<bool>();
-
-    // 2. Return options["capture"].
-    return options.get<AddEventListenerOptions>().capture;
-}
-
-// https://dom.spec.whatwg.org/#event-flatten-more
-static DOM::EventTarget::AddEventListenerOptions flatten_add_event_listener_options(Variant<AddEventListenerOptions, bool> const& options)
-{
-    // 1. Let capture be the result of flattening options.
-    bool capture = flatten_event_listener_options(options);
-
-    // 2. Let once be false.
-    bool once = false;
-
-    // 3. Let passive and signal be null.
-    Optional<bool> passive;
-    GC::Ptr<DOM::AbortSignal> signal;
-
-    // 4. If options is a dictionary, then:
-    if (options.has<AddEventListenerOptions>()) {
-        auto const& add_event_listener_options = options.get<AddEventListenerOptions>();
-
-        // 1. Set once to options["once"].
-        once = add_event_listener_options.once;
-
-        // 2. If options["passive"] exists, then set passive to options["passive"].
-        if (add_event_listener_options.passive.has_value())
-            passive = add_event_listener_options.passive;
-
-        // 3. If options["signal"] exists, then set signal to options["signal"].
-        if (add_event_listener_options.signal)
-            signal = add_event_listener_options.signal;
-    }
-
-    // 5. Return capture, passive, once, and signal.
-    return DOM::EventTarget::AddEventListenerOptions { .capture = capture, .passive = passive, .once = once, .signal = signal };
-}
-
-void add_event_listener(DOM::EventTarget& event_target, Utf16String const& type, GC::Ptr<DOM::IDLEventListener> callback, Variant<AddEventListenerOptions, bool> const& options)
-{
-    event_target.add_event_listener(Utf16FlyString::from_utf16(type.utf16_view()), callback, flatten_add_event_listener_options(options));
-}
-
-void remove_event_listener(DOM::EventTarget& event_target, Utf16String const& type, GC::Ptr<DOM::IDLEventListener> callback, Variant<EventListenerOptions, bool> const& options)
-{
-    event_target.remove_event_listener(Utf16FlyString::from_utf16(type.utf16_view()), callback, DOM::EventTarget::EventListenerOptions {
-                                                                                                    .capture = flatten_event_listener_options(options),
-                                                                                                });
-}
 
 GC::Ref<JS::Environment> new_event_handler_object_environment(JS::Realm& realm, GC::Ref<DOM::EventTarget> target, GC::Ref<JS::Environment> outer_environment)
 {
@@ -138,34 +73,47 @@ JS::Realm* callback_realm(WebIDL::CallbackType* callback)
 {
     if (!callback)
         return nullptr;
-    return &callback->callback->shape().realm();
+    return &callback->associated_realm();
 }
 
 HTML::Window* window_from_callback(WebIDL::CallbackType& callback)
 {
-    auto& realm = callback.callback->shape().realm();
+    auto& realm = callback.associated_realm();
     return HTML::window_from_global_object(realm.global_object());
+}
+
+// targetGlobal in https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke for an event whose currentTarget isn't
+// a node, if it's a Window: event's currentTarget's relevant global object.
+DOM::EventTarget* current_target_global(WebIDL::CallbackType& callback, DOM::Event const& event)
+{
+    auto current_target = event.current_target();
+    if (auto* window = as_if<HTML::Window>(current_target.ptr()))
+        return window;
+
+    // Any other target's relevant realm is its wrapper's: the realm it was created in.
+    auto& callback_realm = callback.associated_realm();
+    auto wrapper = current_target_wrapper(callback_realm, event);
+    if (!wrapper)
+        return nullptr;
+    return HTML::window_from_global_object(wrapper->shape().realm().global_object());
 }
 
 void report_exception_for_callback(WebIDL::CallbackType& callback, JS::Value exception)
 {
-    auto& realm = callback.callback->shape().realm();
-    auto& global = realm.global_object();
-
-    auto* window_or_worker = HTML::window_or_worker_global_scope_from_global_object(global);
-    VERIFY(window_or_worker);
-    window_or_worker->report_an_exception(exception);
+    auto& realm = callback.associated_realm();
+    HTML::report_an_exception(realm.global_object(), exception);
 }
 
 JS::Completion invoke_event_listener(WebIDL::CallbackType& callback, DOM::Event& event)
 {
-    auto& callback_realm = callback.callback->shape().realm();
+    auto& callback_realm = callback.associated_realm();
     auto this_value = current_target_wrapper(callback_realm, event);
-    auto& event_realm = this_value ? this_value_realm(callback_realm, this_value) : callback_realm;
+    auto& event_realm = this_value ? this_value->shape().realm() : callback_realm;
     auto wrapped_event = Bindings::event(event_realm, GC::Ref { event });
 
     static Utf16FlyString const& handle_event = *new Utf16FlyString("handleEvent"_utf16_fly_string);
-    return WebIDL::call_user_object_operation(callback, handle_event, this_value.ptr(), { { wrapped_event } });
+    // Inner invoke has just skipped the listener if its callback's Window has a document that isn't fully active.
+    return WebIDL::call_user_object_operation(callback, handle_event, this_value.ptr(), { { wrapped_event } }, WebIDL::RefuseCallbackFromInactiveWindow::No);
 }
 
 JS::Completion invoke_event_handler(WebIDL::CallbackType& callback, DOM::Event& event, bool special_error_event_handling)
@@ -173,20 +121,20 @@ JS::Completion invoke_event_handler(WebIDL::CallbackType& callback, DOM::Event& 
     // FIXME: This rewraps the this value from DOM::EventTarget::activate_event_handler().
     //        If that is observable, we must reuse the original callback this value instead.
     if (special_error_event_handling) {
-        auto& error_event = as<HTML::ErrorEvent>(event);
+        auto error_information = HTML::error_event_information(event).release_value();
         auto& vm = callback.callback->vm();
-        auto wrapped_message = JS::PrimitiveString::create(vm, error_event.message());
-        auto wrapped_filename = JS::PrimitiveString::create(vm, error_event.filename());
-        auto wrapped_lineno = JS::Value(error_event.lineno());
-        auto wrapped_colno = JS::Value(error_event.colno());
+        auto wrapped_message = JS::PrimitiveString::create(vm, move(error_information.message));
+        auto wrapped_filename = JS::PrimitiveString::create(vm, move(error_information.filename));
+        auto wrapped_lineno = JS::Value(error_information.lineno);
+        auto wrapped_colno = JS::Value(error_information.colno);
 
-        auto this_value = current_target_wrapper(callback.callback->shape().realm(), error_event);
-        return WebIDL::invoke_callback(callback, this_value.ptr(), { { wrapped_message, wrapped_filename, wrapped_lineno, wrapped_colno, error_event.error() } });
+        auto this_value = current_target_wrapper(callback.associated_realm(), event);
+        return WebIDL::invoke_callback(callback, this_value.ptr(), { { wrapped_message, wrapped_filename, wrapped_lineno, wrapped_colno, error_information.error } });
     }
 
-    auto& callback_realm = callback.callback->shape().realm();
+    auto& callback_realm = callback.associated_realm();
     auto this_value = current_target_wrapper(callback_realm, event);
-    auto& event_realm = this_value ? this_value_realm(callback_realm, this_value) : callback_realm;
+    auto& event_realm = this_value ? this_value->shape().realm() : callback_realm;
     auto wrapped_event = Bindings::event(event_realm, GC::Ref { event });
 
     return WebIDL::invoke_callback(callback, this_value.ptr(), { { wrapped_event } });
@@ -199,6 +147,40 @@ namespace Web::DOM {
 GC_DEFINE_ALLOCATOR(EventTarget);
 
 EventTarget::EventTarget()
+    : m_event_target_core {}
+{
+    // NB: The bindings tell an event target from any other wrappable by this flag, or by the class id of a node, see
+    //     Rust/src/dom/event_target.rs. The nodes libweb_rust makes construct their event target without it.
+    set_embedder_flags(embedder_flags() | RustFFI::WRAPPABLE_IS_EVENT_TARGET_THAT_IS_NO_NODE);
+
+    // NB: libweb_rust reads an event target as the EventTargetPrefix it starts with, and finds the target's event
+    //     listener list at the start of the data the prefix points to.
+    static_assert(sizeof(EventTarget) == sizeof(RustFFI::EventTargetPrefix));
+    static_assert(offsetof(EventTarget, m_event_target_core) == offsetof(RustFFI::EventTargetPrefix, core));
+    static_assert(offsetof(EventTarget, m_data) == offsetof(RustFFI::EventTargetPrefix, data));
+
+    // NB: The fields libweb_rust reads start after all of the base class, where every C++ ABI places them, and not in
+    //     its tail padding, where only the Itanium ABI could.
+    static_assert(offsetof(EventTarget, m_event_target_core) >= sizeof(Bindings::GCAllocatedWrappable));
+
+    static_assert(sizeof(OwnPtr<Data>) == sizeof(Data*));
+    static_assert(offsetof(Data, event_listener_list) == 0);
+}
+
+EventTarget::Data::~Data()
+{
+    RustFFI::rust_dom_event_listener_list_destroy(&event_listener_list);
+}
+
+ReadonlySpan<GC::Member<DOMEventListener>> EventTarget::event_listeners() const
+{
+    if (!m_data)
+        return {};
+    return { m_data->event_listener_list.items, m_data->event_listener_list.size };
+}
+
+EventTarget::EventTarget(RustMadePrefix)
+    : GCAllocatedWrappable(EmbedderTypeIdIsWritten {})
 {
 }
 
@@ -215,10 +197,17 @@ void EventTarget::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
 
-    if (auto const* data = m_data.ptr()) {
-        visitor.visit(data->event_listener_list);
+    // NB: libweb_rust traces the fields it defines of a target that is no node, see Rust/src/dom/trace.rs. Every node
+    //     is an object libweb_rust defines, which traces them before it calls this.
+    RustFFI::rust_dom_trace_event_target(this, reinterpret_cast<GCVisitor*>(&visitor));
+    if (m_data)
+        visit_data_edges(visitor);
+}
+
+void EventTarget::visit_data_edges(Cell::Visitor& visitor)
+{
+    if (auto const* data = m_data.ptr())
         visitor.visit(data->event_handler_map);
-    }
 }
 
 size_t EventTarget::external_memory_size() const
@@ -227,42 +216,19 @@ size_t EventTarget::external_memory_size() const
     if (!m_data)
         return size;
 
-    size = JS::saturating_add_external_memory_size(size, JS::vector_external_memory_size(m_data->event_listener_list));
+    size = JS::saturating_add_external_memory_size(size, m_data->event_listener_list.capacity * sizeof(GC::Member<DOMEventListener>));
     size = JS::saturating_add_external_memory_size(size, JS::hash_map_external_memory_size(m_data->event_handler_map));
     return size;
 }
 
-EventTarget::ClonedEventListeners EventTarget::event_listener_list_matching(Utf16FlyString const& type, Optional<Utf16FlyString> const& legacy_type) const
+EventTarget::ClonedEventListeners EventTarget::event_listener_list_matching(Utf16FlyString const& type) const
 {
     ClonedEventListeners list;
-    if (!m_data)
-        return list;
-    for (auto& listener : m_data->event_listener_list) {
-        if (listener->type == type || (legacy_type.has_value() && listener->type == *legacy_type))
-            list.append(listener);
+    for (auto const& listener : event_listeners()) {
+        if (listener->type == type)
+            list.append(*listener);
     }
     return list;
-}
-
-// https://dom.spec.whatwg.org/#default-passive-value
-static bool default_passive_value(Utf16FlyString const& type, EventTarget* event_target)
-{
-    // 1. Return true if all of the following are true:
-    //    - type is one of "touchstart", "touchmove", "wheel", or "mousewheel".
-    //    - eventTarget is a Window object, or is a node whose node document is eventTarget, or is a node whose node document’s document element is eventTarget,
-    //      or is a node whose node document’s body element is eventTarget.
-    if (AK::first_is_one_of(type, u"touchstart"sv, u"touchmove"sv, u"wheel"sv, u"mousewheel"sv)) {
-        if (is<HTML::Window>(event_target))
-            return true;
-
-        if (auto* node = as_if<Node>(event_target)) {
-            if (&node->document() == event_target || node->document().document_element() == event_target || node->document().body() == event_target)
-                return true;
-        }
-    }
-
-    // 2. Return false.
-    return false;
 }
 
 static void invalidate_compositor_keyboard_scroll_state(EventTarget& target, DOMEventListener const& listener)
@@ -275,9 +241,14 @@ static void invalidate_compositor_keyboard_scroll_state(EventTarget& target, DOM
         node->document().page().keyboard_scroll_event_path_changed(target);
 }
 
+static bool is_blocking_keyboard_event_listener(DOMEventListener const& listener)
+{
+    return AK::first_is_one_of(listener.type, u"keydown"sv, u"keypress"sv) && listener.passive() != true;
+}
+
 static bool is_blocking_wheel_event_listener(DOMEventListener const& listener)
 {
-    return AK::first_is_one_of(listener.type, u"wheel"sv, u"mousewheel"sv) && listener.passive != true;
+    return AK::first_is_one_of(listener.type, u"wheel"sv, u"mousewheel"sv) && listener.passive() != true;
 }
 
 static void invalidate_compositor_wheel_event_listener_state(EventTarget& event_target, DOMEventListener const& listener)
@@ -288,14 +259,17 @@ static void invalidate_compositor_wheel_event_listener_state(EventTarget& event_
     if (auto* window = as_if<HTML::Window>(event_target)) {
         auto& document = window->associated_document();
         document.set_needs_to_record_display_list();
-        document.page().invalidate_compositor_wheel_event_listener_state();
+        document.page().invalidate_compositor_wheel_event_listener_state(document);
         return;
     }
 
     if (auto* node = as_if<Node>(event_target)) {
+        // The document remembers that a blocking listener lives in it, so that a node arriving
+        // under this one later derives the state it inherits.
+        node->document().set_may_have_blocking_wheel_event_listener();
         node->update_inside_blocking_wheel_event_handler_state_for_subtree();
         node->set_needs_repaint();
-        node->document().page().invalidate_compositor_wheel_event_listener_state();
+        node->document().page().invalidate_compositor_wheel_event_listener_state(node->document());
     }
 }
 
@@ -317,12 +291,16 @@ static void wake_animation_frame_pump_for_animation_event_listener(EventTarget& 
         return;
 
     if (auto* window = as_if<HTML::Window>(event_target)) {
+        if (Core::StatsLog::the())
+            set_rendering_pending(window->associated_document(), RenderingPendingReason::NeedsRenderingUpdate, 1);
         window->associated_document().page().client().request_frame();
         return;
     }
 
-    if (auto* node = as_if<Node>(event_target))
+    if (auto* node = as_if<Node>(event_target)) {
+        set_rendering_pending(node->document(), RenderingPendingReason::NeedsRenderingUpdate, 1);
         node->document().page().client().request_frame();
+    }
 }
 
 static void prepare_to_observe_css_animation_events(EventTarget& event_target, DOMEventListener const& listener)
@@ -355,8 +333,48 @@ static void update_needs_beforeunload_check(EventTarget& event_target, DOMEventL
     navigable->page().update_needs_beforeunload_check();
 }
 
+// A storage event made in another process reaches this one only through the mirror of the map it changed, and a
+// window that has never touched its storage has no mirror. So the moment a window starts listening for storage
+// events, its Storage objects are created, which connects the mirrors and brings the events.
+static void connect_storage_for_storage_event_listener(EventTarget& event_target, DOMEventListener const& listener)
+{
+    if (listener.type != HTML::EventNames::storage)
+        return;
+
+    auto* window = as_if<HTML::Window>(event_target);
+    if (!window)
+        return;
+    auto document = window->associated_document_if_any();
+    if (!document || !document->is_fully_active())
+        return;
+
+    if (auto local_storage = window->local_storage(); !local_storage.is_error())
+        local_storage.value()->connect();
+    if (auto session_storage = window->session_storage(); !session_storage.is_error())
+        session_storage.value()->connect();
+}
+
+static void notify_page_that_window_listens_for_gamepad_events(EventTarget& event_target, DOMEventListener const& listener)
+{
+    if (!first_is_one_of(listener.type, Gamepad::EventNames::gamepadconnected, Gamepad::EventNames::gamepaddisconnected))
+        return;
+
+    auto* window = as_if<HTML::Window>(event_target);
+    if (!window)
+        return;
+
+    auto& document = window->associated_document();
+    if (!document.navigable())
+        return;
+
+    if (!document.is_allowed_to_use_feature(PolicyControlledFeature::Gamepad))
+        return;
+
+    window->page().client().page_did_start_using_gamepads();
+}
+
 // https://dom.spec.whatwg.org/#dom-eventtarget-addeventlistener
-void EventTarget::add_event_listener(FlyString const& type, GC::Ptr<IDLEventListener> callback, AddEventListenerOptions const& options)
+void EventTarget::add_event_listener(Utf16FlyString const& type, GC::Ptr<IDLEventListener> callback, AddEventListenerOptions const& options)
 {
     // 1. Let capture, passive, once, and signal be the result of flattening more options.
 
@@ -364,31 +382,13 @@ void EventTarget::add_event_listener(FlyString const& type, GC::Ptr<IDLEventList
     //    once is once, and signal is signal.
 
     auto event_listener = GC::Heap::the().allocate<DOMEventListener>();
-    event_listener->type = Utf16FlyString::from_fly_string(type);
-    event_listener->callback = callback;
-    event_listener->signal = options.signal;
-    event_listener->capture = options.capture;
-    event_listener->passive = options.passive;
-    event_listener->once = options.once;
-    add_an_event_listener(*event_listener);
-}
-
-void EventTarget::add_event_listener(Utf16FlyString const& type, GC::Ptr<IDLEventListener> callback, AddEventListenerOptions const& options)
-{
-    auto event_listener = GC::Heap::the().allocate<DOMEventListener>();
     event_listener->type = type;
     event_listener->callback = callback;
     event_listener->signal = options.signal;
-    event_listener->capture = options.capture;
-    event_listener->passive = options.passive;
-    event_listener->once = options.once;
+    event_listener->set_capture(options.capture);
+    event_listener->set_passive(options.passive);
+    event_listener->set_once(options.once);
     add_an_event_listener(*event_listener);
-}
-
-void EventTarget::add_event_listener_without_options(Utf16FlyString const& type, IDLEventListener& callback)
-{
-    auto utf8_type = type.to_utf16_string().to_utf8();
-    add_event_listener(MUST(FlyString::from_utf8(utf8_type.bytes_as_string_view())), &callback, {});
 }
 
 // https://dom.spec.whatwg.org/#add-an-event-listener
@@ -398,101 +398,78 @@ void EventTarget::add_an_event_listener(DOMEventListener& listener)
     //           and listener’s type matches the type attribute value of any of the service worker events, then report a warning to the console
     //           that this might not give the expected results. [SERVICE-WORKERS]
 
-    auto& event_listener_list = ensure_data().event_listener_list;
+    ensure_data();
 
     // 2. If listener’s signal is not null and is aborted, then return.
     if (listener.signal && listener.signal->aborted())
         return;
 
-    // 3. If listener’s callback is null, then return.
-    if (!listener.callback)
+    // NB: libweb_rust runs steps 3 to 5, see Rust/src/dom/event_listeners.rs, and the steps that follow from appending
+    //     the listener, see run_event_listener_list_changed_steps().
+    if (!RustFFI::rust_dom_add_an_event_listener(this, &listener))
         return;
 
-    // 4. If listener’s passive is null, then set it to the default passive value given listener’s type and eventTarget.
-    if (!listener.passive.has_value()) {
-        listener.passive = default_passive_value(listener.type, this);
-    }
+    add_abort_steps(listener);
+}
 
-    // 5. If eventTarget’s event listener list does not contain an event listener whose type is listener’s type, callback is listener’s callback,
-    //    and capture is listener’s capture, then append listener to eventTarget’s event listener list.
-    auto it = event_listener_list.find_if([&](auto& entry) {
-        return entry->type == listener.type
-            && entry->callback->callback().callback == listener.callback->callback().callback
-            && entry->capture == listener.capture;
-    });
-    if (it == event_listener_list.end()) {
-        prepare_to_observe_css_animation_events(*this, listener);
-        event_listener_list.append(listener);
-        invalidate_compositor_keyboard_scroll_state(*this, listener);
-        invalidate_compositor_wheel_event_listener_state(*this, listener);
-        wake_animation_frame_pump_for_animation_event_listener(*this, listener);
-        update_needs_beforeunload_check(*this, listener);
-        event_listener_list_changed();
-    }
+// Steps 5 and 6 of https://dom.spec.whatwg.org/#add-an-event-listener, for the bindings, which ran steps 2 to 4 and
+// found that step 5 appends the listener.
+void EventTarget::append_event_listener(DOMEventListener& listener)
+{
+    ensure_data();
 
+    // NB: libweb_rust appends the listener, and runs the steps that follow from that, see
+    //     run_event_listener_list_changed_steps().
+    RustFFI::rust_dom_append_event_listener(this, &listener);
+
+    add_abort_steps(listener);
+}
+
+// Step 6 of https://dom.spec.whatwg.org/#add-an-event-listener
+void EventTarget::add_abort_steps(DOMEventListener& listener)
+{
     // 6. If listener’s signal is not null, then add the following abort steps to it:
     if (listener.signal) {
         // NOTE: `this` and `listener` are protected by AbortSignal using GC::HeapFunction.
-        (void)listener.signal->add_abort_algorithm([this, &listener] {
+        (void)listener.signal->add_abort_algorithm(GC::create_function(GC::Heap::the(), GC::captures(*this, listener), [](EventTarget& self, DOMEventListener& listener) {
             // 1. Remove an event listener with eventTarget and listener.
-            remove_an_event_listener(listener);
-        });
+            self.remove_an_event_listener(listener);
+        }));
     }
 }
 
 // https://dom.spec.whatwg.org/#dom-eventtarget-removeeventlistener
-void EventTarget::remove_event_listener(FlyString const& type, GC::Ptr<IDLEventListener> callback, EventListenerOptions const& options)
+void EventTarget::remove_event_listener(Utf16FlyString const& type, GC::Ptr<IDLEventListener> callback, EventListenerOptions const& options)
 {
-    auto& event_listener_list = ensure_data().event_listener_list;
-
     // 1. Let capture be the result of flattening options.
     bool capture = options.capture;
 
     // 2. If this’s event listener list contains an event listener whose type is type, callback is callback, and capture is capture,
     //    then remove an event listener with this and that event listener.
-    auto callbacks_match = [&](DOMEventListener& entry) {
-        if (!entry.callback && !callback)
-            return true;
-        if (!entry.callback || !callback)
-            return false;
-        return entry.callback->callback().callback == callback->callback().callback;
-    };
-    auto utf16_type = Utf16FlyString::from_fly_string(type);
-    auto it = event_listener_list.find_if([&](auto& entry) {
-        return entry->type == utf16_type
-            && callbacks_match(*entry)
-            && entry->capture == capture;
-    });
-    if (it != event_listener_list.end())
-        remove_an_event_listener(**it);
-}
-
-void EventTarget::remove_event_listener(Utf16FlyString const& type, GC::Ptr<IDLEventListener> callback, EventListenerOptions const& options)
-{
-    remove_event_listener(FlyString { type.to_utf16_string().to_utf8() }, callback, options);
-}
-
-void EventTarget::remove_event_listener_without_options(Utf16FlyString const& type, IDLEventListener& callback)
-{
-    auto utf8_type = type.to_utf16_string().to_utf8();
-    remove_event_listener(MUST(FlyString::from_utf8(utf8_type.bytes_as_string_view())), &callback, {});
+    // NB: libweb_rust looks for the listener and removes it, see Rust/src/dom/event_listeners.rs.
+    RustFFI::rust_dom_remove_matching_event_listener(this, type.raw_identity(), callback.ptr(), capture);
 }
 
 // https://dom.spec.whatwg.org/#remove-an-event-listener
 void EventTarget::remove_an_event_listener(DOMEventListener& listener)
 {
-    // FIXME: 1. If eventTarget is a ServiceWorkerGlobalScope object and its service worker’s set of event types to handle contains type,
-    //           then report a warning to the console that this might not give the expected results. [SERVICE-WORKERS]
+    // NB: libweb_rust runs the steps, see Rust/src/dom/event_listeners.rs.
+    RustFFI::rust_dom_remove_an_event_listener(this, &listener);
+}
 
-    // 2. Set listener’s removed to true and remove listener from eventTarget’s event listener list.
-    listener.removed = true;
-    VERIFY(m_data);
-    auto did_remove = m_data->event_listener_list.remove_first_matching([&](auto& entry) { return entry.ptr() == &listener; });
-    if (did_remove) {
-        invalidate_compositor_keyboard_scroll_state(*this, listener);
-        invalidate_compositor_wheel_event_listener_state(*this, listener);
-        update_needs_beforeunload_check(*this, listener);
-        event_listener_list_changed();
+void EventTarget::run_event_listener_list_changed_steps(DOMEventListener const& listener, bool added)
+{
+    if (added)
+        prepare_to_observe_css_animation_events(*this, listener);
+    invalidate_compositor_keyboard_scroll_state(*this, listener);
+    invalidate_compositor_wheel_event_listener_state(*this, listener);
+    if (added)
+        wake_animation_frame_pump_for_animation_event_listener(*this, listener);
+    update_needs_beforeunload_check(*this, listener);
+    event_listener_list_changed();
+    if (added) {
+        notify_page_that_window_listens_for_gamepad_events(*this, listener);
+        connect_storage_for_storage_event_listener(*this, listener);
     }
 }
 
@@ -673,19 +650,24 @@ WebIDL::CallbackType* EventTarget::get_current_value_of_event_handler(Utf16FlySt
 
         auto source_text = source_builder.to_string();
 
-        auto& vm = Bindings::main_thread_vm();
+        auto& vm = JS::VM::the();
 
-        auto rust_compilation = JS::RustIntegration::compile_dynamic_function(
-            vm, source_text, parameters_string, body, JS::FunctionKind::Normal);
+        auto compiled_function = JS::CompiledDynamicFunction::compile(vm, source_text, parameters_string, body, JS::FunctionKind::Normal);
 
         // 7. If body is not parsable as FunctionBody or if parsing detects an early error, then follow these substeps:
-        if (!rust_compilation.has_value() || rust_compilation->is_error()) {
+        if (compiled_function.is_error()) {
             // 1. Set eventHandler's value to null.
             event_handler->value = GC::Ptr<WebIDL::CallbackType> {};
 
-            // FIXME: 2. Report the error for the appropriate script and with the appropriate position (line number and column number) given by location, using settings object's global object.
+            // 2. Let syntaxError be a new SyntaxError exception associated with settings object's realm which describes
+            //    the error while parsing. It should be based on location, where the script body originated.
+            // FIXME: Base the error on location.
+            auto syntax_error = JS::SyntaxError::create(settings_object.realm(), compiled_function.release_error());
 
-            // 3. Return null.
+            // 3. Report an exception with syntaxError for settings object's global object.
+            HTML::report_an_exception(settings_object.global_object(), syntax_error);
+
+            // 4. Return null.
             return nullptr;
         }
 
@@ -713,18 +695,14 @@ WebIDL::CallbackType* EventTarget::get_current_value_of_event_handler(Utf16FlySt
             scope = Bindings::new_event_handler_object_environment(realm, GC::Ref { *element }, scope);
 
         // 9. Let function be the result of calling OrdinaryFunctionCreate.
-        auto function = JS::ECMAScriptFunctionObject::create_from_function_data(
-            realm,
-            rust_compilation->value(),
-            scope,
-            nullptr);
+        auto function = compiled_function.value().instantiate(realm, *scope, nullptr, JS::ScriptOrModule {});
 
         // 10. Remove settings object's realm execution context from the JavaScript execution context stack.
         auto* popped_execution_context = vm.pop_execution_context();
         VERIFY(popped_execution_context == &settings_object.realm_execution_context());
 
         // 11. Set function.[[ScriptOrModule]] to null.
-        function->set_script_or_module({});
+        // NB: Step 9 already did this by instantiating the function with an empty script or module.
 
         // 12. Set eventHandler's value to the result of creating a Web IDL EventHandler callback function object whose object reference is function and whose callback context is settings object.
         // FIXME: Update this comment once the ShadowRealm proposal is merged to pass realm.
@@ -815,13 +793,10 @@ void EventTarget::activate_event_handler(Utf16FlyString const& name, HTML::Event
     // 4. Let callback be the result of creating a Web IDL EventListener instance representing a reference to a function of one argument that executes the steps of the event handler processing algorithm, given eventTarget, name, and its argument.
     //    The EventListener's callback context can be arbitrary; it does not impact the steps of the event handler processing algorithm. [DOM]
 
-    // NOTE: The callback must keep `this` alive. For example:
-    //          document.body.onunload = () => { console.log("onunload called!"); }
-    //          document.body.remove();
-    //          location.reload();
-    //       The body element is no longer in the DOM and there is no variable holding onto it. However, the onunload handler is still called, meaning the callback keeps the body element alive.
+    // NB: The listener below is eventTarget's and has type name, so the event it is called with gives both, and the
+    //     function needs no captures.
     auto callback_function = JS::NativeFunction::create(
-        realm, [event_target = this, name](JS::VM& vm) mutable -> JS::ThrowCompletionOr<JS::Value> {
+        realm, +[](JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
             // The event dispatcher should only call this with one argument.
             VERIFY(vm.argument_count() == 1);
 
@@ -829,7 +804,7 @@ void EventTarget::activate_event_handler(Utf16FlyString const& name, HTML::Event
             auto* event = Bindings::event_from_callback_argument(vm);
             VERIFY(event);
 
-            TRY(event_target->process_event_handler_for_event(name, *event));
+            TRY(event->current_target()->process_event_handler_for_event(event->type(), *event));
             return JS::js_undefined();
         },
         0, Utf16FlyString {}, &realm);
@@ -882,12 +857,8 @@ void EventTarget::deactivate_event_handler(Utf16FlyString const& name)
 // https://dom.spec.whatwg.org/#remove-all-event-listeners
 void EventTarget::remove_all_event_listeners()
 {
-    if (!m_data)
-        return;
-
-    // For each listener of eventTarget's event listener list, remove an event listener with eventTarget and listener.
-    while (!m_data->event_listener_list.is_empty())
-        remove_an_event_listener(*m_data->event_listener_list.first());
+    // NB: libweb_rust runs the steps, see Rust/src/dom/event_listeners.rs.
+    RustFFI::rust_dom_remove_all_event_listeners(this);
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#erase-all-event-listeners-and-handlers
@@ -909,18 +880,26 @@ void EventTarget::erase_all_event_listeners_and_handlers()
 // https://html.spec.whatwg.org/multipage/webappapis.html#the-event-handler-processing-algorithm
 JS::ThrowCompletionOr<void> EventTarget::process_event_handler_for_event(Utf16FlyString const& name, Event& event)
 {
-    // 1. Let callback be the result of getting the current value of the event handler given eventTarget and name.
+    // FIXME: 1. If the result of WebDriver BiDi scripting is enabled with eventTarget's relevant settings object is false,
+    //           then return.
+
+    // 2. Let callback be the result of getting the current value of the event handler given eventTarget and name.
     auto* callback = get_current_value_of_event_handler(name);
 
-    // 2. If callback is null, then return.
+    // 3. If callback is null, then return.
     if (!callback)
         return {};
 
-    // 3. Let special error event handling be true if event is an ErrorEvent object, event's type is error, and event's currentTarget implements the WindowOrWorkerGlobalScope mixin.
-    //    Otherwise, let special error event handling be false.
-    bool special_error_event_handling = is<HTML::ErrorEvent>(event) && event.type() == HTML::EventNames::error && is<HTML::WindowOrWorkerGlobalScopeMixin>(event.current_target().ptr());
+    // 4. If callback's associated realm's global object is a Window object whose associated Document is not fully
+    //    active, then return.
+    if (auto* window = Bindings::window_from_callback(*callback); window && !window->associated_document().is_fully_active())
+        return {};
 
-    // 4. Process the Event object event as follows:
+    // 5. Let special error event handling be true if event is an ErrorEvent object, event's type is error, and event's currentTarget implements the WindowOrWorkerGlobalScope mixin.
+    //    Otherwise, let special error event handling be false.
+    bool special_error_event_handling = HTML::is_error_event(event) && event.type() == HTML::EventNames::error && is<HTML::WindowOrWorkerGlobalScopeMixin>(event.current_target().ptr());
+
+    // 6. Process the Event object event as follows:
     JS::Completion return_value_or_error;
 
     return_value_or_error = Bindings::invoke_event_handler(*callback, event, special_error_event_handling);
@@ -934,8 +913,9 @@ JS::ThrowCompletionOr<void> EventTarget::process_event_handler_for_event(Utf16Fl
 
     auto is_beforeunload = event.type() == HTML::EventNames::beforeunload;
 
-    // 5. Process return value as follows:
-    if (is<HTML::BeforeUnloadEvent>(event) && is_beforeunload) {
+    // 7. Process return value as follows:
+    auto before_unload_event_return_value = HTML::before_unload_event_return_value(event);
+    if (before_unload_event_return_value.has_value() && is_beforeunload) {
         // ->  If event is a BeforeUnloadEvent object and event's type is "beforeunload"
         //         If return value is not null, then:
         if (!return_value.is_nullish()) {
@@ -943,9 +923,8 @@ JS::ThrowCompletionOr<void> EventTarget::process_event_handler_for_event(Utf16Fl
             event.set_cancelled(true);
 
             // 2. If event's returnValue attribute's value is the empty string, then set event's returnValue attribute's value to return value.
-            auto& before_unload_event = static_cast<HTML::BeforeUnloadEvent&>(event);
-            if (before_unload_event.return_value().is_empty())
-                before_unload_event.set_return_value(TRY(return_value.to_utf16_string(vm())));
+            if (before_unload_event_return_value->is_empty())
+                HTML::set_before_unload_event_return_value(event, TRY(return_value.to_utf16_string(vm())));
         }
     }
 
@@ -1046,7 +1025,7 @@ bool EventTarget::dispatch_event(Event& event)
 
         // keydown, provided the key is neither the Esc key nor a shortcut key reserved by the user agent.
         if (event.type() == UIEvents::EventNames::keydown)
-            return static_cast<UIEvents::KeyboardEvent*>(&event)->key_code() != UIEvents::KeyCode::Key_Escape;
+            return UIEvents::keyboard_event_key_code(event) != static_cast<u32>(UIEvents::KeyCode::Key_Escape);
 
         // mousedown.
         if (event.type() == UIEvents::EventNames::mousedown)
@@ -1054,17 +1033,19 @@ bool EventTarget::dispatch_event(Event& event)
 
         // pointerdown, provided the event's pointerType is "mouse".
         if (event.type() == UIEvents::EventNames::pointerdown) {
-            if (auto* pointer_event = as_if<UIEvents::PointerEvent>(&event))
-                return pointer_event->pointer_type() == u"mouse"sv;
+            if (auto pointer_type = UIEvents::pointer_event_pointer_type(event); pointer_type.has_value())
+                return *pointer_type == u"mouse"sv;
         }
 
         // pointerup, provided the event's pointerType is not "mouse".
         if (event.type() == UIEvents::EventNames::pointerup) {
-            if (auto* pointer_event = as_if<UIEvents::PointerEvent>(&event))
-                return pointer_event->pointer_type() != u"mouse"sv;
+            if (auto pointer_type = UIEvents::pointer_event_pointer_type(event); pointer_type.has_value())
+                return *pointer_type != u"mouse"sv;
         }
 
-        // FIXME: touchend
+        // touchend.
+        if (event.type() == UIEvents::EventNames::touchend)
+            return true;
 
         return false;
     };
@@ -1072,33 +1053,17 @@ bool EventTarget::dispatch_event(Event& event)
     // https://html.spec.whatwg.org/multipage/interaction.html#user-activation-processing-model
     // When a user interaction causes firing of an activation triggering input event in a Document document,
     // the user agent must perform the following activation notification steps before dispatching the event:
-
-    // FIXME: 1. Assert: document is fully active.
-    // FIXME: 2. Let windows be « document's relevant global object ».
-    // FIXME: 3. Extend windows with the active window of each of document's ancestor navigables.
-    // FIXME: 4. Extend windows with the active window of each of document's descendant navigables,
-    //           filtered to include only those navigables whose active document's origin is same origin with document's origin.
-    // FIXME: 5. For each window in windows:
-    // FIXME: 5.1 Set window's last activation timestamp to the current high resolution time.
-    // FIXME: 5.2 Notify the close watcher manager about user activation given window.
-
-    // FIXME: This is ad-hoc, but works for now.
     if (is_activation_triggering_input_event()) {
-        GC::Ptr<HTML::Window> window = [&]() {
-            if (is<HTML::Window>(this))
-                return GC::Ptr { static_cast<HTML::Window*>(this) };
-
-            if (is<DOM::Element>(this))
-                return static_cast<DOM::Element const*>(this)->document().window();
-
-            if (is<DOM::Document>(this))
-                return static_cast<DOM::Document const*>(this)->window();
-
-            return GC::Ptr<HTML::Window> { nullptr };
+        GC::Ptr<Document> document = [&]() -> GC::Ptr<Document> {
+            if (auto* window = as_if<HTML::Window>(*this))
+                return window->associated_document();
+            if (auto* node = as_if<Node>(*this))
+                return node->document();
+            return nullptr;
         }();
 
-        if (window)
-            window->notify_about_user_activation();
+        if (document)
+            HTML::Window::run_activation_notification_steps(*document);
     }
 
     return EventDispatcher::dispatch(*this, event);
@@ -1106,17 +1071,19 @@ bool EventTarget::dispatch_event(Event& event)
 
 bool EventTarget::has_event_listener(Utf16FlyString const& type) const
 {
-    return m_data && m_data->event_listener_list.contains([&type](auto listener) { return listener->type == type; });
+    if (!may_have_event_listener(event_type_summary_bit(type)))
+        return false;
+    return any_of(event_listeners(), [&type](auto const& listener) { return listener->type == type; });
 }
 
 bool EventTarget::has_blocking_wheel_event_listener() const
 {
-    return m_data && m_data->event_listener_list.contains(is_blocking_wheel_event_listener);
+    return any_of(event_listeners(), [](auto const& listener) { return is_blocking_wheel_event_listener(*listener); });
 }
 
-bool EventTarget::has_event_listeners() const
+bool EventTarget::has_blocking_keyboard_event_listener() const
 {
-    return m_data && !m_data->event_listener_list.is_empty();
+    return any_of(event_listeners(), [](auto const& listener) { return is_blocking_keyboard_event_listener(*listener); });
 }
 
 bool EventTarget::has_activation_behavior() const

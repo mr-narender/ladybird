@@ -4,15 +4,40 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AnyOf.h>
+#include <LibFetch/ContentSecurityPolicy/HTMLIntegration.h>
+#include <LibHTTP/ContentDisposition.h>
+#include <LibHTTP/HeaderList.h>
 #include <LibRequests/Request.h>
 #include <LibRequests/RequestClient.h>
-#include <LibWebCommon/HTML/BrowsingContext.h>
+#include <LibRequests/RequestControlClient.h>
+#include <LibURL/Site.h>
+#include <LibWebCommon/ContentSecurityPolicy/PolicyList.h>
+#include <LibWebCommon/Fetch/Infrastructure/HTTP/MIME.h>
+#include <LibWebCommon/Fetch/Infrastructure/URL.h>
+#include <LibWebCommon/HTML/DocumentLoading.h>
+#include <LibWebCommon/HTML/EmbedderPolicy.h>
 #include <LibWebCommon/HTML/NavigationParamsDescriptor.h>
+#include <LibWebCommon/HTML/XFrameOptions.h>
+#include <LibWebCommon/MimeSniff/Resource.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/CanonicalBrowsingContext.h>
 #include <LibWebView/CanonicalBrowsingContextGroup.h>
+#include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
+#include <LibWebView/CanonicalNavigable.h>
+#include <LibWebView/CanonicalSessionHistoryEntry.h>
+#include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/NavigationLoader.h>
+#include <LibWebView/NavigationParamsCreation.h>
+#include <LibWebView/RequestServerManager.h>
+#include <LibWebView/RequestServerSiteBindings.h>
+#include <LibWebView/ViewImplementation.h>
+#include <LibWebView/WebContentClient.h>
+#include <LibWebView/WebContentPage.h>
+#include <LibWebView/WebDriverBiDi.h>
+#include <LibWebView/WorkerAgentManager.h>
 
 namespace WebView {
 
@@ -47,21 +72,35 @@ Optional<NavigationLoader::ResponseDocument> NavigationLoader::response_document
             .request_current_url = {},
             .origin = origin,
             .opener_policy = {},
+            .embedder_policy = {},
+            .final_sandboxing_flag_set = {},
             .environment_id = {},
+            .document_id = {},
         };
     }
 
     auto const& fetched_navigation_params = navigation_params.get<Web::HTML::NavigationParamsDescriptor>();
+    auto header_list = HTTP::HeaderList::create(fetched_navigation_params.response.headers);
 
-    // FIXME: 5. Otherwise, if navigationParams's response has a `Content-Disposition` header specifying the
-    //           attachment disposition type: [...]
-    //        A download creates no document.
+    // 5. Otherwise, if navigationParams's response has a `Content-Disposition` header specifying the attachment
+    //    disposition type: [...]
+    if (result().response_handling.has<Web::HTML::NavigationResponseHandledAsADownload>())
+        return {};
 
     // 6. Otherwise, if navigationParams's response's status is not 204 and is not 205, then set entry's
     //    document state's document to the result of loading a document given navigationParams,
     //    sourceSnapshotParams, and entry's document state's initiator origin.
-    if (fetched_navigation_params.response.status == 204 || fetched_navigation_params.response.status == 205)
+    if (result().response_handling.has<Empty>())
         return {};
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
+    // 7.1. Let oacHeader be the result of getting a structured field value given `Origin-Agent-Cluster` and "item"
+    //      from navigationParams's response's header list.
+    auto oac_header = header_list->get_structured_field_value<HTTP::StructuredFields::Item>("Origin-Agent-Cluster"sv);
+
+    // 7.2. Let requestsOAC be true if oacHeader is not null and oacHeader[0] is the boolean true; otherwise false.
+    auto requests_oac = oac_header.has_value() && oac_header->bare_item.has<bool>() && oac_header->bare_item.get<bool>();
+
     return ResponseDocument {
         .is_inline_content = false,
         .coop_enforcement_result = fetched_navigation_params.coop_enforcement_result,
@@ -73,8 +112,83 @@ Optional<NavigationLoader::ResponseDocument> NavigationLoader::response_document
             : Optional<URL::URL> {},
         .origin = fetched_navigation_params.origin,
         .opener_policy = fetched_navigation_params.opener_policy,
-        .environment_id = {},
+        .embedder_policy = fetched_navigation_params.policy_container.embedder_policy,
+        .final_sandboxing_flag_set = fetched_navigation_params.final_sandboxing_flag_set,
+        .iframe_element_referrer_policy = fetched_navigation_params.iframe_element_referrer_policy,
+        .environment_id = fetched_navigation_params.reserved_environment.has_value() ? Optional<Web::HTML::EnvironmentId> { fetched_navigation_params.reserved_environment->id } : Optional<Web::HTML::EnvironmentId> {},
+        .document_id = {},
+        .permissions_policy = fetched_navigation_params.permissions_policy,
+        .requests_oac = requests_oac,
     };
+}
+
+// NB: The process creating the document shows the response in the PDF viewer if its computed type is a PDF MIME type.
+bool NavigationLoader::response_may_be_shown_in_the_pdf_viewer() const
+{
+    auto const* handling = result().response_handling.get_pointer<Web::HTML::NavigationResponseLoadsADocument>();
+    return handling && handling->algorithm == Web::HTML::DocumentLoadingAlgorithm::PDF;
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document
+// NB: The UI process decides what the response creates before it chooses the process that creates it.
+Variant<Web::HTML::NavigationResponseHandling, NavigationLoader::ResponseBodyBytesToRead> NavigationLoader::determine_response_handling(Optional<ReadonlyBytes> resource_header) const
+{
+    auto const* navigation_params = result().navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>();
+    if (!navigation_params)
+        return Web::HTML::NavigationResponseHandling {};
+    auto const& response = navigation_params->response;
+    auto header_list = HTTP::HeaderList::create(response.headers);
+
+    // 5. Queue a global task on the navigation and traversal task source, given navigable's active window, to run these
+    //    steps:
+    //    5. Otherwise, if navigationParams's response has a `Content-Disposition` header specifying the attachment
+    //       disposition type, then: [...]
+    if (HTTP::parse_content_disposition(*header_list).is_attachment)
+        return Web::HTML::NavigationResponseHandling { Web::HTML::NavigationResponseHandledAsADownload {} };
+
+    //    6. Otherwise, if navigationParams's response's status is not 204 and is not 205, then set entry's document
+    //       state's document to the result of loading a document given navigationParams, sourceSnapshotParams, and
+    //       entry's document state's initiator origin.
+    if (response.status == 204 || response.status == 205)
+        return Web::HTML::NavigationResponseHandling {};
+
+    if (auto const* body = response.body.get_pointer<ByteBuffer>())
+        resource_header = body->bytes();
+    else if (response.body.has<Empty>())
+        resource_header = ReadonlyBytes {};
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#loading-a-document
+    // 1. Let type be the computed type of navigationParams's response.
+    auto type = Web::HTML::computed_type_of_a_navigation_response(*header_list, resource_header);
+    if (!type.has_value())
+        return ResponseBodyBytesToRead { Web::MimeSniff::MAXIMUM_RESOURCE_HEADER_SIZE };
+
+    // AD-HOC: Match other browsers and show a UA error page for an empty HTTP error response to a top-level navigation.
+    auto is_error_response_to_a_top_level_navigation = m_navigable && m_navigable->is_top_level_traversable() && response.status >= 400 && response.status <= 599;
+    if (is_error_response_to_a_top_level_navigation && !resource_header.has_value())
+        return ResponseBodyBytesToRead { 1 };
+    if (is_error_response_to_a_top_level_navigation && resource_header->is_empty())
+        return Web::HTML::NavigationResponseHandling { Web::HTML::NavigationResponseCreatesAnHTTPErrorPage {} };
+
+    // 2. If the user agent has been configured to process resources of the given type using some mechanism other than
+    //    rendering the content in a navigable, then skip this step.
+    //    Otherwise, if the type is one of the following types: [...]
+    if (auto algorithm = Web::HTML::document_loading_algorithm_for_type(*type); algorithm.has_value())
+        return Web::HTML::NavigationResponseHandling { Web::HTML::NavigationResponseLoadsADocument { *algorithm, type->serialized() } };
+
+    // FIXME: 3. If, given type, the new resource is to be handled by displaying some sort of inline content, e.g., a
+    //           native rendering of the content or an error message because the specified type is not supported, then
+    //           return the result of creating a document for inline content that doesn't have a DOM given
+    //           navigationParams's navigable, navigationParams's id, navigationParams's navigation timing type, and
+    //           navigationParams's user involvement.
+
+    // 4. Otherwise, the document's type is such that the resource will not affect navigationParams's navigable, e.g.,
+    //    because the resource is to be handed to an external application or because it is an unknown type that will be
+    //    processed by handle as a download. Hand-off to external software given navigationParams's response,
+    //    navigationParams's navigable, navigationParams's final sandboxing flag set, sourceSnapshotParams's has
+    //    transient activation, and initiatorOrigin.
+    // AD-HOC: No external software takes responses, so the response is handled as a download, as an attachment is.
+    return Web::HTML::NavigationResponseHandling { Web::HTML::NavigationResponseHandledAsADownload {} };
 }
 
 static Web::HTML::NavigationResponseBodyHandle* response_body_handle(Web::HTML::NavigationPopulationResult& result)
@@ -85,12 +199,18 @@ static Web::HTML::NavigationResponseBodyHandle* response_body_handle(Web::HTML::
     return response.body.get_pointer<Web::HTML::NavigationResponseBodyHandle>();
 }
 
+NavigationLoader::NavigationLoader(Web::HTML::NavigationPopulationRequest request)
+    : m_request(move(request))
+{
+}
+
 NavigationLoader::~NavigationLoader()
 {
     release_response_body();
+    report_webdriver_bidi_response_end("Navigation ended before a document took its response"sv);
 }
 
-void NavigationLoader::did_finish_navigation_params_creation(Web::HTML::NavigationPopulationResult result)
+void NavigationLoader::did_finish_navigation_params_creation(Web::HTML::NavigationPopulationResult result, Optional<String> webdriver_bidi_context)
 {
     VERIFY(!m_result.has_value());
     VERIFY(!m_response_body_request);
@@ -99,53 +219,384 @@ void NavigationLoader::did_finish_navigation_params_creation(Web::HTML::Navigati
     Web::HTML::apply_navigation_population_result(m_request, result);
     m_result = move(result);
     m_result->inline_content_origin = URL::Origin::create_opaque();
-    determine_the_origin_of_the_response();
+
+    auto const* navigation_params = m_result->navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>();
+    if (navigation_params && webdriver_bidi_context.has_value() && navigation_params->response.webdriver_bidi_network_response.is_object())
+        m_webdriver_bidi_response_end = WebDriverBiDiResponseEnd { webdriver_bidi_context.release_value(), navigation_params->response.webdriver_bidi_network_response.as_object() };
 }
 
-// NB: The process that created the navigation params determined responseOrigin for its own checks. The UI process
-//     runs the step again with what it holds, and the process creating the document takes the origin from here.
-void NavigationLoader::determine_the_origin_of_the_response()
+Optional<NavigationLoader::WebDriverBiDiResponseEnd> NavigationLoader::take_webdriver_bidi_response_end()
+{
+    auto end = move(m_webdriver_bidi_response_end);
+    m_webdriver_bidi_response_end.clear();
+    return end;
+}
+
+void NavigationLoader::report_webdriver_bidi_response_end(StringView error)
+{
+    auto end = take_webdriver_bidi_response_end();
+    if (auto* bidi = WebDriverBiDi::the(); bidi && end.has_value())
+        bidi->navigation_response_finished(end->context, end->network_response, 0, nullptr, error);
+}
+
+bool NavigationLoader::attempt_to_populate_the_history_entrys_document(CanonicalSessionHistoryEntry& entry, CanonicalNavigable& navigable, WebContentPage& population_page, Optional<WebContentPage::SourceOfNavigation> const& source, AllowPOST allow_POST, MayReadLocalFile may_read_local_file, RedirectsUpdateEntry redirects_update_entry, PopulationCompletionSteps completion_steps)
+{
+    m_entry = entry;
+    m_navigable = navigable.make_weak_ptr();
+    m_population_page = population_page;
+    // NB: The source document can be gone by now, which leaves the navigation's initiator origin.
+    if (source.has_value())
+        m_source_origin = source->client_context->origin;
+    else if (m_request.source_snapshot_params.fetch_client.has_value())
+        m_source_origin = m_request.history_entry.document_state.initiator_origin;
+    m_redirects_update_entry = redirects_update_entry;
+    m_population_completion_steps = move(completion_steps);
+    m_navigation_params_creation = population_page.start_creating_navigation_params(navigable, m_request, source, allow_POST, may_read_local_file, [weak_this = make_weak_ptr()](Web::HTML::NavigationPopulationResult result) {
+        if (weak_this)
+            weak_this->did_create_navigation_params(move(result));
+    });
+    if (!m_navigation_params_creation) {
+        m_population_completion_steps = nullptr;
+        return false;
+    }
+    return true;
+}
+
+void NavigationLoader::did_create_navigation_params(Web::HTML::NavigationPopulationResult result)
+{
+    if (!m_navigation_params_creation || !m_navigable)
+        return;
+    NonnullRefPtr protector = *this;
+    NonnullRefPtr creation = m_navigation_params_creation.release_nonnull();
+    auto& navigable = *m_navigable;
+
+    did_finish_navigation_params_creation(move(result), WebDriverBiDi::navigable_id(navigable));
+    if (m_redirects_update_entry == RedirectsUpdateEntry::Yes)
+        MUST(m_entry->update_from_descriptor(Web::HTML::create_session_history_entry_descriptor(m_request.history_entry, 0)));
+
+    if (!acquire_response_body_fetched_through(creation->response_body_client(), creation->response_body_request(), creation->same_site_context())) {
+        complete_population(nullptr);
+        return;
+    }
+    create_the_permissions_policy(navigable);
+    check_whether_the_response_creates_its_document(navigable, navigation_response_violation_reporter(navigable));
+
+    decide_response_handling();
+}
+
+void NavigationLoader::decide_response_handling()
+{
+    auto handling = determine_response_handling({});
+    auto const* bytes_to_read = handling.get_pointer<ResponseBodyBytesToRead>();
+    if (!bytes_to_read) {
+        did_decide_response_handling(handling.get<Web::HTML::NavigationResponseHandling>());
+        return;
+    }
+
+    if (!m_response_body_request || !m_response_body_request_server || !m_response_body_transfer_lease.has_value()) {
+        complete_population(nullptr);
+        return;
+    }
+    auto prefix = m_response_body_request_server->control_client().read_response_body_prefix(*m_response_body_transfer_lease, bytes_to_read->byte_count);
+    prefix->when_resolved([weak_this = make_weak_ptr()](Optional<ByteBuffer>& prefix) {
+        auto self = weak_this.strong_ref();
+        if (!self || !self->m_population_completion_steps)
+            return;
+        if (!prefix.has_value() || self->is_no_longer_the_ongoing_navigation()) {
+            self->end_population_before_deciding_response_handling();
+            return;
+        }
+        self->did_decide_response_handling(self->determine_response_handling(prefix->bytes()).get<Web::HTML::NavigationResponseHandling>());
+    });
+    prefix->when_rejected([weak_this = make_weak_ptr()](Error&) {
+        if (auto self = weak_this.strong_ref(); self && self->m_population_completion_steps)
+            self->end_population_before_deciding_response_handling();
+    });
+}
+
+// AD-HOC: A navigation that is no longer the ongoing navigation when its response's type is known does not act on
+//         its response. A reload whose traversal is ongoing still is.
+bool NavigationLoader::is_no_longer_the_ongoing_navigation() const
+{
+    if (!m_navigable || m_request.navigation_id.is_empty())
+        return false;
+    if (m_request.navigation_timing_type == Web::Bindings::NavigationTimingType::Reload && m_navigable->ongoing_navigation().has<CanonicalNavigable::Traversal>())
+        return false;
+    auto ongoing_navigation_id = m_navigable->ongoing_navigation_id();
+    return !ongoing_navigation_id.has_value() || *ongoing_navigation_id != m_request.navigation_id;
+}
+
+void NavigationLoader::end_population_before_deciding_response_handling()
+{
+    // NB: No process adopts the body, so none reports the request's end to DevTools.
+    auto const* body_handle = response_body_handle(*m_result);
+    auto view = m_navigable ? m_navigable->top_level_traversable().view() : Optional<ViewImplementation&> {};
+    if (body_handle && body_handle->devtools_request_id.has_value() && view.has_value()) {
+        Web::Fetch::Engine::Event::TransportActivity::RequestFinished finished { .total_size = 0, .timing_info = {}, .network_error = Requests::NetworkError::Unknown };
+        view->did_receive_network_activity(*body_handle->devtools_request_id, { .request_id = {}, .activity = move(finished) });
+    }
+    complete_population(nullptr);
+}
+
+void NavigationLoader::did_decide_response_handling(Web::HTML::NavigationResponseHandling handling)
+{
+    if (!m_navigable)
+        return;
+    NonnullRefPtr protector = *this;
+    auto& navigable = *m_navigable;
+    auto& population_page = *m_population_page;
+    m_result->response_handling = move(handling);
+
+    if (m_result->response_handling.has<Web::HTML::NavigationResponseHandledAsADownload>()) {
+        population_page.handle_navigation_response_as_a_download(*this);
+        m_handled_response_as_a_download = true;
+        m_result->navigation_params.get<Web::HTML::NavigationParamsDescriptor>().response.body = Empty {};
+        complete_population(population_page);
+        return;
+    }
+
+    m_document_state = m_entry->document_state;
+    auto page_or_error = navigable.obtain_page_to_populate_document(*m_entry, *this, population_page);
+    if (!page_or_error.is_error())
+        m_populated_document = page_or_error.value().document;
+
+    // Obtaining the page can replace the tab's process, whose change callbacks can cancel the population.
+    if (!m_population_completion_steps) {
+        abandon_populated_document();
+        return;
+    }
+    if (page_or_error.is_error()) {
+        warnln("Unable to obtain a page to populate the navigation's document: {}", page_or_error.error());
+        complete_population(nullptr);
+        return;
+    }
+    choose_page_to_populate(page_or_error.value().page);
+    queue_population_task();
+}
+
+void NavigationLoader::choose_page_to_populate(WebContentPage& page)
+{
+    m_page_to_populate = page;
+}
+
+RefPtr<CanonicalDocument> NavigationLoader::take_populated_document()
+{
+    return move(m_populated_document);
+}
+
+void NavigationLoader::queue_population_task()
+{
+    // Wait for the destination RequestServer to acknowledge the import before the page adopts it.
+    move_response_body_to(m_page_to_populate->client().request_server_site_bindings(), [weak_this = make_weak_ptr()](bool succeeded) {
+        if (!weak_this || !weak_this->m_population_completion_steps)
+            return;
+        if (!succeeded || !weak_this->m_page_to_populate->is_open()) {
+            weak_this->complete_population(nullptr);
+            return;
+        }
+        weak_this->let_host_adopt_response_body(*weak_this->m_page_to_populate, [weak_this](bool designated) {
+            if (weak_this)
+                weak_this->complete_population(designated ? weak_this->m_page_to_populate : nullptr);
+        });
+    });
+}
+
+void NavigationLoader::complete_population(RefPtr<WebContentPage> page)
+{
+    if (!m_population_completion_steps)
+        return;
+    if (page && !page->is_open())
+        page = nullptr;
+    if (!page)
+        abandon_populated_document();
+    NonnullRefPtr protector = *this;
+    auto completion_steps = move(m_population_completion_steps);
+    completion_steps(move(page));
+    m_populated_document = nullptr;
+}
+
+void NavigationLoader::cancel()
+{
+    m_navigation_params_creation = nullptr;
+    if (!m_population_completion_steps)
+        return;
+    m_population_completion_steps = nullptr;
+    abandon_populated_document();
+}
+
+void NavigationLoader::abandon_populated_document()
+{
+    if (auto document = move(m_populated_document); document && m_navigable)
+        m_navigable->abandon_populated_document(*m_document_state, *document);
+}
+
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
+void NavigationLoader::create_the_permissions_policy(CanonicalNavigable const& navigable)
 {
     auto* navigation_params = m_result->navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>();
     if (!navigation_params)
         return;
 
-    auto const& entry = m_request.history_entry;
-    auto const& target_snapshot_params = m_request.target_snapshot_params;
-    auto response_url = navigation_params->response.url_list.is_empty() ? entry.url : navigation_params->response.url_list.last();
-
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-from-a-srcdoc-resource
-    if (Web::HTML::url_matches_about_srcdoc(response_url)) {
-        // 3. Let responseOrigin be the result of determining the origin given response's URL, targetSnapshotParams's
-        //    sandboxing flags, and entry's document state's origin.
-        // AD-HOC: Determining the origin asserts that sourceOrigin is non-null for about:srcdoc, which the process that
-        //         gave entry need not uphold. Such a document gets a new opaque origin.
-        if (!entry.document_state.origin.has_value()) {
-            navigation_params->origin = URL::Origin::create_opaque();
-            return;
-        }
-        navigation_params->origin = Web::HTML::determine_the_origin(response_url, target_snapshot_params.sandboxing_flags, entry.document_state.origin);
-        return;
-    }
-
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching
-    // 10. Set finalSandboxFlags to the union of targetSnapshotParams's sandboxing flags and responsePolicyContainer's CSP
-    //     list's CSP-derived sandboxing flags.
-    // NB: The process that fetched the response created responsePolicyContainer, and its finalSandboxFlags hold the
-    //     CSP-derived sandboxing flags. Sandboxing flags only ever make an origin opaque, so the UI process takes them.
-    navigation_params->final_sandboxing_flag_set |= target_snapshot_params.sandboxing_flags;
-
-    // 11. Set responseOrigin to the result of determining the origin given response's URL, finalSandboxFlags, and
-    //     entry's document state's initiator origin.
-    navigation_params->origin = Web::HTML::determine_the_origin(response_url, navigation_params->final_sandboxing_flag_set, entry.document_state.initiator_origin);
+    // 2. Let permissionsPolicy be the result of creating a permissions policy from a response given navigationParams's
+    //    navigable's container, navigationParams's origin, and navigationParams's response.
+    // NB: The UI process creates it here, from the response's headers, so that the process creating the document
+    //     takes it with navigationParams.
+    navigation_params->permissions_policy = navigable.create_a_permissions_policy_from_a_response(navigation_params->origin, HTTP::HeaderList::create(navigation_params->response.headers));
 }
 
-void NavigationLoader::acquire_response_body(Function<void(bool)> completion_steps)
+// https://html.spec.whatwg.org/multipage/browsers.html#check-a-navigation-response's-adherence-to-its-embedder-policy
+// NB: response is only used for violation reports, which are not queued.
+static bool check_a_navigation_responses_adherence_to_its_embedder_policy(CanonicalNavigable const& navigable, Web::HTML::EmbedderPolicy const& response_policy)
+{
+    // 1. If navigable is not a child navigable, then return true.
+    auto const* container_document = navigable.container_document();
+    if (!container_document)
+        return true;
+
+    // 2. Let parentPolicy be navigable's container document's policy container's embedder policy.
+    auto const& parent_policy = container_document->embedder_policy();
+
+    // FIXME: 3. If parentPolicy's report-only value is compatible with cross-origin isolation and responsePolicy's value
+    //           is not, then queue a cross-origin embedder policy inheritance violation with response, "navigation",
+    //           parentPolicy's report-only reporting endpoint, "reporting", and navigable's container document's
+    //           relevant settings object.
+
+    // 4. If parentPolicy's value is not compatible with cross-origin isolation or responsePolicy's value is compatible
+    //    with cross-origin isolation, then return true.
+    if (!Web::HTML::is_compatible_with_cross_origin_isolation(parent_policy.value) || Web::HTML::is_compatible_with_cross_origin_isolation(response_policy.value))
+        return true;
+
+    // FIXME: 5. Queue a cross-origin embedder policy inheritance violation with response, "navigation", parentPolicy's
+    //           reporting endpoint, "enforce", and navigable's container document's relevant settings object.
+
+    // 6. Return false.
+    return false;
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document
+// NB: The UI process runs the checks that decide whether the response creates its document, as it holds navigable's
+//     ancestors' documents.
+void NavigationLoader::check_whether_the_response_creates_its_document(CanonicalNavigable const& navigable, NavigationResponseViolationReporter const& report_violation)
+{
+    auto* navigation_params = m_result->navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>();
+    if (!navigation_params)
+        return;
+
+    auto const& response_url = navigation_params->response.url_list.is_empty() ? m_request.history_entry.url : navigation_params->response.url_list.last();
+    Web::ContentSecurityPolicy::PolicyList csp_list { navigation_params->policy_container.csp_list };
+    Vector<URL::Origin> container_document_origins;
+    for (auto const* ancestor = navigable.parent(); ancestor; ancestor = ancestor->parent())
+        container_document_origins.append(ancestor->active_document().origin());
+    Web::ContentSecurityPolicy::NavigationResponseViolationReporter report_response_violation = [&](NonnullRefPtr<Web::ContentSecurityPolicy::Policy const> policy, Utf16FlyString const& directive_name) {
+        report_violation(*policy, directive_name, response_url);
+    };
+
+    auto blocked_with = [&] -> Optional<Utf16String> {
+        // 5. Queue a global task on the navigation and traversal task source, given navigable's active window, to run
+        //    these steps:
+        //    4. Otherwise, if any of the following are true:
+        //       - navigationParams is null;
+        //       - the result of should navigation response to navigation request of type in target be blocked by
+        //         Content Security Policy? given navigationParams's request, navigationParams's response,
+        //         navigationParams's policy container's CSP list, cspNavigationType, and navigable is "Blocked";
+        // FIXME: File spec issue stating that the request can be null (e.g. from a srcdoc resource).
+        if (navigation_params->request.has_value()
+            && Web::ContentSecurityPolicy::should_navigation_response_to_navigation_request_of_type_in_target_be_blocked_by_content_security_policy(response_url, csp_list, container_document_origins, report_response_violation) == Web::ContentSecurityPolicy::Directives::Directive::Result::Blocked) {
+            return "The request was denied."_utf16;
+        }
+
+        //       - navigationParams's reserved environment is non-null and the result of checking a navigation
+        //         response's adherence to its embedder policy given navigationParams's response, navigable, and
+        //         navigationParams's policy container's embedder policy is false; or
+        if (navigation_params->reserved_environment.has_value()
+            && !check_a_navigation_responses_adherence_to_its_embedder_policy(navigable, navigation_params->policy_container.embedder_policy)) {
+            return "Blocked by Cross-Origin-Embedder-Policy"_utf16;
+        }
+
+        //       - the result of checking a navigation response's adherence to `X-Frame-Options` given
+        //         navigationParams's response, navigable, navigationParams's policy container's CSP list, and
+        //         navigationParams's origin is false,
+        if (!Web::HTML::check_a_navigation_responses_adherence_to_x_frame_options(HTTP::HeaderList::create(navigation_params->response.headers), container_document_origins, csp_list, navigation_params->origin))
+            return "The request was denied."_utf16;
+        return {};
+    }();
+
+    //       then:
+    //       1. Set entry's document state's document to the result of creating a document for inline content that
+    //          doesn't have a DOM, given navigable, null, navTimingType, and userInvolvement. The inline content
+    //          should indicate to the user the sort of error that occurred.
+    // NB: The page that hosts the document queues the task, which creates that document for navigation params that are
+    //     null.
+    if (!blocked_with.has_value())
+        return;
+
+    auto error = blocked_with->to_utf8();
+    report_webdriver_bidi_response_end(error.bytes_as_string_view());
+    release_response_body();
+    m_result->navigation_params = Web::HTML::NavigationParamsNullOrError { blocked_with.release_value() };
+}
+
+bool NavigationLoader::acquire_response_body_fetched_through(RefPtr<NavigationRequestServerClient> client, RefPtr<Requests::Request> request, HTTP::Cookie::SameSiteContext same_site_context)
 {
     VERIFY(m_result.has_value());
     VERIFY(!m_response_body_request);
     VERIFY(!m_completion_steps);
 
+    auto const* body_handle = response_body_handle(*m_result);
+    if (!body_handle)
+        return true;
+    Requests::RequestTransferLeaseKey transfer_lease { body_handle->request_server_client_id, body_handle->request_server_request_id };
+    if (!client || !request || body_handle->request_server_client_id != client->client_id() || request->transfer_lease() != transfer_lease)
+        return false;
+
+    // The response lives in the RequestServer of the client that fetched it, which holds it until a host adopts it.
+    auto request_server = RequestServerManager::the().instance_for_client(transfer_lease.source_client_id);
+    if (!request_server)
+        return false;
+    m_response_body_client = move(client);
+    m_response_body_request = move(request);
+    m_response_body_request_server = request_server;
+    m_response_body_transfer_lease = transfer_lease;
+    m_same_site_context = same_site_context;
+    return true;
+}
+
+Optional<NavigationLoader::ResponseBodyForDownload> NavigationLoader::response_body_for_a_download() const
+{
+    if (!m_response_body_request || !m_response_body_transfer_lease.has_value())
+        return {};
+    return ResponseBodyForDownload {
+        .transfer_lease = *m_response_body_transfer_lease,
+        .owner_client_id = m_response_body_request->request_server_client_id(),
+        .same_site_context = m_same_site_context,
+    };
+}
+
+void NavigationLoader::did_hand_response_body_to_a_download()
+{
+    m_response_body_was_handed_off = true;
+}
+
+void NavigationLoader::set_response_body_callbacks(Requests::Request& request)
+{
+    auto weak_this = make_weak_ptr();
+    request.set_unbuffered_request_callbacks(
+        // NB: The request owns its callbacks, so it is alive while they run.
+        [weak_this](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Requests::CacheState) {
+            if (auto* loader = weak_this.ptr())
+                loader->did_acquire(true);
+        },
+        [](Requests::ResponseData) { },
+        [](Core::ImmutableBytes) { },
+        [weak_this](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError>) {
+            if (auto* loader = weak_this.ptr())
+                loader->did_acquire(false);
+        });
+}
+
+void NavigationLoader::move_response_body_to(RequestServerSiteBindings const& host_bindings, Function<void(bool)> completion_steps)
+{
+    VERIFY(!m_completion_steps);
     m_completion_steps = move(completion_steps);
 
     auto* body_handle = response_body_handle(*m_result);
@@ -154,33 +605,95 @@ void NavigationLoader::acquire_response_body(Function<void(bool)> completion_ste
         return;
     }
 
-    auto& request_client = Application::request_server_client(m_is_private);
-    auto request = request_client.adopt_request(
-        body_handle->request_server_client_id,
-        body_handle->request_server_request_id,
-        Requests::RequestClient::TransferLease::Yes);
+    // The host adopts the response through its client of the RequestServer of the document's top-level site.
+    auto top_level_site = m_top_level_site;
+    auto client_id = host_bindings.client_id_for(top_level_site);
+    if (!client_id.has_value()) {
+        top_level_site = {};
+        client_id = host_bindings.client_id();
+    }
+    auto request_server_or_null = client_id.has_value() ? RequestServerManager::the().instance_for_client(*client_id) : nullptr;
+    if (!request_server_or_null) {
+        did_acquire(false);
+        return;
+    }
+    auto& request_server = *request_server_or_null;
+    body_handle->request_server_top_level_site = top_level_site;
+
+    if (request_server.is_retired() || (m_response_body_request_server && m_response_body_request_server->is_retired())) {
+        did_acquire(false);
+        return;
+    }
+    if (!m_response_body_request || !m_response_body_request_server || m_response_body_request_server.ptr() == &request_server) {
+        did_acquire(true);
+        return;
+    }
+
+    // NB: The UI process adopts the response from the client that fetched it, to move it to the other RequestServer.
+    auto adopted = m_response_body_request_server->ui_client().adopt_request(m_response_body_transfer_lease->source_client_id, m_response_body_transfer_lease->source_request_id, Requests::RequestClient::TransferLease::Yes, m_response_body_request->request_server_client_id());
+    if (!adopted) {
+        did_acquire(false);
+        return;
+    }
+    adopted->set_body_delivery_paused(true);
+    // NB: The UI process's client holds the lease from here, so it is the one to release it if the move fails.
+    m_response_body_request = adopted;
+    auto exported = m_response_body_request_server->ui_client().export_request(*adopted);
+    if (exported.is_error()) {
+        warnln("Unable to move a navigation response between RequestServers: {}", exported.error());
+        did_acquire(false);
+        return;
+    }
+
+    auto request = request_server.ui_client().import_request(exported.release_value(), Requests::RequestClient::TransferLease::Yes);
     if (!request) {
         did_acquire(false);
         return;
     }
-    m_response_body_request_server_client_id = body_handle->request_server_client_id;
-    m_response_body_request_server_request_id = body_handle->request_server_request_id;
-
     request->set_body_delivery_paused(true);
+    set_response_body_callbacks(*request);
     m_response_body_request = request;
+    m_response_body_request_server = request_server;
 
+    // The handle names the lease the host adopts, which is now the UI process's request in the host's RequestServer.
+    body_handle->request_server_client_id = request_server.ui_client().request_server_client_id();
+    body_handle->request_server_request_id = request->id();
+    m_response_body_transfer_lease = Requests::RequestTransferLeaseKey { body_handle->request_server_client_id, body_handle->request_server_request_id };
+}
+
+void NavigationLoader::let_host_adopt_response_body(WebContentPage const& host, Function<void(bool)> steps)
+{
+    VERIFY(m_result.has_value());
+    VERIFY(!m_steps_after_adopter_designation);
+
+    auto* host_process = host.routed_connection();
+
+    // The host adopts the response through its client of the RequestServer that the body handle names.
+    Optional<int> host_client_id;
+    if (auto const* body_handle = response_body_handle(*m_result); body_handle && host_process)
+        host_client_id = host_process->request_server_site_bindings().client_id_for(body_handle->request_server_top_level_site);
+    if (!m_response_body_request || !m_response_body_request_server || m_response_body_request_server->is_retired() || !host_client_id.has_value()) {
+        steps(true);
+        return;
+    }
+
+    m_steps_after_adopter_designation = move(steps);
+    auto designation = m_response_body_request_server->control_client().designate_request_adopter(*m_response_body_transfer_lease, *host_client_id);
     auto weak_this = make_weak_ptr();
-    request->set_unbuffered_request_callbacks(
-        [weak_this](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Optional<Core::ImmutableBytes>, Optional<u64>, Requests::CameFromCache) {
-            if (auto* loader = weak_this.ptr())
-                loader->did_acquire(true);
-        },
-        [](Requests::ResponseData) {},
-        [](Core::ImmutableBytes) {},
-        [weak_this](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError>) {
-            if (auto* loader = weak_this.ptr())
-                loader->did_acquire(false);
-        });
+    designation->when_resolved([weak_this](Empty) {
+        if (auto* loader = weak_this.ptr())
+            loader->did_designate_response_body_adopter(true);
+    });
+    designation->when_rejected([weak_this](Error&) {
+        if (auto* loader = weak_this.ptr())
+            loader->did_designate_response_body_adopter(false);
+    });
+}
+
+void NavigationLoader::did_designate_response_body_adopter(bool designated)
+{
+    if (auto steps = move(m_steps_after_adopter_designation))
+        steps(designated);
 }
 
 Web::HTML::NavigationPopulationResult NavigationLoader::take_result()
@@ -188,13 +701,8 @@ Web::HTML::NavigationPopulationResult NavigationLoader::take_result()
     VERIFY(m_result.has_value());
     if (m_response_body_request)
         m_response_body_was_handed_off = true;
+    m_webdriver_bidi_response_end.clear();
     return m_result.release_value();
-}
-
-bool NavigationLoader::response_body_matches(int request_server_client_id, u64 request_server_request_id) const
-{
-    return m_response_body_request_server_client_id == request_server_client_id
-        && m_response_body_request_server_request_id == request_server_request_id;
 }
 
 void NavigationLoader::reclaim_response_body_after_failed_handoff()
@@ -211,36 +719,31 @@ Web::HTML::NavigationPopulationResult const& NavigationLoader::result() const
     return *m_result;
 }
 
-// The window of the document the navigation params create takes over their reserved environment's id, which the UI
-// process generates, and is in the agent cluster of the agent the UI process obtained for it. A navigation without a
-// reserved environment gets one with the id.
-void NavigationLoader::set_window(CanonicalWindow const& window)
+// The document the result creates takes the UI process's id for it. The navigation params name its window's id, in
+// their reserved environment if they have one, and the agent cluster of the agent the UI process obtained for it.
+void NavigationLoader::set_document(CanonicalDocument const& document, CanonicalNavigable const& navigable)
 {
     VERIFY(m_result.has_value());
+    m_result->document_id = document.id();
+    // NB: The process that created the navigation params has no say in the PDF viewer's origin.
+    m_result->pdf_viewer_origin = response_may_be_shown_in_the_pdf_viewer() ? URL::Origin::create_opaque() : Optional<URL::Origin> {};
+    if (auto top_level_origin = document.top_level_origin(); top_level_origin.has_value())
+        m_top_level_site = URL::Site::serialize_for_partitioning(*top_level_origin);
+
     auto* navigation_params = m_result->navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>();
     if (!navigation_params)
         return;
-    if (!navigation_params->reserved_environment.has_value()) {
-        navigation_params->reserved_environment = Web::HTML::NavigationEnvironmentDescriptor {
-            .id = {},
-            .creation_url = m_request.history_entry.url,
-            .top_level_creation_url = {},
-            .top_level_origin = {},
-        };
-    }
-    navigation_params->reserved_environment->id = window.relevant_settings_object().id();
+    auto const& window = document.relevant_global_object();
+    if (navigation_params->reserved_environment.has_value())
+        navigation_params->reserved_environment->id = window.relevant_settings_object().id();
+    else
+        navigation_params->environment_id = window.relevant_settings_object().id();
     navigation_params->agent_cluster_id = window.agent().agent_cluster_id();
-}
+    navigation_params->agent_cluster_is_origin_keyed = window.agent().agent_cluster_is_origin_keyed();
+    navigation_params->agent_cluster_cross_origin_isolation_mode = window.agent().agent_cluster_cross_origin_isolation_mode();
 
-void NavigationLoader::discard(IsPrivate is_private, Web::HTML::NavigationPopulationResult& result)
-{
-    auto* body_handle = response_body_handle(result);
-    if (!body_handle)
-        return;
-
-    auto request = Application::request_server_client(is_private).adopt_request(body_handle->request_server_client_id, body_handle->request_server_request_id);
-    if (request)
-        request->stop();
+    if (&document.browsing_context() != &navigable.active_browsing_context())
+        navigation_params->new_browsing_context_group_id = document.browsing_context().group()->id();
 }
 
 void NavigationLoader::did_acquire(bool succeeded)
@@ -261,12 +764,24 @@ void NavigationLoader::release_response_body()
     // local reference before that IPC is handled must not release the lease or cancel the request being transferred.
     if (m_response_body_was_handed_off) {
         m_response_body_request = nullptr;
+        m_response_body_client = nullptr;
         return;
     }
 
     m_response_body_request->release_transfer_lease();
     m_response_body_request->stop();
     m_response_body_request = nullptr;
+    m_response_body_client = nullptr;
+}
+
+NavigationResponseViolationReporter navigation_response_violation_reporter(CanonicalNavigable const& navigable)
+{
+    return [document = NonnullRefPtr { navigable.active_document() }, navigable_id = navigable.id()](Web::ContentSecurityPolicy::Policy const& policy, Utf16FlyString const& directive, URL::URL const& resource) {
+        auto const& host = document->host();
+        if (!host || !host->is_open())
+            return;
+        host->async_report_navigation_response_violation(navigable_id, policy.serialize(), directive.to_utf16_string(), resource);
+    };
 }
 
 }

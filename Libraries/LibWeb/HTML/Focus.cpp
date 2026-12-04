@@ -9,6 +9,7 @@
 #include <AK/TypeCasts.h>
 #include <AK/Vector.h>
 #include <LibGC/Root.h>
+#include <LibGC/RootVector.h>
 #include <LibWeb/Bindings/CSS.h>
 #include <LibWeb/CSS/Invalidation/PseudoClassInvalidator.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
@@ -17,13 +18,13 @@
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/Focus.h>
-#include <LibWeb/HTML/HTMLAreaElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Navigation.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Page/Page.h>
@@ -37,8 +38,11 @@ static void fire_a_focus_event(GC::Ptr<DOM::EventTarget> focus_event_target, GC:
     // To fire a focus event named e at an element t with a given related target r, fire an event named e at t, using FocusEvent,
     // with the relatedTarget attribute initialized to r, the view attribute initialized to t's node document's relevant global
     // object, and the composed flag set.
-    UIEvents::FocusEventInit focus_event_init {};
-    focus_event_init.related_target = related_focus_target;
+    UIEvents::UIEventInit focus_event_init {};
+    // AD-HOC: support bubbling focus events, used for focusin & focusout.
+    //         See: https://github.com/whatwg/html/issues/3514
+    focus_event_init.bubbles = bubbles;
+    focus_event_init.composed = true;
 
     auto& realm = [&]() -> JS::Realm& {
         if (auto* node = as_if<DOM::Node>(focus_event_target.ptr()))
@@ -51,13 +55,38 @@ static void fire_a_focus_event(GC::Ptr<DOM::EventTarget> focus_event_target, GC:
     auto& global_object = realm.global_object();
     focus_event_init.view = relevant_window(global_object).window();
 
-    auto focus_event_name = event_name.to_utf16_string().to_utf8();
-    auto focus_event = UIEvents::FocusEvent::create(FlyString { focus_event_name }, focus_event_init, HighResolutionTime::current_high_resolution_time(global_object));
-    // AD-HOC: support bubbling focus events, used for focusin & focusout.
-    //         See: https://github.com/whatwg/html/issues/3514
-    focus_event->set_bubbles(bubbles);
-    focus_event->set_composed(true);
+    auto focus_event = UIEvents::create_focus_event(event_name, focus_event_init, related_focus_target, HighResolutionTime::current_high_resolution_time(global_object));
     focus_event_target->dispatch_event(focus_event);
+}
+
+void dispatch_system_focus_events(DOM::Document& document, bool has_focus)
+{
+    TemporaryExecutionContext execution_context { document.relevant_settings_object() };
+
+    GC::Ptr<DOM::Element> element = as_if<DOM::Element>(document.focused_area().ptr());
+
+    auto dispatch_element_events = [&] {
+        if (!element || document.focused_area() != element)
+            return;
+
+        fire_a_focus_event(element, nullptr, has_focus ? EventNames::focus : EventNames::blur, false);
+
+        if (document.focused_area() == element && document.page().client().has_focus() == has_focus)
+            fire_a_focus_event(element, nullptr, has_focus ? EventNames::focusin : EventNames::focusout, true);
+    };
+
+    if (!has_focus)
+        dispatch_element_events();
+
+    if (document.page().client().has_focus() != has_focus)
+        return;
+
+    fire_a_focus_event(document.window(), nullptr, has_focus ? EventNames::focus : EventNames::blur, false);
+
+    auto navigable = document.page().hosted_focused_navigable();
+
+    if (has_focus && document.page().client().has_focus() && navigable && navigable->active_document().ptr() == &document)
+        dispatch_element_events();
 }
 
 static void designate_document_viewport_as_focused_area(DOM::Document& document)
@@ -82,6 +111,16 @@ static GC::Ptr<Navigable> focus_root(DOM::Document& document)
     return navigable->top_level_traversable();
 }
 
+// The currently focused area of root, or without system focus, the area the tab's focused navigable shows: where focus
+// would be with system focus. Starting at the focused navigable means a focused area another process took focus from
+// doesn't count as focused.
+static GC::Ptr<DOM::Node> currently_or_otherwise_focused_area(Navigable& root)
+{
+    if (root.page().client().has_focus())
+        return root.currently_focused_area();
+    return root.focused_area_shown_by_focused_navigable_regardless_of_system_focus();
+}
+
 static GC::Ptr<Navigable> navigable_of_focused_area(DOM::Node& focused_area)
 {
     if (auto* container = as_if<NavigableContainer>(focused_area)) {
@@ -97,8 +136,29 @@ static bool is_top_level_document_viewport(DOM::Node const* node)
     return document && document->navigable() && !document->navigable()->parent();
 }
 
+// Whether a listener can run on `element` as its blur and focusout events are dispatched: on its flat tree path, or on
+// its document or window.
+static bool a_handler_may_read_style_during_blur(DOM::Element& element)
+{
+    auto listens = [](DOM::EventTarget const& target) {
+        return target.has_event_listener(HTML::EventNames::blur) || target.has_event_listener(HTML::EventNames::focusout);
+    };
+    for (DOM::Node* node = &element; node; node = node->flat_tree_parent()) {
+        if (listens(*node))
+            return true;
+    }
+    return listens(element.document()) || listens(relevant_window(element));
+}
+
+static bool container_has_explicit_focus(GC::Ptr<NavigableContainer> container)
+{
+    return container
+        && container->document().focused_area() == container
+        && container->document().focused_container_has_explicit_focus();
+}
+
 // https://html.spec.whatwg.org/multipage/interaction.html#focus-update-steps
-void run_focus_update_steps(Vector<GC::Root<DOM::Node>> old_chain, Vector<GC::Root<DOM::Node>> new_chain, GC::Ptr<DOM::Node> new_focus_target)
+void run_focus_update_steps(Vector<GC::Root<DOM::Node>> old_chain, Vector<GC::Root<DOM::Node>> new_chain, GC::Ptr<DOM::Node> new_focus_target, GC::Ptr<NavigableContainer> explicitly_focused_container)
 {
     // The focus update steps, given an old chain, a new chain, and a new focus target respectively, are as follows:
 
@@ -114,19 +174,44 @@ void run_focus_update_steps(Vector<GC::Root<DOM::Node>> old_chain, Vector<GC::Ro
     auto new_focus_target_is_document_viewport = new_focus_target && new_focus_target->is_document();
     GC::Ptr<DOM::Node> focus_transition_source;
     Vector<GC::Root<DOM::Element>> old_focus_within_chain;
+    bool focus_transition_source_indicated_focus = false;
+    bool focus_state_published_for_blur_handlers = false;
 
     auto build_focus_within_chain = [](GC::Ptr<DOM::Node> source) {
         Vector<GC::Root<DOM::Element>> chain;
         for (auto* node = source.ptr(); node; node = node->flat_tree_parent()) {
-            if (auto* element = as_if<DOM::Element>(*node))
+            if (auto* element = as_if<DOM::Element>(*node)) {
                 chain.append(*element);
+                if (element->rendered_in_top_layer())
+                    break;
+            }
         }
         return chain;
+    };
+
+    // AD-HOC: What a blur handler reads of the old area's style is what it matches now, while the focusability check of
+    //         the new area runs over the state the old area left, so that a selector keeping the new area rendered
+    //         does not hide it first.
+    auto publish_focus_state_of_transition_source = [&](bool focused) {
+        auto* element = as_if<DOM::Element>(focus_transition_source.ptr());
+        if (!element)
+            return;
+        CSS::record_element_state_changed(*element, CSS::PseudoClass::Focus, focused);
+        if (focus_transition_source_indicated_focus)
+            CSS::record_element_state_changed(*element, CSS::PseudoClass::FocusVisible, focused);
+        for (auto& ancestor : old_focus_within_chain)
+            CSS::record_element_state_changed(*ancestor, CSS::PseudoClass::FocusWithin, focused);
+    };
+
+    auto restore_focus_state_for_focusability_check = [&] {
+        if (exchange(focus_state_published_for_blur_handlers, false))
+            publish_focus_state_of_transition_source(true);
     };
 
     auto finish_focus_transition = [&](GC::Ptr<DOM::Node> destination) {
         if (!focus_transition_source)
             return;
+        restore_focus_state_for_focusability_check();
 
         CSS::Invalidation::invalidate_style_after_pseudo_class_state_change(CSS::PseudoClass::Focus, focus_transition_source, destination);
         CSS::Invalidation::invalidate_style_after_pseudo_class_state_change(CSS::PseudoClass::FocusVisible, focus_transition_source, destination);
@@ -161,6 +246,25 @@ void run_focus_update_steps(Vector<GC::Root<DOM::Node>> old_chain, Vector<GC::Ro
         return nullptr;
     };
 
+    // AD-HOC: Chromium and WebKit fire element focus/blur events on a navigable container only when it was itself
+    //         focused. The specification does not distinguish this from focus in the container's contents:
+    //         https://github.com/whatwg/html/issues/11873
+    auto dispatch_explicit_container_focus_events = [&]() {
+        if (!container_has_explicit_focus(explicitly_focused_container) || !explicitly_focused_container->document().page().client().has_focus())
+            return;
+
+        GC::Ptr<DOM::EventTarget> related_focus_target;
+        if (!new_chain.is_empty() && new_chain.last().ptr() == explicitly_focused_container.ptr() && !old_chain.is_empty() && is<DOM::Element>(*old_chain.last()))
+            related_focus_target = old_chain.last();
+
+        fire_a_focus_event(explicitly_focused_container, related_focus_target, HTML::EventNames::focus, false);
+
+        if (!container_has_explicit_focus(explicitly_focused_container) || !explicitly_focused_container->document().page().client().has_focus())
+            return;
+
+        fire_a_focus_event(explicitly_focused_container, related_focus_target, HTML::EventNames::focusin, true);
+    };
+
     // 2. For each entry entry in old chain, in order, run these substeps:
     for (auto& entry : old_chain) {
         // 1. If entry is an input element
@@ -186,7 +290,10 @@ void run_focus_update_steps(Vector<GC::Root<DOM::Node>> old_chain, Vector<GC::Ro
         //    If entry is a Document object, let blur event target be that Document object's relevant global object.
         //    Otherwise, let blur event target be null.
         GC::Ptr<DOM::EventTarget> blur_event_target;
-        if (is<DOM::Element>(*entry))
+        if (is<NavigableContainer>(*entry) && !entry->document().focused_container_has_explicit_focus()) {
+            // AD-HOC: Suppress events for containers designated only by descendant focus.
+            //         https://github.com/whatwg/html/issues/11873
+        } else if (is<DOM::Element>(*entry))
             blur_event_target = entry;
         else if (is<DOM::Document>(*entry))
             blur_event_target = &relevant_window(*entry);
@@ -213,8 +320,13 @@ void run_focus_update_steps(Vector<GC::Root<DOM::Node>> old_chain, Vector<GC::Ro
             if (preserve_focus_state) {
                 focus_transition_source = element;
                 old_focus_within_chain = build_focus_within_chain(element);
+                focus_transition_source_indicated_focus = element->should_indicate_focus();
             }
             element->document().set_focused_area(nullptr, preserve_focus_state ? DOM::Document::InvalidateFocusPseudoClasses::No : DOM::Document::InvalidateFocusPseudoClasses::Yes);
+            if (preserve_focus_state && a_handler_may_read_style_during_blur(*element)) {
+                publish_focus_state_of_transition_source(false);
+                focus_state_published_for_blur_handlers = true;
+            }
         }
 
         // 4. If blur event target is not null, fire a focus event named blur at blur event target, with related blur
@@ -246,12 +358,18 @@ void run_focus_update_steps(Vector<GC::Root<DOM::Node>> old_chain, Vector<GC::Ro
     if (new_focus_target_is_document_viewport)
         designate_document_viewport_as_focused_area(as<DOM::Document>(*new_focus_target));
 
+    // NB: The container may have been removed with the common chain tail, e.g. after contentWindow.focus(). Record
+    //     explicit focus before content Window handlers run, and dispatch its events after them.
+    if (explicitly_focused_container && explicitly_focused_container->document().focused_area() == explicitly_focused_container)
+        explicitly_focused_container->document().set_focused_container_has_explicit_focus(true);
+
     // 4. For each entry entry in new chain, in reverse order, run these substeps:
     for (auto& entry : new_chain.in_reverse()) {
         // 1. If entry is a focusable area, and the focused area of the document is not entry:
         if (entry->is_document()) {
             designate_document_viewport_as_focused_area(entry->document());
         } else if (entry->document().focused_area().ptr() != entry.ptr()) {
+            restore_focus_state_for_focusability_check();
             if (entry->is_focusable()) {
                 relevant_window(*entry).navigation()->set_focus_changed_during_ongoing_navigation(true);
 
@@ -264,6 +382,9 @@ void run_focus_update_steps(Vector<GC::Root<DOM::Node>> old_chain, Vector<GC::Ro
             }
         }
 
+        if (entry.ptr() == explicitly_focused_container.ptr() && entry->document().focused_area().ptr() == entry.ptr())
+            entry->document().set_focused_container_has_explicit_focus(true);
+
         // 2. If entry is an element, let focus event target be entry.
         //    If entry is a Document object, let focus event target be that Document object's relevant global object.
         //    Otherwise, let focus event target be null.
@@ -272,6 +393,8 @@ void run_focus_update_steps(Vector<GC::Root<DOM::Node>> old_chain, Vector<GC::Ro
             // The viewport does not fire a focus event. The Document object is only its surrogate.
         } else if (is<DOM::Document>(*entry)) {
             focus_event_target = &relevant_window(*entry);
+        } else if (is<NavigableContainer>(*entry)) {
+            // Container element events are dispatched after this loop.
         } else if (is<DOM::Element>(*entry)) {
             focus_event_target = *entry;
         }
@@ -292,20 +415,37 @@ void run_focus_update_steps(Vector<GC::Root<DOM::Node>> old_chain, Vector<GC::Ro
         //    focus target as the related target.
         // FIXME: NOTE: In some cases, e.g. if entry is an area element's shape, a scrollable region, or a viewport, no event
         //       is fired.
-        if (focus_event_target) {
+        // AD-HOC: Script can change the designated focus chain without system focus. Match other browsers by
+        //         deferring focus events until system focus returns:
+        //         https://w3c.github.io/uievents/#events-focusevent-doc-focus
+        if (focus_event_target && entry->document().page().client().has_focus()) {
             auto focused_before_dispatch = currently_focused_area();
             fire_a_focus_event(focus_event_target, related_focus_target, HTML::EventNames::focus, false);
+
+            // AD-HOC: A focus handler moved focus; the nested update owns the designation and has fired the
+            //         events for the new area. See above. Stop before the focusin too: a focusin at the entry
+            //         focus just left, with the newly focused element as its relatedTarget, tells a focusin
+            //         listener that focus arrived here from there, when it went the other way. The spec's steps
+            //         don't account for a handler moving focus at all:
+            //         https://github.com/whatwg/html/issues/12329
+            if (currently_focused_area() != focused_before_dispatch) {
+                dispatch_explicit_container_focus_events();
+                return;
+            }
 
             // AD-HOC: dispatch focusin
             fire_a_focus_event(focus_event_target, related_focus_target, HTML::EventNames::focusin, true);
 
             // AD-HOC: A handler moved focus; the nested update owns the designation. See above.
-            if (currently_focused_area() != focused_before_dispatch)
+            if (currently_focused_area() != focused_before_dispatch) {
+                dispatch_explicit_container_focus_events();
                 return;
+            }
         }
     }
 
     finish_focus_transition(new_focus_target);
+    dispatch_explicit_container_focus_events();
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#focus-chain
@@ -360,124 +500,55 @@ static bool document_has_focusable_viewport(DOM::Document& document)
 
 static bool is_inert_for_focus(DOM::Node const& node)
 {
-    // The shapes of area elements in an image map have their associated img element as their DOM anchor, so inertness
-    // applies to the image rather than the area element. HTMLAreaElement::is_focusable() accounts for the inertness of
-    // the associated image.
-    if (is<HTMLAreaElement>(node))
-        return false;
-
-    return node.find_in_shadow_including_ancestry([](auto const& ancestor) {
-        return ancestor.is_inert();
-    });
+    return DOM::RustFFI::rust_html_is_inert_for_focus(&node);
 }
 
+// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
+// NB: libweb_rust works this out, see Rust/src/html/focus.rs.
 static bool is_focusable_area(DOM::Node& node)
 {
-    if (node.is_document())
-        return document_has_focusable_viewport(node.document());
-
-    if (is_inert_for_focus(node))
-        return false;
-
-    if (auto* element = as_if<DOM::Element>(&node); element && element->is_shadow_host() && element->shadow_root()->delegates_focus())
-        return false;
-
-    return node.is_focusable();
+    return DOM::RustFFI::rust_html_is_focusable_area(&node);
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#get-the-focusable-area
-static GC::Ptr<DOM::Node> get_focusable_area(DOM::Node& focus_target, FocusTrigger focus_trigger);
-
-// https://html.spec.whatwg.org/multipage/interaction.html#focus-delegate
-static GC::Ptr<DOM::Node> focus_delegate(DOM::Node& focus_target, FocusTrigger focus_trigger)
-{
-    GC::Ptr<DOM::Node> where_to_look = focus_target;
-
-    // 1. If focusTarget is a shadow host and its shadow root's delegates focus is false, then return null.
-    // 2. Let whereToLook be focusTarget.
-    // 3. If whereToLook is a shadow host, then set whereToLook to whereToLook's shadow root.
-    if (auto* element = as_if<DOM::Element>(&focus_target); element && element->is_shadow_host()) {
-        auto shadow_root = element->shadow_root();
-        if (!shadow_root->delegates_focus())
-            return nullptr;
-        where_to_look = shadow_root;
-    }
-
-    // FIXME: 4. Let autofocusDelegate be the autofocus delegate for whereToLook given focusTrigger.
-    // FIXME: 5. If autofocusDelegate is not null, then return autofocusDelegate.
-
-    // 6. For each descendant of whereToLook's descendants, in tree order:
-    for (auto* descendant = where_to_look->first_child(); descendant; descendant = descendant->next_in_pre_order(where_to_look.ptr())) {
-        // FIXME: 1. Let focusableArea be null.
-        // FIXME: 2. If focusTarget is a dialog element and descendant is sequentially focusable, then
-        //           set focusableArea to descendant.
-
-        // 3. Otherwise, if focusTarget is not a dialog and descendant is a focusable area, set
-        //    focusableArea to descendant.
-        if (is_focusable_area(*descendant))
-            return descendant;
-
-        // 4. Otherwise, set focusableArea to the result of getting the focusable area for descendant
-        //    given focusTrigger.
-        if (auto focusable_area = get_focusable_area(*descendant, focus_trigger))
-            return focusable_area;
-    }
-
-    // 7. Return null.
-    return nullptr;
-}
-
+// NB: libweb_rust works this out, see Rust/src/html/focus.rs.
 static GC::Ptr<DOM::Node> get_focusable_area(DOM::Node& focus_target, FocusTrigger focus_trigger)
 {
-    // FIXME: Implement the rest of the get the focusable area algorithm.
+    return const_cast<DOM::Node*>(DOM::RustFFI::rust_html_get_the_focusable_area(&focus_target, static_cast<DOM::RustFFI::FocusTrigger>(focus_trigger)));
+}
 
-    // If focus target is the document element of its Document, return the Document's viewport.
-    if (auto* element = as_if<DOM::Element>(&focus_target); element && element == element->document().document_element()) {
-        auto& document = element->document();
-        if (document_has_focusable_viewport(document))
-            return &document;
-    }
+// NB: Whether the document has a focused area that the focus fixup rule may find not focusable. The viewport is
+//     focusable, and a container stands for its child navigable's viewport in the parent's focus chain. The child
+//     document handles its own focused area; an inert container does not make that document inert.
+bool focus_fixup_rule_may_apply(DOM::Document const& document)
+{
+    auto focused_area = document.focused_area();
+    if (!focused_area)
+        return false;
+    auto const* container = as_if<NavigableContainer>(focused_area.ptr());
+    return !container || !container->content_navigable();
+}
 
-    // If focus target is a navigable container with a non-null content navigable, return the
-    // navigable container's content navigable's active document.
-    if (auto* navigable_container = as_if<NavigableContainer>(&focus_target)) {
-        if (!is_inert_for_focus(*navigable_container) && navigable_container->meets_focusable_area_rendering_requirements()) {
-            if (auto content_navigable = navigable_container->content_navigable()) {
-                // NB: The active document of a navigable another process hosts is there. The focusing steps focus it
-                //     through its container.
-                auto* local_navigable = as_if<LocalNavigable>(*content_navigable);
-                if (!local_navigable)
-                    return navigable_container;
-                return local_navigable->active_document();
-            }
-        }
-    }
+// https://html.spec.whatwg.org/multipage/interaction.html#focus-fixup-rule
+bool focus_fixup_rule_applies(DOM::Document& document)
+{
+    return focus_fixup_rule_may_apply(document) && !is_focusable_area(*document.focused_area());
+}
 
-    // If focus target is a shadow host whose shadow root's delegates focus is true:
-    if (auto* element = as_if<DOM::Element>(&focus_target); element && element->is_shadow_host() && element->shadow_root()->delegates_focus()) {
-        if (is_inert_for_focus(*element))
-            return nullptr;
+// https://html.spec.whatwg.org/multipage/interaction.html#focus-fixup-rule
+void run_focus_fixup_rule(DOM::Document& document)
+{
+    if (!focus_fixup_rule_applies(document))
+        return;
 
-        // 1. Let focusedElement be the currently focused area of a top-level traversable's DOM anchor.
-        if (auto root = focus_root(element->document())) {
-            if (auto focused_element = root->currently_focused_area()) {
-                // 2. If focus target is a shadow-including inclusive ancestor of focusedElement, then
-                //    return focusedElement.
-                if (element->is_shadow_including_inclusive_ancestor_of(*focused_element))
-                    return focused_element;
-            }
-        }
-
-        // 3. Return the focus delegate for focus target given focus trigger.
-        return focus_delegate(focus_target, focus_trigger);
-    }
-
-    return nullptr;
+    TemporaryExecutionContext execution_context { document.relevant_settings_object() };
+    run_focusing_steps(&document);
+    relevant_window(document).navigation()->set_focus_changed_during_ongoing_navigation(false);
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#focusing-steps
 // FIXME: This should accept more types.
-void run_focusing_steps(GC::Ptr<DOM::Node> new_focus_target, GC::Ptr<DOM::Node> fallback_target, FocusTrigger focus_trigger, ScrollIntoView scroll_into_view)
+void run_focusing_steps(GC::Ptr<DOM::Node> new_focus_target, GC::Ptr<DOM::Node> fallback_target, FocusTrigger focus_trigger, ScrollIntoView scroll_into_view, Optional<bool> focus_visible)
 {
     // 1. If new focus target is not a focusable area, then set new focus target to the result of getting the focusable
     //    area for new focus target, given focus trigger if it was passed.
@@ -503,16 +574,20 @@ void run_focusing_steps(GC::Ptr<DOM::Node> new_focus_target, GC::Ptr<DOM::Node> 
             return;
     }
 
+    GC::Ptr<NavigableContainer> explicitly_focused_container = as_if<NavigableContainer>(new_focus_target.ptr());
+
     // 3. If new focus target is a navigable container with non-null content navigable, then set new focus target to the content navigable's active document.
     GC::Ptr<RemoteNavigable> remote_content_navigable;
-    if (auto* navigable_container = as_if<NavigableContainer>(*new_focus_target)) {
-        if (auto content_navigable = navigable_container->content_navigable()) {
+    if (explicitly_focused_container) {
+        if (auto content_navigable = explicitly_focused_container->content_navigable()) {
             // NB: The active document of a navigable another process hosts is there, and that process runs these steps
             //     for it. The container stands for it in the rest of these steps, as the focused area of its node
             //     document.
-            if (auto* local_navigable = as_if<LocalNavigable>(*content_navigable))
+            if (auto* local_navigable = as_if<LocalNavigable>(*content_navigable)) {
                 new_focus_target = local_navigable->active_document();
-            else
+                if (!new_focus_target)
+                    return;
+            } else
                 remote_content_navigable = as<RemoteNavigable>(*content_navigable);
         }
     }
@@ -521,6 +596,14 @@ void run_focusing_steps(GC::Ptr<DOM::Node> new_focus_target, GC::Ptr<DOM::Node> 
     if (is_inert_for_focus(*new_focus_target))
         return;
 
+    // AD-HOC: Match Chromium and WebKit: refocusing the container preserves descendant focus.
+    //         https://github.com/whatwg/html/issues/11873
+    if (container_has_explicit_focus(explicitly_focused_container)) {
+        if (focus_visible.has_value())
+            explicitly_focused_container->document().request_focus_visibility_for_focused_element(*focus_visible);
+        return;
+    }
+
     if (remote_content_navigable)
         new_focus_target->document().page().client().request_focusing_steps_for_remote_navigable(*remote_content_navigable, focus_trigger);
 
@@ -528,8 +611,17 @@ void run_focusing_steps(GC::Ptr<DOM::Node> new_focus_target, GC::Ptr<DOM::Node> 
     auto root = focus_root(new_focus_target->document());
     if (!root)
         return;
-    if (new_focus_target.ptr() == root->currently_focused_area().ptr())
+    // AD-HOC: Without system focus, the currently focused area of the top-level traversable is null, so the spec's
+    //         check never matches. Focusing the area that keeps focus then fires the focus events again, and a page
+    //         whose focus handler focuses its own target again recurses until the stack runs out. Compare against the
+    //         area that would be focused with system focus.
+    if (new_focus_target.ptr() == currently_or_otherwise_focused_area(*root).ptr() && !explicitly_focused_container) {
+        // NB: focus()'s focusVisible option still applies to the element that already has focus, e.g. the delegate a
+        //     shadow host resolved to.
+        if (focus_visible.has_value())
+            new_focus_target->document().request_focus_visibility_for_focused_element(*focus_visible);
         return;
+    }
 
     // 6. Let old chain be the current focus chain of the top-level browsing context in which
     //    new focus target finds itself.
@@ -540,6 +632,9 @@ void run_focusing_steps(GC::Ptr<DOM::Node> new_focus_target, GC::Ptr<DOM::Node> 
 
     // AD-HOC: Remember last focus trigger for :focus-visible / focus indication.
     new_focus_target->document().set_last_focus_trigger(focus_trigger);
+    new_focus_target->document().set_requested_focus_visibility(new_focus_target, focus_visible);
+    if (focus_trigger == FocusTrigger::Click || focus_trigger == FocusTrigger::Key)
+        new_focus_target->document().set_last_user_focus_was_by_pointer(focus_trigger == FocusTrigger::Click);
 
     // NB: The tab's focused navigable shows the walk below a top-level traversable another process hosts, and the other
     //     pages of the tab follow it, so it moves to the navigable of new focus target before any focus event fires.
@@ -547,11 +642,20 @@ void run_focusing_steps(GC::Ptr<DOM::Node> new_focus_target, GC::Ptr<DOM::Node> 
         navigable->page().set_focused_navigable(*navigable);
 
     // 8. Run the focus update steps with old chain, new chain, and new focus target respectively.
-    run_focus_update_steps(move(old_chain), move(new_chain), new_focus_target);
+    run_focus_update_steps(move(old_chain), move(new_chain), new_focus_target, explicitly_focused_container);
 
     // INTEROP: Keyboard input follows the deepest focused navigable. Focus event handlers can move focus reentrantly,
     //          so derive the input target from the final focused area instead of the target which began this update.
-    auto focused_area = root->currently_focused_area();
+    // NB: The walk from root stops at a container another process hosts, so focus in or below a local root below such
+    //     a container is found from the tab's focused navigable, unless a focus event handler has moved the tab's
+    //     focused navigable out of that local root.
+    GC::Ptr<DOM::Node> focused_area;
+    if (auto* local_navigable = as_if<LocalNavigable>(new_focus_target->document().navigable().ptr())) {
+        if (auto local_root = local_navigable->local_root(); local_root.ptr() != root.ptr())
+            focused_area = local_root->currently_focused_area_shown_by_focused_navigable();
+    }
+    if (!focused_area)
+        focused_area = root->currently_focused_area();
     if (focused_area) {
         if (auto navigable = navigable_of_focused_area(*focused_area))
             navigable->page().set_focused_navigable(*navigable);
@@ -579,10 +683,21 @@ void run_focusing_steps(GC::Ptr<DOM::Node> new_focus_target, GC::Ptr<DOM::Node> 
     if (!focused_element || is<NavigableContainer>(*focused_element))
         return;
 
-    Bindings::ScrollIntoViewOptions scroll_options;
-    scroll_options.block = Bindings::ScrollLogicalPosition::Nearest;
-    scroll_options.inline_ = Bindings::ScrollLogicalPosition::Nearest;
-    (void)focused_element->scroll_into_view(scroll_options, {});
+    HTML::ScrollIntoViewOptions scroll_options;
+    auto scroll_mode = DOM::ScrollIntoViewMode::Always;
+    if (focus_trigger == FocusTrigger::Script || focus_trigger == FocusTrigger::Key) {
+        // https://html.spec.whatwg.org/multipage/interaction.html#dom-focus
+        // 4. If options["preventScroll"] is false, then scroll a target into view given this, "auto",
+        //    "center", and "center".
+        // AD-HOC: Use the same alignment for sequential keyboard focus, for interoperability.
+        scroll_options.block = Bindings::ScrollLogicalPosition::Center;
+        scroll_options.inline_ = Bindings::ScrollLogicalPosition::Center;
+        scroll_mode = DOM::ScrollIntoViewMode::IfNeeded;
+    } else {
+        scroll_options.block = Bindings::ScrollLogicalPosition::Nearest;
+        scroll_options.inline_ = Bindings::ScrollLogicalPosition::Nearest;
+    }
+    (void)focused_element->scroll_into_view(scroll_options, {}, scroll_mode);
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#unfocusing-steps
@@ -682,6 +797,90 @@ void run_unfocusing_steps(GC::Ptr<DOM::Node> old_focus_target)
     //       area of a top-level traversable. For example, if the currently focused area of a top-level traversable is a
     //       viewport, then it will usually keep its focus regardless until another focusable area is explicitly focused
     //       with the focusing steps.
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#sequential-navigation-search-algorithm
+// NB: libweb_rust runs the algorithm, see Rust/src/html/focus.rs.
+GC::Ptr<DOM::Element> sequential_navigation_search(Variant<GC::Ref<LocalNavigable>, GC::Ref<DOM::Node>> starting_point, SequentialFocusDirection direction, SelectionMechanism selection_mechanism)
+{
+    static_assert(to_underlying(SequentialFocusDirection::Forward) == to_underlying(DOM::RustFFI::SequentialFocusDirection::Forward));
+    static_assert(to_underlying(SequentialFocusDirection::Backward) == to_underlying(DOM::RustFFI::SequentialFocusDirection::Backward));
+    static_assert(to_underlying(SelectionMechanism::DOM) == to_underlying(DOM::RustFFI::SelectionMechanism::Dom));
+    static_assert(to_underlying(SelectionMechanism::Sequential) == to_underlying(DOM::RustFFI::SelectionMechanism::Sequential));
+
+    // NB: A navigable starting point is given to libweb_rust as its active document.
+    GC::Ptr<DOM::Node> node;
+    auto starting_point_is_navigable = starting_point.has<GC::Ref<LocalNavigable>>();
+    if (starting_point_is_navigable) {
+        node = starting_point.get<GC::Ref<LocalNavigable>>()->active_document();
+        if (!node)
+            return nullptr;
+    } else {
+        node = starting_point.get<GC::Ref<DOM::Node>>();
+    }
+    auto const* candidate = DOM::RustFFI::rust_html_sequential_navigation_search(node.ptr(), starting_point_is_navigable, static_cast<DOM::RustFFI::SequentialFocusDirection>(direction), static_cast<DOM::RustFFI::SelectionMechanism>(selection_mechanism));
+    return static_cast<DOM::Element*>(const_cast<DOM::Node*>(candidate));
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-order
+bool is_in_sequential_focus_navigation_order(DOM::Node& node)
+{
+    return DOM::RustFFI::rust_html_is_in_sequential_focus_navigation_order(&node);
+}
+
+bool run_focus_step(DOM::Node& node, DOM::RustFFI::FocusStep step, GC::Ptr<DOM::Node>& result)
+{
+    switch (step) {
+    case DOM::RustFFI::FocusStep::IsFocusable:
+        return node.is_focusable();
+    case DOM::RustFFI::FocusStep::HasFocusableViewport:
+        return document_has_focusable_viewport(as<DOM::Document>(node));
+    case DOM::RustFFI::FocusStep::AllowFocus:
+        return as<DOM::Document>(node).allow_focus();
+    case DOM::RustFFI::FocusStep::ContentNavigableFocusableArea: {
+        auto& navigable_container = as<NavigableContainer>(node);
+        if (!navigable_container.meets_focusable_area_rendering_requirements())
+            return false;
+        auto content_navigable = navigable_container.content_navigable();
+        if (!content_navigable)
+            return false;
+        // NB: The active document of a navigable another process hosts is there. The focusing steps focus it
+        //     through its container.
+        if (auto* local_navigable = as_if<LocalNavigable>(*content_navigable))
+            result = local_navigable->active_document();
+        else
+            result = navigable_container;
+        return true;
+    }
+    case DOM::RustFFI::FocusStep::CurrentlyFocusedAreaOfFocusRoot:
+        if (auto root = focus_root(as<DOM::Document>(node)))
+            result = currently_or_otherwise_focused_area(*root);
+        return false;
+    case DOM::RustFFI::FocusStep::ClearAutofocusCandidatesOfTopDocument: {
+        // https://html.spec.whatwg.org/multipage/interactive-elements.html#dialog-focusing-steps
+        // 7. Let topDocument be control's node navigable's top-level traversable's active document.
+        // NB: A focus event handler can move control into a document without a navigable.
+        auto navigable = node.navigable();
+        if (!navigable)
+            return false;
+        auto* top_level_traversable = as_if<LocalNavigable>(*navigable->top_level_traversable());
+        if (!top_level_traversable)
+            return false;
+        auto top_document = top_level_traversable->active_document();
+
+        // 8. If control's node document's origin is not the same as the origin of topDocument, then return.
+        if (!top_document || !node.document().origin().is_same_origin(top_document->origin()))
+            return false;
+
+        // 9. Empty topDocument's autofocus candidates.
+        top_document->autofocus_candidates().clear();
+
+        // 10. Set topDocument's autofocus processed flag to true.
+        top_document->set_autofocus_processed_flag(true);
+        return false;
+    }
+    }
+    VERIFY_NOT_REACHED();
 }
 
 }

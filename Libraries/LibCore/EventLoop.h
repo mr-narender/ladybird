@@ -78,7 +78,7 @@ public:
     bool was_exit_requested();
 
     // The registration functions act upon the current loop of the current thread.
-    static intptr_t register_timer(EventReceiver&, int milliseconds, bool should_reload);
+    static intptr_t register_timer(EventReceiver&, AK::Duration interval, bool should_reload);
     static void unregister_timer(intptr_t timer_id);
 
     static void register_notifier(Badge<Notifier>, Notifier&);
@@ -87,8 +87,8 @@ public:
     static int register_signal(int signo, ESCAPING Function<void(int)> handler);
     static void unregister_signal(int handler_id);
 
-    // Invokes the specified handler when the process exits
-    static void register_process(pid_t pid, ESCAPING Function<void(pid_t)> exit_handler);
+    // Invokes the specified handler with the exit code of the process when the process exits
+    static ErrorOr<void> register_process(Process const&, ESCAPING Function<void(pid_t, Optional<int> exit_code)> exit_handler);
     static void unregister_process(pid_t pid);
 
     static bool is_running();
@@ -107,6 +107,9 @@ class StrongEventLoopReference;
 class CORE_API WeakEventLoopReference : public AtomicRefCounted<WeakEventLoopReference> {
 public:
     StrongEventLoopReference take();
+
+    // Queues the function on the event loop if it still exists, and returns whether it did.
+    bool deferred_invoke(ESCAPING Function<void()>);
 
 private:
     friend class EventLoop;

@@ -8,23 +8,23 @@ set(SOURCES
     DirectoryEntry.cpp
     ElapsedTimer.cpp
     Environment.cpp
-    Futex.cpp
     EventLoop.cpp
     EventLoopImplementation.cpp
     EventReceiver.cpp
     File.cpp
+    GeolocationAuthorization.cpp
     GeolocationProvider.cpp
     ImmutableBytes.cpp
+    InheritedHandles.cpp
     MimeData.cpp
     Notifier.cpp
-    ReportTime.cpp
     Resource.cpp
     ResourceImplementation.cpp
     ResourceImplementationFile.cpp
     SharedVersion.cpp
     SocketAddress.cpp
     StandardPaths.cpp
-    SystemServerTakeover.cpp
+    StatsLog.cpp
     ThreadEventQueue.cpp
     Timer.cpp
     TimeZone.cpp
@@ -40,9 +40,11 @@ endif()
 
 if (WIN32)
     list(APPEND SOURCES
+        AccessBroker.cpp
         AnonymousBufferWindows.cpp
         EventLoopImplementationWindows.cpp
         FileWindows.cpp
+        HandleWindows.cpp
         LocalServerWindows.cpp
         MappedFileWindows.cpp
         ProcessWindows.cpp
@@ -57,6 +59,7 @@ else()
         AnonymousBuffer.cpp
         EventLoopImplementationUnix.cpp
         FilePosix.cpp
+        Handle.cpp
         LocalServer.cpp
         MappedFile.cpp
         Process.cpp
@@ -77,11 +80,24 @@ else()
     list(APPEND SOURCES FileWatcherUnimplemented.cpp)
 endif()
 
-# FIXME: Implement ProcessStatistics for Windows and *BSD
+# FIXME: Implement MemoryPressure for *BSD
+if (LINUX)
+    list(APPEND SOURCES Platform/MemoryPressureLinux.cpp)
+elseif (APPLE AND NOT IOS)
+    list(APPEND SOURCES Platform/MemoryPressureMacOS.cpp)
+elseif (WIN32)
+    list(APPEND SOURCES Platform/MemoryPressureWindows.cpp)
+else ()
+    list(APPEND SOURCES Platform/MemoryPressureUnimplemented.cpp)
+endif()
+
+# FIXME: Implement ProcessStatistics for *BSD
 if (LINUX)
     list(APPEND SOURCES Platform/ProcessStatisticsLinux.cpp)
 elseif (APPLE AND NOT IOS)
     list(APPEND SOURCES Platform/ProcessStatisticsMach.cpp)
+elseif (WIN32)
+    list(APPEND SOURCES Platform/ProcessStatisticsWindows.cpp)
 else ()
     list(APPEND SOURCES Platform/ProcessStatisticsUnimplemented.cpp)
 endif()
@@ -111,7 +127,24 @@ if (APPLE)
 endif()
 
 ladybird_lib(LibCore core EXPLICIT_SYMBOL_EXPORT)
-target_link_libraries(LibCore PRIVATE Threads::Threads LibUnicode LibTextCodec)
+target_link_libraries(LibCore PRIVATE Threads::Threads LibUnicode LibTextCodec mimalloc)
+
+# Development builds are in no stage of development, and leave it out of their product name.
+set(browser_is_release_build 0)
+set(browser_is_final_release 0)
+if (NOT LADYBIRD_VERSION STREQUAL "")
+    set(browser_is_release_build 1)
+    set(browser_release_stage "${LADYBIRD_RELEASE_STAGE}")
+    if (browser_release_stage STREQUAL "")
+        set(browser_is_final_release 1)
+    endif()
+endif()
+string(JOIN " " browser_product_name "Ladybird" ${browser_release_stage})
+configure_file(BrowserVersion.h.in BrowserVersion.h @ONLY)
+if (ENABLE_INSTALL_HEADERS)
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/BrowserVersion.h" COMPONENT Lagom_Development
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/LibCore")
+endif()
 
 if (${CMAKE_SYSTEM_NAME} MATCHES "NetBSD")
     # NetBSD has its shm_open and shm_unlink functions in librt so we need to link that
@@ -137,6 +170,7 @@ endif()
 
 if (WIN32)
     target_link_libraries(LibCore PRIVATE ntdll.dll)
+    ladybird_delay_load(LibCore user32.dll)
     find_path(DIRENT_INCLUDE_DIR dirent.h REQUIRED)
     target_include_directories(LibCore PRIVATE ${DIRENT_INCLUDE_DIR})
 endif()
@@ -146,7 +180,9 @@ if (ANDROID)
 endif()
 
 if ((APPLE AND NOT IOS) OR LINUX)
-    target_sources(LibCore PRIVATE CrashHandlerPOSIX.cpp)
+    target_sources(LibCore PRIVATE CrashHandler.cpp CrashHandlerPOSIX.cpp)
+elseif (WIN32)
+    target_sources(LibCore PRIVATE CrashHandler.cpp CrashHandlerWindows.cpp CrashReportDataWindows.cpp)
 else()
     target_sources(LibCore PRIVATE CrashHandlerUnimplemented.cpp)
 endif()

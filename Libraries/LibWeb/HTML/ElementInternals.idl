@@ -1,5 +1,5 @@
 // https://html.spec.whatwg.org/multipage/custom-elements.html#elementinternals
-[Exposed=Window]
+[Exposed=Window, RustBindings]
 interface ElementInternals {
     // Shadow root access
     readonly attribute ShadowRoot? shadowRoot;
@@ -26,7 +26,7 @@ interface ElementInternals {
 };
 
 // Accessibility semantics
-// ElementInternals includes ARIAMixin;
+ElementInternals includes ARIAMixin;
 
 dictionary ValidityStateFlags {
     boolean valueMissing = false;

@@ -87,11 +87,13 @@ Optional<ResourceSubstitution const&> ResourceSubstitutionMap::lookup(URL::URL c
     return it->value;
 }
 
-ErrorOr<void> ResourceSubstitutionMap::for_each_substitution(Function<ErrorOr<void>(ResourceSubstitution const&)> const& callback) const
+Vector<ByteString> ResourceSubstitutionMap::file_paths() const
 {
+    Vector<ByteString> paths;
+    paths.ensure_capacity(m_substitutions.size());
     for (auto const& entry : m_substitutions)
-        TRY(callback(entry.value));
-    return {};
+        paths.unchecked_append(entry.value.file_path);
+    return paths;
 }
 
 }

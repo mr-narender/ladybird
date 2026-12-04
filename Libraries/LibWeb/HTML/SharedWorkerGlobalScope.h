@@ -6,15 +6,11 @@
 
 #pragma once
 
-#include <AK/HashTable.h>
 #include <LibJS/Forward.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 
 namespace Web::HTML {
-
-#define ENUMERATE_SHARED_WORKER_GLOBAL_SCOPE_EVENT_HANDLERS(E) \
-    E(onconnect, HTML::EventNames::connect)
 
 class WEB_API SharedWorkerGlobalScope
     : public WorkerGlobalScope {
@@ -35,12 +31,6 @@ public:
 
     void close();
 
-#define __ENUMERATE(attribute_name, event_name)       \
-    void set_##attribute_name(WebIDL::CallbackType*); \
-    WebIDL::CallbackType* attribute_name();
-    ENUMERATE_SHARED_WORKER_GLOBAL_SCOPE_EVENT_HANDLERS(__ENUMERATE)
-#undef __ENUMERATE
-
 private:
     explicit SharedWorkerGlobalScope(GC::Ref<Web::Page>);
 
@@ -51,7 +41,5 @@ private:
     URL::URL m_constructor_url;
     Fetch::Infrastructure::Request::CredentialsMode m_credentials;
 };
-
-HashTable<GC::RawRef<SharedWorkerGlobalScope>>& all_shared_worker_global_scopes();
 
 }

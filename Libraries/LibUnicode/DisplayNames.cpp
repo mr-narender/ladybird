@@ -8,6 +8,7 @@
 #include <AK/ByteString.h>
 #include <LibUnicode/DisplayNames.h>
 #include <LibUnicode/ICU.h>
+#include <LibUnicode/TextMapping.h>
 
 #include <unicode/dtptngen.h>
 #include <unicode/localebuilder.h>
@@ -54,6 +55,8 @@ Optional<Utf16String> language_display_name(StringView locale, StringView langua
 
     icu::UnicodeString result;
     display_names.localeDisplayName(language_data->locale().getName(), result);
+    if (static_cast<bool>(result.isBogus()))
+        return {};
 
     return icu_string_to_utf16_string(result);
 }
@@ -72,6 +75,8 @@ Optional<Utf16String> region_display_name(StringView locale, StringView region)
 
     icu::UnicodeString result;
     locale_data->standard_display_names().regionDisplayName(icu_region.getCountry(), result);
+    if (static_cast<bool>(result.isBogus()))
+        return {};
 
     return icu_string_to_utf16_string(result);
 }
@@ -90,6 +95,8 @@ Optional<Utf16String> script_display_name(StringView locale, StringView script)
 
     icu::UnicodeString result;
     locale_data->standard_display_names().scriptDisplayName(icu_script.getScript(), result);
+    if (static_cast<bool>(result.isBogus()))
+        return {};
 
     return icu_string_to_utf16_string(result);
 }
@@ -109,6 +116,8 @@ Optional<Utf16String> calendar_display_name(StringView locale, StringView calend
 
     icu::UnicodeString result;
     locale_data->standard_display_names().keyValueDisplayName("calendar", ByteString(calendar).characters(), result);
+    if (static_cast<bool>(result.isBogus()))
+        return {};
 
     return icu_string_to_utf16_string(result);
 }
@@ -162,11 +171,15 @@ Optional<Utf16String> date_time_field_display_name(StringView locale, StringView
     if (!locale_data.has_value())
         return {};
 
+    auto pattern_generator = locale_data->date_time_pattern_generator();
+    if (!pattern_generator.has_value())
+        return {};
+
     auto icu_field = icu_date_time_field(field);
     auto icu_style = icu_date_time_style(style);
 
     icu::UnicodeString result;
-    result = locale_data->date_time_pattern_generator().getFieldDisplayName(icu_field, icu_style);
+    result = pattern_generator->getFieldDisplayName(icu_field, icu_style);
 
     return icu_string_to_utf16_string(result);
 }
@@ -234,4 +247,17 @@ Optional<Utf16String> currency_display_name(StringView locale, StringView curren
     return icu_string_to_utf16_string(result, length);
 }
 
+}
+
+extern "C" bool unicode_time_zone_display_name(u8 const* locale, size_t locale_length, u8 const* time_zone, size_t time_zone_length, bool in_dst, double time, UnicodeTextMappingOutput output)
+{
+    auto name = Unicode::time_zone_display_name(StringView { locale, locale_length }, StringView { time_zone, time_zone_length },
+        in_dst ? Unicode::TimeZoneOffset::InDST::Yes : Unicode::TimeZoneOffset::InDST::No, time);
+    if (!name.has_value())
+        return false;
+    auto view = name->utf16_view();
+    auto* destination = output.allocate_text(output.context, view.length_in_code_units());
+    for (size_t i = 0; i < view.length_in_code_units(); ++i)
+        destination[i] = view.code_unit_at(i);
+    return true;
 }

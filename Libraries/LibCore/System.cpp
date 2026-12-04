@@ -47,6 +47,12 @@ static int memfd_create(char const* name, unsigned int flags)
 extern char** environ;
 #endif
 
+#if defined(AK_OS_MACOS)
+#    include <LibCore/MachPort.h>
+#    include <mach/mach.h>
+#    include <mach/mach_vm.h>
+#endif
+
 #if defined(AK_OS_BSD_GENERIC) && !defined(AK_OS_SOLARIS)
 #    include <sys/sysctl.h>
 #endif
@@ -103,6 +109,28 @@ ErrorOr<struct stat> fstat(int fd)
     return st;
 }
 
+#if defined(AK_OS_LINUX) || defined(AK_OS_MACOS)
+ErrorOr<struct statfs> statfs(StringView path)
+{
+    if (!path.characters_without_null_termination())
+        return Error::from_syscall("statfs"sv, EFAULT);
+
+    struct statfs file_system = {};
+    ByteString path_string = path;
+    if (::statfs(path_string.characters(), &file_system) < 0)
+        return Error::from_syscall("statfs"sv, errno);
+    return file_system;
+}
+
+ErrorOr<struct statfs> fstatfs(int fd)
+{
+    struct statfs file_system = {};
+    if (::fstatfs(fd, &file_system) < 0)
+        return Error::from_syscall("fstatfs"sv, errno);
+    return file_system;
+}
+#endif
+
 ErrorOr<struct stat> fstatat(int fd, StringView path, int flags)
 {
     if (!path.characters_without_null_termination())
@@ -156,14 +184,27 @@ static int mmap_anonymous_fd([[maybe_unused]] MemoryTag tag)
 
 ErrorOr<void*> reserve_address_space(size_t size, MemoryTag tag)
 {
+#ifdef AK_OS_MACOS
+    // On macOS, reserving address space that may later become accessible costs time in proportion to its size, while
+    // a reservation that can never become accessible costs nothing. Committing memory maps over the reservation, which
+    // replaces its protections, so the reservation itself never needs to become accessible.
+    int flags = VM_FLAGS_ANYWHERE;
+    if (auto tag_flags = mmap_anonymous_fd(tag); tag_flags != -1)
+        flags |= tag_flags;
+    mach_vm_address_t address = 0;
+    if (auto result = mach_vm_map(mach_task_self(), &address, size, 0, flags, MEMORY_OBJECT_NULL, 0, false, VM_PROT_NONE, VM_PROT_NONE, VM_INHERIT_DEFAULT); result != KERN_SUCCESS)
+        return mach_error_to_error(result);
+    return reinterpret_cast<void*>(address);
+#else
     int flags = MAP_PRIVATE | MAP_ANONYMOUS;
-#ifdef MAP_NORESERVE
+#    ifdef MAP_NORESERVE
     flags |= MAP_NORESERVE;
-#endif
+#    endif
     auto* ptr = ::mmap(nullptr, size, PROT_NONE, flags, mmap_anonymous_fd(tag), 0);
     if (ptr == MAP_FAILED)
         return Error::from_syscall("mmap"sv, errno);
     return ptr;
+#endif
 }
 
 ErrorOr<void*> allocate_anonymous_memory(size_t size, MemoryTag tag)
@@ -201,15 +242,6 @@ ErrorOr<void> decommit_memory(void* address, size_t size, MemoryTag tag)
     flags |= MAP_NORESERVE;
 #endif
     auto* ptr = ::mmap(address, size, PROT_NONE, flags, mmap_anonymous_fd(tag), 0);
-    if (ptr == MAP_FAILED)
-        return Error::from_syscall("mmap"sv, errno);
-    VERIFY(ptr == address);
-    return {};
-}
-
-ErrorOr<void> map_shared_memory_fixed(void* address, size_t size, int fd)
-{
-    auto* ptr = ::mmap(address, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
     if (ptr == MAP_FAILED)
         return Error::from_syscall("mmap"sv, errno);
     VERIFY(ptr == address);
@@ -273,10 +305,10 @@ ErrorOr<int> anon_create([[maybe_unused]] size_t size, [[maybe_unused]] int opti
         return Error::from_errno(saved_errno);
     }
 
-    // FIXME: Sealing is enforced only on Linux, via the memfd F_SEAL_* seals below. On macOS, the flag is
-    //        accepted, but the fd stays resizable (ftruncate remains possible). SAB backing relies on this seal to stop
-    //        a transferred fd from being shrunk under a peer. POSIX shared memory has no equivalent seal — so a macOS
-    //        equivalent would require implementing backing of the block with a Mach memory entry instead of an shm fd.
+    // FIXME: Sealing is enforced only on Linux, via the memfd F_SEAL_* seals below. macOS needs no seal, because it
+    //        allows only one successful ftruncate() per POSIX shared memory object. On other platforms, the flag is
+    //        accepted, but the fd stays resizable. SAB backing relies on this seal to stop a transferred fd from being
+    //        shrunk under a peer.
 #if defined(AK_OS_LINUX)
     // Seal a fixed-size shared fd against resizing: A peer process holding the transferred fd must not be able to
     // ftruncate it smaller, and SIGBUS siblings that touch the now-missing pages. Writes stay allowed on purpose (no
@@ -355,7 +387,10 @@ ErrorOr<struct stat> lstat(StringView path)
 
 ErrorOr<size_t> read(int fd, Bytes buffer)
 {
-    auto rc = ::read(fd, buffer.data(), buffer.size());
+    ssize_t rc;
+    do {
+        rc = ::read(fd, buffer.data(), buffer.size());
+    } while (rc < 0 && errno == EINTR);
     if (rc < 0)
         return Error::from_syscall("read"sv, errno);
     return rc;
@@ -363,7 +398,10 @@ ErrorOr<size_t> read(int fd, Bytes buffer)
 
 ErrorOr<size_t> write(int fd, ReadonlyBytes buffer)
 {
-    auto rc = ::write(fd, buffer.data(), buffer.size());
+    ssize_t rc;
+    do {
+        rc = ::write(fd, buffer.data(), buffer.size());
+    } while (rc < 0 && errno == EINTR);
     if (rc < 0)
         return Error::from_syscall("write"sv, errno);
     return rc;
@@ -583,6 +621,15 @@ ErrorOr<void> rename(StringView old_path, StringView new_path)
     return {};
 }
 
+ErrorOr<void> renameat(int old_directory_fd, StringView old_path, int new_directory_fd, StringView new_path)
+{
+    ByteString old_path_string = old_path;
+    ByteString new_path_string = new_path;
+    if (::renameat(old_directory_fd, old_path_string.characters(), new_directory_fd, new_path_string.characters()) < 0)
+        return Error::from_syscall("renameat"sv, errno);
+    return {};
+}
+
 ErrorOr<void> unlink(StringView path)
 {
     ByteString path_string = path;
@@ -599,12 +646,12 @@ ErrorOr<void> utimensat(int fd, StringView path, struct timespec const times[2],
     return {};
 }
 
-ErrorOr<int> socket(int domain, int type, int protocol)
+ErrorOr<SocketHandle> socket(int domain, int type, int protocol)
 {
     auto fd = ::socket(domain, type, protocol);
     if (fd < 0)
         return Error::from_syscall("socket"sv, errno);
-    return fd;
+    return SocketHandle::adopt(fd);
 }
 
 ErrorOr<void> set_socket_blocking(int socket, bool enabled)
@@ -627,12 +674,12 @@ ErrorOr<void> listen(int sockfd, int backlog)
     return {};
 }
 
-ErrorOr<int> accept(int sockfd, struct sockaddr* address, socklen_t* address_length)
+ErrorOr<SocketHandle> accept(int sockfd, struct sockaddr* address, socklen_t* address_length)
 {
     auto fd = ::accept(sockfd, address, address_length);
     if (fd < 0)
         return Error::from_syscall("accept"sv, errno);
-    return fd;
+    return SocketHandle::adopt(fd);
 }
 
 ErrorOr<void> connect(int sockfd, struct sockaddr const* address, socklen_t address_length)
@@ -740,14 +787,15 @@ ErrorOr<void> getpeername(int sockfd, struct sockaddr* address, socklen_t* addre
     return {};
 }
 
-ErrorOr<void> socketpair(int domain, int type, int protocol, int sv[2])
+ErrorOr<Array<SocketHandle, 2>> socketpair(int domain, int type, int protocol)
 {
+    int sv[2] {};
     if (::socketpair(domain, type, protocol, sv) < 0)
         return Error::from_syscall("socketpair"sv, errno);
-    return {};
+    return Array<SocketHandle, 2> { SocketHandle::adopt(sv[0]), SocketHandle::adopt(sv[1]) };
 }
 
-ErrorOr<Array<int, 2>> pipe2(int flags)
+static ErrorOr<Array<int, 2>> create_pipe(int flags)
 {
     Array<int, 2> fds;
 
@@ -755,6 +803,14 @@ ErrorOr<Array<int, 2>> pipe2(int flags)
     if (::pipe2(fds.data(), flags) < 0)
         return Error::from_syscall("pipe2"sv, errno);
 #else
+#    if defined(AK_OS_MACOS) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+    if (__builtin_available(macOS 27.0, *)) {
+        if (::pipe2(fds.data(), flags) < 0)
+            return Error::from_syscall("pipe2"sv, errno);
+        return fds;
+    }
+#    endif
+
     if (::pipe(fds.data()) < 0)
         return Error::from_syscall("pipe2"sv, errno);
 
@@ -777,6 +833,12 @@ ErrorOr<Array<int, 2>> pipe2(int flags)
 #endif
 
     return fds;
+}
+
+ErrorOr<Array<Handle, 2>> pipe2(int flags, PipeReadEnd)
+{
+    auto fds = TRY(create_pipe(flags));
+    return Array<Handle, 2> { Handle::adopt(fds[0]), Handle::adopt(fds[1]) };
 }
 
 ErrorOr<void> access(StringView pathname, int mode, int flags)
@@ -825,7 +887,9 @@ ErrorOr<int> poll(Span<struct pollfd> poll_fds, int timeout)
 
 unsigned hardware_concurrency()
 {
-    return sysconf(_SC_NPROCESSORS_ONLN);
+    // A count the system can't report is one processor, rather than the failure's -1 cast to a huge count.
+    auto count = sysconf(_SC_NPROCESSORS_ONLN);
+    return count < 1 ? 1 : count;
 }
 
 u64 physical_memory_bytes()
@@ -940,6 +1004,16 @@ ErrorOr<void> set_close_on_exec(int fd, bool enabled)
 
     TRY(fcntl(fd, F_SETFD, flags));
     return {};
+}
+
+ErrorOr<void> set_close_on_exec(Handle const& handle, bool enabled)
+{
+    return set_close_on_exec(handle.fd(), enabled);
+}
+
+ErrorOr<void> set_close_on_exec(SocketHandle const& socket, bool enabled)
+{
+    return set_close_on_exec(socket.fd(), enabled);
 }
 
 ErrorOr<size_t> transfer_file_through_socket(int source_fd, int target_fd, size_t source_offset, size_t source_length)

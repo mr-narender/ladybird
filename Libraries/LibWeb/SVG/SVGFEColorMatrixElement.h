@@ -17,7 +17,6 @@ class SVGFEColorMatrixElement final
     : public SVGElement
     , public SVGFilterPrimitiveStandardAttributes<SVGFEColorMatrixElement> {
     WEB_WRAPPABLE(SVGFEColorMatrixElement, SVGElement);
-    GC_DECLARE_ALLOCATOR(SVGFEColorMatrixElement);
 
 public:
     virtual ~SVGFEColorMatrixElement() override = default;
@@ -30,11 +29,11 @@ public:
 
     // IDL attributes
     GC::Ref<SVGAnimatedString> in1();
-    GC::Ref<SVGAnimatedEnumeration> type() const;
+    GC::Ref<SVGAnimatedEnumeration> type();
     GC::Ref<SVGAnimatedNumberList> values();
 
 private:
-    SVGFEColorMatrixElement(DOM::Document&, DOM::QualifiedName);
+    explicit SVGFEColorMatrixElement(DOM::RustMadePrefix);
 
     virtual void visit_edges(Cell::Visitor&) override;
 

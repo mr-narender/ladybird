@@ -6,11 +6,13 @@
 
 #include <AK/FixedArray.h>
 #include <LibCore/File.h>
-#include <LibMedia/CodecParameters.h>
-#include <LibMedia/CodedFrame.h>
 #include <LibMedia/Demuxer.h>
 #include <LibMedia/DemuxerRegistry.h>
 #include <LibMedia/IncrementallyPopulatedStream.h>
+#include <LibMediaCodecs/CodecParameters.h>
+#include <LibMediaCodecs/Codecs/NALUnit.h>
+#include <LibMediaCodecs/Codecs/StreamFormatTracker.h>
+#include <LibMediaCodecs/CodedFrame.h>
 #include <LibTest/TestCase.h>
 
 namespace {
@@ -83,31 +85,31 @@ TEST_CASE(vp9_codec_parameters)
     EXPECT_EQ(parameters.level, 10);
     EXPECT_EQ(parameters.bit_depth, 10);
     EXPECT(parameters.color_parameters.subsampling == Media::Subsampling::yuv420());
-    EXPECT(parameters.color_parameters.cicp.color_primaries() == Media::ColorPrimaries::BT2020);
-    EXPECT(parameters.color_parameters.cicp.transfer_characteristics() == Media::TransferCharacteristics::SMPTE2084);
-    EXPECT(parameters.color_parameters.cicp.matrix_coefficients() == Media::MatrixCoefficients::BT2020NonConstantLuminance);
-    EXPECT(parameters.color_parameters.cicp.video_full_range_flag() == Media::VideoFullRangeFlag::Full);
+    EXPECT_EQ(parameters.color_parameters.cicp.color_primaries(), Media::ColorPrimaries::BT2020);
+    EXPECT_EQ(parameters.color_parameters.cicp.transfer_characteristics(), Media::TransferCharacteristics::SMPTE2084);
+    EXPECT_EQ(parameters.color_parameters.cicp.matrix_coefficients(), Media::MatrixCoefficients::BT2020NonConstantLuminance);
+    EXPECT_EQ(parameters.color_parameters.cicp.video_full_range_flag(), Media::VideoFullRangeFlag::Full);
 
     codec = Media::parse_codec_parameters_string("vp09.00.41.08"sv);
     EXPECT(codec.has_value());
     EXPECT(codec->vp9_parameters()->color_parameters.subsampling == Media::Subsampling::yuv420());
-    EXPECT(codec->vp9_parameters()->color_parameters.cicp.color_primaries() == Media::ColorPrimaries::BT709);
-    EXPECT(codec->vp9_parameters()->color_parameters.cicp.transfer_characteristics() == Media::TransferCharacteristics::BT709);
-    EXPECT(codec->vp9_parameters()->color_parameters.cicp.matrix_coefficients() == Media::MatrixCoefficients::BT709);
-    EXPECT(codec->vp9_parameters()->color_parameters.cicp.video_full_range_flag() == Media::VideoFullRangeFlag::Studio);
+    EXPECT_EQ(codec->vp9_parameters()->color_parameters.cicp.color_primaries(), Media::ColorPrimaries::BT709);
+    EXPECT_EQ(codec->vp9_parameters()->color_parameters.cicp.transfer_characteristics(), Media::TransferCharacteristics::BT709);
+    EXPECT_EQ(codec->vp9_parameters()->color_parameters.cicp.matrix_coefficients(), Media::MatrixCoefficients::BT709);
+    EXPECT_EQ(codec->vp9_parameters()->color_parameters.cicp.video_full_range_flag(), Media::VideoFullRangeFlag::Studio);
 
     // A string may state Unspecified, which is preserved rather than resolved to the omitted-field defaults.
     codec = Media::parse_codec_parameters_string("vp09.00.41.08.01.02.02.02.00"sv);
     EXPECT(codec.has_value());
-    EXPECT(codec->vp9_parameters()->color_parameters.cicp.color_primaries() == Media::ColorPrimaries::Unspecified);
-    EXPECT(codec->vp9_parameters()->color_parameters.cicp.transfer_characteristics() == Media::TransferCharacteristics::Unspecified);
-    EXPECT(codec->vp9_parameters()->color_parameters.cicp.matrix_coefficients() == Media::MatrixCoefficients::Unspecified);
+    EXPECT_EQ(codec->vp9_parameters()->color_parameters.cicp.color_primaries(), Media::ColorPrimaries::Unspecified);
+    EXPECT_EQ(codec->vp9_parameters()->color_parameters.cicp.transfer_characteristics(), Media::TransferCharacteristics::Unspecified);
+    EXPECT_EQ(codec->vp9_parameters()->color_parameters.cicp.matrix_coefficients(), Media::MatrixCoefficients::Unspecified);
 
     codec = Media::parse_codec_parameters_string("vp09.01.41.08.03.22.18.14.00"sv);
     EXPECT(codec.has_value());
-    EXPECT(codec->vp9_parameters()->color_parameters.cicp.color_primaries() == Media::ColorPrimaries::EBU3213);
-    EXPECT(codec->vp9_parameters()->color_parameters.cicp.transfer_characteristics() == Media::TransferCharacteristics::HLG);
-    EXPECT(codec->vp9_parameters()->color_parameters.cicp.matrix_coefficients() == Media::MatrixCoefficients::ICtCp);
+    EXPECT_EQ(codec->vp9_parameters()->color_parameters.cicp.color_primaries(), Media::ColorPrimaries::EBU3213);
+    EXPECT_EQ(codec->vp9_parameters()->color_parameters.cicp.transfer_characteristics(), Media::TransferCharacteristics::HLG);
+    EXPECT_EQ(codec->vp9_parameters()->color_parameters.cicp.matrix_coefficients(), Media::MatrixCoefficients::ICtCp);
 }
 
 TEST_CASE(invalid_vp9_codec_parameters)
@@ -142,10 +144,10 @@ TEST_CASE(av1_codec_parameters)
     EXPECT(!parameters.optional_fields.monochrome);
     EXPECT(parameters.optional_fields.subsampling == Media::Subsampling::yuv420());
     EXPECT_EQ(parameters.optional_fields.chroma_sample_position, 0);
-    EXPECT(parameters.optional_fields.cicp.color_primaries() == Media::ColorPrimaries::BT709);
-    EXPECT(parameters.optional_fields.cicp.transfer_characteristics() == Media::TransferCharacteristics::BT709);
-    EXPECT(parameters.optional_fields.cicp.matrix_coefficients() == Media::MatrixCoefficients::BT709);
-    EXPECT(parameters.optional_fields.cicp.video_full_range_flag() == Media::VideoFullRangeFlag::Studio);
+    EXPECT_EQ(parameters.optional_fields.cicp.color_primaries(), Media::ColorPrimaries::BT709);
+    EXPECT_EQ(parameters.optional_fields.cicp.transfer_characteristics(), Media::TransferCharacteristics::BT709);
+    EXPECT_EQ(parameters.optional_fields.cicp.matrix_coefficients(), Media::MatrixCoefficients::BT709);
+    EXPECT_EQ(parameters.optional_fields.cicp.video_full_range_flag(), Media::VideoFullRangeFlag::Studio);
 
     codec = Media::parse_codec_parameters_string("av01.0.08M.10.0.110.09.16.09.0"sv);
     EXPECT(codec.has_value());
@@ -153,17 +155,17 @@ TEST_CASE(av1_codec_parameters)
     EXPECT(!optional_fields.monochrome);
     EXPECT(optional_fields.subsampling == Media::Subsampling::yuv420());
     EXPECT_EQ(optional_fields.chroma_sample_position, 0);
-    EXPECT(optional_fields.cicp.color_primaries() == Media::ColorPrimaries::BT2020);
-    EXPECT(optional_fields.cicp.transfer_characteristics() == Media::TransferCharacteristics::SMPTE2084);
-    EXPECT(optional_fields.cicp.matrix_coefficients() == Media::MatrixCoefficients::BT2020NonConstantLuminance);
-    EXPECT(optional_fields.cicp.video_full_range_flag() == Media::VideoFullRangeFlag::Studio);
+    EXPECT_EQ(optional_fields.cicp.color_primaries(), Media::ColorPrimaries::BT2020);
+    EXPECT_EQ(optional_fields.cicp.transfer_characteristics(), Media::TransferCharacteristics::SMPTE2084);
+    EXPECT_EQ(optional_fields.cicp.matrix_coefficients(), Media::MatrixCoefficients::BT2020NonConstantLuminance);
+    EXPECT_EQ(optional_fields.cicp.video_full_range_flag(), Media::VideoFullRangeFlag::Studio);
 
     // A string may state Unspecified, which is preserved rather than resolved to the omitted-field defaults.
     codec = Media::parse_codec_parameters_string("av01.0.05M.08.0.110.02.02.02.0"sv);
     EXPECT(codec.has_value());
-    EXPECT(codec->av1_parameters()->optional_fields.cicp.color_primaries() == Media::ColorPrimaries::Unspecified);
-    EXPECT(codec->av1_parameters()->optional_fields.cicp.transfer_characteristics() == Media::TransferCharacteristics::Unspecified);
-    EXPECT(codec->av1_parameters()->optional_fields.cicp.matrix_coefficients() == Media::MatrixCoefficients::Unspecified);
+    EXPECT_EQ(codec->av1_parameters()->optional_fields.cicp.color_primaries(), Media::ColorPrimaries::Unspecified);
+    EXPECT_EQ(codec->av1_parameters()->optional_fields.cicp.transfer_characteristics(), Media::TransferCharacteristics::Unspecified);
+    EXPECT_EQ(codec->av1_parameters()->optional_fields.cicp.matrix_coefficients(), Media::MatrixCoefficients::Unspecified);
 
     EXPECT(Media::parse_codec_parameters_string("av01.0.05M.08garbage"sv).has_value());
     EXPECT(Media::parse_codec_parameters_string("av01.0.08M.10.0.110.09.16.09.0garbage"sv).has_value());
@@ -318,6 +320,50 @@ TEST_CASE(fully_specified_codec_parameters)
     }
 }
 
+TEST_CASE(unrecognized_profiles_share_one_support_key)
+{
+    auto support_key_for = [](StringView codec_string) {
+        return Media::normalize_parsed_codec_for_support_keying(Media::parse_codec_parameters_string(codec_string).value());
+    };
+
+    struct SupportKeyCase {
+        StringView unrecognized_profile;
+        StringView other_unrecognized_profile;
+        StringView recognized_profile;
+    };
+    Array<SupportKeyCase, 2> const cases { {
+        { "avc1.860028"sv, "avc1.8b0033"sv, "avc1.42001e"sv },
+        { "hev1.31.00000000.L120.00.00.00.00"sv, "hvc1.9.200.H153.90.12"sv, "hvc1.1.6.L93.B0"sv },
+    } };
+    for (auto const& support_key_case : cases) {
+        auto key = support_key_for(support_key_case.unrecognized_profile);
+        EXPECT(key == support_key_for(support_key_case.other_unrecognized_profile));
+        EXPECT(key != support_key_for(support_key_case.recognized_profile));
+        // The shared key has to stay unrecognized, or it would be answered for a real profile.
+        EXPECT(key == Media::normalize_parsed_codec_for_support_keying(key));
+    }
+}
+
+TEST_CASE(codecs_that_differ_in_any_parameter_hash_differently)
+{
+    // Each pair differs in only one parameter.
+    Array<Array<StringView, 2>, 7> const codec_string_pairs { {
+        { "hev1.31.00000000.L120.00.00.00.00"sv, "hev1.31.00000000.L120.01.00.00.00"sv },
+        { "hvc1.1.6.L93.B0"sv, "hvc1.1.4.L93.B0"sv },
+        { "hvc1.1.6.L93.B0"sv, "hvc1.1.6.H93.B0"sv },
+        { "avc1.4d401e"sv, "avc1.4d001e"sv },
+        { "av01.0.05M.08"sv, "av01.0.08M.08"sv },
+        { "vp09.00.41.08"sv, "vp09.00.10.08"sv },
+        { "mp4a.40.2"sv, "mp4a.40.5"sv },
+    } };
+    for (auto const& codec_strings : codec_string_pairs) {
+        auto first = Media::parse_codec_parameters_string(codec_strings[0]).value();
+        auto second = Media::parse_codec_parameters_string(codec_strings[1]).value();
+        EXPECT(first != second);
+        EXPECT_NE(first.hash(), second.hash());
+    }
+}
+
 TEST_CASE(a_configuration_record_on_a_frame_describes_its_stream)
 {
     // A vpcC payload for profile 2, 10-bit 4:2:0, which begins after the box's version and flags.
@@ -356,4 +402,144 @@ TEST_CASE(a_stream_neither_the_frame_nor_the_container_describes_is_read_from_it
     VERIFY(parsed.vp9_parameters().has_value());
     EXPECT_EQ(parsed.vp9_parameters()->profile, 0);
     EXPECT_EQ(parsed.vp9_parameters()->bit_depth, 8);
+}
+
+TEST_CASE(codec_strings_are_written_back_as_they_are_read)
+{
+    for (auto codec_string : {
+             "vp8"sv,
+             "opus"sv,
+             "flac"sv,
+             "pcm-s16"sv,
+             "vp09.00.10.08"sv,
+             "vp09.02.10.10.01.09.16.09.01"sv,
+             "vp09.01.20.08.03.01.01.01.00"sv,
+             "av01.0.05M.08"sv,
+             "av01.0.08M.10.0.110.09.16.09.0"sv,
+             "av01.2.12H.12.0.100.01.01.01.1"sv,
+             "avc1.64001f"sv,
+             "avc1.4d401e"sv,
+             "hvc1.1.6.L93.B0"sv,
+             "hvc1.2.4.H120.90"sv,
+             "hvc1.A4.10.L120"sv,
+             "mp4a.40.2"sv,
+             "mp4a.67"sv,
+         }) {
+        auto codec = Media::parse_codec_parameters_string(codec_string);
+        if (!codec.has_value()) {
+            FAIL(ByteString::formatted("{} was not parsed", codec_string));
+            continue;
+        }
+        EXPECT_EQ(Media::codec_parameters_string(*codec), codec_string);
+    }
+}
+
+TEST_CASE(optional_codec_parameters_are_left_out_when_they_are_their_defaults)
+{
+    auto vp9 = Media::parse_codec_parameters_string("vp09.00.10.08.01.01.01.01.00"sv);
+    VERIFY(vp9.has_value());
+    EXPECT_EQ(Media::codec_parameters_string(*vp9), "vp09.00.10.08"sv);
+
+    auto av1 = Media::parse_codec_parameters_string("av01.0.05M.08.0.110.01.01.01.0"sv);
+    VERIFY(av1.has_value());
+    EXPECT_EQ(Media::codec_parameters_string(*av1), "av01.0.05M.08"sv);
+
+    auto h265 = Media::parse_codec_parameters_string("hvc1.1.40000000.L60.80.0.0.0.0.0"sv);
+    VERIFY(h265.has_value());
+    EXPECT_EQ(Media::codec_parameters_string(*h265), "hvc1.1.40000000.L60.80"sv);
+}
+
+static Media::CodedFrame first_video_frame_of(StringView path)
+{
+    auto file = MUST(Core::File::open(path, Core::File::OpenMode::Read));
+    auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(MUST(file->read_until_eof()));
+    auto demuxer = MUST(Media::create_demuxer(stream));
+    auto track = MUST(demuxer->get_preferred_track_for_type(Media::TrackType::Video)).release_value();
+    MUST(demuxer->create_context_for_track(track));
+    return MUST(demuxer->get_next_sample_for_track(track));
+}
+
+TEST_CASE(an_in_band_sequence_header_describes_the_codec_like_the_configuration_record)
+{
+    auto frame = first_video_frame_of("./av1_in_webm.webm"sv);
+    auto configured_codec = Media::parse_configuration_record(frame.codec_id(), frame.new_codec_configuration().value());
+    VERIFY(configured_codec.has_value());
+
+    auto tracker = MUST(Media::Codecs::StreamFormatTracker::create(Media::ParsedCodec { frame.codec_id() }, {}));
+    EXPECT(!tracker->parsed_codec().has_parameters());
+    auto frame_without_configuration = Media::CodedFrame { frame.codec_id(), frame.presentation_timestamp(), frame.decode_timestamp(), frame.duration(), frame.flags(), MUST(FixedArray<u8>::create(frame.data())) };
+    EXPECT(MUST(tracker->apply_coded_frame(frame_without_configuration)));
+    EXPECT_EQ(Media::codec_parameters_string(tracker->parsed_codec()), Media::codec_parameters_string(*configured_codec));
+    EXPECT(!MUST(tracker->apply_coded_frame(frame_without_configuration)));
+}
+
+// A stream may repeat its parameter sets in band, so a frame is given the configuration record's own ahead of its slices.
+template<typename Codec>
+static void check_in_band_sequence_parameter_set(StringView path)
+{
+    auto frame = first_video_frame_of(path);
+    auto configuration = frame.new_codec_configuration().value();
+    auto configured_codec = Media::parse_configuration_record(frame.codec_id(), configuration);
+    VERIFY(configured_codec.has_value());
+    auto parameter_sets = Codec::parse_parameter_sets_from_configuration_record(configuration);
+    VERIFY(parameter_sets.has_value() && !parameter_sets->sequence.is_empty());
+
+    // Without a configuration, the tracker reads NAL units with four-byte lengths.
+    ByteBuffer data;
+    auto append_nal_unit = [&](ReadonlyBytes nal_unit) {
+        for (auto shift = 24; shift >= 0; shift -= 8)
+            data.append(static_cast<u8>(nal_unit.size() >> shift));
+        data.append(nal_unit);
+    };
+    auto append_frame_nal_units = [&] {
+        Media::Codecs::NALUnitIterator iterator { frame.data(), parameter_sets->nal_unit_length_size };
+        for (auto nal_unit = iterator.next(); nal_unit.has_value(); nal_unit = iterator.next())
+            append_nal_unit(*nal_unit);
+        VERIFY(!iterator.has_error());
+    };
+    auto frame_of = [&](ByteBuffer const& data) {
+        return Media::CodedFrame { frame.codec_id(), frame.presentation_timestamp(), frame.decode_timestamp(), frame.duration(), frame.flags(), MUST(FixedArray<u8>::create(data.bytes())) };
+    };
+
+    auto tracker = MUST(Media::Codecs::StreamFormatTracker::create(Media::ParsedCodec { frame.codec_id() }, {}));
+    append_frame_nal_units();
+    EXPECT(!MUST(tracker->apply_coded_frame(frame_of(data))));
+    EXPECT(!tracker->parsed_codec().has_parameters());
+
+    data.clear();
+    append_nal_unit(parameter_sets->sequence.first());
+    append_frame_nal_units();
+    EXPECT(MUST(tracker->apply_coded_frame(frame_of(data))));
+    EXPECT_EQ(Media::codec_parameters_string(tracker->parsed_codec()), Media::codec_parameters_string(*configured_codec));
+
+    auto configured_tracker = MUST(Media::Codecs::StreamFormatTracker::create(Media::ParsedCodec { frame.codec_id() }, configuration));
+    EXPECT_EQ(Media::codec_parameters_string(configured_tracker->parsed_codec()), Media::codec_parameters_string(*configured_codec));
+}
+
+TEST_CASE(an_in_band_sequence_parameter_set_describes_the_codec_like_the_configuration_record)
+{
+    check_in_band_sequence_parameter_set<Media::Codecs::H264>("./avc.mp4"sv);
+    check_in_band_sequence_parameter_set<Media::Codecs::H265>("./hevc_10bit.mp4"sv);
+    check_in_band_sequence_parameter_set<Media::Codecs::H265>("./hevc_open_gop.mp4"sv);
+}
+
+TEST_CASE(vp9_frame_headers_keep_the_configured_values_they_cannot_carry)
+{
+    auto frame = first_video_frame_of("./vp9_in_webm.webm"sv);
+    auto configured_codec = Media::ParsedCodec { Media::Codecs::VP9::Parameters {
+        .profile = 2,
+        .level = 31,
+        .bit_depth = 10,
+        .color_parameters = { .subsampling = Media::Subsampling::yuv420(), .cicp = { Media::ColorPrimaries::BT2020, Media::TransferCharacteristics::SMPTE2084, Media::MatrixCoefficients::BT2020NonConstantLuminance, Media::VideoFullRangeFlag::Full } },
+    } };
+    auto tracker = MUST(Media::Codecs::StreamFormatTracker::create(configured_codec, {}));
+    EXPECT(MUST(tracker->apply_coded_frame(frame)));
+
+    auto const& parameters = tracker->parsed_codec().vp9_parameters().value();
+    EXPECT_EQ(parameters.profile, 0);
+    EXPECT_EQ(parameters.bit_depth, 8);
+    EXPECT_EQ(parameters.level.value(), 31);
+    EXPECT_EQ(parameters.color_parameters.cicp.color_primaries(), Media::ColorPrimaries::BT2020);
+    EXPECT_EQ(parameters.color_parameters.cicp.transfer_characteristics(), Media::TransferCharacteristics::SMPTE2084);
+    EXPECT_EQ(parameters.color_parameters.cicp.video_full_range_flag(), Media::VideoFullRangeFlag::Studio);
 }

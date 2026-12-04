@@ -7,30 +7,74 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibCore/System.h>
+#include <LibFetch/Loader/LoaderConfig.h>
 #include <LibGC/Heap.h>
+#include <LibJS/HostClassBuilder.h>
+#include <LibWeb/Bindings/RustSerialization.h>
 #include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/Clipboard/Clipboard.h>
 #include <LibWeb/CredentialManagement/CredentialsContainer.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/EncryptedMediaExtensions/Algorithms.h>
-#include <LibWeb/EncryptedMediaExtensions/EncryptedMediaExtensions.h>
-#include <LibWeb/EncryptedMediaExtensions/MediaKeySystemAccess.h>
+#include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Geolocation/Geolocation.h>
 #include <LibWeb/HTML/Navigator.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/Internals/XRTest.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/MediaCapture/MediaDevices.h>
+#include <LibWeb/MediaSession/MediaSession.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/PermissionsAPI/Permissions.h>
-#include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
-#include <LibWeb/WebXR/XRSystem.h>
+#include <LibWeb/WebIDL/AbstractOperations.h>
+#include <LibWeb/WebIDL/CallbackType.h>
+#include <LibWeb/WebIDL/Promise.h>
+#include <LibWebCommon/Loader/UserAgent.h>
 
 namespace Web::HTML {
+
+extern "C" {
+
+// The objects of a Navigator that web_html_navigator_object() reads.
+enum class NavigatorObject : u8 {
+    Clipboard,
+    Geolocation,
+    UserActivation,
+    ServiceWorker,
+    MediaCapabilities,
+    MediaSession,
+    MediaDevices,
+    Credentials,
+    Permissions,
+    Plugins,
+    MimeTypes,
+    BatteryPromise,
+};
+
+// The booleans of a Navigator that web_html_navigator_boolean() reads.
+enum class NavigatorBoolean : u8 {
+    PdfViewerEnabled,
+    Webdriver,
+};
+
+// Called by Bindings/Rust/src/html/navigator.rs.
+Window* web_html_navigator_window(JSObject* navigator_wrapper);
+Window* web_html_navigator_window_and_current_window(JSObject* navigator_wrapper, Window** current_window);
+void* web_html_navigator_object(JSObject* navigator_wrapper, NavigatorObject);
+bool web_html_navigator_boolean(JSObject* navigator_wrapper, NavigatorBoolean);
+JSCompletion web_html_navigator_send_beacon(JSObject* navigator_wrapper, FlatPtr url, Fetch::BodyInitABI const* data, bool* result);
+
+// Called by Bindings/Rust/src/html/navigator_mixins.rs.
+void web_html_environment_default_user_agent_value(EnvironmentSettingsObject*, void* context, void (*on_value)(void*, ReadonlyBytes));
+void web_html_default_platform(void* context, void (*on_value)(void*, ReadonlyBytes));
+void web_html_preferred_languages(void* context, void (*on_language)(void*, ReadonlyBytes));
+bool web_html_global_privacy_control_enabled();
+u32 web_html_hardware_concurrency();
+u64 web_html_physical_memory_bytes();
+StorageAPI::StorageManager* web_html_environment_settings_object_storage_manager(EnvironmentSettingsObject*);
+WebLocks::LockManager* web_html_environment_settings_object_lock_manager(EnvironmentSettingsObject*);
+}
 
 GC_DEFINE_ALLOCATOR(Navigator);
 
@@ -46,16 +90,6 @@ Navigator::Navigator(Window& window)
 }
 
 Navigator::~Navigator() = default;
-
-URL::URL Navigator::navigator_id_url() const
-{
-    return m_window->associated_document().url();
-}
-
-EnvironmentSettingsObject& Navigator::navigator_storage_settings_object() const
-{
-    return relevant_settings_object(*m_window);
-}
 
 // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-pdfviewerenabled
 bool Navigator::pdf_viewer_enabled() const
@@ -77,20 +111,18 @@ bool Navigator::webdriver() const
 void Navigator::visit_edges(GC::Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    NavigatorGamepadPartial::visit_edges(visitor);
     visitor.visit(m_window);
     visitor.visit(m_battery_promise);
     visitor.visit(m_mime_type_array);
     visitor.visit(m_plugin_array);
     visitor.visit(m_clipboard);
     visitor.visit(m_geolocation);
-    visitor.visit(m_serial);
     visitor.visit(m_user_activation);
     visitor.visit(m_service_worker_container);
     visitor.visit(m_media_capabilities);
+    visitor.visit(m_media_session);
     visitor.visit(m_media_devices);
     visitor.visit(m_credentials);
-    visitor.visit(m_xr);
     visitor.visit(m_permissions);
 }
 
@@ -111,7 +143,7 @@ GC::Ref<PluginArray> Navigator::plugins()
 GC::Ref<Clipboard::Clipboard> Navigator::clipboard()
 {
     if (!m_clipboard)
-        m_clipboard = Clipboard::Clipboard::create();
+        m_clipboard = Clipboard::Clipboard::create(relevant_realm(*m_window));
     return *m_clipboard;
 }
 
@@ -120,13 +152,6 @@ GC::Ref<Geolocation::Geolocation> Navigator::geolocation()
     if (!m_geolocation)
         m_geolocation = Geolocation::Geolocation::create(*m_window);
     return *m_geolocation;
-}
-
-GC::Ref<Serial::Serial> Navigator::serial()
-{
-    if (!m_serial)
-        m_serial = Serial::Serial::create();
-    return *m_serial;
 }
 
 GC::Ref<UserActivation> Navigator::user_activation()
@@ -141,19 +166,6 @@ GC::Ref<CredentialManagement::CredentialsContainer> Navigator::credentials()
     if (!m_credentials)
         m_credentials = CredentialManagement::CredentialsContainer::create();
     return *m_credentials;
-}
-
-GC::Ref<WebXR::XRSystem> Navigator::xr()
-{
-    if (!m_xr)
-        m_xr = WebXR::XRSystem::create(*m_window);
-    auto& realm = HTML::relevant_realm(*m_window);
-    auto& wrapper_world = Bindings::host_defined_wrapper_world(realm);
-
-    if (Window::is_internals_object_exposed())
-        Bindings::wrap(wrapper_world, realm, GC::Ref { *m_xr })->define_direct_property("test"_utf16_fly_string, Bindings::wrap(wrapper_world, realm, Internals::XRTest::create(*m_window)), JS::default_attributes);
-
-    return *m_xr;
 }
 
 // https://w3c.github.io/pointerevents/#dom-navigator-maxtouchpoints
@@ -177,11 +189,49 @@ GC::Ref<MediaCapabilitiesAPI::MediaCapabilities> Navigator::media_capabilities()
     return *m_media_capabilities;
 }
 
+// https://w3c.github.io/mediasession/#dom-navigator-mediasession
+GC::Ref<MediaSession::MediaSession> Navigator::media_session()
+{
+    // The mediaSession attribute MUST return the MediaSession instance associated with the Navigator object.
+    if (!m_media_session)
+        m_media_session = MediaSession::MediaSession::create(*m_window);
+    return *m_media_session;
+}
+
 GC::Ref<MediaCapture::MediaDevices> Navigator::media_devices()
 {
     if (!m_media_devices)
         m_media_devices = MediaCapture::MediaDevices::create(*m_window);
     return *m_media_devices;
+}
+
+// https://w3c.github.io/mediacapture-main/#dom-navigator-getusermedia
+void Navigator::webkit_get_user_media(MediaCapture::MediaStreamConstraints const& constraints, GC::Ref<WebIDL::CallbackType> success_callback, GC::Ref<WebIDL::CallbackType> error_callback)
+{
+    // 1. Let constraints be the method's first argument.
+    // 2. Let successCallback be the callback indicated by the method's second argument.
+    // 3. Let errorCallback be the callback indicated by the method's third argument.
+
+    // 4. Run the steps specified by the getUserMedia() algorithm with constraints as the argument, and let p be the
+    //    resulting promise.
+    auto promise = WebIDL::create_promise(relevant_realm(*m_window));
+    media_devices()->get_user_media(constraints, promise);
+
+    // 5. Upon fulfillment of p with value stream, run the following step:
+    auto on_fulfilled = GC::create_function<WebIDL::ExceptionOr<JS::Value>(JS::Value)>(GC::Heap::the(), GC::captures(success_callback), [](WebIDL::CallbackType& success_callback, JS::Value stream) -> WebIDL::ExceptionOr<JS::Value> {
+        // 1. Invoke successCallback with stream as the argument.
+        (void)WebIDL::invoke_callback(success_callback, {}, WebIDL::ExceptionBehavior::Report, { { stream } });
+        return JS::js_undefined();
+    });
+
+    // 6. Upon rejection of p with reason r, run the following step:
+    auto on_rejected = GC::create_function<WebIDL::ExceptionOr<JS::Value>(JS::Value)>(GC::Heap::the(), GC::captures(error_callback), [](WebIDL::CallbackType& error_callback, JS::Value reason) -> WebIDL::ExceptionOr<JS::Value> {
+        // 1. Invoke errorCallback with r as the argument.
+        (void)WebIDL::invoke_callback(error_callback, {}, WebIDL::ExceptionBehavior::Report, { { reason } });
+        return JS::js_undefined();
+    });
+
+    WebIDL::react_to_promise(promise, on_fulfilled, on_rejected);
 }
 
 // https://w3c.github.io/battery/#the-getbattery-method
@@ -219,69 +269,118 @@ GC::Ref<PermissionsAPI::Permissions> Navigator::permissions()
     return *m_permissions;
 }
 
-void Navigator::request_media_key_system_access(Utf16String key_system, Vector<EncryptedMediaExtensions::MediaKeySystemConfiguration> supported_configurations, GC::Ref<WebIDL::Promise> promise)
+static Navigator& navigator_of(JSObject* navigator_wrapper)
 {
-    // 1. If this's relevant global object's associated Document is not allowed to use the encrypted-media feature, then throw a "SecurityError" DOMException and abort these steps.
-    auto& associated_document = window().associated_document();
-    if (!associated_document.is_allowed_to_use_feature(DOM::PolicyControlledFeature::EncryptedMedia)) {
-        WebIDL::reject_promise(promise, WebIDL::SecurityError::create("This document is not allowed to use the encrypted-media feature"_utf16));
-        return;
+    return *Bindings::impl_from<Navigator>(JS::HostABI::object_from_abi(navigator_wrapper));
+}
+
+Window* web_html_navigator_window(JSObject* navigator_wrapper)
+{
+    return &navigator_of(navigator_wrapper).window();
+}
+
+Window* web_html_navigator_window_and_current_window(JSObject* navigator_wrapper, Window** current_window)
+{
+    *current_window = &HTML::current_window();
+    return &navigator_of(navigator_wrapper).window();
+}
+
+void* web_html_navigator_object(JSObject* navigator_wrapper, NavigatorObject which)
+{
+    auto& navigator = navigator_of(navigator_wrapper);
+    switch (which) {
+    case NavigatorObject::Clipboard:
+        return navigator.clipboard().ptr();
+    case NavigatorObject::Geolocation:
+        return navigator.geolocation().ptr();
+    case NavigatorObject::UserActivation:
+        return navigator.user_activation().ptr();
+    case NavigatorObject::ServiceWorker:
+        return navigator.service_worker().ptr();
+    case NavigatorObject::MediaCapabilities:
+        return navigator.media_capabilities().ptr();
+    case NavigatorObject::MediaSession:
+        return navigator.media_session().ptr();
+    case NavigatorObject::MediaDevices:
+        return navigator.media_devices().ptr();
+    case NavigatorObject::Credentials:
+        return navigator.credentials().ptr();
+    case NavigatorObject::Permissions:
+        return navigator.permissions().ptr();
+    case NavigatorObject::Plugins:
+        return navigator.plugins().ptr();
+    case NavigatorObject::MimeTypes:
+        return navigator.mime_types().ptr();
+    case NavigatorObject::BatteryPromise:
+        return navigator.get_battery().ptr();
     }
+    VERIFY_NOT_REACHED();
+}
 
-    // 2. If keySystem is the empty string, return a promise rejected with a newly created TypeError.
-    if (key_system.is_empty()) {
-        WebIDL::reject_promise_with_exception(promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "keySystem must not be empty"_utf16 });
-        return;
+bool web_html_navigator_boolean(JSObject* navigator_wrapper, NavigatorBoolean which)
+{
+    auto& navigator = navigator_of(navigator_wrapper);
+    switch (which) {
+    case NavigatorBoolean::PdfViewerEnabled:
+        return navigator.pdf_viewer_enabled();
+    case NavigatorBoolean::Webdriver:
+        return navigator.webdriver();
     }
+    VERIFY_NOT_REACHED();
+}
 
-    // 3. If supportedConfigurations is empty, return a promise rejected with a newly created TypeError.
-    if (supported_configurations.is_empty()) {
-        WebIDL::reject_promise_with_exception(promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "supportedConfigurations must not be empty"_utf16 });
-        return;
-    }
+JSCompletion web_html_navigator_send_beacon(JSObject* navigator_wrapper, FlatPtr url, Fetch::BodyInitABI const* data, bool* result)
+{
+    *result = false;
+    auto& vm = JS::VM::the();
+    auto sent = navigator_of(navigator_wrapper).send_beacon(Utf16String::from_raw(url), data);
+    if (sent.is_exception())
+        return Bindings::completion_to_abi(*vm.current_realm(), sent.release_error());
+    *result = sent.release_value();
+    return Bindings::completion_to_abi(*vm.current_realm(), JS::js_undefined());
+}
 
-    // 4. Let document be the calling context's Document.
-    // FIXME: Is this the same as the associated document?
-    auto& document = associated_document;
+void web_html_environment_default_user_agent_value(EnvironmentSettingsObject* settings, void* context, void (*on_value)(void*, ReadonlyBytes))
+{
+    auto user_agent = Fetch::Fetching::environment_default_user_agent_value(current_loader_config()->config, *settings);
+    on_value(context, user_agent.bytes());
+}
 
-    // 5. Let origin be the origin of document.
-    auto origin = document.origin();
+void web_html_default_platform(void* context, void (*on_value)(void*, ReadonlyBytes))
+{
+    on_value(context, default_platform.bytes());
+}
 
-    // 7. Run the following steps in parallel:
-    auto& realm = WebIDL::promise_realm(promise);
-    Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), [&realm, key_system, supported_configurations = move(supported_configurations), origin, promise]() mutable {
-        TemporaryExecutionContext context(realm, TemporaryExecutionContext::CallbacksEnabled::Yes);
+void web_html_preferred_languages(void* context, void (*on_language)(void*, ReadonlyBytes))
+{
+    auto loader_config = current_loader_config();
+    for (auto const& preferred_language : loader_config->config.preferred_languages)
+        on_language(context, preferred_language.bytes());
+}
 
-        // 1. If keySystem is not one of the Key Systems supported by the user agent, reject promise with a NotSupportedError. String comparison is case-sensitive.
-        if (!EncryptedMediaExtensions::is_supported_key_system(key_system))
-            return WebIDL::reject_promise(promise, WebIDL::NotSupportedError::create("Unsupported key system"_utf16));
+bool web_html_global_privacy_control_enabled()
+{
+    return current_loader_config()->config.enable_global_privacy_control;
+}
 
-        // 2. Let implementation be the implementation of keySystem.
-        auto implementation = EncryptedMediaExtensions::key_system_from_string(key_system);
+u32 web_html_hardware_concurrency()
+{
+    return Core::System::hardware_concurrency();
+}
 
-        // 3. For each value in supportedConfigurations:
-        for (auto const& candidate_configuration : supported_configurations) {
-            // 1. Let candidate configuration be the value.
+u64 web_html_physical_memory_bytes()
+{
+    return Core::System::physical_memory_bytes();
+}
 
-            // 2. Let supported configuration be the result of executing the Get Supported Configuration algorithm on implementation, candidate configuration, and origin.
-            auto supported_configuration = EncryptedMediaExtensions::get_supported_configuration(*implementation, candidate_configuration, origin);
+StorageAPI::StorageManager* web_html_environment_settings_object_storage_manager(EnvironmentSettingsObject* settings)
+{
+    return settings->storage_manager().ptr();
+}
 
-            // 3. If supported configuration is not NotSupported, run the following steps:
-            if (supported_configuration.has_value()) {
-                // 1. Let access be a new MediaKeySystemAccess object, and initialize it as follows:
-                // 1. Set the keySystem attribute to keySystem.
-                // 2. Let the configuration value be supported configuration.
-                // 3. Let the cdm implementation value be implementation.
-                auto access = EncryptedMediaExtensions::MediaKeySystemAccess::create(key_system, *supported_configuration->configuration, move(implementation));
-
-                // 2. Resolve promise with access and abort the parallel steps of this algorithm.
-                return WebIDL::resolve_promise(promise, Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, access));
-            }
-        }
-
-        // 4. Reject promise with a NotSupportedError.
-        WebIDL::reject_promise(promise, WebIDL::NotSupportedError::create("No supported configurations found for the requested key system"_utf16));
-    }));
+WebLocks::LockManager* web_html_environment_settings_object_lock_manager(EnvironmentSettingsObject* settings)
+{
+    return settings->lock_manager().ptr();
 }
 
 }

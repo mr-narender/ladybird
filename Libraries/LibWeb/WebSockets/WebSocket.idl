@@ -1,7 +1,7 @@
 enum BinaryType { "blob", "arraybuffer" };
 
 // https://websockets.spec.whatwg.org/#websocket
-[Exposed=(Window,Worker)]
+[Exposed=(Window,Worker), ImplementedIn=Rust]
 interface WebSocket : EventTarget {
 
     constructor(USVString url, optional (DOMString or sequence<DOMString>) protocols);
@@ -14,7 +14,7 @@ interface WebSocket : EventTarget {
     const unsigned short CLOSING = 2;
     const unsigned short CLOSED = 3;
     readonly attribute unsigned short readyState;
-    [FIXME] readonly attribute unsigned long long bufferedAmount;
+    readonly attribute unsigned long long bufferedAmount;
 
     // networking
     attribute EventHandler onopen;

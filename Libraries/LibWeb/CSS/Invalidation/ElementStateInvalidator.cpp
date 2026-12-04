@@ -8,15 +8,19 @@
 #include <LibWeb/CSS/PseudoClass.h>
 #include <LibWeb/CSS/SelectorMatching.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
+#include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
+#include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
-#include <LibWeb/HTML/HTMLMeterElement.h>
 
 namespace Web::CSS::Invalidation {
 
 void invalidate_style_after_active_state_change(DOM::Element& element, bool is_active)
 {
     record_element_state_changed(element, PseudoClass::Active, is_active);
+    // The body's alink colour is a hint on an active link.
+    if ((element.matches_link_pseudo_class() || element.matches_visited_pseudo_class()) && element.document().active_link_color().has_value())
+        republish_presentational_hints(element);
 }
 
 void invalidate_style_after_modal_state_change(DOM::Element& element, bool is_modal)
@@ -91,14 +95,14 @@ void invalidate_style_after_media_ready_state_change(HTML::HTMLMediaElement& ele
         record_element_state_changed(element, PseudoClass::Buffering, is_buffering);
 }
 
-void invalidate_style_after_meter_value_state_change(HTML::HTMLMeterElement& element)
+void invalidate_style_after_meter_value_state_change(DOM::Element& element)
 {
-    auto value_state = element.value_state();
-    record_element_state_changed(element, PseudoClass::OptimalValue, value_state == HTML::HTMLMeterElement::ValueState::Optimal);
-    record_element_state_changed(element, PseudoClass::SuboptimalValue, value_state == HTML::HTMLMeterElement::ValueState::Suboptimal);
-    record_element_state_changed(element, PseudoClass::EvenLessGoodValue, value_state == HTML::HTMLMeterElement::ValueState::EvenLessGood);
-    record_element_state_changed(element, PseudoClass::HighValue, element.value() > element.high());
-    record_element_state_changed(element, PseudoClass::LowValue, element.value() < element.low());
+    auto meter = DOM::RustFFI::rust_html_meter_values(&element);
+    record_element_state_changed(element, PseudoClass::OptimalValue, meter.value_state == DOM::RustFFI::MeterValueState::Optimal);
+    record_element_state_changed(element, PseudoClass::SuboptimalValue, meter.value_state == DOM::RustFFI::MeterValueState::Suboptimal);
+    record_element_state_changed(element, PseudoClass::EvenLessGoodValue, meter.value_state == DOM::RustFFI::MeterValueState::EvenLessGood);
+    record_element_state_changed(element, PseudoClass::HighValue, meter.actual > meter.high);
+    record_element_state_changed(element, PseudoClass::LowValue, meter.actual < meter.low);
 }
 
 }

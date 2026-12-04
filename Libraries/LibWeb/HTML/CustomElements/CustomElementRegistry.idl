@@ -1,12 +1,12 @@
 // https://html.spec.whatwg.org/multipage/custom-elements.html#customelementregistry
-[Exposed=Window]
+[Exposed=Window, RustBindings]
 interface CustomElementRegistry {
     [ImplementedInBindings, RealmFreeConstructor] constructor();
 
     [CEReactions, ImplementedInBindings, NeedsCallerRealm] undefined define(DOMString name, CustomElementConstructor constructor, optional ElementDefinitionOptions options = {});
     (CustomElementConstructor or undefined) get(DOMString name);
     DOMString? getName(CustomElementConstructor constructor);
-    [ImplementedInBindings, NeedsCallerRealm] Promise<CustomElementConstructor> whenDefined(DOMString name);
+    [ImplementedInBindings] Promise<CustomElementConstructor> whenDefined(DOMString name);
     [CEReactions] undefined upgrade(Node root);
     [CEReactions, ImplementedAs=initialize_for_bindings] undefined initialize(Node root);
 };

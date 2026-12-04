@@ -4,16 +4,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibWeb/Layout/Node.h>
 #include <LibWeb/SVG/AttributeNames.h>
 #include <LibWeb/SVG/SVGClipPathElement.h>
+#include <LibWeb/SVG/SVGUnitTypes.h>
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGClipPathElement);
-
-SVGClipPathElement::SVGClipPathElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGGraphicsElement(document, move(qualified_name))
+SVGClipPathElement::SVGClipPathElement(DOM::RustMadePrefix prefix)
+    : SVGGraphicsElement(prefix)
 {
 }
 
@@ -31,10 +29,10 @@ void SVGClipPathElement::attribute_changed(Utf16FlyString const& name, Optional<
     }
 }
 
-Layout::Node* SVGClipPathElement::create_layout_node(CSS::LayoutStyle)
+// https://drafts.fxtf.org/css-masking/#dom-svgclippathelement-clippathunits
+GC::Ref<SVGAnimatedEnumeration> SVGClipPathElement::clip_path_units_for_bindings()
 {
-    // Clip paths are handled as a special case in the TreeBuilder.
-    return nullptr;
+    return svg_animated_enumeration_for_attribute(AttributeNames::clipPathUnits, svg_unit_type_keywords, to_underlying(SVGUnitType::UserSpaceOnUse));
 }
 
 }

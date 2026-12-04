@@ -1,0 +1,35 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/Optional.h>
+#include <AK/Vector.h>
+#include <LibWeb/Bindings/MediaSession.h>
+#include <LibWeb/Bindings/RustInterface.h>
+#include <LibWeb/Forward.h>
+#include <LibWebCommon/MediaSession/MediaSessionState.h>
+
+namespace Web::MediaSession {
+
+// https://w3c.github.io/mediasession/#mediasession
+// MediaSession is implemented in Bindings/Rust/src/media_session/media_session.rs.
+class MediaSession final : public Bindings::RustInterfaceCell {
+    WEB_RUST_INTERFACE(MediaSession, media_session)
+
+public:
+    [[nodiscard]] static GC::Ref<MediaSession> create(HTML::Window&);
+
+    GC::Ptr<MediaMetadata> metadata() const;
+    Bindings::MediaSessionPlaybackState playback_state() const;
+    Optional<MediaSessionPositionState> position_state() const;
+    // The handler of the action in the supported media session actions, if any.
+    GC::Ptr<WebIDL::CallbackType> action_handler(Bindings::MediaSessionAction) const;
+    // The actions of the supported media session actions.
+    Vector<Bindings::MediaSessionAction> supported_actions() const;
+};
+
+}

@@ -73,11 +73,11 @@ ErrorOr<void> encode(Encoder& encoder, Utf16FlyString const& value)
 template<>
 ErrorOr<void> encode(Encoder& encoder, Utf16View const& value)
 {
-    TRY(encoder.encode(value.has_ascii_storage()));
+    TRY(encoder.encode(value.has_latin1_storage()));
     TRY(encoder.encode_size(value.length_in_code_units()));
 
-    if (value.has_ascii_storage()) {
-        TRY(encoder.append(value.bytes().data(), value.length_in_code_units()));
+    if (value.has_latin1_storage()) {
+        TRY(encoder.append(value.latin1_span().data(), value.length_in_code_units()));
     } else {
         VERIFY(!Checked<size_t>::multiplication_would_overflow(value.length_in_code_units(), sizeof(char16_t)));
         TRY(encoder.append(reinterpret_cast<u8 const*>(value.utf16_span().data()), value.length_in_code_units() * sizeof(char16_t)));
@@ -109,7 +109,11 @@ ErrorOr<void> encode(Encoder& encoder, JsonValue const& value)
 template<>
 ErrorOr<void> encode(Encoder& encoder, AK::Duration const& value)
 {
-    return encoder.encode(value.to_nanoseconds());
+    auto seconds = value.to_floored_seconds();
+    auto nanoseconds = (value - AK::Duration::from_seconds(seconds)).to_nanoseconds();
+    TRY(encoder.encode(seconds));
+    TRY(encoder.encode(static_cast<u32>(nanoseconds)));
+    return {};
 }
 
 template<>
@@ -186,10 +190,16 @@ ErrorOr<void> encode(Encoder& encoder, URL::OpaqueHost const& opaque_host)
 template<>
 ErrorOr<void> encode(Encoder& encoder, File const& file)
 {
+#if defined(AK_OS_WINDOWS)
+    auto attachment = file.take_attachment();
+    VERIFY(attachment.is_valid());
+    TRY(encoder.append_attachment(move(attachment)));
+#else
     int fd = file.take_fd();
     VERIFY(fd >= 0);
 
     TRY(encoder.append_attachment(Attachment::from_fd(fd)));
+#endif
     return {};
 }
 
@@ -206,7 +216,7 @@ ErrorOr<void> encode(Encoder& encoder, Core::AnonymousBuffer const& buffer)
 
     if (buffer.is_valid()) {
         TRY(encoder.encode(static_cast<u64>(buffer.size())));
-        TRY(encoder.encode(TRY(IPC::File::clone_fd(buffer.fd()))));
+        TRY(encoder.encode(IPC::File::adopt_handle(TRY(buffer.handle().duplicate()))));
     }
 
     return {};

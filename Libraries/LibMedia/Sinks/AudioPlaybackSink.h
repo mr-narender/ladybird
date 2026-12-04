@@ -10,16 +10,17 @@
 #include <AK/NonnullRefPtr.h>
 #include <AK/RefPtr.h>
 #include <AK/ThreadSafeWeakable.h>
+#include <LibAudio/Forward.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Forward.h>
-#include <LibMedia/Audio/Forward.h>
-#include <LibMedia/AudioOutput.h>
 #include <LibMedia/Export.h>
 #include <LibMedia/Forward.h>
 #include <LibMedia/MediaClock.h>
 #include <LibMedia/MediaTime.h>
 #include <LibMedia/PipelineStatus.h>
+#include <LibMedia/PlaybackDebugInfo.h>
 #include <LibMedia/Producers/AudioProducer.h>
+#include <LibMedia/Sinks/AudioOutputFactory.h>
 #include <LibMedia/Sinks/AudioSink.h>
 
 namespace Media {
@@ -31,8 +32,8 @@ private:
     class OutputThreadData;
 
 public:
-    static ErrorOr<NonnullRefPtr<AudioPlaybackSink>> try_create(PipelineStateChangeHandler on_state_changed, AudioOutput = AudioOutput::Platform);
-    AudioPlaybackSink(NonnullRefPtr<OutputThreadData>, MediaTimeReader, PipelineStateChangeHandler, AudioOutput);
+    static ErrorOr<NonnullRefPtr<AudioPlaybackSink>> try_create(PipelineStateChangeHandler on_state_changed, NonnullRefPtr<AudioOutputFactory>);
+    AudioPlaybackSink(NonnullRefPtr<OutputThreadData>, MediaTimeReader, PipelineStateChangeHandler, NonnullRefPtr<AudioOutputFactory>);
     virtual ~AudioPlaybackSink() override;
 
     virtual ErrorOr<void> connect_input(NonnullRefPtr<AudioProducer> const&) override;
@@ -44,46 +45,51 @@ public:
     virtual void resume() override;
     virtual void pause() override;
     virtual void seek(AK::Duration) override;
-
-    void invalidate_status_changes_in_flight();
+    // Replaces the queued output with data read again from the input, without moving the clock.
+    void reseek_input_keeping_clock();
+    void reseek_input_continuing_at_output_frame(Optional<i64> output_frame);
 
     virtual void set_playback_rate(float) override;
 
     void set_volume(double);
+
+    // Describes the stream that the output plays through, once it has been opened.
+    AudioOutputDebugInfo debug_info() const;
 
     Function<void(Error&&)> on_audio_output_error;
 
 private:
     enum class StreamState {
         Suspended,
+        // Playback is wanted, but the stream is still stopping for a seek or has yet to open. The clock holds meanwhile.
+        Resuming,
         Playing,
     };
 
+    void reopen_playback_stream_after_loss();
+    bool playback_stream_is_current(Audio::PlaybackStream const&) const;
+
     void create_playback_stream();
-    void publish_clock_anchor(MonotonicTime now) const;
-    bool effectively_paused() const;
+    bool playback_is_wanted() const;
+    void set_stream_state(StreamState);
     void update_playback_stream_state();
     void resume_playback_stream();
     void pause_playback_stream();
+    void hold_clock_until_stream_can_resume();
     void resume_input_from_suspension();
-    i64 played_output_frame_index() const;
     void dispatch_waiting_status_once_played_out();
 
     Core::EventLoop& m_main_thread_event_loop;
     PipelineStateChangeHandler m_on_state_changed;
-    AudioOutput m_audio_output { AudioOutput::Platform };
+    NonnullRefPtr<AudioOutputFactory> m_output_factory;
 
     bool m_started_creating_playback_stream { false };
     bool m_playing { false };
-    StreamState m_stream_state { StreamState::Suspended };
     double m_volume { 1 };
 
-    AK::Duration m_anchor_stream_time;
-    i64 m_anchor_output_frame_index { 0 };
-    Optional<AK::Duration> m_seek_target_awaiting_drain;
+    Optional<AK::Duration> m_seek_target_awaiting_discard;
 
     NonnullRefPtr<OutputThreadData> m_output_thread_data;
-    RefPtr<Core::Timer> m_clock_refresh_timer;
     RefPtr<Core::Timer> m_played_out_timer;
     MediaTimeReader m_time_reader;
 };

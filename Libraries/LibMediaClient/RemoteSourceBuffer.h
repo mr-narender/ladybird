@@ -15,6 +15,7 @@
 #include <AK/RefPtr.h>
 #include <AK/Time.h>
 #include <AK/Vector.h>
+#include <LibMedia/DemuxerScanState.h>
 #include <LibMedia/MediaSourceExtensions/SourceBufferProcessor.h>
 #include <LibMedia/Track.h>
 #include <LibMediaClient/Forward.h>
@@ -30,8 +31,13 @@ public:
     ~RemoteSourceBuffer();
 
     u64 id() const { return m_id; }
+    // The playback manager this source buffer was created for, until it is destroyed.
+    RemotePlaybackManager* playback_manager() const { return m_playback_manager; }
 
     Media::MediaSourceExtensions::PublishedState const& published_state() const { return m_published_state; }
+    // Eviction can free at least this many bytes, since the published count only grows as playback moves forward.
+    u64 evictable_bytes_lower_bound() const;
+    Media::DemuxerScanState scan_state() const;
 
     void set_content_type_subtype(StringView subtype);
 
@@ -43,6 +49,8 @@ public:
 
     void reset_parser_state();
     void remove_coded_frames(AK::Duration start, AK::Duration end);
+    void run_coded_frame_eviction_known_to_make_room(size_t new_data_size);
+    void run_coded_frame_eviction_synchronously(size_t new_data_size);
     void set_mode(Media::MediaSourceExtensions::AppendMode);
     void set_timestamp_offset(AK::Duration);
     void set_append_window(AK::Duration start, AK::Duration end);
@@ -76,7 +84,12 @@ private:
     u64 m_session_id { 0 };
     u64 m_id { 0 };
 
+    void notify_playback_manager_of_state_change();
+    void set_published_state(Media::MediaSourceExtensions::PublishedState);
+
     Media::MediaSourceExtensions::PublishedState m_published_state;
+    // Whether the end of the stream has been reached is decided here, so it takes effect on the ranges at once.
+    bool m_reached_end_of_stream { false };
     Optional<ByteBuffer> m_pending_append;
     Optional<u64> m_append_generation_awaiting_outcome;
 };

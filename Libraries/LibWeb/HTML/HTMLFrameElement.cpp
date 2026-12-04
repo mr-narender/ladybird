@@ -10,21 +10,20 @@
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLFrameElement.h>
+#include <LibWeb/HTML/HTMLFrameSetElement.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(HTMLFrameElement);
-
 static GC::Ref<DOM::Event> create_event_for_element(HTMLElement& element, Utf16FlyString const& event_name)
 {
     return DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(relevant_global_object(element)));
 }
 
-HTMLFrameElement::HTMLFrameElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : NavigableContainer(document, move(qualified_name))
+HTMLFrameElement::HTMLFrameElement(DOM::RustMadePrefix prefix)
+    : NavigableContainer(prefix)
 {
     // https://html.spec.whatwg.org/multipage/obsolete.html#frames:potentially-delays-the-load-event
     // The frame element potentially delays the load event.
@@ -65,6 +64,11 @@ void HTMLFrameElement::attribute_changed(Utf16FlyString const& name, Optional<Ut
     // user agent must process the frame attributes.
     if (content_navigable() && name == HTML::AttributeNames::src)
         process_the_frame_attributes();
+
+    if (first_is_one_of(name, HTML::AttributeNames::frameborder, HTML::AttributeNames::bordercolor)) {
+        if (auto* frameset = as_if<HTMLFrameSetElement>(parent()))
+            DOM::RustFFI::rust_html_frameset_element_layout_data_changed(frameset);
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-tabindex

@@ -9,11 +9,14 @@
 #include <AK/ByteBuffer.h>
 #include <AK/ByteString.h>
 #include <AK/Error.h>
+#include <AK/JsonValue.h>
 #include <AK/Optional.h>
 #include <AK/String.h>
 #include <AK/Utf16String.h>
 #include <AK/Variant.h>
 #include <AK/Vector.h>
+#include <LibGC/HoldsNoCellEdges.h>
+#include <LibHTTP/Cache/CacheMode.h>
 #include <LibHTTP/Header.h>
 #include <LibIPC/Forward.h>
 #include <LibURL/Origin.h>
@@ -22,14 +25,17 @@
 #include <LibWebCommon/Export.h>
 #include <LibWebCommon/Fetch/Infrastructure/ConnectionTimingInfo.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/RequestReferrer.h>
+#include <LibWebCommon/Fetch/Infrastructure/HTTP/ResponseCacheState.h>
 #include <LibWebCommon/Fetch/Infrastructure/RedirectTaint.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicyEnforcementResult.h>
+#include <LibWebCommon/HTML/CrossOriginIsolationMode.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
 #include <LibWebCommon/HTML/SerializedPolicyContainer.h>
 #include <LibWebCommon/HTML/UserNavigationInvolvement.h>
+#include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 
 namespace Web::HTML {
@@ -49,13 +55,26 @@ struct NavigationRequestDescriptor {
     ReferrerPolicy::ReferrerPolicy referrer_policy { ReferrerPolicy::DEFAULT_REFERRER_POLICY };
     SerializedPolicyContainer policy_container;
     u8 redirect_count { 0 };
+    bool text_directive_user_activation { false };
+    bool browsing_context_group_has_multiple_contexts { false };
+
+    // Whether the navigation bypassed the HTTP cache, which the new Document's own fetches then do while it loads.
+    HTTP::CacheMode cache_mode { HTTP::CacheMode::Default };
 };
+
+// The DevTools ids of the requests the UI process fetches start here, above those of RequestServer clients' requests.
+constexpr u64 first_ui_process_network_request_id = 1ull << 62;
 
 struct NavigationResponseBodyHandle {
     // This pair identifies a RequestServer transfer lease. It remains stable as the
     // response moves from the fetch worker through the UI process to the document host.
     int request_server_client_id { -1 };
     u64 request_server_request_id { 0 };
+    // Selects the document host's client for adoption; empty selects the RequestServer with no site.
+    // The UI process sets this when moving the response to the host's RequestServer.
+    Optional<Utf16String> request_server_top_level_site;
+    // The id DevTools knows the response's request by, under which the document host reports the rest of the body.
+    Optional<u64> devtools_request_id;
 };
 
 using NavigationResponseBody = Variant<Empty, NavigationResponseBodyHandle, ByteBuffer>;
@@ -65,8 +84,10 @@ struct NavigationResponseDescriptor {
     u16 status { 200 };
     ByteString status_message;
     Vector<HTTP::Header> headers;
-    Optional<String> network_error_message;
     bool timing_allow_passed { false };
+
+    // https://fetch.spec.whatwg.org/#concept-response-cache-state
+    Optional<Fetch::Infrastructure::ResponseCacheState> cache_state;
 
     // https://fetch.spec.whatwg.org/#response-navigation-timing-allow-values-list
     // Preserve the redirect chain's TAO values for the navigation TAO check performed after a process swap.
@@ -77,6 +98,13 @@ struct NavigationResponseDescriptor {
     Fetch::Infrastructure::RedirectTaint redirect_taint { Fetch::Infrastructure::RedirectTaint::SameOrigin };
 
     NavigationResponseBody body;
+
+    // https://fetch.spec.whatwg.org/#concept-response-body-info
+    // The sizes of a body held here, which the process creating the document cannot count itself.
+    u64 encoded_body_size { 0 };
+    u64 decoded_body_size { 0 };
+
+    JsonValue webdriver_bidi_network_response;
 };
 
 struct NavigationFetchTimingInfoDescriptor {
@@ -110,6 +138,8 @@ struct NavigationParamsDescriptor {
     Optional<NavigationFetchTimingInfoDescriptor> fetch_timing_info;
     OpenerPolicyEnforcementResult coop_enforcement_result;
     Optional<NavigationEnvironmentDescriptor> reserved_environment;
+    // The id of the new Document's window, if there is no reserved environment.
+    Optional<EnvironmentId> environment_id {};
     URL::Origin origin;
     SerializedPolicyContainer policy_container;
     SandboxingFlagSet final_sandboxing_flag_set {};
@@ -119,6 +149,11 @@ struct NavigationParamsDescriptor {
     Optional<URL::URL> about_base_url;
     UserNavigationInvolvement user_involvement { UserNavigationInvolvement::None };
     Optional<u64> agent_cluster_id;
+    bool agent_cluster_is_origin_keyed { false };
+    CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode { CrossOriginIsolationMode::None };
+    Optional<u64> new_browsing_context_group_id;
+    // The permissions policy the UI process created for the new Document.
+    Optional<PermissionsPolicy::PermissionsPolicy> permissions_policy {};
 };
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#non-fetch-scheme-navigation-params
@@ -201,3 +236,5 @@ template<>
 WEBCOMMON_API ErrorOr<Web::HTML::NavigationParamsDescriptor> decode(Decoder&);
 
 }
+
+GC_UNTRACED_CAPTURE(Web::HTML::NavigationParamsDescriptor);

@@ -8,19 +8,23 @@
 
 #include <AK/Optional.h>
 #include <AK/Utf16String.h>
+#include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
 #include <LibGC/CellAllocator.h>
+#include <LibGC/Forward.h>
 #include <LibGC/Ptr.h>
 #include <LibURL/Origin.h>
 #include <LibWeb/Bindings/PerformanceNavigationTiming.h>
-#include <LibWeb/Fetch/Infrastructure/FetchTimingInfo.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Responses.h>
+#include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
-#include <LibWeb/HTML/PolicyContainers.h>
 #include <LibWeb/HTML/UserNavigationInvolvement.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicyEnforcementResult.h>
+#include <LibWebCommon/HTML/CrossOriginIsolationMode.h>
+#include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/NavigationParamsDescriptor.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 
@@ -38,21 +42,41 @@ struct NavigationParams : GC::Cell {
     GC::Ptr<LocalNavigable> navigable;
 
     // null or a request that started the navigation
-    GC::Ptr<Fetch::Infrastructure::Request> request;
+    RefPtr<Fetch::Infrastructure::Request> request;
 
     // a response that ultimately was navigated to (potentially a network error)
-    GC::Ptr<Fetch::Infrastructure::Response> response;
+    GC::Ptr<Fetch::Infrastructure::ResponseView> response;
 
     // null or a fetch controller
-    GC::Ptr<Fetch::Infrastructure::FetchController> fetch_controller { nullptr };
-
-    // AD-HOC: The fetch controller stays in the process that ran the navigation fetch. Navigation params rebuilt from
-    //         a descriptor carry the fetch's timing info here instead, so the new Document's navigation timing entry
-    //         still sees it.
+    // AD-HOC: The fetch controller stays in the process that ran the navigation fetch. These navigation params carry
+    //         its full timing info instead, or null if there was no fetch.
     RefPtr<Fetch::Infrastructure::FetchTimingInfo> fetch_timing_info { nullptr };
 
-    // AD-HOC: The agent cluster of the agent the UI process obtained for the new Document's window.
+    // AD-HOC: The agent cluster of the agent the UI process obtained for the new Document's window, and that agent
+    //         cluster's cross-origin isolation mode.
     Optional<u64> agent_cluster_id;
+    bool agent_cluster_is_origin_keyed { false };
+    CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode { CrossOriginIsolationMode::None };
+
+    // AD-HOC: The id the UI process gave the new Document.
+    Optional<CrossProcessId> document_id;
+
+    // AD-HOC: The group of the new top-level browsing context the UI process obtained for the new Document, when a
+    //         browsing context group switch gave it one.
+    Optional<u64> new_browsing_context_group_id;
+
+    // AD-HOC: The browsing context obtained for the new Document when the response arrived.
+    GC::Ptr<BrowsingContext> browsing_context;
+
+    // AD-HOC: The unsafe shared current time from before navigable's active document unloaded.
+    Optional<double> unsafe_navigation_start_time;
+
+    // AD-HOC: The id of the new Window's environment when there is no reserved environment. The UI process learns it
+    //         before the Document is created.
+    Optional<EnvironmentId> environment_id;
+
+    // AD-HOC: The permissions policy the UI process created for the new Document.
+    Optional<PermissionsPolicy::PermissionsPolicy> permissions_policy;
 
     // null or an algorithm accepting a Document, once it has been created
     GC::Ptr<GC::Function<void(DOM::Document&)>> commit_early_hints { nullptr };
@@ -61,13 +85,13 @@ struct NavigationParams : GC::Cell {
     OpenerPolicyEnforcementResult coop_enforcement_result;
 
     // null or an environment reserved for the new Document
-    Fetch::Infrastructure::Request::ReservedClientType reserved_environment;
+    GC::Ptr<Environment> reserved_environment;
 
     // an origin to use for the new Document
     URL::Origin origin;
 
     // a policy container to use for the new Document
-    GC::Ptr<PolicyContainer> policy_container;
+    RefPtr<PolicyContainer> policy_container;
 
     // a sandboxing flag set to impose on the new Document
     SandboxingFlagSet final_sandboxing_flag_set = {};
@@ -87,20 +111,22 @@ struct NavigationParams : GC::Cell {
     // a user navigation involvement used when obtaining a browsing context for the new Document
     UserNavigationInvolvement user_involvement;
 
+    // The network transport of the response's body, if this process adopted one.
+    [[nodiscard]] RefPtr<Fetch::Engine::NetworkTransportHandle> body_delivery() const;
+
 protected:
     void visit_edges(Visitor& visitor) override;
 
     NavigationParams(
         Optional<Utf16String> id,
         GC::Ptr<LocalNavigable> navigable,
-        GC::Ptr<Fetch::Infrastructure::Request> request,
-        GC::Ptr<Fetch::Infrastructure::Response> response,
-        GC::Ptr<Fetch::Infrastructure::FetchController> fetch_controller,
+        RefPtr<Fetch::Infrastructure::Request> request,
+        GC::Ptr<Fetch::Infrastructure::ResponseView> response,
         GC::Ptr<GC::Function<void(DOM::Document&)>> commit_early_hints,
         OpenerPolicyEnforcementResult coop_enforcement_result,
-        Fetch::Infrastructure::Request::ReservedClientType reserved_environment,
+        GC::Ptr<Environment> reserved_environment,
         URL::Origin origin,
-        GC::Ptr<PolicyContainer> policy_container,
+        RefPtr<PolicyContainer> policy_container,
         SandboxingFlagSet final_sandboxing_flag_set,
         ReferrerPolicy::ReferrerPolicy iframe_element_referrer_policy,
         OpenerPolicy opener_policy,
@@ -111,7 +137,6 @@ protected:
         , navigable(navigable)
         , request(request)
         , response(response)
-        , fetch_controller(fetch_controller)
         , commit_early_hints(commit_early_hints)
         , coop_enforcement_result(move(coop_enforcement_result))
         , reserved_environment(reserved_environment)
@@ -182,6 +207,7 @@ protected:
 
 using NavigationParamsVariant = Variant<NavigationParamsNullOrError, GC::Ref<NavigationParams>, GC::Ref<NonFetchSchemeNavigationParams>>;
 
-bool check_a_navigation_responses_adherence_to_x_frame_options(GC::Ptr<Fetch::Infrastructure::Response> response, LocalNavigable* navigable, GC::Ref<ContentSecurityPolicy::PolicyList const> csp_list, URL::Origin destination_origin);
+// Returns whether a network transport was stopped.
+WEB_API bool stop_body_delivery(RefPtr<Fetch::Engine::NetworkTransportHandle> const&);
 
 }

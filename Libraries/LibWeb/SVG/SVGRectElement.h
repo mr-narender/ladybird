@@ -13,12 +13,9 @@ namespace Web::SVG {
 // https://www.w3.org/TR/SVG11/shapes.html#RectElement
 class SVGRectElement final : public SVGGeometryElement {
     WEB_WRAPPABLE(SVGRectElement, SVGGeometryElement);
-    GC_DECLARE_ALLOCATOR(SVGRectElement);
 
 public:
     virtual ~SVGRectElement() override = default;
-
-    virtual Gfx::Path get_path(CSSPixelSize viewport_size, CSS::ComputedValues const&) override;
 
     // AD-HOC: The spec states that the x, y, width, height, rx and ry IDL attributes reflect the respective computed values
     //         and their corresponding presentation attributes but other browsers reflect the attribute values instead - see
@@ -43,9 +40,7 @@ public:
     REFLECT_ANIMATED_LENGTH_ATTRIBUTE(ry, Vertical, SVGLengthValue::number(0));
 
 private:
-    SVGRectElement(DOM::Document&, DOM::QualifiedName);
-
-    Gfx::FloatSize calculate_used_corner_radius_values(CSS::ComputedValues const&, float used_width, float used_height) const;
+    explicit SVGRectElement(DOM::RustMadePrefix);
 };
 
 }

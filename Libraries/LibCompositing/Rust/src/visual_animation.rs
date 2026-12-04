@@ -9,90 +9,20 @@
 //! description at a point in time, which both the compositor and the main thread's intersection
 //! observations run.
 
-use std::rc::Rc;
-
+use crate::animation_timing::{
+    self, AnimationDirection, AnimationEffectPhase, AnimationEffectTiming, AnimationPlayback, FillMode,
+    OptionalTimeValue, TimeValue, TimeValueType,
+};
 use crate::easing::Easing;
 use crate::filter_bytes::filter_functions_graph;
 use crate::filter_bytes::{FfiFilterFunction, FfiFilterFunctionKind};
-use crate::host::{
-    FfiVisualAnimationFillMode, FfiVisualAnimationPlaybackDirection, FfiVisualAnimationTargetKind,
-    FfiVisualAnimationTransformOperationKind,
-};
+use crate::host::{FfiVisualAnimationTargetKind, FfiVisualAnimationTransformOperationKind};
+use ak::math;
 use libgfx_rust::filter::Filter;
 use libgfx_rust::{Color, ColorFilterType, FloatMatrix4x4, rotation_matrix, scale_matrix, translation_matrix};
+use libipc_rust::wire::{Decode, Encode};
 
 pub const MAXIMUM_TRANSFORM_OPERATION_VALUE_COUNT: usize = 3;
-
-impl FfiVisualAnimationTargetKind {
-    pub fn from_u8(value: u8) -> Option<Self> {
-        match value {
-            0 => Some(Self::Opacity),
-            1 => Some(Self::BackgroundColor),
-            2 => Some(Self::Filter),
-            3 => Some(Self::Transform),
-            _ => None,
-        }
-    }
-}
-
-impl FfiVisualAnimationPlaybackDirection {
-    pub fn from_u8(value: u8) -> Option<Self> {
-        match value {
-            0 => Some(Self::Normal),
-            1 => Some(Self::Reverse),
-            2 => Some(Self::Alternate),
-            3 => Some(Self::AlternateReverse),
-            _ => None,
-        }
-    }
-}
-
-impl FfiVisualAnimationFillMode {
-    pub fn from_u8(value: u8) -> Option<Self> {
-        match value {
-            0 => Some(Self::None),
-            1 => Some(Self::Backwards),
-            _ => None,
-        }
-    }
-}
-
-impl FfiVisualAnimationTransformOperationKind {
-    pub fn from_u8(value: u8) -> Option<Self> {
-        Some(match value {
-            0 => Self::Translate,
-            1 => Self::Translate3d,
-            2 => Self::TranslateX,
-            3 => Self::TranslateY,
-            4 => Self::TranslateZ,
-            5 => Self::Scale,
-            6 => Self::Scale3d,
-            7 => Self::ScaleX,
-            8 => Self::ScaleY,
-            9 => Self::ScaleZ,
-            10 => Self::Rotate,
-            11 => Self::RotateX,
-            12 => Self::RotateY,
-            13 => Self::RotateZ,
-            14 => Self::Skew,
-            15 => Self::SkewX,
-            16 => Self::SkewY,
-            _ => return None,
-        })
-    }
-}
-
-impl FfiFilterFunctionKind {
-    pub fn from_u8(value: u8) -> Option<Self> {
-        match value {
-            0 => Some(Self::Blur),
-            1 => Some(Self::DropShadow),
-            2 => Some(Self::Color),
-            3 => Some(Self::HueRotate),
-            _ => None,
-        }
-    }
-}
 
 /// One operation of a transform list, holding as many values as any operation takes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -147,8 +77,8 @@ impl VisualAnimationTransformOperation {
         let first = self.value(0).unwrap_or(0.0);
         let skew = |x: f32, y: f32| FloatMatrix4x4 {
             elements: [
-                [1.0, x.tan(), 0.0, 0.0],
-                [y.tan(), 1.0, 0.0, 0.0],
+                [1.0, math::tan(x), 0.0, 0.0],
+                [math::tan(y), 1.0, 0.0, 0.0],
                 [0.0, 0.0, 1.0, 0.0],
                 [0.0, 0.0, 0.0, 1.0],
             ],
@@ -287,7 +217,7 @@ pub fn filter_function_is_valid(function: &FfiFilterFunction) -> bool {
     !color_operation_amount_is_a_fraction(function.color_operation) || function.amount <= 1.0
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub enum VisualAnimationValue {
     Opacity(f32),
     BackgroundColor(Color),
@@ -348,7 +278,7 @@ impl VisualAnimationValue {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct VisualAnimationKeyframe {
     pub offset: f64,
     pub easing: Easing,
@@ -361,13 +291,13 @@ pub struct VisualAnimationKeyframe {
 pub enum VisualAnimationSample {
     Opacity(f32),
     BackgroundColor(Color),
-    Filter(Option<Rc<Vec<u8>>>),
+    Filter(Option<std::sync::Arc<Vec<u8>>>),
     Transform(FloatMatrix4x4),
 }
 
 /// A compositor animation: the timing of the effect at the moment the main thread anchored it to
 /// the shared monotonic clock, and the keyframes it interpolates between.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct VisualAnimation {
     pub target_kind: FfiVisualAnimationTargetKind,
     /// The effect nodes of an opacity, background color or filter animation, or the spatial nodes
@@ -376,12 +306,8 @@ pub struct VisualAnimation {
     pub monotonic_time_at_anchor_ns: i64,
     pub local_time_at_anchor_ms: f64,
     pub playback_rate: f64,
-    pub start_delay_ms: f64,
-    pub iteration_duration_ms: f64,
-    pub iteration_count: f64,
-    pub iteration_start: f64,
-    pub playback_direction: FfiVisualAnimationPlaybackDirection,
-    pub fill_mode: FfiVisualAnimationFillMode,
+    /// The effect's timing, every time in milliseconds.
+    pub timing: AnimationEffectTiming,
     pub easing: Easing,
     pub keyframes: Vec<VisualAnimationKeyframe>,
 }
@@ -394,12 +320,11 @@ impl Default for VisualAnimation {
             monotonic_time_at_anchor_ns: 0,
             local_time_at_anchor_ms: 0.0,
             playback_rate: 1.0,
-            start_delay_ms: 0.0,
-            iteration_duration_ms: 0.0,
-            iteration_count: f64::INFINITY,
-            iteration_start: 0.0,
-            playback_direction: FfiVisualAnimationPlaybackDirection::Normal,
-            fill_mode: FfiVisualAnimationFillMode::None,
+            timing: AnimationEffectTiming {
+                iteration_count: f64::INFINITY,
+                fill_mode: FillMode::None,
+                ..AnimationEffectTiming::default()
+            },
             easing: Easing::default(),
             keyframes: Vec::new(),
         }
@@ -425,29 +350,32 @@ impl VisualAnimation {
         self.local_time_ms_after(self.elapsed_since_anchor_ns(sample_time_ns))
     }
 
-    /// The local time the active phase of a finite animation ends at.
-    pub fn active_end_ms(&self) -> f64 {
-        self.start_delay_ms + self.iteration_duration_ms * self.iteration_count
+    /// Whether the animation runs a finite number of iterations, and so reaches an end.
+    #[inline]
+    pub fn is_finite(&self) -> bool {
+        self.timing.iteration_count.is_finite()
+    }
+
+    /// The phase of the effect at `local_time`, in milliseconds. The compositor runs an animation forwards only.
+    fn phase_at(&self, local_time: f64) -> AnimationEffectPhase {
+        animation_timing::phase(
+            &self.timing,
+            Some(TimeValue::milliseconds(local_time)),
+            AnimationDirection::Forwards,
+            false,
+            animation_timing::EndpointInclusiveActiveInterval::No,
+        )
     }
 
     /// Whether the animation is in its active phase, or its timing cannot be told.
     pub fn is_active_at(&self, sample_time_ns: i64) -> bool {
         let local_time = self.local_time_ms_at(sample_time_ns);
-        if !local_time.is_finite() {
-            return true;
-        }
-        if local_time < self.start_delay_ms {
-            return false;
-        }
-        if !self.iteration_count.is_finite() {
-            return true;
-        }
-        local_time < self.active_end_ms()
+        !local_time.is_finite() || self.phase_at(local_time) == AnimationEffectPhase::Active
     }
 
     /// Whether a finite animation has reached the end of its active phase.
     pub fn has_finished_at(&self, sample_time_ns: i64) -> bool {
-        self.iteration_count.is_finite() && self.local_time_ms_at(sample_time_ns) >= self.active_end_ms()
+        self.is_finite() && self.phase_at(self.local_time_ms_at(sample_time_ns)) == AnimationEffectPhase::After
     }
 
     pub fn is_valid(&self) -> bool {
@@ -460,31 +388,29 @@ impl VisualAnimation {
     pub fn has_same_animation_parameters(&self, other: &Self) -> bool {
         self.target_kind == other.target_kind
             && self.playback_rate == other.playback_rate
-            && self.start_delay_ms == other.start_delay_ms
-            && self.iteration_duration_ms == other.iteration_duration_ms
-            && self.iteration_count == other.iteration_count
-            && self.iteration_start == other.iteration_start
-            && self.playback_direction == other.playback_direction
-            && self.fill_mode == other.fill_mode
+            && self.timing == other.timing
             && self.easing == other.easing
             && self.keyframes == other.keyframes
     }
 
-    /// Whether the timing and keyframes describe an animation that can be sampled: positive
-    /// durations and rates, keyframes from offset 0 to offset 1 in increasing order, and values of
-    /// the target kind that interpolate with each other.
+    /// Whether the timing and keyframes describe an animation that can be sampled: times in
+    /// milliseconds, positive durations and rates, keyframes from offset 0 to offset 1 in increasing
+    /// order, and values of the target kind that interpolate with each other.
     pub fn has_valid_parameters(&self) -> bool {
+        let timing = &self.timing;
+        let in_milliseconds = |time: TimeValue| time.r#type == TimeValueType::Milliseconds && time.value.is_finite();
         if self.monotonic_time_at_anchor_ns < 0
             || !self.local_time_at_anchor_ms.is_finite()
             || !self.playback_rate.is_finite()
             || self.playback_rate <= 0.0
-            || !self.start_delay_ms.is_finite()
-            || !self.iteration_duration_ms.is_finite()
-            || self.iteration_duration_ms <= 0.0
-            || self.iteration_count.is_nan()
-            || self.iteration_count <= 0.0
-            || !self.iteration_start.is_finite()
-            || self.iteration_start < 0.0
+            || !in_milliseconds(timing.start_delay)
+            || !in_milliseconds(timing.end_delay)
+            || !in_milliseconds(timing.iteration_duration)
+            || timing.iteration_duration.value <= 0.0
+            || timing.iteration_count.is_nan()
+            || timing.iteration_count <= 0.0
+            || !timing.iteration_start.is_finite()
+            || timing.iteration_start < 0.0
             || !self.easing.is_valid()
             || self.keyframes.len() < 2
         {
@@ -553,53 +479,37 @@ impl VisualAnimation {
     /// The value at `elapsed_ns` after the anchor, or none while the animation is dormant, once
     /// its timing cannot be resolved, or when the interpolated value is not representable.
     pub fn sample(&self, elapsed_ns: i64) -> Option<VisualAnimationSample> {
-        if self.iteration_duration_ms <= 0.0 || self.playback_rate <= 0.0 || self.keyframes.len() < 2 {
+        if self.playback_rate <= 0.0 || self.keyframes.len() < 2 {
             return None;
         }
 
-        let mut local_time = self.local_time_ms_after(elapsed_ns);
+        let local_time = self.local_time_ms_after(elapsed_ns);
         if !local_time.is_finite() {
             return None;
         }
-        let is_in_before_phase = local_time < self.start_delay_ms;
-        if is_in_before_phase {
-            if self.fill_mode != FfiVisualAnimationFillMode::Backwards {
-                return None;
-            }
-            local_time = self.start_delay_ms;
-        }
-        let overall_progress = (local_time - self.start_delay_ms) / self.iteration_duration_ms + self.iteration_start;
-        if !overall_progress.is_finite() || overall_progress < 0.0 {
-            return None;
-        }
-
-        let active_progress = overall_progress - self.iteration_start;
-        let is_at_or_after_end = self.iteration_count.is_finite() && active_progress >= self.iteration_count;
-        let mut current_iteration = overall_progress.floor();
-        let mut simple_iteration_progress = overall_progress % 1.0;
-        if is_at_or_after_end {
-            let terminal_overall_progress = self.iteration_start + self.iteration_count;
-            simple_iteration_progress = terminal_overall_progress % 1.0;
-            if simple_iteration_progress == 0.0 {
-                simple_iteration_progress = 1.0;
-            }
-            current_iteration =
-                terminal_overall_progress.floor() - if simple_iteration_progress == 1.0 { 1.0 } else { 0.0 };
-        }
-        let going_forwards = match self.playback_direction {
-            FfiVisualAnimationPlaybackDirection::Normal => true,
-            FfiVisualAnimationPlaybackDirection::Reverse => false,
-            FfiVisualAnimationPlaybackDirection::Alternate => current_iteration % 2.0 == 0.0,
-            FfiVisualAnimationPlaybackDirection::AlternateReverse => (current_iteration + 1.0) % 2.0 == 0.0,
+        // NB: The compositor runs the animation at its playback rate from where the main thread anchored it, which
+        //     holds its local time.
+        let local_time = Some(TimeValue::milliseconds(local_time));
+        let playback = AnimationPlayback {
+            hold_time: OptionalTimeValue::from(local_time),
+            playback_rate: self.playback_rate,
+            ..AnimationPlayback::default()
         };
-
-        let directed_progress = if going_forwards {
-            simple_iteration_progress
-        } else {
-            1.0 - simple_iteration_progress
+        // NB: The compositor knows nothing of the value beneath the effect, which an effect that does not fill
+        //     forwards shows once it ends. The main thread takes the animation off the compositor at its end, and until
+        //     its next frame shows that value, the compositor holds the value at the end.
+        let presented_fill_mode = match self.timing.fill_mode {
+            FillMode::None | FillMode::Forwards | FillMode::Auto => FillMode::Forwards,
+            FillMode::Backwards | FillMode::Both => FillMode::Both,
         };
-        let before_flag = (is_in_before_phase && going_forwards) || (is_at_or_after_end && !going_forwards);
-        let transformed_progress = self.easing.evaluate_at(directed_progress, before_flag);
+        let resolved = animation_timing::resolve_timing_using_fill(
+            &self.timing,
+            local_time,
+            Some(&playback),
+            None,
+            presented_fill_mode,
+        );
+        let transformed_progress = animation_timing::transformed_progress(&self.timing, &resolved, &self.easing)?;
         if !transformed_progress.is_finite() {
             return None;
         }
@@ -636,7 +546,7 @@ impl VisualAnimation {
                 }
                 let graph = filter_functions_graph(functions.iter().copied().map(Filter::from));
                 Some(VisualAnimationSample::Filter(
-                    graph.map(|graph| Rc::new(graph.serialize())),
+                    graph.map(|graph| std::sync::Arc::new(graph.serialize())),
                 ))
             }
             (FfiVisualAnimationTargetKind::Transform, VisualAnimationValue::Transform(operations)) => {
@@ -658,7 +568,9 @@ impl VisualAnimation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::animation_timing::PlaybackDirection;
     use crate::easing::FfiLinearEasingPoint;
+    use FfiVisualAnimationTargetKind as TargetKind;
     use FfiVisualAnimationTransformOperationKind as TransformKind;
 
     fn milliseconds(value: i64) -> i64 {
@@ -681,11 +593,49 @@ mod tests {
         }
     }
 
+    fn opacity_from_zero_to_one() -> Vec<VisualAnimationKeyframe> {
+        vec![
+            opacity_keyframe(0.0, Easing::default(), 0.0),
+            opacity_keyframe(1.0, Easing::default(), 1.0),
+        ]
+    }
+
+    fn one_second_animation_of_node_zero(
+        target_kind: TargetKind,
+        local_time_at_anchor_ms: f64,
+        keyframes: Vec<VisualAnimationKeyframe>,
+    ) -> VisualAnimation {
+        VisualAnimation {
+            target_kind,
+            node_indices: vec![0],
+            local_time_at_anchor_ms,
+            timing: AnimationEffectTiming {
+                iteration_duration: TimeValue::milliseconds(1000.0),
+                ..VisualAnimation::default().timing
+            },
+            keyframes,
+            ..VisualAnimation::default()
+        }
+    }
+
     fn steps(interval_count: i32, position: u8) -> Easing {
         Easing::Steps {
             interval_count,
             position,
         }
+    }
+
+    fn linear_easing_to_twice_the_progress() -> Easing {
+        Easing::Linear(vec![
+            FfiLinearEasingPoint {
+                input: 0.0,
+                output: 0.0,
+            },
+            FfiLinearEasingPoint {
+                input: 1.0,
+                output: 2.0,
+            },
+        ])
     }
 
     fn transform(operations: &[(TransformKind, &[f32])]) -> VisualAnimationValue {
@@ -717,16 +667,7 @@ mod tests {
 
     #[test]
     fn samples_opacity_across_iterations() {
-        let animation = VisualAnimation {
-            node_indices: vec![0],
-            local_time_at_anchor_ms: 250.0,
-            iteration_duration_ms: 1000.0,
-            keyframes: vec![
-                opacity_keyframe(0.0, Easing::default(), 0.0),
-                opacity_keyframe(1.0, Easing::default(), 1.0),
-            ],
-            ..VisualAnimation::default()
-        };
+        let animation = one_second_animation_of_node_zero(TargetKind::Opacity, 250.0, opacity_from_zero_to_one());
 
         assert_approximately(opacity_of(animation.sample(0)), 0.25);
         assert_approximately(opacity_of(animation.sample(milliseconds(500))), 0.75);
@@ -741,16 +682,14 @@ mod tests {
             x2: 0.5,
             y2: 2.0,
         };
-        let mut animation = VisualAnimation {
-            node_indices: vec![0],
-            local_time_at_anchor_ms: 100.0,
-            iteration_duration_ms: 1000.0,
-            keyframes: vec![
+        let mut animation = one_second_animation_of_node_zero(
+            TargetKind::Opacity,
+            100.0,
+            vec![
                 opacity_keyframe(0.0, overshooting_easing, 0.0),
                 opacity_keyframe(1.0, Easing::default(), 1.0),
             ],
-            ..VisualAnimation::default()
-        };
+        );
 
         assert_eq!(opacity_of(animation.sample(0)), 0.0);
         animation.local_time_at_anchor_ms = 900.0;
@@ -759,17 +698,15 @@ mod tests {
 
     #[test]
     fn applies_playback_direction_and_keyframe_easing() {
-        let animation = VisualAnimation {
-            node_indices: vec![0],
-            local_time_at_anchor_ms: 250.0,
-            iteration_duration_ms: 1000.0,
-            playback_direction: FfiVisualAnimationPlaybackDirection::AlternateReverse,
-            keyframes: vec![
+        let mut animation = one_second_animation_of_node_zero(
+            TargetKind::Opacity,
+            250.0,
+            vec![
                 opacity_keyframe(0.0, steps(4, 1), 0.0),
                 opacity_keyframe(1.0, Easing::default(), 1.0),
             ],
-            ..VisualAnimation::default()
-        };
+        );
+        animation.timing.playback_direction = PlaybackDirection::AlternateReverse;
 
         assert_approximately(opacity_of(animation.sample(0)), 0.75);
         assert_approximately(opacity_of(animation.sample(milliseconds(1000))), 0.25);
@@ -777,50 +714,37 @@ mod tests {
 
     #[test]
     fn clamps_finite_animation_to_end_progress() {
-        let mut animation = VisualAnimation {
-            node_indices: vec![0],
-            local_time_at_anchor_ms: 900.0,
-            iteration_duration_ms: 1000.0,
-            iteration_count: 1.0,
-            keyframes: vec![
-                opacity_keyframe(0.0, Easing::default(), 0.0),
-                opacity_keyframe(1.0, Easing::default(), 1.0),
-            ],
-            ..VisualAnimation::default()
-        };
+        let mut animation = one_second_animation_of_node_zero(TargetKind::Opacity, 900.0, opacity_from_zero_to_one());
+        animation.timing.iteration_count = 1.0;
 
         assert_approximately(opacity_of(animation.sample(milliseconds(200))), 1.0);
-        animation.playback_direction = FfiVisualAnimationPlaybackDirection::Reverse;
+        animation.timing.playback_direction = PlaybackDirection::Reverse;
         assert_approximately(opacity_of(animation.sample(milliseconds(200))), 0.0);
-        animation.iteration_start = 0.5;
+        animation.timing.iteration_start = 0.5;
         assert_approximately(opacity_of(animation.sample(milliseconds(200))), 0.5);
     }
 
     #[test]
     fn uses_following_interval_at_keyframe_boundary() {
-        let animation = VisualAnimation {
-            node_indices: vec![0],
-            local_time_at_anchor_ms: 500.0,
-            iteration_duration_ms: 1000.0,
-            keyframes: vec![
+        let animation = one_second_animation_of_node_zero(
+            TargetKind::Opacity,
+            500.0,
+            vec![
                 opacity_keyframe(0.0, Easing::default(), 0.0),
                 opacity_keyframe(0.5, steps(4, 0), 0.5),
                 opacity_keyframe(1.0, Easing::default(), 1.0),
             ],
-            ..VisualAnimation::default()
-        };
+        );
 
         assert_approximately(opacity_of(animation.sample(0)), 0.625);
     }
 
     #[test]
     fn interpolates_transform_operations_before_composing() {
-        let animation = VisualAnimation {
-            target_kind: FfiVisualAnimationTargetKind::Transform,
-            node_indices: vec![0],
-            local_time_at_anchor_ms: 500.0,
-            iteration_duration_ms: 1000.0,
-            keyframes: vec![
+        let animation = one_second_animation_of_node_zero(
+            TargetKind::Transform,
+            500.0,
+            vec![
                 keyframe(
                     0.0,
                     transform(&[(TransformKind::TranslateX, &[0.0]), (TransformKind::Rotate, &[0.0])]),
@@ -833,8 +757,7 @@ mod tests {
                     ]),
                 ),
             ],
-            ..VisualAnimation::default()
-        };
+        );
 
         let expected = translation_matrix(50.0, 0.0, 0.0)
             .multiplied(rotation_matrix([0.0, 0.0, 1.0], std::f32::consts::FRAC_PI_2));
@@ -850,12 +773,10 @@ mod tests {
 
     #[test]
     fn interpolates_background_color_in_premultiplied_srgb() {
-        let animation = VisualAnimation {
-            target_kind: FfiVisualAnimationTargetKind::BackgroundColor,
-            node_indices: vec![0],
-            local_time_at_anchor_ms: 500.0,
-            iteration_duration_ms: 1000.0,
-            keyframes: vec![
+        let animation = one_second_animation_of_node_zero(
+            TargetKind::BackgroundColor,
+            500.0,
+            vec![
                 keyframe(
                     0.0,
                     VisualAnimationValue::BackgroundColor(Color::from_rgba(255, 0, 0, 0)),
@@ -865,8 +786,7 @@ mod tests {
                     VisualAnimationValue::BackgroundColor(Color::from_rgba(0, 0, 255, 255)),
                 ),
             ],
-            ..VisualAnimation::default()
-        };
+        );
 
         let sampled = color_of(animation.sample(0));
         assert_eq!(sampled.red(), 0);
@@ -878,25 +798,15 @@ mod tests {
     #[test]
     fn extrapolates_overshooting_background_color_easing() {
         let animation = VisualAnimation {
-            target_kind: FfiVisualAnimationTargetKind::BackgroundColor,
-            node_indices: vec![0],
-            local_time_at_anchor_ms: 750.0,
-            iteration_duration_ms: 1000.0,
-            easing: Easing::Linear(vec![
-                FfiLinearEasingPoint {
-                    input: 0.0,
-                    output: 0.0,
-                },
-                FfiLinearEasingPoint {
-                    input: 1.0,
-                    output: 2.0,
-                },
-            ]),
-            keyframes: vec![
-                keyframe(0.0, VisualAnimationValue::BackgroundColor(Color::from_rgb(100, 20, 30))),
-                keyframe(1.0, VisualAnimationValue::BackgroundColor(Color::from_rgb(140, 40, 50))),
-            ],
-            ..VisualAnimation::default()
+            easing: linear_easing_to_twice_the_progress(),
+            ..one_second_animation_of_node_zero(
+                TargetKind::BackgroundColor,
+                750.0,
+                vec![
+                    keyframe(0.0, VisualAnimationValue::BackgroundColor(Color::from_rgb(100, 20, 30))),
+                    keyframe(1.0, VisualAnimationValue::BackgroundColor(Color::from_rgb(140, 40, 50))),
+                ],
+            )
         };
 
         let sampled = color_of(animation.sample(0));
@@ -960,30 +870,18 @@ mod tests {
             initial.amount = 0.0;
             initial.offset_x = 0.0;
             initial.offset_y = 0.0;
-            let animation = VisualAnimation {
-                target_kind: FfiVisualAnimationTargetKind::Filter,
-                node_indices: vec![0],
-                local_time_at_anchor_ms: 750.0,
-                iteration_duration_ms: 1000.0,
-                keyframes: vec![
+            let animation = one_second_animation_of_node_zero(
+                TargetKind::Filter,
+                750.0,
+                vec![
                     VisualAnimationKeyframe {
                         offset: 0.0,
-                        easing: Easing::Linear(vec![
-                            FfiLinearEasingPoint {
-                                input: 0.0,
-                                output: 0.0,
-                            },
-                            FfiLinearEasingPoint {
-                                input: 1.0,
-                                output: 2.0,
-                            },
-                        ]),
+                        easing: linear_easing_to_twice_the_progress(),
                         value: VisualAnimationValue::Filter(vec![initial]),
                     },
                     keyframe(1.0, VisualAnimationValue::Filter(vec![function])),
                 ],
-                ..VisualAnimation::default()
-            };
+            );
 
             assert!(animation.is_valid());
             assert!(animation.sample(0).is_none());
@@ -1000,17 +898,14 @@ mod tests {
             color: Color::TRANSPARENT,
             color_operation: ColorFilterType::Opacity,
         };
-        let animation = VisualAnimation {
-            target_kind: FfiVisualAnimationTargetKind::Filter,
-            node_indices: vec![0],
-            local_time_at_anchor_ms: 500.0,
-            iteration_duration_ms: 1000.0,
-            keyframes: vec![
+        let animation = one_second_animation_of_node_zero(
+            TargetKind::Filter,
+            500.0,
+            vec![
                 keyframe(0.0, VisualAnimationValue::Filter(vec![opacity(1.0)])),
                 keyframe(1.0, VisualAnimationValue::Filter(vec![opacity(0.0)])),
             ],
-            ..VisualAnimation::default()
-        };
+        );
         let Some(VisualAnimationSample::Filter(Some(bytes))) = animation.sample(0) else {
             panic!("not a filter sample with a graph");
         };
@@ -1038,20 +933,18 @@ mod tests {
 
     #[test]
     fn applies_backwards_fill_during_start_delay() {
-        let mut animation = VisualAnimation {
-            node_indices: vec![0],
-            local_time_at_anchor_ms: 50.0,
-            start_delay_ms: 100.0,
-            iteration_duration_ms: 1000.0,
-            keyframes: vec![
+        let mut animation = one_second_animation_of_node_zero(
+            TargetKind::Opacity,
+            50.0,
+            vec![
                 opacity_keyframe(0.0, Easing::default(), 0.25),
                 opacity_keyframe(1.0, Easing::default(), 0.75),
             ],
-            ..VisualAnimation::default()
-        };
+        );
+        animation.timing.start_delay = TimeValue::milliseconds(100.0);
 
         assert!(animation.sample(0).is_none());
-        animation.fill_mode = FfiVisualAnimationFillMode::Backwards;
+        animation.timing.fill_mode = FillMode::Backwards;
         assert_approximately(opacity_of(animation.sample(0)), 0.25);
         assert_approximately(opacity_of(animation.sample(milliseconds(550))), 0.5);
     }
@@ -1059,19 +952,10 @@ mod tests {
     #[test]
     fn applies_before_flag_only_to_effect_easing_during_start_delay() {
         let jump_start = steps(4, 0);
-        let mut animation = VisualAnimation {
-            node_indices: vec![0],
-            local_time_at_anchor_ms: 50.0,
-            start_delay_ms: 100.0,
-            iteration_duration_ms: 1000.0,
-            fill_mode: FfiVisualAnimationFillMode::Backwards,
-            easing: jump_start.clone(),
-            keyframes: vec![
-                opacity_keyframe(0.0, Easing::default(), 0.0),
-                opacity_keyframe(1.0, Easing::default(), 1.0),
-            ],
-            ..VisualAnimation::default()
-        };
+        let mut animation = one_second_animation_of_node_zero(TargetKind::Opacity, 50.0, opacity_from_zero_to_one());
+        animation.timing.start_delay = TimeValue::milliseconds(100.0);
+        animation.timing.fill_mode = FillMode::Backwards;
+        animation.easing = jump_start.clone();
 
         assert_eq!(opacity_of(animation.sample(0)), 0.0);
 
@@ -1082,18 +966,10 @@ mod tests {
 
     #[test]
     fn activity_follows_the_delay_and_the_active_end() {
-        let animation = VisualAnimation {
-            node_indices: vec![0],
-            monotonic_time_at_anchor_ns: milliseconds(1000),
-            start_delay_ms: 100.0,
-            iteration_duration_ms: 1000.0,
-            iteration_count: 2.0,
-            keyframes: vec![
-                opacity_keyframe(0.0, Easing::default(), 0.0),
-                opacity_keyframe(1.0, Easing::default(), 1.0),
-            ],
-            ..VisualAnimation::default()
-        };
+        let mut animation = one_second_animation_of_node_zero(TargetKind::Opacity, 0.0, opacity_from_zero_to_one());
+        animation.monotonic_time_at_anchor_ns = milliseconds(1000);
+        animation.timing.start_delay = TimeValue::milliseconds(100.0);
+        animation.timing.iteration_count = 2.0;
 
         assert_eq!(animation.elapsed_since_anchor_ns(milliseconds(500)), 0);
         assert!(!animation.is_active_at(0));
@@ -1105,7 +981,10 @@ mod tests {
         assert!(animation.has_finished_at(milliseconds(3100)));
 
         let endless = VisualAnimation {
-            iteration_count: f64::INFINITY,
+            timing: AnimationEffectTiming {
+                iteration_count: f64::INFINITY,
+                ..animation.timing
+            },
             ..animation
         };
         assert!(endless.is_active_at(milliseconds(1_000_000)));
@@ -1114,111 +993,73 @@ mod tests {
 
     #[test]
     fn parameter_validation_covers_timing_and_keyframes() {
-        let valid = VisualAnimation {
-            node_indices: vec![0],
-            iteration_duration_ms: 1000.0,
-            keyframes: vec![
+        let valid = one_second_animation_of_node_zero(
+            TargetKind::Opacity,
+            0.0,
+            vec![
                 opacity_keyframe(0.0, Easing::default(), 0.0),
                 opacity_keyframe(0.5, Easing::default(), 0.5),
                 opacity_keyframe(1.0, Easing::default(), 1.0),
             ],
-            ..VisualAnimation::default()
-        };
+        );
         assert!(valid.is_valid());
 
-        let invalid_variants: Vec<VisualAnimation> = vec![
-            VisualAnimation {
-                node_indices: Vec::new(),
+        let assert_invalid = |change: fn(&mut VisualAnimation)| {
+            let mut animation = valid.clone();
+            change(&mut animation);
+            assert!(!animation.is_valid(), "{animation:?}");
+        };
+        assert_invalid(|animation| animation.node_indices.clear());
+        assert_invalid(|animation| animation.monotonic_time_at_anchor_ns = -1);
+        assert_invalid(|animation| animation.playback_rate = 0.0);
+        assert_invalid(|animation| animation.timing.iteration_count = f64::NAN);
+        assert_invalid(|animation| animation.timing.iteration_start = -1.0);
+        assert_invalid(|animation| {
+            animation.timing.start_delay = TimeValue::percentage(0.0);
+            animation.timing.end_delay = TimeValue::percentage(0.0);
+            animation.timing.iteration_duration = TimeValue::percentage(100.0);
+        });
+        assert_invalid(|animation| animation.easing = Easing::Linear(Vec::new()));
+        assert_invalid(|animation| animation.keyframes.truncate(1));
+        assert_invalid(|animation| {
+            animation.keyframes.remove(0);
+        });
+        assert_invalid(|animation| {
+            animation
+                .keyframes
+                .insert(1, opacity_keyframe(0.5, Easing::default(), 0.5))
+        });
+        assert_invalid(|animation| animation.keyframes[1].value = VisualAnimationValue::Opacity(1.5));
+        assert_invalid(|animation| {
+            animation.keyframes.truncate(1);
+            animation
+                .keyframes
+                .push(keyframe(1.0, VisualAnimationValue::BackgroundColor(Color::TRANSPARENT)));
+        });
+        let assert_invalid_transform = |from: &[(TransformKind, &[f32])], to: &[(TransformKind, &[f32])]| {
+            let animation = VisualAnimation {
+                target_kind: TargetKind::Transform,
+                keyframes: vec![keyframe(0.0, transform(from)), keyframe(1.0, transform(to))],
                 ..valid.clone()
-            },
-            VisualAnimation {
-                monotonic_time_at_anchor_ns: -1,
-                ..valid.clone()
-            },
-            VisualAnimation {
-                playback_rate: 0.0,
-                ..valid.clone()
-            },
-            VisualAnimation {
-                iteration_count: f64::NAN,
-                ..valid.clone()
-            },
-            VisualAnimation {
-                iteration_start: -1.0,
-                ..valid.clone()
-            },
-            VisualAnimation {
-                easing: Easing::Linear(Vec::new()),
-                ..valid.clone()
-            },
-            VisualAnimation {
-                keyframes: valid.keyframes[..1].to_vec(),
-                ..valid.clone()
-            },
-            VisualAnimation {
-                keyframes: vec![valid.keyframes[1].clone(), valid.keyframes[2].clone()],
-                ..valid.clone()
-            },
-            VisualAnimation {
-                keyframes: vec![
-                    valid.keyframes[0].clone(),
-                    opacity_keyframe(0.5, Easing::default(), 0.5),
-                    opacity_keyframe(0.5, Easing::default(), 0.5),
-                    valid.keyframes[2].clone(),
-                ],
-                ..valid.clone()
-            },
-            VisualAnimation {
-                keyframes: vec![
-                    valid.keyframes[0].clone(),
-                    opacity_keyframe(0.5, Easing::default(), 1.5),
-                    valid.keyframes[2].clone(),
-                ],
-                ..valid.clone()
-            },
-            VisualAnimation {
-                keyframes: vec![
-                    valid.keyframes[0].clone(),
-                    keyframe(1.0, VisualAnimationValue::BackgroundColor(Color::TRANSPARENT)),
-                ],
-                ..valid.clone()
-            },
-            VisualAnimation {
-                target_kind: FfiVisualAnimationTargetKind::Transform,
-                keyframes: vec![
-                    keyframe(0.0, transform(&[(TransformKind::TranslateX, &[0.0])])),
-                    keyframe(1.0, transform(&[(TransformKind::TranslateY, &[0.0])])),
-                ],
-                ..valid.clone()
-            },
-            VisualAnimation {
-                target_kind: FfiVisualAnimationTargetKind::Transform,
-                keyframes: vec![
-                    keyframe(0.0, transform(&[(TransformKind::Translate, &[0.0])])),
-                    keyframe(1.0, transform(&[(TransformKind::Translate, &[0.0, 1.0])])),
-                ],
-                ..valid.clone()
-            },
-            VisualAnimation {
-                target_kind: FfiVisualAnimationTargetKind::Transform,
-                keyframes: vec![
-                    keyframe(0.0, transform(&[(TransformKind::Translate3d, &[0.0, 0.0])])),
-                    keyframe(1.0, transform(&[(TransformKind::Translate3d, &[0.0, 0.0])])),
-                ],
-                ..valid.clone()
-            },
-            VisualAnimation {
-                target_kind: FfiVisualAnimationTargetKind::Transform,
-                keyframes: vec![keyframe(0.0, transform(&[])), keyframe(1.0, transform(&[]))],
-                ..valid.clone()
-            },
-        ];
-        for invalid in &invalid_variants {
-            assert!(!invalid.is_valid(), "{invalid:?}");
-        }
+            };
+            assert!(!animation.is_valid(), "{animation:?}");
+        };
+        assert_invalid_transform(
+            &[(TransformKind::TranslateX, &[0.0])],
+            &[(TransformKind::TranslateY, &[0.0])],
+        );
+        assert_invalid_transform(
+            &[(TransformKind::Translate, &[0.0])],
+            &[(TransformKind::Translate, &[0.0, 1.0])],
+        );
+        assert_invalid_transform(
+            &[(TransformKind::Translate3d, &[0.0, 0.0])],
+            &[(TransformKind::Translate3d, &[0.0, 0.0])],
+        );
+        assert_invalid_transform(&[], &[]);
 
         let transform_animation = VisualAnimation {
-            target_kind: FfiVisualAnimationTargetKind::Transform,
+            target_kind: TargetKind::Transform,
             keyframes: vec![
                 keyframe(
                     0.0,
