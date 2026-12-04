@@ -167,7 +167,6 @@
 #include <LibWeb/TrustedTypes/RequireTrustedTypesForDirective.h>
 #include <LibWeb/TrustedTypes/TrustedTypePolicy.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
-#include <LibWeb/UIEvents/PointerEvent.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/DOMException.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
@@ -3532,46 +3531,6 @@ bool Element::is_element_ready_for_fullscreen() const
     return html_element ? (html_element->popover_visibility_state() == HTML::HTMLElement::PopoverVisibilityState::Hidden) : false;
 }
 
-GC::Ptr<WebIDL::CallbackType> Element::onfullscreenchange()
-{
-    return event_handler_attribute(HTML::EventNames::fullscreenchange);
-}
-
-void Element::set_onfullscreenchange(GC::Ptr<WebIDL::CallbackType> event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::fullscreenchange, event_handler);
-}
-
-GC::Ptr<WebIDL::CallbackType> Element::onfullscreenerror()
-{
-    return event_handler_attribute(HTML::EventNames::fullscreenerror);
-}
-
-void Element::set_onfullscreenerror(GC::Ptr<WebIDL::CallbackType> event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::fullscreenerror, event_handler);
-}
-
-GC::Ptr<WebIDL::CallbackType> Element::onwebkitfullscreenchange()
-{
-    return event_handler_attribute(HTML::EventNames::webkitfullscreenchange);
-}
-
-void Element::set_onwebkitfullscreenchange(GC::Ptr<WebIDL::CallbackType> event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::webkitfullscreenchange, event_handler);
-}
-
-GC::Ptr<WebIDL::CallbackType> Element::onwebkitfullscreenerror()
-{
-    return event_handler_attribute(HTML::EventNames::webkitfullscreenerror);
-}
-
-void Element::set_onwebkitfullscreenerror(GC::Ptr<WebIDL::CallbackType> event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::webkitfullscreenerror, event_handler);
-}
-
 // The DOMException that libweb_rust's answer `validity` to running insert adjacent with `where` says to throw, if any.
 static WebIDL::ExceptionOr<void> throw_if_not_inserted_adjacent(RustFFI::PreInsertValidity validity, Utf16String const& where)
 {
@@ -3924,19 +3883,6 @@ void Element::scroll_into_view(Element::ScrollIntoViewOptions const& options, GC
     scroll_a_target_into_view(read, ScrollIntoViewTarget { this }, behavior, block, inline_, container, promise, scroll_mode);
 
     // FIXME: 9. Optionally perform some other action that brings the element to the user’s attention.
-}
-
-void Element::scroll_into_view(Variant<bool, ScrollIntoViewOptions> const& arg, GC::Ptr<WebIDL::Promise> promise)
-{
-    if (arg.has<bool>()) {
-        ScrollIntoViewOptions options;
-        if (!arg.get<bool>())
-            options.block = ScrollLogicalPosition::End;
-        scroll_into_view(options, promise);
-        return;
-    }
-
-    scroll_into_view(arg.get<ScrollIntoViewOptions>(), promise);
 }
 
 #define __ENUMERATE_ARIA_ATTRIBUTE(name, attribute)                  \
@@ -4867,14 +4813,14 @@ void Element::scroll(double x, double y, GC::Ptr<WebIDL::Promise> promise)
     //     3. Normalize non-finite values for x and y.
     //     4. Let the left dictionary member of options have the value x.
     //     5. Let the top dictionary member of options have the value y.
-    Bindings::ScrollToOptions options;
+    HTML::ScrollToOptions options;
     options.left = HTML::normalize_non_finite_values(x);
     options.top = HTML::normalize_non_finite_values(y);
     scroll(options, promise);
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-element-scroll
-void Element::scroll(Bindings::ScrollToOptions options, GC::Ptr<WebIDL::Promise> promise, Optional<CSSPixelPoint> relative_displacement)
+void Element::scroll(HTML::ScrollToOptions options, GC::Ptr<WebIDL::Promise> promise, Optional<CSSPixelPoint> relative_displacement)
 {
     // 1. If invoked with one argument, follow these substeps:
     //     1. Let options be the argument.
@@ -6154,7 +6100,7 @@ bool Element::is_potentially_render_blocking()
 namespace Web::Bindings {
 
 struct PerElementReflectedArrayCache {
-    HashMap<FlyString, WrapperWorldWeakValueCache<JS::Array>> arrays_by_attribute;
+    HashMap<Utf16FlyString, WrapperWorldWeakValueCache<JS::Array>> arrays_by_attribute;
 };
 
 static GC::WeakHashMap<DOM::Element, PerElementReflectedArrayCache>& reflected_element_array_caches()
@@ -6163,33 +6109,23 @@ static GC::WeakHashMap<DOM::Element, PerElementReflectedArrayCache>& reflected_e
     return *caches;
 }
 
-static WrapperWorldWeakValueCache<JS::Array>& reflected_element_array_cache_for(DOM::Element& element, FlyString const& reflected_attribute)
+static WrapperWorldWeakValueCache<JS::Array>& reflected_element_array_cache_for(DOM::Element& element, Utf16FlyString const& reflected_attribute)
 {
     auto& per_element = reflected_element_array_caches().ensure(element);
     return per_element.arrays_by_attribute.ensure(reflected_attribute);
 }
 
-GC::Ptr<JS::Array> cached_reflected_element_array(DOM::Element& element, WrapperWorld const& wrapper_world, FlyString const& reflected_attribute)
+GC::Ptr<JS::Array> cached_reflected_element_array(DOM::Element& element, WrapperWorld const& wrapper_world, Utf16FlyString const& reflected_attribute)
 {
     return reflected_element_array_cache_for(element, reflected_attribute).get(wrapper_world);
 }
 
-GC::Ptr<JS::Array> cached_reflected_element_array(DOM::Element& element, WrapperWorld const& wrapper_world, Utf16FlyString const& reflected_attribute)
-{
-    return cached_reflected_element_array(element, wrapper_world, FlyString { reflected_attribute.to_utf16_string().to_utf8() });
-}
-
-void set_cached_reflected_element_array(DOM::Element& element, WrapperWorld const& wrapper_world, FlyString const& reflected_attribute, GC::Ptr<JS::Array> array)
+void set_cached_reflected_element_array(DOM::Element& element, WrapperWorld const& wrapper_world, Utf16FlyString const& reflected_attribute, GC::Ptr<JS::Array> array)
 {
     reflected_element_array_cache_for(element, reflected_attribute).set(wrapper_world, array);
 }
 
-void set_cached_reflected_element_array(DOM::Element& element, WrapperWorld const& wrapper_world, Utf16FlyString const& reflected_attribute, GC::Ptr<JS::Array> array)
-{
-    set_cached_reflected_element_array(element, wrapper_world, FlyString { reflected_attribute.to_utf16_string().to_utf8() }, array);
-}
-
-// Used by generated [SameObject] cache checks for reflected element arrays.
+// Used by the [SameObject]-like cache checks of the reflected FrozenArray<Element>? attributes.
 bool cached_reflected_element_array_contains_same_elements(GC::Ptr<JS::Array> array, Optional<GC::RootVector<GC::Ref<DOM::Element>>> const& elements)
 {
     if (!array || !elements.has_value())
@@ -6220,42 +6156,6 @@ DOM::Element* element_from_value(JS::Value value)
     if (!value.is_object())
         return nullptr;
     return Bindings::impl_from<DOM::Element>(&value.as_object());
-}
-
-static GC::Ref<Geometry::DOMRect> create_dom_rect(CSSPixelRect const& rect)
-{
-    return Geometry::DOMRect::create(static_cast<double>(rect.x()), static_cast<double>(rect.y()), static_cast<double>(rect.width()), static_cast<double>(rect.height()));
-}
-
-GC::Ref<Geometry::DOMRect> get_bounding_client_rect(DOM::Element const& element)
-{
-    return create_dom_rect(element.get_bounding_client_rect());
-}
-
-GC::Ref<Geometry::DOMRectList> get_client_rects(DOM::Element const& element)
-{
-    Vector<Gfx::DoubleRect> rects;
-    for (auto const& rect : element.get_client_rects())
-        rects.append(rect.to_type<double>());
-
-    return Geometry::DOMRectList::create(rects);
-}
-
-GC::Ref<WebIDL::Promise> request_pointer_lock(DOM::Element& element, Optional<PointerLockOptions> const& options)
-{
-    DOM::Element::PointerLockOptions dom_options;
-    if (options.has_value()) {
-        dom_options = DOM::Element::PointerLockOptions {
-            .unadjusted_movement = options->unadjusted_movement,
-        };
-    }
-    auto promise = WebIDL::create_promise_for(element);
-    auto result = element.request_pointer_lock(dom_options);
-    if (result.is_error())
-        WebIDL::reject_promise_with_exception(promise, result.release_error());
-    else
-        WebIDL::resolve_promise(promise);
-    return promise;
 }
 
 WebIDL::ExceptionOr<TrustedTypes::TrustedHTMLOrString> inner_html(DOM::Element& element)

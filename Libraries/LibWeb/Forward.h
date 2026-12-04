@@ -175,22 +175,12 @@ class MediaStreamTrack;
 
 namespace Web::WebRTC {
 
-class KeyFrameRequestEvent;
 class RTCCertificate;
 class RTCDataChannel;
-class RTCDataChannelEvent;
-class RTCDTMFSender;
-class RTCDTMFToneChangeEvent;
-class RTCDtlsTransport;
 class RTCEncodedAudioFrame;
 class RTCEncodedVideoFrame;
 class RTCError;
-class RTCErrorEvent;
-class RTCIceCandidate;
-class RTCIceTransport;
 class RTCPeerConnection;
-class RTCPeerConnectionIceErrorEvent;
-class RTCPeerConnectionIceEvent;
 class RTCRtpReceiver;
 class RTCRtpScriptTransform;
 class RTCRtpScriptTransformer;
@@ -200,12 +190,6 @@ class RTCSctpTransport;
 class RTCSessionDescription;
 class RTCSFrameReceiverTransform;
 class RTCSFrameSenderTransform;
-class RTCStatsReport;
-class RTCTrackEvent;
-class RTCTransformEvent;
-class SFrameDecrypterStream;
-class SFrameEncrypterStream;
-class SFrameTransformErrorEvent;
 
 }
 
@@ -530,12 +514,6 @@ class MediaKeySystemAccess;
 
 }
 
-namespace Web::EntriesAPI {
-
-class FileSystemEntry;
-
-}
-
 namespace Web::EventTiming {
 
 class PerformanceEventTiming;
@@ -544,9 +522,7 @@ class PerformanceEventTiming;
 
 namespace Web::Fetch {
 
-class BodyMixin;
 class Headers;
-class HeadersIterator;
 class Request;
 class Response;
 
@@ -776,7 +752,6 @@ class SanitizerConfiguration;
 class ScriptRegistry;
 class SessionHistoryEntry;
 class SharedResourceRequest;
-class SharedWorker;
 class SharedWorkerGlobalScope;
 class Storage;
 class TextTrack;
@@ -895,7 +870,6 @@ class MediaCapabilities;
 
 namespace Web::MediaSession {
 
-class ChapterInformation;
 class MediaMetadata;
 class MediaSession;
 
@@ -903,12 +877,8 @@ class MediaSession;
 
 namespace Web::MediaSourceExtensions {
 
-class ManagedMediaSource;
-class ManagedSourceBuffer;
 class MediaSource;
 class MediaSourceHandle;
-class SourceBuffer;
-class SourceBufferList;
 
 }
 
@@ -997,7 +967,6 @@ class Selection;
 
 namespace Web::ServiceWorker {
 
-class Cache;
 class CacheStorage;
 class ServiceWorker;
 class ServiceWorkerContainer;
@@ -1075,13 +1044,10 @@ class SVGGeometryElement;
 class SVGGraphicsElement;
 class SVGImageElement;
 class SVGLength;
-class SVGLengthList;
 class SVGLineElement;
 class SVGMaskElement;
 class SVGMetadataElement;
 class SVGMPathElement;
-class SVGNumber;
-class SVGNumberList;
 class SVGPathElement;
 class SVGPatternElement;
 class SVGPolygonElement;
@@ -1094,7 +1060,6 @@ class SVGSVGElement;
 class SVGSwitchElement;
 class SVGSymbolElement;
 class SVGTitleElement;
-class SVGTransformList;
 class SVGUseElement;
 class SVGViewElement;
 
@@ -1102,15 +1067,8 @@ class SVGViewElement;
 
 namespace Web::UIEvents {
 
-class CompositionEvent;
-class InputEvent;
-class KeyboardEvent;
-class MouseEvent;
-class PointerEvent;
-class TextEvent;
+struct MouseEventData;
 class Touch;
-class TouchEvent;
-class TouchList;
 class UIEvent;
 
 }

@@ -29,7 +29,6 @@
 #include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/HTML/WorkerAgentParent.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
-#include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/PermissionsAPI/PermissionStore.h>
 #include <LibWeb/Platform/FontPlugin.h>
@@ -206,6 +205,7 @@ void ConnectionFromClient::did_lose_peer_during_sync_request()
 void ConnectionFromClient::set_up_agent_services()
 {
     m_page_host->ensure_compositor_host();
+    Web::IndexedDB::set_indexed_db_client(this);
 
     MediaClient::Client::set_transport_factory([this] {
         return request_media_server_transport();
@@ -309,7 +309,33 @@ ConnectionFromClient::ConnectionFromClient(NonnullOwnPtr<IPC::Transport> transpo
     });
 }
 
-ConnectionFromClient::~ConnectionFromClient() = default;
+ConnectionFromClient::~ConnectionFromClient()
+{
+    Web::IndexedDB::set_indexed_db_client(nullptr);
+}
+
+void ConnectionFromClient::indexed_db_events(u64 client_id, ByteBuffer events)
+{
+    Web::IndexedDB::indexed_db_did_receive_events(client_id, events);
+}
+
+Optional<u64> ConnectionFromClient::connect_to_indexed_db(Web::PageId, Web::HTML::EnvironmentId const& environment_id)
+{
+    auto response = send_sync_but_allow_failure<Messages::WebWorkerClient::ConnectToIndexedDb>(environment_id);
+    if (!response)
+        return {};
+    return response->client_id();
+}
+
+void ConnectionFromClient::indexed_db_request(u64 client_id, ReadonlyBytes request)
+{
+    async_indexed_db_request(client_id, request);
+}
+
+void ConnectionFromClient::disconnect_from_indexed_db(u64 client_id)
+{
+    async_disconnect_from_indexed_db(client_id);
+}
 
 Web::Page& ConnectionFromClient::page()
 {
@@ -408,12 +434,7 @@ void ConnectionFromClient::run_transform_init(u64 transform_id, Web::HTML::Seria
     auto options = deserialized_or_err.release_value().deserialized;
 
     // Spec step 8.2: create an RTCRtpScriptTransformer with the deserialized options.
-    auto transformer_or_err = Web::WebRTC::RTCRtpScriptTransformer::create(realm, options);
-    if (transformer_or_err.is_exception()) {
-        dbgln("ConnectionFromClient::rtc_transform_init: failed to construct transformer for id={}", transform_id);
-        return;
-    }
-    auto transformer = transformer_or_err.release_value();
+    auto transformer = Web::WebRTC::RTCRtpScriptTransformer::create(realm, options);
     m_transformers.set(transform_id, GC::make_root(transformer));
 
     auto write_encoded_data = GC::create_function(realm.heap(), GC::captures(NonnullRefPtr { *m_dedicated_worker_thread_link }, transform_id), [](auto& link, auto& transform_id, JS::Value chunk) {
@@ -448,9 +469,7 @@ void ConnectionFromClient::run_transform_init(u64 transform_id, Web::HTML::Seria
     Web::HTML::queue_global_task(Web::HTML::Task::Source::DOMManipulation, Web::HTML::relevant_global_object(*global_scope),
         GC::create_function(realm.heap(), GC::captures(global_scope, transformer, realm), [](auto& global_scope, auto& transformer, auto& realm) {
             Web::HTML::TemporaryExecutionContext context(realm, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-            auto event = Web::WebRTC::RTCTransformEvent::create(Web::HTML::EventNames::rtctransform, transformer,
-                Web::HighResolutionTime::current_high_resolution_time(Web::HTML::relevant_global_object(*global_scope)));
-            global_scope->dispatch_event(event);
+            global_scope->dispatch_event(Web::WebRTC::create_rtc_transform_event(realm, transformer));
         }));
 }
 
@@ -475,7 +494,7 @@ void ConnectionFromClient::rtc_transform_encoded_frame(u64 transform_id, Web::We
     } else {
         wrapped_frame = Web::WebRTC::RTCEncodedAudioFrame::create_from_encoded_frame(realm, move(encoded_frame));
     }
-    if (auto result = transformer->enqueue_encoded_frame(wrapped_frame); result.is_exception())
+    if (!transformer->enqueue_encoded_frame(wrapped_frame))
         dbgln_if(WEBRTC_DEBUG, "rtc_transform_encoded_frame: enqueue failed for transform_id={}", transform_id);
 }
 

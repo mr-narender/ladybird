@@ -261,10 +261,9 @@
 #include <LibWeb/UIEvents/FocusEvent.h>
 #include <LibWeb/UIEvents/KeyboardEvent.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
-#include <LibWeb/UIEvents/PointerEvent.h>
 #include <LibWeb/UIEvents/PointerTypes.h>
 #include <LibWeb/UIEvents/TextEvent.h>
-#include <LibWeb/UIEvents/TouchEvent.h>
+#include <LibWeb/UIEvents/Touch.h>
 #include <LibWeb/ViewTransition/ViewTransition.h>
 #include <LibWeb/WebDriver/BiDi/BiDi.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
@@ -377,7 +376,7 @@ struct KeptAccessibilityNodeData {
         data.is_visited = is_visited;
     }
 
-    FlyString role;
+    Utf16FlyString role;
     String name;
     WebView::AccessibilityShared<WebView::AccessibilityNodeDetails> details;
     WebView::AccessibilityShared<WebView::AccessibilityTextStyle> text_style;
@@ -669,6 +668,7 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
     // 17. Set document's internal ancestor origin objects list to the result of running the internal ancestor origin
     //     objects list creation steps given document and navigationParams's iframe element referrer policy.
     document->set_internal_ancestor_origin_objects_list(document->internal_ancestor_origin_objects_list_creation_steps(navigation_params.iframe_element_referrer_policy));
+    document->set_internal_ancestor_origin_objects_list_iframe_referrer_policy(navigation_params.iframe_element_referrer_policy);
 
     // 18. Set document's ancestor origins list to the result of running the ancestor origins list creation steps given
     //     document.
@@ -3463,18 +3463,14 @@ void Document::dispatch_boundary_events(GC::Ptr<Node> old_hovered_node, GC::Ptr<
         // Neither buttons nor touch/pen contact changed since last event
         options.button = -1;
         // https://w3c.github.io/pointerevents/#dom-pointerevent-pressure
-        options.pressure = options.buttons ? UIEvents::PointerEvent::ACTIVE_PRESSURE_DEFAULT_IN_ACTIVE_BUTTON_STATE : 0;
-        auto utf8_name = event_name.to_utf16_string().to_utf8();
-        return UIEvents::PointerEvent::create(
-            MUST(FlyString::from_utf8(utf8_name.bytes_as_string_view())), move(options),
+        options.pressure = options.buttons ? UIEvents::active_pressure_default_in_active_button_state : 0;
+        return UIEvents::create_pointer_event(event_name, options,
             page_offset.x().to_double(), page_offset.y().to_double(),
             offset.x().to_double(), offset.y().to_double(),
             current_event_time_stamp());
     };
     auto create_mouse_event = [&](Utf16FlyString const& event_name, UIEvents::MouseEventOptions const& options, CSSPixelPoint offset) {
-        auto utf8_name = event_name.to_utf16_string().to_utf8();
-        return UIEvents::MouseEvent::create(
-            MUST(FlyString::from_utf8(utf8_name.bytes_as_string_view())), options,
+        return UIEvents::create_mouse_event(event_name, options,
             page_offset.x().to_double(), page_offset.y().to_double(),
             offset.x().to_double(), offset.y().to_double(),
             current_event_time_stamp());
@@ -3694,19 +3690,6 @@ WebIDL::ExceptionOr<GC::Ref<Element>> Document::create_element(Utf16FlyString co
     return TRY(DOM::create_element(*this, move(normalized_local_name), move(namespace_), {}, move(is_value), true, registry));
 }
 
-WebIDL::ExceptionOr<GC::Ref<Element>> Document::create_element(Utf16FlyString const& local_name, Variant<Utf16String, ElementCreationOptions> const& options)
-{
-    ElementCreationOptions element_creation_options;
-    options.visit(
-        [&](Utf16String const& is) {
-            element_creation_options.is = is;
-        },
-        [&](ElementCreationOptions const& options) {
-            element_creation_options = options;
-        });
-    return create_element(local_name, element_creation_options);
-}
-
 // https://dom.spec.whatwg.org/#dom-document-createelementns
 // https://dom.spec.whatwg.org/#internal-createelementns-steps
 WebIDL::ExceptionOr<GC::Ref<Element>> Document::create_element_ns(Optional<Utf16String> const& namespace_, Utf16String const& qualified_name, ElementCreationOptions const& options)
@@ -3724,25 +3707,6 @@ WebIDL::ExceptionOr<GC::Ref<Element>> Document::create_element_ns(Optional<Utf16
 
     // 3. Return the result of creating an element given document, localName, namespace, prefix, is, true, and registry.
     return TRY(DOM::create_element(*this, extracted_qualified_name.local_name(), extracted_qualified_name.namespace_(), extracted_qualified_name.prefix(), move(is_value), true, registry));
-}
-
-WebIDL::ExceptionOr<GC::Ref<Element>> Document::create_element_ns(Optional<Utf16String> const& namespace_, Utf16String const& qualified_name, Variant<Utf16String, ElementCreationOptions> const& options)
-{
-    ElementCreationOptions element_creation_options;
-    options.visit(
-        [&](Utf16String const& is) {
-            element_creation_options.is = is;
-        },
-        [&](ElementCreationOptions const& options) {
-            element_creation_options = options;
-        });
-    return create_element_ns(namespace_, qualified_name, element_creation_options);
-}
-
-WebIDL::ExceptionOr<GC::Ref<Element>> Document::create_element_ns(Optional<Utf16FlyString> const& namespace_, Utf16String const& qualified_name, Variant<Utf16String, ElementCreationOptions> const& options)
-{
-    auto namespace_utf16 = namespace_.map([](auto const& value) { return value.to_utf16_string(); });
-    return create_element_ns(namespace_utf16, qualified_name, options);
 }
 
 GC::Ref<DocumentFragment> Document::create_document_fragment()
@@ -3810,44 +3774,44 @@ WebIDL::ExceptionOr<GC::Ref<Event>> Document::create_event(Utf16FlyString const&
     if (interface.equals_ignoring_ascii_case("beforeunloadevent"sv)) {
         event = HTML::create_before_unload_event(realm);
     } else if (interface.equals_ignoring_ascii_case("compositionevent"sv)) {
-        event = UIEvents::CompositionEvent::create(String {}, {}, time_stamp);
+        event = UIEvents::create_composition_event({}, {}, {}, time_stamp);
     } else if (interface.equals_ignoring_ascii_case("customevent"sv)) {
         event = create_custom_event(realm);
     } else if (interface.equals_ignoring_ascii_case("devicemotionevent"sv)) {
-        event = Event::create(FlyString {}, time_stamp); // FIXME: Create DeviceMotionEvent
+        event = Event::create(Utf16FlyString {}, time_stamp); // FIXME: Create DeviceMotionEvent
     } else if (interface.equals_ignoring_ascii_case("deviceorientationevent"sv)) {
-        event = Event::create(FlyString {}, time_stamp); // FIXME: Create DeviceOrientationEvent
+        event = Event::create(Utf16FlyString {}, time_stamp); // FIXME: Create DeviceOrientationEvent
     } else if (interface.equals_ignoring_ascii_case("dragevent"sv)) {
         event = HTML::create_drag_event_for_create_event(time_stamp);
     } else if (interface.equals_ignoring_ascii_case("event"sv)
         || interface.equals_ignoring_ascii_case("events"sv)) {
-        event = Event::create(FlyString {}, time_stamp);
+        event = Event::create(Utf16FlyString {}, time_stamp);
     } else if (interface.equals_ignoring_ascii_case("focusevent"sv)) {
-        event = UIEvents::FocusEvent::create(FlyString {}, {}, time_stamp);
+        event = UIEvents::create_focus_event({}, {}, nullptr, time_stamp);
     } else if (interface.equals_ignoring_ascii_case("hashchangeevent"sv)) {
         event = HTML::create_hash_change_event(realm);
     } else if (interface.equals_ignoring_ascii_case("htmlevents"sv)) {
-        event = Event::create(FlyString {}, time_stamp);
+        event = Event::create(Utf16FlyString {}, time_stamp);
     } else if (interface.equals_ignoring_ascii_case("keyboardevent"sv)) {
-        event = UIEvents::KeyboardEvent::create(Utf16FlyString {}, {}, time_stamp);
+        event = UIEvents::create_keyboard_event_for_create_event(time_stamp);
     } else if (interface.equals_ignoring_ascii_case("messageevent"sv)) {
         event = HTML::create_message_event(realm);
     } else if (interface.equals_ignoring_ascii_case("mouseevent"sv)
         || interface.equals_ignoring_ascii_case("mouseevents"sv)) {
-        event = UIEvents::MouseEvent::create(FlyString {}, UIEvents::MouseEventOptions {}, 0, 0, 0, 0, time_stamp);
+        event = UIEvents::create_mouse_event(Utf16FlyString {}, {}, 0, 0, 0, 0, time_stamp);
     } else if (interface.equals_ignoring_ascii_case("storageevent"sv)) {
         event = HTML::create_storage_event(realm);
     } else if (interface.equals_ignoring_ascii_case("svgevents"sv)) {
-        event = Event::create(FlyString {}, time_stamp);
+        event = Event::create(Utf16FlyString {}, time_stamp);
     } else if (interface.equals_ignoring_ascii_case("textevent"sv)) {
-        event = UIEvents::TextEvent::create(Utf16FlyString {}, time_stamp);
+        event = UIEvents::create_text_event({}, {}, {}, time_stamp);
     } else if (interface.equals_ignoring_ascii_case("touchevent"sv)) {
         // INTEROP: Blink gates this legacy factory on touch feature detection even though its constructor is exposed.
         if (HTML::Navigator::max_touch_points() > 0)
-            event = UIEvents::TouchEvent::create(FlyString {}, Bindings::TouchEventInit {}, time_stamp);
+            event = UIEvents::create_touch_event_for_create_event(time_stamp);
     } else if (interface.equals_ignoring_ascii_case("uievent"sv)
         || interface.equals_ignoring_ascii_case("uievents"sv)) {
-        event = UIEvents::UIEvent::create(FlyString {}, time_stamp);
+        event = UIEvents::UIEvent::create(Utf16FlyString {}, time_stamp);
     }
 
     // 3. If constructor is null, then throw a "NotSupportedError" DOMException.
@@ -3932,21 +3896,6 @@ WebIDL::ExceptionOr<GC::Ref<Node>> Document::import_node(GC::Ref<Node> node, Imp
     // 6. Return the result of cloning a node given node with document set to this, subtree set to subtree, and
     //   fallbackRegistry set to registry.
     return node->clone_node(this, subtree, nullptr, registry);
-}
-
-WebIDL::ExceptionOr<GC::Ref<Node>> Document::import_node(GC::Ref<Node> node, Variant<bool, ImportNodeOptions> const& options)
-{
-    auto import_node_options = options.visit(
-        [](bool value) -> ImportNodeOptions {
-            return {
-                .custom_element_registry = nullptr,
-                .self_only = !value,
-            };
-        },
-        [](ImportNodeOptions const& options) {
-            return options;
-        });
-    return import_node(node, import_node_options);
 }
 
 // https://dom.spec.whatwg.org/#concept-node-adopt
@@ -4700,7 +4649,7 @@ void Document::scroll_to_the_fragment(bool allow_text_directive_scroll)
                 block_position,
                 Bindings::ScrollLogicalPosition::Nearest);
         } else {
-            Bindings::ScrollIntoViewOptions scroll_options;
+            HTML::ScrollIntoViewOptions scroll_options;
             scroll_options.block = block_position;
             scroll_options.inline_ = Bindings::ScrollLogicalPosition::Nearest;
             target->scroll_into_view(scroll_options, nullptr);
@@ -6750,7 +6699,7 @@ AccessibilityChangeTracker::Change Document::build_accessibility_tree_change(Acc
     } else {
         WebView::AccessibilityNodeData root;
         root.id = static_cast<i64>(unique_id().value());
-        root.role = "document"_string;
+        root.role = "document"_utf16_fly_string;
         if (tracker.note(root, 0, 0))
             change.nodes.append(move(root));
     }
@@ -6772,7 +6721,7 @@ Vector<WebView::AccessibilityNodeData> Document::build_accessibility_node_data()
         // Empty document: synthesize a root document node.
         WebView::AccessibilityNodeData root;
         root.id = static_cast<i64>(unique_id().value());
-        root.role = "document"_string;
+        root.role = "document"_utf16_fly_string;
         nodes.append(move(root));
     }
 
@@ -9711,14 +9660,25 @@ InputEventsTarget* Document::active_input_events_target(Node const* for_node)
     if (!focused_area)
         return nullptr;
 
+    auto* form_text_element = as_if<HTML::FormAssociatedTextControlElement>(*focused_area);
+    auto for_node_is_within_focused_area = [&] {
+        return !for_node || for_node->find_in_shadow_including_ancestry([&](Node const& it) { return &it == focused_area.ptr(); });
+    };
+
+    // NB: A focused text control edits its own value, even when it is also editable or an editing host (for example
+    //     <input contenteditable> or an <input> inside a contenteditable element). So we check for it first. Inputs
+    //     without a text editing cursor (such as checkboxes) leave editing to the editing host.
+    auto const* input_element = as_if<HTML::HTMLInputElement>(*focused_area);
+    bool const is_text_entry_control = form_text_element && (!input_element || input_element->can_have_text_editing_cursor());
+    if (is_text_entry_control && for_node_is_within_focused_area())
+        return form_text_element;
+
     if (focused_area->is_editable_or_editing_host()) {
         if (!for_node || m_editing_host_manager->is_within_active_contenteditable(*for_node))
             return m_editing_host_manager.ptr();
     }
-    if (auto* form_text_element = as_if<HTML::FormAssociatedTextControlElement>(*focused_area)) {
-        if (!for_node || for_node->find_in_shadow_including_ancestry([&](Node const& it) { return &it == focused_area.ptr(); }))
-            return form_text_element;
-    }
+    if (form_text_element && for_node_is_within_focused_area())
+        return form_text_element;
     return nullptr;
 }
 
@@ -10454,66 +10414,6 @@ WebIDL::ExceptionOr<Document::RegistryAndIs> Document::flatten_element_creation_
     return RegistryAndIs { registry, move(is) };
 }
 
-WebIDL::CallbackType* Document::onreadystatechange()
-{
-    return event_handler_attribute(HTML::EventNames::readystatechange);
-}
-
-void Document::set_onreadystatechange(WebIDL::CallbackType* value)
-{
-    set_event_handler_attribute(HTML::EventNames::readystatechange, value);
-}
-
-WebIDL::CallbackType* Document::onvisibilitychange()
-{
-    return event_handler_attribute(HTML::EventNames::visibilitychange);
-}
-
-void Document::set_onvisibilitychange(WebIDL::CallbackType* value)
-{
-    set_event_handler_attribute(HTML::EventNames::visibilitychange, value);
-}
-
-WebIDL::CallbackType* Document::onfullscreenchange()
-{
-    return event_handler_attribute(HTML::EventNames::fullscreenchange);
-}
-
-void Document::set_onfullscreenchange(WebIDL::CallbackType* value)
-{
-    set_event_handler_attribute(HTML::EventNames::fullscreenchange, value);
-}
-
-WebIDL::CallbackType* Document::onfullscreenerror()
-{
-    return event_handler_attribute(HTML::EventNames::fullscreenerror);
-}
-
-void Document::set_onfullscreenerror(WebIDL::CallbackType* value)
-{
-    set_event_handler_attribute(HTML::EventNames::fullscreenerror, value);
-}
-
-WebIDL::CallbackType* Document::onwebkitfullscreenchange()
-{
-    return event_handler_attribute(HTML::EventNames::webkitfullscreenchange);
-}
-
-void Document::set_onwebkitfullscreenchange(WebIDL::CallbackType* value)
-{
-    set_event_handler_attribute(HTML::EventNames::webkitfullscreenchange, value);
-}
-
-WebIDL::CallbackType* Document::onwebkitfullscreenerror()
-{
-    return event_handler_attribute(HTML::EventNames::webkitfullscreenerror);
-}
-
-void Document::set_onwebkitfullscreenerror(WebIDL::CallbackType* value)
-{
-    set_event_handler_attribute(HTML::EventNames::webkitfullscreenerror, value);
-}
-
 // https://drafts.csswg.org/css-view-transitions-1/#dom-document-startviewtransition
 GC::Ptr<ViewTransition::ViewTransition> Document::start_view_transition(GC::Ptr<WebIDL::CallbackType> update_callback, GC::Ref<WebIDL::Promise> ready_promise, GC::Ref<WebIDL::Promise> update_callback_done_promise, GC::Ref<WebIDL::Promise> finished_promise)
 {
@@ -10900,27 +10800,12 @@ void Document::ensure_cookie_version_index(URL::URL const& new_url, URL::URL con
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#internal-ancestor-origin-objects-list-creation-steps
-Vector<URL::Origin> Document::internal_ancestor_origin_objects_list_creation_steps(ReferrerPolicy::ReferrerPolicy referrer_policy) const
+// NB: These are steps 1 and 7 to 13. They take origins instead of documents, so that they also work for a container
+//     document that is hosted by another process.
+static Vector<URL::Origin> internal_ancestor_origin_objects_list_given_parent(URL::Origin const& document_origin, URL::Origin const& parent_origin, Vector<URL::Origin> const& ancestor_origins, ReferrerPolicy::ReferrerPolicy referrer_policy)
 {
     // 1. Let output be « ».
     Vector<URL::Origin> output;
-
-    // 2. Let parentDoc be document's container document.
-    auto parent_doc = container_document();
-
-    // 3. If parentDoc is null, then return output.
-    if (!parent_doc)
-        return output;
-
-    // 4. Assert: parentDoc is fully active.
-    VERIFY(parent_doc->is_fully_active());
-
-    // 5. Let ancestorOrigins be parentDoc's internal ancestor origin objects list.
-    auto ancestor_origins = parent_doc->internal_ancestor_origin_objects_list();
-
-    // 6. Let container be document's node navigable's container.
-    // AD-HOC: This isn't used, see https://github.com/whatwg/html/issues/12566
-    // auto container = navigable()->container();
 
     // 7. Let masked be false.
     auto masked = false;
@@ -10930,7 +10815,7 @@ Vector<URL::Origin> Document::internal_ancestor_origin_objects_list_creation_ste
         masked = true;
 
     // 9. Otherwise, if referrerPolicy is "same-origin" and parentDoc's origin is not same origin with document's origin, then set masked to true.
-    else if (referrer_policy == ReferrerPolicy::ReferrerPolicy::SameOrigin && !parent_doc->origin().is_same_origin(origin()))
+    else if (referrer_policy == ReferrerPolicy::ReferrerPolicy::SameOrigin && !parent_origin.is_same_origin(document_origin))
         masked = true;
 
     // 10. If masked is true, then append a new opaque origin to output.
@@ -10939,12 +10824,12 @@ Vector<URL::Origin> Document::internal_ancestor_origin_objects_list_creation_ste
 
     // 11. Otherwise, append parentDoc's origin to output.
     else
-        output.append(parent_doc->origin());
+        output.append(parent_origin);
 
     // 12. For each ancestorOrigin of ancestorOrigins:
-    for (auto const& ancestor_origin : ancestor_origins.value()) {
+    for (auto const& ancestor_origin : ancestor_origins) {
         // 1. If masked is true and ancestorOrigin is same origin with parentDoc's origin, then append a new opaque origin to output and continue.
-        if (masked && ancestor_origin.is_same_origin(parent_doc->origin())) {
+        if (masked && ancestor_origin.is_same_origin(parent_origin)) {
             output.append(URL::Origin::create_opaque());
             continue;
         }
@@ -10956,6 +10841,68 @@ Vector<URL::Origin> Document::internal_ancestor_origin_objects_list_creation_ste
 
     // 13. Return output.
     return output;
+}
+
+static URL::Origin active_document_origin_or_opaque(HTML::Navigable const& navigable)
+{
+    return navigable.active_document_origin().value_or_lazy_evaluated([] { return URL::Origin::create_opaque(); });
+}
+
+// AD-HOC: Returns the internal ancestor origin objects list of the active document of the given navigable. A document
+//         hosted by another process has no list here, so we rebuild it from the replicated origins of its ancestors
+//         and the iframe referrer policies that their lists were created with. Every document's list is created once,
+//         from the origins of its ancestors, which stay the same while it is active, so the rebuilt list is the one
+//         the hosting process created.
+static Vector<URL::Origin> internal_ancestor_origin_objects_list_of_active_document(HTML::Navigable const& navigable)
+{
+    auto referrer_policy = navigable.container_iframe_referrer_policy();
+    if (auto const* local_navigable = as_if<HTML::LocalNavigable>(navigable)) {
+        if (auto document = local_navigable->active_document(); document && document->internal_ancestor_origin_objects_list().has_value())
+            return *document->internal_ancestor_origin_objects_list();
+    } else if (auto const* remote_navigable = as_if<HTML::RemoteNavigable>(navigable)) {
+        // NB: The container's iframe referrer policy can have changed since the active document was created.
+        referrer_policy = remote_navigable->replicated_state().active_document_iframe_referrer_policy;
+    }
+    auto parent = navigable.parent();
+    if (!parent)
+        return {};
+    return internal_ancestor_origin_objects_list_given_parent(active_document_origin_or_opaque(navigable), active_document_origin_or_opaque(*parent), internal_ancestor_origin_objects_list_of_active_document(*parent), referrer_policy);
+}
+
+// https://html.spec.whatwg.org/multipage/dom.html#internal-ancestor-origin-objects-list-creation-steps
+Vector<URL::Origin> Document::internal_ancestor_origin_objects_list_creation_steps(ReferrerPolicy::ReferrerPolicy referrer_policy, GC::Ptr<Element> embedder) const
+{
+    // NB: Steps 1 and 7 to 13 are in internal_ancestor_origin_objects_list_given_parent().
+
+    // 2. Let parentDoc be document's container document.
+    // AD-HOC: A document that is being created is not the active document of a navigable yet, so it has no node
+    //         navigable. We use the navigable it will become active in. The first document of a new child navigable
+    //         has no navigable at all yet, so we use the node document of the embedder for it.
+    auto node_navigable = navigable() ? navigable() : navigable_awaiting_activation();
+    auto parent_doc = node_navigable ? node_navigable->container_document() : (embedder ? &embedder->document() : nullptr);
+
+    // AD-HOC: A container document hosted by another process is null here, but the document still has a parent. We get
+    //         the parent's origin and list from the navigable that represents it in this process.
+    if (auto remote_parent = !parent_doc && node_navigable ? node_navigable->parent() : nullptr)
+        return internal_ancestor_origin_objects_list_given_parent(origin(), active_document_origin_or_opaque(*remote_parent), internal_ancestor_origin_objects_list_of_active_document(*remote_parent), referrer_policy);
+
+    // 3. If parentDoc is null, then return output.
+    if (!parent_doc)
+        return {};
+
+    // 4. Assert: parentDoc is fully active.
+    VERIFY(parent_doc->is_fully_active());
+
+    // 5. Let ancestorOrigins be parentDoc's internal ancestor origin objects list.
+    // AD-HOC: A document that was not created in a browsing context, such as the document of an SVG image, has no list.
+    //         We treat it as a document without ancestors.
+    auto ancestor_origins = parent_doc->internal_ancestor_origin_objects_list().value_or({});
+
+    // 6. Let container be document's node navigable's container.
+    // AD-HOC: This isn't used, see https://github.com/whatwg/html/issues/12566
+    // auto container = navigable()->container();
+
+    return internal_ancestor_origin_objects_list_given_parent(origin(), parent_doc->origin(), ancestor_origins, referrer_policy);
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#ancestor-origins-list-creation-steps
@@ -11278,27 +11225,30 @@ WebIDL::ExceptionOr<GC::Root<DOM::Document>> parse_html_unsafe(JS::Realm& realm,
     return document;
 }
 
-static WebIDL::ExceptionOr<Utf16String> document_write_compliant_string(DOM::Document& document, Vector<TrustedTypes::TrustedHTMLOrString> const& text, TrustedTypes::InjectionSink sink)
+// NB: text is passed as two parallel spans: an entry is a TrustedHTML object if its pointer is not null, and the
+//     string at the same index otherwise.
+static WebIDL::ExceptionOr<Utf16String> document_write_compliant_string(DOM::Document& document, ReadonlySpan<TrustedTypes::TrustedHTML*> trusted_html, ReadonlySpan<Utf16String> strings, TrustedTypes::InjectionSink sink)
 {
     // 1. Let string be the empty string.
     Utf16StringBuilder string;
 
     // 2. Let isTrusted be false if text contains a string; otherwise true.
     auto is_trusted = true;
-    for (auto const& value : text) {
-        if (value.has<Utf16String>()) {
+    for (auto const* value : trusted_html) {
+        if (!value) {
             is_trusted = false;
             break;
         }
     }
 
     // 3. For each value of text:
-    for (auto const& value : text) {
-        string.append(value.visit(
-            // 1. If value is a TrustedHTML object, then append value's associated data to string.
-            [](GC::Root<TrustedTypes::TrustedHTML> const& value) { return value->to_string(); },
-            // 2. Otherwise, append value to string.
-            [](Utf16String const& value) { return value; }));
+    for (size_t i = 0; i < trusted_html.size(); ++i) {
+        // 1. If value is a TrustedHTML object, then append value's associated data to string.
+        if (auto const* value = trusted_html[i])
+            string.append(value->to_string());
+        // 2. Otherwise, append value to string.
+        else
+            string.append(strings[i]);
     }
 
     // 4. If isTrusted is false, set string to the result of invoking the Get Trusted Type compliant string algorithm
@@ -11317,14 +11267,14 @@ static WebIDL::ExceptionOr<Utf16String> document_write_compliant_string(DOM::Doc
     return string.to_string();
 }
 
-WebIDL::ExceptionOr<void> write(DOM::Document& document, Vector<TrustedTypes::TrustedHTMLOrString> const& text)
+WebIDL::ExceptionOr<void> write(DOM::Document& document, ReadonlySpan<TrustedTypes::TrustedHTML*> trusted_html, ReadonlySpan<Utf16String> strings)
 {
-    return document.write(TRY(document_write_compliant_string(document, text, TrustedTypes::InjectionSink::Document_write)));
+    return document.write(TRY(document_write_compliant_string(document, trusted_html, strings, TrustedTypes::InjectionSink::Document_write)));
 }
 
-WebIDL::ExceptionOr<void> writeln(DOM::Document& document, Vector<TrustedTypes::TrustedHTMLOrString> const& text)
+WebIDL::ExceptionOr<void> writeln(DOM::Document& document, ReadonlySpan<TrustedTypes::TrustedHTML*> trusted_html, ReadonlySpan<Utf16String> strings)
 {
-    return document.writeln(TRY(document_write_compliant_string(document, text, TrustedTypes::InjectionSink::Document_writeln)));
+    return document.writeln(TRY(document_write_compliant_string(document, trusted_html, strings, TrustedTypes::InjectionSink::Document_writeln)));
 }
 
 GC::Ptr<ViewTransition::ViewTransition> start_view_transition(DOM::Document& document, GC::Ptr<WebIDL::CallbackType> update_callback)
