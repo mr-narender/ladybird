@@ -1,0 +1,136 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! What the interfaces implemented in Rust keep for a realm: the objects that a specification has a global object
+//! hold, which every object of an interface in the realm of that global returns, and what the bindings ask LibWeb
+//! about the realm once.
+
+use core::cell::{Cell, RefCell};
+use core::ffi::c_void;
+use core::ptr::NonNull;
+
+use libjs_rust::api::{
+    EmbedderCell, EmbedderClass, EmbedderValue, ForeignCellSlot, FunctionObject, Gc, GcRefCell, GcWeak, Object,
+    Promise, Realm, Trace, Vm,
+};
+
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
+use crate::bindings::interface::Ref;
+
+use crate::bindings::services::web_bindings_wrapper_world;
+use crate::event_timing::event_timing::WindowEventTimingStateRef;
+use crate::file_system::file_system_handle::HeldPaths;
+use crate::gamepad::navigator_gamepad::NavigatorGamepadRef;
+use crate::html::mime_type::MimeType;
+use crate::html::plugin::Plugin;
+use crate::performance_timeline::performance_timeline::PerformanceTimelineRef;
+use crate::web_assembly::tag::Tag;
+
+/// The wrapper world of a realm, Web::Bindings::WrapperWorld, which the realm keeps alive.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WrapperWorld {
+    world: NonNull<c_void>,
+    is_main_world: bool,
+}
+
+impl WrapperWorld {
+    pub(crate) fn is_main_world(self) -> bool {
+        self.is_main_world
+    }
+}
+
+#[derive(Default, Trace)]
+pub(crate) struct RealmData {
+    #[gc(untraced)]
+    wrapper_world: Cell<Option<WrapperWorld>>,
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-realm-settings-object
+    settings_object: ForeignCellSlot,
+    /// https://streams.spec.whatwg.org/#count-queuing-strategy-size-function
+    pub(crate) count_queuing_strategy_size_function: Cell<Option<Gc<FunctionObject>>>,
+    /// https://streams.spec.whatwg.org/#byte-length-queuing-strategy-size-function
+    pub(crate) byte_length_queuing_strategy_size_function: Cell<Option<Gc<FunctionObject>>>,
+    /// The NativeError prototypes and constructors of the WebAssembly error types,
+    /// https://webassembly.github.io/spec/js-api/#error-objects
+    pub(crate) webassembly_error_prototypes: [Cell<Option<Gc<Object>>>; 4],
+    pub(crate) webassembly_error_constructors: [Cell<Option<Gc<Object>>>; 4],
+    /// The Tag object of the JavaScript exception tag, https://webassembly.github.io/spec/js-api/#javascript-exception-tag
+    pub(crate) webassembly_js_tag: Cell<Option<Ref<Tag>>>,
+    /// https://w3c.github.io/performance-timeline/#performance-timeline
+    pub(crate) performance_timeline: Cell<Option<PerformanceTimelineRef>>,
+    /// https://w3c.github.io/performance-timeline/#supportedentrytypes-attribute
+    pub(crate) performance_observer_supported_entry_types: Cell<Option<Gc<Object>>>,
+    /// https://w3c.github.io/event-timing/#sec-modifications-HTML
+    pub(crate) event_timing_state: Cell<Option<WindowEventTimingStateRef>>,
+    /// https://w3c.github.io/gamepad/#internal-slots
+    pub(crate) navigator_gamepad: Cell<Option<NavigatorGamepadRef>>,
+    /// https://html.spec.whatwg.org/multipage/system-state.html#pdf-viewer-plugin-objects
+    pub(crate) pdf_viewer_plugin_objects: GcRefCell<Vec<Ref<Plugin>>>,
+    /// https://html.spec.whatwg.org/multipage/system-state.html#pdf-viewer-mime-type-objects
+    pub(crate) pdf_viewer_mime_type_objects: GcRefCell<Vec<Ref<MimeType>>>,
+    /// The about-to-be-notified rejected promises list of the global object of the realm's settings object, if this
+    /// is the realm of that settings object,
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#about-to-be-notified-rejected-promises-list
+    pub(crate) about_to_be_notified_rejected_promises: GcRefCell<Vec<Gc<Promise>>>,
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#outstanding-rejected-promises-weak-set
+    #[gc(untraced)]
+    pub(crate) outstanding_rejected_promises_weak_set: RefCell<Vec<GcWeak<Promise>>>,
+    /// Whether the settings object of the realm is known to have no responsible document that is a decoded SVG
+    /// document, which only the realm of a window of a decoded SVG image has.
+    #[gc(untraced)]
+    pub(crate) has_no_decoded_svg_documents: Cell<bool>,
+    /// The paths that the move() and remove() calls of FileSystemHandle objects that have yet to run hold.
+    #[gc(untraced)]
+    pub(crate) file_system_held_paths: HeldPaths,
+}
+
+impl RealmData {
+    /// The settings object of the realm, once LibWeb was asked for it.
+    #[inline]
+    pub(crate) fn settings_object(&self) -> Option<CppEnvironmentSettingsObject> {
+        // SAFETY: The slot only ever holds the realm's live settings object, which it keeps alive.
+        self.settings_object
+            .get()
+            .map(|settings_object| unsafe { CppEnvironmentSettingsObject::from_raw(settings_object.as_ptr()) })
+    }
+
+    pub(crate) fn set_settings_object(&self, settings_object: &CppEnvironmentSettingsObject) {
+        // SAFETY: The settings object is a live cell of the heap the realm is in.
+        unsafe { self.settings_object.set(NonNull::new(settings_object.as_ptr())) };
+    }
+}
+
+static REALM_DATA_CLASS: EmbedderClass<RealmData> = EmbedderClass::new("RealmData");
+
+impl EmbedderValue for RealmData {
+    const CLASS: &'static EmbedderClass<Self> = &REALM_DATA_CLASS;
+}
+
+/// The data of the realm, which the first use in a realm creates.
+pub(crate) fn realm_data(vm: &Vm, realm: Gc<Realm>) -> Gc<EmbedderCell<RealmData>> {
+    if let Some(data) = realm.embedder_data::<RealmData>() {
+        return data;
+    }
+    let data = REALM_DATA_CLASS.allocate(vm, |_| RealmData::default());
+    realm.set_embedder_data(data);
+    data
+}
+
+/// The wrapper world of the realm, which LibWeb is asked for once per realm.
+pub(crate) fn wrapper_world_of(vm: &Vm, realm: Gc<Realm>) -> WrapperWorld {
+    let data = realm_data(vm, realm);
+    if let Some(wrapper_world) = data.wrapper_world.get() {
+        return wrapper_world;
+    }
+    let mut is_main_world = false;
+    // SAFETY: The realm is live, and LibWeb set its host defined data up before any binding runs in it.
+    let world = unsafe { web_bindings_wrapper_world(realm.as_ptr().cast(), &raw mut is_main_world) };
+    let wrapper_world = WrapperWorld {
+        world: NonNull::new(world).expect("a realm of LibWeb has a wrapper world"),
+        is_main_world,
+    };
+    data.wrapper_world.set(Some(wrapper_world));
+    wrapper_world
+}

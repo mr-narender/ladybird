@@ -13,12 +13,11 @@ namespace Web::SVG {
 // https://svgwg.org/svg2-draft/embedded.html#InterfaceSVGForeignObjectElement
 class SVGForeignObjectElement final : public SVGGraphicsElement {
     WEB_WRAPPABLE(SVGForeignObjectElement, SVGGraphicsElement);
-    GC_DECLARE_ALLOCATOR(SVGForeignObjectElement);
 
 public:
     virtual ~SVGForeignObjectElement() override;
 
-    virtual Layout::Node* create_layout_node(CSS::LayoutStyle) override;
+    virtual CSS::ElementBoxKind box_kind() const override;
 
     // AD-HOC: The spec states that the x, y, width and height IDL attributes reflect the respective computed values and their
     //         corresponding presentation attributes but other browsers reflect the attribute values instead - see
@@ -37,9 +36,7 @@ public:
     REFLECT_ANIMATED_LENGTH_ATTRIBUTE(height, Vertical, SVGLengthValue::number(0));
 
 private:
-    SVGForeignObjectElement(DOM::Document& document, DOM::QualifiedName qualified_name);
-
-    virtual bool is_svg_foreign_object_element() const override { return true; }
+    explicit SVGForeignObjectElement(DOM::RustMadePrefix);
 
     virtual void initialize_element() override;
     virtual void visit_edges(Cell::Visitor&) override;
@@ -49,12 +46,5 @@ private:
     GC::Ptr<SVG::SVGAnimatedLength> m_width;
     GC::Ptr<SVG::SVGAnimatedLength> m_height;
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<SVG::SVGForeignObjectElement>() const { return is_svg_foreign_object_element(); }
 
 }

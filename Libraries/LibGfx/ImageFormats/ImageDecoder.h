@@ -14,19 +14,14 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/CMYKBitmap.h>
 #include <LibGfx/ColorSpace.h>
+#include <LibGfx/GainMap.h>
 #include <LibGfx/Size.h>
-#include <LibGfx/VectorGraphic.h>
-#include <LibMedia/Color/CodingIndependentCodePoints.h>
+#include <LibMediaCodecs/Color/CodingIndependentCodePoints.h>
 
 namespace Gfx {
 
 struct ImageFrameDescriptor {
     NonnullRefPtr<Bitmap> image;
-    int duration { 0 };
-};
-
-struct VectorImageFrameDescriptor {
-    NonnullRefPtr<VectorGraphic> image;
     int duration { 0 };
 };
 
@@ -58,7 +53,6 @@ enum class NaturalFrameFormat {
     RGB,
     Grayscale,
     CMYK,
-    Vector,
 };
 
 class ImageDecoderPlugin {
@@ -85,6 +79,8 @@ public:
     virtual size_t frame_count() { return 1; }
     virtual size_t first_animated_frame_index() { return 0; }
 
+    // Frames are decoded in the ImageDecoder and handed to the processes that show them, so a plugin decodes each frame
+    // it returns straight into a shareable bitmap. The pixels then never sit in the decoder's own heap.
     virtual ErrorOr<ImageFrameDescriptor> frame(size_t index, Optional<IntSize> ideal_size = {}) = 0;
 
     // Returns the duration of a frame in milliseconds without decoding pixel data.
@@ -95,6 +91,8 @@ public:
         return 0;
     }
 
+    virtual ErrorOr<Optional<GainMap>> gain_map() { return OptionalNone {}; }
+
     virtual Optional<Metadata const&> metadata() { return OptionalNone {}; }
 
     virtual ErrorOr<Optional<Media::CodingIndependentCodePoints>> cicp() { return OptionalNone {}; }
@@ -102,7 +100,6 @@ public:
 
     virtual NaturalFrameFormat natural_frame_format() const { return NaturalFrameFormat::RGB; }
     virtual ErrorOr<NonnullRefPtr<CMYKBitmap>> cmyk_frame() { VERIFY_NOT_REACHED(); }
-    virtual ErrorOr<VectorImageFrameDescriptor> vector_frame(size_t) { VERIFY_NOT_REACHED(); }
 
 protected:
     ImageDecoderPlugin() = default;
@@ -122,6 +119,7 @@ public:
     size_t first_animated_frame_index() const { return m_plugin->first_animated_frame_index(); }
 
     ErrorOr<ImageFrameDescriptor> frame(size_t index, Optional<IntSize> ideal_size = {}) const { return m_plugin->frame(index, ideal_size); }
+    ErrorOr<Optional<GainMap>> gain_map() const { return m_plugin->gain_map(); }
     int frame_duration(size_t index) const { return m_plugin->frame_duration(index); }
 
     Optional<Metadata const&> metadata() const { return m_plugin->metadata(); }
@@ -132,9 +130,6 @@ public:
 
     // Call only if natural_frame_format() == NaturalFrameFormat::CMYK.
     ErrorOr<NonnullRefPtr<CMYKBitmap>> cmyk_frame() { return m_plugin->cmyk_frame(); }
-
-    // Call only if natural_frame_format() == NaturalFrameFormat::Vector.
-    ErrorOr<VectorImageFrameDescriptor> vector_frame(size_t index) { return m_plugin->vector_frame(index); }
 
 private:
     explicit ImageDecoder(NonnullOwnPtr<ImageDecoderPlugin>);

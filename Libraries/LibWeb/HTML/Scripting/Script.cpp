@@ -4,9 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/NeverDestroyed.h>
+#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/Script.h>
+#include <LibWeb/HTML/Scripting/ScriptFetchOptions.h>
 #include <LibWeb/Page/Page.h>
 
 namespace Web::HTML {
@@ -22,7 +26,7 @@ void register_javascript_source(Script& script, NonnullRefPtr<JS::SourceCode con
     }
 
     auto source_length = is_inline_source == ScriptRegistry::IsInlineSource::Yes
-        ? document->source().length_in_code_units()
+        ? document->source_length_in_code_units()
         : source_code->length_in_code_units();
 
     auto const& registered_script = document->script_registry().register_javascript_source(
@@ -57,14 +61,22 @@ Script::Script(Optional<URL::URL> base_url, ByteString filename, Utf16String dis
 
 Script::~Script() = default;
 
+ScriptFetchOptions const& Script::fetch_options() const
+{
+    static NeverDestroyed<ScriptFetchOptions> default_fetch_options { default_script_fetch_options() };
+    if (!m_fetch_options)
+        return *default_fetch_options;
+    return *m_fetch_options;
+}
+
+void Script::set_fetch_options(ScriptFetchOptions fetch_options)
+{
+    m_fetch_options = make<ScriptFetchOptions>(move(fetch_options));
+}
+
 EnvironmentSettingsObject& Script::settings_object()
 {
     return m_settings;
-}
-
-void Script::visit_host_defined_self(JS::Cell::Visitor& visitor)
-{
-    visitor.visit(*this);
 }
 
 void Script::visit_edges(Visitor& visitor)
@@ -73,6 +85,28 @@ void Script::visit_edges(Visitor& visitor)
     visitor.visit(m_settings);
     visitor.visit(m_parse_error);
     visitor.visit(m_error_to_rethrow);
+}
+
+// Called by the Rust bindings, in Libraries/LibWeb/Bindings/Rust/src/html/exception_reporting.rs.
+extern "C" bool web_html_script_error_reporting_details(Script&, JSValue exception, FlatPtr* filename, bool* has_position, u32* line, u32* column);
+
+// What reporting an exception reads of the script: returns whether it is a classic script whose muted errors is true,
+// and if the exception is its parse error, writes its filename, which the caller owns, and the position of the error if
+// it has one. Otherwise the filename is null.
+bool web_html_script_error_reporting_details(Script& script, JSValue exception, FlatPtr* filename, bool* has_position, u32* line, u32* column)
+{
+    *filename = 0;
+    if (!script.parse_error().is_null() && script.parse_error() == JS::HostABI::value_from_abi(exception)) {
+        *filename = Utf16String::from_utf8(script.filename()).into_raw();
+        auto const& position = script.parse_error_position();
+        *has_position = position.has_value();
+        if (position.has_value()) {
+            *line = position->line;
+            *column = position->column;
+        }
+    }
+    auto const* classic_script = as_if<ClassicScript>(script);
+    return classic_script && classic_script->muted_errors() == ClassicScript::MutedErrors::Yes;
 }
 
 }

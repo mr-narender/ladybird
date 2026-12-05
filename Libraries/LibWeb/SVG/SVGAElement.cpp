@@ -6,18 +6,17 @@
  */
 
 #include <LibGC/Heap.h>
-#include <LibWeb/CSS/Invalidation/LinkInvalidator.h>
-#include <LibWeb/DOM/DOMTokenList.h>
-#include <LibWeb/Layout/Box.h>
+#include <LibWeb/CSS/ElementBoxKind.h>
+#include <LibWeb/DOM/Document.h>
+#include <LibWeb/Namespace.h>
 #include <LibWeb/SVG/AttributeNames.h>
 #include <LibWeb/SVG/SVGAElement.h>
+#include <LibWeb/SVG/SVGTextContentElement.h>
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGAElement);
-
-SVGAElement::SVGAElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGGraphicsElement(document, move(qualified_name))
+SVGAElement::SVGAElement(DOM::RustMadePrefix prefix)
+    : SVGGraphicsElement(prefix)
 {
 }
 
@@ -27,7 +26,6 @@ void SVGAElement::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     SVGURIReferenceMixin::visit_edges(visitor);
-    visitor.visit(m_rel_list);
     visitor.visit(m_target);
 }
 
@@ -35,12 +33,8 @@ void SVGAElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16St
 {
     Base::attribute_changed(name, old_value, value, namespace_);
 
-    if (name == SVG::AttributeNames::href)
-        CSS::Invalidation::invalidate_style_after_hyperlink_state_change(*this);
-    if (name == HTML::AttributeNames::rel) {
-        if (m_rel_list)
-            m_rel_list->associated_attribute_changed(value.has_value() ? value->utf16_view() : u""sv);
-    }
+    if (name == SVG::AttributeNames::href && (!namespace_.has_value() || namespace_ == Namespace::XLink))
+        DOM::RustFFI::rust_html_hyperlink_href_attribute_changed(this);
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-tabindex
@@ -50,31 +44,45 @@ i32 SVGAElement::default_tab_index_value() const
     return 0;
 }
 
+// https://svgwg.org/svg2-draft/interact.html#Focus
+bool SVGAElement::is_focusable() const
+{
+    // In addition, all ‘a’ elements that are valid links are focusable, and their tabindex focus flag must be set
+    // unless the user agent normally provides an alternative method of keyboard traversal of links.
+    auto forms_link = [](DOM::Element const& element) {
+        if (element.is_svg_a_element())
+            return element.has_attribute(SVG::AttributeNames::href) || element.has_attribute_ns(Namespace::XLink, SVG::AttributeNames::href);
+        return (element.is_html_anchor_element() || element.is_html_area_element()) && element.has_attribute(HTML::AttributeNames::href);
+    };
+
+    // https://svgwg.org/svg2-draft/linking.html#AElement
+    // Links may not be nested; if an ‘a’ element is a descendent of another hyperlink element (whether in the SVG
+    // namespace or another namespace), user agents must ignore its href attribute and treat it as inactive.
+    auto is_valid_link = forms_link(*this);
+    for (auto ancestor = parent_element(); is_valid_link && ancestor; ancestor = ancestor->parent_element()) {
+        if (forms_link(*ancestor))
+            is_valid_link = false;
+    }
+    return Base::is_focusable() || (is_valid_link && !is_in_never_rendered_subtree() && meets_focusable_area_rendering_requirements());
+}
+
 // https://svgwg.org/svg2-draft/linking.html#__svg__SVGAElement__target
 GC::Ref<SVGAnimatedString> SVGAElement::target()
 {
     if (!m_target)
-        m_target = SVGAnimatedString::create(*this, DOM::QualifiedName { HTML::AttributeNames::target, OptionalNone {}, OptionalNone {} });
+        m_target = SVGAnimatedString::create(*this, HTML::AttributeNames::target);
     return *m_target;
 }
 
-// https://svgwg.org/svg2-draft/linking.html#__svg__SVGAElement__relList
-GC::Ref<DOM::DOMTokenList> SVGAElement::rel_list()
+CSS::ElementBoxKind SVGAElement::box_kind() const
 {
-    // The relList IDL attribute reflects the ‘rel’ content attribute.
-    if (!m_rel_list)
-        m_rel_list = DOM::DOMTokenList::create(*this, HTML::AttributeNames::rel);
-    return *m_rel_list;
-}
-
-Layout::Node* SVGAElement::create_layout_node(CSS::LayoutStyle style)
-{
-    return &Layout::allocate_layout_node<Layout::Box>(document(), *this, style, Layout::RustFFI::NodeKind::SVGGraphicsBox);
-}
-
-void SVGAElement::activation_behavior(DOM::Event const& event)
-{
-    activate_the_hyperlink(event);
+    // https://svgwg.org/svg2-draft/text.html#TextLayoutAlgorithm
+    // The 'text' element is treated as a block element and its descendant 'tspan', 'textPath' and 'a' elements are
+    // treated as inline elements.
+    // NB: So, an <a> inside a text content element renders its text as a <tspan> does.
+    if (first_flat_tree_ancestor_of_type<SVGTextContentElement>())
+        return CSS::ElementBoxKind::SvgText;
+    return CSS::ElementBoxKind::SvgGraphics;
 }
 
 }

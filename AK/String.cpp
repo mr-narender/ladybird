@@ -8,7 +8,6 @@
 #include <AK/Array.h>
 #include <AK/Checked.h>
 #include <AK/Enumerate.h>
-#include <AK/FlyString.h>
 #include <AK/Format.h>
 #include <AK/MemMem.h>
 #include <AK/Stream.h>
@@ -22,26 +21,32 @@
 
 namespace AK {
 
-String String::from_utf8_with_replacement_character(StringView view, WithBOMHandling with_bom_handling)
+static String from_bytes_with_replacement_character(StringView view, AllowLonelySurrogates allow_lonely_surrogates)
 {
-    if (auto bytes = view.bytes(); with_bom_handling == WithBOMHandling::Yes && bytes.starts_with({ { 0xEF, 0xBB, 0xBF } }))
-        view = view.substring_view(3);
-
     Utf8View utf8_view { view };
 
     if (utf8_view.validate(AllowLonelySurrogates::No))
         return String::from_utf8_without_validation(view.bytes());
 
     StringBuilder builder(view.length());
-
-    for (auto code_point : utf8_view) {
-        if (is_unicode_surrogate(code_point))
-            builder.append_code_point(UnicodeUtils::REPLACEMENT_CODE_POINT);
-        else
-            builder.append_code_point(code_point);
-    }
+    utf8_view.for_each_code_point_with_replacement_character(allow_lonely_surrogates, [&](u32 code_point) {
+        builder.append_code_point(code_point);
+    });
 
     return builder.to_string_without_validation();
+}
+
+String String::from_utf8_with_replacement_character(StringView view, WithBOMHandling with_bom_handling)
+{
+    if (auto bytes = view.bytes(); with_bom_handling == WithBOMHandling::Yes && bytes.starts_with({ { 0xEF, 0xBB, 0xBF } }))
+        view = view.substring_view(3);
+
+    return from_bytes_with_replacement_character(view, AllowLonelySurrogates::No);
+}
+
+String String::from_wtf8_with_replacement_character(StringView view)
+{
+    return from_bytes_with_replacement_character(view, AllowLonelySurrogates::Yes);
 }
 
 String String::from_utf8_without_validation(ReadonlyBytes bytes)
@@ -75,7 +80,9 @@ ErrorOr<String> String::from_utf8(StringView view)
 ErrorOr<String> String::from_utf16_with_replacement_character(Utf16View const& view)
 {
     if (view.has_ascii_storage())
-        return String::from_utf8_without_validation(view.bytes());
+        return String::from_utf8_without_validation(view.ascii_bytes());
+    if (view.has_latin1_storage())
+        return view.to_utf8();
 
     auto utf16 = view.utf16_span();
     auto utf8_length = simdutf::utf8_length_from_utf16_with_replacement(utf16.data(), utf16.size()).count;
@@ -209,11 +216,6 @@ Optional<size_t> String::find_byte_offset(StringView substring, size_t from_byte
     if (index.has_value())
         return *index + from_byte_offset;
     return {};
-}
-
-bool String::operator==(FlyString const& other) const
-{
-    return static_cast<StringBase const&>(*this) == other.data({});
 }
 
 bool String::operator==(StringView other) const
@@ -456,21 +458,6 @@ String String::bijective_base_from(size_t value, Case target_case, unsigned base
         swap(buffer[j], buffer[i - j - 1]);
 
     return MUST(from_utf8(ReadonlyBytes(buffer.data(), i)));
-}
-
-String String::greek_letter_from(size_t value)
-{
-    static StringView const map = "αβγδεζηθικλμνξοπρστυφχψω"sv;
-    static unsigned const base = 24;
-
-    StringBuilder builder;
-    while (value > 0) {
-        value--;
-        builder.append(map.substring_view((value % base) * 2, 2));
-        value /= base;
-    }
-
-    return MUST(builder.to_string_without_validation().reverse());
 }
 
 String String::roman_number_from(size_t value, Case target_case)

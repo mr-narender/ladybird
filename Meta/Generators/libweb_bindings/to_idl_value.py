@@ -5,7 +5,6 @@
 from dataclasses import dataclass
 from dataclasses import field
 from typing import List
-from typing import NoReturn
 from typing import Optional
 from typing import TextIO
 
@@ -168,6 +167,18 @@ def write_dictionary_declaration(
             out.write(f"    {member_cpp_type} {cpp_name(member)};\n")
         else:
             out.write(f"    {member_cpp_type} {cpp_name(member)} {{{default_value}}};\n")
+
+    # NB: A dictionary is traced through its members, so that a GC::Function can capture it.
+    includes.add("LibGC/CaptureTraits.h")
+    if dictionary.members or dictionary.parent_name:
+        out.write("\n    void visit_edges(auto& visitor) const\n    {\n")
+        if dictionary.parent_name:
+            out.write(f"        {dictionary.parent_name}::visit_edges(visitor);\n")
+        for member in dictionary.members:
+            out.write(f"        GC::visit_capture_member(visitor, {cpp_name(member)});\n")
+        out.write("    }\n")
+    else:
+        out.write("\n    void visit_edges(auto&) const { }\n")
     out.write("};\n\n")
     out.write(
         f"JS::ThrowCompletionOr<{dictionary.name}> {converter_function_name(dictionary)}(JS::VM&, JS::Value);\n\n"
@@ -372,25 +383,11 @@ def convert_to_int(
     )
 
 
-# 3.2.4.1. byte, https://webidl.spec.whatwg.org/#js-byte
-def byte_to_idl_value(value_name: str, includes: GeneratedIncludes, extended_attributes: dict[str, str]) -> str:
-    # 1. Let x be ? ConvertToInt(V, 8, "signed").
-    # 2. Return the IDL byte value that represents the same numeric value as x.
-    return convert_to_int("WebIDL::Byte", value_name, includes, extended_attributes)
-
-
 # 3.2.4.2. octet, https://webidl.spec.whatwg.org/#js-octet
 def octet_to_idl_value(value_name: str, includes: GeneratedIncludes, extended_attributes: dict[str, str]) -> str:
     # 1. Let x be ? ConvertToInt(V, 8, "unsigned").
     # 2. Return the IDL octet value that represents the same numeric value as x.
     return convert_to_int("WebIDL::Octet", value_name, includes, extended_attributes)
-
-
-# 3.2.4.3. short, https://webidl.spec.whatwg.org/#js-short
-def short_to_idl_value(value_name: str, includes: GeneratedIncludes, extended_attributes: dict[str, str]) -> str:
-    # 1. Let x be ? ConvertToInt(V, 16, "signed").
-    # 2. Return the IDL short value that represents the same numeric value as x.
-    return convert_to_int("WebIDL::Short", value_name, includes, extended_attributes)
 
 
 # 3.2.4.4. unsigned short, https://webidl.spec.whatwg.org/#js-unsigned-short
@@ -416,13 +413,6 @@ def unsigned_long_to_idl_value(
     # 1. Let x be ? ConvertToInt(V, 32, "unsigned").
     # 2. Return the IDL unsigned long value that represents the same numeric value as x.
     return convert_to_int("WebIDL::UnsignedLong", value_name, includes, extended_attributes)
-
-
-# 3.2.4.7. long long, https://webidl.spec.whatwg.org/#js-long-long
-def long_long_to_idl_value(value_name: str, includes: GeneratedIncludes, extended_attributes: dict[str, str]) -> str:
-    # 1. Let x be ? ConvertToInt(V, 64, "signed").
-    # 2. Return the IDL long long value that represents the same numeric value as x.
-    return convert_to_int("WebIDL::LongLong", value_name, includes, extended_attributes)
 
 
 # 3.2.4.8. unsigned long long, https://webidl.spec.whatwg.org/#js-unsigned-long-long
@@ -454,24 +444,6 @@ def float_to_idl_value(value_name: str, includes: GeneratedIncludes, identifier:
         if (isinf(x) || isnan(x))
             return vm.throw_completion<JS::TypeError>(JS::ErrorType::InvalidRestrictedFloatingPointParameter, "{identifier}");
         return x;
-    }}()"""
-
-
-# 3.2.6. unrestricted float, https://webidl.spec.whatwg.org/#js-unrestricted-float
-def unrestricted_float_to_idl_value(value_name: str, includes: GeneratedIncludes) -> str:
-    includes.add("LibJS/Runtime/ValueInlines.h")
-
-    # 1. Let x be ? ToNumber(V).
-    # 2. If x is NaN, then return the IDL unrestricted float value that represents the IEEE 754 NaN value with the bit pattern 0x7fc00000 [IEEE-754].
-    # 3. Let S be the set of finite IEEE 754 single-precision floating point values except −0, but with two special values added: 2^128 and −2^128.
-    # 4. Let y be the number in S that is closest to x, selecting the number with an even significand if there are two equally close values. (The two special values 2^128 and −2^128 are considered to have even significands for this purpose.)
-    # 5. If y is 2^128, return +∞.
-    # 6. If y is −2^128, return −∞.
-    # 7. If y is +0 and x is negative, return −0.
-    # 8. Return y.
-    # FIXME: Correctly implement steps 2-8.
-    return f"""[&]() -> JS::ThrowCompletionOr<float> {{
-        return static_cast<float>(TRY({value_name}.to_double(vm)));
     }}()"""
 
 
@@ -539,20 +511,6 @@ def dom_string_to_idl_value(
     }}()"""
 
 
-# 3.2.11. ByteString, https://webidl.spec.whatwg.org/#js-ByteString
-def bytestring_to_idl_value(value_name: str, includes: GeneratedIncludes) -> str:
-    includes.add("LibJS/Runtime/Value.h")
-    includes.add("LibWeb/WebIDL/AbstractOperations.h")
-    cpp_type_name = cpp_type_name_for_string("ByteString")
-    add_include_for_string_cpp_type(cpp_type_name, includes)
-    # 1. Let x be ? ToString(V).
-    # 2. If the value of any element of x is greater than 255, then throw a TypeError.
-    # 3. Return an IDL ByteString value whose length is the length of x, and where the value of each element is the value of the corresponding element of x.
-    return f"""[&]() -> JS::ThrowCompletionOr<{cpp_type_name}> {{
-        return TRY(WebIDL::to_byte_string(vm, {value_name}));
-    }}()"""
-
-
 # 3.2.12. USVString, https://webidl.spec.whatwg.org/#js-USVString
 def usv_string_to_idl_value(
     value_name: str,
@@ -588,14 +546,6 @@ def object_to_idl_value(value_name: str, includes: GeneratedIncludes) -> str:
     }}()"""
 
 
-# 3.2.14. symbol, https://webidl.spec.whatwg.org/#js-symbol
-def symbol_to_idl_value(value_name: str, includes: GeneratedIncludes) -> str:
-    includes.add("LibJS/Runtime/Value.h")
-    # 1. If V is not a Symbol, then throw a TypeError.
-    # 2. Return the result of converting V to an IDL symbol value.
-    raise RuntimeError("symbol to IDL value conversion is not yet implemented")
-
-
 # 3.2.15. Interface types, https://webidl.spec.whatwg.org/#js-interface
 def interface_to_idl_value(
     value_name: str,
@@ -607,12 +557,11 @@ def interface_to_idl_value(
     includes.add("LibJS/Runtime/ValueInlines.h")
     includes.add(interface_like_type.implementation_header)
     if interface_like_type.name == "WindowProxy":
-        includes.add("AK/TypeCasts.h")
         return f"""[&]() -> JS::ThrowCompletionOr<GC::Ref<{interface_like_type.fully_qualified_name}>> {{
         if (!{value_name}.is_object())
             return vm.throw_completion<JS::TypeError>(JS::ErrorType::NotAnObjectOfType, "{interface_like_type.name}");
 
-        if (auto* window_proxy = as_if<{interface_like_type.fully_qualified_name}>({value_name}.as_object()))
+        if (auto* window_proxy = {interface_like_type.fully_qualified_name}::from_object({value_name}.as_object()))
             return GC::Ref {{ *window_proxy }};
         return vm.throw_completion<JS::TypeError>(JS::ErrorType::NotAnObjectOfType, "{interface_like_type.name}");
     }}()"""
@@ -874,11 +823,6 @@ def create_sequence_from_iterable(
     }}()"""
 
 
-# 3.2.22. Async sequences — async_sequence<T>, https://webidl.spec.whatwg.org/#js-async-iterable
-def async_sequence_to_idl_value() -> NoReturn:
-    raise RuntimeError("async sequence to IDL value conversion is not yet implemented")
-
-
 # 3.2.23. Records — record<K, V>, https://webidl.spec.whatwg.org/#js-record
 def record_to_idl_value(
     record_type: IDLParameterizedType,
@@ -942,29 +886,6 @@ def record_to_idl_value(
 
         // 5. Return result.
         return record;
-    }}()"""
-
-
-# 3.2.24. Promise types — Promise<T>, https://webidl.spec.whatwg.org/#js-promise
-def promise_to_idl_value(
-    value_name: str,
-    includes: GeneratedIncludes,
-) -> str:
-    includes.add("LibJS/Runtime/AbstractOperations.h")
-    includes.add("LibJS/Runtime/PromiseConstructor.h")
-
-    # An ECMAScript value V is converted to an IDL Promise<T> value as follows:
-    return f"""[&]() -> JS::ThrowCompletionOr<GC::Ref<WebIDL::Promise>> {{
-        auto& realm = *vm.current_realm();
-
-        // 1. Let promiseCapability be ? NewPromiseCapability(%Promise%).
-        auto promise_capability0 = TRY(JS::new_promise_capability(vm, realm.intrinsics().promise_constructor()));
-
-        // 2. Perform ? Call(promiseCapability.[[Resolve]], undefined, « V »).
-        TRY(JS::call(vm, *promise_capability0->resolve(), JS::js_undefined(), {value_name}));
-
-        // 3. Return promiseCapability.
-        return promise_capability0;
     }}()"""
 
 
@@ -1046,7 +967,7 @@ def union_to_idl_value(
         includes.add("LibWeb/Bindings/PlatformObject.h")
         includes.add("LibWeb/Bindings/Wrappable.h")
         append("""
-            if (is<PlatformObject>(object)) {
+            if (object.is_platform_object()) {
 """)
         for interface_type in types.interface_types:
             interface_like_type = interface_like_type_for_idl_type(interface_type, context)
@@ -1055,7 +976,7 @@ def union_to_idl_value(
             includes.add(interface_like_type.implementation_header)
             if interface_like_type.name == "WindowProxy":
                 append(f"""
-                if (auto* window_proxy = as_if<{platform_object_cpp_type}>(object))
+                if (auto* window_proxy = {platform_object_cpp_type}::from_object(object))
                     return {variant_type} {{ GC::Ref {{ *window_proxy }} }};
 """)
                 continue
@@ -1460,26 +1381,18 @@ def to_idl_value_from_type(
         return any_to_idl_value(value_name, includes)
     if type_name == "boolean":
         return boolean_to_idl_value(value_name, includes)
-    if type_name == "byte":
-        return byte_to_idl_value(value_name, includes, extended_attributes)
     if type_name == "octet":
         return octet_to_idl_value(value_name, includes, extended_attributes)
-    if type_name == "short":
-        return short_to_idl_value(value_name, includes, extended_attributes)
     if type_name == "unsigned short":
         return unsigned_short_to_idl_value(value_name, includes, extended_attributes)
     if type_name == "long":
         return long_to_idl_value(value_name, includes, extended_attributes)
     if type_name == "unsigned long":
         return unsigned_long_to_idl_value(value_name, includes, extended_attributes)
-    if type_name == "long long":
-        return long_long_to_idl_value(value_name, includes, extended_attributes)
     if type_name == "unsigned long long":
         return unsigned_long_long_to_idl_value(value_name, includes, extended_attributes)
     if type_name == "float":
         return float_to_idl_value(value_name, includes, identifier)
-    if type_name == "unrestricted float":
-        return unrestricted_float_to_idl_value(value_name, includes)
     if type_name == "double":
         return double_to_idl_value(value_name, includes, identifier)
     if type_name == "unrestricted double":
@@ -1493,8 +1406,6 @@ def to_idl_value_from_type(
             extended_attributes,
             type_name,
         )
-    if type_name == "ByteString":
-        return bytestring_to_idl_value(value_name, includes)
     if type_name == "USVString":
         return usv_string_to_idl_value(
             value_name,
@@ -1504,8 +1415,6 @@ def to_idl_value_from_type(
         )
     if type_name == "object":
         return object_to_idl_value(value_name, includes)
-    if type_name == "symbol":
-        return symbol_to_idl_value(value_name, includes)
 
     interface_like_type = interface_like_type_for_idl_type(idl_type, context)
     if interface_like_type is not None:
@@ -1528,14 +1437,8 @@ def to_idl_value_from_type(
     if isinstance(idl_type, IDLParameterizedType) and type_name == "sequence":
         return sequence_to_idl_value(idl_type, identifier, value_name, includes, context)
 
-    if isinstance(idl_type, IDLParameterizedType) and type_name == "async_sequence":
-        return async_sequence_to_idl_value()
-
     if isinstance(idl_type, IDLParameterizedType) and type_name == "record":
         return record_to_idl_value(idl_type, identifier, value_name, includes, context)
-
-    if isinstance(idl_type, IDLParameterizedType) and type_name == "Promise":
-        return promise_to_idl_value(value_name, includes)
 
     if isinstance(idl_type, IDLUnionType):
         return union_to_idl_value(idl_type, identifier, extended_attributes, value_name, includes, context)
@@ -1567,27 +1470,3 @@ def to_idl_value(
         return_cpp_type=cpp_type(member, context),
         value_cpp_type_name=cpp_value_type(member, context),
     )
-
-
-def type_check_idl_value(
-    idl_type: IDLType,
-    value_name: str,
-    includes: GeneratedIncludes,
-    context: GenerationContext,
-    interface_name: str,
-) -> str:
-    if is_string_type(idl_type.name):
-        return f"""    if (!{value_name}.is_string())
-        return vm.throw_completion<JS::TypeError>(JS::ErrorType::NotAnObjectOfType, "String");
-"""
-
-    interface_like_type = interface_like_type_for_idl_type(idl_type, context)
-    if interface_like_type is None:
-        raise RuntimeError(f"Unsupported IDL value type '{idl_type.name}' on '{interface_name}'")
-
-    includes.add("LibJS/Runtime/ValueInlines.h")
-    includes.add("LibWeb/Bindings/PlatformObject.h")
-    includes.add(interface_like_type.implementation_header)
-    return f"""    if (!{value_name}.is_object() || !Web::Bindings::impl_from<{interface_like_type.fully_qualified_name}>(&{value_name}.as_object()))
-        return vm.throw_completion<JS::TypeError>(JS::ErrorType::NotAnObjectOfType, "{interface_like_type.fully_qualified_name}");
-"""

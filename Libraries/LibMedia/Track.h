@@ -14,21 +14,23 @@
 #include <AK/Types.h>
 #include <AK/Utf16String.h>
 #include <AK/Variant.h>
+#include <LibAudio/SampleSpecification.h>
 #include <LibIPC/Forward.h>
-#include <LibMedia/Audio/SampleSpecification.h>
-#include <LibMedia/CodecParameters.h>
-#include <LibMedia/Color/CodingIndependentCodePoints.h>
 #include <LibMedia/Export.h>
-#include <LibMedia/TrackType.h>
+#include <LibMediaCodecs/CodecParameters.h>
+#include <LibMediaCodecs/Color/ColorMetadata.h>
+#include <LibMediaCodecs/TrackType.h>
 
 namespace Media {
 
 class Track {
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     struct VideoData {
         u64 pixel_width { 0 };
         u64 pixel_height { 0 };
-        CodingIndependentCodePoints cicp;
+        ColorMetadata color_metadata;
     };
 
     struct AudioData {

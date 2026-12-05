@@ -13,7 +13,6 @@
 #include <LibCore/Socket.h>
 #include <LibJS/Forward.h>
 #include <LibURL/URL.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/Directive.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
@@ -22,6 +21,7 @@
 #include <LibWeb/HTML/WorkerLocation.h>
 #include <LibWeb/HTML/WorkerNavigator.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/Directive.h>
 #include <LibWebCommon/HTML/Scripting/SerializedEnvironmentSettingsObject.h>
 #include <LibWebCommon/HTML/WorkerTypes.h>
 
@@ -51,14 +51,6 @@ namespace Web::Bindings {
 WEB_API ServiceWorker::ServiceWorkerGlobalScope* service_worker_global_scope_from_global_object(JS::Object&);
 
 }
-
-#define ENUMERATE_WORKER_GLOBAL_SCOPE_EVENT_HANDLERS(E)       \
-    E(onerror, HTML::EventNames::error)                       \
-    E(onlanguagechange, HTML::EventNames::languagechange)     \
-    E(ononline, HTML::EventNames::online)                     \
-    E(onoffline, HTML::EventNames::offline)                   \
-    E(onrejectionhandled, HTML::EventNames::rejectionhandled) \
-    E(onunhandledrejection, HTML::EventNames::unhandledrejection)
 
 namespace Web::HTML {
 
@@ -97,13 +89,6 @@ public:
     GC::Ref<WorkerNavigator> navigator() const;
     WebIDL::ExceptionOr<void> import_scripts(Vector<Utf16String> const& urls, PerformTheFetchHook = nullptr);
 
-#undef __ENUMERATE
-#define __ENUMERATE(attribute_name, event_name)       \
-    void set_##attribute_name(WebIDL::CallbackType*); \
-    WebIDL::CallbackType* attribute_name();
-    ENUMERATE_WORKER_GLOBAL_SCOPE_EVENT_HANDLERS(__ENUMERATE)
-#undef __ENUMERATE
-
     GC::Ref<CSS::FontFaceSet> fonts();
 
     // Non-IDL public methods
@@ -131,12 +116,17 @@ public:
 
     Web::Page* page() { return m_page.ptr(); }
 
-    GC::Ref<PolicyContainer> policy_container() const;
+    NonnullRefPtr<PolicyContainer> policy_container() const;
 
     bool is_closing() const { return m_closing; }
 
-    void initialize_policy_container(GC::Ref<Fetch::Infrastructure::Response const> response, GC::Ref<EnvironmentSettingsObject> environment);
+    void terminate_a_worker();
+
+    void initialize_policy_container(GC::Ref<Fetch::Infrastructure::ResponseView const> response, GC::Ref<EnvironmentSettingsObject> environment);
+    [[nodiscard]] bool check_embedder_policy(EmbedderPolicy const& owner_policy) const;
     [[nodiscard]] ContentSecurityPolicy::Directives::Directive::Result run_csp_initialization() const;
+
+    URL::Origin site_for_cookies() const;
 
     auto& owner_set() { return m_owner_set; }
     auto const& owner_set() const { return m_owner_set; }
@@ -182,7 +172,7 @@ private:
 
     // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-policy-container
     // A WorkerGlobalScope object has an associated policy container (a policy container). It is initially a new policy container.
-    mutable GC::Ptr<PolicyContainer> m_policy_container;
+    mutable RefPtr<PolicyContainer> m_policy_container;
 
     // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-embedder-policy
     // A WorkerGlobalScope object has an associated embedder policy (an embedder policy).

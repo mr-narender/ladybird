@@ -6,23 +6,26 @@
 
 #include <AK/CharacterTypes.h>
 #include <AK/Hex.h>
-#include <AK/QuickSort.h>
 #include <AK/StringBuilder.h>
 #include <LibCore/CrashReportData.h>
-#include <LibCore/Directory.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
-#include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebView/BuildInformation.h>
 #include <LibWebView/CrashReport.h>
+#include <LibWebView/CrashReportStore.h>
 #include <LibWebView/ProcessManager.h>
+#include <LibWebView/SystemDescription.h>
 
-#if !defined(AK_OS_WINDOWS)
+#if defined(AK_OS_WINDOWS)
+#    include <AK/Random.h>
+#    include <LibCore/CrashHandler.h>
+#    include <signal.h>
+
+#    include <AK/Windows.h>
+#else
 #    include <fcntl.h>
 #    include <signal.h>
-#    include <sys/utsname.h>
 #    include <sys/wait.h>
-#    include <time.h>
 #    include <unistd.h>
 #endif
 
@@ -30,15 +33,158 @@ namespace WebView {
 
 using namespace Core::CrashReportData;
 
-ByteString CrashReport::directory()
+static DisableSandbox s_disable_sandbox { DisableSandbox::No };
+
+void CrashReport::set_sandbox_is_disabled(DisableSandbox disable_sandbox)
 {
-    return LexicalPath::join(Core::StandardPaths::user_data_directory(), "Ladybird"sv, "CrashReports"sv).string();
+    s_disable_sandbox = disable_sandbox;
 }
 
-#if !defined(AK_OS_WINDOWS)
+// A record keeps a description of the build that wrote it after its last frame, where the crash handler never writes,
+// as its length followed by its text.
+static constexpr u64 build_description_offset = sizeof(ReportHeader) + maximum_frames * sizeof(ReportFrame);
+static constexpr size_t maximum_build_description_length = 16 * KiB;
+
+#if defined(AK_OS_WINDOWS)
 
 ErrorOr<NonnullOwnPtr<CrashReport>> CrashReport::create(ProcessType process_type)
 {
+    static constexpr auto characters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"sv;
+    auto directory = Core::StandardPaths::tempfile_directory();
+    for (size_t attempt = 0; attempt < 100; ++attempt) {
+        StringBuilder builder;
+        builder.appendff("{}/ladybird-crash-", directory);
+        for (size_t i = 0; i < 6; ++i)
+            builder.append(characters[get_random_uniform(characters.length())]);
+        auto path = TRY(to_wide_string(builder.string_view()));
+        auto* handle = CreateFileW(path.data(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) {
+            if (GetLastError() == ERROR_FILE_EXISTS)
+                continue;
+            return Error::from_windows_error();
+        }
+        auto file = TRY(Core::File::adopt_handle(Core::Handle::adopt(handle), Core::File::OpenMode::ReadWrite));
+        return make<CrashReport>(move(file), process_type);
+    }
+    return Error::from_errno(EEXIST);
+}
+
+static StringView exception_name(u32 code)
+{
+    switch (code) {
+    case static_cast<u32>(EXCEPTION_ACCESS_VIOLATION):
+        return "EXCEPTION_ACCESS_VIOLATION"sv;
+    case static_cast<u32>(EXCEPTION_ARRAY_BOUNDS_EXCEEDED):
+        return "EXCEPTION_ARRAY_BOUNDS_EXCEEDED"sv;
+    case static_cast<u32>(EXCEPTION_BREAKPOINT):
+        return "EXCEPTION_BREAKPOINT"sv;
+    case static_cast<u32>(EXCEPTION_DATATYPE_MISALIGNMENT):
+        return "EXCEPTION_DATATYPE_MISALIGNMENT"sv;
+    case static_cast<u32>(EXCEPTION_FLT_DENORMAL_OPERAND):
+        return "EXCEPTION_FLT_DENORMAL_OPERAND"sv;
+    case static_cast<u32>(EXCEPTION_FLT_DIVIDE_BY_ZERO):
+        return "EXCEPTION_FLT_DIVIDE_BY_ZERO"sv;
+    case static_cast<u32>(EXCEPTION_FLT_INEXACT_RESULT):
+        return "EXCEPTION_FLT_INEXACT_RESULT"sv;
+    case static_cast<u32>(EXCEPTION_FLT_INVALID_OPERATION):
+        return "EXCEPTION_FLT_INVALID_OPERATION"sv;
+    case static_cast<u32>(EXCEPTION_FLT_OVERFLOW):
+        return "EXCEPTION_FLT_OVERFLOW"sv;
+    case static_cast<u32>(EXCEPTION_FLT_STACK_CHECK):
+        return "EXCEPTION_FLT_STACK_CHECK"sv;
+    case static_cast<u32>(EXCEPTION_FLT_UNDERFLOW):
+        return "EXCEPTION_FLT_UNDERFLOW"sv;
+    case static_cast<u32>(EXCEPTION_ILLEGAL_INSTRUCTION):
+        return "EXCEPTION_ILLEGAL_INSTRUCTION"sv;
+    case static_cast<u32>(EXCEPTION_IN_PAGE_ERROR):
+        return "EXCEPTION_IN_PAGE_ERROR"sv;
+    case static_cast<u32>(EXCEPTION_INT_DIVIDE_BY_ZERO):
+        return "EXCEPTION_INT_DIVIDE_BY_ZERO"sv;
+    case static_cast<u32>(EXCEPTION_INT_OVERFLOW):
+        return "EXCEPTION_INT_OVERFLOW"sv;
+    case static_cast<u32>(EXCEPTION_INVALID_DISPOSITION):
+        return "EXCEPTION_INVALID_DISPOSITION"sv;
+    case static_cast<u32>(EXCEPTION_INVALID_HANDLE):
+        return "EXCEPTION_INVALID_HANDLE"sv;
+    case static_cast<u32>(EXCEPTION_NONCONTINUABLE_EXCEPTION):
+        return "EXCEPTION_NONCONTINUABLE_EXCEPTION"sv;
+    case static_cast<u32>(EXCEPTION_PRIV_INSTRUCTION):
+        return "EXCEPTION_PRIV_INSTRUCTION"sv;
+    case static_cast<u32>(EXCEPTION_SINGLE_STEP):
+        return "EXCEPTION_SINGLE_STEP"sv;
+    case static_cast<u32>(EXCEPTION_STACK_OVERFLOW):
+        return "EXCEPTION_STACK_OVERFLOW"sv;
+    case static_cast<u32>(STATUS_FATAL_APP_EXIT):
+        return "STATUS_FATAL_APP_EXIT"sv;
+    case static_cast<u32>(STATUS_HEAP_CORRUPTION):
+        return "STATUS_HEAP_CORRUPTION"sv;
+    case static_cast<u32>(STATUS_STACK_BUFFER_OVERRUN):
+        return "STATUS_STACK_BUFFER_OVERRUN"sv;
+    default:
+        return "unknown"sv;
+    }
+}
+
+static bool is_crash(int exit_status)
+{
+    return exit_status != 0 && exit_status != 1 && static_cast<u32>(exit_status) != static_cast<u32>(STATUS_CONTROL_C_EXIT);
+}
+
+static void append_termination(StringBuilder& builder, int exit_status)
+{
+    auto code = static_cast<u32>(exit_status);
+    if (code >= 0x80000000)
+        builder.appendff("Termination exception: {}\nTermination exception code: {:#x}\n", exception_name(code), code);
+    else
+        builder.appendff("Exit code: {}\n", exit_status);
+}
+
+static void append_captured_reason(StringBuilder& builder, ReportHeader const& header)
+{
+    if (header.signal == SIGABRT) {
+        builder.appendff("Captured signal: SIGABRT\nCaptured signal number: {}\n", SIGABRT);
+        return;
+    }
+    if (!header.signal)
+        return;
+    auto code = static_cast<u32>(header.signal);
+    builder.appendff("Captured exception: {}\nCaptured exception code: {:#x}\n", exception_name(code), code);
+    if (code == static_cast<u32>(EXCEPTION_ACCESS_VIOLATION) || code == static_cast<u32>(EXCEPTION_IN_PAGE_ERROR)) {
+        auto operation = "unknown"sv;
+        if (header.code == 0)
+            operation = "read"sv;
+        else if (header.code == 1)
+            operation = "write"sv;
+        else if (header.code == 8)
+            operation = "execute"sv;
+        builder.appendff("Exception operation: {}\n", operation);
+    }
+}
+
+Optional<int> CrashReport::exit_status_of_recorded_crash(ReportHeader const& header)
+{
+    if (header.signal == SIGABRT)
+        return Core::CrashHandler::abort_exit_code;
+    if (header.signal)
+        return header.signal;
+    if (header.assertion.kind == 3)
+        return static_cast<int>(STATUS_STACK_BUFFER_OVERRUN);
+    return {};
+}
+
+#else
+
+ErrorOr<NonnullOwnPtr<CrashReport>> CrashReport::create(ProcessType process_type)
+{
+#    if defined(AK_OS_LINUX)
+    // NB: The record has room for the frames and a build description, so it never needs to change size. Like the
+    //     temporary file on other platforms, only its owner can read and write it.
+    auto fd = TRY(Core::System::anon_create(build_description_offset + sizeof(u32) + maximum_build_description_length, O_CLOEXEC, Core::System::AllowSealing::Yes));
+    auto file = TRY(Core::File::adopt_fd(fd, Core::File::OpenMode::ReadWrite));
+    TRY(Core::System::fchmod(fd, 0600));
+    TRY(Core::System::fcntl(fd, F_ADD_SEALS, static_cast<uintptr_t>(F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL)));
+#    else
     auto pattern = ByteString::formatted("{}/ladybird-crash-XXXXXX", Core::StandardPaths::tempfile_directory());
     auto pattern_buffer = TRY(ByteBuffer::create_zeroed(pattern.length() + 1));
     pattern.bytes().copy_to(pattern_buffer);
@@ -47,6 +193,7 @@ ErrorOr<NonnullOwnPtr<CrashReport>> CrashReport::create(ProcessType process_type
     auto file = TRY(Core::File::adopt_fd(fd, Core::File::OpenMode::ReadWrite));
     TRY(Core::System::unlink(StringView { pattern_buffer.bytes().trim(pattern.length()) }));
     TRY(Core::System::set_close_on_exec(fd, true));
+#    endif
     return make<CrashReport>(move(file), process_type);
 }
 
@@ -76,44 +223,130 @@ static StringView signal_name(int signal)
     }
 }
 
-ErrorOr<void> CrashReport::save(int wait_status, ByteString const& path)
+// A process that was interrupted, asked to stop or killed did not crash.
+static bool is_crash(int wait_status)
 {
-    if ((WIFEXITED(wait_status) && WEXITSTATUS(wait_status) == 0) || (WIFSIGNALED(wait_status) && (WTERMSIG(wait_status) == SIGTERM || WTERMSIG(wait_status) == SIGKILL)))
+    if (WIFEXITED(wait_status) && WEXITSTATUS(wait_status) == 0)
+        return false;
+    return !WIFSIGNALED(wait_status) || (WTERMSIG(wait_status) != SIGINT && WTERMSIG(wait_status) != SIGTERM && WTERMSIG(wait_status) != SIGKILL);
+}
+
+static void append_termination(StringBuilder& builder, int wait_status)
+{
+    if (WIFSIGNALED(wait_status))
+        builder.appendff("Termination signal: {}\nTermination signal number: {}\n", signal_name(WTERMSIG(wait_status)), WTERMSIG(wait_status));
+    else if (WIFEXITED(wait_status))
+        builder.appendff("Exit code: {}\n", WEXITSTATUS(wait_status));
+}
+
+static void append_captured_reason(StringBuilder& builder, ReportHeader const& header)
+{
+    if (header.signal)
+        builder.appendff("Captured signal: {}\nCaptured signal number: {}\nSignal code: {}\n", signal_name(header.signal), header.signal, header.code);
+}
+
+Optional<int> CrashReport::exit_status_of_recorded_crash(ReportHeader const& header)
+{
+    if (!header.signal)
         return {};
+    return header.signal;
+}
+
+#endif
+
+static void append_system_description(StringBuilder& builder)
+{
+    append_system_for_report(builder, describe_system_for_report());
+    if (s_disable_sandbox == DisableSandbox::Yes)
+        builder.append("Sandbox: off\n"sv);
+}
+
+ByteString CrashReport::describe_current_build(ProcessType process_type)
+{
+    StringBuilder builder;
+    append_build_information_for_process(builder, process_type);
+    append_system_description(builder);
+    return builder.to_byte_string();
+}
+
+static bool read_record(Core::File& file, void* data, size_t size, u64 offset)
+{
+    if (file.seek(static_cast<i64>(offset), SeekMode::SetPosition).is_error())
+        return false;
+    return !file.read_until_filled({ data, size }).is_error();
+}
+
+ErrorOr<void> CrashReport::record_build_description(StringView description)
+{
+    if (description.length() > maximum_build_description_length)
+        return Error::from_string_literal("The build description is too long to record");
+
+    u32 length = description.length();
+    TRY(m_file->seek(static_cast<i64>(build_description_offset), SeekMode::SetPosition));
+    TRY(m_file->write_until_depleted({ &length, sizeof(length) }));
+    TRY(m_file->write_until_depleted(description.bytes()));
+    return {};
+}
+
+// Only text the browser itself could have recorded is trusted, as the record is a file like any other.
+static Optional<ByteString> recorded_build_description(Core::File& file)
+{
+    u32 length = 0;
+    if (!read_record(file, &length, sizeof(length), build_description_offset)
+        || length == 0 || length > maximum_build_description_length)
+        return {};
+
+    auto buffer = ByteBuffer::create_uninitialized(length);
+    if (buffer.is_error() || !read_record(file, buffer.value().data(), length, build_description_offset + sizeof(length)))
+        return {};
+    for (auto byte : buffer.value().bytes()) {
+        if (byte != '\n' && !is_ascii_printable(byte))
+            return {};
+    }
+    return ByteString::copy(buffer.value());
+}
+
+// A recovered browser crash passes the time it actually crashed, which can be long before the
+// launch that formats and stores it.
+ErrorOr<void> CrashReport::save(int exit_status, ByteString const& path, Optional<UnixDateTime> crashed_at)
+{
+    if (!is_crash(exit_status))
+        return {};
+
+    auto crashed_time = crashed_at.value_or(UnixDateTime::now());
+    if (!CrashReportStore::is_reportable_crash_time(crashed_time))
+        crashed_time = UnixDateTime::now();
 
     StringBuilder builder;
     builder.appendff("Ladybird crash report, format 1\nProcess: {}\n", process_name_from_type(m_process_type));
-    builder.appendff("Version: {}\nPlatform: {}\nArchitecture: {}\n", BROWSER_VERSION, OS_STRING, CPU_STRING);
-    append_build_information_for_process(builder, m_process_type);
-    builder.appendff("Process uptime (seconds): {}\n", (MonotonicTime::now() - m_started_at).to_seconds());
-#    ifdef NDEBUG
-    builder.append("Build configuration: release\n"sv);
-#    else
-    builder.append("Build configuration: debug\n"sv);
-#    endif
-    utsname system {};
-    if (uname(&system) == 0) {
-        // Only the numeric release, never nodename or custom kernel build text.
-        auto release = StringView { system.release, strnlen(system.release, sizeof(system.release)) };
-        size_t length = 0;
-        while (length < release.length() && (is_ascii_digit(release[length]) || release[length] == '.'))
-            ++length;
-        builder.appendff("Kernel release: {}\n", release.substring_view(0, length));
+    if (auto time = crashed_time.to_string("%Y-%m-%dT%H:%M:%SZ"sv, UnixDateTime::LocalTime::No); !time.is_error())
+        builder.appendff("Crashed at: {}\n", time.value());
+    if (m_process_type == ProcessType::Browser) {
+        // A browser is formatted by a later launch, which may be another build than the one that crashed.
+        if (auto description = recorded_build_description(*m_file); description.has_value())
+            builder.append(*description);
+        else
+            builder.append("Build information: unavailable, the browser that crashed did not record it\n"sv);
+    } else {
+        append_build_information_for_process(builder, m_process_type);
+        builder.appendff("Process uptime (seconds): {}\n", (MonotonicTime::now() - m_started_at).to_seconds());
+        append_system_description(builder);
     }
-    if (WIFSIGNALED(wait_status))
-        builder.appendff("Termination signal: {} ({})\n", signal_name(WTERMSIG(wait_status)), WTERMSIG(wait_status));
-    else if (WIFEXITED(wait_status))
-        builder.appendff("Exit code: {}\n", WEXITSTATUS(wait_status));
+    // A process without features says so, which tells it apart from a report written before there were any.
+    if (m_platform_features_description.is_empty())
+        builder.append("Platform features: []\n"sv);
+    else
+        builder.append(m_platform_features_description);
+    append_termination(builder, exit_status);
 
     ReportHeader header;
-    auto has_header = pread(fd(), &header, sizeof(header), 0) == sizeof(header) && header.magic == report_magic;
+    auto has_header = read_record(*m_file, &header, sizeof(header), 0) && header.magic == report_magic;
     if (has_header) {
-        if (header.signal)
-            builder.appendff("Captured signal: {} ({})\nSignal code: {}\n", signal_name(header.signal), header.signal, header.code);
+        append_captured_reason(builder, header);
         auto const& assertion = header.assertion;
-        if ((assertion.kind == 1 || assertion.kind == 2 || assertion.kind == 3) && assertion.length <= assertion.message.size()) {
-            builder.append(assertion.kind == 1 ? "Verification failed: "sv : assertion.kind == 2 ? "Assertion failed: "sv
-                                                                                                 : "Rust panic: "sv);
+        if (assertion.kind >= 1 && assertion.kind <= 4 && assertion.length <= assertion.message.size()) {
+            static constexpr StringView prefixes[] = { "Verification failed: "sv, "Assertion failed: "sv, "Rust panic: "sv, "Sandbox violation: "sv };
+            builder.append(prefixes[assertion.kind - 1]);
             for (u32 i = 0; i < assertion.length; ++i) {
                 auto ch = assertion.message[i];
                 builder.append(is_ascii_printable(ch) ? ch : '?');
@@ -130,12 +363,14 @@ ErrorOr<void> CrashReport::save(int wait_status, ByteString const& path)
     if (has_header) {
         for (; frame_count < min(header.frame_count, maximum_frames); ++frame_count) {
             ReportFrame frame;
-            if (pread(fd(), &frame, sizeof(frame), sizeof(header) + frame_count * sizeof(frame)) != sizeof(frame))
+            if (!read_record(*m_file, &frame, sizeof(frame), sizeof(header) + frame_count * sizeof(frame)))
                 break;
             if (frame.binary.size > frame.binary.bytes.size() || frame.description_length > frame.description.size()) {
                 builder.appendff("#{} unavailable\n", frame_count);
                 continue;
             }
+            if (!frame.description_length && frame.binary.size)
+                symbolicate_frame(frame);
             if (frame.binary.size)
                 builder.appendff("#{} {} {:#x}", frame_count, encode_hex(frame.binary.bytes.span().trim(frame.binary.size)), frame.address);
             else
@@ -144,10 +379,6 @@ ErrorOr<void> CrashReport::save(int wait_status, ByteString const& path)
                 builder.append(' ');
                 for (u32 i = 0; i < frame.description_length; ++i)
                     builder.append(is_ascii_printable(frame.description[i]) ? frame.description[i] : '?');
-            } else if (frame.binary.size) {
-                auto symbol = symbolicate_frame(frame);
-                if (!symbol.is_empty())
-                    builder.appendff(" {}", symbol);
             }
             builder.append('\n');
         }
@@ -156,106 +387,18 @@ ErrorOr<void> CrashReport::save(int wait_status, ByteString const& path)
         builder.append("Unavailable: the process exited without a captured native stack.\n"sv);
     builder.append("\nStacks may be partial.\n"sv);
 
-    auto directory = TRY(Core::Directory::create(path, Core::Directory::CreateDirectories::Yes, 0700));
-    auto directory_status = TRY(directory.stat());
-    if (directory_status.st_uid != getuid())
-        return Error::from_string_literal("Crash report directory is not owned by the current user");
-    TRY(Core::System::fchmod(directory.fd(), 0700));
-    auto now = time(nullptr);
-    tm utc_time {};
-    if (!gmtime_r(&now, &utc_time))
-        return Error::from_errno(errno);
-    Array<char, 21> timestamp {};
-    if (strftime(timestamp.data(), timestamp.size(), "%Y-%m-%dT%H-%M-%SZ", &utc_time) == 0)
-        return Error::from_string_literal("Could not format crash report timestamp");
-    auto pattern = ByteString::formatted("{}/{}-{}-XXXXXX.txt", path, timestamp.data(), process_name_from_type(m_process_type));
-    auto pattern_buffer = TRY(ByteBuffer::create_zeroed(pattern.length() + 1));
-    pattern.bytes().copy_to(pattern_buffer);
-    auto report_fd = mkstemps(reinterpret_cast<char*>(pattern_buffer.data()), 4);
-    if (report_fd < 0)
-        return Error::from_errno(errno);
-    auto report = TRY(Core::File::adopt_fd(report_fd, Core::File::OpenMode::Write));
-    auto report_path = StringView { pattern_buffer.bytes().trim(pattern.length()) };
-    ArmedScopeGuard remove_incomplete_report = [&] { (void)Core::System::unlink(report_path); };
-    TRY(report->write_until_depleted(builder.string_view().bytes()));
-    if (fsync(report_fd) < 0)
-        return Error::from_errno(errno);
-    remove_incomplete_report.disarm();
-
-    // Bound disk use. Ignore unrelated files and symlinks in this directory.
-    struct SavedReport {
-        ByteString name;
-        timespec modified;
-    };
-    Vector<SavedReport> reports;
-    Core::DirIterator iterator(path, Core::DirIterator::SkipDots);
-    while (iterator.has_next()) {
-        auto name = iterator.next_path();
-        auto report_name = name.view();
-        constexpr auto timestamp_pattern = "####-##-##T##-##-##Z-"sv;
-        if (report_name.length() > timestamp_pattern.length()) {
-            bool has_timestamp = true;
-            for (size_t i = 0; i < timestamp_pattern.length(); ++i) {
-                if (timestamp_pattern[i] == '#' ? !is_ascii_digit(report_name[i]) : report_name[i] != timestamp_pattern[i]) {
-                    has_timestamp = false;
-                    break;
-                }
-            }
-            if (has_timestamp)
-                report_name = report_name.substring_view(timestamp_pattern.length());
-        }
-        auto known_process = false;
-        for (auto type : { ProcessType::WebContent, ProcessType::WebWorker, ProcessType::RequestServer, ProcessType::ImageDecoder, ProcessType::MediaServer, ProcessType::Compositor, ProcessType::WasmCompiler }) {
-            auto prefix = ByteString::formatted("{}-", process_name_from_type(type));
-            if (report_name.starts_with(prefix) && report_name.ends_with(".txt"sv) && report_name.length() == prefix.length() + 10)
-                known_process = true;
-        }
-        if (!known_process)
-            continue;
-        struct stat status {};
-        if (fstatat(directory.fd(), name.characters(), &status, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(status.st_mode) || status.st_uid != getuid())
-            continue;
-#    if defined(AK_OS_MACOS)
-        reports.append({ move(name), status.st_mtimespec });
-#    else
-        reports.append({ move(name), status.st_mtim });
-#    endif
-    }
-    quick_sort(reports, [](auto const& a, auto const& b) {
-        if (a.modified.tv_sec != b.modified.tv_sec)
-            return a.modified.tv_sec < b.modified.tv_sec;
-        return a.modified.tv_nsec < b.modified.tv_nsec;
-    });
-    for (size_t i = 0; i + 20 < reports.size(); ++i)
-        (void)unlinkat(directory.fd(), reports[i].name.characters(), 0);
+    m_saved_name = TRY(CrashReportStore { path }.store_report(m_process_type, builder.string_view(), crashed_time));
     return {};
 }
 
-#else
-
-ErrorOr<NonnullOwnPtr<CrashReport>> CrashReport::create(ProcessType)
+#if !defined(AK_OS_MACOS) && !defined(AK_OS_LINUX) && !defined(AK_OS_WINDOWS)
+void CrashReport::symbolicate_frame(ReportFrame&)
 {
-    return Error::from_string_literal("Crash reports are not supported on Windows yet");
-}
-
-ErrorOr<void> CrashReport::save(int, ByteString const&) { return {}; }
-
-#endif
-
-#if !defined(AK_OS_MACOS) && !defined(AK_OS_LINUX)
-ByteString CrashReport::symbolicate_frame(ReportFrame const&)
-{
-    return {};
 }
 
 bool CrashReport::is_supported()
 {
     return false;
-}
-
-ErrorOr<void> CrashReport::show_directory()
-{
-    return Error::from_string_literal("Crash reports are not supported on this platform yet");
 }
 
 #endif

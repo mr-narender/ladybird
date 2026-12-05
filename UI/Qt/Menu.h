@@ -6,37 +6,90 @@
 
 #pragma once
 
+#include <AK/Function.h>
 #include <AK/Platform.h>
-#include <LibWebView/Menu.h>
+#include <AK/kmalloc.h>
+#include <LibURL/URL.h>
+#include <LibWebView/HistoryStore.h>
+
+#include <QPointer>
+#include <QWidgetAction>
+
+#include <functional>
 
 class QAction;
+class QActionGroup;
 class QMenu;
+class QPoint;
+class QPushButton;
 class QWidget;
 
 namespace Ladybird {
 
 class WebContentView;
 
-enum class IncludeActionIcon : u8 {
-    No,
-    Yes,
-};
+QAction* create_action(QObject& parent, StringView text, Function<void()> = {});
+QAction* add_menu_action(QMenu&, StringView text, Function<void()> = {});
+QAction* add_checkable_menu_action(QMenu&, StringView text, Function<void(bool)>, QActionGroup* = nullptr);
+void set_shortcut_hint(QAction&, QAction const& shortcut_owner);
 
-enum class IncludeActionShortcut : u8 {
-    No,
-    Yes,
-};
-
-QMenu* create_application_menu(QWidget& parent, WebView::Menu&, IncludeActionShortcut = IncludeActionShortcut::Yes);
-void repopulate_application_menu(QMenu& menu, QWidget& parent, WebView::Menu& source, IncludeActionShortcut = IncludeActionShortcut::Yes);
+void add_history_navigation_actions(QMenu&, QAction& back, QAction& forward);
 void update_history_menu(QMenu& menu, WebContentView*);
+
+using HistoryMenuNavigator = std::function<void(URL::URL const&)>;
+// Puts `entries` in the History menu after Back and Forward, with `navigate` called for the one the user picks, unless
+// the menu already shows the same entries for the same `context`.
+void update_history_menu(QMenu& menu, QObject* context, Vector<WebView::HistoryEntry> const& entries, HistoryMenuNavigator navigate);
 void populate_session_history_traversal_menu(QMenu& menu, WebContentView&, int direction);
 
-QMenu* create_context_menu(QWidget& parent, WebContentView&, WebView::Menu&);
-QAction* create_application_action(QWidget& parent, WebView::Action&, IncludeActionIcon = IncludeActionIcon::Yes, IncludeActionShortcut = IncludeActionShortcut::Yes);
+#if defined(AK_OS_MACOS)
+// Makes the menu AppKit's Windows menu whenever the window is focused, so AppKit adds its window commands to it.
+void register_windows_menu(QMenu&, QWidget& window);
+#endif
+
+class MenuZoomRow final : public QWidgetAction {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    MenuZoomRow(QMenu&, QAction& zoom_out, QAction& reset_zoom, QAction& zoom_in, QAction& zoom_level);
+
+    void update_style();
+
+private:
+    QPushButton* m_zoom_out { nullptr };
+    QPushButton* m_zoom_in { nullptr };
+};
+
+// The property of a QAction whose button pulses while its work is in progress.
+static constexpr auto BUSY_ACTION_PROPERTY = "LadybirdBusyAction";
+
+// A toolbar action that follows the selected tab's command while keeping its own icon.
+class ActionBinding {
+    AK_MAKE_NONCOPYABLE(ActionBinding);
+
+public:
+    explicit ActionBinding(QWidget& parent);
+    ~ActionBinding();
+
+    QAction& action() const { return *m_action; }
+    void bind(QAction*);
+
+private:
+    void update();
+
+    QAction* m_action { nullptr };
+    QPointer<QAction> m_source;
+    QMetaObject::Connection m_changed_connection;
+    QMetaObject::Connection m_destroyed_connection;
+};
 
 #if defined(AK_OS_MACOS)
 void enable_menu_icons(QMenu&);
 #endif
+
+void execute_context_menu(QMenu&, QPoint const& global_position);
+void delete_menu_later(QMenu&);
+QMenu& replace_context_menu(QPointer<QMenu>& shown_menu, QMenu&);
+void execute_context_menu_later(QPointer<QMenu>& shown_menu, QMenu&, QPoint const& global_position);
 
 }

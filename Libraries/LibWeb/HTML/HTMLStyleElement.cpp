@@ -12,10 +12,8 @@
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(HTMLStyleElement);
-
-HTMLStyleElement::HTMLStyleElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : HTMLElement(document, move(qualified_name))
+HTMLStyleElement::HTMLStyleElement(DOM::RustMadePrefix prefix)
+    : HTMLElement(prefix)
 {
 }
 
@@ -62,6 +60,13 @@ void HTMLStyleElement::attribute_changed(Utf16FlyString const& name, Optional<Ut
 {
     Base::attribute_changed(name, old_value, value, namespace_);
     style_element_attribute_changed(name, value);
+}
+
+// https://html.spec.whatwg.org/multipage/semantics.html#the-style-element
+bool HTMLStyleElement::is_implicitly_potentially_render_blocking() const
+{
+    // A style element is implicitly potentially render-blocking if the element was created by its node document's parser.
+    return style_element_was_created_by_parser();
 }
 
 // https://html.spec.whatwg.org/multipage/semantics.html#contributes-a-script-blocking-style-sheet

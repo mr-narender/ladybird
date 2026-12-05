@@ -11,13 +11,13 @@
 #include <AK/NonnullOwnPtr.h>
 #include <AK/OwnPtr.h>
 #include <AK/Time.h>
-#include <LibMedia/Audio/SampleSpecification.h>
-#include <LibMedia/AudioDecoder.h>
+#include <LibAudio/SampleSpecification.h>
 #include <LibMedia/AudioDiscardIntervals.h>
-#include <LibMedia/CodecID.h>
-#include <LibMedia/CodecParameters.h>
-#include <LibMedia/DecoderCapabilities.h>
 #include <LibMedia/Export.h>
+#include <LibMediaCodecs/AudioDecoder.h>
+#include <LibMediaCodecs/CodecID.h>
+#include <LibMediaCodecs/CodecParameters.h>
+#include <LibMediaCodecs/DecoderCapabilities.h>
 
 namespace Media::AudioToolbox {
 
@@ -35,6 +35,7 @@ public:
     virtual DecoderErrorOr<void> write_next_block(AudioBlock&) override;
 
     virtual void flush() override;
+    virtual String name() const override { return "AudioToolbox"_string; }
 
 private:
     struct Converter;

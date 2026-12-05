@@ -8,27 +8,24 @@
 
 #pragma once
 
-#include <AK/FlyString.h>
 #include <AK/Forward.h>
+#include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
 #include <LibGC/Ptr.h>
 #include <LibGC/RootVector.h>
 #include <LibJS/Forward.h>
 #include <LibJS/Runtime/AbstractOperations.h>
 #include <LibJS/Runtime/FunctionObject.h>
+#include <LibJS/Runtime/PrimitiveString.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/WebIDL/Buffers.h>
 
 namespace Web::WebIDL {
 
-bool is_buffer_source_type(JS::Value);
-GC::Ptr<JS::ArrayBuffer> underlying_buffer_source(JS::Object& buffer_source);
 WEB_API ErrorOr<ByteBuffer> get_buffer_source_copy(JS::Object const& buffer_source);
 WEB_API ErrorOr<ByteBuffer> get_buffer_source_copy(BufferSource const&);
 WEB_API ErrorOr<ByteBuffer> get_buffer_source_copy(ArrayBufferView const&);
-
-JS::Completion call_user_object_operation(CallbackType& callback, Utf16FlyString const& operation_name, Optional<JS::Value> this_argument, ReadonlySpan<JS::Value> args);
 
 WEB_API JS::ThrowCompletionOr<Utf16String> to_utf16_string(JS::VM&, JS::Value);
 JS::ThrowCompletionOr<Utf16String> to_utf16_usv_string(JS::VM&, JS::Value);
@@ -38,23 +35,24 @@ template<typename T>
 GC::Ref<JS::PrimitiveString> primitive_string_from_string(JS::VM& vm, T&& value)
 {
     using ValueType = RemoveCVReference<T>;
-    if constexpr (IsSame<ValueType, String> || IsSame<ValueType, StringView> || IsSame<ValueType, FlyString> || IsSame<ValueType, ByteString>)
+    if constexpr (IsSame<ValueType, String> || IsSame<ValueType, StringView> || IsSame<ValueType, ByteString>)
         return JS::PrimitiveString::create(vm, Utf16String::from_utf8(value));
     else
         return JS::PrimitiveString::create(vm, forward<T>(value));
 }
 
-enum class ExceptionBehavior {
-    NotSpecified,
-    Report,
-    Rethrow,
-};
-WEB_API JS::Completion invoke_callback(CallbackType& callback, Optional<JS::Value> this_argument, ExceptionBehavior exception_behavior, ReadonlySpan<JS::Value> args);
-WEB_API JS::Completion invoke_callback(CallbackType& callback, Optional<JS::Value> this_argument, ReadonlySpan<JS::Value> args);
-
-WEB_API GC::Ref<Promise> invoke_promise_callback(CallbackType& callback, Optional<JS::Value> this_argument, ReadonlySpan<JS::Value> args);
-
-JS::Completion construct(CallbackType& callable, ReadonlySpan<JS::Value> args);
+// NB: The Rust bindings invoke callback functions, in Libraries/LibWeb/Bindings/Rust/src/bindings/callback.rs. An
+//     empty this value invokes a callback function without a callback this value.
+extern "C" {
+// Invokes the callback function, whose return type is a promise type, with the arguments, and with callback this value
+// set to the this value unless it is empty. Returns the promise that it returns, or one rejected with what it throws.
+Promise* web_webidl_invoke_promise_callback(JS::VM&, CallbackType&, JS::Value this_value, JS::Value const* arguments, size_t count);
+// Invokes the callback function with the arguments and "report", and with callback this value set to the this value
+// unless it is empty.
+void web_webidl_invoke_callback_and_report(JS::VM&, CallbackType&, JS::Value this_value, JS::Value const* arguments, size_t count);
+// Invokes the callback function with the arguments, and reports what it throws to the console of the realm.
+void web_webidl_invoke_callback_and_report_exception_in_realm(JS::VM&, CallbackType&, JS::Value const* arguments, size_t count, JS::Realm&);
+}
 
 // https://webidl.spec.whatwg.org/#abstract-opdef-integerpart
 double integer_part(double n);

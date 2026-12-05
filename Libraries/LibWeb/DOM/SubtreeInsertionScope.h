@@ -10,6 +10,7 @@
 #include <AK/Optional.h>
 #include <AK/Vector.h>
 #include <LibGC/Ptr.h>
+#include <LibGC/RootVector.h>
 #include <LibWeb/Forward.h>
 
 namespace Web::DOM {
@@ -23,15 +24,14 @@ public:
     ~SubtreeInsertionScope();
 
     Node& parent() const { return m_parent; }
-    GC::Ptr<HTML::HTMLFormElement> nearest_inclusive_form_ancestor_of_parent();
     ReadonlySpan<GC::Ref<Element>> inclusive_fieldset_ancestors_of_parent();
 
 private:
     GC::Ref<Node> m_parent;
     GC::Ref<Document> m_document;
     SubtreeInsertionScope* m_enclosing_scope { nullptr };
-    Optional<GC::Ptr<HTML::HTMLFormElement>> m_nearest_inclusive_form_ancestor_of_parent;
-    Optional<Vector<GC::Ref<Element>>> m_inclusive_fieldset_ancestors_of_parent;
+    Optional<GC::RootVector<GC::Ref<Element>>> m_inclusive_fieldset_ancestors_of_parent;
+    bool m_has_collected_inclusive_fieldset_ancestors_of_parent { false };
 };
 
 }

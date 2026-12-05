@@ -8,14 +8,13 @@
  */
 
 #include <AK/LEB128.h>
-#include <LibCrypto/BigInt/UnsignedBigInteger.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
 #include <LibWebCommon/HTML/SerializationRecords.h>
 
 namespace Web::HTML {
 
-SameProcessSerializationSideTable::~SameProcessSerializationSideTable() = default;
+SameAgentSerializationSideTable::~SameAgentSerializationSideTable() = default;
 
 void append_storage_format_prologue(ByteBuffer& data)
 {
@@ -65,26 +64,6 @@ IPC::MessageBuffer TransferDataEncoder::take_buffer() const
     return move(m_buffer);
 }
 
-void TransferDataEncoder::append(IPCSerializationRecord&& record)
-{
-    VERIFY(!m_buffer_has_been_taken);
-    MUST(m_buffer.append_data(record.data.data(), record.data.size()));
-}
-
-void TransferDataEncoder::encode_unsigned_big_integer(::Crypto::UnsignedBigInteger const& value)
-{
-    auto buffer = MUST(ByteBuffer::create_zeroed(value.byte_length()));
-    auto written = value.export_data(buffer.bytes());
-    VERIFY(written.size() == buffer.size());
-    MUST(m_encoder.encode(buffer));
-}
-
-void TransferDataEncoder::extend(Vector<TransferDataEncoder> data_holders)
-{
-    for (auto& data_holder : data_holders)
-        MUST(m_buffer.extend(data_holder.take_buffer()));
-}
-
 }
 
 namespace IPC {
@@ -122,7 +101,7 @@ ErrorOr<Web::HTML::TransferDataEncoder> decode(Decoder& decoder)
 template<>
 ErrorOr<void> encode(Encoder& encoder, Web::HTML::IPCSerializationRecord const& record)
 {
-    // record.same_process_side_table is deliberately not encoded: it is a same-process aliasing side
+    // record.same_agent_side_table is deliberately not encoded: it is a same-agent aliasing side
     // table, so a record that crosses a process boundary arrives with an empty side table by
     // construction and deserializes SharedArrayBuffers from the self-contained byte copy in
     // record.data instead.
@@ -157,6 +136,7 @@ ErrorOr<void> encode(Encoder& encoder, Web::HTML::SerializedTransferRecord const
     TRY(encoder.encode(record.serialized));
     TRY(encoder.encode(record.transfer_data_holders));
     TRY(encoder.encode(record.shared_buffers));
+    TRY(encoder.encode(record.shared_store_lifeline));
     return {};
 }
 
@@ -166,8 +146,27 @@ ErrorOr<Web::HTML::SerializedTransferRecord> decode(Decoder& decoder)
     auto serialized = TRY(decoder.decode<Web::HTML::IPCSerializationRecord>());
     auto transfer_data_holders = TRY(decoder.decode<Vector<Web::HTML::TransferDataEncoder>>());
     auto shared_buffers = TRY(decoder.decode<Vector<Core::AnonymousBuffer>>());
+    auto shared_store_lifeline = TRY(decoder.decode<Web::HTML::SharedStoreLifeline>());
 
-    return Web::HTML::SerializedTransferRecord { move(serialized), move(transfer_data_holders), move(shared_buffers) };
+    return Web::HTML::SerializedTransferRecord { move(serialized), move(transfer_data_holders), move(shared_buffers), move(shared_store_lifeline) };
+}
+
+template<>
+ErrorOr<void> encode(Encoder& encoder, Web::HTML::SharedStoreLifeline const& lifeline)
+{
+    // NB: A record may go out more than once, so what goes out is a duplicate.
+    TRY(encoder.encode(lifeline.handle.is_valid()));
+    if (lifeline.handle.is_valid())
+        TRY(encoder.encode(File::adopt_handle(TRY(lifeline.handle.duplicate()))));
+    return {};
+}
+
+template<>
+ErrorOr<Web::HTML::SharedStoreLifeline> decode(Decoder& decoder)
+{
+    if (!TRY(decoder.decode<bool>()))
+        return Web::HTML::SharedStoreLifeline {};
+    return Web::HTML::SharedStoreLifeline { TRY(decoder.decode<File>()).take_handle() };
 }
 
 }

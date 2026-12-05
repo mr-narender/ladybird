@@ -15,12 +15,9 @@ namespace Web::SVG {
 class SVGMaskElement final : public SVGGraphicsElement {
 
     WEB_WRAPPABLE(SVGMaskElement, SVGGraphicsElement);
-    GC_DECLARE_ALLOCATOR(SVGMaskElement);
 
 public:
     virtual ~SVGMaskElement() override;
-
-    virtual bool is_svg_mask_element() const final { return true; }
 
     virtual Optional<ViewBox> active_view_box() const override
     {
@@ -33,10 +30,6 @@ public:
 
     virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
 
-    virtual Layout::Node* create_layout_node(CSS::LayoutStyle) override;
-
-    CSSPixelRect resolve_masking_area(CSSPixelRect const& target_object_bounding_box, Gfx::FloatSize const& viewport_size, Gfx::AffineTransform const& user_space_to_css_pixels) const;
-
     MaskContentUnits mask_content_units() const;
     MaskUnits mask_units() const;
     NumberPercentage mask_x() const;
@@ -44,8 +37,23 @@ public:
     NumberPercentage mask_width() const;
     NumberPercentage mask_height() const;
 
+    GC::Ref<SVGAnimatedEnumeration> mask_units_for_bindings();
+    GC::Ref<SVGAnimatedEnumeration> mask_content_units_for_bindings();
+
+    // https://drafts.fxtf.org/css-masking/#dom-svgmaskelement-x
+    REFLECT_ANIMATED_LENGTH_ATTRIBUTE(x, Horizontal, SVGLengthValue::percentage(-10));
+
+    // https://drafts.fxtf.org/css-masking/#dom-svgmaskelement-y
+    REFLECT_ANIMATED_LENGTH_ATTRIBUTE(y, Vertical, SVGLengthValue::percentage(-10));
+
+    // https://drafts.fxtf.org/css-masking/#dom-svgmaskelement-width
+    REFLECT_ANIMATED_LENGTH_ATTRIBUTE(width, Horizontal, SVGLengthValue::percentage(120));
+
+    // https://drafts.fxtf.org/css-masking/#dom-svgmaskelement-height
+    REFLECT_ANIMATED_LENGTH_ATTRIBUTE(height, Vertical, SVGLengthValue::percentage(120));
+
 private:
-    SVGMaskElement(DOM::Document&, DOM::QualifiedName);
+    explicit SVGMaskElement(DOM::RustMadePrefix);
 
     Optional<MaskContentUnits> m_mask_content_units = {};
     Optional<MaskUnits> m_mask_units = {};
@@ -54,12 +62,5 @@ private:
     Optional<NumberPercentage> m_width = {};
     Optional<NumberPercentage> m_height = {};
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<SVG::SVGMaskElement>() const { return is_svg_mask_element(); }
 
 }

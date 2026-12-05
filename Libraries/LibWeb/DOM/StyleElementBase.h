@@ -34,10 +34,6 @@ public:
 
     CSS::StyleSheetState* sheet();
     CSS::StyleSheetState const* sheet() const;
-    CSS::CSSStyleSheet* cssom_sheet() const;
-
-    bool disabled();
-    void set_disabled(bool disabled);
 
     enum class AnyFailed : u8 {
         No,
@@ -58,6 +54,7 @@ public:
 
 protected:
     bool style_element_contributes_a_script_blocking_style_sheet() const;
+    bool style_element_was_created_by_parser() const;
 
 private:
     void evaluate_associated_style_sheet_media_queries();

@@ -1,0 +1,12 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The members and the serialization steps of the interfaces of Web IDL, whose objects LibWeb keeps in C++.
+
+pub(crate) mod buffers;
+pub(crate) mod dom_exception;
+pub(crate) mod promise;
+pub(crate) mod quota_exceeded_error;
