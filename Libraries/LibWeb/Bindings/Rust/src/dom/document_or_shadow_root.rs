@@ -10,14 +10,16 @@
 use core::ffi::c_void;
 
 use ak::Utf16String;
-use libjs_rust::api::RawNativeFunctionResult;
 use libjs_rust::api::{MarkedVec, Value};
+use libweb_rust::dom::bindings::HookException;
 
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::dom_node::{DomNode, wrapped_cpp_object};
+use crate::bindings::dom_node::{DomNode, hook_exception, wrapped_cpp_object};
 use crate::bindings::interface::{Ref, cell_from_abi};
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::css::style_sheet_list::StyleSheetList;
+use crate::html::custom_element_registry::CustomElementRegistry;
+use crate::html::custom_state_set::CustomStateSet;
 
 /// The elements of a node that web_dom_node_element() reads.
 #[derive(Clone, Copy)]
@@ -36,6 +38,9 @@ pub(crate) enum NodeObject {
     CustomElementRegistry = 0,
     StyleSheets = 1,
     Children = 2,
+    ChildNodes = 3,
+    Labels = 4,
+    CustomStateSet = 5,
 }
 
 /// The collections of the elements of a node that web_dom_node_collection() makes.
@@ -67,18 +72,20 @@ unsafe extern "C" {
         append: unsafe extern "C" fn(*mut c_void, *mut c_void),
     );
     fn web_dom_node_adopted_style_sheets(node: *mut c_void) -> Value;
-    fn web_dom_node_set_adopted_style_sheets(node: *mut c_void, value: Value) -> RawNativeFunctionResult;
+    fn web_dom_node_set_adopted_style_sheets(exception: *mut HookException, node: *mut c_void, value: Value) -> bool;
     fn web_dom_parent_node_move_before(
+        exception: *mut HookException,
         parent: *mut c_void,
         node: *mut c_void,
         child: *mut c_void,
-    ) -> RawNativeFunctionResult;
+    ) -> bool;
     fn web_dom_parent_node_query_selector(
+        exception: *mut HookException,
         node: *mut c_void,
         selectors: usize,
         all: bool,
         result: *mut *mut c_void,
-    ) -> RawNativeFunctionResult;
+    ) -> bool;
 }
 
 fn node_element(this: &DomNode, which: NodeElement) -> WebIdlResult<Option<DomNode>> {
@@ -119,8 +126,14 @@ pub(crate) fn node_collection(
 }
 
 /// https://dom.spec.whatwg.org/#dom-documentorshadowroot-customelementregistry
-pub(crate) fn custom_element_registry(this: &DomNode, cx: &mut CallContext) -> WebIdlResult<Option<CppInterface>> {
-    Ok(node_object(this, cx, NodeObject::CustomElementRegistry))
+pub(crate) fn custom_element_registry(
+    this: &DomNode,
+    _: &mut CallContext,
+) -> WebIdlResult<Option<Ref<CustomElementRegistry>>> {
+    // SAFETY: The node is a live document, shadow root or element.
+    let registry = unsafe { web_dom_node_object(this.as_ptr(), NodeObject::CustomElementRegistry) };
+    // SAFETY: LibWeb returns the cell of a live CustomElementRegistry, or null.
+    Ok((!registry.is_null()).then(|| unsafe { cell_from_abi(registry) }))
 }
 
 /// https://drafts.csswg.org/cssom/#dom-documentorshadowroot-stylesheets
@@ -131,6 +144,15 @@ pub(crate) fn style_sheets(this: &DomNode, _: &mut CallContext) -> WebIdlResult<
     Ok(unsafe { cell_from_abi(style_sheets) })
 }
 
+/// The states set of the element, which LibWeb makes on first use.
+/// https://html.spec.whatwg.org/multipage/custom-elements.html#states-set
+pub(crate) fn states_set(this: &DomNode) -> Ref<CustomStateSet> {
+    // SAFETY: The node is a live element, which keeps its states set.
+    let states_set = unsafe { web_dom_node_object(this.as_ptr(), NodeObject::CustomStateSet) };
+    // SAFETY: LibWeb returns the cell of a live CustomStateSet.
+    unsafe { cell_from_abi(states_set) }
+}
+
 /// https://drafts.csswg.org/cssom/#dom-documentorshadowroot-adoptedstylesheets
 pub(crate) fn adopted_style_sheets(this: &DomNode, _: &mut CallContext) -> WebIdlResult<Value> {
     // SAFETY: The node is a live document or shadow root.
@@ -138,9 +160,13 @@ pub(crate) fn adopted_style_sheets(this: &DomNode, _: &mut CallContext) -> WebId
 }
 
 /// https://drafts.csswg.org/cssom/#dom-documentorshadowroot-adoptedstylesheets
-pub(crate) fn set_adopted_style_sheets(this: &DomNode, _: &mut CallContext, value: Value) -> WebIdlResult<()> {
-    // SAFETY: The node is a live document or shadow root, and the value is live for the call.
-    unsafe { web_dom_node_set_adopted_style_sheets(this.as_ptr(), value) }.into_completion()?;
+pub(crate) fn set_adopted_style_sheets(this: &DomNode, cx: &mut CallContext, value: Value) -> WebIdlResult<()> {
+    let mut exception = HookException::new();
+    // SAFETY: The slot holds no exception, the node is a live document or shadow root, and the value is live for the
+    //         call.
+    if !unsafe { web_dom_node_set_adopted_style_sheets(&raw mut exception, this.as_ptr(), value) } {
+        return Err(hook_exception(cx.vm(), &mut exception));
+    }
     Ok(())
 }
 
@@ -167,37 +193,57 @@ pub(crate) fn children(this: &DomNode, cx: &mut CallContext) -> WebIdlResult<Cpp
 /// https://dom.spec.whatwg.org/#dom-parentnode-movebefore
 pub(crate) fn move_before(
     this: &DomNode,
-    _: &mut CallContext,
+    cx: &mut CallContext,
     node: DomNode,
     child: Option<DomNode>,
 ) -> WebIdlResult<()> {
-    // SAFETY: The nodes are live, and this is a parent node.
-    unsafe {
+    let mut exception = HookException::new();
+    // SAFETY: The slot holds no exception, the nodes are live, and this is a parent node.
+    let completed = unsafe {
         web_dom_parent_node_move_before(
+            &raw mut exception,
             this.as_ptr(),
             node.as_ptr(),
             child.map_or(core::ptr::null_mut(), |child| child.as_ptr()),
         )
+    };
+    if !completed {
+        return Err(hook_exception(cx.vm(), &mut exception));
     }
-    .into_completion()?;
     Ok(())
 }
 
-fn query_selector_result(this: &DomNode, selectors: &Utf16String, all: bool) -> WebIdlResult<*mut c_void> {
+fn query_selector_result(
+    this: &DomNode,
+    cx: &CallContext,
+    selectors: &Utf16String,
+    all: bool,
+) -> WebIdlResult<*mut c_void> {
+    let mut exception = HookException::new();
     let mut result = core::ptr::null_mut();
-    // SAFETY: The node is a live parent node, and the selectors are lent for the call.
-    unsafe { web_dom_parent_node_query_selector(this.as_ptr(), selectors.raw_identity(), all, &raw mut result) }
-        .into_completion()?;
+    // SAFETY: The slot holds no exception, the node is a live parent node, and the selectors are lent for the call.
+    let completed = unsafe {
+        web_dom_parent_node_query_selector(
+            &raw mut exception,
+            this.as_ptr(),
+            selectors.raw_identity(),
+            all,
+            &raw mut result,
+        )
+    };
+    if !completed {
+        return Err(hook_exception(cx.vm(), &mut exception));
+    }
     Ok(result)
 }
 
 /// https://dom.spec.whatwg.org/#dom-parentnode-queryselector
 pub(crate) fn query_selector(
     this: &DomNode,
-    _: &mut CallContext,
+    cx: &mut CallContext,
     selectors: Utf16String,
 ) -> WebIdlResult<Option<DomNode>> {
-    let element = query_selector_result(this, &selectors, false)?;
+    let element = query_selector_result(this, cx, &selectors, false)?;
     // SAFETY: LibWeb returns null or a live element.
     Ok(unsafe { DomNode::from_ptr(element) })
 }
@@ -208,7 +254,7 @@ pub(crate) fn query_selector_all(
     cx: &mut CallContext,
     selectors: Utf16String,
 ) -> WebIdlResult<CppInterface> {
-    let node_list = query_selector_result(this, &selectors, true)?;
+    let node_list = query_selector_result(this, cx, &selectors, true)?;
     // SAFETY: LibWeb returns a live NodeList where the call completed normally.
     Ok(unsafe { wrapped_cpp_object(cx, node_list) }.expect("querySelectorAll() returns a NodeList"))
 }

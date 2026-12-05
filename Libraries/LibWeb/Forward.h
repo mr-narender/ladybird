@@ -760,8 +760,6 @@ class Timer;
 class TimeRanges;
 class UserActivation;
 class UserScrollGestureHold;
-class ValidityState;
-class VideoPlaybackQuality;
 class VideoTrack;
 class VideoTrackList;
 class VisibilityStateEntry;
@@ -1118,6 +1116,7 @@ class PeriodicWave;
 
 namespace Web::WebGL {
 
+struct ContextAttributes;
 class WebGL2RenderingContext;
 class WebGLRenderingContext;
 class WebGLRenderingContextBase;

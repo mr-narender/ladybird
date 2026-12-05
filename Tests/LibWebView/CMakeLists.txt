@@ -46,6 +46,7 @@ if (BUILD_TESTING AND NOT WIN32)
     ladybird_python_test(test-webdriver-element-send-keys-files.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-error-keep-alive.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-force-dark.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-network-error-pages.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-permissions-settings.py ARGS $<TARGET_FILE:WebDriver>)
     if (PDFJS_FOUND)
         ladybird_python_test(test-webdriver-pdf-viewer-ignores-the-csp-of-its-pdf.py ARGS $<TARGET_FILE:WebDriver>)
@@ -183,6 +184,7 @@ if (NOT WIN32)
         TestCrashReportSubmission.cpp
         TestFavicon.cpp
         TestFileDownloader.cpp
+        TestFindInPageResults.cpp
         TestFocusWithoutSystemFocus.cpp
         TestFormValidationMessage.cpp
         TestFreshTabNavigatesRemoteFrame.cpp
@@ -195,6 +197,7 @@ if (NOT WIN32)
         TestNavigationDownloads.cpp
         TestNavigationFetch.cpp
         TestNavigationRequestServerClients.cpp
+        TestNavigationStop.cpp
         TestPictureInPictureUserActivation.cpp
         TestPictureInPictureWindowControls.cpp
         TestPictureInPictureWindowLifetime.cpp
@@ -210,6 +213,7 @@ if (NOT WIN32)
         TestShadowTreeTooltipsAndLinks.cpp
         TestSharedWorkerHost.cpp
         TestSpareWebContentProcess.cpp
+        TestTabOpenFailure.cpp
         TestTitleElementChanges.cpp
         TestUserActivation.cpp
         TestViewSource.cpp

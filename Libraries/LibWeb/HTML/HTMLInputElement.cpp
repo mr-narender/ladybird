@@ -24,7 +24,6 @@
 #include <LibJS/Runtime/RegExpObject.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/RustInterface.h>
-#include <LibWeb/Bindings/RustSerialization.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/ElementBoxKind.h>
@@ -626,6 +625,23 @@ void HTMLInputElement::did_pick_color(Optional<Color> picked_color, ColorPickerU
     }
 }
 
+void HTMLInputElement::did_dismiss_color_picker(Optional<Utf16String> value_before_picker)
+{
+    set_is_open(false);
+
+    if (type_state() != TypeAttributeState::Color || !value_before_picker.has_value())
+        return;
+
+    // The alpha or colorspace attribute can have changed since the picker opened.
+    auto restored_value = value_sanitization_algorithm(*value_before_picker);
+    if (restored_value == value())
+        return;
+
+    m_text_control_core.value = move(restored_value);
+    update_color_well_element();
+    user_interaction_did_change_input_value();
+}
+
 void HTMLInputElement::did_select_files(Span<SelectedFile> selected_files, MultipleHandling multiple_handling)
 {
     set_is_open(false);
@@ -656,8 +672,7 @@ void HTMLInputElement::did_select_files(Span<SelectedFile> selected_files, Multi
         if (mime_type == "application/octet-stream"sv || mime_type.starts_with("extra/"sv))
             mime_type = {};
 
-        // FIXME: Fill in other fields (e.g. last_modified).
-        auto file = FileAPI::File::create(contents, file_name, Utf16String::from_ascii_without_validation(mime_type.bytes()));
+        auto file = FileAPI::File::create(contents, file_name, Utf16String::from_ascii_without_validation(mime_type.bytes()), selected_file.last_modified());
         files->add_file(file);
     }
 
@@ -2707,21 +2722,16 @@ enum class InputElementDimension : u8 {
     Width,
 };
 
-enum class InputElementString : u8 {
-    Autocomplete,
-    Type,
-};
-
 extern "C" {
 bool web_html_input_element_boolean(HTMLInputElement*, InputElementBoolean);
 void web_html_input_element_set_boolean(HTMLInputElement*, InputElementBoolean, bool value);
 u32 web_html_input_element_dimension(HTMLInputElement*, InputElementDimension);
 void web_html_input_element_set_dimension(HTMLInputElement*, InputElementDimension, u32 value);
-FlatPtr web_html_input_element_string(HTMLInputElement*, InputElementString);
-void web_html_input_element_set_string(HTMLInputElement*, InputElementString, FlatPtr value);
+FlatPtr web_html_input_element_type(HTMLInputElement*);
+void web_html_input_element_set_type(HTMLInputElement*, FlatPtr value);
 Bindings::RustInterfaceCell* web_html_input_element_files(HTMLInputElement*);
 void web_html_input_element_set_files(HTMLInputElement*, Bindings::RustInterfaceCell* files);
-JSCompletion web_html_input_element_show_picker(HTMLInputElement*);
+bool web_html_input_element_show_picker(DOM::RustFFI::HookException*, HTMLInputElement*);
 }
 
 bool web_html_input_element_boolean(HTMLInputElement* element, InputElementBoolean which)
@@ -2772,29 +2782,15 @@ void web_html_input_element_set_dimension(HTMLInputElement* element, InputElemen
     VERIFY_NOT_REACHED();
 }
 
-FlatPtr web_html_input_element_string(HTMLInputElement* element, InputElementString which)
+FlatPtr web_html_input_element_type(HTMLInputElement* element)
 {
-    switch (which) {
-    case InputElementString::Autocomplete:
-        return element->autocomplete().into_raw();
-    case InputElementString::Type:
-        return element->type().into_raw();
-    }
-    VERIFY_NOT_REACHED();
+    return element->type().into_raw();
 }
 
-void web_html_input_element_set_string(HTMLInputElement* element, InputElementString which, FlatPtr value)
+void web_html_input_element_set_type(HTMLInputElement* element, FlatPtr value)
 {
     auto string = Utf16String::from_raw(value);
-    switch (which) {
-    case InputElementString::Autocomplete:
-        element->set_autocomplete(string);
-        return;
-    case InputElementString::Type:
-        element->set_type(string);
-        return;
-    }
-    VERIFY_NOT_REACHED();
+    element->set_type(string);
 }
 
 Bindings::RustInterfaceCell* web_html_input_element_files(HTMLInputElement* element)
@@ -2807,13 +2803,10 @@ void web_html_input_element_set_files(HTMLInputElement* element, Bindings::RustI
     element->set_files(static_cast<FileAPI::FileList*>(files));
 }
 
-JSCompletion web_html_input_element_show_picker(HTMLInputElement* element)
+bool web_html_input_element_show_picker(DOM::RustFFI::HookException* exception, HTMLInputElement* element)
 {
-    auto& vm = JS::VM::the();
     auto result = element->show_picker();
-    if (result.is_exception())
-        return Bindings::completion_to_abi(*vm.current_realm(), result.release_error());
-    return Bindings::completion_to_abi(*vm.current_realm(), JS::js_undefined());
+    return DOM::completed_normally(*exception, result);
 }
 
 }

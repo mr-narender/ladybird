@@ -20,15 +20,12 @@ use libjs_rust::api::{
 
 use crate::bindings::interface::{with_temporary_execution_context, with_temporary_execution_context_and_callbacks};
 use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::html::microtask_queue::queue_a_microtask_to_call;
 
 /// A Promise<T> value, https://webidl.spec.whatwg.org/#idl-promise
 pub(crate) type WebIdlPromise = Gc<PromiseCapability>;
 
 unsafe extern "C" {
-    /// Queues a microtask that calls the function, a native function with no arguments, while an execution context of
-    /// the realm is on the stack, as HTML::queue_a_microtask() queues one without a document.
-    fn web_bindings_queue_a_microtask(realm: *mut c_void, function: *mut c_void);
-
     fn web_bindings_deferred_invoke(cell: *mut c_void, steps: unsafe extern "C" fn(*mut c_void, *mut c_void));
 
     /// Calls the steps with the VM and the cell in parallel: later, outside of any task, while an execution context of
@@ -77,6 +74,7 @@ pub(crate) enum TaskSource {
     Networking = 3,
     PostedMessage = 6,
     TimerTask = 8,
+    JavaScriptEngine = 9,
     Geolocation = 10,
     NavigationAndTraversal = 12,
     FileReading = 13,
@@ -606,8 +604,7 @@ pub(crate) fn queue_a_microtask<C: Trace + Copy + 'static>(vm: &Vm, realm: Gc<Re
         None,
         None,
     );
-    // SAFETY: The realm and the function are live.
-    unsafe { web_bindings_queue_a_microtask(realm.as_ptr().cast(), function.as_ptr().cast()) };
+    queue_a_microtask_to_call(vm, realm, function.upcast::<Object>());
 }
 
 /// Steps with what they capture, which run once, later, from a task or in parallel. They run as C++ code would, with

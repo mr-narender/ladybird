@@ -62,10 +62,11 @@ ALLOWED_REALM_MENTIONS = {
     ),
     "CookieStore": (2, 3, "the C++ facade creates the Rust CookieStore in a given realm"),
     "DOM": (
-        11,
+        10,
         31,
         "The AbortSignal and AbortController facades and node helpers use callback/materialization realms; "
         "the C++ glue of the Rust CustomEvent creates it in a given realm; "
+        "the constructor exports for the Rust bindings of Document and Event create them in the realm of the call; "
         "the exports for the Rust bindings of Document and Event return a WindowProxy or wrap event targets in the "
         "realm of the this value",
     ),
@@ -78,14 +79,14 @@ ALLOWED_REALM_MENTIONS = {
         "each in its stream's realm; Body.textStream() creates its empty stream or streaming decoder in the receiver's "
         "realm; the Rust XMLHttpRequest extracts bodies and aborts fetch controllers in its relevant realm",
     ),
-    "FileAPI": (2, 9, "Blob glue still creates streams and buffers in selected realms"),
+    "FileAPI": (2, 5, "Blob glue still creates streams and buffers in selected realms"),
     "HTML": (
-        70,
-        178,
-        "HTML algorithms still contain structured serialization, including canvas, navigation transfer/reconstruction, worker/worklet, and event realm use, and cross-origin Window/Location property functions are created in the current realm; window postMessage glue supplies principal realms and routes remote messages; "
+        65,
+        159,
+        "HTML algorithms still contain structured serialization, including canvas, navigation transfer/reconstruction, worker/worklet, and event realm use; window postMessage glue supplies principal realms and routes remote messages; "
         "the C++ glue of the Rust structured serialization creates platform objects and SharedArrayBuffers in a given realm; "
         "the C++ glue of the Rust Storage and of the Rust events creates them in a given realm; "
-        "and the exports for the Rust bindings of the global scopes and of Location wrap objects in the realm of the call",
+        "and the exports for the Rust bindings of the global scopes wrap objects in the realm of the call",
     ),
     "IndexedDB": (
         4,
@@ -104,16 +105,17 @@ ALLOWED_REALM_MENTIONS = {
         8,
         "policy creation reports CSP violations in the caller's realm, and the Rust factory is created for its global's realm",
     ),
+    "UIEvents": (1, 2, "the constructor export for the Rust bindings of UIEvent creates it in the realm of the call"),
     "WebAssembly": (
         2,
-        8,
+        7,
         "the C++ glue of the Rust WebAssembly JS API creates errors and module records in a given realm, and reads "
         "the agent cluster of one",
     ),
     "WebAudio": (
         4,
-        17,
-        "the Worklet, event loop, and media services still wrap C++ values or report exceptions in the caller's realm; "
+        15,
+        "the Worklet, event loop, and media services still wrap C++ values in the caller's realm; "
         "the port passes that realm explicitly across the Rust boundary",
     ),
     "WebDriver": (2, 7, "WebDriver execute/JSON conversion still materializes JS values for automation"),

@@ -743,11 +743,14 @@ void Element::download_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTM
         url = url_with_suffix.release_value();
     }
 
+    // 6. Let referrerPolicy be subject's hyperlink referrer policy.
+    auto referrer_policy = hyperlink_referrer_policy();
+
     // NB: The download attribute is read once here, before any script can run, so the proposed filename used when
     //     getting the suggested filename reflects its value at the time the download was initiated.
     auto download_attribute = attribute(HTML::AttributeNames::download);
 
-    // 6. If userInvolvement is not "browser UI":
+    // 7. If userInvolvement is not "browser UI":
     if (user_involvement != HTML::UserNavigationInvolvement::BrowserUI) {
         // 1. Assert: subject has a download attribute.
         VERIFY(download_attribute.has_value());
@@ -783,24 +786,21 @@ void Element::download_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTM
         return filename.utf16_view().to_utf8_but_should_be_ported_to_utf16().to_byte_string();
     });
 
-    // 7. Run these steps in parallel:
+    // 8. Run these steps in parallel:
     //    1. Optionally, the user agent may abort these steps, if it believes doing so would safeguard the user
     //       from a potentially hostile download.
     //    2. Let request be a new request whose URL is urlString, client is entry settings object, initiator is
-    //       "download", destination is the empty string, and whose synchronous flag and use-URL-credentials flag
-    //       are set.
+    //       "download", destination is the empty string, referrer policy is referrerPolicy, and whose synchronous
+    //       flag and use-URL-credentials flag are set.
     // AD-HOC: The entry settings object may be empty when a hyperlink is activated by the user, so the node
     //         document's relevant settings object is used as the request client instead.
     auto request = Fetch::Infrastructure::Request::create();
     request->set_url(url);
     request->set_client(document().relevant_settings_object().address());
     request->set_initiator(Fetch::Infrastructure::Request::Initiator::Download);
+    request->set_referrer_policy(referrer_policy);
     request->set_use_url_credentials(true);
     // NB: The synchronous flag is not set; the response is instead processed asynchronously on the main thread.
-
-    // AD-HOC: The request's referrer policy is subject's hyperlink referrer policy, as when following the hyperlink.
-    //         See https://github.com/whatwg/html/issues/5623
-    request->set_referrer_policy(hyperlink_referrer_policy());
 
     //    3. Let response be the result of fetching request.
     //    4. Handle as a download response with subject's node navigable and null.
@@ -2213,6 +2213,17 @@ bool Element::serializes_as_void() const
         && (is_void_element() || local_name().is_one_of(HTML::TagNames::basefont, HTML::TagNames::bgsound, HTML::TagNames::frame, HTML::TagNames::keygen));
 }
 
+static void translate_client_rects(CSSPixelRect& rect, CSSPixelPoint delta)
+{
+    rect.translate_by(delta);
+}
+
+static void translate_client_rects(Vector<CSSPixelRect>& rects, CSSPixelPoint delta)
+{
+    for (auto& rect : rects)
+        rect.translate_by(delta);
+}
+
 template<typename QueryResult>
 static QueryResult query_client_rects_after_layout_update(Element const& element, auto&& query)
 {
@@ -2222,7 +2233,15 @@ static QueryResult query_client_rects_after_layout_update(Element const& element
 
     // NOTE: Ensure that layout is up-to-date before looking at metrics.
     Layout::ForcedReadScope read { document };
-    const_cast<Document&>(document).update_layout_if_needed_for_node(element, UpdateLayoutReason::ElementGetClientRects);
+    // NB: No box but the viewport transforms or scrolls a box whose committed rect holds, so its rects need no visual
+    //     context.
+    CSSPixelPoint viewport_scroll_offset_to_take_off;
+    if (auto const* layout_node = const_cast<Document&>(document).box_whose_committed_rect_answers_read(element, read, viewport_scroll_offset_to_take_off)) {
+        auto result = query(*layout_node, Layout::RustFFI::FfiViewportMapping {});
+        if (!viewport_scroll_offset_to_take_off.is_zero())
+            translate_client_rects(result, -viewport_scroll_offset_to_take_off);
+        return result;
+    }
 
     // 1. If the element on which it was invoked does not have an associated layout box return an empty DOMRectList
     //    object and stop this algorithm.
@@ -2341,10 +2360,11 @@ int Element::client_width() const
 
     // NOTE: Ensure that layout is up-to-date before looking at metrics.
     Layout::ForcedReadScope read { document() };
-    const_cast<Document&>(document()).update_layout_if_needed_for_node(*this, UpdateLayoutReason::ElementClientWidth);
+    auto const* layout_node = const_cast<Document&>(document()).box_whose_committed_size_answers_read(*this, UpdateLayoutReason::ElementClientWidth, read);
+    if (!layout_node)
+        layout_node = this->layout_node(read);
 
     // 1. If the element has no associated CSS layout box or if the CSS layout box is inline, return zero.
-    auto const* layout_node = this->layout_node(read);
     if (!layout_node || layout_node->is_fragmented_inline() || !Painting::has_committed_box(*layout_node))
         return 0;
 
@@ -2369,10 +2389,11 @@ int Element::client_height() const
 
     // NOTE: Ensure that layout is up-to-date before looking at metrics.
     Layout::ForcedReadScope read { document() };
-    const_cast<Document&>(document()).update_layout_if_needed_for_node(*this, UpdateLayoutReason::ElementClientHeight);
+    auto const* layout_node = const_cast<Document&>(document()).box_whose_committed_size_answers_read(*this, UpdateLayoutReason::ElementClientHeight, read);
+    if (!layout_node)
+        layout_node = this->layout_node(read);
 
     // 1. If the element has no associated CSS layout box or if the CSS layout box is inline, return zero.
-    auto const* layout_node = this->layout_node(read);
     if (!layout_node || layout_node->is_fragmented_inline() || !Painting::has_committed_box(*layout_node))
         return 0;
 
@@ -4216,21 +4237,16 @@ void Element::enqueue_a_custom_element_callback_reaction(Utf16FlyString const& c
     VERIFY(definition);
 
     // 2. Let callback be the value of the entry in definition's lifecycle callbacks with key callbackName.
-    GC::Ptr<Web::WebIDL::CallbackType> callback;
-    if (auto callback_iterator = definition->lifecycle_callbacks().find(callback_name); callback_iterator != definition->lifecycle_callbacks().end())
-        callback = callback_iterator->value;
+    auto lifecycle_callback = HTML::CustomElementDefinition::lifecycle_callback_with_name(callback_name);
+    auto callback = definition->lifecycle_callback(lifecycle_callback);
 
     // 3. If callbackName is "connectedMoveCallback" and callback is null:
-    if (callback_name == HTML::CustomElementReactionNames::connectedMoveCallback && !callback) {
+    if (lifecycle_callback == HTML::CustomElementDefinition::LifecycleCallback::ConnectedMoveCallback && !callback) {
         // 1. Let disconnectedCallback be the value of the entry in definition's lifecycle callbacks with key "disconnectedCallback".
-        GC::Ptr<WebIDL::CallbackType> disconnected_callback;
-        if (auto it = definition->lifecycle_callbacks().find(HTML::CustomElementReactionNames::disconnectedCallback); it != definition->lifecycle_callbacks().end())
-            disconnected_callback = it->value;
+        auto disconnected_callback = definition->lifecycle_callback(HTML::CustomElementDefinition::LifecycleCallback::DisconnectedCallback);
 
         // 2. Let connectedCallback be the value of the entry in definition's lifecycle callbacks with key "connectedCallback".
-        GC::Ptr<WebIDL::CallbackType> connected_callback;
-        if (auto it = definition->lifecycle_callbacks().find(HTML::CustomElementReactionNames::connectedCallback); it != definition->lifecycle_callbacks().end())
-            connected_callback = it->value;
+        auto connected_callback = definition->lifecycle_callback(HTML::CustomElementDefinition::LifecycleCallback::ConnectedCallback);
 
         // 3. If connectedCallback and disconnectedCallback are null, then return.
         if (!connected_callback && !disconnected_callback)
@@ -4250,13 +4266,13 @@ void Element::enqueue_a_custom_element_callback_reaction(Utf16FlyString const& c
         return;
 
     // 5. If callbackName is "attributeChangedCallback":
-    if (callback_name == HTML::CustomElementReactionNames::attributeChangedCallback) {
+    if (lifecycle_callback == HTML::CustomElementDefinition::LifecycleCallback::AttributeChangedCallback) {
         // 1. Let attributeName be the first element of args.
         VERIFY(arguments.has<CustomElementAttributeChangedCallbackReactionArguments>());
         auto const& attribute_name = arguments.get<CustomElementAttributeChangedCallbackReactionArguments>().attribute_name;
 
         // 2. If definition's observed attributes does not contain attributeName, then return.
-        if (!definition->observed_attributes().contains_slow(attribute_name))
+        if (!definition->observes_attribute(attribute_name))
             return;
     }
 
@@ -5353,7 +5369,7 @@ void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16
         // NB: libweb_rust has already parsed the classes, and staged those that joined or left with the style engine,
         //     see Rust/src/dom/attributes.rs.
         if (auto* rare_data = element_rare_data(); rare_data && rare_data->class_list)
-            rare_data->class_list->associated_attribute_changed(value);
+            rare_data->class_list->associated_attribute_changed();
 
         if (style_node_id().value() == 0 && is_connected())
             CSS::record_waiting_element_classes_changed(*this);
@@ -5449,7 +5465,7 @@ void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16
             }
         }
         if (auto* rare_data = element_rare_data(); rare_data && rare_data->part_list)
-            rare_data->part_list->associated_attribute_changed(value);
+            rare_data->part_list->associated_attribute_changed();
         CSS::record_element_parts_changed(*this);
     } else if (local_name == HTML::AttributeNames::exportparts) {
         CSS::Invalidation::invalidate_style_after_exportparts_attribute_change(*this);
@@ -6018,12 +6034,6 @@ GC::Ref<CSS::StylePropertyMapReadOnly> Element::computed_style_map()
 
     // 2. Return this’s [[computedStyleMapCache]] internal slot.
     return *computed_style_map_cache;
-}
-
-WebIDL::ExceptionOr<void> Element::request_pointer_lock(PointerLockOptions const&)
-{
-    dbgln("FIXME: request_pointer_lock()");
-    return WebIDL::NotSupportedError::create("request_pointer_lock() is not implemented"_utf16);
 }
 
 // The element to inherit style from.

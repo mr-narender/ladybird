@@ -38,6 +38,7 @@ use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::dom::abort_controller::AbortController;
 use crate::dom::document::CppDocument;
 use crate::dom::event::EventInit;
+use crate::html::exception_reporting::extract_error_information;
 use crate::html::navigate_event::{InterceptionState, NavigateEvent, NavigateEventFields, dom_exception};
 use crate::html::navigation_activation::NavigationActivation;
 use crate::html::navigation_current_entry_change_event::NavigationCurrentEntryChangeEvent;
@@ -101,7 +102,6 @@ unsafe extern "C" {
         document: *mut c_void,
         element: *mut c_void,
     ) -> bool;
-    fn web_html_navigation_fire_navigateerror(realm: *mut c_void, navigation: *mut c_void, reason: u64);
     fn web_html_navigation_report_navigation_api_state_update(document: *mut c_void, entry: *mut c_void);
     fn web_html_navigation_inform_the_navigation_api_about_aborting_navigation(document: *mut c_void);
 }
@@ -1171,8 +1171,8 @@ impl Navigation {
                 unsafe { web_html_navigation_revoke_history_operation(self.window.as_ptr(), namespace_id, local_id) };
             }
 
-            // 5. If navigation's ongoing API method tracker is non-null, then reject the finished promise for apiMethodTracker
-            //    with reason.
+            // 5. Let apiMethodTracker be navigation's ongoing API method tracker.
+            // 6. If apiMethodTracker is non-null, then reject the finished promise for apiMethodTracker with reason.
             // AD-HOC: This runs before signaling abort, since an abort handler can start a new navigation. Its inner navigate
             //         event firing algorithm asserts that no API method tracker is ongoing, and leaving this one in place would
             //         reject the new navigation's tracker instead.
@@ -1184,29 +1184,24 @@ impl Navigation {
             event.abort_controller().signal().signal_abort(vm, Some(reason), realm);
 
             // 4. Let errorInfo be the result of extracting error information from reason.
-            // 6. Fire an event named navigateerror at navigation using ErrorEvent, with additional attributes initialized
+            // 7. Fire an event named navigateerror at navigation using ErrorEvent, with additional attributes initialized
             //    according to errorInfo.
-            // SAFETY: The realm and the Navigation's event target are live.
-            unsafe {
-                web_html_navigation_fire_navigateerror(
-                    realm.as_ptr().cast(),
-                    self.event_target.as_ptr(),
-                    reason.to_raw(),
-                );
-            }
+            let error_info = extract_error_information(vm, reason);
+            let event = error_info.create_error_event(vm, realm, "navigateerror", false);
+            self.event_target.dispatch_event(event.event());
 
-            // 7. If navigation's transition is null, then return.
+            // 8. If navigation's transition is null, then return.
             let Some(transition) = self.transition.get() else {
                 return;
             };
 
-            // 8. Reject navigation's transition's committed promise with reason.
+            // 9. Reject navigation's transition's committed promise with reason.
             reject_promise(vm, transition.committed_promise(), reason);
 
-            // 9. Reject navigation's transition's finished promise with reason.
+            // 10. Reject navigation's transition's finished promise with reason.
             reject_promise(vm, transition.finished_promise(), reason);
 
-            // 10. Set navigation's transition to null.
+            // 11. Set navigation's transition to null.
             self.transition.set(None);
         });
     }
@@ -1319,7 +1314,7 @@ impl Navigation {
         let promises_list = MarkedVec::new(vm);
         let mut index = 0;
         while let Some(handler) = event.navigation_handler(index) {
-            promises_list.push(handler.invoke(None, &[]));
+            promises_list.push(handler.invoke(vm, None, &[]));
             index += 1;
         }
 
@@ -1544,15 +1539,17 @@ impl Navigation {
         //     of the document's latest entry, was done by the user agent. Otherwise, initialize it to false.
         let has_ua_visual_transition = false;
 
-        // 16. Initialize event's sourceElement to sourceElement.
-        // AD-HOC: Do not expose an element from a cross-origin initiator to this document. All engines implement self.
-        //         See https://github.com/whatwg/html/pull/13090
+        // 16. If sourceElement is non-null and sourceElement's node document's origin and document's origin are not
+        //     same origin-domain, then set sourceElement to null.
         let source_element = source_element.filter(|element| {
             // SAFETY: The Document and the Element are live.
             unsafe {
                 web_html_navigation_is_same_origin_domain_with_element_document(document.as_ptr(), element.as_ptr())
             }
         });
+
+        // 17. Initialize event's sourceElement to sourceElement.
+        // NB: This happens when the event is created below.
 
         // 18. Initialize event's signal to event's abort controller's signal.
         let signal = abort_controller.signal();
@@ -1693,7 +1690,7 @@ impl Navigation {
                 let precommit_promises_list = MarkedVec::new(vm);
                 let mut index = 0;
                 while let Some(handler) = event.navigation_precommit_handler(index) {
-                    precommit_promises_list.push(handler.invoke(None, &[precommit_controller_value]));
+                    precommit_promises_list.push(handler.invoke(vm, None, &[precommit_controller_value]));
                     index += 1;
                 }
 

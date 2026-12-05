@@ -65,8 +65,8 @@
 #include <LibWebView/ImageDecoderManager.h>
 #include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/IndexedDBStore.h>
+#include <LibWebView/NoOpCaptureAuthorizer.h>
 #include <LibWebView/NoOpDefaultBrowser.h>
-#include <LibWebView/NoOpMicrophoneAuthorizer.h>
 #include <LibWebView/NoOpNotificationBackend.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/PermissionManager.h>
@@ -129,6 +129,7 @@ static constexpr size_t maximum_combined_content_blocker_list_size = 256 * MiB;
 Application* Application::s_the = nullptr;
 
 static constexpr double default_display_refresh_rate = 60.0;
+static constexpr i32 browsing_database_busy_timeout_ms = 250;
 
 static double sanitized_display_refresh_rate(double refresh_rate)
 {
@@ -1569,13 +1570,13 @@ void Application::update_compositor_high_dynamic_range_surfaces()
     m_compositor_client->async_set_window_server_may_show_high_dynamic_range(!disabled);
 }
 
-void Application::update_compositor_display_metadata(Web::CompositorContextId context_id, Optional<u64> display_id, double refresh_rate)
+void Application::update_compositor_display_metadata(Web::CompositorContextId context_id, Optional<u64> display_id, double refresh_rate, Optional<float> high_dynamic_range_headroom)
 {
     if (!can_send_compositor_process_ipc(m_compositor_client))
         return;
     VERIFY(m_compositor_client);
 
-    m_compositor_client->async_set_display_metadata(context_id, display_id, sanitized_display_refresh_rate(refresh_rate));
+    m_compositor_client->async_set_display_metadata(context_id, display_id, sanitized_display_refresh_rate(refresh_rate), high_dynamic_range_headroom);
 }
 
 void Application::update_compositor_context_visibility(Web::CompositorContextId context_id, Web::HTML::VisibilityState visibility_state)
@@ -1945,6 +1946,7 @@ ErrorOr<void> Application::launch_services()
     if (m_browser_options.disable_sql_database == DisableSQLDatabase::No) {
         auto database_path = profile().paths().data;
         auto database = TRY(Database::Database::create(database_path, "Ladybird"sv));
+        TRY(database->set_busy_timeout(browsing_database_busy_timeout_ms));
 
         // The browsing database is shared by several stores, so the decision to fall back is
         // made for the file as a whole: if any store's schema is too new, none of them may
@@ -2657,7 +2659,7 @@ ErrorOr<int> Application::execute()
             view = TRY(TerminalWebView::create(move(theme), m_browser_options.device_pixel_ratio));
         else
 #endif
-            view = HeadlessWebView::create(move(theme), { m_browser_options.window_width, m_browser_options.window_height });
+            view = TRY(HeadlessWebView::try_create(move(theme), { m_browser_options.window_width, m_browser_options.window_height }));
 
         if (!m_browser_options.webdriver_browser_endpoint.has_value()) {
             if (m_browser_options.urls.size() != 1)
@@ -2691,9 +2693,9 @@ Core::EventLoop& Application::create_platform_event_loop()
     return Core::EventLoop::initialize_for_current_thread();
 }
 
-NonnullOwnPtr<MicrophoneAuthorizer> Application::create_microphone_authorizer()
+NonnullOwnPtr<CaptureAuthorizer> Application::create_capture_authorizer()
 {
-    return make<NoOpMicrophoneAuthorizer>();
+    return make<NoOpCaptureAuthorizer>();
 }
 
 NonnullOwnPtr<DefaultBrowser> Application::create_default_browser()
@@ -3323,7 +3325,10 @@ Web::CSS::PreferredColorScheme Application::interface_color_scheme() const
 
 void Application::update_website_color_scheme()
 {
-    auto color_scheme = preferred_color_scheme_for(m_settings->appearance().website_color_scheme);
+    auto const& appearance = m_settings->appearance();
+    auto color_scheme = preferred_color_scheme_for(appearance.website_color_scheme);
+    if (color_scheme == Web::CSS::PreferredColorScheme::Auto)
+        color_scheme = preferred_color_scheme_for(appearance.interface_theme);
     if (color_scheme == m_color_scheme)
         return;
     m_color_scheme = color_scheme;
@@ -3447,11 +3452,11 @@ void Application::set_translator(OwnPtr<Translator> translator)
     };
 }
 
-MicrophoneAuthorizer& Application::microphone_authorizer()
+CaptureAuthorizer& Application::capture_authorizer()
 {
-    if (!m_microphone_authorizer)
-        m_microphone_authorizer = create_microphone_authorizer();
-    return *m_microphone_authorizer;
+    if (!m_capture_authorizer)
+        m_capture_authorizer = create_capture_authorizer();
+    return *m_capture_authorizer;
 }
 
 DefaultBrowser& Application::default_browser()

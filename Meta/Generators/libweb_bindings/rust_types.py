@@ -91,6 +91,7 @@ SHARED_UNNAMED_UNIONS = {
     "DOMStringOrDOMStringSequence": "crate::bindings::conversions",
     "NodeOrDOMString": "crate::bindings::dom_node",
     "TrustedHTMLOrDOMString": "crate::trusted_types::trusted_html",
+    "TrustedScriptOrDOMString": "crate::trusted_types::trusted_script",
     "TrustedScriptURLOrUSVString": "crate::trusted_types::trusted_script_url",
 }
 
@@ -228,6 +229,39 @@ def rust_member_definition_entry_point(interface: Interface, member) -> str:
     return f"web_rust_{title_case_to_snake_case(interface.name)}_define_{title_case_to_snake_case(name)}"
 
 
+def cpp_constructors(interface: Optional[Interface]) -> List:
+    """The constructors of an interface implemented in C++ whose Rust bindings convert the arguments and call the C++
+    steps through the export of the interface, see rust_cpp_steps.cpp_steps_export(). An [HTMLConstructor] takes no
+    arguments, and its C++ bindings run its steps."""
+    if interface is None or is_implemented_in_rust(interface) or interface.is_namespace:
+        return []
+    if interface.is_callback_interface:
+        return []
+    return [
+        constructor
+        for constructor in interface.constructors
+        if "HTMLConstructor" not in constructor.extended_attributes
+    ]
+
+
+def is_constructor_implemented_in_rust(constructor) -> bool:
+    """Whether the constructor of an interface implemented in C++ is [ImplementedIn=Rust]: its steps are Rust code that
+    creates the C++ object, whose wrapper the Rust bindings then create, see write_rust_cpp_constructors()."""
+    return constructor.extended_attributes.get("ImplementedIn") == "Rust"
+
+
+def has_rust_bindings_module(interface: Optional[Interface]) -> bool:
+    """Whether the Rust bindings have a module for an interface implemented in C++: for its [ImplementedIn=Rust] and
+    [RustBindings] members, or its constructor, see cpp_constructors()."""
+    return rust_implemented_members(interface) is not None or bool(cpp_constructors(interface))
+
+
+def rust_cpp_constructor_entry_point(interface: Interface) -> str:
+    """The entry point of the Rust bindings that constructs an object of an interface implemented in C++, which the
+    construct() of the C++ bindings of the interface object calls."""
+    return f"web_rust_{title_case_to_snake_case(interface.name)}_construct"
+
+
 def rust_static_operation_definition_entry_point(interface: Interface, operation) -> str:
     """The entry point of the Rust bindings that defines a [RustBindings] static operation of an interface implemented
     in C++ on its interface object."""
@@ -339,6 +373,24 @@ def cpp_ancestor(interface: Interface, context: GenerationContext) -> Optional[I
     while ancestor is not None and is_implemented_in_rust(ancestor):
         ancestor = context.interfaces.get(ancestor.parent_name)
     return ancestor
+
+
+# The interfaces implemented in C++, other than those of nodes, ranges and event targets, whose Rust bindings hold the
+# nodes they receive and return as DomNode handles, see dom_node_handles(): the maps and collections of nodes, and the
+# internals of an element.
+NODE_HANDLE_INTERFACES = {"ElementInternals", "HTMLCollection", "NamedNodeMap"}
+
+
+def holds_dom_node_handles(interface: Interface, context: GenerationContext) -> bool:
+    """Whether the Rust bindings of the members of an interface implemented in C++ hold the nodes they receive and
+    return as DomNode handles, and its ranges as DomRange handles, see dom_node_handles()."""
+    return (
+        node_class_name(interface, context) is not None
+        or range_interface_name(interface, context) is not None
+        or interface.name == "EventTarget"
+        or global_scope_event_target_flag(interface) is not None
+        or interface.name in NODE_HANDLE_INTERFACES
+    )
 
 
 def wrapper_host_class_checks_this(interface: Interface, context: GenerationContext) -> bool:
@@ -455,13 +507,20 @@ def rust_interface(idl_type: IDLType, context: GenerationContext) -> Optional[In
     return interface if is_implemented_in_rust(interface) else None
 
 
+# NB: The modules of the IDL files whose names title_case_to_snake_case() cannot split into their words.
+RUST_MODULE_NAMES = {
+    "HTMLIFrameElement": "html_iframe_element",
+}
+
+
 def rust_module_path(idl_path: Path) -> str:
     """The Rust module of the hand-written definitions of an IDL file, which follows from its path:
     Encoding/TextEncoder.idl names crate::encoding::text_encoder."""
     parts = idl_path.parts
     namespace = parts[parts.index("LibWeb") + 1]
     module = "webidl" if namespace == "WebIDL" else title_case_to_snake_case(namespace)
-    return f"crate::{module}::{title_case_to_snake_case(idl_path.stem)}"
+    stem = RUST_MODULE_NAMES.get(idl_path.stem, title_case_to_snake_case(idl_path.stem))
+    return f"crate::{module}::{stem}"
 
 
 def cpp_interface(idl_type: IDLType, context: GenerationContext) -> Optional[Interface]:
@@ -699,10 +758,15 @@ def is_named_union(idl_type: IDLType, context: GenerationContext) -> bool:
     )
 
 
-def rust_union_variant(member_type: IDLType) -> str:
+def rust_union_variant(member_type: IDLType, context: Optional[GenerationContext] = None) -> str:
     """The variant of a member of a union in the enum of the union, which has the type name of the member, such as
     DOMString or UnrestrictedDouble. A union has at most one sequence type and one record type, whose variants are
-    Sequence and Record."""
+    Sequence and Record. Given the context, a member union that the bindings runtime has a type for has the name of
+    that type, BufferSource, as the conversion of the union names it."""
+    if context is not None:
+        runtime_type = runtime_union_type(member_type, context)
+        if runtime_type is not None:
+            return runtime_type
     if isinstance(member_type, IDLParameterizedType) and member_type.name == "sequence":
         return "Sequence"
     if isinstance(member_type, IDLParameterizedType) and member_type.name == "record":

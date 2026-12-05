@@ -342,18 +342,24 @@ size_t Node::external_memory_size() const
     return size;
 }
 
+extern "C" {
+
+// Called by the Rust bindings of Node, see Bindings/Rust/src/dom/node.rs, which own the string this returns.
+WEB_API FlatPtr web_dom_node_base_uri(Node const*);
+}
+
 // https://dom.spec.whatwg.org/#dom-node-baseuri
-Utf16String Node::base_uri() const
+FlatPtr web_dom_node_base_uri(Node const* node)
 {
     // 1. Let baseURL be the result of running this’s node document’s get the base URL algorithm.
-    auto base_url = document().get_the_base_url();
+    auto base_url = node->document().get_the_base_url();
 
     // 2. If baseURL is null, then set baseURL to this’s node document’s URL.
     if (!base_url.has_value())
-        base_url = document().url();
+        base_url = node->document().url();
 
     // 3. Return baseURL, serialized.
-    return utf16_string_from_url_ascii(base_url->serialize());
+    return utf16_string_from_url_ascii(base_url->serialize()).into_raw();
 }
 
 Element const* Node::enclosing_link_element() const
@@ -3892,6 +3898,69 @@ public:
         return as<Element>(*element).get_bounding_client_rect().to_type<double>().contains(x, y);
     }
 
+    static double marquee_step(Node* marquee, RustFFI::MarqueeStep step, double value, u64 generation)
+    {
+        auto& element = as<HTML::HTMLElement>(*marquee);
+        auto& document = element.document();
+        // The internal shadow tree holds its style, then the container, which holds the mover.
+        auto container = [&] -> Element& { return as<Element>(*element.shadow_root()->first_child()->next_sibling()); };
+        auto mover = [&] -> Element& { return as<Element>(*container().first_child()); };
+        switch (step) {
+        case RustFFI::MarqueeStep::CreateShadowTree: {
+            auto shadow_root = ShadowRoot::create(document, element, ShadowRootMode::Closed);
+            shadow_root->set_user_agent_internal(true);
+            element.set_shadow_root(shadow_root);
+
+            // The container fills the content area, and a mover that runs horizontally is as wide as its contents
+            // laid out on one line.
+            auto style = MUST(create_element(document, HTML::TagNames::style, Namespace::HTML));
+            MUST(style->append_child(Text::create(document, R"~~~(
+        :host > div {
+            width: 100%;
+            height: 100%;
+        }
+        :host(:not([direction="up" i], [direction="down" i])) > div > div {
+            width: max-content;
+        }
+    )~~~"_utf16)));
+            MUST(shadow_root->append_child(style));
+
+            auto container = MUST(create_element(document, HTML::TagNames::div, Namespace::HTML));
+            auto mover = MUST(create_element(document, HTML::TagNames::div, Namespace::HTML));
+            MUST(mover->append_child(MUST(create_element(document, HTML::TagNames::slot, Namespace::HTML))));
+            MUST(container->append_child(mover));
+            MUST(shadow_root->append_child(container));
+            return 0;
+        }
+        // The sizes leave out transforms, as the translation of the mover does.
+        case RustFFI::MarqueeStep::ContainerWidth:
+            return as<HTML::HTMLElement>(container()).offset_width();
+        case RustFFI::MarqueeStep::ContainerHeight:
+            return as<HTML::HTMLElement>(container()).offset_height();
+        case RustFFI::MarqueeStep::MoverWidth:
+            return as<HTML::HTMLElement>(mover()).offset_width();
+        case RustFFI::MarqueeStep::MoverHeight:
+            return as<HTML::HTMLElement>(mover()).offset_height();
+        case RustFFI::MarqueeStep::MoveHorizontally:
+            mover().set_attribute_value(HTML::AttributeNames::style, Utf16String::formatted("translate: {}px", value));
+            return 0;
+        case RustFFI::MarqueeStep::MoveVertically:
+            mover().set_attribute_value(HTML::AttributeNames::style, Utf16String::formatted("translate: 0 {}px", value));
+            return 0;
+        case RustFFI::MarqueeStep::ResetPosition:
+            if (element.shadow_root())
+                mover().remove_attribute(HTML::AttributeNames::style);
+            return 0;
+        case RustFFI::MarqueeStep::ScheduleFrame:
+            document.schedule_marquee_frame(element, generation);
+            return 0;
+        case RustFFI::MarqueeStep::CancelFrame:
+            document.cancel_marquee_frame(element);
+            return 0;
+        }
+        VERIFY_NOT_REACHED();
+    }
+
     static Node* details_step(Node* details, RustFFI::DetailsStep step, bool flag)
     {
         auto& element = as<HTML::HTMLElement>(*details);
@@ -4142,16 +4211,19 @@ public:
             return DOMTokenList::create(as<Element>(*element), HTML::AttributeNames::for_).ptr();
         case RustFFI::TokenListAttribute::Rel:
             return DOMTokenList::create(as<Element>(*element), HTML::AttributeNames::rel).ptr();
+        case RustFFI::TokenListAttribute::Sizes:
+            return DOMTokenList::create(as<Element>(*element), HTML::AttributeNames::sizes).ptr();
+        case RustFFI::TokenListAttribute::Blocking:
+            return DOMTokenList::create(as<Element>(*element), HTML::AttributeNames::blocking).ptr();
+        case RustFFI::TokenListAttribute::Sandbox:
+            return DOMTokenList::create(as<Element>(*element), HTML::AttributeNames::sandbox).ptr();
         }
         VERIFY_NOT_REACHED();
     }
 
-    static void dom_token_list_attribute_changed(void* list, size_t value, bool has_value)
+    static void dom_token_list_attribute_changed(void* list)
     {
-        Optional<Utf16String> new_value;
-        if (has_value)
-            new_value = Utf16String::from_raw(value);
-        static_cast<DOMTokenList*>(list)->associated_attribute_changed(new_value);
+        static_cast<DOMTokenList*>(list)->associated_attribute_changed();
     }
 
     static void enqueue_form_disabled_callback_reaction(Node* element, bool is_disabled)
@@ -4318,6 +4390,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .top_layer_step = RustDOMHooks::top_layer_step,
         .bounding_client_rect_contains = RustDOMHooks::bounding_client_rect_contains,
         .details_step = RustDOMHooks::details_step,
+        .marquee_step = RustDOMHooks::marquee_step,
         .queue_toggle_event_task = RustDOMHooks::queue_toggle_event_task,
         .remove_task = RustDOMHooks::remove_task,
         .option_step = RustDOMHooks::option_step,

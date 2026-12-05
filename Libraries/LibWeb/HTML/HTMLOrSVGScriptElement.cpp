@@ -153,6 +153,9 @@ ScriptFetchOptions script_element_fetch_options(DOM::Element const& element, Scr
 // https://html.spec.whatwg.org/multipage/scripting.html#prepare-a-script
 void HTMLOrSVGScriptElement::prepare_script()
 {
+    // NB: The Rust bindings of HTMLScriptElement find the core of an HTML script element at this offset into its cell.
+    static_assert(offsetof(HTMLScriptElement, m_script_core) == DOM::RustFFI::HTML_SCRIPT_ELEMENT_SCRIPT_CORE_OFFSET);
+
     DOM::RustFFI::rust_prepare_script(&as_element(), &m_script_core, m_parser_document.ptr());
 }
 
@@ -208,7 +211,7 @@ bool HTMLOrSVGScriptElement::rust_script_step(DOM::Node* node, DOM::RustFFI::Scr
         return false;
     case Step::CreateImportMapParseResult: {
         // 1. Let result be the result of creating an import map parse result given source text and base URL.
-        auto result = ImportMapParseResult::parse(HTML::relevant_realm(element), self.m_script_text.utf16_view(), element.document().base_url());
+        auto result = ImportMapParseResult::parse(HTML::relevant_settings_object(element), self.m_script_text, element.document().base_url());
 
         // 2. Mark as ready el given result.
         self.mark_as_ready(Result(move(result)));
@@ -275,7 +278,7 @@ bool HTMLOrSVGScriptElement::rust_script_step(DOM::Node* node, DOM::RustFFI::Scr
         VERIFY(as<DOM::Document>(*other).current_script() == nullptr);
 
         // 2. Run the module script given by el's result.
-        (void)as<ModuleScript>(*self.m_result.get<GC::Ref<Script>>()).run();
+        as<ModuleScript>(*self.m_result.get<GC::Ref<Script>>()).run();
         return false;
     case Step::RegisterImportMap: {
         HTML::TemporaryExecutionContext execution_context { as<DOM::Document>(*other).relevant_settings_object() };

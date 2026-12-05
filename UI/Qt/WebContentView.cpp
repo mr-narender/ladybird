@@ -36,9 +36,9 @@
 #include <LibWebView/Utilities.h>
 #include <LibWebView/WebCompatReport.h>
 #include <LibWebView/WebContentClient.h>
-#include <UI/Qt/Actions.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/ChromeStyle.h>
+#include <UI/Qt/ContextMenus.h>
 #include <UI/Qt/CrashReportReviewWidget.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/ReportReview.h>
@@ -103,12 +103,14 @@ constexpr bool AllocatedWithSystemAllocator<QKeyEvent> = true;
 
 namespace Ladybird {
 
-// Whether pages get the dark system colors. This follows the website color scheme setting rather than the interface
-// theme, so pages can stay light in a dark window.
+// A website color scheme of its own wins over the interface theme, so pages can stay light in a dark window.
 static bool websites_prefer_dark()
 {
-    switch (Application::settings().appearance().website_color_scheme) {
+    auto const& appearance = Application::settings().appearance();
+    switch (appearance.website_color_scheme) {
     case WebView::ThemePreference::System:
+        if (appearance.interface_theme != WebView::ThemePreference::System)
+            return appearance.interface_theme == WebView::ThemePreference::Dark;
         return SystemAppearance::the().prefers_dark();
     case WebView::ThemePreference::Light:
         return false;
@@ -134,18 +136,19 @@ struct AppKitScrollGestureData : Web::BrowserInputData {
 
 WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebContentViewInitialState initial_state)
     : WebContentViewBase(window)
-    , RemoteView(hub_view_id, {
-                                  .is_private = initial_state.is_private,
-                                  .device_pixel_ratio = devicePixelRatio(),
-                                  .maximum_frames_per_second = initial_state.maximum_frames_per_second,
-                                  .display_id = initial_state.display_id,
-                                  .screen_shows_high_dynamic_range = initial_state.screen_shows_high_dynamic_range,
-                                  .system_theme = make_system_theme_from_qt_palette(*this, PaletteMode::Default),
-                                  .screen_rects = screen_rects_from_qt(),
-                                  .owner_view_id = initial_state.owner_view_id,
-                                  .websites_prefer_dark = websites_prefer_dark(),
-                                  .is_tab = initial_state.is_tab,
-                              })
+    , RemoteView(*this, hub_view_id,
+          {
+              .is_private = initial_state.is_private,
+              .device_pixel_ratio = devicePixelRatio(),
+              .maximum_frames_per_second = initial_state.maximum_frames_per_second,
+              .display_id = initial_state.display_id,
+              .high_dynamic_range_headroom = initial_state.high_dynamic_range_headroom,
+              .system_theme = make_system_theme_from_qt_palette(*this, PaletteMode::Default),
+              .screen_rects = screen_rects_from_qt(),
+              .owner_view_id = initial_state.owner_view_id,
+              .websites_prefer_dark = websites_prefer_dark(),
+              .is_tab = initial_state.is_tab,
+          })
 {
 #if defined(LADYBIRD_QT_USE_IOSURFACE_LAYER)
     // The page is shown by a layer of this widget's own native view, and Qt paints the widget only while that layer does
@@ -342,6 +345,8 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         set_crash_overlay_visible(active);
         emit crash_overlay_changed();
     };
+    if (crash_overlay_active())
+        set_crash_overlay_visible(true);
 
     on_crash_report_saved = [this] {
         show_crash_report_review();
@@ -392,11 +397,18 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
     };
 
     on_request_select_dropdown = [this](Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items) {
-        // NB: The view has a native window of its own, which Qt refuses as the transient parent of a popup. The
-        //     dropdown opens from the top-level window instead, which can change when the tab moves to another one.
-        if (m_select_dropdown->parentWidget() != this->window())
-            m_select_dropdown->setParent(this->window(), m_select_dropdown->windowFlags());
-        m_select_dropdown->open(map_point_to_global_position(content_position), minimum_width, items);
+        // NB: Showing the dropdown runs a nested event loop, which may destroy this view along with this callback. So it
+        //     runs with nothing of the request on the stack.
+        QTimer::singleShot(0, m_select_dropdown, [this, content_position, minimum_width, items = AK::move(items), crash_count = m_select_dropdown_crash_count] {
+            // NB: A request from a page that crashed since doesn't open.
+            if (crash_count != m_select_dropdown_crash_count)
+                return;
+            // NB: The view has a native window of its own, which Qt refuses as the transient parent of a popup. The
+            //     dropdown opens from the top-level window instead, which can change when the tab moves to another one.
+            if (m_select_dropdown->parentWidget() != this->window())
+                m_select_dropdown->setParent(this->window(), m_select_dropdown->windowFlags());
+            m_select_dropdown->open(map_point_to_global_position(content_position), minimum_width, items);
+        });
     };
 }
 
@@ -1040,11 +1052,6 @@ void WebContentView::wheelEvent(QWheelEvent* event)
         return;
     }
 
-    if (event->modifiers().testFlag(Qt::ControlModifier) && !wheel_event_scrolls_continuously(*event)) {
-        event->ignore();
-        return;
-    }
-
     // The momentum that remains of a scroll on a touchpad goes on moving the page by a pixel or so for a while after it
     // looks to have stopped, which a screenshot selection does not wait for.
     auto is_momentum_running_out = first_is_one_of(event->phase(), Qt::ScrollMomentum, Qt::ScrollEnd) && event->pixelDelta().manhattanLength() <= 1;
@@ -1517,6 +1524,7 @@ private:
 
 void WebContentView::close_select_dropdown_after_crash()
 {
+    ++m_select_dropdown_crash_count;
     m_select_dropdown->close_without_reporting();
 }
 
@@ -2044,6 +2052,25 @@ void WebContentView::set_bookmarks_bar_overlay_height([[maybe_unused]] int heigh
 #endif
 }
 
+void WebContentView::did_open_view()
+{
+    set_crash_overlay_visible(false);
+    emit crash_overlay_changed();
+    update_palette();
+    update_screen_rects();
+    // An accessibility tree requested while the tab had no view was never asked of a page.
+    m_requested_accessibility_tree = false;
+    m_accessibility_whole_tree_pending = false;
+
+    if (auto* top_level = window()) {
+        set_window_position({ top_level->x(), top_level->y() });
+        set_window_size({ top_level->width(), top_level->height() });
+    }
+    update_viewport_size();
+    set_system_visibility_state(isVisible() ? Web::HTML::VisibilityState::Visible : Web::HTML::VisibilityState::Hidden);
+    set_has_system_focus(hasFocus());
+}
+
 void WebContentView::update_viewport_size()
 {
     auto scaled_width = int(width() * device_pixel_ratio());
@@ -2557,9 +2584,10 @@ QPoint WebContentView::map_point_to_global_position(Gfx::IntPoint position) cons
     return mapToGlobal(QPoint { position.x(), position.y() } / device_pixel_ratio());
 }
 
-void WebContentView::show_context_menu(Menu& menu, Gfx::IntPoint widget_position)
+void WebContentView::did_request_context_menu(WebView::ContextMenuRequest const& request)
 {
-    execute_context_menu_later(m_context_menu, *this, menu, map_point_to_global_position(widget_position));
+    auto& menu = create_context_menu(*this, request);
+    execute_context_menu_later(m_context_menu, menu, map_point_to_global_position(request.widget_position));
 }
 
 #if defined(LADYBIRD_QT_USE_IOSURFACE_LAYER) || defined(LADYBIRD_HAS_WAYLAND_GPU_QUERY)
@@ -2705,9 +2733,9 @@ bool WebContentView::handle_native_gesture_event(QNativeGestureEvent const& even
     }
     case Qt::SwipeNativeGesture:
         if (event.value() == 180)
-            navigate_back_action().activate();
+            traverse_the_history_by_delta(-1);
         else if (event.value() == 0)
-            navigate_forward_action().activate();
+            traverse_the_history_by_delta(1);
         return true;
     default:
         return false;

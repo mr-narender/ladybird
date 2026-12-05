@@ -27,7 +27,6 @@
 #include <LibMediaCodecs/VideoFrame.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/HTMLMediaElement.h>
-#include <LibWeb/Bindings/RustSerialization.h>
 #include <LibWeb/CSS/Invalidation/ElementStateInvalidator.h>
 #include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
 #include <LibWeb/Compositor/CompositorHost.h>
@@ -598,8 +597,6 @@ bool HTMLMediaElement::rust_media_step(DOM::Node* node, DOM::RustFFI::MediaStep 
     case Step::PlaybackManagerHasEnded:
         VERIFY(self.m_playback_manager != nullptr);
         return self.m_playback_manager->state() == Media::PlaybackState::Ended;
-    case Step::MediaStreamIsActive:
-        return self.m_media_stream_playback->stream_is_active();
     case Step::IsAllowedToPlay:
         return self.is_allowed_to_play();
     case Step::NodeDocumentAllowsAutoplay:
@@ -1008,7 +1005,9 @@ GC::Ref<TimeRanges> HTMLMediaElement::buffered() const
     // https://html.spec.whatwg.org/multipage/media.html#dom-media-buffered
     // The buffered attribute must return a new static normalized TimeRanges object that represents the ranges of the
     // media resource, if any, that the user agent has buffered, at the time the attribute is evaluated.
-    if (!m_playback_manager)
+    // https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
+    // buffered.length MUST return 0.
+    if (!m_playback_manager || m_media_stream_playback)
         return TimeRanges::create();
     auto const& ranges = m_playback_manager->buffered_time_ranges().time_ranges;
     Vector<TimeRanges::Range> time_ranges;
@@ -1789,9 +1788,8 @@ void HTMLMediaElement::load_local_resource(MediaProvider const& media_provider, 
             // https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
             // NB: The stream's tracks play through the playback manager like any other media, so that it keeps them in
             //     sync and the element's controls apply to them.
-            m_playback_manager = document().page().client().create_media_playback_manager();
+            m_playback_manager = document().page().client().create_media_playback_manager(Media::PlaybackMode::Live);
             install_playback_debug_info_reporter();
-            m_playback_manager->set_is_live();
             set_media_flag(DOM::RustFFI::MEDIA_HAS_ENABLED_PREFERRED_AUDIO_TRACK, false);
             set_media_flag(DOM::RustFFI::MEDIA_HAS_SELECTED_PREFERRED_VIDEO_TRACK, false);
 
@@ -1822,11 +1820,13 @@ void HTMLMediaElement::load_local_resource(MediaProvider const& media_provider, 
             m_media_stream_playback->on_active_change = GC::weak_callback(*this, [](auto& self, bool active) {
                 self.on_media_stream_active_change(active);
             });
+            m_media_stream_playback->on_track_failed = GC::weak_callback(*this, [](auto& self) {
+                self.update_media_stream_ready_state();
+            });
             update_volume();
             m_playback_manager->start();
 
             set_media_flag(DOM::RustFFI::MEDIA_STREAM_HAS_BEEN_ACTIVE, false);
-            set_media_flag(DOM::RustFFI::MEDIA_STREAM_BECAME_INACTIVE_SINCE_PLAY, false);
             // NB: A stream that has no track yet may never get one, so it doesn't hold up the document's load event, nor
             //     count as a load in progress.
             set_network_state(NetworkState::Idle);
@@ -2158,7 +2158,6 @@ void HTMLMediaElement::select_video_track(GC::Ptr<VideoTrack> video_track)
         attach_selected_video_track_sink(video_track->track_in_playback_manager());
         if (auto* video_element = as_if<HTMLVideoElement>(this)) {
             auto const& video_data = video_track->track_in_playback_manager().video_data();
-            // NB: If the first frame didn't provide a MediaStream video's size, playback will report it.
             if (video_data.pixel_width != 0 && video_data.pixel_height != 0)
                 video_element->set_intrinsic_video_dimensions(Gfx::Size<u32>(video_data.pixel_width, video_data.pixel_height));
         }
@@ -2327,6 +2326,7 @@ void HTMLMediaElement::on_media_stream_track_added(Media::Track const& track, Ut
         if (m_video_tracks->selected_index() == -1)
             video_track->set_selected(true);
         m_video_tracks->event_target()->dispatch_event(create_track_event(relevant_realm(*this), EventNames::addtrack, video_track));
+        update_media_stream_ready_state();
         return;
     }
 
@@ -2337,6 +2337,7 @@ void HTMLMediaElement::on_media_stream_track_added(Media::Track const& track, Ut
     audio_track->set_enabled(true);
 
     m_audio_tracks->event_target()->dispatch_event(create_track_event(relevant_realm(*this), EventNames::addtrack, audio_track));
+    update_media_stream_ready_state();
 }
 
 // https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
@@ -2347,22 +2348,13 @@ void HTMLMediaElement::on_media_stream_active_change(bool active)
 
     if (active && !has_media_flag(DOM::RustFFI::MEDIA_STREAM_HAS_BEEN_ACTIVE)) {
         set_media_flag(DOM::RustFFI::MEDIA_STREAM_HAS_BEEN_ACTIVE, true);
-
-        // NB: Like other browsers, the element has the metadata of a stream once the stream has a track to play, and
-        //     not before. A MediaStream is live and unbounded, so its duration is infinite and its data is always as
-        //     complete as it will get.
-        set_duration(AK::Infinity<double>);
-        set_ready_state(ReadyState::HaveMetadata);
-        set_ready_state(ReadyState::HaveEnoughData);
+        update_media_stream_ready_state();
         return;
     }
 
-    if (!active) {
-        // The MediaStream state is inactive after having been active.
-        set_media_flag(DOM::RustFFI::MEDIA_STREAM_BECAME_INACTIVE_SINCE_PLAY, true);
-        upon_current_playback_position_possibly_changed();
-        reached_end_of_media_playback();
-    } else if (has_media_flag(DOM::RustFFI::MEDIA_STREAM_BECAME_INACTIVE_SINCE_PLAY) && has_attribute(HTML::AttributeNames::autoplay)) {
+    // NB: A stream that has stopped being active ends playback once the media it gave has played out, at which point
+    //     the playback manager has ended. See has_ended_playback().
+    if (active && m_playback_manager->state() == Media::PlaybackState::Ended && has_attribute(HTML::AttributeNames::autoplay)) {
         // Once playback has ended, it won't resume if new MediaStreamTracks are added to the MediaStream unless
         // autoplay is true or the element is restarted, e.g., by the web application calling play().
         // NB: Resuming by itself is autoplaying, which the user agent has to allow as it would at first.
@@ -2372,11 +2364,32 @@ void HTMLMediaElement::on_media_stream_active_change(bool active)
     upon_has_ended_playback_possibly_changed();
 }
 
+// https://html.spec.whatwg.org/multipage/media.html#media-data-processing-steps-list
+void HTMLMediaElement::update_media_stream_ready_state()
+{
+    if (!m_media_stream_playback || !has_media_flag(DOM::RustFFI::MEDIA_STREAM_HAS_BEEN_ACTIVE) || ready_state() >= ReadyState::HaveMetadata)
+        return;
+
+    // -> Once enough of the media data has been fetched to determine the duration of the media resource, its
+    //    dimensions, and other metadata
+    // NB: Like other browsers, the element has the metadata of a stream once the stream has a track to play, and once
+    //     its tracks have been added, video tracks with their dimensions.
+    if (m_media_stream_playback->is_adding_tracks())
+        return;
+
+    // NB: A MediaStream is live and unbounded, so its duration is infinite and its data is always as complete as it
+    //     will get.
+    set_duration(AK::Infinity<double>);
+    set_ready_state(ReadyState::HaveMetadata);
+    set_ready_state(ReadyState::HaveEnoughData);
+}
+
 // https://html.spec.whatwg.org/multipage/media.html#playing-the-media-resource
 void HTMLMediaElement::on_media_stream_track_removed(u64 track_identifier)
 {
-    // NB: A MediaStreamTrack that leaves the stream ends the track that played it, all of whose media data is then
-    //     before the earliest possible position, as a stream has only the present to play.
+    // NB: A MediaStreamTrack that leaves the stream, or ends while the stream goes on, ends the track that played it,
+    //     all of whose media data is then before the earliest possible position, as a stream has only the present to
+    //     play.
     // If at any time the user agent learns that an audio or video track has ended and all media data relating to that
     // track corresponds to parts of the media timeline that are before the earliest possible position, the user agent
     // may queue a media element task given the media element to run these steps:
@@ -2412,8 +2425,11 @@ void HTMLMediaElement::on_media_stream_track_removed(u64 track_identifier)
             if (auto candidate = self.m_audio_tracks->item(i); candidate->track_in_playback_manager().identifier() == track_identifier)
                 audio_track = candidate;
         }
-        if (!audio_track)
+        if (!audio_track) {
+            // NB: The track may have left before it was added, while the element was waiting for it.
+            self.update_media_stream_ready_state();
             return;
+        }
         self.remove_audio_track(*audio_track);
         self.m_audio_tracks->event_target()->dispatch_event(create_track_event(relevant_realm(self), EventNames::removetrack, GC::Ref { *audio_track }));
     }),
@@ -2432,6 +2448,7 @@ void HTMLMediaElement::set_up_playback_manager_for_remote()
     install_playback_debug_info_reporter();
 
     m_playback_manager->set_playback_rate(static_cast<float>(m_media_core.playback_rate));
+    update_volume();
 
     set_media_flag(DOM::RustFFI::MEDIA_HAS_ENABLED_PREFERRED_AUDIO_TRACK, false);
     set_media_flag(DOM::RustFFI::MEDIA_HAS_SELECTED_PREFERRED_VIDEO_TRACK, false);
@@ -2555,6 +2572,7 @@ void HTMLMediaElement::set_up_playback_manager_for_local(GC::Ref<GC::Function<vo
     install_playback_debug_info_reporter();
 
     m_playback_manager->set_playback_rate(static_cast<float>(m_media_core.playback_rate));
+    update_volume();
 
     set_media_flag(DOM::RustFFI::MEDIA_HAS_ENABLED_PREFERRED_AUDIO_TRACK, false);
     set_media_flag(DOM::RustFFI::MEDIA_HAS_SELECTED_PREFERRED_VIDEO_TRACK, false);
@@ -2778,8 +2796,7 @@ void HTMLMediaElement::on_playback_manager_state_change()
 
     start_or_stop_playback_position_update_timer();
 
-    // NB: A MediaStream that has no tracks to play has not ended, since it may be given tracks later.
-    if (state == Media::PlaybackState::Ended && !m_error && !m_media_stream_playback) {
+    if (state == Media::PlaybackState::Ended && !m_error) {
         upon_current_playback_position_possibly_changed();
         reached_end_of_media_playback();
     }
@@ -3169,7 +3186,7 @@ u8 web_html_media_element_can_play_type(HTMLMediaElement*, FlatPtr type);
 double web_html_media_element_timeline_offset(HTMLMediaElement*);
 void web_html_media_element_play(HTMLMediaElement*, WebIDL::Promise*);
 MediaProviderKind web_html_media_element_src_object(HTMLMediaElement*, void** provider);
-JSCompletion web_html_media_element_set_src_object(HTMLMediaElement*, MediaProviderKind, void* provider);
+bool web_html_media_element_set_src_object(DOM::RustFFI::HookException*, HTMLMediaElement*, MediaProviderKind, void* provider);
 void* web_html_media_element_text_tracks(HTMLMediaElement*);
 }
 
@@ -3221,7 +3238,7 @@ MediaProviderKind web_html_media_element_src_object(HTMLMediaElement* element, v
         });
 }
 
-JSCompletion web_html_media_element_set_src_object(HTMLMediaElement* element, MediaProviderKind kind, void* provider)
+bool web_html_media_element_set_src_object(DOM::RustFFI::HookException* exception, HTMLMediaElement* element, MediaProviderKind kind, void* provider)
 {
     auto* cell = static_cast<Bindings::RustInterfaceCell*>(provider);
     MediaProvider media_provider;
@@ -3238,11 +3255,8 @@ JSCompletion web_html_media_element_set_src_object(HTMLMediaElement* element, Me
         media_provider = GC::Ref { static_cast<FileAPI::Blob&>(*cell) };
         break;
     }
-    auto& vm = JS::VM::the();
     auto result = element->set_src_object(move(media_provider));
-    if (result.is_exception())
-        return Bindings::completion_to_abi(*vm.current_realm(), result.release_error());
-    return Bindings::completion_to_abi(*vm.current_realm(), JS::js_undefined());
+    return DOM::completed_normally(*exception, result);
 }
 
 void* web_html_media_element_text_tracks(HTMLMediaElement* element)

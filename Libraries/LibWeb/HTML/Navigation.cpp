@@ -12,9 +12,6 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/HTML/DocumentState.h>
-#include <LibWeb/HTML/ErrorEvent.h>
-#include <LibWeb/HTML/ErrorInformation.h>
-#include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/HistoryExecutor.h>
 #include <LibWeb/HTML/LocalNavigable.h>
@@ -83,7 +80,6 @@ bool web_html_navigation_navigable_is_top_level_traversable(Window*);
 bool web_html_navigation_has_history_action_activation(Window*);
 void web_html_navigation_consume_history_action_user_activation(Window*);
 bool web_html_navigation_is_same_origin_domain_with_element_document(DOM::Document*, DOM::Element*);
-void web_html_navigation_fire_navigateerror(JS::Realm*, DOM::EventTarget* navigation, JSValue reason);
 void web_html_navigation_report_navigation_api_state_update(DOM::Document*, SessionHistoryEntry*);
 void web_html_navigation_inform_the_navigation_api_about_aborting_navigation(DOM::Document*);
 void web_html_navigation_restore_scroll_position_data(Window*);
@@ -368,11 +364,15 @@ void web_html_navigation_request_traversal(void* navigation, DOM::Document* docu
     // 12. Append the following session history traversal steps to traversable:
     // NB: The UI process runs these steps. This process rejects apiMethodTracker's finished promise when they say to.
     auto& navigation_cell = *static_cast<Bindings::RustInterfaceCell*>(navigation);
-    auto on_rejected = GC::create_function(GC::Heap::the(), GC::captures(navigation_cell, *api_method_tracker), [](Bindings::RustInterfaceCell& navigation, NavigationAPIMethodTracker& api_method_tracker) {
-        web_rust_navigation_traversal_rejected(vm_abi(), &navigation, &api_method_tracker);
-    });
-    auto on_apply_history_step_complete = GC::create_function<void(HistoryStepResult)>(GC::Heap::the(), GC::captures(navigation_cell, *api_method_tracker), [](Bindings::RustInterfaceCell& navigation, NavigationAPIMethodTracker& api_method_tracker, HistoryStepResult result) {
-        web_rust_navigation_traversal_completed(vm_abi(), &navigation, &api_method_tracker, to_underlying(result));
+    auto on_complete = GC::create_function<void(HistoryOperationOutcome)>(GC::Heap::the(), GC::captures(navigation_cell, *api_method_tracker), [](Bindings::RustInterfaceCell& navigation, NavigationAPIMethodTracker& api_method_tracker, HistoryOperationOutcome outcome) {
+        outcome.visit(
+            [](Empty) { },
+            [&](HistoryStepResult result) {
+                web_rust_navigation_traversal_completed(vm_abi(), &navigation, &api_method_tracker, to_underlying(result));
+            },
+            [&](NavigationAPITraversalRejected) {
+                web_rust_navigation_traversal_rejected(vm_abi(), &navigation, &api_method_tracker);
+            });
     });
 
     // 4. Let result be the result of applying the traverse history step given by targetSHE's step to traversable,
@@ -384,10 +384,7 @@ void web_html_navigation_request_traversal(void* navigation, DOM::Document* docu
             .source_snapshot_params = create_navigation_source_snapshot(*source_snapshot_params),
             .user_involvement = UserNavigationInvolvement::None,
         },
-        {
-            .on_apply_history_step_complete = on_apply_history_step_complete,
-            .on_navigation_api_traversal_rejected = on_rejected,
-        });
+        { .on_complete = on_complete });
 }
 
 void web_html_navigation_revoke_history_operation(Window* window, u64 namespace_id, u64 local_id)
@@ -438,17 +435,6 @@ void web_html_navigation_consume_history_action_user_activation(Window* window)
 bool web_html_navigation_is_same_origin_domain_with_element_document(DOM::Document* document, DOM::Element* element)
 {
     return element->document().origin().is_same_origin_domain(document->origin());
-}
-
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#abort-a-navigateevent
-void web_html_navigation_fire_navigateerror(JS::Realm* realm, DOM::EventTarget* navigation, JSValue reason)
-{
-    // 4. Let errorInfo be the result of extracting error information from reason.
-    auto error_info = extract_error_information(realm->vm(), JS::HostABI::value_from_abi(reason));
-
-    // 6. Fire an event named navigateerror at navigation using ErrorEvent, with additional attributes initialized
-    //    according to errorInfo.
-    navigation->dispatch_event(create_error_event(*realm, EventNames::navigateerror, {}, error_info));
 }
 
 void web_html_navigation_report_navigation_api_state_update(DOM::Document* document, SessionHistoryEntry* entry)
