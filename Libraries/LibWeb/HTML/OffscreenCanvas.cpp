@@ -13,7 +13,6 @@
 #include <LibWeb/Bindings/CanvasRenderingContext2DSettings.h>
 #include <LibWeb/Bindings/ImageBitmapRenderingContextSettings.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
-#include <LibWeb/Bindings/RustSerialization.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/FontComputer.h>
@@ -90,6 +89,11 @@ OffscreenCanvas::~OffscreenCanvas() = default;
 JS::Object& OffscreenCanvas::relevant_global_object() const
 {
     return HTML::relevant_global_object(HTML::relevant_window_or_worker_global_scope(*m_global_object));
+}
+
+EnvironmentSettingsObject& OffscreenCanvas::relevant_settings_object() const
+{
+    return HTML::relevant_settings_object(HTML::relevant_window_or_worker_global_scope(*m_global_object));
 }
 
 // https://html.spec.whatwg.org/multipage/canvas.html#the-offscreencanvas-interface:transfer-steps
@@ -388,17 +392,17 @@ GC::Ref<WebIDL::Promise> convert_to_blob(JS::Realm& realm, HTML::OffscreenCanvas
 {
     // 1. If the value of this's [[Detached]] internal slot is true, then return a promise rejected with an "InvalidStateError" DOMException.
     if (offscreen_canvas.is_detached())
-        return WebIDL::create_rejected_promise_for(offscreen_canvas.relevant_global_object(), WebIDL::InvalidStateError::create("OffscreenCanvas is detached"_utf16));
+        return WebIDL::create_rejected_promise_for(offscreen_canvas.relevant_settings_object(), WebIDL::InvalidStateError::create("OffscreenCanvas is detached"_utf16));
 
     // 2. If this's context mode is 2d and the rendering context's output bitmap's origin-clean flag is set to false, then return a promise rejected with a "SecurityError" DOMException.
     if (!offscreen_canvas.is_origin_clean())
-        return WebIDL::create_rejected_promise_for(offscreen_canvas.relevant_global_object(), WebIDL::SecurityError::create("OffscreenCanvas is not origin-clean"_utf16));
+        return WebIDL::create_rejected_promise_for(offscreen_canvas.relevant_settings_object(), WebIDL::SecurityError::create("OffscreenCanvas is not origin-clean"_utf16));
 
     // 3. If this's bitmap has no pixels (i.e., either its horizontal dimension or its vertical dimension is zero), then return a promise rejected with an "IndexSizeError" DOMException.
     if (offscreen_canvas.width() == 0 || offscreen_canvas.height() == 0) {
         auto error = WebIDL::IndexSizeError::create("OffscreenCanvas has invalid dimensions. The bitmap has no pixels"_utf16);
 
-        return WebIDL::create_rejected_promise_for(offscreen_canvas.relevant_global_object(), error);
+        return WebIDL::create_rejected_promise_for(offscreen_canvas.relevant_settings_object(), error);
     }
 
     auto image_encode_options = options.value_or({});
@@ -407,7 +411,7 @@ GC::Ref<WebIDL::Promise> convert_to_blob(JS::Realm& realm, HTML::OffscreenCanvas
     auto bitmap = offscreen_canvas.get_frame_for_serialization(image_encode_options.type);
 
     // 5. Let result be a new promise object.
-    auto result_promise = WebIDL::create_promise_for(offscreen_canvas.relevant_global_object());
+    auto result_promise = WebIDL::create_promise_for(offscreen_canvas.relevant_settings_object());
 
     // 6. Let global be this's relevant global object.
     auto& global = offscreen_canvas.relevant_global_object();
@@ -434,7 +438,7 @@ GC::Ref<WebIDL::Promise> convert_to_blob(JS::Realm& realm, HTML::OffscreenCanvas
             // 2. Otherwise, resolve result with a new Blob object, created in global's relevant realm, representing file. [FILEAPI]
             else {
                 auto blob = FileAPI::Blob::create(file_result->buffer, Utf16String::from_utf8(serialized_bitmap_mime_type_to_byte_string(file_result->mime_type)));
-                WebIDL::resolve_promise(result_promise, Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, blob));
+                WebIDL::resolve_promise(realm, result_promise, blob);
             }
         }));
     }));
@@ -494,8 +498,8 @@ struct OffscreenCanvasTransferredFields {
     u64 placeholder_secret;
 };
 
-JSCompletion web_offscreen_canvas_transfer_steps(void* realm, JSObject*, OffscreenCanvasTransferredFields*);
-JSCompletion web_offscreen_canvas_create_from_transfer(void* realm, OffscreenCanvasTransferredFields const*);
+bool web_offscreen_canvas_transfer_steps(Web::DOM::RustFFI::HookException*, JSObject*, OffscreenCanvasTransferredFields*);
+Web::HTML::OffscreenCanvas* web_offscreen_canvas_create_from_transfer(void* realm, OffscreenCanvasTransferredFields const*);
 
 u16 web_offscreen_canvas_interface_name()
 {
@@ -507,13 +511,12 @@ bool web_offscreen_canvas_is_detached(JSObject* object)
     return Web::Bindings::impl_from<Web::HTML::OffscreenCanvas>(JS::HostABI::object_from_abi(object))->is_detached();
 }
 
-JSCompletion web_offscreen_canvas_transfer_steps(void* realm, JSObject* object, OffscreenCanvasTransferredFields* fields)
+bool web_offscreen_canvas_transfer_steps(Web::DOM::RustFFI::HookException* exception, JSObject* object, OffscreenCanvasTransferredFields* fields)
 {
-    auto& js_realm = *static_cast<JS::Realm*>(realm);
     auto* offscreen_canvas = Web::Bindings::impl_from<Web::HTML::OffscreenCanvas>(JS::HostABI::object_from_abi(object));
     auto result = offscreen_canvas->transfer_steps();
-    if (result.is_exception())
-        return Web::Bindings::completion_to_abi(js_realm, result.release_error());
+    if (!Web::DOM::completed_normally(*exception, result))
+        return false;
     auto transferred = result.release_value();
     *fields = {
         .width = transferred.width,
@@ -522,12 +525,11 @@ JSCompletion web_offscreen_canvas_transfer_steps(void* realm, JSObject* object, 
         .placeholder_canvas_id = transferred.placeholder_link.has_value() ? transferred.placeholder_link->canvas_id.value() : 0,
         .placeholder_secret = transferred.placeholder_link.has_value() ? transferred.placeholder_link->secret : 0,
     };
-    return Web::Bindings::completion_to_abi(js_realm, JS::js_undefined());
+    return true;
 }
 
-// A new OffscreenCanvas in the realm, after its transfer-receiving steps given the fields of the data holder, as the
-// value of the completion.
-JSCompletion web_offscreen_canvas_create_from_transfer(void* realm, OffscreenCanvasTransferredFields const* fields)
+// A new OffscreenCanvas in the realm, after its transfer-receiving steps given the fields of the data holder.
+Web::HTML::OffscreenCanvas* web_offscreen_canvas_create_from_transfer(void* realm, OffscreenCanvasTransferredFields const* fields)
 {
     auto& js_realm = *static_cast<JS::Realm*>(realm);
     auto* global_scope = Web::HTML::window_or_worker_global_scope_from_global_object(js_realm.global_object());
@@ -537,7 +539,6 @@ JSCompletion web_offscreen_canvas_create_from_transfer(void* realm, OffscreenCan
     if (fields->has_placeholder_canvas)
         placeholder_link = Web::Compositor::PlaceholderCanvasLink { Compositing::CanvasId { fields->placeholder_canvas_id }, fields->placeholder_secret };
     offscreen_canvas->transfer_receiving_steps({ .width = fields->width, .height = fields->height, .placeholder_link = placeholder_link });
-    auto wrapper = Web::Bindings::wrap(Web::Bindings::host_defined_wrapper_world(js_realm), js_realm, offscreen_canvas);
-    return Web::Bindings::completion_to_abi(js_realm, JS::Value { wrapper });
+    return offscreen_canvas.ptr();
 }
 }

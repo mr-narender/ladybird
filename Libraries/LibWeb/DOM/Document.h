@@ -350,7 +350,7 @@ using PolicyControlledFeature = PermissionsPolicy::PolicyControlledFeature;
 
 // NB: libweb_rust allocates, traces and destroys every document, and makes the prefix of each, over which C++
 //     constructs the rest, see Rust/src/dom/node_objects.rs.
-class WEB_API Document
+class WEB_API AK_COMPACT_EMPTY_BASES Document
     : public ParentNode
     , public HTML::GlobalEventHandlers {
     WEB_WRAPPABLE(Document, ParentNode);
@@ -364,7 +364,7 @@ public:
     static WebIDL::ExceptionOr<GC::Ref<Document>> create_and_initialize(Type, Utf16FlyString content_type, HTML::NavigationParams const&, RefPtr<Fetch::Engine::NetworkTransportHandle> inline_content_body_delivery = {});
 
     [[nodiscard]] static GC::Ref<Document> create(Page&, GC::Ref<EventTarget> relevant_global_event_target, URL::URL const& url = URL::about_blank());
-    [[nodiscard]] static GC::Ref<Document> create_for_constructor(JS::Object&);
+    [[nodiscard]] static GC::Ref<Document> create_for_constructor(HTML::Window&);
     [[nodiscard]] static GC::Ref<Document> create_for_fragment_parsing(Page&, GC::Ref<EventTarget> relevant_global_event_target);
     // NB: The animations of the document die when it is swept, not when it is finalized, so that the finalizer of
     //     another dead cell can still reach them.
@@ -383,6 +383,9 @@ public:
     // libweb_rust takes (see Rust/src/dom/collection.rs), for the collections whose filters read it.
     u64 collection_attribute_version(u8 attribute_type) const { return m_document_core.collection_attribute_versions[attribute_type - 1]; }
 
+    // The version counters of the document's tree, see Node::dom_tree_version().
+    RustFFI::TreeVersions const& tree_versions() const { return m_tree_versions; }
+
     // Whether something but the document's mutation observers hears of every mutation in it: an assistive technology,
     // the document's translator or DevTools. libweb_rust reads it as well.
     bool has_mutation_listener() const { return m_document_core.flags & RustFFI::DOCUMENT_HAS_MUTATION_LISTENER; }
@@ -399,8 +402,6 @@ public:
         VERIFY(identity != 0);
         return identity;
     }
-
-    bool preserve_selection_offsets_during_identical_character_data_replacement() const { return m_document_core.flags & RustFFI::DOCUMENT_PRESERVES_SELECTION_OFFSETS_DURING_IDENTICAL_REPLACEMENT; }
 
     WebIDL::ExceptionOr<void> populate_with_html_head_and_body();
 
@@ -697,7 +698,6 @@ public:
 
     void tear_down_layout_tree_for_svg_image_document(Badge<SVG::SVGDecodedImageData>);
 
-    virtual bool is_child_allowed(Node const&) const override;
     virtual WebIDL::ExceptionOr<void> cloned(Node&, bool) const override;
 
     Layout::Viewport const* layout_node(Layout::BegunRead const& read) const;
@@ -1039,7 +1039,6 @@ public:
     // Has the next rendering update of the document take frame `generation` of the animation of `marquee`.
     void schedule_marquee_frame(GC::Ref<Element> marquee, u64 generation);
     void cancel_marquee_frame(Element const& marquee);
-    bool has_pending_marquee_frames() const { return !m_pending_marquee_frames.is_empty(); }
     void run_marquee_frames(double now);
     void release_video_frames_held_for_callbacks();
 
@@ -1091,6 +1090,8 @@ public:
 
     bool has_completed_style_update() const { return m_has_completed_style_update; }
     bool has_dirty_style_attributes() const { return !m_elements_with_dirty_style_attributes.is_empty() || !m_elements_with_dirty_svg_presentation_attribute_style.is_empty(); }
+    // Whether a style update would synchronize any dirty style or SVG presentation attributes.
+    bool has_dirty_style_attributes_to_report() const;
     // Whether a style update would report the style attributes it left out while nothing read them.
     bool has_unreported_style_attributes_to_report() const;
     // Whether a tree scope's counter styles may have moved since a style update last settled every scope's.
@@ -1364,7 +1365,6 @@ public:
     void make_unsalvageable(Utf16View reason);
 
     HTML::ListOfAvailableImages& list_of_available_images();
-    HTML::ListOfAvailableImages const& list_of_available_images() const;
 
     // https://html.spec.whatwg.org/multipage/links.html#map-of-preloaded-resources
     HashMap<HTML::PreloadKey, GC::Ref<HTML::PreloadEntry>>& map_of_preloaded_resources() { return m_map_of_preloaded_resources; }
@@ -1540,6 +1540,7 @@ public:
 
     void schedule_list_item_renumber(Element& list_owner);
     void did_render_list_item_counter_value(Element&);
+    void did_leave_list_item_counters_stale(Element&);
 
     void schedule_scroll_container_resnap() { m_needs_scroll_container_resnap = true; }
     void cancel_scheduled_scroll_container_resnap() { m_needs_scroll_container_resnap = false; }
@@ -1929,13 +1930,10 @@ private:
     void set_aside_effects_needing_animated_style_update();
     void restore_effects_needing_animated_style_update();
 
-    GC::Ref<WebIDL::ObservableArray> adopted_style_sheets() const;
+    GC::Ref<GC::ForeignCell> adopted_style_sheets() const;
 
     void set_needs_repaint(InvalidateDisplayList = InvalidateDisplayList::PaintCommandsAndHitTestList);
     void request_frame_for_pending_repaint();
-
-    // ^HTML::GlobalEventHandlers
-    virtual GC::Ptr<EventTarget> global_event_handlers_to_event_target(Utf16FlyString const&) final { return *this; }
 
     virtual void finalize() override final;
 
@@ -2002,6 +2000,13 @@ private:
     WebIDL::ExceptionOr<RegistryAndIs> flatten_element_creation_options(ElementCreationOptions const&) const;
 
     void create_style_computer();
+
+    // The counters behind Node::dom_tree_version() and Node::character_data_version(), for the document's tree, whose
+    // layout libweb_rust defines (see Rust/src/dom/tree_version.rs), which reads and moves them in place.
+    // NB: In a union, so that Document(RustMadePrefix, ...) can leave it as libweb_rust made it.
+    union {
+        RustFFI::TreeVersions m_tree_versions;
+    };
 
     // The state of the document that libweb_rust's DOM algorithms read, whose layout libweb_rust defines (see
     // Rust/src/dom/node_core.rs), which reads it in place.
@@ -2514,7 +2519,7 @@ private:
 
     mutable StyleUpdateStatistics m_style_update_statistics;
 
-    mutable GC::Ptr<WebIDL::ObservableArray> m_adopted_style_sheets;
+    mutable GC::Ptr<GC::ForeignCell> m_adopted_style_sheets;
 
     // Document should not visit ShadowRoot list to avoid leaks.
     // It's responsibility of object that allocated ShadowRoot to keep it alive.

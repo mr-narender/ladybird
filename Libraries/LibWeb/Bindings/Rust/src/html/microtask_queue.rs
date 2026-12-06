@@ -24,12 +24,16 @@ use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
 use crate::bindings::interface::report_an_exception;
 use crate::bindings::realm_data::realm_data;
+use crate::html::async_wait_hooks::install_async_wait_hooks;
+use crate::html::diagnostic_hooks::install_diagnostic_hooks;
 use crate::html::environments::{
     agent_data, clean_up_after_running_a_callback, clean_up_after_running_script, incumbent_settings_object,
     prepare_to_run_a_callback, prepare_to_run_script, realm_execution_context, set_up_agent_data,
 };
 use crate::html::finalization_registry_cleanup::host_enqueue_finalization_registry_cleanup_job;
-use crate::html::host_hooks::{host_ensure_can_add_private_element, host_get_code_for_eval};
+use crate::html::host_hooks::{
+    host_ensure_can_add_private_element, host_ensure_can_compile_strings, host_get_code_for_eval,
+};
 use crate::html::import_meta::{host_get_import_meta_properties, host_get_supported_import_attributes};
 use crate::html::module_loading::host_load_imported_module;
 use crate::html::promise_rejection_tracking::host_promise_rejection_tracker;
@@ -550,13 +554,19 @@ fn host_call_job_callback(
 }
 
 /// Sets the agent up with its event loop, and has its VM call the host hooks of this module and of import_meta, for
-/// C++.
+/// C++. With a weak reference to the event loop of the agent's thread, which the hooks then own, the VM schedules its
+/// asynchronous atomic waits on it as well.
+///
+/// # Safety
+///
+/// `async_wait_event_loop` must be null or the reference that install_async_wait_hooks() takes.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_html_initialize_agent(
-    vm: &Vm,
+pub unsafe extern "C" fn web_html_initialize_agent(
     event_loop: &LentCppCell<cpp_class::EventLoop>,
     checkpoint_state: NonNull<MicrotaskCheckpointState>,
+    async_wait_event_loop: Option<NonNull<c_void>>,
 ) {
+    let vm = event_loop.vm();
     set_up_agent_data(
         vm,
         EventLoopOfAgent {
@@ -574,19 +584,25 @@ pub extern "C" fn web_html_initialize_agent(
     vm.set_host_enqueue_finalization_registry_cleanup_job(host_enqueue_finalization_registry_cleanup_job);
     vm.set_host_load_imported_module(host_load_imported_module);
     vm.set_host_ensure_can_add_private_element(host_ensure_can_add_private_element);
+    vm.set_host_ensure_can_compile_strings(host_ensure_can_compile_strings);
     vm.set_host_get_code_for_eval(host_get_code_for_eval);
     vm.set_host_resize_array_buffer(host_resize_array_buffer);
     vm.set_host_grow_shared_array_buffer(host_grow_shared_array_buffer);
+    install_diagnostic_hooks(vm);
+    if let Some(async_wait_event_loop) = async_wait_event_loop {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { install_async_wait_hooks(vm, async_wait_event_loop) };
+    }
 }
 
 /// Queues a microtask whose steps are the GC::Function<void()>, with the document if it is a decoded SVG document, for
 /// C++. https://html.spec.whatwg.org/multipage/webappapis.html#queue-a-microtask
 #[unsafe(no_mangle)]
 pub extern "C" fn web_html_queue_a_microtask(
-    vm: &Vm,
     steps: &LentCppCell<cpp_class::Cell>,
     decoded_svg_document: Option<&LentCppCell<cpp_class::Document>>,
 ) {
+    let vm = Vm::of_this_thread();
     queue_a_microtask(
         vm,
         Microtask::CppSteps(CppStepsMicrotask {
@@ -598,6 +614,7 @@ pub extern "C" fn web_html_queue_a_microtask(
 
 /// perform_a_microtask_checkpoint(), for C++.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_html_perform_a_microtask_checkpoint(vm: &Vm) {
+pub extern "C" fn web_html_perform_a_microtask_checkpoint() {
+    let vm = Vm::of_this_thread();
     perform_a_microtask_checkpoint(vm);
 }

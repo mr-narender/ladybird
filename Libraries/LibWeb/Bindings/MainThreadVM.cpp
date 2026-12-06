@@ -21,12 +21,10 @@
 #include <LibGC/DeferGC.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/SystemTheme.h>
-#include <LibJS/HostClassBuilder.h>
 #include <LibJS/Module.h>
 #include <LibJS/Runtime/Array.h>
 #include <LibJS/Runtime/Environment.h>
 #include <LibJS/Runtime/GlobalEnvironment.h>
-#include <LibJS/Runtime/PrimitiveString.h>
 #include <LibJS/Runtime/VM.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
@@ -39,7 +37,6 @@
 #include <LibWeb/Bindings/WindowExposedInterfaces.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
-#include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/RootedNodeList.h>
@@ -59,6 +56,7 @@
 #include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/Scripting/WorkerAgent.h>
 #include <LibWeb/HTML/Window.h>
+#include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/HTML/WorkletGlobalScope.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Loader/ResourceLoader.h>
@@ -144,75 +142,66 @@ void set_collect_garbage_on_every_allocation_in_new_agents(bool enabled)
     s_collect_garbage_on_every_allocation = enabled;
 }
 
-struct AsyncWaitQueueReference {
-    AK_ALLOC_WITH_KMALLOC;
-    JS::AsyncWaitQueue const* queue;
-    ~AsyncWaitQueueReference() { JS::VM::release_async_wait_queue(queue); }
-};
-
+// NB: The Rust bindings install the host hooks of asynchronous atomic waits, in
+//     Libraries/LibWeb/Bindings/Rust/src/html/async_wait_hooks.rs, which schedule their jobs with these.
 struct AsyncWaitEventLoop {
     AK_ALLOC_WITH_KMALLOC;
     NonnullRefPtr<Core::WeakEventLoopReference> loop;
 };
 
-static void install_async_wait_hooks(JS::VM& vm)
+extern "C" {
+
+void web_html_async_wait_post_to_event_loop(AsyncWaitEventLoop*, void* context, void (*run)(void*), void (*release)(void*));
+void web_html_async_wait_destroy_event_loop(AsyncWaitEventLoop*);
+i32 web_html_async_wait_run_steps_after_a_timeout(Wrappable* global, i32 milliseconds, GC::Cell*, void (*steps)(void*));
+void web_html_async_wait_cancel_timeout(Wrappable* global, i32 timer);
+
+void web_html_async_wait_post_to_event_loop(AsyncWaitEventLoop* event_loop, void* context, void (*run)(void*), void (*release)(void*))
 {
-    auto* event_loop = new AsyncWaitEventLoop { Core::EventLoop::current_weak() };
-    JS::AsyncWaitHooks hooks {};
-    hooks.data = event_loop;
-    hooks.wake = [](void* context, JS::AsyncWaitQueue const* queue) {
-        auto reference = make<AsyncWaitQueueReference>(queue);
-        auto& weak_loop = static_cast<AsyncWaitEventLoop*>(context)->loop;
-        weak_loop->deferred_invoke([reference = move(reference)] {
-            JS::VM::dispatch_async_wait_queue(reference->queue);
-        });
+    // NB: The context is released once, whether the event loop runs the steps or drops them.
+    struct PostedContext {
+        AK_ALLOC_WITH_KMALLOC;
+        void* context;
+        void (*release)(void*);
+        ~PostedContext() { release(context); }
     };
-    hooks.destroy = [](void* context) {
-        delete static_cast<AsyncWaitEventLoop*>(context);
-    };
-    hooks.enqueue_resolution = [](void*, u64 id, JS::Realm& realm) {
-        // https://html.spec.whatwg.org/multipage/webappapis.html#hostenqueuegenericjob
-        // 1. Let global be realm's global object.
-        auto& global = realm.global_object();
-        // 2. Queue a global task on the JavaScript engine task source given global to perform job().
-        HTML::queue_global_task(HTML::Task::Source::JavaScriptEngine, global, GC::create_function(realm.heap(), GC::captures(realm, id), [](auto& realm, auto& id) {
-            HTML::TemporaryExecutionContext context { realm };
-            realm.vm().resolve_async_wait(id);
-        }));
-    };
-    hooks.schedule_timeout = [](void*, u64 id, JS::Realm& realm, double milliseconds) {
-        // https://html.spec.whatwg.org/multipage/webappapis.html#hostenqueuetimeoutjob
-        // 1. Let global be realm's global object.
-        auto& global = realm.global_object();
-        // 2. Let timeoutStep be an algorithm step which queues a global task on the JavaScript engine task source
-        //    given global to perform job().
-        auto timeout_step = GC::create_function(realm.heap(), GC::captures(realm, id), [](auto& realm, auto& id) {
-            realm.vm().async_wait_timer_fired(id);
-            HTML::queue_global_task(HTML::Task::Source::JavaScriptEngine, realm.global_object(), GC::create_function(realm.heap(), GC::captures(realm, id), [](auto& realm, auto& id) {
-                HTML::TemporaryExecutionContext context { realm };
-                realm.vm().timeout_async_wait(id);
-            }));
-        });
-        // AD-HOC: The timer interface takes signed 32-bit milliseconds. Round up fractional waits, and split longer
-        //         waits into chunks; the runtime checks the deadline before timing out the waiter.
-        auto delay = static_cast<i32>(min(ceil(milliseconds), static_cast<double>(NumericLimits<i32>::max())));
-        // 3. Run steps after a timeout given global, "JavaScript", milliseconds, and timeoutStep.
-        if (auto* worklet = impl_from<HTML::WorkletGlobalScope>(&global))
-            return worklet->run_steps_after_a_timeout(delay, timeout_step);
-        return HTML::relevant_window_or_worker_global_scope(global).run_steps_after_a_timeout(delay, timeout_step);
-    };
-    hooks.cancel_timeout = [](void*, JS::Realm& realm, i32 timer) {
-        if (auto* worklet = impl_from<HTML::WorkletGlobalScope>(&realm.global_object()))
-            worklet->cancel_timeout_steps(timer);
-        else
-            HTML::relevant_window_or_worker_global_scope(realm.global_object()).cancel_timeout_steps(timer);
-    };
-    vm.set_async_wait_hooks(hooks);
+    auto posted_context = make<PostedContext>(context, release);
+    event_loop->loop->deferred_invoke([posted_context = move(posted_context), run] {
+        run(posted_context->context);
+    });
+}
+
+void web_html_async_wait_destroy_event_loop(AsyncWaitEventLoop* event_loop)
+{
+    delete event_loop;
+}
+
+i32 web_html_async_wait_run_steps_after_a_timeout(Wrappable* global, i32 milliseconds, GC::Cell* cell, void (*steps)(void*))
+{
+    auto timeout_step = GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *cell }, steps), [](auto& cell, auto& steps) {
+        steps(cell.ptr());
+    });
+    if (auto* worklet = as_if<HTML::WorkletGlobalScope>(*global))
+        return worklet->run_steps_after_a_timeout(milliseconds, timeout_step);
+    if (auto* window = as_if<HTML::Window>(*global))
+        return window->run_steps_after_a_timeout(milliseconds, timeout_step);
+    return as<HTML::WorkerGlobalScope>(*global).run_steps_after_a_timeout(milliseconds, timeout_step);
+}
+
+void web_html_async_wait_cancel_timeout(Wrappable* global, i32 timer)
+{
+    if (auto* worklet = as_if<HTML::WorkletGlobalScope>(*global))
+        worklet->cancel_timeout_steps(timer);
+    else if (auto* window = as_if<HTML::Window>(*global))
+        window->cancel_timeout_steps(timer);
+    else
+        as<HTML::WorkerGlobalScope>(*global).cancel_timeout_steps(timer);
+}
 }
 
 // NB: The Rust bindings implement the microtask queue and the host hooks of promise jobs, in
 //     Libraries/LibWeb/Bindings/Rust/src/html/microtask_queue.rs, which this sets up for the agent.
-extern "C" void web_html_initialize_agent(JS::VM&, HTML::EventLoop&, HTML::MicrotaskCheckpointState&);
+extern "C" void web_html_initialize_agent(HTML::EventLoop&, HTML::MicrotaskCheckpointState&, AsyncWaitEventLoop*);
 
 void initialize_agent(HTML::AgentType type)
 {
@@ -228,9 +217,8 @@ void initialize_agent(HTML::AgentType type)
     }
     vm.set_agent(create_agent(vm.heap(), type));
     auto& event_loop = *static_cast<HTML::Agent&>(*vm.agent()).event_loop;
-    web_html_initialize_agent(vm, event_loop, event_loop.microtask_checkpoint_state());
-    if (Core::EventLoop::is_running())
-        install_async_wait_hooks(vm);
+    auto* async_wait_event_loop = Core::EventLoop::is_running() ? new AsyncWaitEventLoop { Core::EventLoop::current_weak() } : nullptr;
+    web_html_initialize_agent(event_loop, event_loop.microtask_checkpoint_state(), async_wait_event_loop);
 
     vm.heap().set_should_collect_on_every_allocation(s_collect_garbage_on_every_allocation);
 
@@ -241,35 +229,12 @@ void initialize_agent(HTML::AgentType type)
             warnln("Could not set the QoS of an agent's thread: {}", result.error());
     }
 
-    vm.on_unimplemented_property_access = [](auto const& object, auto const& property_key) {
-        dbgln("FIXME: Unimplemented IDL interface: '{}.{}'", object.class_name(), property_key.to_utf16_string());
-    };
-
     // NOTE: We intentionally leak the JavaScript VM, unless the agent is shut down.
     //       This avoids doing an exhaustive garbage collection on process exit.
     vm.ref();
-
-    // 8.1.6.2 HostEnsureCanCompileStrings(realm, parameterStrings, bodyString, codeString, compilationType, parameterArgs, bodyArg), https://html.spec.whatwg.org/multipage/webappapis.html#hostensurecancompilestrings(realm,-parameterstrings,-bodystring,-codestring,-compilationtype,-parameterargs,-bodyarg)
-    vm.host_ensure_can_compile_strings = [](JS::Realm& realm, ReadonlySpan<Utf16String> parameter_strings, Utf16View body_string, Utf16View code_string, JS::CompilationType compilation_type, ReadonlySpan<JS::Value> parameter_args, JS::Value body_arg) -> JS::ThrowCompletionOr<void> {
-        // 1. Perform ? EnsureCSPDoesNotBlockStringCompilation(realm, parameterStrings, bodyString, codeString, compilationType, parameterArgs, bodyArg). [CSP]
-        return ContentSecurityPolicy::ensure_csp_does_not_block_string_compilation(realm, parameter_strings, body_string, code_string, compilation_type, parameter_args, body_arg);
-    };
-
-    vm.host_unrecognized_date_string = [logged_date_hashes = HashTable<u32> {}](Utf16View date) mutable {
-        // Sites construct dates from empty strings on purpose, and retry one bad string on every mouse move, so each
-        // nonempty string is logged once. Pages control how many distinct strings come, so the hashes kept are bounded.
-        static constexpr size_t max_logged_date_hashes = 4096;
-        auto hash = date.hash();
-        if (date.is_empty() || logged_date_hashes.contains(hash))
-            return;
-        if (logged_date_hashes.size() >= max_logged_date_hashes)
-            logged_date_hashes.clear();
-        logged_date_hashes.set(hash);
-        dbgln("Unable to parse date string: \"{}\"", date);
-    };
 }
 
-extern "C" void web_rust_shut_down_agent(JSVM*);
+extern "C" void web_rust_shut_down_agent();
 
 void shut_down_agent()
 {
@@ -306,7 +271,7 @@ void shut_down_agent()
     }
     Platform::EventLoopPlugin::set_discard_deferred_invocations_on_this_thread(false);
 
-    web_rust_shut_down_agent(JS::HostABI::vm_to_abi(vm));
+    web_rust_shut_down_agent();
     ResourceLoader::shut_down();
     Platform::ImageCodecPlugin::shut_down();
 
@@ -457,7 +422,7 @@ private:
         m_palette_impl = Gfx::PaletteImpl::create_with_anonymous_buffer(buffer);
     }
 
-    virtual void visit_edges(JS::Cell::Visitor& visitor) override
+    virtual void visit_edges(GC::Cell::Visitor& visitor) override
     {
         Base::visit_edges(visitor);
         visitor.visit(m_page);

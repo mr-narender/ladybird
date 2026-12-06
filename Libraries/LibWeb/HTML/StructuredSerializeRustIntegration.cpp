@@ -19,7 +19,6 @@
 #include <LibJS/Runtime/Realm.h>
 #include <LibWeb/Bindings/Intrinsics.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
-#include <LibWeb/Bindings/RustSerialization.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/HTML/ImageBitmap.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -43,11 +42,8 @@ void web_structured_serialize_set_storage_record(StorageSerializationRecord*, Re
 
 void web_structured_serialize_ipc_record_data(IPCSerializationRecord const*, ReadonlyBytes* data);
 JSObject* web_structured_serialize_ipc_record_shared_array_buffer(IPCSerializationRecord const*, u32 side_table_index);
-JSCompletion web_structured_serialize_data_clone_error_from_serialization_error(void* realm, ReadonlyBytes message);
-
 bool web_structured_serialize_current_settings_object_agent_cluster(u64* agent_cluster);
 bool web_structured_serialize_current_settings_object_cross_origin_isolated_capability();
-bool web_structured_serialize_realm_agent_cluster(void* realm, u64* agent_cluster);
 
 bool web_structured_serialize_cpp_interface_name(JSObject*, u16* interface_name);
 bool web_structured_serialize_is_exposed(u16 interface_name, void* realm);
@@ -108,13 +104,6 @@ JSObject* web_structured_serialize_ipc_record_shared_array_buffer(IPCSerializati
     return JS::HostABI::object_to_abi(shared_array_buffers[side_table_index].ptr());
 }
 
-JSCompletion web_structured_serialize_data_clone_error_from_serialization_error(void* realm, ReadonlyBytes message)
-{
-    auto& js_realm = realm_from_abi(realm);
-    auto error = AK::Error::from_string_view(StringView { message });
-    return Bindings::completion_to_abi(js_realm, WebIDL::ExceptionOr<JS::Value> { data_clone_error_from_serialization_error(js_realm, error) });
-}
-
 bool web_structured_serialize_current_settings_object_agent_cluster(u64* agent_cluster)
 {
     auto id = current_settings_object().agent_cluster_id();
@@ -127,15 +116,6 @@ bool web_structured_serialize_current_settings_object_agent_cluster(u64* agent_c
 bool web_structured_serialize_current_settings_object_cross_origin_isolated_capability()
 {
     return current_settings_object().cross_origin_isolated_capability() == CanUseCrossOriginIsolatedAPIs::Yes;
-}
-
-bool web_structured_serialize_realm_agent_cluster(void* realm, u64* agent_cluster)
-{
-    auto id = Bindings::principal_host_defined_environment_settings_object(realm_from_abi(realm)).agent_cluster_id();
-    if (!id.has_value())
-        return false;
-    *agent_cluster = *id;
-    return true;
 }
 
 bool web_structured_serialize_cpp_interface_name(JSObject* object, u16* interface_name)

@@ -16,9 +16,7 @@
 #include <LibJS/Runtime/AbstractOperations.h>
 #include <LibJS/Runtime/Completion.h>
 #include <LibJS/Runtime/Error.h>
-#include <LibJS/Runtime/FunctionObject.h>
 #include <LibJS/Runtime/GlobalEnvironment.h>
-#include <LibJS/Runtime/NativeFunction.h>
 #include <LibTextCodec/Decoder.h>
 #include <LibURL/Origin.h>
 #include <LibURL/RustIntegration.h>
@@ -105,18 +103,14 @@ HTML::Window const* window_from_global_object(JS::Object const& object)
     return Bindings::impl_from<HTML::Window>(&object);
 }
 
-JS::HostObject& platform_object_for_window(HTML::Window& window)
-{
-    auto* wrapper = as_platform_object(window.principal_realm().global_object());
-    VERIFY(wrapper);
-    VERIFY(window_from_global_object(*wrapper) == &window);
-    return *wrapper;
-}
-
 JS::HostObject& platform_object_for_window(HTML::Window& window, JS::Realm& realm)
 {
-    auto& wrapper_world = Bindings::host_defined_wrapper_world(realm);
-    return *Bindings::wrap(wrapper_world, realm, GC::Ref { window });
+    return as<JS::HostObject>(*Bindings::web_bindings_wrap(&realm, &window));
+}
+
+static void define_internals_property(JS::Realm& realm, HTML::Window& window, JS::Object& global_object)
+{
+    global_object.define_direct_property("internals"_utf16_fly_string, web_bindings_wrap(&realm, GC::Heap::the().allocate<Internals::Internals>(window).ptr()), JS::default_attributes);
 }
 
 WebIDL::ExceptionOr<void> initialize_window_web_interfaces(HTML::Window& window)
@@ -129,7 +123,10 @@ WebIDL::ExceptionOr<void> initialize_window_web_interfaces(HTML::Window& window,
 {
     auto& global_object = realm.global_object();
 
-    WEB_SET_PROTOTYPE_FOR_INTERFACE_ON(global_object, Window);
+    if (!global_object.shape().prototype()) {
+        static NeverDestroyed<Utf16FlyString> name { "Window"_utf16_fly_string };
+        global_object.set_prototype(&Bindings::ensure_web_prototype<Bindings::WindowPrototype>(realm, *name));
+    }
 
     // OPTIMIZATION: The Window wrapper becomes the internal prototype of its WindowProxy. Mark it
     // as a prototype before adding its many own properties so that attaching it does not copy them.
@@ -142,23 +139,18 @@ WebIDL::ExceptionOr<void> initialize_window_web_interfaces(HTML::Window& window,
     window_global_mixin.define_unforgeable_attributes(realm, global_object);
 
     if (window.is_internals_object_exposed())
-        Bindings::define_internals_property(realm, window, global_object);
+        define_internals_property(realm, window, global_object);
 
     return {};
 }
 
-void define_internals_property(JS::Realm& realm, HTML::Window& window, JS::Object& global_object)
-{
-    global_object.define_direct_property("internals"_utf16_fly_string, wrap(host_defined_wrapper_world(realm), realm, GC::Heap::the().allocate<Internals::Internals>(window)), JS::default_attributes);
-}
-
-JS::Value window_named_item_value(WrapperWorld& wrapper_world, JS::Realm& realm, HTML::Window const& window, Utf16FlyString const& name)
+JS::Value window_named_item_value(JS::Realm& realm, HTML::Window const& window, Utf16FlyString const& name)
 {
     return window.named_item(name).visit(
         [](Empty) -> JS::Value { return JS::js_undefined(); },
         [](GC::Ref<HTML::WindowProxy> const& value) -> JS::Value { return &value->object(); },
-        [&wrapper_world, &realm](GC::Ref<DOM::Element> const& value) -> JS::Value { return wrap(wrapper_world, realm, value); },
-        [&wrapper_world, &realm](GC::Ref<DOM::HTMLCollection> const& value) -> JS::Value { return wrap(wrapper_world, realm, value); });
+        [&realm](GC::Ref<DOM::Element> const& value) -> JS::Value { return web_bindings_wrap(&realm, value.ptr()); },
+        [&realm](GC::Ref<DOM::HTMLCollection> const& value) -> JS::Value { return web_bindings_wrap(&realm, value.ptr()); });
 }
 
 }
@@ -201,8 +193,8 @@ void run_animation_frame_callbacks(DOM::Document& document, double now)
 
 // NB: A GC cell, so that the window's two idle callback lists trace the handler, and with it the WebIDL callback the
 //     handler captures, for exactly as long as the window holds the callback.
-class IdleCallback final : public JS::Cell {
-    GC_CELL(IdleCallback, JS::Cell);
+class IdleCallback final : public GC::Cell {
+    GC_CELL(IdleCallback, GC::Cell);
     GC_DECLARE_ALLOCATOR(IdleCallback);
 
 public:
@@ -251,9 +243,7 @@ JS::Realm& Window::principal_realm() const
     if (m_environment_settings_object)
         return m_environment_settings_object->realm();
 
-    auto wrapper = cached_main_world_wrapper();
-    VERIFY(wrapper);
-    return wrapper->shape().realm();
+    return *Bindings::web_bindings_main_world_wrapper_realm(this);
 }
 
 EnvironmentSettingsObject& Window::relevant_settings_object() const
@@ -264,7 +254,7 @@ EnvironmentSettingsObject& Window::relevant_settings_object() const
     return Bindings::principal_host_defined_environment_settings_object(principal_realm());
 }
 
-void Window::visit_edges(JS::Cell::Visitor& visitor)
+void Window::visit_edges(GC::Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     WindowOrWorkerGlobalScopeMixin::visit_edges(visitor);
@@ -542,7 +532,7 @@ void Window::fire_a_page_transition_event(Utf16FlyString const& event_name, bool
     // with the persisted attribute initialized to persisted,
     // the cancelable attribute initialized to true,
     // the bubbles attribute initialized to true,
-    auto event = create_page_transition_event(relevant_realm(*this), event_name, { .bubbles = true, .cancelable = true }, persisted);
+    auto event = create_page_transition_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*this)), event_name, { .bubbles = true, .cancelable = true }, persisted);
 
     // and legacy target override flag set.
     DOM::EventDispatcher::dispatch(*this, event, true);
@@ -863,8 +853,8 @@ void Window::set_associated_document(DOM::Document& document)
         // The main-world Window wrapper caches the document attribute's JS
         // value. Clear it before changing the native association so the next
         // access wraps the new Document.
-        if (auto wrapper = cached_main_world_wrapper())
-            wrapper->clear_cached_accessor_value("document"_utf16_fly_string);
+        auto name = "document"sv;
+        Bindings::web_bindings_clear_cached_accessor_value_of_main_world_wrapper(this, reinterpret_cast<u8 const*>(name.characters_without_null_termination()), name.length());
     }
     m_associated_document = &document;
 }
@@ -1201,41 +1191,18 @@ GC::Ptr<WindowProxy const> Window::top() const
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-opener
-JS::Value Window::opener() const
+GC::Ptr<WindowProxy> Window::opener() const
 {
     // 1. Let current be this's browsing context.
     auto current = browsing_context();
 
     // 2. If current is null, then return null.
     if (!current)
-        return JS::js_null();
+        return nullptr;
 
     // 3. If current's opener browsing context is null, then return null.
-    auto opener_window_proxy = current->opener_browsing_context_window_proxy();
-    if (!opener_window_proxy)
-        return JS::js_null();
-
     // 4. Return current's opener browsing context's WindowProxy object.
-    return &opener_window_proxy->object();
-}
-
-WebIDL::ExceptionOr<void> Window::set_opener(JS::Value value)
-{
-    // 1. If the given value is null and this's browsing context is non-null, then set this's browsing context's opener browsing context to null.
-    auto browsing_context = this->browsing_context();
-    if (value.is_null() && browsing_context) {
-        browsing_context->set_opener_browsing_context(nullptr);
-        if (auto navigable = this->navigable(); navigable && navigable->active_browsing_context() == browsing_context)
-            navigable->report_opener_browsing_context();
-    }
-
-    // 2. If the given value is non-null, then perform ? DefinePropertyOrThrow(this, "opener", { [[Value]]: the given value, [[Writable]]: true, [[Enumerable]]: true, [[Configurable]]: true }).
-    if (!value.is_null()) {
-        JS::PropertyDescriptor descriptor { .value = value, .writable = true, .enumerable = true, .configurable = true };
-        TRY(relevant_global_object(*this).define_property_or_throw(vm().names.opener, descriptor));
-    }
-
-    return {};
+    return current->opener_browsing_context_window_proxy();
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-parent
@@ -1302,7 +1269,7 @@ GC::Ref<CookieStore::CookieStore> Window::cookie_store()
 {
     // The cookieStore getter steps are to return this’s associated CookieStore.
     if (!m_cookie_store)
-        m_cookie_store = CookieStore::CookieStore::create(relevant_realm(*this));
+        m_cookie_store = CookieStore::CookieStore::create(relevant_settings_object());
     return *m_cookie_store;
 }
 
@@ -1398,7 +1365,7 @@ Optional<Utf16String> Window::prompt(Optional<Utf16String> const& message, Optio
 }
 
 extern "C" {
-void web_window_queue_posted_message(JSVM*, Window*, SerializedTransferRecord*, URL::FFI::FfiOrigin const* target_origin, URL::FFI::FfiOrigin const* source_origin, WindowProxy* source);
+void web_window_queue_posted_message(Window*, SerializedTransferRecord*, URL::FFI::FfiOrigin const* target_origin, URL::FFI::FfiOrigin const* source_origin, WindowProxy* source);
 EnvironmentSettingsObject* web_window_post_message_incumbent_settings();
 void web_window_post_message_settings_origin(EnvironmentSettingsObject*, void*, void (*)(void*, URL::FFI::FfiOrigin const*));
 WindowProxy* web_window_post_message_source(EnvironmentSettingsObject*);
@@ -1450,7 +1417,7 @@ void Window::queue_posted_message(SerializedTransferRecord record, Variant<Utf16
 {
     URL::RustIntegration::lend_origin_to_ffi(source_origin, [&](auto const& source_origin) {
         auto queue = [&](URL::FFI::FfiOrigin const* target) {
-            web_window_queue_posted_message(JS::HostABI::vm_to_abi(vm()), this, &record, target, &source_origin, source.ptr());
+            web_window_queue_posted_message(this, &record, target, &source_origin, source.ptr());
         };
         if (target_origin.has<URL::Origin>())
             URL::RustIntegration::lend_origin_to_ffi(target_origin.get<URL::Origin>(), [&](auto const& target) { queue(&target); });
@@ -1756,7 +1723,7 @@ void Window::scroll(ScrollToOptions const& options, GC::Ptr<WebIDL::Promise> pro
     //     Let scrollPromise be the Promise returned from this step.
     auto scroll_promise = navigable->perform_a_scroll_of_the_viewport({ x, y }, options.behavior, LocalNavigable::ScrollTrigger::Programmatic, relative_displacement);
     if (promise)
-        WebIDL::resolve_promise(*promise, scroll_promise->promise());
+        WebIDL::resolve_promise(*promise, *scroll_promise);
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-window-scroll
@@ -1963,18 +1930,6 @@ GC::Ptr<Selection::Selection> Window::get_selection() const
     return associated_document().get_selection();
 }
 
-// https://html.spec.whatwg.org/multipage/obsolete.html#dom-window-captureevents
-void Window::capture_events()
-{
-    // Do nothing.
-}
-
-// https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-releaseevents
-void Window::release_events()
-{
-    // Do nothing.
-}
-
 // https://html.spec.whatwg.org/multipage/obsolete.html#dom-external
 GC::Ref<External> Window::external()
 {
@@ -2096,8 +2051,7 @@ Vector<Utf16FlyString> Window::supported_property_names() const
 
     // - the value of the name content attribute for all embed, form, img, and object elements
     //   that have a non-empty name content attribute and are in a document tree with window's associated Document as their root; and
-    // - the value of the id content attribute for all HTML elements that have a non-empty id content attribute
-    //   and are in a document tree with window's associated Document as their root.
+    // - the ID of all elements that have an ID and are in a document tree with window's associated Document as their root.
     for (auto element : associated_document().potentially_named_elements()) {
         if (!is_named_element_by_name(*element))
             continue;
@@ -2195,7 +2149,7 @@ Window::NamedObjects Window::named_objects(Utf16View name)
 
     // embed, form, img, or object elements that have a name content attribute whose value is name
     // and are in a document tree with window's associated Document as their root; and
-    // HTML elements that have an id content attribute whose value is name and are in a document tree with window's associated Document as their root.
+    // elements whose ID is name and that are in a document tree with window's associated Document as their root.
     for (auto element : associated_document().potentially_named_elements()) {
         if (element->id().has_value()) {
             // NOTE: The element will be added when we iterate over the element_by_id() map below.

@@ -10,7 +10,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
-use libjs_rust::api::{MarkedVec, RawNativeFunctionResult, Trace, Value, Vm};
+use libjs_rust::api::{Gc, MarkedVec, Object, Trace, Value, Vm};
 use liburl_rust::origin::{Host, Origin};
 use liburl_rust::{FfiOrigin, FfiUrlHost, Url};
 use libweb_rust::dom::bindings::{
@@ -32,13 +32,14 @@ use crate::animations::animation_timeline::{AnyAnimationTimeline, timeline_objec
 use crate::animations::document_or_shadow_root;
 use crate::animations::document_timeline::DocumentTimeline;
 use crate::bindings::callback::{CallbackInterface, CallbackInterfaceObject};
-use crate::bindings::conversions::{CppInterface, UsvString};
+use crate::bindings::conversions::{CppInterface, UsvString, window_proxy_in_realm};
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, WeakCppCell, cpp_class, vm_of_cell};
 use crate::bindings::dom_node::{
     DomNode, check_validity, dom_exception, hook_exception, kept_collection, validate_and_extract_exception,
     wrapped_cpp_object,
 };
 use crate::bindings::dom_range::DomRange;
+use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{Ref, cell_from_abi, cell_into_abi};
 use crate::bindings::promise::{WebIdlPromise, promise_from_abi};
 use crate::bindings::{CallContext, WebIdlResult};
@@ -55,7 +56,7 @@ use crate::x_path::x_path_expression::XPathExpression;
 use crate::x_path::x_path_result::XPathResult;
 
 unsafe extern "C" {
-    fn web_dom_document_create_for_constructor(realm: *mut c_void) -> *mut c_void;
+    fn web_dom_document_create_for_constructor(window: *mut c_void) -> *mut c_void;
     fn web_bindings_is_a_registrable_domain_suffix_of_or_is_equal_to(
         host_suffix_string: usize,
         original_host: *const FfiUrlHost,
@@ -76,7 +77,7 @@ unsafe extern "C" {
     fn web_bindings_document_observe_visibility_state(
         document: *mut c_void,
         cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, *mut c_void, bool),
+        steps: unsafe extern "C" fn(*mut c_void, bool),
     ) -> *mut c_void;
     fn web_bindings_document_has_been_destroyed(document: *mut c_void) -> bool;
     fn web_bindings_document_url(document: *mut c_void) -> liburl_rust::RustUrl;
@@ -190,12 +191,12 @@ impl CppDocument {
         }
     }
 
-    /// Calls the steps with the VM, the cell and whether the Document is visible whenever its visibility state
+    /// Calls the steps with the cell and whether the Document is visible whenever its visibility state
     /// changes, for as long as the returned DocumentObserver lives.
     pub(crate) fn observe_visibility_state(
         &self,
         cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, *mut c_void, bool),
+        steps: unsafe extern "C" fn(*mut c_void, bool),
     ) -> CppCell {
         // SAFETY: The Document and the cell are live, and LibWeb returns a live DocumentObserver.
         unsafe {
@@ -779,7 +780,7 @@ unsafe extern "C" {
     fn web_dom_document_ready_state(document: *mut c_void) -> u8;
     fn web_dom_document_element(document: *mut c_void, which: DocumentElement) -> *mut NodeCell;
     fn web_dom_document_object(document: *mut c_void, which: DocumentObject) -> *mut c_void;
-    fn web_dom_document_default_view(document: *mut c_void, realm: *mut c_void) -> Value;
+    fn web_dom_document_default_view(document: *mut c_void) -> *mut c_void;
     fn web_dom_document_create_element(
         exception: *mut HookException,
         document: *mut c_void,
@@ -810,12 +811,13 @@ unsafe extern "C" {
     ) -> bool;
     fn web_dom_document_open(exception: *mut HookException, document: *mut c_void) -> bool;
     fn web_dom_document_open_window(
+        exception: *mut HookException,
         document: *mut c_void,
-        realm: *mut c_void,
         url: usize,
         name: usize,
         features: usize,
-    ) -> RawNativeFunctionResult;
+        result: *mut *mut c_void,
+    ) -> bool;
     fn web_dom_document_close(exception: *mut HookException, document: *mut c_void) -> bool;
     fn web_dom_document_write(
         exception: *mut HookException,
@@ -1074,13 +1076,13 @@ pub(crate) fn ready_state(this: &DomNode, _: &mut CallContext) -> WebIdlResult<D
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-document-defaultview
-pub(crate) fn default_view(this: &DomNode, cx: &mut CallContext) -> WebIdlResult<Option<CppInterface>> {
-    // SAFETY: The node is a live document, and the realm is live.
-    let window_proxy = unsafe { web_dom_document_default_view(document_ptr(this), cx.realm().as_ptr().cast()) };
-    // SAFETY: LibWeb returns null or a WindowProxy.
-    Ok(window_proxy
-        .is_object()
-        .then(|| unsafe { CppInterface::from_wrapper(window_proxy.as_object()) }))
+pub(crate) fn default_view(this: &DomNode, _: &mut CallContext) -> WebIdlResult<Option<CppInterface>> {
+    // NB: The conversion to a JS value finds the object that scripts of the realm of the call see for the WindowProxy.
+    // SAFETY: The node is a live document.
+    let window_proxy = unsafe { web_dom_document_default_view(document_ptr(this)) };
+    // SAFETY: LibWeb returns null or the live object of a WindowProxy.
+    Ok(NonNull::new(window_proxy.cast::<Object>())
+        .map(|window_proxy| unsafe { CppInterface::from_wrapper(Gc::from_non_null(window_proxy)) }))
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#designMode
@@ -1260,21 +1262,20 @@ pub(crate) fn open_window(
     name: Utf16String,
     features: Utf16String,
 ) -> WebIdlResult<Option<CppInterface>> {
-    // SAFETY: The node is a live document, the realm is live, and the strings are lent for the call.
-    let window_proxy = unsafe {
+    let mut window_proxy = core::ptr::null_mut();
+    // SAFETY: The node is a live document, and the strings are lent for the call.
+    run_document_steps(this, |exception| unsafe {
         web_dom_document_open_window(
+            exception,
             document_ptr(this),
-            cx.realm().as_ptr().cast(),
             url.as_utf16_string().raw_identity(),
             name.raw_identity(),
             features.raw_identity(),
+            &raw mut window_proxy,
         )
-    }
-    .into_completion()?;
-    // SAFETY: LibWeb returns null or a WindowProxy.
-    Ok(window_proxy
-        .is_object()
-        .then(|| unsafe { CppInterface::from_wrapper(window_proxy.as_object()) }))
+    })?;
+    // SAFETY: LibWeb wrote null or a live WindowProxy where the call completed normally.
+    Ok(unsafe { window_proxy_in_realm(cx, window_proxy) })
 }
 
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-close
@@ -1460,8 +1461,10 @@ pub(crate) fn construct(cx: &mut CallContext) -> WebIdlResult<DomNode> {
     // The new Document() constructor steps are to set this’s origin to the origin of current global object’s
     // associated Document.
     // NB: C++ creates the document, with the Window of the current realm as its relevant global object.
-    // SAFETY: The realm is live, and its global object is a Window, as Document is exposed only to Window.
-    let document = unsafe { web_dom_document_create_for_constructor(cx.realm().as_ptr().cast()) };
+    let window = window_from_global_object(cx.realm().global_object())
+        .expect("Document is exposed only to Window, so the current global object is a Window");
+    // SAFETY: The Window is live.
+    let document = unsafe { web_dom_document_create_for_constructor(window.as_ptr()) };
     // SAFETY: LibWeb returns a live Document.
     Ok(unsafe { DomNode::from_ptr(document) }.expect("LibWeb creates the document"))
 }

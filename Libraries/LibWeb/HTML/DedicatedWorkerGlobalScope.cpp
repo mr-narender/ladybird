@@ -26,6 +26,9 @@
 
 namespace Web::HTML {
 
+// NB: Defined by the Rust bindings, in Libraries/LibWeb/Bindings/Rust/src/html/window_or_worker_global_scope.rs.
+extern "C" void web_html_invoke_frame_request_callback(WebIDL::CallbackType&, double now);
+
 GC_DEFINE_ALLOCATOR(DedicatedWorkerGlobalScope);
 
 DedicatedWorkerGlobalScope::DedicatedWorkerGlobalScope(GC::Ref<Web::Page> page)
@@ -78,10 +81,10 @@ WebIDL::ExceptionOr<WebIDL::UnsignedLong> DedicatedWorkerGlobalScope::request_an
     // 3. Increment target's animation frame callback identifier by one, and let handle be the result.
     // 4. Let callbacks be target's map of animation frame callbacks.
     // 5. Set callbacks[handle] to callback.
-    auto handle = animation_frame_callback_driver().add(GC::create_function(heap(), GC::captures(*this, callback), [](auto& self, auto& callback, double now) {
+    // NB: The callback function is of this realm, to whose console the Rust bindings report what it throws.
+    auto handle = animation_frame_callback_driver().add(GC::create_function(heap(), GC::captures(callback), [](auto& callback, double now) {
         // Invoke callback with « now » and "report".
-        JS::Value arguments[] { JS::Value(now) };
-        WebIDL::web_webidl_invoke_callback_and_report_exception_in_realm(self.vm(), *callback, arguments, 1, self.realm());
+        web_html_invoke_frame_request_callback(*callback, now);
     }));
     schedule_rendering_update();
 
@@ -181,14 +184,6 @@ void DedicatedWorkerGlobalScope::visit_edges(Cell::Visitor& visitor)
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#dom-dedicatedworkerglobalscope-postmessage
-WebIDL::ExceptionOr<void> DedicatedWorkerGlobalScope::post_message(JS::Realm& realm, JS::Value message, GC::RootVector<GC::Ref<JS::Object>> const& transfer)
-{
-    // The postMessage(message, transfer) and postMessage(message, options) methods on DedicatedWorkerGlobalScope objects act as if,
-    // when invoked, it immediately invoked the respective postMessage(message, transfer) and postMessage(message, options)
-    // on the port, with the same arguments, and returned the same return value.
-    return m_internal_port->post_message(realm, message, transfer);
-}
-
 void DedicatedWorkerGlobalScope::set_onmessage(WebIDL::CallbackType* callback)
 {
     set_event_handler_attribute(EventNames::message, callback);
