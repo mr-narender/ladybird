@@ -19,8 +19,8 @@ namespace Web::HTML {
 WebIDL::ExceptionOr<bool> NavigatorBeaconPartial::send_beacon(Utf16View url, Fetch::BodyInitABI const* data)
 {
     auto& navigator = as<Navigator>(*this);
-    auto& realm = navigator.window().principal_realm();
     auto& relevant_settings_object = HTML::relevant_settings_object(navigator.window());
+    auto& realm = relevant_settings_object.realm();
 
     // 1. Set base to this's relevant settings object's API base URL.
     // NB: This is handled by the encoding_parse_url() call below.
@@ -89,7 +89,7 @@ WebIDL::ExceptionOr<bool> NavigatorBeaconPartial::send_beacon(Utf16View url, Fet
     req->set_unsafe_request(true);
 
     // 7.2 Fetch req.
-    (void)Fetch::Fetching::fetch(realm, req, Fetch::Infrastructure::FetchAlgorithms::create(Fetch::Infrastructure::FetchAlgorithms::Input { Fetch::Engine::BodyIntent::DrainAndDiscard }));
+    (void)Fetch::Fetching::fetch(relevant_settings_object, req, Fetch::Infrastructure::FetchAlgorithms::create(Fetch::Infrastructure::FetchAlgorithms::Input { Fetch::Engine::BodyIntent::DrainAndDiscard }));
 
     return true;
 }

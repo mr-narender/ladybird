@@ -76,14 +76,14 @@
 namespace Web::HTML {
 
 // NB: Keep the element from growing; its state moves to Rust over time.
-static_assert(sizeof(HTMLInputElement) == 296);
+static_assert(sizeof(HTMLInputElement) == 256);
 
 static GC::Ref<DOM::Event> create_event_for_element(HTMLElement& element, Utf16FlyString const& event_name, DOM::EventInit const& event_init = {})
 {
     return DOM::Event::create(
         event_name,
         event_init,
-        HighResolutionTime::current_high_resolution_time(relevant_global_object(element)));
+        HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element)));
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#value-sanitization-algorithm
@@ -177,6 +177,13 @@ void HTMLInputElement::visit_edges(Cell::Visitor& visitor)
     }
     visitor.visit(m_radio_button_group_membership.legacy_pre_activation_behavior_checked_element_in_group);
     visitor.visit(m_radio_button_group_membership.scope);
+}
+
+void HTMLInputElement::finalize()
+{
+    Base::finalize();
+    if (auto* state = m_type_specific_state.ptr())
+        state->image_button_image_provider.unregister_with_decoded_image_data_if_needed();
 }
 
 HTMLInputElement::TextInputParts& HTMLInputElement::ensure_text_input_parts()
@@ -422,7 +429,7 @@ void HTMLInputElement::show_the_picker_if_applicable()
     // To show the picker, if applicable for an input element element:
 
     // 1. If element's relevant global object does not have transient activation, then return.
-    auto* relevant_window = window_from_global_object(relevant_global_object(*this));
+    auto* relevant_window = as_if<Window>(*document().relevant_global_event_target());
     if (!relevant_window)
         return;
     if (!relevant_window->has_transient_activation())
@@ -512,7 +519,7 @@ WebIDL::ExceptionOr<void> HTMLInputElement::show_picker()
     }
 
     // 3. If this's relevant global object does not have transient activation, then throw a "NotAllowedError" DOMException.
-    auto* relevant_window = window_from_global_object(relevant_global_object(*this));
+    auto* relevant_window = as_if<Window>(*document().relevant_global_event_target());
     if (!relevant_window || !relevant_window->has_transient_activation()) {
         return WebIDL::NotAllowedError::create("Too long since user activation to show picker"_utf16);
     }
@@ -766,6 +773,11 @@ bool HTMLInputElement::run_input_step(DOM::RustFFI::InputStep step, bool flag)
         Painting::push_form_control_paint_facts(*this);
         set_needs_repaint(InvalidateDisplayList::PaintCommands);
         return false;
+    case DOM::RustFFI::InputStep::CheckednessOfNewElementChanged:
+        // OPTIMIZATION: The element is new and not connected, so it has no style to invalidate and no box to paint.
+        if (document().page().accessibility_interested())
+            document().invalidate_cached_accessibility_data(*this);
+        return false;
     case DOM::RustFFI::InputStep::IndeterminatenessChanged:
         CSS::Invalidation::invalidate_style_after_indeterminate_state_change(*this, flag);
         // The accessibility tree reports this state, with nothing else about the element changing.
@@ -789,6 +801,8 @@ bool HTMLInputElement::run_input_step(DOM::RustFFI::InputStep step, bool flag)
             // AD-HOC: Changing the value may change which validity pseudo-classes match.
             CSS::Invalidation::invalidate_style_after_validity_change(*this);
 
+            if (!value.is_empty())
+                ensure_text_node();
             if (m_text_node) {
                 m_text_node->set_data(value);
                 update_text_input_decorations();
@@ -811,6 +825,8 @@ bool HTMLInputElement::run_input_step(DOM::RustFFI::InputStep step, bool flag)
         return false;
     }
     case DOM::RustFFI::InputStep::ShowResetValue:
+        if (!m_text_control_core.value.is_empty())
+            ensure_text_node();
         if (m_text_node) {
             m_text_node->set_data(m_text_control_core.value);
             update_text_input_decorations();
@@ -834,6 +850,9 @@ bool HTMLInputElement::run_input_step(DOM::RustFFI::InputStep step, bool flag)
         return false;
     case DOM::RustFFI::InputStep::UpdateTextInputDecorations:
         update_text_input_decorations();
+        return false;
+    case DOM::RustFFI::InputStep::EnsureTextNode:
+        ensure_text_node();
         return false;
     }
     VERIFY_NOT_REACHED();
@@ -1184,7 +1203,7 @@ void HTMLInputElement::update_image_button_alt_text_shadow_tree()
     // Whether an image button renders as its alternative text decides which box it asks for.
     CSS::record_element_box_kind(*this);
 
-    if (!shadow_root() && !has_style())
+    if (!shadow_root() && !installed_style_needs_shadow_tree())
         return;
 
     auto alt_text = get_attribute_value(HTML::AttributeNames::alt);
@@ -1282,11 +1301,12 @@ void HTMLInputElement::create_text_input_shadow_tree()
         }
         MUST(text_container->append_child(*text_input_parts.inner_text_element));
 
-        m_text_node = DOM::Text::create(document(), m_text_control_core.value);
-        if (type_state() == TypeAttributeState::Password)
-            m_text_node->set_is_password_input({}, true);
-        handle_maxlength_attribute();
-        MUST(text_input_parts.inner_text_element->append_child(*m_text_node));
+        // OPTIMIZATION: An input with no value shows no text, so it makes the text node only once it has a value to
+        //               show or is focused, where the caret is painted in the node. Until then the box of the element
+        //               above has the baselines of the empty line the node would make.
+        m_text_node = nullptr;
+        if (!m_text_control_core.value.is_empty() || document().focused_area().ptr() == this)
+            ensure_text_node();
     }
 
     text_input_parts.placeholder_element = nullptr;
@@ -1686,7 +1706,7 @@ void HTMLInputElement::user_interaction_did_change_input_value(Utf16FlyString co
     input_event_init.data = data;
     // https://w3c.github.io/uievents/#dom-inputevent-iscomposing
     input_event_init.is_composing = document().is_input_method_composing();
-    auto input_event = UIEvents::create_input_event_from_platform_event(HTML::EventNames::input, input_event_init, {}, HighResolutionTime::current_high_resolution_time(relevant_global_object(*this)));
+    auto input_event = UIEvents::create_input_event_from_platform_event(HTML::EventNames::input, input_event_init, {}, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this)));
     dispatch_event(*input_event);
     // and any time the user commits the change, the user agent must queue an element task on the user interaction task source given the input
     // element to set its user validity to true and fire an event named change at the input element, with the bubbles attribute initialized to true.
@@ -1809,7 +1829,8 @@ void HTMLInputElement::did_receive_focus()
         update_date_time_field_elements();
     }
 
-    if (!m_text_node)
+    // NB: The caret of a focused input is painted in its text node, which an input with no value has not made yet.
+    if (!ensure_text_node())
         return;
     m_text_node->set_needs_repaint(InvalidateDisplayList::PaintCommands);
 
@@ -1848,9 +1869,13 @@ void HTMLInputElement::did_lose_focus()
         commit_pending_changes();
 }
 
+// NB: own_attribute_change_step_names lists every name this acts on.
 void HTMLInputElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
 {
-    Base::attribute_changed(name, old_value, value, namespace_);
+    // OPTIMIZATION: The attribute change steps of HTMLElement and DOM::Element act on none of the type, checked and
+    //               value attributes, which change the most on an input element, so those leave them out.
+    if (namespace_.has_value() || !name.is_one_of(HTML::AttributeNames::type, HTML::AttributeNames::checked, HTML::AttributeNames::value))
+        Base::attribute_changed(name, old_value, value, namespace_);
     if (namespace_.has_value())
         return;
 
@@ -1990,6 +2015,8 @@ void HTMLInputElement::value_attribute_changed(Optional<Utf16String> const& valu
     else
         m_text_control_core.value = {};
 
+    if (!m_text_control_core.value.is_empty())
+        ensure_text_node();
     if (m_text_node)
         m_text_node->set_data(m_text_control_core.value);
 
@@ -2071,8 +2098,14 @@ void HTMLInputElement::type_attribute_changed(TypeAttributeState old_state, Type
 
     // 4. Update the element's rendering and behavior to the new state's.
     set_class_state(to_underlying(new_state));
-    if (auto* state = m_type_specific_state.ptr())
+    if (auto* state = m_type_specific_state.ptr()) {
         state->search_clear_button = nullptr;
+        // NB: Only an image button shows the image it fetched, so only one hears of changes to the image.
+        if (new_state == TypeAttributeState::ImageButton)
+            state->image_button_image_provider.register_with_decoded_image_data_if_needed();
+        else
+            state->image_button_image_provider.unregister_with_decoded_image_data_if_needed();
+    }
     // NB: Which box the element gets depends on its state.
     set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::HTMLInputElementTypeAttribute);
     // Only the Image Button state maps align, border, width, height, hspace and vspace to hints,
@@ -2093,8 +2126,11 @@ void HTMLInputElement::type_attribute_changed(TypeAttributeState old_state, Type
     if (is_connected())
         CSS::Invalidation::invalidate_style_after_focused_element_keyboard_input_change(document());
     clear_element_reference_pseudo_elements();
-    auto should_materialize_shadow_tree = shadow_root() || has_style();
+    auto should_materialize_shadow_tree = shadow_root() || installed_style_needs_shadow_tree();
     set_shadow_root(nullptr);
+    // NB: The shadow tree is made again below only where it is needed, so nothing of the old one may stay referenced.
+    m_text_node = nullptr;
+    m_text_input_parts = nullptr;
     if (auto* state = m_type_specific_state.ptr()) {
         state->image_button_alt_text_node = nullptr;
         state->date_time_fields_container = nullptr;
@@ -2109,6 +2145,10 @@ void HTMLInputElement::type_attribute_changed(TypeAttributeState old_state, Type
 
     // 6. Invoke the value sanitization algorithm, if one is defined for the type attribute's new state.
     m_text_control_core.value = sanitize_value(*this, move(m_text_control_core.value));
+    // NB: The text node of the editor, made again with the shadow tree above, holds the value from before it was
+    //     sanitized.
+    if (auto* text_input_parts = m_text_input_parts.ptr(); m_text_node && text_input_parts && m_text_node->parent() == text_input_parts->inner_text_element.ptr())
+        m_text_node->set_data(m_text_control_core.value);
 
     // 7. Let previouslySelectable be true if setRangeText() previously applied to the element, and false otherwise.
     auto previously_selectable = has_type_fact(old_state, DOM::RustFFI::INPUT_FACT_SELECTION_APPLIES);
@@ -2124,9 +2164,45 @@ void HTMLInputElement::type_attribute_changed(TypeAttributeState old_state, Type
     }
 }
 
+// OPTIMIZATION: An input that generates no box needs no shadow tree, which is rendering state only. So the tree is made
+//               as the style update installs a style of the input that is not display:none and not in a display:none
+//               subtree, and its elements arrive in the next pass of that same style update, before layout reads them.
+//               An input that is display:none, such as the hidden edit field of a list row, never makes one.
+GC::Ptr<DOM::Text> HTMLInputElement::ensure_text_node()
+{
+    if (m_text_node)
+        return m_text_node;
+    auto* text_input_parts = m_text_input_parts.ptr();
+    if (!text_input_parts || !text_input_parts->inner_text_element)
+        return nullptr;
+    // NB: An input without the node has an empty value, or a value that the steps that called this are about to show.
+    m_text_node = DOM::Text::create(document(), m_text_control_core.value);
+    if (type_state() == TypeAttributeState::Password)
+        m_text_node->set_is_password_input({}, true);
+    handle_maxlength_attribute();
+    MUST(text_input_parts->inner_text_element->append_child(*m_text_node));
+    return m_text_node;
+}
+
+bool HTMLInputElement::is_inner_editor_of_text_input(DOM::Element const& element)
+{
+    auto const* shadow_root = as_if<DOM::ShadowRoot>(element.root());
+    if (!shadow_root || !shadow_root->is_user_agent_internal())
+        return false;
+    auto const* input = as_if<HTMLInputElement>(shadow_root->host());
+    return input && input->m_text_input_parts && input->m_text_input_parts->inner_text_element.ptr() == &element;
+}
+
+bool HTMLInputElement::installed_style_needs_shadow_tree() const
+{
+    auto const& style = installed_style();
+    return style && !has_flag(style.dependency_flags(), CSS::StyleRecordDependencyFlag::InDisplayNoneSubtree);
+}
+
 void HTMLInputElement::computed_properties_changed()
 {
-    create_shadow_tree_if_needed();
+    if (installed_style_needs_shadow_tree())
+        create_shadow_tree_if_needed();
     update_shadow_tree();
 }
 
@@ -2169,16 +2245,18 @@ WebIDL::ExceptionOr<void> HTMLInputElement::handle_src_attribute(Utf16View value
     //     the networking task source once the resource has been fetched (defined below) has been run.
     state.load_event_delayer.emplace(document());
 
+    state.image_button_image_provider.unregister_with_decoded_image_data_if_needed();
     state.resource_request = SharedResourceRequest::get_or_create(document(), *request);
     CSS::record_element_replaced_content_input(*this);
     state.resource_request->add_callbacks(
         GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
+            self.m_type_specific_state->image_button_image_provider.register_with_decoded_image_data_if_needed();
             CSS::record_element_replaced_content_input(self);
             // 1. If the download was successful and the image is available, queue an element task on the user interaction
             //    task source given the input element to fire an event named load at the input element.
             self.queue_an_element_task(HTML::Task::Source::UserInteraction, GC::create_function(GC::Heap::the(), GC::captures(self), [](auto& self) {
                 self.dispatch_event(DOM::Event::create(HTML::EventNames::load,
-                    HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(self))));
+                    HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(self))));
             }));
 
             self.m_type_specific_state->load_event_delayer.clear();
@@ -2191,7 +2269,7 @@ WebIDL::ExceptionOr<void> HTMLInputElement::handle_src_attribute(Utf16View value
             //    given the input element to fire an event named error on the input element.
             self.queue_an_element_task(HTML::Task::Source::UserInteraction, GC::create_function(GC::Heap::the(), GC::captures(self), [](auto& self) {
                 self.dispatch_event(DOM::Event::create(HTML::EventNames::error,
-                    HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(self))));
+                    HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(self))));
             }));
 
             self.m_type_specific_state->load_event_delayer.clear();
@@ -2457,9 +2535,9 @@ void HTMLInputElement::inserted()
 {
     Base::inserted();
 
-    // NB: The user-agent shadow tree is rendering state. It is created when a connected control first participates in
-    //     a style update, before computed properties are assigned. Creating it in the insertion steps would also
-    //     materialize controls in detached and short-lived trees.
+    // NB: The user-agent shadow tree is rendering state. It is created when a style update installs a style that gives
+    //     the connected control a box, see installed_style_needs_shadow_tree(). Creating it in the insertion steps
+    //     would also materialize controls in detached and short-lived trees, and in display:none ones.
 
     // https://html.spec.whatwg.org/multipage/input.html#radio-button-state-(type=radio)
     // When any of the following phenomena occur, if the element's checkedness state is true after the occurrence,
@@ -2655,7 +2733,7 @@ bool HTMLInputElement::before_stepping_by_user_interaction(Utf16String const& va
     UIEvents::InputEventOptions before_input_event_init;
     before_input_event_init.input_type = UIEvents::InputTypes::insertText;
     before_input_event_init.data = value_as_string;
-    auto before_input_event = UIEvents::create_input_event_from_platform_event(UIEvents::EventNames::beforeinput, before_input_event_init, {}, HighResolutionTime::current_high_resolution_time(relevant_global_object(*this)));
+    auto before_input_event = UIEvents::create_input_event_from_platform_event(UIEvents::EventNames::beforeinput, before_input_event_init, {}, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this)));
     if (!dispatch_event(before_input_event) || !document().is_fully_active())
         return false;
     return type_state() == type_state_before_event && is_mutable();

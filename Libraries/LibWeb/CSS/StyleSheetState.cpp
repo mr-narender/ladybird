@@ -310,14 +310,14 @@ void StyleSheetState::remove_rule(u32 index)
 }
 
 // https://drafts.csswg.org/cssom/#dom-cssstylesheet-replace
-GC::Ref<WebIDL::Promise> StyleSheetState::replace(Utf16String text)
+// NB: The bindings create the promise in the realm of the call, which is that of the world of the caller.
+void StyleSheetState::replace(Utf16String text, GC::Ref<WebIDL::Promise> promise)
 {
     // NB: The bindings rejected a sheet that is not constructed, or whose modification is disallowed. A constructed
     //     sheet remembers the document whose realm created it.
     VERIFY(constructed());
     VERIFY(!disallow_modification());
     auto& realm = HTML::relevant_realm(*constructor_document());
-    auto promise = WebIDL::create_promise_for(*constructor_document());
     set_disallow_modification(true);
     Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(realm.heap(), GC::captures(GC::Ref { cssom_sheet() }, realm, move(text), GC::Root(promise)), [](auto& sheet, auto& realm, auto& text, auto& promise) {
         HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
@@ -333,9 +333,8 @@ GC::Ref<WebIDL::Promise> StyleSheetState::replace(Utf16String text)
 
         // 4. Unset sheet’s disallow modification flag.
         state.set_disallow_modification(false);
-        WebIDL::resolve_promise(realm, *promise, sheet);
+        WebIDL::resolve_promise(*promise, sheet);
     }));
-    return promise;
 }
 
 // https://drafts.csswg.org/cssom/#synchronously-replace-the-rules-of-a-cssstylesheet

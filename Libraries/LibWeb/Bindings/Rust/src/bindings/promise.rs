@@ -19,7 +19,7 @@ use libjs_rust::api::{
 };
 
 use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::environment_settings_object::settings_object_of_realm;
+use crate::bindings::environment_settings_object::{relevant_settings_object, settings_object_of_realm};
 use crate::bindings::interface::{with_temporary_execution_context, with_temporary_execution_context_and_callbacks};
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::html::microtask_queue::queue_a_microtask_to_call;
@@ -45,11 +45,11 @@ unsafe extern "C" {
     /// HTML::queue_a_task() queues one without a document. The cell lives until then.
     fn web_bindings_queue_a_task(task_source: u8, cell: *mut c_void, steps: unsafe extern "C" fn(*mut c_void));
 
-    /// Queues a global task on the task source, an HTML::Task::Source, with the global object, that calls the steps with
-    /// the cell, as HTML::queue_global_task() queues one. The cell lives until then. Returns the task's
-    /// HTML::TaskID.
+    /// Queues a global task on the task source, an HTML::Task::Source, with the global object of the settings object,
+    /// that calls the steps with the cell, as HTML::queue_global_task() queues one. The cell lives until then. Returns
+    /// the task's HTML::TaskID.
     fn web_bindings_queue_a_global_task(
-        global_object: *mut c_void,
+        global_settings_object: *mut c_void,
         task_source: u8,
         cell: *mut c_void,
         steps: unsafe extern "C" fn(*mut c_void),
@@ -63,7 +63,7 @@ unsafe extern "C" {
     fn web_bindings_currently_running_task(settings_object: *mut c_void) -> u64;
 
     /// Spins the event loop until the promise, a Promise, is no longer pending.
-    fn web_bindings_spin_until_promise_is_settled(promise: *mut c_void);
+    fn web_bindings_spin_until(cell: *mut c_void, condition: unsafe extern "C" fn(*mut c_void) -> bool);
 }
 
 /// The task sources of HTML::Task::Source that the bindings queue tasks on.
@@ -771,9 +771,15 @@ pub(crate) fn queue_a_global_task<C: Trace + Clone + 'static>(
     steps: fn(&Vm, C),
 ) -> TaskId {
     let cell = pending_steps(vm, captures, steps);
-    // SAFETY: The global object and the cell are live.
+    let global_settings_object = relevant_settings_object(global);
+    // SAFETY: The settings object and the cell are live.
     TaskId(unsafe {
-        web_bindings_queue_a_global_task(global.as_ptr().cast(), task_source as u8, cell, run_pending_steps)
+        web_bindings_queue_a_global_task(
+            global_settings_object.as_ptr(),
+            task_source as u8,
+            cell,
+            run_pending_steps,
+        )
     })
 }
 
@@ -794,8 +800,13 @@ pub(crate) fn currently_running_task(realm: Gc<Realm>) -> TaskId {
 
 /// Spins the event loop until the promise is fulfilled or rejected.
 pub(crate) fn spin_until_promise_is_settled(promise: WebIdlPromise) {
+    unsafe extern "C" fn is_settled(promise: *mut c_void) -> bool {
+        // SAFETY: The event loop lends the condition the promise, which it keeps alive while it spins.
+        let promise = unsafe { Gc::<Promise>::from_non_null(NonNull::new_unchecked(promise.cast())) };
+        promise.state() != PromiseState::Pending
+    }
     // SAFETY: The promise is live.
-    unsafe { web_bindings_spin_until_promise_is_settled(promise_object(promise).as_ptr().cast()) };
+    unsafe { web_bindings_spin_until(promise_object(promise).as_ptr().cast(), is_settled) };
 }
 
 /// The [[Promise]] of a promise capability that LibWeb created, which is a Promise.

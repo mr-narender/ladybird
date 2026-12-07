@@ -65,7 +65,6 @@ use super::prefix::ElementPrefix;
 use super::prefix::HTMLElementPrefix;
 use super::prefix::NodePrefix;
 use super::prefix::ShadowRootPrefix;
-use super::prefix::TextPrefix;
 use super::prefix::prefix_of;
 use super::slots::ShadowRootCore;
 use super::slots::SlotCore;
@@ -363,7 +362,7 @@ impl NodeRef {
     /// no element.
     #[inline(always)]
     pub(super) fn attribute_map_cell(&self) -> Option<NonNull<NodeCell>> {
-        let compressed = self.element_core()?.attribute_list().attribute_map()?.get();
+        let compressed = self.element_core()?.data().attribute_map()?.get();
         // NB: A map is a cell like a node, which a compressed pointer names alike.
         Some(decompress(NodePointer::from_compressed(compressed)))
     }
@@ -372,7 +371,7 @@ impl NodeRef {
     /// call into C++, or none for an element that has no map, or a node that is no element.
     #[inline(always)]
     pub(super) fn attribute_map_core(&self) -> Option<&NamedNodeMapCore> {
-        let compressed = self.element_core()?.attribute_list().attribute_map()?.get();
+        let compressed = self.element_core()?.data().attribute_map()?.get();
         // NB: A map is a cell like a node, which a compressed pointer names alike.
         let map = decompress(NodePointer::from_compressed(compressed));
         // SAFETY: An element keeps its map alive, which embeds its core NAMED_NODE_MAP_CORE_OFFSET bytes into its cell,
@@ -429,20 +428,16 @@ impl NodeRef {
         Self::follow(self.element_core()?.shadow_root())
     }
 
-    /// The assigned slot of a slottable, an element or a Text node, which DOM::Element and DOM::Text keep in their
-    /// cores, or none for any other node.
+    /// The assigned slot of a slottable, an element or a Text node, which DOM::Element keeps in its core and DOM::Text in
+    /// the core in its rare data, or none for any other node.
     /// https://dom.spec.whatwg.org/#slotable-assigned-slot
     #[inline(always)]
     pub fn assigned_slot(self) -> Option<NodeRef> {
         match self.node_type() {
             NodeType::ELEMENT_NODE => Self::follow(self.element_core()?.assigned_slot()),
             NodeType::TEXT_NODE | NodeType::CDATA_SECTION_NODE => {
-                // SAFETY: Every Text node starts with a TextPrefix, which Text.cpp asserts.
-                Self::follow(
-                    unsafe { prefix_of::<TextPrefix, _>(self.pinned_cell()) }
-                        .core
-                        .assigned_slot(),
-                )
+                // SAFETY: The node is a Text node.
+                Self::follow(unsafe { self.rare_data().text_core() }?.assigned_slot())
             }
             _ => None,
         }

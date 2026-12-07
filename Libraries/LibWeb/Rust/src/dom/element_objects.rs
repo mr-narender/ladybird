@@ -57,7 +57,6 @@ use super::node_core::NodeType;
 use super::node_objects::allocate;
 use super::node_ref::NodeRef;
 use super::prefix::CUSTOM_ELEMENT_STATE_UNCUSTOMIZED;
-use super::prefix::CUSTOM_ELEMENT_STATE_UNDEFINED;
 use super::prefix::CxxWords;
 use super::prefix::ElementPrefix;
 use super::prefix::HTMLElementPrefix;
@@ -373,7 +372,18 @@ unsafe fn destroy<T: ElementLayoutObject>(object: &T) {
         let has_payload = class_flags(core::ptr::from_ref(object).cast()) & NODE_OBJECT_HAS_PAYLOAD != 0;
         element.core.release(&mut main_thread);
         let objects = element_objects();
-        if has_payload || element.needs_cxx_destroy(objects.null_weak_impl) {
+        // OPTIMIZATION: The collector clears the weak reference to a dead wrapper, but the element still holds a
+        //               reference to the cleared GC::WeakImpl. Releasing it here, as the destructor of the GC::Weak
+        //               would, leaves the member holding the null impl, so an element that only ever had a wrapper
+        //               needs no C++ destructor. Where the destructor still runs, the null impl makes the release in it
+        //               do nothing.
+        element
+            .parent_node
+            .node
+            .event_target
+            .wrappable
+            .release_main_world_wrapper(objects.null_weak_impl);
+        if has_payload || element.needs_cxx_destroy() {
             (objects.hooks.destroy)(object.node());
         }
     }
@@ -391,7 +401,8 @@ unsafe fn element_at<'a>(cell: *const c_void) -> &'a ElementPrefix {
 }
 
 /// Whether LibGC must trace the element at `cell` on the thread that owns its heap: where C++ has cells to visit or
-/// memory to measure in its opaque slots, which only that thread may do. Any thread may trace the rest, as tracing them
+/// memory to measure in its opaque slots, or the declarations of its style attribute to measure, which only that thread
+/// may do. Any thread may trace the rest, as tracing them
 /// only reads Rust's fields. LibGC traces every element of a class whose payload C++ visits or measures on that thread
 /// without asking, see allocator_of_class().
 ///
@@ -419,7 +430,8 @@ unsafe extern "C" fn finalize(cell: *mut c_void) {
 }
 
 /// The size of the memory outside the heap that the element at `cell` holds: that of its attributes, which Rust
-/// measures, unless C++ holds memory in its opaque slots or in its payload, which C++ measures with the rest.
+/// measures, unless C++ holds memory in its opaque slots or in its payload, or the element has declarations in its
+/// style attribute, which C++ measures with the rest.
 ///
 /// # Safety
 ///
@@ -432,7 +444,7 @@ unsafe extern "C" fn external_memory_size(cell: *const c_void) -> usize {
         if class_flags(cell) & NODE_OBJECT_PAYLOAD_HAS_EXTERNAL_MEMORY != 0 || element.has_cxx_external_memory() {
             return (element_objects().hooks.external_memory_size)(&*cell.cast::<NodeCell>());
         }
-        element.core.attribute_list().external_memory_size()
+        element.core.data().external_memory_size()
     }
 }
 
@@ -603,7 +615,7 @@ unsafe fn probe_holds_new_slots(vtables: &ElementClassVtables, layout: NodeClass
 /// `name`, whose reference passes to it, with the ELEMENT_* flags `flags` and the custom element state
 /// `custom_element_state`, and otherwise as the constructors of the class make it, once the creation steps of the class
 /// ran, if it has any. For a class with a C++ payload, that is only the prefix, over which C++ then constructs the
-/// payload, as it does in DOM::allocate_element().
+/// payload, as it does in DOM::allocate_element(), with the custom element state the prefix has.
 pub(super) fn create_element(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
@@ -616,10 +628,6 @@ pub(super) fn create_element(
     let class = &objects.classes[index];
     let vtables = &class.vtables;
     let (class_id, layout, _) = RUST_OWNED_ELEMENT_CLASSES[index];
-    // NB: The constructor of DOM::Element gives an element with a payload the state "undefined" again.
-    debug_assert!(
-        class_id.facts().flags & NODE_OBJECT_HAS_PAYLOAD == 0 || custom_element_state == CUSTOM_ELEMENT_STATE_UNDEFINED
-    );
     let words = CxxWords {
         vtable: vtables.vtable.addr() as u64,
         null_weak_impl: objects.null_weak_impl,
@@ -733,18 +741,22 @@ pub(super) fn clone_element(
 }
 
 /// A new element of the class `class_id`, whose objects Rust defines, with the node document `document`, named `name`,
-/// as the constructors of the class make it, for DOM::allocate_element(), which constructs the payload of an element of
-/// a class with one.
+/// with the ELEMENT_* flags `flags` and the custom element state `custom_element_state`, and otherwise as the
+/// constructors of the class make it, for DOM::allocate_element(), which constructs the payload of an element of a
+/// class with one.
 ///
 /// # Safety
 ///
-/// `document` must be a live document, `name` live parts of a qualified name, and the call must be made on the main
-/// thread.
+/// `document` must be a live document, `name` live parts of a qualified name, `custom_element_state` a value of
+/// DOM::CustomElementState, which C++ passes to the constructor of the payload of an element of a class with one, and the
+/// call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_create_element(
     document: &NodeCell,
     class_id: NodeClassId,
     name: &QualifiedNameImpl,
+    flags: u8,
+    custom_element_state: u8,
 ) -> NonNull<NodeCell> {
     // SAFETY: Guaranteed by the caller.
     let mut main_thread = unsafe { main_thread() };
@@ -758,13 +770,13 @@ pub unsafe extern "C" fn rust_dom_create_element(
         document,
         usize::from(index),
         name,
-        0,
-        CUSTOM_ELEMENT_STATE_UNDEFINED,
+        flags,
+        custom_element_state,
     );
     NonNull::from(element.cell())
 }
 
 // NB: The C++ layout classes assert that they have the sizes and alignments of these.
-const _: () = assert!(size_of::<ElementObject>() == 216 && align_of::<ElementObject>() == 8);
-const _: () = assert!(size_of::<HTMLElementObject>() == 224 && align_of::<HTMLElementObject>() == 8);
-const _: () = assert!(size_of::<MathMLElementObject>() == 216 && align_of::<MathMLElementObject>() == 8);
+const _: () = assert!(size_of::<ElementObject>() == 184 && align_of::<ElementObject>() == 8);
+const _: () = assert!(size_of::<HTMLElementObject>() == 184 && align_of::<HTMLElementObject>() == 8);
+const _: () = assert!(size_of::<MathMLElementObject>() == 184 && align_of::<MathMLElementObject>() == 8);

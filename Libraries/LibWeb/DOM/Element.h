@@ -23,8 +23,8 @@
 #include <LibWeb/CSS/PresentationalHint.h>
 #include <LibWeb/CSS/Selector.h>
 #include <LibWeb/CSS/StyleProperty.h>
-#include <LibWeb/DOM/AttributeList.h>
 #include <LibWeb/DOM/ChildNode.h>
+#include <LibWeb/DOM/ElementData.h>
 #include <LibWeb/DOM/NonDocumentTypeChildNode.h>
 #include <LibWeb/DOM/ParentNode.h>
 #include <LibWeb/DOM/PseudoElement.h>
@@ -82,7 +82,7 @@ enum class ScrollLogicalPosition : u8;
 struct GetHTMLOptions;
 struct SetHTMLOptions;
 struct SetHTMLUnsafeOptions;
-WEB_API void set_prototype_from_custom_element_definition_if_needed(DOM::Element&, JS::HostObject& wrapper);
+WEB_API GC::Ptr<HTML::CustomElementDefinition> custom_element_definition_of_custom_element(DOM::Element const&);
 // NB: The frozen arrays of the reflected FrozenArray<Element>? attributes are created by the Rust bindings, see
 //     Bindings/Rust/src/bindings/reflection.rs. C++ keeps them as the foreign cells they are.
 WEB_API GC::Ptr<GC::ForeignCell> cached_reflected_element_array(DOM::Element&, WrapperWorld const&, Utf16FlyString const&);
@@ -247,11 +247,11 @@ public:
 
     size_t attribute_list_size() const;
 
-    using Attribute = AttributeList::Attribute;
+    using Attribute = ElementData::Attribute;
 
     // The element's attributes in order, borrowed until they next change.
     ReadonlySpan<Attribute> attribute_list() const;
-    void const* attribute_list_memory() const { return m_element_core.attributes.memory(); }
+    void const* attribute_list_memory() const { return m_element_core.data.memory(); }
 
     // A filter over the local names of the attributes and the classes of this element and its descendants: a name whose
     // bit is clear is on none of them. Bits are only ever added, so a name may keep its bit after it is last removed.
@@ -329,7 +329,7 @@ public:
 
     bool has_class(Utf16View, CaseSensitivity = CaseSensitivity::CaseSensitive) const;
     bool has_class(Utf16FlyString const&, CaseSensitivity = CaseSensitivity::CaseSensitive) const;
-    ReadonlySpan<Utf16FlyString> class_names() const { return m_element_core.classes.span(); }
+    ReadonlySpan<Utf16FlyString> class_names() const { return m_element_core.data.classes().span(); }
 
     // The element's StyleEngine identity, or 0 while it has none. Disconnected and never-styled
     // elements keep 0, which is what makes them free.
@@ -434,7 +434,9 @@ public:
     // The style the element or one of its pseudo-elements installed last, which reading asks nothing of the engine.
     [[nodiscard]] CSS::InstalledStyle const& installed_style(Optional<CSS::PseudoElement> = {}) const;
     [[nodiscard]] CSS::StyleRecordID style_record_identity(Optional<CSS::PseudoElement> pseudo_element = {}) const { return installed_style(pseudo_element).record(); }
-    u64 animation_style_generation() const { return m_animation_style_generation; }
+    // A stamp of the style of the element and its pseudo-elements, which a later read gives again exactly where neither
+    // moved in between, see Element.cpp.
+    u64 animation_style_generation() const;
     u64 animation_subtree_style_generation() const { return m_animation_subtree_style_generation; }
     [[nodiscard]] bool has_style(Optional<CSS::PseudoElement> pseudo_element = {}) const { return !!style_record_identity(pseudo_element); }
     [[nodiscard]] CSS::ComputedValuesFFI::StyleRecordGroups const* style_record_groups(Optional<CSS::PseudoElement> pseudo_element = {}) const { return installed_style(pseudo_element).groups(); }
@@ -837,7 +839,7 @@ public:
     Directionality directionality() const;
     Optional<Directionality> directionality_unless_from_parent() const;
 
-    Optional<Utf16FlyString> const& id() const { return m_element_core.id; }
+    Optional<Utf16FlyString> const& id() const { return m_element_core.data.id(); }
     Optional<Utf16FlyString> name() const;
 
     virtual GC::Ptr<GC::Function<void()>> take_lazy_load_resumption_steps(Badge<DOM::Document>)
@@ -978,7 +980,7 @@ protected:
     CustomElementState custom_element_state() const { return m_custom_element_state; }
     GC::Ptr<HTML::CustomElementDefinition> custom_element_definition() const;
 
-    friend void Bindings::set_prototype_from_custom_element_definition_if_needed(Element&, JS::HostObject&);
+    friend GC::Ptr<HTML::CustomElementDefinition> Bindings::custom_element_definition_of_custom_element(Element const&);
     template<typename>
     friend class HTML::HTMLOrSVGOrMathMLElement;
 
@@ -1029,16 +1031,13 @@ private:
         RustFFI::ElementCore m_element_core;
     };
 
-    // NB: The declarations of a style attribute, until something asks for their CSSOM object (m_inline_style), which
-    //     takes them over. At most one of the two is set.
-    CSS::Parser::ValueParserFFI::DeclarationBlock* m_inline_declarations { nullptr };
-
     // A consumer handle mirroring StyleEngine's authoritative style-record column. C++ consumers
     // borrow the record-owned computed-values view rather than retaining one complete style per
     // element.
     CSS::InstalledStyle m_installed_style;
-    u64 m_animation_style_generation { 0 };
     u64 m_animation_subtree_style_generation { 0 };
+
+    void note_style_moved_for_animations();
 
     void register_element_reference_pseudo_element(CSS::PseudoElement type, GC::Ref<Element> element);
     SyntheticPseudoElement& ensure_synthetic_pseudo_element(CSS::PseudoElement) const;
@@ -1070,6 +1069,13 @@ private:
     // https://dom.spec.whatwg.org/#concept-element-custom-element-state
     CustomElementState m_custom_element_state { CustomElementState::Undefined };
 
+protected:
+    // The state of an HTML::HTMLElement that fits in bits, kept here, in a byte that is free, so that an HTML element
+    // is no larger than an element. The content editable state is in the low bits.
+    // NB: libweb_rust reads and writes this as ElementPrefix::html_element_state.
+    u8 m_html_element_state { RustFFI::HTML_ELEMENT_STATE_OF_NEW_ELEMENT };
+
+private:
     // NB: This is declared next to the flags above, so that they pack without padding.
     GC::Member<CSS::CSSStyleProperties> m_inline_style;
 
@@ -1089,11 +1095,11 @@ inline GC::Ptr<Element const> Node::parent_element() const
 inline bool Element::has_class(Utf16View class_name, CaseSensitivity case_sensitivity) const
 {
     if (case_sensitivity == CaseSensitivity::CaseSensitive) {
-        return any_of(m_element_core.classes.span(), [&](auto& it) {
+        return any_of(m_element_core.data.classes().span(), [&](auto& it) {
             return it == class_name;
         });
     }
-    return any_of(m_element_core.classes.span(), [&](auto& it) {
+    return any_of(m_element_core.data.classes().span(), [&](auto& it) {
         return it.equals_ignoring_ascii_case(class_name);
     });
 }
@@ -1102,11 +1108,11 @@ inline bool Element::has_class(Utf16FlyString const& class_name, CaseSensitivity
 {
     if (case_sensitivity == CaseSensitivity::CaseSensitive) {
         // NB: Comparing two interned strings is a pointer comparison.
-        return any_of(m_element_core.classes.span(), [&](auto& it) {
+        return any_of(m_element_core.data.classes().span(), [&](auto& it) {
             return it == class_name;
         });
     }
-    return any_of(m_element_core.classes.span(), [&](auto& it) {
+    return any_of(m_element_core.data.classes().span(), [&](auto& it) {
         return it.equals_ignoring_ascii_case(class_name);
     });
 }

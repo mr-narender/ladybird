@@ -1122,25 +1122,21 @@ pub(crate) fn known_host_record(
 }
 
 /// The before-change style the current style stabilization epoch decides the transitions of `node`'s element, or of
-/// one of its pseudo-elements, against, or null before a pass has recorded one: a record the host takes a reference to
-/// before it lets go of the baselines. The host knows it without asking: it follows every baseline it records in the
-/// engine.
+/// one of its pseudo-elements, against: a record the host takes a reference to before it lets go of the baselines, or
+/// null where the target held no style. Sets `recorded` to whether a pass has recorded the baseline. The host knows it
+/// without asking: it follows every baseline it records in the engine.
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_transition_baseline(
     host: &DocumentHost,
     node: u32,
     pseudo_kind: u32,
+    recorded: &mut bool,
 ) -> *const crate::css::style::pipeline::Record {
     let pseudo_kind = pseudo_kind as u8;
-    StyleNodeID::from_raw(node)
-        .and_then(|node| {
-            host.engine_memo()
-                .baselines
-                .borrow()
-                .get(node, pseudo_kind)
-                .map(std::sync::Arc::as_ptr)
-        })
-        .unwrap_or(std::ptr::null())
+    let baselines = host.engine_memo().baselines.borrow();
+    let baseline = StyleNodeID::from_raw(node).and_then(|node| baselines.get(node, pseudo_kind));
+    *recorded = baseline.is_some();
+    baseline.flatten().map_or(std::ptr::null(), std::sync::Arc::as_ptr)
 }
 
 /// Whether the engine has a style update pending, which the host knows without asking where it wrote nothing
@@ -1585,6 +1581,8 @@ pub(crate) unsafe fn decide_transitions(
             .then(|| StyleNodeID::from_raw(input.target_node))
             .flatten(),
     };
+    let mut on_actions =
+        |actions: &[FfiTransitionAction]| on_actions(&decision.actions_for_rendering(actions, existing));
     if decision.element.is_some()
         && host.answer_decided_transition_step(input.target_node, &decision, existing, &mut on_actions)
     {

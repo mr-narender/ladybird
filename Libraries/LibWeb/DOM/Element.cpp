@@ -23,7 +23,6 @@
 #include <LibGC/WeakHashMap.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibJS/Runtime/Object.h>
 #include <LibURL/Parser.h>
 #include <LibUnicode/Locale.h>
 #include <LibWeb/Bindings/CSS.h>
@@ -149,6 +148,7 @@
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/PictureInPicture/PictureInPictureController.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
+#include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/SVG/AttributeNames.h>
 #include <LibWeb/SVG/SVGAElement.h>
 #include <LibWeb/SVG/SVGElement.h>
@@ -173,7 +173,7 @@
 namespace Web::DOM {
 
 #if ARCH(X86_64) && !defined(AK_OS_WINDOWS)
-static_assert(sizeof(Element) == 216);
+static_assert(sizeof(Element) == 184);
 #endif
 
 Element::RareData::~RareData() = default;
@@ -312,9 +312,7 @@ Element::Element(VtableProbe probe)
     : ParentNode(probe)
     , m_element_core {
         .qualified_name = QualifiedName(probe),
-        .id = {},
-        .classes = {},
-        .attributes = {},
+        .data = {},
         .subtree_name_filter = 0,
         .style_attribute_is_dirty = false,
         .flags = 0,
@@ -330,19 +328,18 @@ Element::Element(VtableProbe probe)
 }
 
 // NB: Leaves the core of the element as libweb_rust made it. The default member initializers give the other members the
-//     values libweb_rust gave them, which for an element of a class with a payload include the custom element state
-//     "undefined".
+//     values libweb_rust gave them, and the custom element state is the one the prefix says libweb_rust gave it.
 Element::Element(RustMadePrefix prefix)
     : ParentNode(prefix)
+    , m_custom_element_state(static_cast<CustomElementState>(prefix.custom_element_state))
 {
     // NB: libweb_rust reads an element as the ElementPrefix it starts with.
     static_assert(sizeof(Element) == sizeof(RustFFI::ElementPrefix));
     static_assert(offsetof(Element, m_element_core) == offsetof(RustFFI::ElementPrefix, core));
-    static_assert(offsetof(Element, m_inline_declarations) == offsetof(RustFFI::ElementPrefix, inline_declarations));
     static_assert(offsetof(Element, m_installed_style) == offsetof(RustFFI::ElementPrefix, installed_style));
-    static_assert(offsetof(Element, m_animation_style_generation) == offsetof(RustFFI::ElementPrefix, animation_style_generation));
     static_assert(offsetof(Element, m_animation_subtree_style_generation) == offsetof(RustFFI::ElementPrefix, animation_subtree_style_generation));
     static_assert(offsetof(Element, m_custom_element_state) == offsetof(RustFFI::ElementPrefix, custom_element_state));
+    static_assert(offsetof(Element, m_html_element_state) == offsetof(RustFFI::ElementPrefix, html_element_state));
     static_assert(offsetof(Element, m_inline_style) == offsetof(RustFFI::ElementPrefix, inline_style));
     static_assert(offsetof(Element, m_lang_value) == offsetof(RustFFI::ElementPrefix, lang_value));
 
@@ -359,7 +356,6 @@ Element::~Element()
 void Element::finalize()
 {
     Base::finalize();
-    CSS::Parser::ValueParserFFI::rust_declaration_block_destroy(exchange(m_inline_declarations, nullptr));
     finalize_animations();
 }
 
@@ -457,22 +453,23 @@ void Element::visit_edges(Cell::Visitor& visitor)
 size_t Element::external_memory_size() const
 {
     auto size = Base::external_memory_size();
-    if (m_inline_declarations)
-        size = JS::saturating_add_external_memory_size(size, CSS::Parser::ValueParserFFI::rust_declaration_block_external_memory_size(m_inline_declarations));
-    if (!m_element_core.attributes.memory())
+    if (!m_element_core.data.memory())
         return size;
 
-    size = JS::saturating_add_external_memory_size(size, m_element_core.attributes.allocation_size());
-    for (auto const& attribute : m_element_core.attributes.span())
-        size = JS::saturating_add_external_memory_size(size, JS::utf16_string_external_memory_size(attribute.value));
-    return size;
+    size_t list_size = m_element_core.data.allocation_size();
+    if (auto const* declarations = m_element_core.data.inline_declarations())
+        list_size = JS::saturating_add_external_memory_size(list_size, CSS::Parser::ValueParserFFI::rust_declaration_block_external_memory_size(declarations));
+    for (auto const& attribute : m_element_core.data.span())
+        list_size = JS::saturating_add_external_memory_size(list_size, JS::utf16_string_external_memory_size(attribute.value));
+    // NB: Elements that share a list each answer for their share of it.
+    return JS::saturating_add_external_memory_size(size, list_size / m_element_core.data.holder_count());
 }
 
 // https://dom.spec.whatwg.org/#dom-element-getattribute
 Optional<Utf16String> Element::get_attribute(Utf16FlyString const& name) const
 {
     auto index = find_attribute_index(name);
-    return index.has_value() ? Optional<Utf16String> { m_element_core.attributes.at(*index).value } : Optional<Utf16String> {};
+    return index.has_value() ? Optional<Utf16String> { m_element_core.data.at(*index).value } : Optional<Utf16String> {};
 }
 
 // https://dom.spec.whatwg.org/#dom-element-getattributens
@@ -486,7 +483,7 @@ Optional<Utf16String> Element::get_attribute_ns(Optional<Utf16FlyString> const& 
         return {};
 
     // 3. Return attr’s value.
-    return m_element_core.attributes.at(*index).value;
+    return m_element_core.data.at(*index).value;
 }
 
 // https://dom.spec.whatwg.org/#concept-element-attributes-get-value
@@ -500,7 +497,7 @@ Utf16String Element::get_attribute_value(Utf16FlyString const& local_name, Optio
         return {};
 
     // 3. Return attr’s value.
-    return m_element_core.attributes.at(*index).value;
+    return m_element_core.data.at(*index).value;
 }
 
 // https://html.spec.whatwg.org/multipage/semantics.html#get-an-element's-target
@@ -1429,6 +1426,27 @@ static void record_engine_container_query_effects(Layout::BegunRead const& read,
         element.set_style_depends_on_style_container_query();
 }
 
+// OPTIMIZATION: Only an element whose style generation something read keeps one, in its rare data, so that every element
+//               is a smaller cell. An element that nothing read the generation of needs none, as no reader holds an
+//               earlier one to compare with. A generation is a stamp that no other element and no other moment takes,
+//               so a stamp read before equals one read later exactly where the element's style did not move in between.
+// NB: Only the main thread installs styles and reads the generations.
+static u64 s_last_animation_style_generation = 0;
+
+u64 Element::animation_style_generation() const
+{
+    auto& rare_data = ensure_element_rare_data();
+    if (rare_data.animation_style_generation == 0)
+        rare_data.animation_style_generation = ++s_last_animation_style_generation;
+    return rare_data.animation_style_generation;
+}
+
+void Element::note_style_moved_for_animations()
+{
+    if (auto* rare_data = element_rare_data(); rare_data && rare_data->animation_style_generation != 0)
+        rare_data->animation_style_generation = ++s_last_animation_style_generation;
+}
+
 // NB: The render side noted that the element holds the record as it published it, so the swap tells it nothing, but
 //     where the installation cleared the element's styles before, which the render side learns after the swap. The
 //     generations of the element's ancestors move with its main-side effects, as only those move what an animation
@@ -1447,7 +1465,7 @@ void Element::swap_in_style_record(Layout::BegunRead const& read, Optional<CSS::
         VERIFY(is_synthetic_pseudo_element(*pseudo_element));
         // NB: The compositor animations of a pseudo-element keep the values they took from its style for as long as
         //     the generation of its element stays the same.
-        ++m_animation_style_generation;
+        note_style_moved_for_animations();
         if (record) {
             ensure_synthetic_pseudo_element(*pseudo_element).swap_in_style_record(read, record);
             return;
@@ -1463,7 +1481,7 @@ void Element::swap_in_style_record(Layout::BegunRead const& read, Optional<CSS::
         cancel_css_animations_and_transitions_of(*pseudo_element);
         return;
     }
-    ++m_animation_style_generation;
+    note_style_moved_for_animations();
     VERIFY(record);
     m_installed_style = CSS::InstalledStyle { record };
     // A new style can change the states and the text formatting the accessibility tree reports for the element.
@@ -2029,8 +2047,9 @@ void Element::set_shadow_root(GC::Ptr<ShadowRoot> shadow_root)
 
 GC::Ptr<CSS::CSSStyleProperties> Element::inline_style()
 {
-    if (!m_inline_style && m_inline_declarations)
-        m_inline_style = CSS::CSSStyleProperties::create_element_inline_style({ *this }, CSS::RustDeclarationBlock { exchange(m_inline_declarations, nullptr) });
+    // NB: The object takes the declarations over from the element's data. Elements that share the data keep theirs.
+    if (!m_inline_style && m_element_core.data.inline_declarations())
+        m_inline_style = CSS::CSSStyleProperties::create_element_inline_style({ *this }, CSS::RustDeclarationBlock { RustFFI::rust_dom_element_take_inline_declarations(this) });
     return m_inline_style;
 }
 
@@ -2043,7 +2062,7 @@ CSS::Parser::ValueParserFFI::DeclarationBlock const* Element::inline_style_decla
 {
     if (m_inline_style)
         return m_inline_style->declaration_block().handle();
-    return m_inline_declarations;
+    return m_element_core.data.inline_declarations();
 }
 
 bool Element::has_inline_style_declarations() const
@@ -2073,7 +2092,7 @@ void Element::set_inline_style(GC::Ptr<CSS::CSSStyleProperties> style)
     if (m_inline_style == style)
         return;
     auto had_declarations = has_inline_style_declarations();
-    CSS::Parser::ValueParserFFI::rust_declaration_block_destroy(exchange(m_inline_declarations, nullptr));
+    RustFFI::rust_dom_element_set_inline_declarations(this, nullptr, false);
     m_inline_style = style;
     if (auto* rare_data = element_rare_data())
         rare_data->attribute_style_map = nullptr;
@@ -2112,7 +2131,7 @@ void Element::did_update_inline_style()
 
     bool had_style_attribute = m_element_core.style_attribute_is_dirty;
     Optional<Utf16String> old_value;
-    for (auto const& attribute : m_element_core.attributes.span()) {
+    for (auto const& attribute : m_element_core.data.span()) {
         if (!attribute.name.namespace_().has_value() && attribute.name.local_name() == HTML::AttributeNames::style) {
             had_style_attribute = true;
             old_value = attribute.value;
@@ -2156,7 +2175,7 @@ void Element::synchronize_style_attribute() const
     element.m_element_core.style_attribute_is_dirty = false;
 
     Optional<Utf16String> old_value;
-    for (auto const& attribute : element.m_element_core.attributes.span()) {
+    for (auto const& attribute : element.m_element_core.data.span()) {
         if (!attribute.name.namespace_().has_value() && attribute.name.local_name() == HTML::AttributeNames::style) {
             old_value = attribute.value;
             break;
@@ -2173,10 +2192,11 @@ void Element::synchronize_style_attribute() const
 HTML::TaskID Element::queue_an_element_task(HTML::Task::Source source, GC::Ref<GC::Function<void()>> steps, GC::Ptr<GC::Function<void()>> discard_steps)
 {
     // 1. Let global be element's relevant global object.
-    auto& global = HTML::relevant_global_object(*this);
+    // NB: queue_global_task() takes the relevant settings object of global.
+    auto& global_settings_object = HTML::relevant_settings_object(*this);
 
     // 2. Queue a global task given source, global, and steps.
-    return HTML::queue_global_task(source, global, steps, HTML::Task::Priority::Normal, discard_steps);
+    return HTML::queue_global_task(source, global_settings_object, steps, HTML::Task::Priority::Normal, discard_steps);
 }
 
 // https://html.spec.whatwg.org/multipage/syntax.html#void-elements
@@ -2404,17 +2424,20 @@ void Element::clone_inline_style_from(Element const& source)
     // NB: A source whose style attribute still awaits its check leaves the copy to make that check once connected. So
     //     does a source in another document, whose declarations were checked against another policy.
     auto const* source_declarations = source.inline_style_declarations();
-    if ((!m_inline_style && !m_inline_declarations) || !source_declarations || source.m_style_attribute_awaits_content_security_policy_check || &source.document() != &document())
+    if ((!m_inline_style && !m_element_core.data.inline_declarations()) || !source_declarations || source.m_style_attribute_awaits_content_security_policy_check || &source.document() != &document())
         return;
     if (m_inline_style)
         m_inline_style->set_declarations_from(*source.inline_style());
     else
-        CSS::Parser::ValueParserFFI::rust_declaration_block_replace(m_inline_declarations, source_declarations);
+        RustFFI::rust_dom_element_replace_inline_declarations(this, source_declarations);
     m_style_attribute_awaits_content_security_policy_check = false;
 }
 
 void Element::inserted()
 {
+    // NB: libweb_rust leaves out the call for some HTML elements where these steps have nothing to do for them, as
+    //     connecting_element_insertion_steps_do_nothing() in Rust/src/dom/steps.rs works out, which a change to these
+    //     steps must keep in step.
     Base::inserted();
 
     if (m_style_attribute_awaits_content_security_policy_check && is_connected()) {
@@ -2424,7 +2447,7 @@ void Element::inserted()
                 if (m_inline_style)
                     m_inline_style->set_declarations_from_text({});
                 else
-                    CSS::Parser::ValueParserFFI::rust_declaration_block_destroy(exchange(m_inline_declarations, nullptr));
+                    RustFFI::rust_dom_element_set_inline_declarations(this, nullptr, false);
             }
         }
     }
@@ -2441,11 +2464,11 @@ void Element::inserted()
             document().set_needs_mathml_and_svg_user_agent_style_sheets();
         if (has_auto_directionality())
             document().set_has_element_with_auto_directionality();
-        if (m_element_core.id.has_value())
+        if (id().has_value())
             document().element_with_id_was_added({}, *this);
         if (m_has_name)
             document().element_with_name_was_added({}, *this);
-        if (m_element_core.id.has_value() || !m_element_core.classes.is_empty())
+        if (id().has_value() || !m_element_core.data.classes().is_empty())
             invalidate_content_blocker_style_if_needed(*this);
     }
 
@@ -2466,7 +2489,7 @@ void Element::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor, No
         unblock_rendering();
 
     if (old_root.is_connected()) {
-        if (m_element_core.id.has_value())
+        if (id().has_value())
             document().element_with_id_was_removed({}, *this);
         if (m_has_name)
             document().element_with_name_was_removed({}, *this);
@@ -2485,6 +2508,13 @@ void Element::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor, No
     //     no such element.
     if (document().has_top_layer_elements())
         RustFFI::rust_dom_fullscreen_removing_steps(this);
+
+    // https://w3c.github.io/pointerlock/#requirements
+    // Pointer lock must be exited if the pointer-lock target becomes disconnected, or the user agent, window, or tab
+    // loses focus.
+    // NB: The target is this element or one in the subtree that left with it.
+    if (is_subtree_root == IsSubtreeRoot::Yes && old_root.is_connected())
+        PointerLock::removing_steps(*this);
 
     if (has_style()) {
         Layout::ForcedReadScope read { document() };
@@ -3838,8 +3868,7 @@ void scroll_a_target_into_view(Layout::BegunRead const& read, ScrollIntoViewTarg
     // 4. Return scrollPromise, and run the remaining steps in parallel.
     // 5. Resolve scrollPromise when all Promises in ancestorPromises have settled.
     if (promise) {
-        auto& realm = WebIDL::promise_realm(*promise);
-        auto all_promises = WebIDL::get_promise_for_wait_for_all(realm, ancestor_promises.span());
+        auto all_promises = WebIDL::get_promise_for_wait_for_all(*promise, ancestor_promises.span());
         auto completion_promise = WebIDL::upon_fulfillment(*all_promises, nullptr);
         WebIDL::resolve_promise(*promise, *completion_promise);
     }
@@ -4332,26 +4361,26 @@ void Element::set_prefix(Optional<Utf16FlyString> value)
 
 void Element::move_attribute_nodes_to_document(Badge<Document>, Document& document)
 {
-    if (auto* attribute_map = m_element_core.attributes.attribute_map_slot())
+    if (auto* attribute_map = m_element_core.data.attribute_map_slot())
         (*attribute_map)->move_attribute_nodes_to_document({}, document);
 }
 
 void Element::for_each_attribute(Function<void(Attr const&)> callback) const
 {
     synchronize_all_attributes();
-    if (m_element_core.attributes.is_empty())
+    if (m_element_core.data.is_empty())
         return;
     auto attribute_map = attributes();
-    for (size_t i = 0; i < m_element_core.attributes.size(); ++i)
+    for (size_t i = 0; i < m_element_core.data.size(); ++i)
         callback(*attribute_map->item(i));
 }
 
 void Element::for_each_attribute(Function<void(Utf16FlyString, Utf16String)> callback) const
 {
     synchronize_all_attributes();
-    for (size_t index = 0; index < m_element_core.attributes.size(); ++index) {
-        auto name = m_element_core.attributes.at(index).name.as_string();
-        auto value = m_element_core.attributes.at(index).value;
+    for (size_t index = 0; index < m_element_core.data.size(); ++index) {
+        auto name = m_element_core.data.at(index).name.as_string();
+        auto value = m_element_core.data.at(index).value;
         callback(move(name), move(value));
     }
 }
@@ -4359,9 +4388,9 @@ void Element::for_each_attribute(Function<void(Utf16FlyString, Utf16String)> cal
 void Element::for_each_attribute(Function<void(QualifiedName, Utf16String)> callback) const
 {
     synchronize_all_attributes();
-    for (size_t index = 0; index < m_element_core.attributes.size(); ++index) {
-        auto name = m_element_core.attributes.at(index).name;
-        auto value = m_element_core.attributes.at(index).value;
+    for (size_t index = 0; index < m_element_core.data.size(); ++index) {
+        auto name = m_element_core.data.at(index).name;
+        auto value = m_element_core.data.at(index).value;
         callback(move(name), move(value));
     }
 }
@@ -4401,19 +4430,19 @@ Layout::NodeWithStyle const* Element::unsafe_layout_node(Layout::BegunRead const
 bool Element::has_attributes() const
 {
     synchronize_all_attributes();
-    return !m_element_core.attributes.is_empty();
+    return !m_element_core.data.is_empty();
 }
 
 size_t Element::attribute_list_size() const
 {
     synchronize_all_attributes();
-    return m_element_core.attributes.size();
+    return m_element_core.data.size();
 }
 
 ReadonlySpan<Element::Attribute> Element::attribute_list() const
 {
     synchronize_all_attributes();
-    return m_element_core.attributes.span();
+    return m_element_core.data.span();
 }
 
 CSS::ComputedStyleRecordView Element::computed_style(Optional<CSS::PseudoElement> pseudo_element_type) const
@@ -4507,9 +4536,13 @@ void Element::replace_installed_style(Layout::BegunRead const& read, CSS::Instal
         CSS::record_waiting_children_may_be_revealed(*this);
     // The resources an SVG graphics element's `mask`, `clip-path`, `fill` and `stroke` name are published beside its
     // attributes for the layout tree build to resolve, so they follow every record the element takes.
-    auto const style_names_svg_resources = is<SVG::SVGGraphicsElement>(*this)
-        || (!is<SVG::SVGElement>(*this) && ((held_before && Layout::clip_path_is_url(held_before)) || Layout::clip_path_is_url(m_installed_style)));
-    if (style_names_svg_resources && !!style_record_identity) {
+    // OPTIMIZATION: An element that takes no record, as one that leaves the tree, publishes none, so the records it
+    //               held are not read for that.
+    auto const style_names_svg_resources = [&] {
+        return is<SVG::SVGGraphicsElement>(*this)
+            || (!is<SVG::SVGElement>(*this) && ((held_before && Layout::clip_path_is_url(held_before)) || Layout::clip_path_is_url(m_installed_style)));
+    };
+    if (!!style_record_identity && style_names_svg_resources()) {
         Layout::publish_svg_style_references(*this);
         if (held_before && Layout::svg_style_references_differ(*this, held_before, m_installed_style))
             set_needs_layout_tree_rebuild(read, SetNeedsLayoutTreeUpdateReason::SVGResourceReferenceChange, CSS::LayoutTreeRebuildRoot::Self);
@@ -4545,14 +4578,14 @@ void Element::set_computed_style(Layout::BegunRead const& read, Optional<CSS::Ps
     if (pseudo_element_type.has_value()) {
         VERIFY(is_synthetic_pseudo_element(*pseudo_element_type));
         // NB: As for a pseudo-element's style record, see swap_in_style_record().
-        ++m_animation_style_generation;
+        note_style_moved_for_animations();
         if (style)
             ensure_synthetic_pseudo_element(*pseudo_element_type).set_computed_style(read, move(style));
         else if (auto existing_pseudo_element = get_synthetic_pseudo_element(*pseudo_element_type); existing_pseudo_element.has_value())
             existing_pseudo_element->set_computed_style(read, {});
         return;
     }
-    ++m_animation_style_generation;
+    note_style_moved_for_animations();
     replace_installed_style(read, move(style));
     computed_properties_changed();
 }
@@ -5351,10 +5384,10 @@ void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16
             old_id = Utf16FlyString::from_utf16(old_value->utf16_view());
 
         // Setting the id an element already has moves nothing that is keyed by it.
-        if (m_element_core.id != old_id) {
+        if (id() != old_id) {
             if (is_connected())
                 document().element_id_changed({}, *this, old_id);
-            CSS::record_element_id_changed(*this, m_element_core.id);
+            CSS::record_element_id_changed(*this, id());
         }
     } else if (local_name == HTML::AttributeNames::name) {
         m_has_name = !value_or_empty.is_empty();
@@ -5381,18 +5414,21 @@ void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16
         // The new declaration block has not replaced the old one yet, so this is the last point at
         // which a deferred geometry-read boundary can commit its before-change style.
         document().flush_deferred_style_change_event();
-        auto set_inline_style_declarations_from_text = [&](Utf16View text) {
+        // NB: The text is the value of the attribute where `text_is_value` says so, and otherwise stands in for it.
+        auto set_inline_style_declarations_from_text = [&](Utf16View text, bool text_is_value) {
             if (m_inline_style) {
                 m_inline_style->set_declarations_from_text(text);
                 return;
             }
             // NB: Elements that write the same text share its block, which an edit through the CSSOM replaces
-            //     rather than changes.
+            //     rather than changes. The element's data keeps the block, see Rust/src/dom/element_core.rs, and says
+            //     whether it is the block every element that writes the value gets, which elements that adopt the data
+            //     take as theirs.
             auto& inline_style_blocks = document().inline_style_blocks();
             bool quirks = document().in_quirks_mode();
             if (!text.is_empty()) {
                 if (auto* shared = inline_style_blocks.find(text, quirks)) {
-                    CSS::Parser::ValueParserFFI::rust_declaration_block_destroy(exchange(m_inline_declarations, shared));
+                    RustFFI::rust_dom_element_set_inline_declarations(this, shared, text_is_value);
                     return;
                 }
             }
@@ -5401,9 +5437,10 @@ void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16
             // NB: Only a block whose parse reported nothing is shared, so that a hit never hides a report.
             bool parsed_cleanly = false;
             auto* declarations = parse_css_property_declaration_block(parsing_params, text, &parsed_cleanly).leak_handle();
-            if (parsed_cleanly && !text.is_empty())
-                inline_style_blocks.insert(text, quirks, *declarations);
-            CSS::Parser::ValueParserFFI::rust_declaration_block_destroy(exchange(m_inline_declarations, declarations));
+            bool is_shared = false;
+            if (parsed_cleanly)
+                is_shared = text.is_empty() || inline_style_blocks.insert(text, quirks, *declarations);
+            RustFFI::rust_dom_element_set_inline_declarations(this, declarations, text_is_value && is_shared);
         };
         // https://html.spec.whatwg.org/multipage/dom.html#the-style-attribute
         // However, if the Should element's inline behavior be blocked by Content Security Policy? algorithm returns
@@ -5414,15 +5451,25 @@ void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16
         //     element that is not connected becomes connected, and the resources its declarations use are fetched then.
         if (value.has_value() && !is_connected()) {
             m_style_attribute_awaits_content_security_policy_check = true;
-            set_inline_style_declarations_from_text(*value);
+            // OPTIMIZATION: An element that adopted the data of another element with the same attributes, as the
+            //               fragment parser has it do, has the declarations that the other got from the same value,
+            //               which every element of the document gets from it. Every write of an attribute leaves the
+            //               element with data of its own before this runs, so data that others hold too is adopted.
+            if (!m_inline_style && m_element_core.data.holder_count() > 1 && m_element_core.data.inline_declarations_are_shareable())
+                return;
+            set_inline_style_declarations_from_text(*value, true);
             return;
         }
         m_style_attribute_awaits_content_security_policy_check = false;
         if (!value.has_value()) {
-            set_inline_style_declarations_from_text({});
+            set_inline_style_declarations_from_text({}, false);
             return;
         }
-        set_inline_style_declarations_from_text(style_attribute_is_blocked_by_content_security_policy(*this, *value) ? Utf16View {} : *value);
+        if (style_attribute_is_blocked_by_content_security_policy(*this, *value)) {
+            set_inline_style_declarations_from_text({}, false);
+            return;
+        }
+        set_inline_style_declarations_from_text(*value, true);
     } else if (local_name == HTML::AttributeNames::dir || local_name == HTML::AttributeNames::lang) {
         bool const is_dir = local_name == HTML::AttributeNames::dir;
         if (is_dir) {
@@ -5837,8 +5884,10 @@ WebIDL::ExceptionOr<void> Element::set_pointer_capture(WebIDL::Long pointer_id)
     if (!is_connected())
         return WebIDL::InvalidStateError::create("Cannot set pointer capture on an element that is not connected"_utf16);
 
-    // FIXME: 4. If this method is invoked while the element's node document has a locked element, throw an
-    //           "InvalidStateError" DOMException.
+    // 4. If this method is invoked while the element's node document has a locked element, throw an "InvalidStateError"
+    //    DOMException.
+    if (auto locked_element = PointerLock::pointer_lock_target(document().page()); locked_element && &locked_element->document() == &document())
+        return WebIDL::InvalidStateError::create("Cannot set pointer capture while the pointer is locked"_utf16);
 
     // 5. If the pointer is not in the active buttons state or the element's node document is not the active document
     //    of the pointer, then terminate these steps.
@@ -5887,7 +5936,7 @@ bool Element::has_pointer_capture(WebIDL::Long pointer_id) const
 
 GC::Ptr<NamedNodeMap> Element::attributes()
 {
-    if (auto* attribute_map = m_element_core.attributes.attribute_map_slot())
+    if (auto* attribute_map = m_element_core.data.attribute_map_slot())
         return *attribute_map;
     auto attribute_map = NamedNodeMap::create(*this);
     // NB: The element keeps its map in its attribute list, see Rust/src/dom/attr.rs.
@@ -6188,7 +6237,7 @@ WebIDL::ExceptionOr<void> set_html_unsafe(DOM::Element& element, Variant<GC::Ref
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "Element setHTMLUnsafe".
     auto const [compliant_html, compliant_options] = TRY(TrustedTypes::get_trusted_type_compliant_input(
-        HTML::relevant_global_object(element),
+        HTML::relevant_settings_object(element),
         html,
         options,
         TrustedTypes::InjectionSink::Element_setHTMLUnsafe));
@@ -6206,7 +6255,7 @@ WebIDL::ExceptionOr<void> append_html_unsafe(DOM::Element& element, Variant<GC::
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "Element appendHTMLUnsafe".
     auto const [compliant_html, compliant_options] = TRY(TrustedTypes::get_trusted_type_compliant_input(
-        HTML::relevant_global_object(element),
+        HTML::relevant_settings_object(element),
         html,
         options,
         TrustedTypes::InjectionSink::Element_appendHTMLUnsafe));
@@ -6224,7 +6273,7 @@ WebIDL::ExceptionOr<void> prepend_html_unsafe(DOM::Element& element, Variant<GC:
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "Element prependHTMLUnsafe".
     auto const [compliant_html, compliant_options] = TRY(TrustedTypes::get_trusted_type_compliant_input(
-        HTML::relevant_global_object(element),
+        HTML::relevant_settings_object(element),
         html,
         options,
         TrustedTypes::InjectionSink::Element_prependHTMLUnsafe));

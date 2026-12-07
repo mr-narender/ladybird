@@ -546,8 +546,10 @@ pub(crate) fn place_child(
     );
     let physical_contents_shift = pass.frame.offset_to_physical(contents_shift);
     let node_facts = NodeFacts::new(pass, node);
+    // NB: An outermost svg element is laid out as a CSS box, so its clip path is laid out as a CSS box's is.
     let has_url_clip_path = node_facts.is_box()
-        && !crate::painting::style_queries::kind_is_svg_element_box(node_facts.data().kind.get())
+        && (!crate::painting::style_queries::kind_is_svg_element_box(node_facts.data().kind.get())
+            || is_outermost_svg_box(pass, node))
         && node_facts
             .computed_values_view_if_styled()
             .is_some_and(|style| crate::painting::style_queries::clip_path_is_url(style.mask()));
@@ -1817,6 +1819,8 @@ pub(crate) fn register_table_abspos_descendants(run: &FormattingContextRun, pare
                         inline_alignment: AxisEdge::Start,
                         block_alignment: AxisEdge::Start,
                         alignment_derives_from_own_computed_values: false,
+                        inline_safe_fallback: None,
+                        block_safe_fallback: None,
                     },
                     None,
                 );
@@ -2715,6 +2719,15 @@ fn lay_out_run_root_and_contents<'pass>(
             },
         )
     };
+    // https://drafts.csswg.org/css-contain-2/#containment-layout
+    // "For the purpose of the vertical-align property, or any other property whose effects need to relate the position
+    //  of the layout-contained element's baseline to something other than its descendants, the containment box is
+    //  treated as having no baseline."
+    // NB: A fragmentainer run lays out one fragment of the box, whose baselines the run of the whole box still uses for
+    //     things inside it, such as an outside list marker.
+    if fragmentainer.is_none() && NodeFacts::new(&pass, box_).node_has_layout_containment() {
+        result.baselines = DerivedBaselines::default();
+    }
     let baselines_in_own_frame = result.baselines;
     // https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override
     // If an element has an explicit intrinsic inner size in an axis, then after laying out the element as normal for
@@ -2734,6 +2747,9 @@ fn lay_out_run_root_and_contents<'pass>(
         //    the same logic as when sizing as if empty.
         result.automatic_content_block_size = if style.contain_intrinsic_height_has_length() {
             CssPixels::nearest_value_for(style.contain_intrinsic_height_px())
+        } else if containment_facts.is_select_box() {
+            // NB: A select with no options still shows its empty label, which is one line high.
+            style.line_height()
         } else {
             CssPixels::default()
         };
@@ -2959,7 +2975,11 @@ pub(super) fn empty_root_needs_no_formatting_context_algorithm(
         return false;
     }
     match fc_type {
-        FormattingContextType::Block => !NodeFacts::new(pass, box_).display().is_math_inside(),
+        // NB: A box that has the baselines of an empty line while it has no content takes them from the algorithm.
+        FormattingContextType::Block => {
+            let facts = NodeFacts::new(pass, box_);
+            !facts.display().is_math_inside() && !facts.produces_line_box_fragment_when_empty()
+        }
         FormattingContextType::Flex => {
             !float_flex_container_resolves_its_own_automatic_block_size(input)
                 && !input.sizing.root_is_measured_for_its_content_block_size
@@ -4295,6 +4315,14 @@ fn layout_subtree_with_frozen_root_geometry(run: &FormattingContextRun<'_>) {
         "the run of {root:?} changed the committed geometry of its root"
     );
     let root_geometry = root_layout.placed_child().geometry;
+    let root_border_box_size = {
+        let metrics = &root_geometry.cells;
+        let collapsed = metrics.uses_collapsing_borders_model();
+        pass.frame.size_to_physical(
+            metrics.border_box_inline_size(collapsed),
+            metrics.border_box_block_size(collapsed),
+        )
+    };
     let fragment_arrival = root_layout.into_fragment_arrival(run);
     let facts_decided_by_parent = run_state::FactsDecidedByParent::of_committed_link(
         &committed_root_link,
@@ -4328,6 +4356,15 @@ fn layout_subtree_with_frozen_root_geometry(run: &FormattingContextRun<'_>) {
         None,
         FfiCssPixelPoint::default(),
     );
+    // NB: An outermost svg element is clipped as a CSS box is, and its run does not lay out its clip path, so the
+    //     relayout lays it out again as the placement of the box would.
+    if is_outermost_svg_box(pass, root)
+        && facts
+            .computed_values_view_if_styled()
+            .is_some_and(|style| crate::painting::style_queries::clip_path_is_url(style.mask()))
+    {
+        svg_formatting_context::lay_out_clip_path_of_css_box(run, root, root_border_box_size);
+    }
 }
 
 #[cfg(test)]
@@ -4412,4 +4449,13 @@ mod baseline_tests {
             .free_subtree(parent)
             .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
     }
+}
+
+/// Whether `node` is the box of an outermost svg element, one that no SVG box contains.
+fn is_outermost_svg_box(pass: &LayoutPass<'_>, node: Node) -> bool {
+    if pass.node_data(node).kind.get() != NodeKind::SVGSVGBox {
+        return false;
+    }
+    let parent = pass.parent(node);
+    parent.is_invalid() || !crate::painting::style_queries::kind_is_svg_element_box(pass.node_data(parent).kind.get())
 }

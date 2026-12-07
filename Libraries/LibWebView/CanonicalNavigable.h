@@ -76,6 +76,10 @@ public:
 
     CanonicalNavigable* parent() { return m_parent; }
     CanonicalNavigable const* parent() const { return m_parent; }
+
+    // 0 if the navigable never was focused.
+    u64 last_focus_order() const { return m_last_focus_order; }
+    void did_gain_focus();
     Vector<NonnullOwnPtr<CanonicalNavigable>> const& children() const { return m_children; }
 
     CanonicalTraversable& top_level_traversable();
@@ -276,6 +280,7 @@ private:
 
     Web::HTML::CrossProcessId m_id;
     CanonicalNavigable* m_parent { nullptr };
+    u64 m_last_focus_order { 0 };
     RefPtr<CanonicalDocument> m_container_document;
     Vector<NonnullOwnPtr<CanonicalNavigable>> m_children;
 
@@ -288,6 +293,8 @@ private:
     void notify_view_of_ongoing_navigation() const;
     void end_navigation(CanonicalNavigation&);
     void cancel_uncommitted_navigation(CanonicalNavigation&);
+    bool has_document_to_activate_in_another_page() const;
+    void continue_navigation_waiting_for_worker();
     OngoingNavigation m_ongoing_navigation;
     Vector<NonnullRefPtr<CanonicalNavigation>> m_navigations;
 
