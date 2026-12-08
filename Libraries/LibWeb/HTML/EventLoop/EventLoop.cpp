@@ -36,6 +36,7 @@
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/SimilarOriginWindowAgent.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WorkletGlobalScope.h>
@@ -59,7 +60,19 @@
 
 namespace Web::HTML {
 
+extern "C" {
+// Defined in Bindings/Rust/src/html/microtask_queue.rs.
+void web_html_set_aside_the_javascript_execution_context_stack();
+void web_html_restore_the_javascript_execution_context_stack();
+bool web_html_javascript_execution_context_stack_is_empty();
+}
+
 GC_DEFINE_ALLOCATOR(EventLoop);
+
+bool javascript_execution_context_stack_is_empty()
+{
+    return web_html_javascript_execution_context_stack_is_empty();
+}
 
 EventLoop::EventLoop(Type type)
     : m_type(type)
@@ -158,9 +171,31 @@ bool EventLoop::destroy_if_requested()
     return true;
 }
 
+// NB: Spins the event loop until goal_condition(goal_context) is true, for the agent of the VM, which the Rust bindings
+//     set up in Libraries/LibWeb/Bindings/Rust/src/html/microtask_queue.rs. The goal holds no cell edges.
+struct SpinGoalCondition {
+    bool (*condition)(void*);
+    void* context;
+};
+
+}
+
+GC_UNTRACED_CAPTURE(Web::HTML::SpinGoalCondition);
+
+extern "C" void web_html_spin_event_loop_until(Web::HTML::EventLoop&, bool (*goal_condition)(void*), void* goal_context);
+
+void web_html_spin_event_loop_until(Web::HTML::EventLoop& event_loop, bool (*goal_condition)(void*), void* goal_context)
+{
+    event_loop.spin_until(GC::create_function(GC::Heap::the(), GC::captures(Web::HTML::SpinGoalCondition { goal_condition, goal_context }), [](auto& goal) {
+        return goal.condition(goal.context);
+    }));
+}
+
+namespace Web::HTML {
+
 EventLoop& main_thread_event_loop()
 {
-    return *static_cast<HTML::Agent*>(Bindings::main_thread_vm().agent())->event_loop;
+    return *Bindings::main_thread_similar_origin_window_agent().event_loop;
 }
 
 EventLoop& current_event_loop()
@@ -178,9 +213,7 @@ void EventLoop::spin_until(GC::Ref<GC::Function<bool()>> goal_condition)
 
     // 3. Let old stack be a copy of the JavaScript execution context stack.
     // 4. Empty the JavaScript execution context stack.
-    auto& vm = JS::VM::the();
-    vm.save_execution_context_stack();
-    vm.clear_execution_context_stack();
+    web_html_set_aside_the_javascript_execution_context_stack();
 
     // AD-HOC: A rendering update whose style update flies finishes first, as a pause that updates the rendering
     //         finishes it: the tasks the nested event loop runs come after the whole of it.
@@ -213,7 +246,7 @@ void EventLoop::spin_until(GC::Ref<GC::Function<bool()>> goal_condition)
         return goal_condition->function()();
     }));
 
-    vm.restore_execution_context_stack();
+    web_html_restore_the_javascript_execution_context_stack();
 
     // 7. Stop task, allowing whatever algorithm that invoked it to resume.
     // NOTE: This is achieved by returning from the function.
@@ -1108,6 +1141,19 @@ void EventLoop::update_the_rendering()
         document->update_animations_and_send_events(relative_frame_timestamp_for(*document));
     };
 
+    // AD-HOC: The documents of SVG images aren't in docs, but their animations run as the rendering updates. Running
+    //         animations keep asking for frames, so only the documents that asked since the last update need it.
+    if (!m_decoded_svg_documents_that_requested_frames.is_empty()) {
+        GC::RootVector<GC::Ref<DOM::Document>> decoded_svg_documents;
+        for (auto* document : m_decoded_svg_documents_that_requested_frames)
+            decoded_svg_documents.append(*document);
+        m_decoded_svg_documents_that_requested_frames.clear();
+        for (auto& document : decoded_svg_documents) {
+            SVG::ScopedSVGImageDocument scope { *document, SVG::ScopedSVGImageDocument::FrameRequests::RouteToCurrentImage };
+            document->update_animations_and_send_events(relative_frame_timestamp_for(*document));
+        }
+    }
+
     // AD-HOC: Marquee elements move their contents in each rendering update, as animations do.
     for (auto& document : docs)
         document->run_marquee_frames(relative_frame_timestamp_for(*document));
@@ -1781,7 +1827,7 @@ void EventLoop::take_finished_frames_in()
 
     // NB: This runs between tasks, so no end of a task takes what the style drains above queued, such as the reaction
     //     to a promise an animation resolved, and no task may follow for a long time.
-    if (!microtask_queue_empty() && JS::VM::the().execution_context_stack().is_empty())
+    if (!microtask_queue_empty() && web_html_javascript_execution_context_stack_is_empty())
         perform_a_microtask_checkpoint();
 }
 
@@ -2007,6 +2053,13 @@ void EventLoop::unregister_document(Badge<DOM::Document>, DOM::Document& documen
     // This runs from the document's finalizer, so the GC may already have cleared our weak pointer to it, as well as to
     // any other document dying in the same collection.
     m_documents.remove_all_matching([&](auto const& entry) { return !entry || entry.ptr().ptr() == &document; });
+    m_decoded_svg_documents_that_requested_frames.remove(&document);
+}
+
+void EventLoop::decoded_svg_document_with_animations_did_request_frame(DOM::Document& document)
+{
+    VERIFY(document.is_decoded_svg());
+    m_decoded_svg_documents_that_requested_frames.set(&document);
 }
 
 void EventLoop::document_navigable_did_change(Badge<DOM::Document>)

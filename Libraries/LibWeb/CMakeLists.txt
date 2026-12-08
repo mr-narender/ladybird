@@ -10,12 +10,11 @@ set(SOURCES
     ARIA/ReflectedElementsBindingsExports.cpp
     ARIA/Roles.cpp
     Bindings/HostDefined.cpp
-    Bindings/InterfaceObject.cpp
-    Bindings/Intrinsics.cpp
     Bindings/MainThreadVM.cpp
     Bindings/PlatformObject.cpp
     Bindings/RustBindingsServices.cpp
     Bindings/RustEventTarget.cpp
+    Bindings/Testing.cpp
     Bindings/PrincipalHostDefined.cpp
     Bindings/Wrappable.cpp
     Bindings/WrapperWorld.cpp
@@ -208,7 +207,6 @@ set(SOURCES
     DOM/Utils.cpp
     DOM/XMLDocument.cpp
     DOMURL/DOMURL.cpp
-    DOMURL/URLSearchParams.cpp
     Dump.cpp
     Editing/CommandNames.cpp
     Editing/Commands.cpp
@@ -241,7 +239,6 @@ set(SOURCES
     Editing/VisiblePosition.cpp
     Editing/ReplaceSelection.cpp
     EventTiming/EventTiming.cpp
-    Fetch/BodyInit.cpp
     Fetch/Fetching/AgentFetching.cpp
     Fetch/Fetching/BodyStreamPullSource.cpp
     Fetch/Fetching/ClientContextSnapshots.cpp
@@ -384,13 +381,11 @@ set(SOURCES
     HTML/OffscreenCanvas.cpp
     HTML/OffscreenCanvasRenderingContext2D.cpp
     HTML/PageTransitionEvent.cpp
-    HTML/Parser/Entities.cpp
     HTML/Parser/HTMLEncodingDetection.cpp
     HTML/Parser/HTMLParser.cpp
-    HTML/Parser/HTMLToken.cpp
-    HTML/Parser/HTMLTokenizer.cpp
     HTML/Parser/IncrementalDocumentParser.cpp
     HTML/Parser/SpeculativeHTMLParser.cpp
+    HTML/Parser/TokenDump.cpp
     HTML/PluginArray.cpp
     HTML/PolicyContainerFromFetchResponse.cpp
     HTML/PreparedNavigationDescriptor.cpp
@@ -404,7 +399,7 @@ set(SOURCES
     HTML/Scripting/Agent.cpp
     HTML/Scripting/ClassicScript.cpp
     HTML/Scripting/ConsoleInputCompletion.cpp
-    HTML/Scripting/DevToolsLoggedObjects.cpp
+    HTML/Scripting/DevToolsConsole.cpp
     HTML/Scripting/DevToolsObjectTable.cpp
     HTML/Scripting/Environments.cpp
     HTML/Scripting/FetchClient.cpp
@@ -416,6 +411,7 @@ set(SOURCES
     HTML/Scripting/Script.cpp
     HTML/Scripting/ScriptAbortHandle.cpp
     HTML/Scripting/ScriptCompilation.cpp
+    HTML/Scripting/ScriptDebugger.cpp
     HTML/Scripting/ScriptRegistry.cpp
     HTML/Scripting/SimilarOriginWindowAgent.cpp
     HTML/Scripting/TemporaryExecutionContext.cpp
@@ -717,8 +713,6 @@ set(SOURCES
     WebRTC/RTCRtpSender.cpp
     WebRTC/RTCRtpTransceiver.cpp
     WebRTC/RTCSessionDescription.cpp
-    WebRTC/RTCSFrameReceiverTransform.cpp
-    WebRTC/RTCSFrameSenderTransform.cpp
     WebRTC/RTCTransformEvent.cpp
     WebRTC/WebRTCAgent.cpp
     WebSockets/WebSocket.cpp
@@ -753,7 +747,6 @@ set(GENERATED_SOURCES
     MathML/MathMLStyleSheetSource.cpp
     SVG/SVGStyleSheetSource.cpp
     HTML/MediaControlsDOM.cpp
-    HTML/Parser/NamedCharacterReferences.cpp
     PictureInPicture/PictureInPicturePlayerDOM.cpp
 )
 
@@ -891,7 +884,6 @@ test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libweb_rust)
 
 target_link_libraries(LibWeb PRIVATE libweb_bindings_rust)
 get_target_property(_libweb_rust_lib libweb_bindings_rust IMPORTED_LOCATION)
-set_property(SOURCE HTML/Parser/HTMLTokenizer.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
 set_property(SOURCE HTML/Parser/HTMLParser.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
 set_property(SOURCE HTML/Parser/SpeculativeHTMLParser.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
 if ((LINUX OR BSD) AND NOT BUILD_SHARED_LIBS)

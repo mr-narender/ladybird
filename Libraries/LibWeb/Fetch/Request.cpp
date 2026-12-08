@@ -9,8 +9,6 @@
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibHTTP/Method.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/DOM/AbortSignal.h>
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
@@ -28,7 +26,7 @@ using InfrastructureRequest = Infrastructure::Request;
 
 extern "C" {
 // Defined in Bindings/Rust/src/fetch/request.rs.
-Request* web_rust_fetch_request_create(JSVM*, InfrastructureRequest*, u8 guard, DOM::AbortSignal*, Infrastructure::Body*);
+Request* web_rust_fetch_request_create(InfrastructureRequest*, u8 guard, DOM::AbortSignal*, Infrastructure::Body*);
 InfrastructureRequest* web_rust_fetch_request_request(Request const*);
 DOM::AbortSignal* web_rust_fetch_request_signal(Request const*);
 Infrastructure::Body* web_rust_fetch_request_body(Request const*);
@@ -77,7 +75,7 @@ Infrastructure::Body* web_fetch_body_clone(HTML::EnvironmentSettingsObject*, Inf
 // https://fetch.spec.whatwg.org/#request-create
 GC::Ref<Request> Request::create(NonnullRefPtr<InfrastructureRequest> request, Headers::Guard guard, GC::Ref<DOM::AbortSignal> signal, GC::Ptr<Infrastructure::Body> body)
 {
-    return *web_rust_fetch_request_create(JS::HostABI::vm_to_abi(JS::VM::the()), &request.leak_ref(), to_underlying(guard), signal.ptr(), body.ptr());
+    return *web_rust_fetch_request_create(&request.leak_ref(), to_underlying(guard), signal.ptr(), body.ptr());
 }
 
 NonnullRefPtr<InfrastructureRequest> Request::request() const
@@ -446,10 +444,15 @@ u8 web_fetch_request_mode(InfrastructureRequest const* request)
     VERIFY_NOT_REACHED();
 }
 
-void web_fetch_request_set_mode(InfrastructureRequest* request, u8 mode)
+InfrastructureRequest::Mode request_mode_from_idl_index(u8 mode)
 {
     static constexpr Array modes { InfrastructureRequest::Mode::Navigate, InfrastructureRequest::Mode::SameOrigin, InfrastructureRequest::Mode::NoCORS, InfrastructureRequest::Mode::CORS };
-    request->set_mode(modes[mode]);
+    return modes[mode];
+}
+
+void web_fetch_request_set_mode(InfrastructureRequest* request, u8 mode)
+{
+    request->set_mode(request_mode_from_idl_index(mode));
 }
 
 u8 web_fetch_request_credentials_mode(InfrastructureRequest const* request)
