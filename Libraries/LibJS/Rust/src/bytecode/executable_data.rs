@@ -6,7 +6,6 @@
 
 //! Compiled bytecode together with everything needed to run it, as owned Rust values.
 
-use core::num::NonZeroU32;
 use std::sync::Arc;
 
 use ak::Utf16String;
@@ -14,7 +13,6 @@ use libjs_abi::ClassElementKind;
 
 use super::constant::AbstractOperationKind;
 use super::constant::WellKnownSymbolKind;
-use super::operand::PropertyKeyTableIndex;
 use super::source_map::{SourceMapEntries, SourceOffset};
 use crate::compile::SharedFunctionDescription;
 use crate::compile::utf16_string_memory_size;
@@ -118,7 +116,6 @@ pub struct PendingClassElement {
     pub is_private: bool,
     pub identifier: Option<Utf16String>,
     pub shared_function_data_index: Option<u32>,
-    pub has_initializer: bool,
     pub literal_value: Option<PendingLiteralValue>,
 }
 
@@ -210,9 +207,10 @@ pub struct ExecutableData {
     pub number_of_registers: u32,
     pub number_of_arguments: u32,
     pub is_strict: bool,
+    /// Whether the code only reads its rest parameter to spread it into calls (CallWithRestArguments), which pass on
+    /// the arguments of the frame, so that CreateRestParams creates no array.
+    pub rest_parameter_is_only_forwarded: bool,
     cache_slot_counts: CacheSlotCounts,
-    /// The index of the length in the property key table, plus one.
-    length_identifier: Option<NonZeroU32>,
     pub identifier_table: BlockSlice<ak::Utf16FlyString>,
     /// The names of the local variables, then the names of the arguments.
     pub variable_names: BlockSlice<ak::Utf16FlyString>,
@@ -309,7 +307,6 @@ impl ExecutableData {
         string_table: Box<[ak::Utf16FlyString]>,
         variable_names: BlockSlice<ak::Utf16FlyString>,
         local_variable_metadata: BlockSlice<LocalVariableMetadata>,
-        length_identifier: Option<PropertyKeyTableIndex>,
         property_key_table: BlockSlice<ak::Utf16FlyString>,
         constants: BlockSlice<ConstantValue>,
         shared_function_data: BlockSlice<PendingSharedFunctionData>,
@@ -338,6 +335,7 @@ impl ExecutableData {
             number_of_registers,
             number_of_arguments,
             is_strict,
+            rest_parameter_is_only_forwarded: false,
             cache_slot_counts: CacheSlotCounts {
                 property_lookup: CacheSlotCounts::compact(cache_counts.property_lookup),
                 global_variable: CacheSlotCounts::compact(cache_counts.global_variable),
@@ -348,8 +346,6 @@ impl ExecutableData {
                 call_feedback: CacheSlotCounts::compact(cache_counts.call_feedback),
                 keyed_feedback: CacheSlotCounts::compact(cache_counts.keyed_feedback),
             },
-            length_identifier: length_identifier
-                .map(|index| NonZeroU32::new(index.0 + 1).expect("the index plus one is not zero")),
             identifier_table,
             variable_names,
             local_variable_metadata,
@@ -381,11 +377,6 @@ impl ExecutableData {
             call_feedback: CacheSlotCounts::expand(counts.call_feedback),
             keyed_feedback: CacheSlotCounts::expand(counts.keyed_feedback),
         }
-    }
-
-    pub fn length_identifier(&self) -> Option<PropertyKeyTableIndex> {
-        self.length_identifier
-            .map(|index| PropertyKeyTableIndex(index.get() - 1))
     }
 
     /// Sorted by start offset, and not overlapping.

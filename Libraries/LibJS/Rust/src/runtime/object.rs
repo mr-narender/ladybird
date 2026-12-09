@@ -33,7 +33,7 @@ use crate::runtime::abstract_operations::{
     call, call_function_object, function_object_as_object, get_prototype_from_constructor,
     validate_and_apply_property_descriptor,
 };
-use crate::runtime::accessor::Accessor;
+use crate::runtime::accessor::{Accessor, AccessorPart, NativeAccessor, NativeAccessorFunctions};
 use crate::runtime::array::{ARRAY_OBJECT_METHODS, Array};
 use crate::runtime::class_field_definition::{ClassElementName, ClassFieldDefinition, ClassFieldInitializer};
 use crate::runtime::completion::{Must, ThrowCompletionOr};
@@ -427,6 +427,26 @@ impl IntrinsicAccessor {
     }
 }
 
+/// The functions of an accessor property that the caller of a [[GetOwnProperty]] reads from the descriptor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WantedAccessorParts {
+    Both,
+    Getter,
+    Setter,
+    Neither,
+}
+
+/// What Object::known_own_property() knows of an own property.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum KnownOwnProperty {
+    /// Only [[GetOwnProperty]] can tell.
+    Unknown,
+    /// A data property with [[Writable]] true and [[Configurable]] false.
+    WritableData,
+    /// No property, or one with [[Configurable]] true.
+    ConfigurableOrAbsent,
+}
+
 /// Takes the intrinsic accessor of a property that has not been read yet, which is used at most once.
 fn find_intrinsic_accessor(vm: &Vm, object: &Object, property_key: &PropertyKey) -> Option<IntrinsicAccessor> {
     if !property_key.is_string() {
@@ -441,7 +461,8 @@ fn find_intrinsic_accessor(vm: &Vm, object: &Object, property_key: &PropertyKey)
 /// The attributes a property holding `value` gets: accessor properties have no [[Writable]] attribute, so that a shape
 /// tells that its writable properties hold data (which JIT code relies on).
 fn attributes_for(value: Value, mut attributes: PropertyAttributes) -> PropertyAttributes {
-    if value.is_accessor() {
+    // NB: A function placeholder stands for the function of a data property.
+    if value.is_accessor() && !value.as_accessor().is_function_placeholder() {
         attributes.set_writable(false);
     }
     attributes
@@ -828,6 +849,14 @@ impl Object {
         self.ensure_named_storage_capacity(shape.property_count());
     }
 
+    /// Gives an object that is about to get its properties a dictionary shape, which no other object has and which
+    /// adding a property makes no new shape for.
+    pub fn start_with_dictionary_shape(&self, vm: &Vm) {
+        if !self.shape().is_dictionary() && !self.shape().is_prototype_shape() {
+            self.shape.set(self.shape().create_dictionary_transition(vm));
+        }
+    }
+
     pub fn invalidate_property_lookup_caches(&self, vm: &Vm) {
         self.shape.set(self.shape().create_dictionary_transition(vm));
     }
@@ -1111,6 +1140,54 @@ impl Object {
             )
     }
 
+    /// Whether [[IsExtensible]] of this object is the ordinary one and the object is currently extensible.
+    #[inline]
+    pub fn is_ordinary_extensible(&self) -> bool {
+        !self.shape().is_non_extensible()
+            && core::ptr::fn_addr_eq(
+                self.methods().internal_is_extensible,
+                ORDINARY_OBJECT_METHODS.internal_is_extensible,
+            )
+    }
+
+    /// What this object's storage says `self.[[GetOwnProperty]](property_key)` gives, for the objects whose storage
+    /// decides that and whose [[GetOwnProperty]] has no side effects.
+    pub fn known_own_property(&self, vm: &Vm, property_key: &PropertyKey) -> KnownOwnProperty {
+        // NB: Only dictionary storage holds indexed properties that are not configurable.
+        if self.has_unimplemented_properties() || self.indexed_storage_kind() == IndexedStorageKind::Dictionary {
+            return KnownOwnProperty::Unknown;
+        }
+        let internal_get_own_property = self.methods().internal_get_own_property;
+        if core::ptr::fn_addr_eq(
+            internal_get_own_property,
+            ARRAY_OBJECT_METHODS.internal_get_own_property,
+        ) {
+            // NB: The "length" of an array is not in its shape, and never configurable.
+            if *property_key == vm.names.length {
+                return if cast_ref::<_, Array>(self).length_is_writable() {
+                    KnownOwnProperty::WritableData
+                } else {
+                    KnownOwnProperty::Unknown
+                };
+            }
+        } else if !core::ptr::fn_addr_eq(
+            internal_get_own_property,
+            ORDINARY_OBJECT_METHODS.internal_get_own_property,
+        ) {
+            return KnownOwnProperty::Unknown;
+        }
+        if !self.shape().has_non_configurable_properties() {
+            return KnownOwnProperty::ConfigurableOrAbsent;
+        }
+        match self.shape().lookup(property_key) {
+            None => KnownOwnProperty::ConfigurableOrAbsent,
+            Some(metadata) if metadata.attributes.is_configurable() => KnownOwnProperty::ConfigurableOrAbsent,
+            // NB: Accessor properties are never writable.
+            Some(metadata) if metadata.attributes.is_writable() => KnownOwnProperty::WritableData,
+            Some(_) => KnownOwnProperty::Unknown,
+        }
+    }
+
     /// Whether [[GetOwnProperty]] of this object is OrdinaryGetOwnProperty for `property_key`, so that the object's
     /// storage alone decides what it returns.
     pub fn has_ordinary_get_own_property_for(&self, vm: &Vm, property_key: &PropertyKey) -> bool {
@@ -1383,7 +1460,8 @@ impl Object {
                     return Ok(());
                 }
             } else {
-                let descriptor = self.internal_get_own_property(vm, property_key)?;
+                let descriptor =
+                    self.internal_get_own_property_with_parts(vm, property_key, WantedAccessorParts::Neither)?;
                 if descriptor.is_none_or(|descriptor| {
                     !descriptor
                         .enumerable
@@ -1705,7 +1783,7 @@ impl Object {
             // c. If excluded is false, then
 
             // i. Let desc be ? from.[[GetOwnProperty]](nextKey).
-            let descriptor = from.internal_get_own_property(vm, &next_key)?;
+            let descriptor = from.internal_get_own_property_with_parts(vm, &next_key, WantedAccessorParts::Neither)?;
 
             // ii. If desc is not undefined and desc.[[Enumerable]] is true, then
             if let Some(descriptor) = descriptor
@@ -1833,7 +1911,7 @@ impl Object {
         // Assert: entry.[[Kind]] is accessor.
 
         // 6. Let getter be entry.[[Get]].
-        let getter = entry.value.as_accessor().getter();
+        let getter = entry.value.as_accessor().getter(vm);
 
         // 5. If entry.[[Get]] is undefined, throw a TypeError exception.
         let Some(getter) = getter else {
@@ -1884,7 +1962,7 @@ impl Object {
         // a. Assert: entry.[[Kind]] is accessor.
 
         // c. Let setter be entry.[[Set]].
-        let setter = entry.value.as_accessor().setter();
+        let setter = entry.value.as_accessor().setter(vm);
 
         // b. If entry.[[Set]] is undefined, throw a TypeError exception.
         let Some(setter) = setter else {
@@ -2254,6 +2332,33 @@ impl Object {
         vm: &Vm,
         property_key: &PropertyKey,
     ) -> ThrowCompletionOr<Option<PropertyDescriptor>> {
+        Ok(self.ordinary_get_own_property_with_parts(vm, property_key, WantedAccessorParts::Both))
+    }
+
+    /// O.[[GetOwnProperty]](P) for a caller that only reads `parts` of [[Get]] and [[Set]] of the descriptor, so that
+    /// the other functions of a native accessor need not be made for it: the descriptor of an ordinary
+    /// [[GetOwnProperty]] holds those only if they were made already.
+    pub fn internal_get_own_property_with_parts(
+        &self,
+        vm: &Vm,
+        property_key: &PropertyKey,
+        parts: WantedAccessorParts,
+    ) -> ThrowCompletionOr<Option<PropertyDescriptor>> {
+        if core::ptr::fn_addr_eq(
+            self.methods().internal_get_own_property,
+            ORDINARY_OBJECT_METHODS.internal_get_own_property,
+        ) {
+            return Ok(self.ordinary_get_own_property_with_parts(vm, property_key, parts));
+        }
+        self.internal_get_own_property(vm, property_key)
+    }
+
+    fn ordinary_get_own_property_with_parts(
+        &self,
+        vm: &Vm,
+        property_key: &PropertyKey,
+        parts: WantedAccessorParts,
+    ) -> Option<PropertyDescriptor> {
         // 1. If O does not have an own property with key P, return undefined.
         let Some(storage_entry) = self.storage_get(vm, property_key) else {
             // AD-HOC: Report accesses to unimplemented IDL properties without making them observable to JavaScript.
@@ -2262,7 +2367,7 @@ impl Object {
             {
                 on_unimplemented_property_access(vm, self, property_key);
             }
-            return Ok(None);
+            return None;
         };
 
         // 2. Let D be a newly created Property Descriptor with no fields.
@@ -2288,10 +2393,23 @@ impl Object {
             // a. Assert: X is an accessor property.
 
             // b. Set D.[[Get]] to the value of X's [[Get]] attribute.
-            descriptor.get = Some(value.as_accessor().getter());
+            // NB: A caller that reads the functions gets them from an accessor of the property's own.
+            let accessor = match property_offset {
+                Some(property_offset) if parts != WantedAccessorParts::Neither => {
+                    self.own_accessor(vm, property_offset)
+                }
+                _ => value.as_accessor(),
+            };
+            descriptor.get = Some(match parts {
+                WantedAccessorParts::Both | WantedAccessorParts::Getter => accessor.getter(vm),
+                WantedAccessorParts::Setter | WantedAccessorParts::Neither => accessor.getter_if_made(),
+            });
 
             // c. Set D.[[Set]] to the value of X's [[Set]] attribute.
-            descriptor.set = Some(value.as_accessor().setter());
+            descriptor.set = Some(match parts {
+                WantedAccessorParts::Both | WantedAccessorParts::Setter => accessor.setter(vm),
+                WantedAccessorParts::Getter | WantedAccessorParts::Neither => accessor.setter_if_made(),
+            });
         }
 
         // 6. Set D.[[Enumerable]] to the value of X's [[Enumerable]] attribute.
@@ -2304,7 +2422,7 @@ impl Object {
         descriptor.property_offset = property_offset;
 
         // 8. Return D.
-        Ok(Some(descriptor))
+        Some(descriptor)
     }
 
     // 10.1.6 [[DefineOwnProperty]] ( P, Desc ), https://tc39.es/ecma262/#sec-ordinary-object-internal-methods-and-internal-slots-defineownproperty-p-desc
@@ -2342,7 +2460,8 @@ impl Object {
         let mut object = self.as_gc();
         loop {
             // 1. Let hasOwn be ? O.[[GetOwnProperty]](P).
-            let has_own = object.internal_get_own_property(vm, property_key)?;
+            let has_own =
+                object.internal_get_own_property_with_parts(vm, property_key, WantedAccessorParts::Neither)?;
 
             // 2. If hasOwn is not undefined, return true.
             if has_own.is_some() {
@@ -2388,7 +2507,7 @@ impl Object {
         assert!(!receiver.is_empty());
 
         // 1. Let desc be ? O.[[GetOwnProperty]](P).
-        let descriptor = self.internal_get_own_property(vm, property_key)?;
+        let descriptor = self.internal_get_own_property_with_parts(vm, property_key, WantedAccessorParts::Getter)?;
 
         // 2. If desc is undefined, then
         let Some(descriptor) = descriptor else {
@@ -2553,7 +2672,8 @@ impl Object {
         assert!(!receiver.is_empty());
 
         // 2. Let ownDesc be ? O.[[GetOwnProperty]](P).
-        let own_descriptor = self.internal_get_own_property(vm, property_key)?;
+        let own_descriptor =
+            self.internal_get_own_property_with_parts(vm, property_key, WantedAccessorParts::Setter)?;
 
         // OPTIMIZATION: Walk the prototype chain without recursing through [[Set]], so a property new to O is added without
         //               asking O for P again.
@@ -2594,7 +2714,8 @@ impl Object {
                 );
             }
 
-            let prototype_descriptor = current.internal_get_own_property(vm, property_key)?;
+            let prototype_descriptor =
+                current.internal_get_own_property_with_parts(vm, property_key, WantedAccessorParts::Setter)?;
             if prototype_descriptor.is_some() {
                 return current.ordinary_set_with_own_descriptor(
                     vm,
@@ -2812,7 +2933,7 @@ impl Object {
     // 10.1.10.1 OrdinaryDelete ( O, P ), https://tc39.es/ecma262/#sec-ordinarydelete
     pub fn ordinary_delete(&self, vm: &Vm, property_key: &PropertyKey) -> ThrowCompletionOr<bool> {
         // 1. Let desc be ? O.[[GetOwnProperty]](P).
-        let descriptor = self.internal_get_own_property(vm, property_key)?;
+        let descriptor = self.internal_get_own_property_with_parts(vm, property_key, WantedAccessorParts::Neither)?;
 
         // 2. If desc is undefined, return true.
         let Some(descriptor) = descriptor else {
@@ -2907,15 +3028,25 @@ impl Object {
 
         let metadata = self.shape().lookup(property_key)?;
 
-        if self.has_intrinsic_accessors()
-            && let Some(accessor) = find_intrinsic_accessor(vm, self, property_key)
-        {
-            let value = accessor.compute_value(vm, self.shape().realm());
-            self.initialize_direct(metadata.offset, value);
+        let mut value = self.get_direct(metadata.offset);
+        if self.has_intrinsic_accessors() {
+            // NB: The slot of a property that waits for its value holds undefined or a function placeholder.
+            if value.is_undefined() {
+                if let Some(accessor) = find_intrinsic_accessor(vm, self, property_key) {
+                    value = accessor.compute_value(vm, self.shape().realm());
+                    self.initialize_direct(metadata.offset, value);
+                }
+            } else if value.is_accessor() && value.as_accessor().is_function_placeholder() {
+                let function = value
+                    .as_accessor()
+                    .make_function_of_placeholder(vm, self.shape().realm());
+                value = Value::from_object(function);
+                self.initialize_direct(metadata.offset, value);
+            }
         }
 
         Some(ValueAndAttributes {
-            value: self.get_direct(metadata.offset),
+            value,
             attributes: metadata.attributes,
             property_offset: Some(metadata.offset),
         })
@@ -3141,7 +3272,8 @@ impl Object {
                 if property_key.is_symbol() {
                     continue;
                 }
-                let descriptor = self.internal_get_own_property(vm, &property_key)?;
+                let descriptor =
+                    self.internal_get_own_property_with_parts(vm, &property_key, WantedAccessorParts::Neither)?;
                 let mut enumerable = false;
                 if let Some(descriptor) = descriptor {
                     enumerable = descriptor
@@ -3186,6 +3318,23 @@ impl Object {
         attribute: PropertyAttributes,
         builtin: Option<Builtin>,
     ) {
+        let shape = self.shape();
+        // OPTIMIZATION: Where the object has a shape of its own (a dictionary shape or the shape of a prototype), the
+        //               function is made by the first lookup of the property, which holds a placeholder that the
+        //               properties of every realm share until then (see storage_get()).
+        // NB: The property lookup caches and JIT code only find the slot of a property after a lookup of it in an
+        //     object of the same shape. Only for a shape that no other object has is that a lookup in this object,
+        //     which made the function.
+        if builtin.is_none()
+            && property_key.is_string()
+            && realm == shape.realm()
+            && (shape.is_dictionary() || shape.is_prototype_shape())
+        {
+            let placeholder = NativeAccessor::function_placeholder(vm, property_key, native_function, length);
+            self.set_has_intrinsic_accessors();
+            self.define_direct_property(vm, property_key, Value::from_accessor(placeholder.upcast()), attribute);
+            return;
+        }
         let function = RawNativeFunction::create(vm, native_function, length, property_key, Some(realm), None, builtin);
         self.define_direct_property(vm, property_key, Value::from_object(function), attribute);
     }
@@ -3317,13 +3466,70 @@ impl Object {
         setter: RawNativeFunctionPointer,
         attribute: PropertyAttributes,
     ) {
-        let getter_function = getter
-            .is_some()
-            .then(|| RawNativeFunction::create(vm, getter, 0, property_key, Some(realm), Some("get"), None).upcast());
-        let setter_function = setter
-            .is_some()
-            .then(|| RawNativeFunction::create(vm, setter, 1, property_key, Some(realm), Some("set"), None).upcast());
-        self.define_direct_accessor(vm, property_key, getter_function, setter_function, attribute);
+        self.define_native_accessor_with_functions(
+            vm,
+            realm,
+            property_key,
+            NativeAccessorFunctions::Raw { getter, setter },
+            attribute,
+        );
+    }
+
+    /// The accessor in the named property at `offset`, which holds one. A shared accessor there (see NativeAccessor)
+    /// is replaced by one of the property's own first, whose functions can be made and changed.
+    pub fn own_accessor(&self, vm: &Vm, offset: u32) -> Gc<Accessor> {
+        let accessor = self.get_direct(offset).as_accessor();
+        if !accessor.is_shared() {
+            return accessor;
+        }
+        let shared_accessor: &NativeAccessor = cast_ref(&*accessor);
+        let own_accessor = shared_accessor.own_copy(vm, self.shape().realm()).upcast();
+        self.replace_direct(vm, offset, Value::from_accessor(own_accessor));
+        own_accessor
+    }
+
+    /// Defines an accessor property whose getter and setter are made from `functions` in `realm` when something first
+    /// asks for them (see NativeAccessor).
+    pub fn define_native_accessor_with_functions(
+        &self,
+        vm: &Vm,
+        realm: Gc<Realm>,
+        property_key: &PropertyKey,
+        functions: NativeAccessorFunctions,
+        attribute: PropertyAttributes,
+    ) {
+        // NB: A record keeps a string key alive by itself, and nothing keeps a symbol alive for it. An accessor that
+        //     is there already keeps the part that this does not define.
+        if property_key.is_string()
+            && !self
+                .storage_get(vm, property_key)
+                .is_some_and(|property| property.value.is_accessor())
+        {
+            let record = vm.native_accessor_records().index_of(property_key, functions);
+            // NB: A property that holds a shared accessor gets one of its own in the realm of its object.
+            let accessor = if realm == self.shape().realm() {
+                NativeAccessor::shared(vm, record, self.has_global_object_flag())
+            } else {
+                NativeAccessor::create(vm, realm, record, self.has_global_object_flag())
+            };
+            self.define_direct_property(vm, property_key, Value::from_accessor(accessor.upcast()), attribute);
+            return;
+        }
+        let (getter, setter) = match functions {
+            NativeAccessorFunctions::Raw { getter, setter } => (
+                getter.is_some().then(|| {
+                    RawNativeFunction::create(vm, getter, 0, property_key, Some(realm), Some("get"), None).upcast()
+                }),
+                setter.is_some().then(|| {
+                    RawNativeFunction::create(vm, setter, 1, property_key, Some(realm), Some("set"), None).upcast()
+                }),
+            ),
+            NativeAccessorFunctions::Made { maker, payload } => (
+                Some(maker(vm, realm, property_key, payload, AccessorPart::Getter)),
+                Some(maker(vm, realm, property_key, payload, AccessorPart::Setter)),
+            ),
+        };
+        self.define_direct_accessor(vm, property_key, getter, setter, attribute);
     }
 
     pub fn define_direct_accessor(
@@ -3339,9 +3545,12 @@ impl Object {
                 function.set_is_global_object_accessor();
             }
         }
-        let existing_property = self.storage_get(vm, property_key).unwrap_or_default().value;
-        if existing_property.is_accessor() {
-            let accessor = existing_property.as_accessor();
+        let existing_property = self.storage_get(vm, property_key).unwrap_or_default();
+        if existing_property.value.is_accessor() {
+            let accessor = match existing_property.property_offset {
+                Some(property_offset) => self.own_accessor(vm, property_offset),
+                None => existing_property.value.as_accessor(),
+            };
             if getter.is_some() {
                 accessor.set_getter(getter);
             }
@@ -4606,6 +4815,21 @@ impl Object {
     pub fn indexed_packed_elements_span_size(&self) -> u32 {
         assert!(self.indexed_storage_kind() == IndexedStorageKind::Packed);
         self.indexed_packed_element_count()
+    }
+
+    /// Calls `visit` with the elements of the packed storage from `start` on.
+    ///
+    /// # Safety
+    /// `visit` must not run code that could write the indexed storage of the object.
+    pub(crate) unsafe fn with_indexed_packed_elements_from<R>(
+        &self,
+        start: u32,
+        visit: impl FnOnce(&[Value]) -> R,
+    ) -> R {
+        let count = self.indexed_packed_elements_span_size();
+        // SAFETY: The count is within the elements buffer, which the caller does not write while it visits it.
+        let elements = unsafe { ak::slice_from_raw_parts(self.indexed_elements.get(), count as usize) };
+        visit(&elements[start.min(count) as usize..])
     }
 
     pub fn indexed_packed_index_of(&self, value: Value, start: u32) -> Option<u32> {

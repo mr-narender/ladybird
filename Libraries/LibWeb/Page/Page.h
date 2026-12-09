@@ -54,7 +54,6 @@
 #include <LibWeb/Geolocation/Geolocation.h>
 #include <LibWeb/Geolocation/GeolocationCoordinates.h>
 #include <LibWeb/HTML/DedicatedWorkerThreadLink.h>
-#include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/NavigationSourceSnapshot.h>
 #include <LibWeb/HTML/PreparedNavigationDescriptor.h>
 #include <LibWeb/HTML/SameDocumentNavigationEntry.h>
@@ -81,6 +80,7 @@
 #include <LibWebCommon/HTML/ColorPickerUpdateState.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/FileFilter.h>
+#include <LibWebCommon/HTML/FocusTrigger.h>
 #include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
 #include <LibWebCommon/HTML/POSTResource.h>
@@ -501,7 +501,7 @@ public:
 
     void register_canvas_element(Badge<HTML::HTMLCanvasElement>, UniqueNodeID canvas_id);
     void unregister_canvas_element(Badge<HTML::HTMLCanvasElement>, UniqueNodeID canvas_id);
-    void enqueue_offscreen_canvas_placeholder_commit(Badge<HTML::OffscreenCanvas>, HTML::OffscreenCanvas&);
+    void enqueue_offscreen_canvas_placeholder_commit(HTML::OffscreenCanvas&);
 
     void prepare_canvas_contexts_for_compositing();
     void notify_all_canvas_elements_of_lost_backing_storage();
@@ -1157,6 +1157,8 @@ public:
     virtual void page_did_request_text_replacement([[maybe_unused]] u64 request_id, [[maybe_unused]] Utf16String const& text) { }
     virtual void page_did_request_primary_paste() { }
     virtual void page_did_complete_paste_action() { }
+    // The focused area changed, or the focused text control changed in a way that the platform input method must know.
+    virtual void page_did_change_input_method_context() { }
     virtual void page_did_update_primary_selection(Utf16String const&) { }
 
     // Every audio context and media element gets its own, which plays its sound for this page.

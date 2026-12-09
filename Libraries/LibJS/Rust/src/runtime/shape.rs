@@ -51,8 +51,10 @@ mod shape_flag {
     pub const HAS_WATCHED_SLOTS: u8 = 1 << 2;
     /// See `Shape::is_non_extensible()`.
     pub const NON_EXTENSIBLE: u8 = 1 << 3;
+    /// At least one property of the shape was added or reconfigured with `configurable: false`.
+    pub const HAS_NON_CONFIGURABLE_PROPERTIES: u8 = 1 << 4;
     /// The flags a shape gets from the shape it comes from.
-    pub const INHERITED: u8 = HAS_PARAMETER_MAP | NON_EXTENSIBLE;
+    pub const INHERITED: u8 = HAS_PARAMETER_MAP | NON_EXTENSIBLE | HAS_NON_CONFIGURABLE_PROPERTIES;
     /// An object may have left the shape (see `Shape::is_stable()`).
     pub const UNSTABLE: u8 = 1 << 6;
     /// JIT code depends on the shape staying stable.
@@ -174,7 +176,9 @@ struct OwnStringKeys {
     /// place changes its generation.
     generation: u32,
     keys: Box<[Value]>,
-    enumerable: Box<[bool]>,
+    /// The enumerable subset of `keys` when at least one string property is non-enumerable, or `None` when every entry
+    /// in `keys` is enumerable.
+    enumerable_keys: Option<Box<[Value]>>,
 }
 
 /// The parts of a shape the interpreter does not read: one word that is null, a forward transition (an owned GcWeak)
@@ -292,6 +296,10 @@ unsafe impl Trace for OwnStringKeys {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         // SAFETY: The keys are the shape's own, which only with_own_string_keys() replaces, and nothing writes them.
         unsafe { visitor.visit_owned_values(&self.keys) };
+        if let Some(enumerable_keys) = &self.enumerable_keys {
+            // SAFETY: As above.
+            unsafe { visitor.visit_owned_values(enumerable_keys) };
+        }
     }
 }
 
@@ -833,6 +841,9 @@ impl Shape {
         let new_shape = vm
             .heap()
             .allocate(|defer_gc| Self::new_from_previous_shape(defer_gc, self, PropertyCountChange::Increment));
+        if !attributes.is_configurable() {
+            new_shape.set_has_non_configurable_properties();
+        }
 
         let property_count = self.property_count();
         let metadata = PropertyMetadata {
@@ -874,6 +885,9 @@ impl Shape {
         let new_shape = vm
             .heap()
             .allocate(|defer_gc| Self::new_from_previous_shape(defer_gc, self, PropertyCountChange::Preserve));
+        if !attributes.is_configurable() {
+            new_shape.set_has_non_configurable_properties();
+        }
         let descriptors = self.copy_descriptors(vm);
         new_shape.set_descriptors(Some(descriptors));
         descriptors.set_attributes(vm, property_key, attributes, self.property_count());
@@ -1009,12 +1023,12 @@ impl Shape {
             return DescriptorArray::create_copy(vm, &descriptors, self.property_count());
         }
 
-        let descriptors = DescriptorArray::create(vm);
-        self.for_each_property_in_insertion_order(|property_key, metadata| {
-            descriptors.set(vm, property_key, metadata, descriptors.size());
-            ControlFlow::Continue(())
-        });
-        descriptors
+        DescriptorArray::create_from_properties(vm, self.property_count(), |add| {
+            self.for_each_property_in_insertion_order(|property_key, metadata| {
+                add(property_key, metadata);
+                ControlFlow::Continue(())
+            });
+        })
     }
 
     fn copy_properties_to_dictionary_shape(&self, vm: &Vm, shape: &Shape) {
@@ -1033,6 +1047,9 @@ impl Shape {
 
     pub fn add_property_without_transition(&self, vm: &Vm, property_key: &PropertyKey, attributes: PropertyAttributes) {
         self.invalidate_prototype_if_needed_for_change_without_transition(vm);
+        if !attributes.is_configurable() {
+            self.set_has_non_configurable_properties();
+        }
         let property_count = self.property_count();
         let metadata = PropertyMetadata {
             offset: property_count,
@@ -1072,6 +1089,9 @@ impl Shape {
     ) {
         self.invalidate_prototype_if_needed_for_change_without_transition(vm);
         assert!(self.is_dictionary());
+        if !attributes.is_configurable() {
+            self.set_has_non_configurable_properties();
+        }
         self.with_property_table(vm, |property_table| {
             property_table
                 .get_mut(property_key)
@@ -1100,10 +1120,10 @@ impl Shape {
         self.increment_dictionary_generation();
     }
 
-    /// Calls `callback` with the string keys of the properties of this shape in insertion order, as string values, and
-    /// whether each of the properties is enumerable. They are made the first time they are asked for, and kept on the
+    /// Calls `callback` with all own string keys of this shape in insertion order, and the enumerable subset of those
+    /// string keys, both as slices of string values. They are made the first time they are asked for, and kept on the
     /// shape until its properties change. The callback must not allocate cells.
-    pub fn with_own_string_keys<R>(&self, vm: &Vm, callback: impl FnOnce(&[Value], &[bool]) -> R) -> R {
+    pub fn with_own_string_keys<R>(&self, vm: &Vm, callback: impl FnOnce(&[Value], &[Value]) -> R) -> R {
         let generation = self.dictionary_generation();
         let is_cached = self.rare_data().is_some_and(|rare_data| {
             rare_data
@@ -1113,11 +1133,14 @@ impl Shape {
         });
         if !is_cached {
             let mut property_keys = Vec::with_capacity(self.property_count() as usize);
+            let mut all_enumerable = true;
             self.for_each_property_in_insertion_order(|property_key, metadata| {
                 if property_key.is_string() {
+                    let is_enumerable = metadata.attributes.is_enumerable();
+                    all_enumerable &= is_enumerable;
                     property_keys.push((
                         NonSymbolPropertyKey::from(property_key.as_string().clone()),
-                        metadata.attributes.is_enumerable(),
+                        is_enumerable,
                     ));
                 }
                 ControlFlow::Continue(())
@@ -1130,7 +1153,17 @@ impl Shape {
                 rare_data.own_string_keys = Some(OwnStringKeys {
                     generation,
                     keys: keys.values().iter().copied().collect(),
-                    enumerable: property_keys.iter().map(|(_, enumerable)| *enumerable).collect(),
+                    enumerable_keys: if all_enumerable {
+                        None
+                    } else {
+                        Some(
+                            keys.values()
+                                .iter()
+                                .zip(&property_keys)
+                                .filter_map(|(&key, &(_, is_enumerable))| is_enumerable.then_some(key))
+                                .collect(),
+                        )
+                    },
                 });
             });
         }
@@ -1139,7 +1172,11 @@ impl Shape {
             .own_string_keys
             .as_ref()
             .expect("the shape has its own string keys");
-        callback(&own_string_keys.keys, &own_string_keys.enumerable)
+        let enumerable_keys = own_string_keys
+            .enumerable_keys
+            .as_deref()
+            .unwrap_or(&own_string_keys.keys);
+        callback(&own_string_keys.keys, enumerable_keys)
     }
 
     /// What Object.assign of an object with this shape onto an empty object made, if it was kept.
@@ -1331,6 +1368,16 @@ impl Shape {
     /// that caches of additions to objects of the shape it had no longer apply to it.
     pub fn is_non_extensible(&self) -> bool {
         self.flags.get() & shape_flag::NON_EXTENSIBLE != 0
+    }
+
+    #[inline]
+    pub fn has_non_configurable_properties(&self) -> bool {
+        self.flags.get() & shape_flag::HAS_NON_CONFIGURABLE_PROPERTIES != 0
+    }
+
+    fn set_has_non_configurable_properties(&self) {
+        self.flags
+            .set(self.flags.get() | shape_flag::HAS_NON_CONFIGURABLE_PROPERTIES);
     }
 
     pub fn has_parameter_map(&self) -> bool {

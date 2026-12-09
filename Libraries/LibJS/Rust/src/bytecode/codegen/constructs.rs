@@ -13,6 +13,7 @@ use libjs_abi::ClassElementKind;
 use crate::ast::BinaryOp;
 use crate::ast::ClassMethodKind;
 use crate::ast::DeclarationKind;
+use crate::ast::FunctionKind;
 use crate::ast::LocalType;
 use crate::ast::Name;
 use crate::ast::SyntaxTree;
@@ -460,7 +461,6 @@ impl Generator<'_> {
                     is_private,
                     identifier,
                     shared_function_data_index: Some(index),
-                    has_initializer: false,
                     literal_value: None,
                 }
             }
@@ -482,7 +482,6 @@ impl Generator<'_> {
                     is_private,
                     identifier,
                     shared_function_data_index,
-                    has_initializer: initializer.is_some(),
                     literal_value,
                 }
             }
@@ -495,7 +494,6 @@ impl Generator<'_> {
                     is_private: false,
                     identifier: None,
                     shared_function_data_index: Some(index),
-                    has_initializer: false,
                     literal_value: None,
                 }
             }
@@ -930,7 +928,7 @@ impl Generator<'_> {
             let saved_completion = self.save_completion();
             self.sweep_rows(row, finalizer.index() + 1)?;
             self.restore_completion(saved_completion);
-            self.finally_dispatch(finally, end_label);
+            self.finally_dispatch(finally, end_label, true);
         } else {
             self.set_handler(outer_handler);
         }
@@ -1452,6 +1450,10 @@ impl Generator<'_> {
                 let ident = self.identifier_of(Name(tree.node_a(target)));
                 if ident.is_local() {
                     self.mark_argument_initialized(index);
+                    // NB: A generator leaves its frame, and with it the arguments that the frame was called with.
+                    if tree.node_tag(parameter) == tag::REST && self.enclosing_function_kind == FunctionKind::Normal {
+                        self.context.stream.rest_parameter = Some(index);
+                    }
                 } else {
                     let identifier = self.intern_identifier(ident.name);
                     emit_initialize_lexical_binding(self, identifier, argument);
@@ -1889,11 +1891,6 @@ impl Generator<'_> {
             self.prepare_pattern_target(element, row, mode)?;
             let element_value = self.temporary();
             if is_rest {
-                let exhausted = self.new_label();
-                let end = self.new_label();
-                if index != 0 {
-                    self.jump_if(done, exhausted);
-                }
                 self.set_handler(outer_handler);
                 self.put(op::IteratorToArray {
                     dst: element_value,
@@ -1902,16 +1899,6 @@ impl Generator<'_> {
                     iterator_done_property: done,
                 });
                 self.pop_control();
-                if index != 0 {
-                    self.jump(end);
-                    self.bind_label(exhausted);
-                    self.put(op::NewArray {
-                        dst: element_value,
-                        element_count: 0,
-                        elements: &[],
-                    });
-                    self.bind_label(end);
-                }
                 self.bind_target(NodeId(tree.node_a(item)), row, element_value, mode)?;
                 break;
             }
