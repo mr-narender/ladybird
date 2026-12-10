@@ -15,9 +15,8 @@ use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::interface::{
     InterfaceCell, Ref, allocate, cell_into_abi, with_temporary_execution_context_and_callbacks,
 };
-use crate::bindings::promise::{
-    WebIdlPromise, create_promise, create_resolved_promise, exception_value, promise_realm, resolve_promise,
-};
+use crate::bindings::promise::exception_value;
+use crate::bindings::world::{self, StoredPromise};
 use crate::bindings::{CallContext, Exception, MustNotThrow};
 use crate::fetch::infrastructure::fetch_controller::CppFetchController;
 use crate::streams::algorithms::{CancelAlgorithm, FlushAlgorithm, PullAlgorithm};
@@ -43,7 +42,7 @@ pub(crate) struct CppBodyStreamPullSource(CppCell);
 
 impl CppBodyStreamPullSource {
     /// The cancelAlgorithm of the stream, given reason.
-    pub(crate) fn cancel_algorithm(&self, cx: &CallContext, reason: Value) -> WebIdlPromise {
+    pub(crate) fn cancel_algorithm(&self, cx: &CallContext, reason: Value) -> StoredPromise {
         // SAFETY: The cell is a live BodyStreamPullSource, which returns a live fetch controller or null.
         let controller = unsafe { web_fetch_body_stream_pull_source_cancel(self.0.as_ptr()) };
 
@@ -52,7 +51,7 @@ impl CppBodyStreamPullSource {
             // SAFETY: The fetch controller is live.
             unsafe { CppFetchController::from_raw(controller) }.abort_with_error(cx.vm(), cx.realm(), Some(reason));
         }
-        create_resolved_promise(cx.vm(), cx.realm(), Value::UNDEFINED)
+        StoredPromise::create_resolved(cx.vm(), cx.realm(), world::Value::UNDEFINED)
     }
 }
 
@@ -98,8 +97,8 @@ impl EmbedderValue for ResponseBodyForwarding {
 
 impl ResponseBodyForwarding {
     /// The pullAlgorithm of the destination, which reads one chunk of the source into it.
-    pub(crate) fn pull_algorithm(this: Gc<EmbedderCell<Self>>, cx: &CallContext) -> WebIdlPromise {
-        let promise = create_promise(cx.vm(), cx.realm());
+    pub(crate) fn pull_algorithm(this: Gc<EmbedderCell<Self>>, cx: &CallContext) -> StoredPromise {
+        let promise = StoredPromise::create(cx.vm(), cx.realm());
         readable_stream_default_reader_read(
             cx.vm(),
             this.reader,
@@ -112,7 +111,7 @@ impl ResponseBodyForwarding {
     }
 
     /// The cancelAlgorithm of the destination, which cancels the source.
-    pub(crate) fn cancel_algorithm(&self, vm: &Vm, reason: Value) -> WebIdlPromise {
+    pub(crate) fn cancel_algorithm(&self, vm: &Vm, reason: Value) -> StoredPromise {
         ReadableStreamGenericReader::cancel(
             vm,
             ReadableStreamReader::ReadableStreamDefaultReader(self.reader),
@@ -121,20 +120,20 @@ impl ResponseBodyForwarding {
     }
 
     /// The chunk steps of the read request of a pull, given the promise of the pull.
-    pub(crate) fn read_request_chunk_steps(&self, vm: &Vm, promise: WebIdlPromise, chunk: Value) {
+    pub(crate) fn read_request_chunk_steps(&self, vm: &Vm, promise: StoredPromise, chunk: Value) {
         if ReadableStream::enqueue(self.destination, vm, chunk).is_err() {
             let error = exception_value(
                 vm,
-                promise_realm(promise),
+                promise.realm(),
                 Exception::type_error("Response body chunk could not be enqueued"),
             );
             ReadableStream::error(self.destination, vm, error);
         }
-        resolve_promise(vm, promise, Value::UNDEFINED);
+        promise.resolve(vm, ());
     }
 
     /// The close steps of the read request of a pull, given the promise of the pull.
-    pub(crate) fn read_request_close_steps(&self, vm: &Vm, promise: WebIdlPromise) {
+    pub(crate) fn read_request_close_steps(&self, vm: &Vm, promise: StoredPromise) {
         // NB: Canceling the destination cancels the source, which closes this read request. As with a TransformStream
         //     whose readable side is canceled, processResponseEndOfBody does not run then.
         if self.destination.is_readable() {
@@ -143,13 +142,13 @@ impl ResponseBodyForwarding {
             self.process_response_end_of_body.call();
             ReadableStream::close(self.destination, vm);
         }
-        resolve_promise(vm, promise, Value::UNDEFINED);
+        promise.resolve(vm, ());
     }
 
     /// The error steps of the read request of a pull, given the promise of the pull.
-    pub(crate) fn read_request_error_steps(&self, vm: &Vm, promise: WebIdlPromise, error: Value) {
+    pub(crate) fn read_request_error_steps(&self, vm: &Vm, promise: StoredPromise, error: Value) {
         ReadableStream::error(self.destination, vm, error);
-        resolve_promise(vm, promise, Value::UNDEFINED);
+        promise.resolve(vm, ());
     }
 }
 

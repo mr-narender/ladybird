@@ -121,9 +121,6 @@
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Dump.h>
 #include <LibWeb/Editing/EditingHistory.h>
-#include <LibWeb/Editing/SpellCheckController.h>
-#include <LibWeb/Editing/SpellingMarkers.h>
-#include <LibWeb/Editing/WritingSuggestionController.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/FetchRecord.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
@@ -297,7 +294,7 @@ bool web_rust_document_resize_observers_is_empty(GC::ForeignCell*);
 bool web_rust_document_resize_observers_gather_active_observations_at_depth(GC::ForeignCell*, size_t depth, u64 rendering_update_serial);
 bool web_rust_document_resize_observers_has_active_observations(GC::ForeignCell*);
 bool web_rust_document_resize_observers_has_skipped_observations(GC::ForeignCell*);
-size_t web_rust_document_resize_observers_broadcast_active_observations(GC::ForeignCell*, Layout::BegunRead const*);
+size_t web_rust_document_resize_observers_broadcast_active_observations(GC::ForeignCell*);
 void web_rust_document_resize_observers_document_was_destroyed(GC::ForeignCell*);
 
 // Defined in Bindings/Rust/src/intersection_observer/document_intersection_observers.rs.
@@ -325,6 +322,7 @@ struct KeptAccessibilityNodeData {
     explicit KeptAccessibilityNodeData(WebView::AccessibilityNodeData const& data)
         : role(data.role)
         , name(data.name)
+        , display(data.display)
         , details(data.details)
         , text_style(data.text_style)
         , heading_level(data.heading_level)
@@ -350,6 +348,7 @@ struct KeptAccessibilityNodeData {
         data.id = static_cast<i64>(id.value());
         data.role = role;
         data.name = name;
+        data.display = display;
         data.details = details;
         data.text_style = text_style;
         data.heading_level = heading_level;
@@ -371,6 +370,7 @@ struct KeptAccessibilityNodeData {
 
     Utf16FlyString role;
     String name;
+    Utf16FlyString display;
     WebView::AccessibilityShared<WebView::AccessibilityNodeDetails> details;
     WebView::AccessibilityShared<WebView::AccessibilityTextStyle> text_style;
     i32 heading_level;
@@ -390,7 +390,7 @@ struct KeptAccessibilityNodeData {
     bool is_visited;
 };
 // A field added to AccessibilityNodeData has to be either kept above or computed again on every build.
-static_assert(sizeof(WebView::AccessibilityNodeData) == 136);
+static_assert(sizeof(WebView::AccessibilityNodeData) == 144);
 
 struct Document::AccessibilityRecordCache {
     AK_ALLOC_WITH_KMALLOC;
@@ -1078,7 +1078,7 @@ void Document::finalize()
 
 void Document::initialize_document()
 {
-    m_selection = Selection::Selection::create(*this);
+    m_document_core.selection = Selection::Selection::create(*this);
 
     m_list_of_available_images = DOM::RustFFI::rust_html_available_images_create();
 }
@@ -1154,7 +1154,6 @@ void Document::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_all);
     visitor.visit(m_fonts);
     visitor.visit(m_highlight_registry);
-    visitor.visit(m_selection);
     visitor.visit(m_find_in_page_active_match);
     visitor.visit(m_find_in_page_highlighted_matches);
     visitor.visit(m_first_base_element_with_href_in_tree_order);
@@ -1205,14 +1204,8 @@ void Document::visit_edges(Cell::Visitor& visitor)
         m_layout_node_arena->visit_edges(visitor);
     if (m_paint_state)
         m_paint_state->visit_edges(visitor);
-    if (m_spelling_markers)
-        m_spelling_markers->visit_edges(visitor);
-    if (m_spell_check_controller)
-        m_spell_check_controller->visit_edges(visitor);
     if (m_document_translator)
         m_document_translator->visit_edges(visitor);
-    if (m_writing_suggestion_controller)
-        m_writing_suggestion_controller->visit_edges(visitor);
 
     Animations::RustFFI::animations_document_animations_visit_edges(m_animations, &visitor, Animations::visit_host_cell);
 
@@ -1232,7 +1225,6 @@ void Document::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_devtools_console);
     visitor.visit(m_previously_repainted_cursor_position);
     visitor.visit(m_editing_host_manager);
-    visitor.visit(m_editing_history);
     visitor.visit(m_local_storage_holder);
     visitor.visit(m_session_storage_holder);
     visitor.visit(m_render_blocking_elements);
@@ -1329,7 +1321,7 @@ GC::Ptr<Selection::Selection> Document::get_selection() const
     // and it must return null otherwise.
     if (!browsing_context())
         return {};
-    return m_selection;
+    return m_document_core.selection;
 }
 
 void Document::set_find_in_page_active_match(GC::Ptr<Range> active_match)
@@ -1355,10 +1347,8 @@ void Document::note_selection_changed()
 {
     m_selection_states_are_stale = true;
     request_frame_for_pending_repaint();
-    if (m_spell_check_controller)
-        m_spell_check_controller->did_change_selection();
-    if (m_writing_suggestion_controller)
-        m_writing_suggestion_controller->did_change_selection();
+    if (editing_follows_caret())
+        Editing::queue_editing_tasks(*this, RustFFI::rust_editing_did_change_selection(this));
 }
 
 void Document::update_highlight_states_if_needed(Layout::BegunRead const& read)
@@ -1543,20 +1533,6 @@ void Document::collapse_find_in_page_active_match_if_its_text_changed()
     set_find_in_page_active_match(Range::create(match->start_container(), match->start_offset(), match->start_container(), match->start_offset()));
 }
 
-Editing::SpellingMarkers& Document::spelling_markers()
-{
-    if (!m_spelling_markers)
-        m_spelling_markers = make<Editing::SpellingMarkers>(*this);
-    return *m_spelling_markers;
-}
-
-Editing::SpellCheckController& Document::spell_check_controller()
-{
-    if (!m_spell_check_controller)
-        m_spell_check_controller = make<Editing::SpellCheckController>(*this);
-    return *m_spell_check_controller;
-}
-
 Translation::DocumentTranslator& Document::document_translator()
 {
     if (!m_document_translator) {
@@ -1570,18 +1546,6 @@ void Document::forget_document_translator()
 {
     m_document_translator = nullptr;
     update_has_mutation_listener();
-}
-
-Editing::WritingSuggestionController& Document::writing_suggestion_controller()
-{
-    if (!m_writing_suggestion_controller)
-        m_writing_suggestion_controller = make<Editing::WritingSuggestionController>(*this);
-    return *m_writing_suggestion_controller;
-}
-
-bool Document::has_spelling_markers() const
-{
-    return m_spelling_markers && !m_spelling_markers->is_empty();
 }
 
 void Document::note_spelling_markers_changed()
@@ -1598,7 +1562,7 @@ void Document::recompute_spelling_error_paint_states(Layout::BegunRead const& re
         paint_state().reset_spelling_error_states();
         return;
     }
-    paint_state().recompute_spelling_error_states(read, *this, spelling_markers());
+    paint_state().recompute_spelling_error_states(read, *this);
 }
 
 void Document::remove_find_in_page_highlighted_matches_whose_text_changed()
@@ -1761,10 +1725,9 @@ WebIDL::ExceptionOr<Document*> Document::open(Optional<Utf16String> const&, Opti
     // When document.open() is called and a document's singleton objects are all replaced by new instances of those
     // objects, editing state associated with that document (including the CSS styling flag, default single-line
     // container name, and any state overrides or value overrides) must be reset.
-    set_css_styling_flag(false);
-    set_default_single_line_container_name(HTML::TagNames::div);
-    reset_command_state_overrides();
-    reset_command_value_overrides();
+    m_document_core.editing_flags &= ~(RustFFI::DOCUMENT_EDITING_CSS_STYLING_FLAG | RustFFI::DOCUMENT_EDITING_DEFAULT_SINGLE_LINE_CONTAINER_IS_P);
+    if (has_command_overrides())
+        RustFFI::rust_editing_reset_command_overrides(this);
 
     // 13. If document is fully active:
     if (is_fully_active()) {
@@ -2412,6 +2375,7 @@ void Document::begin_style_stabilization_epoch()
     if (m_style_stabilization_epoch_depth++ != 0)
         return;
 
+    HTML::ForbidScript::begin(HTML::main_thread_event_loop());
     HTML::main_thread_event_loop().defer_microtask_checkpoints();
     Animations::RustFFI::animations_document_animations_begin_style_stabilization_epoch(m_animations);
     m_style_stabilization_pass_count = 0;
@@ -2498,6 +2462,7 @@ void Document::end_style_stabilization_epoch()
     for (auto committed = Animations::RustFFI::animations_document_animations_commit_provisional_events(m_animations); committed > 0; --committed)
         HTML::note_rendering_trace_event("animation events committed"sv);
     HTML::main_thread_event_loop().resume_microtask_checkpoints();
+    HTML::ForbidScript::end(HTML::main_thread_event_loop());
 }
 
 // Refreshes every structure derived from committed layout results, shared by the partial and
@@ -3500,17 +3465,6 @@ Layout::RustFFI::FfiPaintPreparationHostCallbacks Document::paint_preparation_ho
             else
                 document.set_needs_to_record_display_list(); },
     };
-}
-
-bool Document::can_compute_client_rects_without_accumulated_visual_contexts_update(Layout::Node const& layout_node) const
-{
-    if (!has_layout_root() || !Layout::RustFFI::document_host_visual_contexts_need_update(layout_node.document_host()))
-        return false;
-
-    auto navigable = this->navigable();
-    bool viewport_scroll_offset_is_zero = !navigable || navigable->viewport_scroll_offset().is_zero();
-    return Layout::RustFFI::layout_script_can_compute_client_rects_without_visual_context_update(
-        layout_node.document_host(), Layout::Node::slot_id(&layout_node), viewport_scroll_offset_is_zero);
 }
 
 void Document::set_normal_link_color(Optional<Color> color)
@@ -4545,10 +4499,14 @@ void Document::set_focused_area(GC::Ptr<Node> node, InvalidateFocusPseudoClasses
 
     update_active_element();
 
-    if (navigable() && page().spell_checking_available())
-        spell_check_controller().did_focus(m_focused_area);
-    if (m_writing_suggestion_controller)
-        m_writing_suggestion_controller->did_focus(m_focused_area);
+    // NB: The spellchecker hears of focus only in a document with a navigable, and the writing suggestion only drops
+    //     what shows or is on its way.
+    if ((navigable() && page().spell_checking_available()) || editing_follows_caret()) {
+        auto services = Editing::editing_services(*this);
+        if (!navigable())
+            services = static_cast<u8>(services & ~RustFFI::EDITING_SERVICE_SPELL_CHECKING);
+        Editing::queue_editing_tasks(*this, RustFFI::rust_editing_did_focus(this, m_focused_area.ptr(), services));
+    }
 
     if (navigable())
         page().client().page_did_change_input_method_context();
@@ -6251,7 +6209,7 @@ void Document::check_favicon_after_loading_link_resource()
     // If multiple icons are provided, the user agent must select the most appropriate icon according to the type,
     // media, and sizes attributes. If there are multiple equally appropriate icons, user agents must use the last one
     // declared in tree order at the time that the user agent collected the list of icons.
-    RefPtr<Gfx::Bitmap const> largest_icon;
+    Optional<HTML::HTMLLinkElement::LoadedFavicon const&> largest_icon;
 
     for (auto i = favicon_link_elements->length(); i-- > 0;) {
         auto* link_element = static_cast<HTML::HTMLLinkElement*>(favicon_link_elements->item(i));
@@ -6261,17 +6219,17 @@ void Document::check_favicon_after_loading_link_resource()
         // If the user agent tries to use an icon but that icon is determined, upon closer examination, to in fact be
         // inappropriate (e.g. because it uses an unsupported format), then the user agent must try the
         // next-most-appropriate icon as determined by the attributes.
-        if (auto icon = link_element->associated_favicon()) {
-            if (!largest_icon || icon->size().area() > largest_icon->size().area()) {
+        if (auto icon = link_element->associated_favicon(); icon.has_value()) {
+            if (!largest_icon.has_value() || icon->bitmap->size().area() > largest_icon->bitmap->size().area()) {
                 m_active_favicon = link_element;
-                largest_icon = move(icon);
+                largest_icon = icon;
             }
         }
     }
 
-    if (largest_icon) {
+    if (largest_icon.has_value()) {
         if (auto navigable = this->navigable(); navigable && navigable->is_traversable())
-            navigable->page().client().page_did_change_favicon(*largest_icon);
+            navigable->page().client().page_did_change_favicon(id(), largest_icon->url, *largest_icon->bitmap);
     } else {
         dbgln_if(SPAM_DEBUG, "No favicon found to be used");
     }
@@ -6638,6 +6596,7 @@ void Document::destroy()
 
     // 6. Set document's browsing context to null.
     m_browsing_context = nullptr;
+    m_document_core.editing_flags &= ~RustFFI::DOCUMENT_EDITING_HAS_BROWSING_CONTEXT;
 
     // Not in the spec:
     for (auto& navigable_container : HTML::NavigableContainer::all_instances()) {
@@ -6938,6 +6897,10 @@ void Document::set_browsing_context(GC::Ptr<HTML::BrowsingContext> browsing_cont
 {
     auto had_browsing_context = m_browsing_context != nullptr;
     m_browsing_context = browsing_context;
+    if (browsing_context)
+        m_document_core.editing_flags |= RustFFI::DOCUMENT_EDITING_HAS_BROWSING_CONTEXT;
+    else
+        m_document_core.editing_flags &= ~RustFFI::DOCUMENT_EDITING_HAS_BROWSING_CONTEXT;
     if (browsing_context) {
         ensure_style_engine_tracks_tree();
         // NB: A document without a browsing context is cookie-averse, so the version index that lets document.cookie
@@ -7756,8 +7719,14 @@ void Document::unregister_viewport_client(ViewportClient& client)
 
 void Document::inform_all_viewport_clients_about_the_current_viewport_rect()
 {
+    Vector<ViewportClient*, 8> clients;
+    clients.ensure_capacity(m_viewport_clients.size());
     for (auto* client : m_viewport_clients)
-        client->did_set_viewport_rect(viewport_rect());
+        clients.unchecked_append(client);
+    for (auto* client : clients) {
+        if (m_viewport_clients.contains(client))
+            client->did_set_viewport_rect(viewport_rect());
+    }
 }
 
 bool Document::has_intersection_observation_targets() const
@@ -8500,7 +8469,7 @@ static bool svg_box_uses_its_bounding_box(Layout::NodeWithStyle const& svg_box)
     if (!clip_path_value || !clip_path_value->is_keyword() || clip_path_value->to_keyword() != CSS::Keyword::None) {
         auto const* clip_box = resource_box(Layout::RustFFI::NodeKind::SVGClipBox);
         auto const* clip_path = clip_box ? as_if<SVG::SVGClipPathElement>(clip_box->dom_node()) : nullptr;
-        if (!clip_path || clip_path->clip_path_units() != SVG::ClipPathUnits::UserSpaceOnUse)
+        if (!clip_path || !Layout::RustFFI::rust_svg_resource_is_in_user_space(clip_path))
             return true;
     }
 
@@ -8512,7 +8481,7 @@ static bool svg_box_uses_its_bounding_box(Layout::NodeWithStyle const& svg_box)
     if (svg_box.style_group<CSS::ComputedValues::MaskValues>().mask_url_value().has_value()) {
         auto const* mask_box = resource_box(Layout::RustFFI::NodeKind::SVGMaskBox);
         auto const* mask = mask_box ? as_if<SVG::SVGMaskElement>(mask_box->dom_node()) : nullptr;
-        if (!mask || mask->mask_units() != SVG::MaskUnits::UserSpaceOnUse || mask->mask_content_units() != SVG::MaskContentUnits::UserSpaceOnUse)
+        if (!mask || !Layout::RustFFI::rust_svg_resource_is_in_user_space(mask))
             return true;
     }
 
@@ -9653,10 +9622,10 @@ void Document::gather_active_resize_observations_at_depth(size_t depth, u64 rend
         m_resize_observers = nullptr;
 }
 
-size_t Document::broadcast_active_resize_observations(Layout::BegunRead const& read)
+size_t Document::broadcast_active_resize_observations()
 {
     VERIFY(m_resize_observers);
-    return web_rust_document_resize_observers_broadcast_active_observations(m_resize_observers.ptr(), &read);
+    return web_rust_document_resize_observers_broadcast_active_observations(m_resize_observers.ptr());
 }
 
 bool Document::has_active_resize_observations()
@@ -10301,7 +10270,7 @@ GC::Ptr<DOM::Position> Document::cursor_position() const
         return target->cursor_position();
 
     if (focused_area->is_editable_or_editing_host())
-        return m_selection->cursor_position();
+        return selection_object()->cursor_position();
 
     return nullptr;
 }
@@ -10438,6 +10407,15 @@ void Document::set_navigable(GC::Ptr<HTML::LocalNavigable> navigable)
         if (m_had_user_edits || navigable->page().had_user_edits())
             navigable->page().update_had_user_edits();
     }
+}
+
+void Document::did_make_user_edit()
+{
+    if (m_had_user_edits || is_inside_script_edit_on_its_own())
+        return;
+    m_had_user_edits = true;
+    if (auto navigable = this->navigable())
+        navigable->page().update_had_user_edits();
 }
 
 void Document::set_needs_repaint(InvalidateDisplayList should_invalidate_display_list)

@@ -214,10 +214,13 @@ pub use crate::html::options_collection::OptionsException;
 use crate::html::output;
 use crate::html::popover;
 pub use crate::html::popover::PopoverException;
+use crate::html::radio_button_group;
 use crate::html::radio_node_list;
 use crate::html::reflected_token_lists;
 use crate::html::script;
 use crate::html::select;
+use crate::html::select_rendering;
+pub use crate::html::select_rendering::ShowPickerException;
 use crate::html::table;
 pub use crate::html::table::TableException;
 use crate::html::template;
@@ -226,6 +229,8 @@ use crate::html::text_control;
 pub use crate::html::text_control::SelectionMode;
 use crate::html::title;
 use crate::stage::MainThread;
+use crate::svg::reflected_objects;
+pub use crate::svg::reflected_objects::SynchronizeSteps as SvgSynchronizeSteps;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -1396,6 +1401,86 @@ pub unsafe fn input_step_up_or_down(this: &NodeCell, is_down: bool, n: i32) -> R
     input::step_up_or_down(&mut main_thread, input, is_down, n, false).map(|_| ())
 }
 
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-checked
+///
+/// # Safety
+///
+/// The node must be a live input element, and the call must be made on the main thread.
+pub unsafe fn input_checked(this: &NodeCell) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let (_, input) = unsafe { constraint_validation_element(this) };
+    // The checked IDL attribute allows scripts to manipulate the checkedness of an input element. On getting, it must
+    // return the current checkedness of the element; and on setting, it must set the element's checkedness to the new
+    // value and set the element's dirty checkedness flag to true.
+    radio_button_group::is_checked(input)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-checked
+///
+/// # Safety
+///
+/// The node must be a live input element, and the call must be made on the main thread.
+pub unsafe fn input_set_checked(this: &NodeCell, checked: bool) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, input) = unsafe { constraint_validation_element(this) };
+    radio_button_group::set_checkedness(&mut main_thread, input, checked);
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-indeterminate
+///
+/// # Safety
+///
+/// The node must be a live input element, and the call must be made on the main thread.
+pub unsafe fn input_indeterminate(this: &NodeCell) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let (_, input) = unsafe { constraint_validation_element(this) };
+    // The indeterminate getter steps are to return this's indeterminateness.
+    radio_button_group::is_indeterminate(input)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-indeterminate
+///
+/// # Safety
+///
+/// The node must be a live input element, and the call must be made on the main thread.
+pub unsafe fn input_set_indeterminate(this: &NodeCell, indeterminate: bool) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, input) = unsafe { constraint_validation_element(this) };
+    // The indeterminate setter steps are to set this's indeterminateness to the given value.
+    radio_button_group::set_indeterminateness(&mut main_thread, input, indeterminate);
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-type
+///
+/// # Safety
+///
+/// The node must be a live input element, and the call must be made on the main thread.
+pub unsafe fn input_set_type(this: &NodeCell, value: ak::Utf16String) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, input) = unsafe { constraint_validation_element(this) };
+    // The type IDL attribute must reflect the respective content attribute of the same name, limited to only known
+    // values.
+    let local_name = ak::Utf16FlyString::from_utf8("type");
+    set_an_attribute_value(&mut main_thread, input, local_name.raw_identity(), value, 0, 0);
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-width
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-height
+///
+/// # Safety
+///
+/// The node must be a live input element, and the call must be made on the main thread.
+pub unsafe fn input_set_dimension(this: &NodeCell, is_height: bool, value: u32) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, input) = unsafe { constraint_validation_element(this) };
+    // On setting, they must act as if they reflected the respective content attributes of the same name.
+    // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes
+    let value = if value > 2147483647 { 0 } else { value };
+    let local_name = ak::Utf16FlyString::from_utf8(if is_height { "height" } else { "width" });
+    let value = ak::Utf16String::from_utf8(&value.to_string());
+    set_an_attribute_value(&mut main_thread, input, local_name.raw_identity(), value, 0, 0);
+}
+
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-value
 ///
 /// # Safety
@@ -2482,6 +2567,20 @@ pub unsafe fn set_select_length(this: &NodeCell, value: u32) -> Result<(), Optio
     options_collection::set_length(&mut main_thread, select, value)
 }
 
+/// https://html.spec.whatwg.org/multipage/input.html#dom-select-showpicker
+///
+/// # Safety
+///
+/// The node must be a live select element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn select_show_picker(this: &NodeCell) -> Result<(), ShowPickerException> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let select = unsafe { NodeRef::from_cell(this, &main_thread) };
+    select_rendering::show_picker(&mut main_thread, select)
+}
+
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-item
 ///
 /// # Safety
@@ -3216,6 +3315,29 @@ pub unsafe fn reflected_token_list(this: &NodeCell, attribute: TokenListAttribut
     // SAFETY: The node is live.
     let element = unsafe { NodeRef::from_cell(this, &main_thread) };
     reflected_token_lists::reflected_token_list(&mut main_thread, element, attribute)
+}
+
+/// The object that the reflecting IDL attribute of `this` returns that reflects `attribute`, the one that `slot`
+/// numbers among those of the attribute, which `create` makes the first time it is asked for, as the start of its
+/// cell. `synchronize` runs on the object after each change to the attribute.
+/// https://svgwg.org/svg2-draft/types.html#TermReflect
+///
+/// # Safety
+///
+/// The node must be a live SVG element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn svg_reflected_object(
+    this: &NodeCell,
+    attribute: &'static str,
+    slot: u8,
+    synchronize: Option<SvgSynchronizeSteps>,
+    create: impl FnOnce() -> NonNull<c_void>,
+) -> NonNull<c_void> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    reflected_objects::reflected_object(&mut main_thread, element, attribute, slot, synchronize, create)
 }
 
 /// https://html.spec.whatwg.org/multipage/text-level-semantics.html#dom-a-text

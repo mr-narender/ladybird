@@ -40,6 +40,7 @@ use crate::bindings::interface::{
 use crate::bindings::structured_data::{
     SerializationReader, SerializationWriter, TransferDataReader, TransferDataWriter, Transferable,
 };
+use crate::bindings::world::StoredValue;
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::html::image_bitmap::ImageBitmap;
 use crate::html::message_port::MessagePort;
@@ -1748,11 +1749,30 @@ impl Deserializer<'_, '_, '_> {
     }
 }
 
+/// An object of a transfer list: an object, or the stored value of one that a member whose bindings brand its script
+/// values received.
+pub(crate) trait TransferListEntry: Copy {
+    fn object(self) -> Gc<Object>;
+}
+
+impl TransferListEntry for Gc<Object> {
+    fn object(self) -> Gc<Object> {
+        self
+    }
+}
+
+/// NB: The bindings convert each entry of a transfer list to an object, which script of the world of the call passed.
+impl TransferListEntry for StoredValue {
+    fn object(self) -> Gc<Object> {
+        self.raw().as_object()
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializewithtransfer
 pub(crate) fn structured_serialize_with_transfer(
     cx: &CallContext,
     value: Value,
-    transfer_list: &[Gc<Object>],
+    transfer_list: &[impl TransferListEntry],
 ) -> WebIdlResult<TransferRecordRef> {
     let vm = cx.vm();
 
@@ -1761,11 +1781,12 @@ pub(crate) fn structured_serialize_with_transfer(
 
     // 2. For each transferable of transferList:
     for transferable in transfer_list {
+        let transferable = transferable.object();
         let as_array_buffer = transferable.downcast::<ArrayBuffer>();
 
         // 1. If transferable has neither an [[ArrayBufferData]] internal slot nor a [[Detached]] internal slot, then throw a "DataCloneError" DOMException.
         // NB: The platform objects that have a [[Detached]] internal slot are the transferable objects.
-        if as_array_buffer.is_none() && TransferablePlatformObject::from_object(*transferable).is_none() {
+        if as_array_buffer.is_none() && TransferablePlatformObject::from_object(transferable).is_none() {
             return Err(data_clone_error("Cannot transfer type"));
         }
 
@@ -1774,7 +1795,7 @@ pub(crate) fn structured_serialize_with_transfer(
             return Err(data_clone_error("Cannot transfer shared array buffer"));
         }
 
-        let transferable_value = Value::from_object(*transferable);
+        let transferable_value = Value::from_object(transferable);
 
         // 3. If memory[transferable] exists, then throw a "DataCloneError" DOMException.
         if memory.contains(transferable_value) {
@@ -1787,8 +1808,9 @@ pub(crate) fn structured_serialize_with_transfer(
 
     // 3. Let serialized be ? StructuredSerializeInternal(value, false, memory).
     // NB: The record may leave the process, so it is a message record, which names the stores of its SharedArrayBuffers.
-    //     The data holders share the pixels of ImageBitmaps through its shared memory.
-    let serialized = StructuredSerializeWriter::new_for_message(vm);
+    //     The data holders share the pixels of ImageBitmaps through its shared memory. It carries the immutable bytes
+    //     of Blobs, which its routes out of the process copy.
+    let serialized = StructuredSerializeWriter::new_for_message_sharing_bytes(vm);
     structured_serialize_internal(
         vm,
         Some(cx.realm()),
@@ -1814,9 +1836,10 @@ pub(crate) fn structured_serialize_with_transfer(
 
     // 5. For each transferable of transferList:
     for transferable in transfer_list {
+        let transferable = transferable.object();
         let array_buffer = transferable.downcast::<ArrayBuffer>();
         let is_detached = array_buffer.is_some_and(|array_buffer| array_buffer.is_detached());
-        let platform_object = TransferablePlatformObject::from_object(*transferable);
+        let platform_object = TransferablePlatformObject::from_object(transferable);
 
         // 1. If transferable has an [[ArrayBufferData]] internal slot and IsDetachedBuffer(transferable) is true, then throw a "DataCloneError" DOMException.
         if is_detached {
@@ -1930,6 +1953,15 @@ pub(crate) fn structured_deserialize_with_transfer<'vm>(
     // 4. Let transferredValues be a new empty List.
     let transferred_values = MarkedVec::new(cx.vm());
 
+    // NB: The Blobs that are deserialized take their immutable bytes over from the record, as transferred values take
+    //     their data holders, so a Blob with bytes from another process holds them alone and counts them when made.
+    let shared_bytes = serialize_with_transfer_result
+        .serialized
+        .borrow_mut(cx.vm())
+        .as_mut()
+        .map(|record| core::mem::take(&mut record.shared_bytes))
+        .unwrap_or_default();
+
     let serialized = serialize_with_transfer_result.serialized.borrow();
     let serialized = serialized
         .as_ref()
@@ -1957,7 +1989,7 @@ pub(crate) fn structured_deserialize_with_transfer<'vm>(
     }
 
     // 6. Let deserialized be ? StructuredDeserialize(serializeWithTransferResult.[[Serialized]], targetRealm, memory).
-    let serialized = StructuredSerializeReader::new_message(target_realm, serialized);
+    let serialized = StructuredSerializeReader::new_message_sharing_bytes(target_realm, serialized, shared_bytes);
     let deserialized = with_temporary_execution_context(target_realm, || {
         structured_deserialize_internal(cx, &serialized, &memory, false)
     })?;

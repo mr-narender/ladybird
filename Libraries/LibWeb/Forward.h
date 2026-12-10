@@ -55,8 +55,6 @@ GC_UNTRACED_CAPTURE(URL::Origin);
 namespace Web {
 
 class AutoScrollHandler;
-class DragAndDropEventHandler;
-class ElementResizeAction;
 class EventHandler;
 class MiddleButtonScrollHandler;
 class InputEventsTarget;
@@ -505,11 +503,6 @@ class DocumentTranslator;
 namespace Web::Editing {
 
 class EditCommand;
-class EditingHistory;
-class SpellCheckController;
-class SpellingMarkers;
-class WritingSuggestionController;
-class UndoStep;
 enum class HistoryAction : u8;
 
 }
@@ -1004,13 +997,6 @@ namespace Web::SVG {
 
 class Path;
 class SMILTimeContainer;
-class SVGAnimatedEnumeration;
-class SVGAnimatedInteger;
-class SVGAnimatedLength;
-class SVGAnimatedLengthList;
-class SVGAnimatedNumber;
-class SVGAnimatedNumberList;
-class SVGAnimatedRect;
 class SVGAnimateElement;
 class SVGAnimateMotionElement;
 class SVGAnimationElement;
@@ -1036,7 +1022,6 @@ class SVGFEImageElement;
 class SVGFEMorphologyElement;
 class SVGFETurbulenceElement;
 class SVGFilterElement;
-class SVGFitToViewBox;
 class SVGForeignObjectElement;
 class SVGGElement;
 class SVGGeometryElement;

@@ -1101,6 +1101,11 @@ void EventLoop::update_the_rendering()
 
     // FIXME: 5. Remove from docs all Document objects for which the user agent believes that it's preferable to skip updating the rendering for other reasons.
 
+    // AD-HOC: A style sheet link only holds the first rendering of its document, see
+    //         HTMLLinkElement::stylesheet_linked_resource_fetch_setup_steps().
+    for (auto& document : docs)
+        document->set_has_been_rendered();
+
     // FIXME: 6. For each doc of docs, reveal doc.
 
     // 7. For each doc of docs, flush autofocus candidates for doc if its node navigable is a top-level traversable.
@@ -1343,7 +1348,7 @@ static void update_style_and_layout_for_rendering(DOM::Document& document, u64 u
         // 6. If doc has active resize observations:
         if (document.has_active_resize_observations()) {
             // 1. Set resizeObserverDepth to the result of broadcasting active resize observations given doc.
-            resize_observer_depth = document.broadcast_active_resize_observations(read);
+            resize_observer_depth = document.broadcast_active_resize_observations();
 
             // 2. Continue.
             continue;
@@ -1914,6 +1919,7 @@ void web_html_run_in_decoded_svg_document(DOM::Document&, void* context, void (*
 static_assert(sizeof(MicrotaskCheckpointState) == 32);
 static_assert(offsetof(MicrotaskCheckpointState, execution_pause_depth) == 4);
 static_assert(offsetof(MicrotaskCheckpointState, microtask_checkpoint_deferrals) == 8);
+static_assert(offsetof(MicrotaskCheckpointState, script_forbidden_depth) == 12);
 static_assert(offsetof(MicrotaskCheckpointState, microtasks_run) == 16);
 static_assert(offsetof(MicrotaskCheckpointState, microtask_queue_size) == 24);
 

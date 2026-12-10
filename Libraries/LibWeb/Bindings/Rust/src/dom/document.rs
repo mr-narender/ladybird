@@ -18,6 +18,7 @@ use libweb_rust::dom::bindings::{
     DocumentBodyColor, HookException, RangeCell, SetBodyError,
 };
 use libweb_rust::dom::node::NodeCell;
+use libweb_rust::editing::exec_command::{self, ExecCommandError, QueryCommand};
 use libweb_rust::web_animations::TimelineRecordRef;
 
 use super::document_or_shadow_root::{NodeCollection, node_collection};
@@ -26,14 +27,16 @@ use super::node::node_of;
 pub(crate) use super::node::{
     append, child_element_count, first_element_child, get_element_by_id, last_element_child, prepend, replace_children,
 };
-use super::node_iterator::NodeIterator;
+use super::node_iterator::{NodeFilter, NodeIterator};
 use super::tree_walker::TreeWalker;
 use crate::animations::animation::AnyAnimation;
 use crate::animations::animation_timeline::{AnyAnimationTimeline, timeline_object_of_record};
 use crate::animations::document_or_shadow_root;
 use crate::animations::document_timeline::DocumentTimeline;
-use crate::bindings::callback::{CallbackInterface, CallbackInterfaceObject};
-use crate::bindings::conversions::{CppInterface, UsvString, window_proxy_in_realm, window_proxy_object};
+use crate::bindings::callback::CallbackInterfaceObject;
+use crate::bindings::conversions::{
+    CppInterface, UsvString, to_dom_string, to_unsigned_short, window_proxy_in_realm, window_proxy_object,
+};
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, WeakCppCell, cpp_class, vm_of_cell};
 use crate::bindings::dom_node::{
     DomNode, check_validity, dom_exception, hook_exception, kept_collection, validate_and_extract_exception,
@@ -42,8 +45,8 @@ use crate::bindings::dom_node::{
 use crate::bindings::dom_range::DomRange;
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::interface::{Ref, cell_from_abi, cell_into_abi};
-use crate::bindings::promise::WebIdlPromise;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::StoredPromise;
+use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::css::font_face_set::FontFaceSet;
 use crate::html::custom_element_registry::CustomElementRegistry;
 use crate::html::navigable::CppNavigable;
@@ -52,9 +55,12 @@ use crate::navigation_timing::performance_navigation_timing::PerformanceNavigati
 use crate::permissions_policy::permissions_policy::PolicyControlledFeature;
 use crate::selection::selection::Selection;
 use crate::trusted_types::trusted_html::TrustedHTMLOrDOMString;
-use crate::x_path;
+use crate::trusted_types::trusted_type_policy::{
+    TrustedTypeName, TrustedTypeOrString, get_trusted_type_compliant_string_for_script,
+};
 use crate::x_path::x_path_expression::XPathExpression;
 use crate::x_path::x_path_result::XPathResult;
+use crate::x_path::{self, XPathNSResolver};
 
 unsafe extern "C" {
     fn web_dom_document_create_for_constructor(window: *mut c_void) -> *mut c_void;
@@ -563,12 +569,27 @@ pub(crate) fn create_comment(this: &DomNode, _: &mut CallContext, data: Utf16Str
 }
 
 /// The callback interface value of the object, with the incumbent realm as its callback context.
+// NB: The bindings of a node hand the implementation the object only, so it converts the object and names the conversion
+//     of the result to DOMString? itself, as the bindings do for other members.
 fn x_path_ns_resolver(
     cx: &CallContext,
     resolver: Option<CallbackInterfaceObject>,
-) -> WebIdlResult<Option<CallbackInterface>> {
+) -> WebIdlResult<Option<XPathNSResolver>> {
     resolver
-        .map(|resolver| CallbackInterface::from_js(cx.vm(), Value::from_object(resolver.object())))
+        .map(|resolver| {
+            XPathNSResolver::from_js(
+                cx.vm(),
+                Value::from_object(resolver.object()),
+                "lookupNamespaceURI",
+                |vm, value| {
+                    if value.is_nullish() {
+                        Ok(None)
+                    } else {
+                        to_dom_string(vm, value).map(Some)
+                    }
+                },
+            )
+        })
         .transpose()
         .map_err(Into::into)
 }
@@ -606,9 +627,18 @@ pub(crate) fn evaluate(
 }
 
 /// The callback interface value of a NodeFilter, with the incumbent realm as its callback context.
-fn node_filter(cx: &CallContext, filter: Option<CallbackInterfaceObject>) -> WebIdlResult<Option<CallbackInterface>> {
+// NB: The bindings of a node hand the implementation the object only, so it converts the object and names the conversion
+//     of the result to unsigned short itself, as the bindings do for other members.
+fn node_filter(cx: &CallContext, filter: Option<CallbackInterfaceObject>) -> WebIdlResult<Option<NodeFilter>> {
     filter
-        .map(|filter| CallbackInterface::from_js(cx.vm(), Value::from_object(filter.object())))
+        .map(|filter| {
+            NodeFilter::from_js(
+                cx.vm(),
+                Value::from_object(filter.object()),
+                "acceptNode",
+                to_unsigned_short,
+            )
+        })
         .transpose()
         .map_err(Into::into)
 }
@@ -765,17 +795,6 @@ enum DocumentSteps {
     WebkitExitFullscreen = 0,
 }
 
-/// The queries of the editing commands that web_dom_document_query_command() runs.
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum QueryCommand {
-    Enabled = 0,
-    Indeterm = 1,
-    State = 2,
-    Supported = 3,
-    Value = 4,
-}
-
 unsafe extern "C" {
     fn web_dom_document_string(document: *mut c_void, which: DocumentString) -> usize;
     fn web_dom_document_cookie(exception: *mut HookException, document: *mut c_void, result: *mut usize) -> bool;
@@ -835,23 +854,6 @@ unsafe extern "C" {
         trusted_html: *const *mut c_void,
         strings: *const usize,
         count: usize,
-    ) -> bool;
-    fn web_dom_document_exec_command(
-        exception: *mut HookException,
-        document: *mut c_void,
-        command: usize,
-        show_ui: bool,
-        trusted_html: *mut c_void,
-        value: usize,
-        result: *mut bool,
-    ) -> bool;
-    fn web_dom_document_query_command(
-        exception: *mut HookException,
-        document: *mut c_void,
-        which: QueryCommand,
-        command: usize,
-        boolean_result: *mut bool,
-        string_result: *mut usize,
     ) -> bool;
     fn web_dom_document_run(document: *mut c_void, steps: DocumentSteps);
     fn web_dom_document_exit_fullscreen(document: *mut c_void, promise: *mut c_void);
@@ -1343,47 +1345,44 @@ pub(crate) fn writeln(
 /// https://w3c.github.io/editing/docs/execCommand/#execcommand()
 pub(crate) fn exec_command(
     this: &DomNode,
-    _: &mut CallContext,
+    cx: &mut CallContext,
     command_id: Utf16String,
-    show_ui: bool,
+    _show_ui: bool,
     value: TrustedHTMLOrDOMString,
 ) -> WebIdlResult<bool> {
-    let (trusted_html, string) = value.to_abi();
-    let mut result = false;
-    // SAFETY: The node is a live document, and the value and the command are lent for the call.
-    run_document_steps(this, |exception| unsafe {
-        web_dom_document_exec_command(
-            exception,
-            document_ptr(this),
-            command_id.raw_identity(),
-            show_ui,
-            trusted_html,
-            string,
-            &raw mut result,
+    let cx = &*cx;
+    let compliant_value = |is_insert_html: bool| {
+        let value = TrustedTypeOrString::from(value);
+        if !is_insert_html {
+            return Ok(value.stringified());
+        }
+        get_trusted_type_compliant_string_for_script(
+            this,
+            cx,
+            TrustedTypeName::TrustedHTML,
+            value,
+            "Document execCommand",
         )
-    })?;
-    Ok(result)
+    };
+    // SAFETY: The node is a live document, and the bindings run on the main thread.
+    match unsafe { exec_command::exec_command(this.cell(), &command_id, compliant_value) } {
+        Ok(result) => Ok(result),
+        Err(ExecCommandError::NotAnHtmlDocument) => Err(not_an_html_document("execCommand")),
+        Err(ExecCommandError::Value(exception)) => Err(exception),
+    }
 }
 
-fn query_command(
-    this: &DomNode,
-    which: QueryCommand,
-    command_id: &Utf16String,
-    string_result: &mut usize,
-) -> WebIdlResult<bool> {
-    let mut boolean_result = false;
-    // SAFETY: The node is a live document, and the command is lent for the call.
-    run_document_steps(this, |exception| unsafe {
-        web_dom_document_query_command(
-            exception,
-            document_ptr(this),
-            which,
-            command_id.raw_identity(),
-            &raw mut boolean_result,
-            string_result,
-        )
-    })?;
-    Ok(boolean_result)
+/// The "InvalidStateError" DOMException that the method `method` throws on a document that is not an HTML document.
+fn not_an_html_document(method: &str) -> Exception {
+    dom_exception(
+        "InvalidStateError",
+        &format!("{method} is only supported on HTML documents"),
+    )
+}
+
+fn query_command(this: &DomNode, which: QueryCommand, command_id: &Utf16String, method: &str) -> WebIdlResult<bool> {
+    // SAFETY: The node is a live document, and the bindings run on the main thread.
+    unsafe { exec_command::query_command(this.cell(), which, command_id) }.map_err(|_| not_an_html_document(method))
 }
 
 /// https://w3c.github.io/editing/docs/execCommand/#querycommandenabled()
@@ -1392,7 +1391,7 @@ pub(crate) fn query_command_enabled(
     _: &mut CallContext,
     command_id: Utf16String,
 ) -> WebIdlResult<bool> {
-    query_command(this, QueryCommand::Enabled, &command_id, &mut 0)
+    query_command(this, QueryCommand::Enabled, &command_id, "queryCommandEnabled")
 }
 
 /// https://w3c.github.io/editing/docs/execCommand/#querycommandindeterm()
@@ -1401,12 +1400,12 @@ pub(crate) fn query_command_indeterm(
     _: &mut CallContext,
     command_id: Utf16String,
 ) -> WebIdlResult<bool> {
-    query_command(this, QueryCommand::Indeterm, &command_id, &mut 0)
+    query_command(this, QueryCommand::Indeterm, &command_id, "queryCommandIndeterm")
 }
 
 /// https://w3c.github.io/editing/docs/execCommand/#querycommandstate()
 pub(crate) fn query_command_state(this: &DomNode, _: &mut CallContext, command_id: Utf16String) -> WebIdlResult<bool> {
-    query_command(this, QueryCommand::State, &command_id, &mut 0)
+    query_command(this, QueryCommand::State, &command_id, "queryCommandState")
 }
 
 /// https://w3c.github.io/editing/docs/execCommand/#querycommandsupported()
@@ -1415,7 +1414,7 @@ pub(crate) fn query_command_supported(
     _: &mut CallContext,
     command_id: Utf16String,
 ) -> WebIdlResult<bool> {
-    query_command(this, QueryCommand::Supported, &command_id, &mut 0)
+    query_command(this, QueryCommand::Supported, &command_id, "queryCommandSupported")
 }
 
 /// https://w3c.github.io/editing/docs/execCommand/#querycommandvalue()
@@ -1424,10 +1423,9 @@ pub(crate) fn query_command_value(
     _: &mut CallContext,
     command_id: Utf16String,
 ) -> WebIdlResult<Utf16String> {
-    let mut value = 0;
-    query_command(this, QueryCommand::Value, &command_id, &mut value)?;
-    // SAFETY: LibWeb wrote an owned string where the call completed normally.
-    Ok(unsafe { Utf16String::from_raw_owned(value) })
+    // SAFETY: The node is a live document, and the bindings run on the main thread.
+    unsafe { exec_command::query_command_value(this.cell(), &command_id) }
+        .map_err(|_| not_an_html_document("queryCommandValue"))
 }
 
 /// https://w3c.github.io/pointerlock/#dom-document-exitpointerlock
@@ -1437,7 +1435,8 @@ pub(crate) fn exit_pointer_lock(this: &DomNode, cx: &mut CallContext) -> WebIdlR
 }
 
 /// https://fullscreen.spec.whatwg.org/#dom-document-exitfullscreen
-pub(crate) fn exit_fullscreen(this: &DomNode, _: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+pub(crate) fn exit_fullscreen(this: &DomNode, _: &mut CallContext, promise: StoredPromise) -> WebIdlResult<()> {
+    let promise = promise.raw();
     // SAFETY: The node is a live document, and the promise is live.
     unsafe { web_dom_document_exit_fullscreen(document_ptr(this), promise.as_ptr().cast()) };
     Ok(())
@@ -1451,7 +1450,8 @@ pub(crate) fn webkit_exit_fullscreen(this: &DomNode, _: &mut CallContext) -> Web
 }
 
 /// https://w3c.github.io/picture-in-picture/#dom-document-exitpictureinpicture
-pub(crate) fn exit_picture_in_picture(this: &DomNode, _: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+pub(crate) fn exit_picture_in_picture(this: &DomNode, _: &mut CallContext, promise: StoredPromise) -> WebIdlResult<()> {
+    let promise = promise.raw();
     // SAFETY: The node is a live document, and the promise is live.
     unsafe { web_dom_document_exit_picture_in_picture(document_ptr(this), promise.as_ptr().cast()) };
     Ok(())

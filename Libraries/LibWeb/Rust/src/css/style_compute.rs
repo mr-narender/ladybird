@@ -179,6 +179,11 @@ pub(crate) fn em_length_unit() -> u8 {
     *EM.get_or_init(|| LENGTH_UNIT_NAMES.iter().position(|&name| name == "em").unwrap() as u8)
 }
 
+pub(crate) fn ex_length_unit() -> u8 {
+    static EX: OnceLock<u8> = OnceLock::new();
+    *EX.get_or_init(|| LENGTH_UNIT_NAMES.iter().position(|&name| name == "ex").unwrap() as u8)
+}
+
 pub(crate) fn none_keyword() -> u16 {
     keyword::NONE
 }
@@ -1452,6 +1457,13 @@ pub(crate) fn collect_unfixed_random_sharings_in_value(
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_style_value_is_computationally_independent(data: &StyleValueData) -> bool {
     value_is_computationally_independent(data).expect("computational independence requested for an unsupported value")
+}
+
+/// Whether the color a value resolves to depends on where it applies: on the element's currentcolor or its color scheme.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_style_value_color_depends_on_context(data: &StyleValueData) -> bool {
+    crate::css::style_value::value_depends_on_current_color(data)
+        || crate::css::style_value::value_depends_on_color_scheme(data)
 }
 
 // The computed value of the math-depth value is determined as follows:

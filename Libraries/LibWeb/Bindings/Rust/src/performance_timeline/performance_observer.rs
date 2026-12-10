@@ -14,8 +14,9 @@ use libjs_rust::api::{Gc, GcRefCell, MarkedVec, PropertyKey, Realm, ThrowComplet
 
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::conversions::{ToJs, frozen_array_to_js, sequence_to_js};
-use crate::bindings::interface::{Ref, Wrappable, allocate, create_dictionary_object, realm_is_window, wrap};
+use crate::bindings::interface::{Ref, Wrappable, allocate, create_dictionary_object, realm_is_window};
 use crate::bindings::realm_data::realm_data;
+use crate::bindings::world::{self, BrandedCallContext, ToWorldValue};
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::performance_timeline::entry_types::supported_entry_types;
 use crate::performance_timeline::performance_entry::AnyPerformanceEntry;
@@ -289,13 +290,13 @@ impl PerformanceObserver {
     }
 
     // https://w3c.github.io/performance-timeline/#dom-performanceobserver-supportedentrytypes
-    pub(crate) fn supported_entry_types(cx: &mut CallContext) -> WebIdlResult<Value> {
+    pub(crate) fn supported_entry_types<'w>(cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
         // When supportedEntryTypes’s attribute getter is called, run the following steps:
         // 1. Let globalObject be the environment settings object’s global object.
         // 2. Return globalObject’s frozen array of supported entry types.
         let data = realm_data(cx.vm(), cx.realm());
         if let Some(array) = data.performance_observer_supported_entry_types.get() {
-            return Ok(Value::from_object(array));
+            return Ok(Value::from_object(array).to_world_value(cx));
         }
         let global_is_window = realm_is_window(cx.realm());
         let types: Vec<Utf16String> = supported_entry_types(global_is_window)
@@ -304,7 +305,7 @@ impl PerformanceObserver {
         let array = frozen_array_to_js(cx, sequence_to_js(cx, types, |r#type| r#type.to_js(cx)))?;
         data.performance_observer_supported_entry_types
             .set(Some(array.as_object()));
-        Ok(array)
+        Ok(array.to_world_value(cx))
     }
 
     pub(crate) fn realm(&self) -> Gc<Realm> {
@@ -344,16 +345,13 @@ impl PerformanceObserver {
                 None,
             )?;
         }
-        let observer = Value::from_object(wrap(cx, this));
-        this.callback.invoke(
-            vm,
-            Some(observer),
-            &[
-                Value::from_object(wrap(cx, observer_entry_list)),
-                observer,
-                Value::from_object(callback_options),
-            ],
-        )?;
+        this.callback
+            .invoke_detached(
+                vm,
+                this,
+                (observer_entry_list, this, Value::from_object(callback_options)),
+            )
+            .map_err(|exception| exception.throw(cx))?;
         Ok(())
     }
 }

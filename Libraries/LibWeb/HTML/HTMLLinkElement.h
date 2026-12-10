@@ -10,6 +10,7 @@
 #pragma once
 
 #include <AK/Function.h>
+#include <AK/OwnPtr.h>
 #include <AK/Utf16View.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibHTTP/Forward.h>
@@ -43,7 +44,19 @@ public:
 
     bool has_loaded_icon() const;
     bool has_icon_keyword() const;
-    RefPtr<Gfx::Bitmap const> associated_favicon() { return m_loaded_icon; }
+
+    struct LoadedFavicon {
+        AK_ALLOC_WITH_KMALLOC;
+
+        NonnullRefPtr<Gfx::Bitmap const> bitmap;
+        Optional<URL::URL> url;
+    };
+    Optional<LoadedFavicon const&> associated_favicon() const
+    {
+        if (m_loaded_icon)
+            return *m_loaded_icon;
+        return {};
+    }
 
     static void load_fallback_favicon_if_needed(GC::Ref<DOM::Document>);
 
@@ -161,6 +174,7 @@ private:
     virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
     virtual bool contributes_a_script_blocking_style_sheet() const final;
     virtual bool is_implicitly_potentially_render_blocking() const override;
+    bool holds_first_rendering() const;
 
     GC::Ref<LinkProcessingOptions> create_link_options();
     static RefPtr<Fetch::Infrastructure::Request> create_link_request(LinkProcessingOptions const&);
@@ -182,8 +196,8 @@ private:
     static void preload(LinkProcessingOptions&, GC::Ptr<GC::Function<void(Fetch::Infrastructure::Response&)>> process_response = {});
     static void modulepreload(LinkProcessingOptions const&);
 
-    void process_linked_resource(bool success, Fetch::Infrastructure::ResponseView const&, CSS::StyleScope::OriginClean, Core::ImmutableBytes const*);
-    void process_icon_resource(bool success, Fetch::Infrastructure::ResponseView const&, ByteBuffer);
+    void process_linked_resource(bool success, URL::URL const& request_url, Fetch::Infrastructure::ResponseView const&, CSS::StyleScope::OriginClean, Core::ImmutableBytes const*);
+    void process_icon_resource(bool success, URL::URL const& request_url, Fetch::Infrastructure::ResponseView const&, ByteBuffer);
     void process_stylesheet_resource(bool success, Fetch::Infrastructure::ResponseView const&, CSS::StyleScope::OriginClean, ReadonlyBytes);
     void remove_associated_css_style_sheet();
     void associate_style_sheet(CSS::StyleSheetState&, CSS::StyleScope::OriginClean);
@@ -214,7 +228,7 @@ private:
     GC::Ptr<Fetch::Infrastructure::FetchController> m_fetch_controller;
     Optional<DOM::DocumentLoadEventDelayer> m_document_load_event_delayer;
 
-    RefPtr<Gfx::Bitmap const> m_loaded_icon;
+    OwnPtr<LoadedFavicon> m_loaded_icon;
     RefPtr<CSS::StyleSheetState> m_loaded_style_sheet;
     // The style sheet the link had when it was disabled, and the fetch generation then: enabling the link again before
     // it starts another fetch puts the sheet back.

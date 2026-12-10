@@ -14,8 +14,8 @@ use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, Gc, MarkedVec, Object, PropertyDescriptor, PropertyKey, Realm, Trace,
-    Value, Vm, is_host_instance_of,
+    EmbedderCell, EmbedderClass, EmbedderValue, Gc, MarkedVec, PropertyDescriptor, PropertyKey, Realm, Trace, Value,
+    Vm, is_host_instance_of,
 };
 use liburl_rust::FfiOrigin;
 use liburl_rust::origin::Origin;
@@ -31,10 +31,11 @@ use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{Interface, Ref, implementation_of, with_temporary_execution_context_and_callbacks};
-use crate::bindings::interface::{cell_from_abi, report_an_exception, wrap};
+use crate::bindings::interface::{cell_from_abi, report_an_exception};
 use crate::bindings::promise::WebIdlPromise;
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::realm_data::realm_data;
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue, ToWorldValue};
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::css::css::ScrollToOptions;
 use crate::css::css_style_properties::CSSStyleProperties;
@@ -45,7 +46,9 @@ use crate::html::message_port::{MessagePort, StructuredSerializeOptions};
 use crate::html::mime_type::MimeType;
 use crate::html::plugin::Plugin;
 use crate::html::structured_serialize::transfer_record::{TransferRecord, TransferRecordRef};
-use crate::html::structured_serialize::{structured_deserialize_with_transfer, structured_serialize_with_transfer};
+use crate::html::structured_serialize::{
+    TransferListEntry, structured_deserialize_with_transfer, structured_serialize_with_transfer,
+};
 use crate::html::window_or_worker_global_scope::{
     GlobalScopeBoolean, GlobalScopeObject, GlobalScopeString, global_scope_boolean, global_scope_object,
     global_scope_string,
@@ -115,7 +118,7 @@ pub(crate) fn window_post_message_steps(
     remote: bool,
     message: Value,
     target_origin: &Utf16String,
-    transfer: &[Gc<Object>],
+    transfer: &[impl TransferListEntry],
 ) -> WebIdlResult<()> {
     // 1. Let targetRealm be targetWindow's realm.
     // NB: Taken from targetWindow when the queued task delivers the message.
@@ -296,7 +299,7 @@ fn posted_message_task_steps(vm: &Vm, posted_message: Gc<EmbedderCell<PostedMess
     //    the source attribute initialized to source, the data attribute initialized to messageClone, and the ports
     //    attribute initialized to newPorts.
     let mut event_init = MessageEventInit::new(vm);
-    event_init.data = message_clone;
+    event_init.data = message_clone.into();
     event_init.source = source;
     event_init.ports = new_ports;
     let event = MessageEvent::create(
@@ -769,9 +772,10 @@ fn scroll_with_coordinates(this: &DomEventTarget, kind: WindowScroll, x: f64, y:
 pub(crate) fn scroll(
     this: &DomEventTarget,
     _: &mut CallContext,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     options: ScrollToOptions,
 ) -> WebIdlResult<()> {
+    let promise = promise.raw();
     scroll_with_options(this, WindowScroll::Scroll, &options, promise);
     Ok(())
 }
@@ -780,10 +784,11 @@ pub(crate) fn scroll(
 pub(crate) fn scroll_coordinates(
     this: &DomEventTarget,
     _: &mut CallContext,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     x: f64,
     y: f64,
 ) -> WebIdlResult<()> {
+    let promise = promise.raw();
     scroll_with_coordinates(this, WindowScroll::Scroll, x, y, promise);
     Ok(())
 }
@@ -792,9 +797,10 @@ pub(crate) fn scroll_coordinates(
 pub(crate) fn scroll_by(
     this: &DomEventTarget,
     _: &mut CallContext,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     options: ScrollToOptions,
 ) -> WebIdlResult<()> {
+    let promise = promise.raw();
     scroll_with_options(this, WindowScroll::ScrollBy, &options, promise);
     Ok(())
 }
@@ -803,10 +809,11 @@ pub(crate) fn scroll_by(
 pub(crate) fn scroll_by_coordinates(
     this: &DomEventTarget,
     _: &mut CallContext,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     x: f64,
     y: f64,
 ) -> WebIdlResult<()> {
+    let promise = promise.raw();
     scroll_with_coordinates(this, WindowScroll::ScrollBy, x, y, promise);
     Ok(())
 }
@@ -1017,12 +1024,22 @@ pub(crate) fn top(this: &WindowOrRemoteWindow, cx: &mut CallContext) -> WebIdlRe
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-opener
-pub(crate) fn opener(this: &WindowOrRemoteWindow, cx: &mut CallContext) -> WebIdlResult<Value> {
-    cross_origin_value(this, cx, WindowCrossOriginValue::Opener)
+pub(crate) fn opener<'w>(
+    this: &WindowOrRemoteWindow,
+    cx: &mut BrandedCallContext<'w>,
+) -> WebIdlResult<world::Value<'w>> {
+    // NB: The opener is the object of the WindowProxy itself, which script of another world than the main one sees as
+    //     the WindowProxy of its own world for the same browsing context.
+    Ok(cross_origin_value(this, cx, WindowCrossOriginValue::Opener)?.to_world_value(cx))
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-opener
-pub(crate) fn set_opener(this: &DomEventTarget, cx: &mut CallContext, value: Value) -> WebIdlResult<()> {
+pub(crate) fn set_opener<'w>(
+    this: &DomEventTarget,
+    cx: &mut BrandedCallContext<'w>,
+    value: world::Value<'w>,
+) -> WebIdlResult<()> {
+    let value = value.raw();
     // 1. If the given value is null and this's browsing context is non-null, then set this's browsing context's opener
     //    browsing context to null.
     if value.is_null() {
@@ -1069,12 +1086,12 @@ fn post_message_target(this: &WindowOrRemoteWindow) -> (CppCell, bool) {
 }
 
 /// https://html.spec.whatwg.org/multipage/web-messaging.html#dom-window-postmessage
-pub(crate) fn post_message(
+pub(crate) fn post_message<'w>(
     this: &WindowOrRemoteWindow,
-    cx: &mut CallContext,
-    message: Value,
+    cx: &mut BrandedCallContext<'w>,
+    message: world::Value<'w>,
     target_origin: UsvString,
-    transfer: MarkedVec<'_, Gc<Object>>,
+    transfer: MarkedVec<'_, StoredValue>,
 ) -> WebIdlResult<()> {
     // The Window interface's postMessage(message, targetOrigin, transfer) method steps are to run the window post
     // message steps given this, message, and «[ "targetOrigin" → targetOrigin, "transfer" → transfer ]».
@@ -1083,17 +1100,17 @@ pub(crate) fn post_message(
         cx,
         target,
         remote,
-        message,
+        message.raw(),
         target_origin.as_utf16_string(),
         &transfer.values(),
     )
 }
 
 /// https://html.spec.whatwg.org/multipage/web-messaging.html#dom-window-postmessage-options
-pub(crate) fn post_message_with_options(
+pub(crate) fn post_message_with_options<'w>(
     this: &WindowOrRemoteWindow,
-    cx: &mut CallContext,
-    message: Value,
+    cx: &mut BrandedCallContext<'w>,
+    message: world::Value<'w>,
     options: WindowPostMessageOptions<'_>,
 ) -> WebIdlResult<()> {
     // The Window interface's postMessage(message, options) method steps are to run the window post message steps given
@@ -1103,7 +1120,7 @@ pub(crate) fn post_message_with_options(
         cx,
         target,
         remote,
-        message,
+        message.raw(),
         options.target_origin.as_utf16_string(),
         &options.parent.transfer.values(),
     )
@@ -1143,11 +1160,9 @@ pub unsafe extern "C" fn web_html_invoke_idle_request_callback(
 ) {
     let vm = Vm::of_this_thread();
     let callback = CallbackFunction::from_lent(callback);
-    let callback_realm = callback.callback_realm();
     // SAFETY: Guaranteed by the caller.
     let deadline = unsafe { cell_from_abi::<IdleDeadline>(deadline.as_ptr()) };
-    let deadline = wrap(&CallContext::new(vm, callback_realm), deadline);
-    if let Err(error) = callback.invoke(vm, None, &[Value::from_object(deadline)]) {
+    if let Err(Exception::Thrown(error)) = callback.invoke_detached(vm, (), (deadline,)) {
         report_an_exception(CppWindow::from_lent(window).realm(), error.value());
     }
 }

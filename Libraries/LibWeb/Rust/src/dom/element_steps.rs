@@ -72,6 +72,7 @@ use crate::html::option;
 use crate::html::output;
 use crate::html::presentational_hints as html;
 use crate::html::select;
+use crate::html::select_rendering;
 use crate::html::selected_content;
 use crate::html::source;
 use crate::html::summary;
@@ -80,6 +81,7 @@ use crate::html::text_area;
 use crate::html::title;
 use crate::mathml::presentational_hints as mathml;
 use crate::stage::MainThread;
+use crate::svg::conditional_processing::conditional_processing_attributes_evaluate_to_true;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -112,9 +114,24 @@ pub(crate) type RemovingStep = fn(&mut MainThread<'_>, NodeRef, IsSubtreeRoot, N
 pub(crate) type MovingStep = fn(&mut MainThread<'_>, NodeRef, IsSubtreeRoot, NodeRef);
 
 /// The children changed steps of a class, which run after those of every node and every element, with the node whose
-/// children changed, and the child that was removed where the change removed one child.
+/// children changed, the kind of the change, and the child that was removed where the change removed one child.
 /// https://dom.spec.whatwg.org/#concept-node-children-changed-ext
-pub(crate) type ChildrenChangedStep = fn(&mut MainThread<'_>, NodeRef, Option<NodeRef>);
+pub(crate) type ChildrenChangedStep = fn(&mut MainThread<'_>, NodeRef, ChildrenChangeKind, Option<NodeRef>);
+
+/// The kind of a change to the children of a node, laid out as C++'s DOM::Node::ChildrenChangedMetadata::Type, whose
+/// values Node.cpp asserts are these.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildrenChangeKind {
+    /// A child was inserted.
+    Inserted,
+    /// A child was removed.
+    Removal,
+    /// All children were removed.
+    AllChildrenRemoved,
+    /// The data of a CharacterData child changed.
+    Mutation,
+}
 
 /// The activation behavior of a class, with the element, the event, and whether the target of the event was an
 /// interactive content descendant of the element as a label element, before listeners ran. Every element of a class
@@ -572,7 +589,11 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
     (
         NodeClassId::HTMLSelectElement,
         html::SELECT
+            .with_payload(&select::PAYLOAD)
             .with_attribute_change_steps(select::attribute_change_steps)
+            .with_insertion_steps(select_rendering::insertion_steps)
+            .with_children_changed_steps(select_rendering::children_changed_steps)
+            .with_activation_behavior(select_rendering::activation_behavior)
             .with_reset_algorithm(select::reset_algorithm)
             .with_form_value(select::form_value),
     ),
@@ -987,14 +1008,18 @@ pub unsafe extern "C" fn rust_dom_run_class_post_connection_steps(node: &NodeCel
 }
 
 /// Runs the children changed steps that Rust has for the class of `node`, for the override of
-/// DOM::Node::children_changed() in its C++ class, after those of its base class, with `removed_child`, the child that
-/// was removed where the change removed one child.
+/// DOM::Node::children_changed() in its C++ class, after those of its base class, with `kind`, the kind of the change,
+/// and `removed_child`, the child that was removed where the change removed one child.
 ///
 /// # Safety
 ///
 /// The nodes must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_run_class_children_changed_steps(node: &NodeCell, removed_child: Option<&NodeCell>) {
+pub unsafe extern "C" fn rust_dom_run_class_children_changed_steps(
+    node: &NodeCell,
+    kind: ChildrenChangeKind,
+    removed_child: Option<&NodeCell>,
+) {
     // SAFETY: Guaranteed by the caller.
     let mut main_thread = unsafe { main_thread() };
     // SAFETY: The node is live.
@@ -1004,7 +1029,7 @@ pub unsafe extern "C" fn rust_dom_run_class_children_changed_steps(node: &NodeCe
     let children_changed_steps = element_steps(node.class_id())
         .children_changed_steps
         .expect("only the C++ class of a class with children changed steps in Rust forwards to them");
-    children_changed_steps(&mut main_thread, node, removed_child);
+    children_changed_steps(&mut main_thread, node, kind, removed_child);
 }
 
 /// Runs the adopting steps that Rust has for the class of `node`, with `old_document`, for the override of
@@ -1079,6 +1104,15 @@ impl PresentationalHints {
     pub(crate) fn set_navigable_container_pixel_length(&mut self, property_id: u16, attribute: &'static str) {
         self.0
             .push((property_id, HintValue::NavigableContainerPixelLength(attribute)));
+    }
+
+    /// The value that the first hint for the property `property_id` sets it to, if it has one and sets it to a value.
+    pub(crate) fn value_of(&self, property_id: u16) -> Option<&StyleValueArc> {
+        let (_, value) = self.0.iter().find(|(id, _)| *id == property_id)?;
+        match value {
+            HintValue::Value(value) => Some(value),
+            HintValue::EncodingParsedUrlImage(_) | HintValue::NavigableContainerPixelLength(_) => None,
+        }
     }
 }
 
@@ -1225,6 +1259,19 @@ pub unsafe extern "C" fn rust_dom_element_box_kind(element: &NodeCell) -> u8 {
     // SAFETY: The element is live.
     let element = unsafe { NodeRef::from_cell(element, &main_thread) };
     let class = element.class_id();
+    // https://svgwg.org/svg2-draft/struct.html#ConditionalProcessing
+    // NB: An element whose conditional processing attributes evaluate to false, and its children, are skipped and thus
+    //     will not be rendered.
+    if class.is_a(NodeClassId::SVGGraphicsElement)
+        && !conditional_processing_attributes_evaluate_to_true(
+            element
+                .read(&main_thread)
+                .as_element()
+                .expect("an SVG graphics element is an element"),
+        )
+    {
+        return ElementBoxKind::NoBox as u8;
+    }
     let box_kind = match element_steps(class).box_kind {
         Some(BoxKindStep::Is(box_kind)) => box_kind,
         Some(BoxKindStep::Of(box_kind)) => box_kind(

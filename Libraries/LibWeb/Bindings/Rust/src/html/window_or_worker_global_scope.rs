@@ -26,16 +26,19 @@ use crate::bindings::environment_settings_object::{
     CppEnvironmentSettingsObject, relevant_settings_object, settings_object_of_realm,
 };
 use crate::bindings::interface::{Ref, cell_from_abi, cell_into_abi};
-use crate::bindings::promise::WebIdlPromise;
 use crate::bindings::promise::{pending_steps, run_pending_steps};
+use crate::bindings::realm_data::wrapper_world_of;
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue, ToWorldValue};
 use crate::bindings::wrapper::wrap_rust_interface_object;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::fetch::request::{RequestInfo, RequestInit, fetch_steps};
 use crate::html::exception_reporting::{OmitError, report_an_exception};
 use crate::html::message_port::StructuredSerializeOptions;
 use crate::html::microtask_queue;
 use crate::html::structured_serialize::transfer_record::TransferRecord;
-use crate::html::structured_serialize::{structured_deserialize_with_transfer, structured_serialize_with_transfer};
+use crate::html::structured_serialize::{
+    TransferListEntry, structured_deserialize_with_transfer, structured_serialize_with_transfer,
+};
 use crate::trusted_types::trusted_script::TrustedScript;
 use crate::trusted_types::trusted_type_policy_factory::TrustedTypePolicyFactory;
 
@@ -50,7 +53,11 @@ unsafe extern "C" {
 }
 
 // https://html.spec.whatwg.org/multipage/structured-data.html#dom-structuredclone
-pub(crate) fn structured_clone(cx: &CallContext, value: Value, transfer: &[Gc<Object>]) -> WebIdlResult<Value> {
+pub(crate) fn structured_clone(
+    cx: &CallContext,
+    value: Value,
+    transfer: &[impl TransferListEntry],
+) -> WebIdlResult<Value> {
     // 1. Let serialized be ? StructuredSerializeWithTransfer(value, options["transfer"]).
     let serialized = structured_serialize_with_transfer(cx, value, transfer)?;
 
@@ -74,8 +81,9 @@ pub(crate) fn trusted_types(global_object: Gc<Object>) -> Ref<TrustedTypePolicyF
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#windoworworkerglobalscope
+// NB: It is held as its relevant settings object, which is all that its steps need of it.
 #[derive(Clone, Trace)]
-pub(crate) struct CppWindowOrWorkerGlobalScope(pub(crate) Gc<Object>);
+pub(crate) struct CppWindowOrWorkerGlobalScope(pub(crate) CppEnvironmentSettingsObject);
 
 impl CppWindowOrWorkerGlobalScope {
     // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#run-steps-after-a-timeout
@@ -87,7 +95,7 @@ impl CppWindowOrWorkerGlobalScope {
         steps: fn(&Vm, C),
     ) {
         let cell = pending_steps(vm, captures, steps);
-        let global_settings_object = relevant_settings_object(self.0);
+        let global_settings_object = &self.0;
         // SAFETY: The settings object is that of a live Window or WorkerGlobalScope, and LibWeb keeps the steps alive
         // until the timeout completes.
         unsafe {
@@ -220,6 +228,7 @@ unsafe extern "C" {
         timeout: i32,
         arguments: *mut c_void,
         repeat: bool,
+        world_realm: *mut c_void,
         id: *mut i32,
     ) -> bool;
     fn web_html_global_scope_clear_timer(global_scope: *mut c_void, is_window: bool, id: i32, repeat: bool);
@@ -332,13 +341,17 @@ pub(crate) fn cross_origin_isolated(this: &DomEventTarget, _: &mut CallContext) 
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#dom-reporterror
-pub(crate) fn report_error(_this: &DomEventTarget, cx: &mut CallContext, e: Value) -> WebIdlResult<()> {
+pub(crate) fn report_error<'w>(
+    _this: &DomEventTarget,
+    cx: &mut BrandedCallContext<'w>,
+    e: world::Value<'w>,
+) -> WebIdlResult<()> {
     // NB: This is the global object of the realm of the call, in the wrapper world of the script that calls the method.
     //     The error event that reporting fires is for that world alone, and the realm of a world other than the main
     //     one has the settings object of the principal realm, whose global object is of the main world.
     let global = cx.realm().global_object();
     // The reportError(e) method steps are to report an exception e for this.
-    report_an_exception(cx.vm(), global, e, None, OmitError::No, None);
+    report_an_exception(cx.vm(), global, e.raw(), None, OmitError::No, None);
     Ok(())
 }
 
@@ -388,7 +401,7 @@ pub(crate) fn atob(this: &DomEventTarget, cx: &mut CallContext, data: Utf16Strin
 /// invokes the handler, and pass again when they run for a repeating timer.
 #[derive(Trace)]
 struct TimerArguments {
-    values: Box<[Value]>,
+    values: Box<[StoredValue]>,
 }
 
 static TIMER_ARGUMENTS_CLASS: EmbedderClass<TimerArguments> = EmbedderClass::new("HTMLTimerArguments");
@@ -404,7 +417,7 @@ fn set_timer(
     cx: &CallContext,
     handler: TimerHandler,
     timeout: i32,
-    arguments: &MarkedVec<'_, Value>,
+    arguments: &MarkedVec<'_, StoredValue>,
     repeat: bool,
 ) -> WebIdlResult<i32> {
     let (global_scope, is_window) = window_or_worker(this);
@@ -418,16 +431,28 @@ fn set_timer(
     let arguments = match &handler {
         TimerHandler::Function(_) if !arguments.is_empty() => TIMER_ARGUMENTS_CLASS
             .allocate(cx.vm(), |_| TimerArguments {
-                values: arguments.values().to_vec().into_boxed_slice(),
+                values: arguments.values().iter().copied().collect(),
             })
             .as_ptr()
             .cast(),
         _ => core::ptr::null_mut(),
     };
+    // NB: The string of a handler is a script of the realm of the call if that is of a wrapper world other than the
+    //     main one, as the realm of such a world has the settings object of the principal realm, whose scripts are of
+    //     the main world. The realm of the call is the realm of the this value: the realm that the global of the timer
+    //     has in the world of the caller, also for the setTimeout() of another Window, as in the main world.
+    let world_realm = match &handler {
+        TimerHandler::DOMString(_) | TimerHandler::TrustedScript(_)
+            if !wrapper_world_of(cx.vm(), cx.realm()).is_main_world() =>
+        {
+            cx.realm().as_ptr().cast()
+        }
+        _ => core::ptr::null_mut(),
+    };
     let mut exception = HookException::new();
     let mut id = 0;
-    // SAFETY: The slot holds no exception, the global scope, the handler and the arguments are live, and the string is
-    //         lent for the call.
+    // SAFETY: The slot holds no exception, the global scope, the handler, the arguments and the realm are live, and the
+    //         string is lent for the call.
     let completed = unsafe {
         web_html_global_scope_set_timer(
             &raw mut exception,
@@ -439,6 +464,7 @@ fn set_timer(
             timeout,
             arguments,
             repeat,
+            world_realm,
             &raw mut id,
         )
     };
@@ -493,16 +519,16 @@ pub unsafe extern "C" fn web_html_invoke_timer_handler(
         unsafe { Gc::<EmbedderCell<TimerArguments>>::from_non_null(arguments.cast()) }
     });
     let values = arguments.as_ref().map_or(&[][..], |arguments| &arguments.values[..]);
-    callback.invoke_with_this_and_report(vm, Value::from_object(this_value), values);
+    callback.invoke_and_report(vm, Value::from_object(this_value), values);
 }
 
 /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-settimeout
 pub(crate) fn set_timeout(
     this: &DomEventTarget,
-    cx: &mut CallContext,
+    cx: &mut BrandedCallContext<'_>,
     handler: TimerHandler,
     timeout: i32,
-    arguments: MarkedVec<'_, Value>,
+    arguments: MarkedVec<'_, StoredValue>,
 ) -> WebIdlResult<i32> {
     set_timer(this, cx, handler, timeout, &arguments, false)
 }
@@ -510,10 +536,10 @@ pub(crate) fn set_timeout(
 /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-setinterval
 pub(crate) fn set_interval(
     this: &DomEventTarget,
-    cx: &mut CallContext,
+    cx: &mut BrandedCallContext<'_>,
     handler: TimerHandler,
     timeout: i32,
-    arguments: MarkedVec<'_, Value>,
+    arguments: MarkedVec<'_, StoredValue>,
 ) -> WebIdlResult<i32> {
     set_timer(this, cx, handler, timeout, &arguments, true)
 }
@@ -552,13 +578,14 @@ pub(crate) fn queue_microtask(
 }
 
 /// https://html.spec.whatwg.org/multipage/structured-data.html#dom-structuredclone
-pub(crate) fn structured_clone_member(
+pub(crate) fn structured_clone_member<'w>(
     _: &DomEventTarget,
-    cx: &mut CallContext,
-    value: Value,
+    cx: &mut BrandedCallContext<'w>,
+    value: world::Value<'w>,
     options: StructuredSerializeOptions<'_>,
-) -> WebIdlResult<Value> {
-    structured_clone(cx, value, &options.transfer.values())
+) -> WebIdlResult<world::Value<'w>> {
+    // NB: The clone is created in the realm of the call, which is of the world of the value.
+    Ok(structured_clone(cx, value.raw(), &options.transfer.values())?.to_world_value(cx))
 }
 
 /// https://w3c.github.io/webcrypto/#dom-windoworworkerglobalscope-crypto
@@ -587,13 +614,14 @@ pub(crate) fn trusted_types_member(this: &DomEventTarget, cx: &mut CallContext) 
 }
 
 /// https://fetch.spec.whatwg.org/#dom-global-fetch
-pub(crate) fn fetch(
+pub(crate) fn fetch<'w>(
     _: &DomEventTarget,
-    cx: &mut CallContext,
+    cx: &mut BrandedCallContext<'w>,
     input: RequestInfo,
     init: RequestInit,
-) -> WebIdlResult<WebIdlPromise> {
-    Ok(fetch_steps(cx.vm(), cx.realm(), &input, init))
+) -> WebIdlResult<world::Promise<'w>> {
+    // NB: The promise is created in the realm of the call.
+    Ok(StoredPromise::from(fetch_steps(cx.vm(), cx.realm(), &input, init)).load(cx))
 }
 
 /// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-animationframeprovider-requestanimationframe
@@ -638,7 +666,7 @@ pub(crate) fn cancel_animation_frame(this: &DomEventTarget, cx: &mut CallContext
 pub extern "C" fn web_html_invoke_frame_request_callback(callback: &LentCppCell<cpp_class::CallbackType>, now: f64) {
     let vm = Vm::of_this_thread();
     let callback = CallbackFunction::from_lent(callback);
-    if let Err(error) = callback.invoke(vm, None, &[Value::from_f64(now)]) {
+    if let Err(Exception::Thrown(error)) = callback.invoke_detached(vm, (), (now,)) {
         crate::bindings::interface::report_an_exception(callback.callback_realm(), error.value());
     }
 }
