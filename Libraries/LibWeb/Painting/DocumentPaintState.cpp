@@ -13,8 +13,7 @@
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/Layout/TextNode.h>
-#include <LibWeb/Layout/Viewport.h>
+#include <LibWeb/Layout/Box.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/DocumentPaintState.h>
@@ -209,7 +208,7 @@ void DocumentPaintState::recompute_selection_states(Layout::BegunRead const& rea
         if (node.is_inert())
             return true;
         auto const* layout = node.unsafe_layout_node(read);
-        return layout && layout->user_select_used_value() == CSS::UserSelect::None;
+        return layout && static_cast<CSS::UserSelect>(DOM::RustFFI::rust_layout_user_select_used_value(&layout->document(), layout->document_host(), &read, Layout::Node::slot_id(layout))) == CSS::UserSelect::None;
     };
 
     Vector<Layout::RustFFI::FfiSelectionEntry> entries;

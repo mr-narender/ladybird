@@ -74,8 +74,9 @@ public:
     int trailing_sidebar_slot_right_inset(bool window_controls_visible) const;
     QWidget& window_controls() { return *m_window_controls; }
     void set_window_controls_visible(bool);
-    int lead_beside_collapsed_sidebar(QWidget const& ladybird_buttons, QSize sidebar_toggle_size) const;
+    int lead_beside_collapsed_sidebar(QWidget const& ladybird_buttons, QSize sidebar_toggle_size, bool window_controls_visible) const;
     void set_leading_room(int);
+    void activate_layout();
     void update_window_control_icons();
     void set_vertical_tabs_enabled(bool);
     void set_bookmarks_bar_below(bool);
@@ -133,6 +134,7 @@ private:
     void show_feedback_popover();
     void fit_feedback_popover();
     void move_popover_to_button(Popover&, QWidget& button, Optional<QRect> button_rect = {});
+    int room_for_popover_at_button(Popover const&, QWidget const& button) const;
     void size_navigation_buttons(QSize, int spacing);
     void lay_out_as_row();
     void lay_out_in_sidebar();

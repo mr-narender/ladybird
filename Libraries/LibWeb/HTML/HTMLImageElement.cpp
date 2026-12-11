@@ -104,14 +104,11 @@ void HTMLImageElement::record_box_kind()
         set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::HTMLImageElementUpdateTheImageData);
 }
 
-static GC::Ref<DOM::Event> create_event_for_element(HTMLElement& element, Utf16FlyString const& event_name)
-{
-    return DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element)));
-}
-
 HTMLImageElement::HTMLImageElement(DOM::RustMadePrefix prefix)
     : HTMLElement(prefix)
 {
+    // NB: libweb_rust reads the core of an img element at this offset, see IMAGE_CORE_OFFSET in Rust/src/html/image.rs.
+    static_assert(offsetof(HTMLImageElement, m_image_core) == sizeof(DOM::RustFFI::HTMLElementPrefix) + 5 * sizeof(void*));
     document().register_viewport_client(*this);
 }
 
@@ -273,75 +270,6 @@ void HTMLImageElement::inserted()
     //         is first painted, so its load time is no earlier than its insertion.
     if (is<DOM::Document>(root()) && current_request_state() == DOM::RustFFI::IMAGE_REQUEST_STATE_COMPLETELY_AVAILABLE)
         PaintTiming::process_an_image_that_finished_loading(*this, PaintTiming::image_request_info(current_src(), decoded_image_data()));
-}
-
-static ReferrerPolicy::ReferrerPolicy referrer_policy_attribute_state(Optional<Utf16String> const& value)
-{
-    return ReferrerPolicy::from_string(value.value_or({})).value_or(ReferrerPolicy::ReferrerPolicy::EmptyString);
-}
-
-// NB: own_attribute_change_step_names lists every name this acts on.
-void HTMLImageElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
-{
-    Base::attribute_changed(name, old_value, value, namespace_);
-    if (namespace_.has_value())
-        return;
-
-    // https://html.spec.whatwg.org/multipage/embedded-content.html#attr-img-loading
-    // When the loading attribute's state is changed to the Eager state, the user agent must run these steps:
-    if (name == HTML::AttributeNames::loading && lazy_loading_state(old_value) == LazyLoading::Lazy && lazy_loading_state(value) == LazyLoading::Eager) {
-        // 1. Let resumptionSteps be the img element's lazy load resumption steps.
-        // 3. Set the img's lazy load resumption steps to null.
-        auto resumption_steps = take_lazy_load_resumption_steps_internal();
-
-        // 2. If resumptionSteps is null, then return.
-        if (resumption_steps) {
-            // 4. Invoke resumptionSteps.
-            resumption_steps->function()();
-        }
-    }
-
-    // https://html.spec.whatwg.org/multipage/images.html#relevant-mutations
-    // The element's crossorigin attribute's state is changed.
-    if (!namespace_.has_value() && name == HTML::AttributeNames::crossorigin) {
-        auto old_cors_setting = cors_setting();
-        m_image_core.cors_setting = to_underlying(cors_setting_attribute_from_keyword(value.map([](auto const& value) { return value.utf16_view(); })));
-        if (cors_setting() != old_cors_setting)
-            update_the_image_data();
-    }
-
-    // The element's referrerpolicy attribute's state is changed.
-    if (!namespace_.has_value() && name == HTML::AttributeNames::referrerpolicy) {
-        if (referrer_policy_attribute_state(old_value) != referrer_policy_attribute_state(value))
-            update_the_image_data();
-    }
-
-    // The element's src, srcset, or sizes attributes are set, changed, or removed.
-    if (name == HTML::AttributeNames::sizes)
-        update_the_image_data();
-
-    if (name.is_one_of(HTML::AttributeNames::src, HTML::AttributeNames::srcset)) {
-        update_the_image_data(true);
-        // The attribute change can flip is_image_pending() immediately (e.g. an alt-rendering img
-        // gains a source and now renders as blank space), while "update the image data" only
-        // invalidates from its microtask. Refresh the alt representation now so layout queried
-        // synchronously by script does not see the stale state.
-        update_alt_text_shadow_tree();
-    }
-
-    if (name == HTML::AttributeNames::alt)
-        update_alt_text_shadow_tree();
-
-    if (name == HTML::AttributeNames::decoding) {
-        if (value.has_value() && value->utf16_view().equals_ignoring_ascii_case(u"sync"sv))
-            dbgln("FIXME: HTMLImageElement.decoding = 'sync' is not implemented yet");
-    }
-
-    if (name == HTML::AttributeNames::usemap) {
-        m_cached_associated_map_element = nullptr;
-        m_cached_associated_map_element_dom_tree_version.clear();
-        document().set_image_map_areas_need_publication();
-    }
 }
 
 CSS::ElementBoxKind HTMLImageElement::box_kind() const
@@ -689,12 +617,6 @@ GC::Ptr<HTMLMapElement> HTMLImageElement::associated_map_element()
 // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
 void HTMLImageElement::update_the_image_data(bool restart_animations, bool maybe_omit_events)
 {
-    // NB: Step 2 waits for a fully active document, but dimension hints follow DOM changes right away.
-    update_dimension_attribute_source(*this);
-
-    // NB: This selects a source for the viewport as it is, so only another viewport is a change in the environment.
-    m_last_seen_viewport_size = document().viewport_rect().size();
-
     u8 flags = (restart_animations ? DOM::RustFFI::IMAGE_CONTINUATION_RESTART_ANIMATIONS : 0) | (maybe_omit_events ? DOM::RustFFI::IMAGE_CONTINUATION_MAYBE_OMIT_EVENTS : 0);
     DOM::RustFFI::rust_html_image_update_the_image_data(this, &m_image_core, flags);
 }
@@ -876,15 +798,11 @@ size_t HTMLImageElement::rust_image_request_step(DOM::Node* node, DOM::RustFFI::
         auto request_for_key = as<DOM::Document>(*document).shared_resource_requests().get(shared_resource_request->key());
         return shared_resource_request->can_be_shared() && request_for_key.has_value() && request_for_key.value().ptr() == shared_resource_request;
     }
-    case FireLoadEvent:
+    case ProcessAnImageThatFinishedLoading:
         // https://w3c.github.io/paint-timing/#sec-modifications-dom
         // When an Element element's associated image request has become completely available, run the algorithm to
         // process an image that finished loading passing in element and its associated image request as inputs.
         PaintTiming::process_an_image_that_finished_loading(image, PaintTiming::image_request_info(url(), static_cast<DecodedImageData*>(cell)));
-        image.dispatch_event(create_event_for_element(image, HTML::EventNames::load));
-        return 0;
-    case FireErrorEvent:
-        image.dispatch_event(create_event_for_element(image, HTML::EventNames::error));
         return 0;
     }
     VERIFY_NOT_REACHED();
@@ -898,6 +816,14 @@ void HTMLImageElement::did_set_viewport_rect(CSSPixelRect const& viewport_rect)
     if (viewport_rect.size() == m_last_seen_viewport_size)
         return;
     m_last_seen_viewport_size = viewport_rect.size();
+    update_dimension_attribute_source(*this);
+    queue_image_task(document(), GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
+        DOM::RustFFI::rust_html_image_react_to_changes_in_the_environment(&self, &self.m_image_core);
+    }));
+}
+
+void HTMLImageElement::did_evaluate_media_queries()
+{
     update_dimension_attribute_source(*this);
     queue_image_task(document(), GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
         DOM::RustFFI::rust_html_image_react_to_changes_in_the_environment(&self, &self.m_image_core);
@@ -938,6 +864,23 @@ double HTMLImageElement::rust_image_step(DOM::Node* node, DOM::RustFFI::ImageSte
         if (auto window = node->document().window(); window && node->document().is_fully_active())
             return window->device_pixel_ratio();
         return 1.0;
+    case DOM::RustFFI::ImageStep::BeginUpdateTheImageDataForMutation: {
+        auto& image = as<HTMLImageElement>(*node);
+        image.set_dimension_attribute_source(as_if<DOM::Element>(other));
+        // NB: This selects a source for the viewport as it is, so only another viewport is a change in the environment.
+        image.m_last_seen_viewport_size = image.document().viewport_rect().size();
+        return 0;
+    }
+    case DOM::RustFFI::ImageStep::UpdateAltTextShadowTree:
+        as<HTMLImageElement>(*node).update_alt_text_shadow_tree();
+        return 0;
+    case DOM::RustFFI::ImageStep::UsemapChanged: {
+        auto& image = as<HTMLImageElement>(*node);
+        image.m_cached_associated_map_element = nullptr;
+        image.m_cached_associated_map_element_dom_tree_version.clear();
+        image.document().set_image_map_areas_need_publication();
+        return 0;
+    }
     }
     VERIFY_NOT_REACHED();
 }

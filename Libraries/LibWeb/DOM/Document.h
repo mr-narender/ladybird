@@ -229,6 +229,7 @@ enum class InvalidateLayoutTreeReason {
     X(EventHandlerRunActivationBehavior, false)     \
     X(EventHandlerShowContextMenu, false)           \
     X(EventHandlerTargetNodeAtPosition, false)      \
+    X(ExtensionPopupPreferredSize, false)           \
     X(FontFaceSetReady, false)                      \
     X(HTMLEmbedElement, false)                      \
     X(HTMLElementGetTheTextSteps, false)            \
@@ -662,12 +663,12 @@ public:
     void update_layout(UpdateLayoutReason, ThrottledAnimationSamplingScope);
     void update_style_and_layout_once(Layout::BegunRead const&, UpdateLayoutReason, ThrottledAnimationSamplingScope);
     void update_layout_if_needed_for_node(Node const&, UpdateLayoutReason);
-    // The box of the element, where the committed layout answers a read of its size for the reason. Otherwise null,
-    // with layout brought up to date for the read.
-    Layout::NodeWithStyle const* box_whose_committed_size_answers_read(Element const&, UpdateLayoutReason, Layout::BegunRead const&);
-    // The box of the element, where the committed layout answers a read of its client rects. Otherwise null, with
-    // layout brought up to date for the read.
-    Layout::NodeWithStyle const* box_whose_committed_rect_answers_read(Element const&, Layout::BegunRead const&, CSSPixelPoint& viewport_scroll_offset_to_take_off);
+    // The slot of the box of the element, where the committed layout answers a read of its size for the reason.
+    // Otherwise empty, with layout brought up to date for the read.
+    Optional<Compositing::RustFFI::NodeSlotId> box_whose_committed_size_answers_read(Element const&, UpdateLayoutReason, Layout::BegunRead const&);
+    // The slot of the box of the element, where the committed layout answers a read of its client rects. Otherwise
+    // empty, with layout brought up to date for the read.
+    Optional<Compositing::RustFFI::NodeSlotId> box_whose_committed_rect_answers_read(Element const&, Layout::BegunRead const&, CSSPixelPoint& viewport_scroll_offset_to_take_off);
     [[nodiscard]] bool layout_is_up_to_date() const;
     // Whether anything the document's style depends on may have moved since its last style update.
     [[nodiscard]] bool has_style_work(Layout::BegunRead const&) const;
@@ -697,11 +698,11 @@ public:
 
     virtual WebIDL::ExceptionOr<void> cloned(Node&, bool) const override;
 
-    Layout::Viewport const* layout_node(Layout::BegunRead const& read) const;
-    Layout::Viewport* layout_node(Layout::BegunRead const& read);
+    Layout::Box const* layout_node(Layout::BegunRead const& read) const;
+    Layout::Box* layout_node(Layout::BegunRead const& read);
 
-    Layout::Viewport const* unsafe_layout_node(Layout::BegunRead const& read) const;
-    Layout::Viewport* unsafe_layout_node(Layout::BegunRead const& read);
+    Layout::Box const* unsafe_layout_node(Layout::BegunRead const& read) const;
+    Layout::Box* unsafe_layout_node(Layout::BegunRead const& read);
     bool has_committed_viewport_box() const;
 
     bool has_paint_state() const { return !!m_paint_state; }
@@ -741,7 +742,6 @@ public:
     GC::Ref<Comment> create_comment(Utf16String data);
     WebIDL::ExceptionOr<GC::Ref<ProcessingInstruction>> create_processing_instruction(Utf16FlyString const& target, Utf16String data);
 
-    WebIDL::ExceptionOr<GC::Ref<Event>> create_event(Utf16FlyString const& interface);
     GC::Ref<Range> create_range();
 
     void set_pending_parsing_blocking_script(HTML::HTMLOrSVGScriptElement*);
@@ -1178,6 +1178,9 @@ public:
 
     bool has_active_favicon() const { return !!m_active_favicon; }
     void check_favicon_after_loading_link_resource();
+    void set_fallback_svg_favicon(HTML::DecodedImageData&, URL::URL icon_url, CSS::PreferredColorScheme);
+    void clear_fallback_svg_favicon() { m_fallback_svg_favicon.clear(); }
+    void update_svg_favicon_for_color_scheme();
 
     void increment_throw_on_dynamic_markup_insertion_counter(Badge<HTML::HTMLParser>);
     void decrement_throw_on_dynamic_markup_insertion_counter(Badge<HTML::HTMLParser>);
@@ -1197,6 +1200,8 @@ public:
     void set_mute_iframe_load(bool value) { m_mute_iframe_load = value; }
 
     HTML::CrossProcessId id() const { return m_id.value(); }
+    // The ID, which a Document that is no navigable's, such as that of a decoded SVG image, does not have.
+    Optional<HTML::CrossProcessId> const& optional_id() const { return m_id; }
     void set_id(HTML::CrossProcessId);
 
     // https://html.spec.whatwg.org/multipage/dom.html#concept-document-about-base-url
@@ -1286,7 +1291,7 @@ public:
 
     // Whether the user changed the value of a text control or the content of an editing host in this document, which
     // they would lose if the document were unloaded without asking them.
-    bool had_user_edits() const { return m_had_user_edits; }
+    bool had_user_edits() const { return m_document_core.extra_flags & RustFFI::DOCUMENT_EXTRA_HAD_USER_EDITS; }
     bool is_inside_script_edit_on_its_own() const { return m_document_core.editing_flags & RustFFI::DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN; }
     void set_inside_script_edit_on_its_own(bool value)
     {
@@ -1872,6 +1877,9 @@ public:
     GC::Ptr<HTML::DOMStringList> ancestor_origins_list() { return m_ancestor_origins_list; }
     void set_ancestor_origins_list(GC::Ptr<HTML::DOMStringList> list) { m_ancestor_origins_list = move(list); }
 
+    // AD-HOC: The WebExtension APIs of the document, which it keeps for as long as it lives.
+    Vector<GC::Ref<GC::Cell>>& web_extension_contexts() { return m_web_extension_contexts; }
+
 protected:
     virtual void visit_edges(Cell::Visitor&) override;
 
@@ -1889,6 +1897,10 @@ protected:
     }
 
 private:
+    void for_each_viewport_client(Function<void(ViewportClient&)> const&);
+
+    void report_accessibility_focus();
+
     void set_the_frozen_base_url(HTML::HTMLBaseElement const&, URL::URL const& old_base_url);
 
     void cancel_active_refresh();
@@ -1913,7 +1925,7 @@ private:
     [[nodiscard]] bool settle_geometry_read_by_deferring_pending_style(Layout::BegunRead const&, GeometryReadConcern);
     [[nodiscard]] bool pending_tree_build_may_reconcile_stale_list_above(ReadonlySpan<u32> inherited_from) const;
     [[nodiscard]] LayoutForGeometryRead prepare_geometry_read(Element const&, Layout::BegunRead const&);
-    [[nodiscard]] Layout::NodeWithStyle const* committed_box_of_element(Element const&, UpdateLayoutReason, Layout::BegunRead const&, Vector<u32, 32>& inherited_from, Vector<u32, 32>& laid_out_in);
+    [[nodiscard]] Optional<Compositing::RustFFI::NodeSlotId> committed_box_of_element(Element const&, UpdateLayoutReason, Layout::BegunRead const&, Vector<u32, 32>& inherited_from, Vector<u32, 32>& laid_out_in);
 
     void did_add_supported_property_name();
     friend struct AdoptedStyleSheetsAccess;
@@ -2021,6 +2033,12 @@ private:
     GC::Ptr<CSS::FontComputer> m_font_computer;
     GC::Ptr<CSS::StyleSheetList> m_style_sheets;
     GC::Ptr<Node> m_active_favicon;
+    struct FallbackSVGFavicon {
+        GC::Ref<HTML::DecodedImageData> image;
+        URL::URL url;
+        CSS::PreferredColorScheme color_scheme;
+    };
+    Optional<FallbackSVGFavicon> m_fallback_svg_favicon;
     GC::Ptr<HTML::BrowsingContext> m_browsing_context;
     URL::URL m_url;
     mutable Optional<String> m_serialized_url;
@@ -2589,8 +2607,6 @@ private:
     GC::Ref<EditingHostManager> m_editing_host_manager;
     bool m_is_input_method_composing { false };
 
-    bool m_had_user_edits { false };
-
     // https://html.spec.whatwg.org/multipage/webstorage.html#session-storage-holder
     // A Document object has an associated session storage holder, which is null or a Storage object. It is initially null.
     GC::Ptr<HTML::Storage> m_session_storage_holder;
@@ -2653,6 +2669,8 @@ private:
 
     // https://dom.spec.whatwg.org/#document-custom-element-registry
     GC::Ptr<HTML::CustomElementRegistry> m_custom_element_registry;
+
+    Vector<GC::Ref<GC::Cell>> m_web_extension_contexts;
 
     // https://html.spec.whatwg.org/multipage/dom.html#concept-document-internal-ancestor-origin-objects-list
     Optional<Vector<URL::Origin>> m_internal_ancestor_origin_objects_list;

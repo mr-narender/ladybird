@@ -82,9 +82,9 @@
 #include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowProxy.h>
+#include <LibWeb/Layout/Box.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/NodeArena.h>
-#include <LibWeb/Layout/Viewport.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
@@ -338,6 +338,14 @@ bool LocalNavigable::is_script_closable()
     // - its session history entries's size is 1.
     if (!is_top_level_traversable())
         return false;
+
+    // AD-HOC: The browser can keep script from closing a top-level traversable that it opened for itself.
+    if (!page().top_level_traversable_is_closable_by_script())
+        return false;
+
+    // AD-HOC: Script of an extension's popup can close it, however far the popup navigated.
+    if (page().is_extension_popup())
+        return true;
 
     return as<LocalTraversableNavigable>(this)->is_created_by_web_content()
         || as<LocalTraversableNavigable>(this)->session_history_entry_count() == 1;
@@ -2707,11 +2715,12 @@ void LocalNavigable::reload(Optional<StorageSerializationRecord> navigation_api_
         {
             .on_complete = GC::create_function(heap(), GC::captures(reloading_entry), [](auto& reloading_entry, HistoryOperationOutcome outcome) {
                 auto const* result = outcome.get_pointer<HistoryStepResult>();
-                if (!result || *result == HistoryStepResult::Applied)
+                if (result && *result == HistoryStepResult::Applied)
                     return;
 
                 // AD-HOC: The spec leaves reload pending set when the reload does not apply, so a later history step would
-                //         reload the document anyway. The UI process clears its own.
+                //         reload the document anyway. The UI process clears its own, and ends a reload with no result
+                //         once the navigable no longer displays the document that asked for it.
                 reloading_entry->document_state()->set_reload_pending(false);
             }),
         });
@@ -3161,6 +3170,17 @@ static DOM::Element* element_for_async_scroll_node_stable_id(DOM::Document& docu
     return element;
 }
 
+// INTEROP: The text of a text field scrolls in a box inside the field's shadow tree, which authors cannot listen on and
+//          whose scroll events do not leave it. Other engines fire those events at the field instead.
+static DOM::Element& scroll_event_target_for_element(DOM::Element& element)
+{
+    auto* shadow_root = as_if<DOM::ShadowRoot>(element.root());
+    auto* input = shadow_root ? as_if<HTMLInputElement>(shadow_root->host()) : nullptr;
+    if (input && input->text_control_scroll_container().ptr() == &element)
+        return *input;
+    return element;
+}
+
 bool LocalNavigable::store_scroll_offset(Web::AsyncScrollNodeStableID stable_node_id, CSSPixelPoint scroll_offset, Painting::CompositorScrollRequest compositor_scroll_request)
 {
     auto document = active_document();
@@ -3232,7 +3252,7 @@ bool LocalNavigable::store_scroll_offset(Web::AsyncScrollNodeStableID stable_nod
 
         // 3. If (element, "scroll") is already in doc’s pending scroll events, abort these steps.
         // 4. Append (element, "scroll") to doc’s pending scroll events.
-        document->append_pending_scroll_event({ *element, EventNames::scroll });
+        document->append_pending_scroll_event({ scroll_event_target_for_element(*element), EventNames::scroll });
         document->set_needs_repaint(Badge<HTML::LocalNavigable> {}, InvalidateDisplayList::No);
         break;
     }
@@ -3564,7 +3584,10 @@ static GC::Ptr<DOM::EventTarget> scroll_event_target_for_async_scroll_node(DOM::
             return {};
         return document.visual_viewport()->event_target();
     }
-    return element_for_async_scroll_node_stable_id(document, stable_node_id);
+    auto* element = element_for_async_scroll_node_stable_id(document, stable_node_id);
+    if (!element)
+        return {};
+    return scroll_event_target_for_element(*element);
 }
 
 LocalNavigable::ScrollSequence* LocalNavigable::scroll_sequence_for(Web::AsyncScrollNodeStableID stable_node_id)
@@ -4789,7 +4812,7 @@ void LocalNavigable::end_input_method_composition(Optional<Utf16View> final_text
         return;
 
     if (auto document = active_document()) {
-        Editing::queue_editing_tasks(*document, DOM::RustFFI::rust_editing_did_end_input_method_composition(document.ptr(), Editing::editing_services(*document)));
+        Editing::queue_editing_tasks(*document, DOM::RustFFI::rust_editing_did_end_input_method_composition(document.ptr(), Editing::editing_services(document.ptr())));
     }
 
     // https://w3c.github.io/uievents/#event-type-compositionend
@@ -5587,38 +5610,20 @@ bool LocalNavigable::paint_next_frame_if_needed(DOM::UpdateLayoutReason layout_r
     return true;
 }
 
-void LocalNavigable::render_screenshot(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig paint_config, Function<void(Compositor::ScreenshotResult)>&& callback, Gfx::IntPoint origin)
+void LocalNavigable::render_screenshot(Compositing::ScreenshotRequestId request_id, Gfx::IntSize size, PaintConfig paint_config, Function<void(Compositor::ScreenshotResult)>&& callback, Gfx::IntPoint origin)
 {
-    // A screenshot that a lost Compositor process didn't take is taken once more, from the relaunched one.
-    render_screenshot_once(target, paint_config, origin, [weak_this = GC::Weak { *this }, target, paint_config, origin, callback = move(callback)](auto result) mutable {
-        if (!weak_this || weak_this->has_been_destroyed()) {
-            callback(result == Compositor::ScreenshotResult::Taken ? result : Compositor::ScreenshotResult::Failed);
-            return;
-        }
-        // NB: A transport that has closed leaves no connection behind, possibly before the page hears of the loss.
-        if (result == Compositor::ScreenshotResult::Failed && weak_this->has_compositor_context() && !weak_this->compositor_context().has_compositor_connection())
-            weak_this->page().did_lose_compositor();
-        auto compositor_was_lost = result == Compositor::ScreenshotResult::CompositorLost || weak_this->page().is_compositor_lost();
-        if (result == Compositor::ScreenshotResult::Taken || !compositor_was_lost) {
-            callback(result);
-            return;
-        }
-        weak_this->page().when_compositor_reconnects([weak_this, target = move(target), paint_config, origin, callback = move(callback)]() mutable {
-            if (!weak_this || weak_this->has_been_destroyed()) {
-                callback(Compositor::ScreenshotResult::Failed);
-                return;
-            }
-            weak_this->render_screenshot_once(move(target), paint_config, origin, [callback = move(callback)](auto result) {
-                callback(result == Compositor::ScreenshotResult::CompositorLost ? Compositor::ScreenshotResult::Failed : result);
-            });
-        });
-    });
+    paint_config.records_whole_document = true;
+    render_screenshot_frame({ request_id, size, paint_config, origin }, move(callback));
 }
 
-void LocalNavigable::render_screenshot_once(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig paint_config, Gfx::IntPoint origin, Function<void(Compositor::ScreenshotResult)>&& callback)
+void LocalNavigable::render_screenshot_frame(ScreenshotFrame frame, Function<void(Compositor::ScreenshotResult)> callback)
 {
-    if (!has_compositor_context()) {
-        callback(Compositor::ScreenshotResult::Failed);
+    if (has_been_destroyed() || !has_compositor_context()) {
+        fail_screenshot_frame(page(), frame.request_id, move(callback));
+        return;
+    }
+    if (page().is_compositor_lost()) {
+        render_screenshot_frame_once_compositor_reconnects(frame, move(callback));
         return;
     }
 
@@ -5628,20 +5633,30 @@ void LocalNavigable::render_screenshot_once(NonnullRefPtr<Gfx::Bitmap> target, P
         return is<RemoteNavigable>(*navigable);
     });
     if (!has_remote_descendant) {
-        render_screenshot_of_painted_subtree(move(target), paint_config, origin, move(callback));
+        commit_screenshot_frame(frame, move(callback));
         return;
     }
-    compositor_context().prepare_remote_descendants_for_screenshot([weak_this = GC::Weak { *this }, target = move(target), paint_config, origin, callback = move(callback)]() mutable {
-        if (!weak_this || weak_this->has_been_destroyed() || !weak_this->has_compositor_context()) {
-            callback(Compositor::ScreenshotResult::Failed);
+    compositor_context().prepare_remote_descendants_for_screenshot(frame.request_id, [weak_this = GC::Weak { *this }, weak_page = GC::Weak { page() }, frame, callback = move(callback)]() mutable {
+        if (!weak_this) {
+            if (weak_page)
+                fail_screenshot_frame(*weak_page, frame.request_id, move(callback));
             return;
         }
-        weak_this->render_screenshot_of_painted_subtree(move(target), paint_config, origin, move(callback));
+        weak_this->commit_screenshot_frame(frame, move(callback));
     });
 }
 
-void LocalNavigable::render_screenshot_of_painted_subtree(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig paint_config, Gfx::IntPoint origin, Function<void(Compositor::ScreenshotResult)>&& callback)
+void LocalNavigable::commit_screenshot_frame(ScreenshotFrame const& frame, Function<void(Compositor::ScreenshotResult)> callback)
 {
+    if (has_been_destroyed() || !has_compositor_context()) {
+        fail_screenshot_frame(page(), frame.request_id, move(callback));
+        return;
+    }
+    if (page().is_compositor_lost()) {
+        render_screenshot_frame_once_compositor_reconnects(frame, move(callback));
+        return;
+    }
+
     // The compositor composes the display lists this process last published for the navigables of the subtree. A
     // descendant that has not painted since it changed, such as one whose document has just loaded, would be missing
     // from the screenshot, so paint it first as the rendering update would, after preparing the canvases.
@@ -5656,14 +5671,55 @@ void LocalNavigable::render_screenshot_of_painted_subtree(NonnullRefPtr<Gfx::Bit
             navigable->paint_next_frame_if_needed(DOM::UpdateLayoutReason::ProcessScreenshot);
     }
 
-    paint_config.records_whole_document = true;
-    if (!commit_frame(paint_config)) {
-        callback(Compositor::ScreenshotResult::Failed);
+    // A transport that has closed leaves no connection behind, possibly before the page hears of the loss.
+    auto wait_for_lost_compositor = [&] {
+        page().did_lose_compositor();
+        render_screenshot_frame_once_compositor_reconnects(frame, move(callback));
+    };
+    if (!commit_frame(frame.paint_config)) {
+        if (!compositor_context().has_compositor_connection()) {
+            wait_for_lost_compositor();
+            return;
+        }
+        fail_screenshot_frame(page(), frame.request_id, move(callback));
         return;
     }
     // The screenshot is of what the compositor composes, so every frame committed before it is presented first.
     main_thread_event_loop().take_committed_frames_in();
-    compositor_context().request_screenshot(move(target), origin, move(callback));
+    if (!compositor_context().name_screenshot_frame(frame.request_id, frame.size, frame.origin)) {
+        wait_for_lost_compositor();
+        return;
+    }
+
+    // A compositor that replaces a lost one is told of the frame again, until the Browser has the screenshot.
+    page().hold_screenshot_until_finished(frame.request_id, [weak_this = GC::Weak { *this }, frame](Page& page) {
+        if (!weak_this) {
+            fail_screenshot_frame(page, frame.request_id, {});
+            return;
+        }
+        weak_this->render_screenshot_frame(frame, {});
+    });
+    if (callback)
+        callback(Compositor::ScreenshotResult::FrameNamed);
+}
+
+void LocalNavigable::render_screenshot_frame_once_compositor_reconnects(ScreenshotFrame const& frame, Function<void(Compositor::ScreenshotResult)> callback)
+{
+    page().when_compositor_reconnects([weak_this = GC::Weak { *this }, weak_page = GC::Weak { page() }, frame, callback = move(callback)]() mutable {
+        if (!weak_this) {
+            if (weak_page)
+                fail_screenshot_frame(*weak_page, frame.request_id, move(callback));
+            return;
+        }
+        weak_this->render_screenshot_frame(frame, move(callback));
+    });
+}
+
+void LocalNavigable::fail_screenshot_frame(Page& page, Compositing::ScreenshotRequestId request_id, Function<void(Compositor::ScreenshotResult)> callback)
+{
+    page.cancel_screenshot(request_id);
+    if (callback)
+        callback(Compositor::ScreenshotResult::Failed);
 }
 
 void LocalNavigable::abort_in_flight_smooth_scrolls(Web::AsyncScrollNodeStableID stable_node_id)

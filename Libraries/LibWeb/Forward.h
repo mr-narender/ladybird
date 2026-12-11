@@ -636,7 +636,6 @@ class DOMStringList;
 class DOMStringMap;
 class DragDataStore;
 class ElementInternals;
-class EventHandler;
 class EventLoop;
 class External;
 class FormAssociatedElement;
@@ -838,8 +837,6 @@ class ForcedReadScope;
 class Node;
 class NodeArena;
 class NodeWithStyle;
-class TextNode;
-class Viewport;
 
 using BegunRead = RustFFI::BegunRead;
 

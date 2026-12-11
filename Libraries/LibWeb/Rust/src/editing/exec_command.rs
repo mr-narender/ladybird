@@ -11,9 +11,10 @@ use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String, Utf16StringUnits};
 
+use crate::dom::dispatch;
 use crate::dom::editability::{editing_host, is_editable_or_editing_host, is_editing_host};
 use crate::dom::element_core::INPUT_TYPE_STATE_PASSWORD;
-use crate::dom::hooks::{self, CommandInputEvent};
+use crate::dom::hooks;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::{
@@ -47,6 +48,7 @@ use crate::html::focus::focused_area;
 use crate::html::input_state::{self, INPUT_FACT_HAS_SELECTABLE_TEXT};
 use crate::html::text_area;
 use crate::html::text_control::text_control_core;
+use crate::html::text_control_editing;
 use crate::selection::caret_navigation::{AdjacentContent, adjacent_content_for_editing};
 use crate::selection::core as selection_core;
 use crate::stage::MainThread;
@@ -346,7 +348,7 @@ pub unsafe fn exec_command<E>(
             && command_applies_to_text_control(found, control)
         {
             let _guard_recursion = EditingFlagChange::new(document, DOCUMENT_EDITING_INSIDE_EXEC_COMMAND, true);
-            hooks::edit_text_control(main_thread, control, found, &value);
+            text_control_editing::edit_text_control(main_thread, control, found, &value);
             return Ok(true);
         }
     }
@@ -370,6 +372,47 @@ pub unsafe fn exec_command<E>(
 /// The versions of the content of `document`, which change as its tree or the data of its nodes change.
 fn content_versions(document: NodeRef) -> [u64; 2] {
     [dom_tree_version(document), character_data_version(document)]
+}
+
+/// Inserts `value` as the user does where they type in an editing host of `document`, with the input type
+/// `input_type` and the editing services `services`, as C++'s EditingHostManager::handle_insert() does.
+/// https://w3c.github.io/editing/docs/execCommand/#additional-requirements
+pub(crate) fn insert_text_for_the_user(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    value: &Utf16String,
+    input_type: &Utf16FlyString,
+    services: u8,
+) {
+    // When the user instructs the user agent to insert text inside an editing host, such as by typing on the keyboard
+    // while the cursor is in an editable node, the user agent must call execCommand("inserttext", false, value) on the
+    // relevant document, with value equal to the text the user provided.
+    let content_versions_before = content_versions(document);
+    let result = exec_command_internal(
+        main_thread,
+        document,
+        Some(EditingCommand::InsertText),
+        value,
+        Some(input_type),
+        services,
+        None,
+        None,
+    );
+    match result {
+        Err(NotAnHtmlDocument) => {
+            ak::dbgln!("Editing resulted in exception: execCommand is only supported on HTML documents");
+        }
+        // NB: A command can succeed without changing anything, such as a deletion at the start of the editing host.
+        // OPTIMIZATION: Only the first edit of a document that a script does not make on its own notes anything.
+        Ok(true)
+            if content_versions(document) != content_versions_before
+                && !document.document_core().had_user_edits()
+                && !has_editing_flag(document, DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN) =>
+        {
+            hooks::did_make_user_edit(main_thread, document);
+        }
+        Ok(_) => {}
+    }
 }
 
 /// An "InvalidStateError" DOMException: the document is not an HTML document.
@@ -807,19 +850,29 @@ fn run_command(
         let data = (units_equal_ascii(input_type.as_units(), "insertText")
             || units_equal_ascii(input_type.as_units(), "insertCompositionText"))
         .then_some(value);
-        input_event = Some(CommandInputEvent { input_type, data });
+        input_event = Some((input_type, data));
     }
 
     // AD-HOC: Scroll the cursor into view after executing a command.
-    // NB: One hook queues the tasks of the user edit, fires the input event, and then scrolls. Replacing the data of a node with
-    //     the same data keeps the offsets of the selection while the input event fires, as only the event can do so.
+    // NB: The tasks of the user edit are queued before the input event fires, and the scroll comes after it. Replacing
+    //     the data of a node with the same data keeps the offsets of the selection while the input event fires, as
+    //     only the event can do so.
     let core = document.document_core();
     let preserves_selection_offsets =
         input_event.is_some() && core.flags() & DOCUMENT_PRESERVES_SELECTION_OFFSETS_DURING_IDENTICAL_REPLACEMENT == 0;
     if preserves_selection_offsets {
         core.add_flags(DOCUMENT_PRESERVES_SELECTION_OFFSETS_DURING_IDENTICAL_REPLACEMENT);
     }
-    hooks::finish_editing_command(main_thread, document, affected_editing_host, tasks, input_event);
+    match (input_event, affected_editing_host) {
+        (Some((input_type, data)), Some(editing_host)) => {
+            hooks::queue_user_edit_tasks(main_thread, document, tasks);
+            // NB: The input event is a trusted event named "input" that bubbles, using InputEvent, whose isComposing
+            //     attribute says whether an input method is composing in the document.
+            dispatch::fire_input_event(main_thread, editing_host, input_type.raw_identity(), data);
+            hooks::finish_editing_command(main_thread, document, 0);
+        }
+        _ => hooks::finish_editing_command(main_thread, document, tasks),
+    }
     if preserves_selection_offsets {
         document
             .document_core()
