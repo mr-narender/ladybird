@@ -13,8 +13,6 @@
 
 namespace Web::CSS {
 
-inline thread_local bool g_style_ffi_counters_enabled { false };
-
 // Shared handle to a Rust-allocated, immutable StyleValueData. The StyleValueData layout is
 // exposed through cbindgen, so reading through the handle is an inline field access with no FFI
 // call.
@@ -26,8 +24,6 @@ public:
         : m_value(value)
     {
         VERIFY(m_value);
-        if (g_style_ffi_counters_enabled)
-            StyleValueFFI::rust_style_ffi_note_style_value_created();
     }
 
     RustStyleValueHandle(RustStyleValueHandle const& other)
@@ -70,8 +66,6 @@ public:
     StyleValueFFI::StyleValueData const* operator->() const { return m_value; }
     explicit operator bool() const { return m_value; }
     StyleValueFFI::StyleValueData const* data() const { return m_value; }
-
-    StyleValueFFI::StyleValueData const* leak_data() { return exchange(m_value, nullptr); }
 
     // Two handles are the same value when they name the same allocation or hold equal values. A
     // defaulted comparison would only ever see the addresses, and a recomputed style builds a fresh

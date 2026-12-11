@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Checked.h>
 #include <AK/Debug.h>
 #include <LibMedia/Containers/Matroska/ElementIDs.h>
 #include <LibMedia/Containers/Matroska/Reader.h>
@@ -159,6 +160,12 @@ DecoderErrorOr<SampleIterator::Frames> SampleIterator::get_frames(Block block)
     return frames;
 }
 
+DecoderErrorOr<Optional<FixedArray<u8>>> SampleIterator::get_alpha_data(Block const& block)
+{
+    Streamer streamer { m_stream_cursor };
+    return Reader::read_alpha_of_block(streamer, block);
+}
+
 DecoderErrorOr<void> SampleIterator::seek_to_cue_point(TrackCuePoint const& cue_point, CuePointTarget target)
 {
     // This is a private function. The position getter can return optional, but the caller should already know that this track has a position.
@@ -177,9 +184,16 @@ DecoderErrorOr<void> SampleIterator::seek_to_cue_point(TrackCuePoint const& cue_
         m_position = streamer.position();
         m_last_timestamp = m_current_cluster->timestamp();
     } else {
-        m_position = streamer.position() + cue_position.block_offset();
+        Checked<size_t> block_position = streamer.position();
+        block_position += cue_position.block_offset();
+        if (block_position.has_overflow())
+            return DecoderError::corrupted("Cue point's block offset extends past the representable size"sv);
+        m_position = block_position.value();
         m_last_timestamp = cue_point.timestamp;
     }
+
+    for (auto& [track_number, context] : m_track_block_contexts)
+        context.packet_duration_parser.reset();
     return {};
 }
 

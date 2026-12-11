@@ -51,6 +51,7 @@ public:
         return name;
     }
     Type type() const { return Parser::ValueParserFFI::rust_rule_type(m_rule); }
+    bool is_style_rule_without_child_rules() const { return Parser::ValueParserFFI::rust_rule_is_style_rule_without_child_rules(m_rule); }
     Payload payload() const { return Parser::ValueParserFFI::rust_rule_payload(m_rule); }
     Optional<RustDeclarationBlock> declarations() const
     {
@@ -58,35 +59,10 @@ public:
             return RustDeclarationBlock { declarations };
         return {};
     }
-    size_t external_memory_size() const { return Parser::ValueParserFFI::rust_rule_external_memory_size(m_rule); }
     Parser::ValueParserFFI::NativeRule const* handle() const { return m_rule; }
 
 private:
     Parser::ValueParserFFI::NativeRule const* m_rule;
-};
-
-class RustCompiledFunction {
-public:
-    // Adopt immutable compilation output, independent of live CSSOM owners.
-    explicit RustCompiledFunction(Parser::ValueParserFFI::CompiledFunction const* function)
-        : m_function(function)
-    {
-    }
-    RustCompiledFunction(RustCompiledFunction const& other)
-        : m_function(Parser::ValueParserFFI::rust_compiled_function_retain(other.m_function))
-    {
-    }
-    RustCompiledFunction(RustCompiledFunction&& other)
-        : m_function(exchange(other.m_function, nullptr))
-    {
-    }
-    ~RustCompiledFunction() { Parser::ValueParserFFI::rust_compiled_function_release(m_function); }
-    u64 identity() const { return Parser::ValueParserFFI::rust_compiled_function_identity(m_function); }
-    Parser::ValueParserFFI::FunctionSignature const* signature() const { return Parser::ValueParserFFI::rust_compiled_function_signature(m_function); }
-    auto* handle() const { return m_function; }
-
-private:
-    Parser::ValueParserFFI::CompiledFunction const* m_function;
 };
 
 // A callback-scoped view of shared parsed data or an explicitly mutated rule.
@@ -99,27 +75,11 @@ public:
     u64 identity() const { return Parser::ValueParserFFI::rust_rule_view_identity(&m_view); }
     RustRule::Type type() const { return Parser::ValueParserFFI::rust_rule_view_type(&m_view); }
     auto* property() const { return Parser::ValueParserFFI::rust_rule_view_property(&m_view); }
-    auto* container() const { return Parser::ValueParserFFI::rust_rule_view_container(&m_view); }
     RustDescriptorBlock descriptors() const { return RustDescriptorBlock { Parser::ValueParserFFI::rust_rule_view_descriptors(&m_view) }; }
     RustImportRule import_rule() const { return RustImportRule { Parser::ValueParserFFI::rust_rule_view_import(&m_view) }; }
     RustMediaList import_media() const { return RustMediaList { Parser::ValueParserFFI::rust_rule_view_import_media(&m_view) }; }
     RustFontFeatureValuesSnapshot font_feature_values() const { return RustFontFeatureValuesSnapshot { Parser::ValueParserFFI::rust_rule_view_font_feature_values(&m_view) }; }
-    RustCompiledFunction compile_function() const { return RustCompiledFunction { Parser::ValueParserFFI::rust_rule_view_compile_function(&m_view) }; }
-    Utf16String name() const
-    {
-        Utf16String name;
-        Parser::ValueParserFFI::rust_rule_view_name(&m_view, &name, [](void* context, u16 const* units, size_t length) {
-            *static_cast<Utf16String*>(context) = Utf16String::from_utf16({ reinterpret_cast<char16_t const*>(units), length });
-        });
-        return name;
-    }
-    void for_each_keyframe(Function<void(ReadonlySpan<double>, RustDeclarationBlockSnapshot const&)> const& callback) const
-    {
-        Parser::ValueParserFFI::rust_rule_view_keyframes(&m_view, &callback, [](void const* context, double const* keys, size_t count, Parser::ValueParserFFI::DeclarationBlockData const* declarations) {
-            RustDeclarationBlockSnapshot snapshot { Parser::ValueParserFFI::rust_declaration_data_retain(declarations) };
-            (*static_cast<Function<void(ReadonlySpan<double>, RustDeclarationBlockSnapshot const&)> const*>(context))({ keys, count }, snapshot);
-        });
-    }
+    Parser::ValueParserFFI::NativeRuleView const& ffi_view() const { return m_view; }
 
 private:
     Parser::ValueParserFFI::NativeRuleView const& m_view;
@@ -184,6 +144,7 @@ public:
     size_t size() const { return Parser::ValueParserFFI::rust_rule_list_count(m_list); }
     bool has_implicit_scope() const { return Parser::ValueParserFFI::rust_rule_list_has_implicit_scope(m_list); }
     bool has_anonymous_layer() const { return Parser::ValueParserFFI::rust_rule_list_has_anonymous_layer(m_list); }
+    bool has_counter_style_rules() const { return Parser::ValueParserFFI::rust_rule_list_has_counter_style_rules(m_list); }
     FlatPtr shared_contents_identity() const { return Parser::ValueParserFFI::rust_rule_list_shared_contents_identity(m_list); }
     RustRuleList clone_shared_contents() const
     {

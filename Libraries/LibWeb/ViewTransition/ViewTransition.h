@@ -11,7 +11,6 @@
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibGfx/Forward.h>
 #include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/CSS/Filter.h>
 #include <LibWeb/CSS/StyleValues/RustStyleValueHandle.h>
 #include <LibWeb/DOM/PseudoElement.h>
 #include <LibWeb/Export.h>
@@ -34,8 +33,6 @@ class NamedViewTransitionPseudoElement
 
     NamedViewTransitionPseudoElement(CSS::PseudoElement, Utf16FlyString);
 
-    CSS::PseudoElement m_type;
-
     // Several of the view transition pseudo-elements are named view transition pseudo-elements, which are
     // functional tree-abiding view transition pseudo-elements associated with a view transition name.
     Utf16FlyString m_view_transition_name;
@@ -54,8 +51,8 @@ class ReplacedNamedViewTransitionPseudoElement
 };
 
 // https://drafts.csswg.org/css-view-transitions-1/#captured-element
-struct CapturedElement : public JS::Cell {
-    GC_CELL(CapturedElement, JS::Cell)
+struct CapturedElement : public GC::Cell {
+    GC_CELL(CapturedElement, GC::Cell)
     GC_DECLARE_ALLOCATOR(CapturedElement);
 
     Optional<Gfx::DecodedImageFrame> old_image {};
@@ -66,7 +63,7 @@ struct CapturedElement : public JS::Cell {
     Optional<CSS::Direction> old_direction {};
     // FIXME: old_text_orientation
     Optional<CSS::MixBlendMode> old_mix_blend_mode {};
-    CSS::Filter old_backdrop_filter {};
+    CSS::RustStyleValueHandle old_backdrop_filter {};
     Optional<CSS::PreferredColorScheme> old_color_scheme {};
     GC::Ptr<DOM::Element> new_element {};
 
@@ -77,7 +74,7 @@ struct CapturedElement : public JS::Cell {
     GC::Ptr<CSS::CSSStyleRule> image_animation_name_rule {};
 
 private:
-    virtual void visit_edges(JS::Cell::Visitor&) override;
+    virtual void visit_edges(GC::Cell::Visitor&) override;
 };
 
 // https://drafts.csswg.org/css-view-transitions-1/#callbackdef-viewtransitionupdatecallback
@@ -123,8 +120,9 @@ public:
     void schedule_the_update_callback();
 
     // https://drafts.csswg.org/css-view-transitions-1/#skip-the-view-transition
-    void skip_the_view_transition(JS::Value reason);
-    void skip_the_view_transition(GC::Ref<WebIDL::DOMException> reason);
+    // NB: The reason is a DOMException, or the reason that a promise was rejected with.
+    using SkipReason = Variant<GC::Ref<WebIDL::DOMException>, GC::Ref<WebIDL::Promise>>;
+    void skip_the_view_transition(SkipReason reason);
 
     // https://drafts.csswg.org/css-view-transitions-1/#handle-transition-frame
     void handle_transition_frame();

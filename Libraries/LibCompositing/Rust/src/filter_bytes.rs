@@ -4,12 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The filter graphs painting hands over as bytes, and the device-pixel filter functions hosts
-//! build them from outside the style system.
+//! The device-pixel filter functions hosts build filter graphs from outside the style system.
 
-use libgfx_rust::filter::Filter;
+use libgfx_rust::filter::{Filter, MAXIMUM_FILTER_DEPTH};
+use libipc_rust::wire::{Decode, Encode};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
 #[repr(u8)]
 pub enum FfiFilterFunctionKind {
     Blur,
@@ -20,7 +20,7 @@ pub enum FfiFilterFunctionKind {
 
 /// One function of a CSS filter list with its lengths already in device pixels, for a host that
 /// builds filter graphs outside the style system: compositor animation samples and canvas filters.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
 #[repr(C)]
 pub struct FfiFilterFunction {
     pub kind: FfiFilterFunctionKind,
@@ -52,19 +52,20 @@ impl From<FfiFilterFunction> for Filter {
 }
 
 /// One graph applying each function to the output of the one before it, so the last function in
-/// the list ends up outermost; `None` for an empty list.
+/// the list ends up outermost; `None` for an empty list. Each function nests the graph one level
+/// deeper, so a list with more functions than a graph may nest deep has no graph either.
 pub fn filter_functions_graph(functions: impl IntoIterator<Item = Filter>) -> Option<Filter> {
-    functions.into_iter().fold(None, |inner, outer| {
-        Some(match inner {
+    let mut graph = None;
+    for (index, outer) in functions.into_iter().enumerate() {
+        if index == MAXIMUM_FILTER_DEPTH {
+            return None;
+        }
+        graph = Some(match graph {
             Some(inner) => Filter::compose(outer, inner),
             None => outer,
-        })
-    })
-}
-
-/// Whether a serialized filter can change the painted bounds of what it is applied to.
-pub fn may_affect_output_bounds(bytes: &[u8]) -> bool {
-    Filter::serialized_may_affect_output_bounds(bytes)
+        });
+    }
+    graph
 }
 
 #[cfg(test)]
@@ -101,9 +102,15 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_bytes_are_assumed_to_affect_bounds() {
-        assert!(may_affect_output_bounds(&[]));
-        assert!(may_affect_output_bounds(&[0xff]));
-        assert!(!may_affect_output_bounds(&Filter::hue_rotate(90.0, None).serialize()));
+    fn a_list_with_too_many_functions_has_no_graph() {
+        // The walks of a graph this deep need more stack than a test thread has in an unoptimized build.
+        let with_a_large_stack = std::thread::Builder::new().stack_size(64 << 20);
+        let test = || {
+            let functions = |count| std::iter::repeat_n(Filter::hue_rotate(0.0, None), count);
+            let longest = filter_functions_graph(functions(MAXIMUM_FILTER_DEPTH)).unwrap();
+            assert!(longest.serialize_within_maximum_depth().is_some());
+            assert_eq!(filter_functions_graph(functions(MAXIMUM_FILTER_DEPTH + 1)), None);
+        };
+        with_a_large_stack.spawn(test).unwrap().join().unwrap();
     }
 }

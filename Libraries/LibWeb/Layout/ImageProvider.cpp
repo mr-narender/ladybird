@@ -5,10 +5,10 @@
  */
 
 #include <LibGfx/DecodedImageFrame.h>
+#include <LibWeb/CSS/StyleEngineInput.h>
+#include <LibWeb/DOM/Element.h>
 #include <LibWeb/HTML/DecodedImageData.h>
-#include <LibWeb/Layout/Box.h>
 #include <LibWeb/Layout/ImageProvider.h>
-#include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/PaintFacts.h>
 
 namespace Web::Layout {
@@ -58,15 +58,21 @@ Optional<Gfx::DecodedImageFrame> ImageProvider::default_image_frame(Optional<Gfx
     return {};
 }
 
-void ImageProvider::image_provider_contents_changed() const
+void ImageProvider::decoded_image_data_did_update()
 {
-    auto const* layout_node = image_provider_layout_node();
-    if (!layout_node)
+    auto const* element = element_showing_image();
+    if (!element)
         return;
-    if (layout_node->kind() == RustFFI::NodeKind::ImageBox && &static_cast<Box const&>(*layout_node).image_provider() != this)
-        return;
-    if (Painting::push_replaced_image_paint_facts(*this, *layout_node))
-        Painting::set_needs_repaint(*layout_node, InvalidateDisplayList::PaintCommands);
+    auto& mutable_element = const_cast<DOM::Element&>(*element);
+    // An SVG image works out its natural size again after it redraws itself or changes color scheme.
+    CSS::record_element_replaced_content_input(mutable_element);
+    Painting::push_replaced_image_paint_facts(mutable_element, *this);
+}
+
+bool ImageProvider::decoded_image_data_may_be_rendered() const
+{
+    auto const* element = element_showing_image();
+    return element && element->has_layout_box();
 }
 
 }

@@ -6,11 +6,17 @@
 
 #include <AK/FixedArray.h>
 #include <AK/Vector.h>
-#include <LibMedia/AudioBlock.h>
 #include <LibMedia/AudioDiscardIntervals.h>
-#include <LibMedia/CodedFrame.h>
-#include <LibMedia/DecoderRegistry.h>
+#include <LibMedia/DecoderRegistrations.h>
+#include <LibMediaCodecs/AudioBlock.h>
+#include <LibMediaCodecs/CodedFrame.h>
 #include <LibTest/TestCase.h>
+
+TEST_SETUP
+{
+    Media::install_video_decoders({ Media::hardware_video_decoders(), Media::ffmpeg_video_decoders() });
+    Media::install_audio_decoders({ Media::audio_decoders() });
+}
 
 namespace {
 
@@ -89,8 +95,7 @@ TEST_CASE(intervals_behind_the_output_are_forgotten)
 
 TEST_CASE(decoder_drops_the_discarded_output_of_its_frames)
 {
-    auto selection = Media::select_audio_decoder(Media::ParsedCodec { Media::CodecID::S16LE });
-    auto decoder = TRY_OR_FAIL(Media::create_audio_decoder(selection, Media::CodecID::S16LE, Audio::SampleSpecification { SAMPLE_RATE, Audio::ChannelMap::mono() }, {}));
+    auto decoder = TRY_OR_FAIL(Media::create_audio_decoder(Media::ParsedCodec { Media::CodecID::S16LE }, Audio::SampleSpecification { SAMPLE_RATE, Audio::ChannelMap::mono() }, {})).decoder;
 
     // The first frame's output starts 200 frames before zero, and the second's last 300 frames are not presented.
     auto first_frame = numbered_pcm_frame(0, frames(-200), frames(200), AK::Duration::zero());

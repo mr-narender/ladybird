@@ -7,6 +7,13 @@
 #pragma once
 
 #include <AK/Utf16FlyString.h>
+#include <LibWeb/Export.h>
+
+namespace Web::DOM::RustFFI {
+
+enum class InputType : uint8_t;
+
+}
 
 namespace Web::UIEvents::InputTypes {
 
@@ -14,6 +21,9 @@ namespace Web::UIEvents::InputTypes {
 #define ENUMERATE_INPUT_TYPES                     \
     __ENUMERATE_INPUT_TYPE(deleteByCut)           \
     __ENUMERATE_INPUT_TYPE(deleteContentBackward) \
+    __ENUMERATE_INPUT_TYPE(deleteWordBackward)    \
+    __ENUMERATE_INPUT_TYPE(deleteWordForward)     \
+    __ENUMERATE_INPUT_TYPE(deleteHardLineForward) \
     __ENUMERATE_INPUT_TYPE(deleteContentForward)  \
     __ENUMERATE_INPUT_TYPE(historyRedo)           \
     __ENUMERATE_INPUT_TYPE(historyUndo)           \
@@ -21,10 +31,14 @@ namespace Web::UIEvents::InputTypes {
     __ENUMERATE_INPUT_TYPE(insertFromPaste)       \
     __ENUMERATE_INPUT_TYPE(insertLineBreak)       \
     __ENUMERATE_INPUT_TYPE(insertParagraph)       \
+    __ENUMERATE_INPUT_TYPE(insertReplacementText) \
     __ENUMERATE_INPUT_TYPE(insertText)
 
-#define __ENUMERATE_INPUT_TYPE(name) extern Utf16FlyString const& name;
+#define __ENUMERATE_INPUT_TYPE(name) extern WEB_API Utf16FlyString const& name;
 ENUMERATE_INPUT_TYPES
 #undef __ENUMERATE_INPUT_TYPE
+
+// NB: The interned name of an input type that libweb_rust fires an input event of.
+WEB_API Utf16FlyString const& input_type_name(DOM::RustFFI::InputType);
 
 }

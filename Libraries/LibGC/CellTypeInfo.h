@@ -12,6 +12,9 @@
 
 namespace GC {
 
+// NB: Cells defined outside C++ keep 16-byte values in them, which some platforms align to less than 16 bytes.
+constexpr size_t max_cell_alignment = max<size_t>(16, __BIGGEST_ALIGNMENT__);
+
 struct CellTypeInfo {
     u32 cell_size { 0 };
     u32 alignment { 0 };
@@ -21,6 +24,10 @@ struct CellTypeInfo {
     void (*destroy)(Cell*) { nullptr };
     size_t (*external_memory_size)(Cell const*) { nullptr };
     char const* (*class_name)(Cell const*, size_t* length) { nullptr };
+    // Whether a cell of a type whose cells may be traced on any thread must be traced on the thread that owns its heap,
+    // as a cell that reaches into C++ must. The collector asks before it traces such a cell on another thread. Null
+    // where every cell of the type may be traced on any thread, or none of them on another than the owner.
+    bool (*traced_on_owner_thread)(Cell const*) { nullptr };
 };
 
 struct CellTypeThunks {
@@ -70,7 +77,10 @@ struct CellTypeThunks {
     template<typename T>
     static constexpr CellTypeInfo info()
     {
-        static_assert(alignof(T) <= __BIGGEST_ALIGNMENT__);
+        static_assert(alignof(T) <= max_cell_alignment);
+        // A free cell holds a link to the next one, so a cell that can be allocated must have room for that after its
+        // header.
+        static_assert(__is_abstract(T) || sizeof(T) >= sizeof(Cell) + sizeof(FlatPtr), "A cell must be at least as large as a free cell");
         return {
             .cell_size = static_cast<u32>(sizeof(T)),
             .alignment = static_cast<u32>(alignof(T)),

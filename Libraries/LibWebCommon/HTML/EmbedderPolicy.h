@@ -10,6 +10,7 @@
 #include <AK/Optional.h>
 #include <AK/Utf16String.h>
 #include <AK/Utf16View.h>
+#include <LibHTTP/Forward.h>
 #include <LibIPC/Forward.h>
 #include <LibWebCommon/Export.h>
 
@@ -22,8 +23,7 @@ enum class EmbedderPolicyValue : u8 {
     Credentialless,
 };
 
-WEBCOMMON_API Utf16View embedder_policy_value_to_string(EmbedderPolicyValue);
-WEBCOMMON_API Optional<EmbedderPolicyValue> embedder_policy_value_from_string(Utf16View);
+WEBCOMMON_API bool is_compatible_with_cross_origin_isolation(EmbedderPolicyValue);
 
 // https://html.spec.whatwg.org/multipage/browsers.html#embedder-policy
 struct EmbedderPolicy {
@@ -32,7 +32,7 @@ struct EmbedderPolicy {
     EmbedderPolicyValue value { EmbedderPolicyValue::UnsafeNone };
 
     // https://html.spec.whatwg.org/multipage/browsers.html#embedder-policy-report-only-value
-    // A report only value, which is an embedder policy value, initially "unsafe-none".
+    // A report-only value, which is an embedder policy value, initially "unsafe-none".
     EmbedderPolicyValue report_only_value { EmbedderPolicyValue::UnsafeNone };
 
     // https://html.spec.whatwg.org/multipage/browsers.html#embedder-policy-reporting-endpoint
@@ -40,9 +40,11 @@ struct EmbedderPolicy {
     Utf16String reporting_endpoint;
 
     // https://html.spec.whatwg.org/multipage/browsers.html#embedder-policy-report-only-reporting-endpoint
-    // A report only reporting endpoint string, initially the empty string.
+    // A report-only reporting endpoint string, initially the empty string.
     Utf16String report_only_reporting_endpoint;
 };
+
+WEBCOMMON_API EmbedderPolicy obtain_an_embedder_policy(HTTP::HeaderList const&, bool environment_is_a_non_secure_context);
 
 }
 

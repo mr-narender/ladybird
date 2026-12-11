@@ -4,64 +4,65 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/FlyString.h>
-#include <LibJS/Runtime/ArrayBuffer.h>
-#include <LibJS/Runtime/Realm.h>
-#include <LibJS/Runtime/TypedArray.h>
-#include <LibJS/Runtime/VM.h>
+#include <AK/Utf16FlyString.h>
 #include <LibTest/TestCase.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/HTML/ImageData.h>
+#include <LibWeb/Bindings/Testing.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Window.h>
 #include <LibWeb/WebIDL/DOMException.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
 
-namespace {
+using Web::Bindings::evaluate_script_for_testing;
 
-struct TestVM {
-    TestVM()
-        : realm(Web::Bindings::create_a_principal_javascript_realm())
-    {
-        depth = realm->vm().execution_context_stack().size() - 1;
-    }
-
-    ~TestVM()
-    {
-        auto& vm = realm->vm();
-        while (vm.execution_context_stack().size() > depth)
-            vm.pop_execution_context();
-    }
-
-    size_t depth { 0 };
-    GC::Ref<JS::Realm> realm;
-};
-
-GC::Ref<JS::Uint8ClampedArray> create_out_of_bounds_uint8_clamped_array(JS::Realm& realm)
+// new ImageData(data, sw, sh), whose implementation is in Rust.
+TEST_CASE(construct_rejects_detached_uint8_clamped_array)
 {
-    auto array_buffer = MUST(JS::ArrayBuffer::create(realm, 16));
-    array_buffer->set_max_byte_length(16);
-    MUST(array_buffer->try_resize(4));
+    auto& settings_object = Web::Bindings::create_a_window_for_testing().relevant_settings_object();
 
-    auto typed_array = JS::Uint8ClampedArray::create(realm, 0, array_buffer);
-    typed_array->set_viewed_array_buffer(array_buffer.ptr());
-    typed_array->set_array_length(4);
-    typed_array->set_byte_length(4);
-    typed_array->set_byte_offset(8);
+    auto thrown = evaluate_script_for_testing(settings_object, R"~~~(
+        const data = new Uint8ClampedArray(4);
+        data.buffer.transfer();
+        try {
+            new ImageData(data, 1, 1);
+        } catch (error) {
+            error;
+        }
+    )~~~"_utf16);
 
-    return typed_array;
+    EXPECT(thrown.type == Web::Bindings::ScriptResultForTesting::Type::Object);
+    auto* exception = as_if<Web::WebIDL::DOMException>(thrown.wrappable.ptr());
+    EXPECT(exception);
+    EXPECT_EQ(exception->name(), "InvalidStateError"_utf16_fly_string);
 }
 
-}
-
-TEST_CASE(create_rejects_out_of_bounds_uint8_clamped_array)
+TEST_CASE(construct_views_the_pixels_of_its_data)
 {
-    TestVM test_vm;
-    auto& realm = *test_vm.realm;
-    auto data = create_out_of_bounds_uint8_clamped_array(realm);
+    auto& settings_object = Web::Bindings::create_a_window_for_testing().relevant_settings_object();
 
-    auto result = Web::HTML::ImageData::create(realm, data, 1, 1);
+    auto result = evaluate_script_for_testing(settings_object, R"~~~(
+        const data = new Uint8ClampedArray(8);
+        const image = new ImageData(data, 2, 1);
+        data[0] = 7;
+        data[7] = 9;
+        const context = new OffscreenCanvas(2, 1).getContext("2d");
+        let threw_before_detaching = false;
+        try {
+            context.putImageData(image, 0, 0);
+        } catch {
+            threw_before_detaching = true;
+        }
+        const views_the_data = image.width === 2 && image.height === 1 && image.data === data && image.data[0] === 7 && image.data[7] === 9;
+        data.buffer.transfer();
+        // The pixels of an ImageData whose buffer is detached cannot be read.
+        let error_name = "";
+        try {
+            context.putImageData(image, 0, 0);
+        } catch (error) {
+            error_name = error.name;
+        }
+        views_the_data && !threw_before_detaching && error_name === "InvalidStateError";
+    )~~~"_utf16);
 
-    EXPECT(result.is_exception());
-    auto exception = result.exception();
-    EXPECT(exception.has<GC::Ref<Web::WebIDL::DOMException>>());
-    EXPECT_EQ(exception.get<GC::Ref<Web::WebIDL::DOMException>>()->name(), "InvalidStateError"_fly_string);
+    EXPECT(result.type == Web::Bindings::ScriptResultForTesting::Type::Boolean);
+    EXPECT(result.boolean);
 }

@@ -15,10 +15,10 @@
 #include <AK/OwnPtr.h>
 #include <AK/String.h>
 #include <AK/Time.h>
-#include <LibMedia/CodecParameters.h>
-#include <LibMedia/Codecs/AAC.h>
-#include <LibMedia/Color/CodingIndependentCodePoints.h>
 #include <LibMedia/Track.h>
+#include <LibMediaCodecs/CodecParameters.h>
+#include <LibMediaCodecs/Codecs/AAC.h>
+#include <LibMediaCodecs/Color/ColorMetadata.h>
 
 namespace Media::Matroska {
 
@@ -65,6 +65,23 @@ public:
         Metadata = 33,
     };
 
+    static TrackType track_type_from_element_value(u64 value)
+    {
+        switch (value) {
+        case Video:
+        case Audio:
+        case Complex:
+        case Logo:
+        case Subtitle:
+        case Buttons:
+        case Control:
+        case Metadata:
+            return static_cast<TrackType>(value);
+        default:
+            return Invalid;
+        }
+    }
+
     enum class ColorRange : u8 {
         Unspecified = 0,
         Broadcast = 1,
@@ -78,6 +95,8 @@ public:
         MatrixCoefficients matrix_coefficients = MatrixCoefficients::Unspecified;
         u64 bits_per_channel = 0;
         ColorRange range = ColorRange::Unspecified;
+        Optional<MasteringDisplayColorVolume> mastering_display_color_volume;
+        Optional<ContentLightLevelInformation> content_light_level_information;
 
         CodingIndependentCodePoints to_cicp() const
         {
@@ -100,11 +119,23 @@ public:
 
             return { color_primaries, transfer_characteristics, matrix_coefficients, video_full_range_flag };
         }
+
+        ColorMetadata to_color_metadata() const
+        {
+            return {
+                .cicp = to_cicp(),
+                .mastering_display_color_volume = mastering_display_color_volume,
+                .content_light_level_information = content_light_level_information,
+                .maximum_scene_luminance = {},
+            };
+        }
     };
 
     struct VideoTrack {
         u64 pixel_width { 0 };
         u64 pixel_height { 0 };
+        // AlphaMode. Whether blocks hold alpha is answered by track_has_alpha_in_block_additions().
+        bool says_block_additions_hold_alpha { false };
 
         ColorFormat color_format;
     };
@@ -179,17 +210,16 @@ inline TrackType track_type_from_matroska_track_type(TrackEntry::TrackType type)
     case TrackEntry::TrackType::Audio:
         return TrackType::Audio;
     case TrackEntry::TrackType::Subtitle:
+    case TrackEntry::TrackType::Metadata:
         return TrackType::Subtitles;
     case TrackEntry::TrackType::Invalid:
-        return TrackType::Unknown;
     case TrackEntry::TrackType::Complex:
     case TrackEntry::TrackType::Logo:
     case TrackEntry::TrackType::Buttons:
     case TrackEntry::TrackType::Control:
-    case TrackEntry::TrackType::Metadata:
-        break;
+        return TrackType::Unknown;
     }
-    VERIFY_NOT_REACHED();
+    return TrackType::Unknown;
 }
 
 struct AACCodecIdentifier {
@@ -275,6 +305,15 @@ inline CodecID codec_id_from_matroska_track_entry(TrackEntry const& track)
     return CodecID::Unknown;
 }
 
+// https://www.matroska.org/technical/codec_specs.html
+inline bool track_has_alpha_in_block_additions(TrackEntry const& track)
+{
+    auto video_track = track.video_track();
+    if (!video_track.has_value() || !video_track.value().says_block_additions_hold_alpha)
+        return false;
+    return first_is_one_of(codec_id_from_matroska_track_entry(track), CodecID::VP8, CodecID::VP9);
+}
+
 inline Track track_from_track_entry(TrackEntry const& track_entry, bool is_first_of_type)
 {
     // https://dev.w3.org/html5/html-sourcing-inband-tracks/#webm
@@ -323,15 +362,15 @@ inline Track track_from_track_entry(TrackEntry const& track_entry, bool is_first
     if (track.type() == TrackType::Video) {
         auto video_track = track_entry.video_track();
         if (video_track.has_value()) {
-            auto cicp = CodingIndependentCodePoints {};
+            auto color_metadata = ColorMetadata {};
             if (track_entry.parsed_codec().has_value())
-                cicp = track_entry.parsed_codec()->color_information().value_or({});
-            cicp.adopt_specified_values(video_track->color_format.to_cicp());
+                color_metadata.cicp = track_entry.parsed_codec()->color_information().value_or({});
+            color_metadata.adopt_specified_values(video_track->color_format.to_color_metadata());
 
             track.set_video_data({
                 .pixel_width = video_track->pixel_width,
                 .pixel_height = video_track->pixel_height,
-                .cicp = cicp,
+                .color_metadata = color_metadata,
             });
         }
     }
@@ -362,6 +401,9 @@ public:
     void set_lacing(Lacing lacing) { m_lacing = lacing; }
     bool discardable() const { return m_discardable; }
     void set_discardable(bool discardable) { m_discardable = discardable; }
+    // The brightest light in the scene in cd/m², from HDR10+ carried alongside the block.
+    Optional<float> maximum_scene_luminance() const { return m_maximum_scene_luminance; }
+    void set_maximum_scene_luminance(Optional<float> luminance) { m_maximum_scene_luminance = luminance; }
     size_t data_position() const { return m_data_position; }
     size_t data_size() const { return m_data_size; }
     void set_data(size_t position, size_t size)
@@ -369,6 +411,13 @@ public:
         m_data_position = position;
         m_data_size = size;
     }
+    // The BlockAdditional of BlockAddID 1, which is alpha only where track_has_alpha_in_block_additions() is true.
+    struct DataExtent {
+        size_t position { 0 };
+        size_t size { 0 };
+    };
+    Optional<DataExtent> alpha_extent() const { return m_alpha_extent; }
+    void set_alpha_extent(Optional<DataExtent> extent) { m_alpha_extent = extent; }
 
 private:
     u64 m_track_number { 0 };
@@ -378,8 +427,10 @@ private:
     bool m_invisible { false };
     Lacing m_lacing { None };
     bool m_discardable { true };
+    Optional<float> m_maximum_scene_luminance;
     size_t m_data_position { 0 };
     size_t m_data_size { 0 };
+    Optional<DataExtent> m_alpha_extent;
 };
 
 class Cluster {
@@ -412,7 +463,6 @@ public:
     void set_timestamp(AK::Duration timestamp) { m_timestamp = timestamp; }
     OrderedHashMap<u64, CueTrackPosition>& track_positions() { return m_track_positions; }
     OrderedHashMap<u64, CueTrackPosition> const& track_positions() const { return m_track_positions; }
-    Optional<CueTrackPosition const&> position_for_track(u64 track_number) const { return m_track_positions.get(track_number); }
 
 private:
     AK::Duration m_timestamp = AK::Duration::min();

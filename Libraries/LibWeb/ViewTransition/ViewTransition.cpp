@@ -9,6 +9,7 @@
 #include <LibWeb/CSS/CSSKeyframesRule.h>
 #include <LibWeb/CSS/CSSStyleRule.h>
 #include <LibWeb/CSS/PropertyID.h>
+#include <LibWeb/CSS/Serialize.h>
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/CSS/TransformFunctions.h>
 #include <LibWeb/CSS/Units.h>
@@ -23,9 +24,16 @@
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/ViewTransition/ViewTransition.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
+#include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/WebIDL/Promise.h>
 
 namespace Web::ViewTransition {
+
+static bool has_more_than_one_box_fragment(Layout::BegunRead const& read, DOM::Element const& element)
+{
+    auto const* layout_node = element.layout_node(read);
+    return layout_node && Painting::has_committed_box(*layout_node) && Painting::box_fragment_count(*layout_node) > 1;
+}
 
 CSS::RustStyleValueHandle make_translation_transform(CSSPixels x, CSSPixels y)
 {
@@ -46,7 +54,7 @@ GC_DEFINE_ALLOCATOR(CapturedElement);
 GC_DEFINE_ALLOCATOR(ViewTransition);
 
 NamedViewTransitionPseudoElement::NamedViewTransitionPseudoElement(CSS::PseudoElement type, Utf16FlyString view_transition_name)
-    : m_type(type)
+    : DOM::SyntheticPseudoElementTreeNode(type)
     , m_view_transition_name(view_transition_name)
 {
 }
@@ -69,7 +77,7 @@ ViewTransition::ViewTransition(GC::Ref<DOM::Document> document, GC::Ref<WebIDL::
     , m_ready_promise(ready_promise)
     , m_update_callback_done_promise(update_callback_done_promise)
     , m_finished_promise(finished_promise)
-    , m_transition_root_pseudo_element(GC::Heap::the().allocate<DOM::SyntheticPseudoElementTreeNode>())
+    , m_transition_root_pseudo_element(GC::Heap::the().allocate<DOM::SyntheticPseudoElementTreeNode>(CSS::PseudoElement::ViewTransition))
 
 {
 }
@@ -116,7 +124,7 @@ void ViewTransition::skip_transition()
 // https://drafts.csswg.org/css-view-transitions-1/#setup-view-transition
 void ViewTransition::setup_view_transition()
 {
-    auto& realm = document().relevant_settings_object().realm();
+    auto& settings_object = document().relevant_settings_object();
     // To setup view transition for a ViewTransition transition, perform the following steps:
 
     // 1. Let document be transition’s relevant global object’s associated document.
@@ -143,14 +151,14 @@ void ViewTransition::setup_view_transition()
 
     // 5. Queue a global task on the DOM manipulation task source, given transition’s relevant global object, to
     //    perform the following steps:
-    HTML::queue_global_task(HTML::Task::Source::DOMManipulation, realm.global_object(), GC::create_function(GC::Heap::the(), [&] {
-        HTML::TemporaryExecutionContext context(realm);
+    HTML::queue_global_task(HTML::Task::Source::DOMManipulation, document.relevant_settings_object(), GC::create_function<void()>(GC::Heap::the(), GC::captures(*this, settings_object, document), [](ViewTransition& self, auto& settings_object, auto& document) {
+        HTML::TemporaryExecutionContext context(settings_object);
         // 1. If transition’s phase is "done", then abort these steps.
-        if (m_phase == Phase::Done)
+        if (self.m_phase == Phase::Done)
             return;
 
         // 2. schedule the update callback for transition.
-        schedule_the_update_callback();
+        self.schedule_the_update_callback();
 
         // 3. Flush the update callback queue.
         // AD-HOC: Spec doesn't say what document to flush it for.
@@ -234,6 +242,7 @@ ErrorOr<void> ViewTransition::capture_the_old_state()
     // 1. Let document be transition’s relevant global object’s associated document.
     auto& document = this->document();
 
+    Layout::ForcedReadScope read { document };
     document.update_layout(DOM::UpdateLayoutReason::ViewTransitionCapture);
 
     // 2. Let namedElements be transition’s named elements.
@@ -243,7 +252,7 @@ ErrorOr<void> ViewTransition::capture_the_old_state()
     auto used_transition_names = AK::OrderedHashTable<Utf16FlyString>();
 
     // 4. Let captureElements be a new list of elements.
-    auto capture_elements = AK::Vector<DOM::Element&>();
+    GC::RootVector<GC::Ref<DOM::Element>> capture_elements;
 
     // 5. If the snapshot containing block size exceeds an implementation-defined maximum, then return failure.
     auto snapshot_containing_block = document.navigable()->snapshot_containing_block();
@@ -259,12 +268,13 @@ ErrorOr<void> ViewTransition::capture_the_old_state()
     auto result = document.document_element()->for_each_in_inclusive_subtree_of_type<DOM::Element>([&](auto& element) {
         // NOTE: Step 1 is handled at the end of this function.
 
-        // 2. If element has more than one box fragment, then continue.
-        // FIXME: Implement this once we have fragments.
-
         // OPTIMIZATION: Continue early if the element is not rendered, so we don't have to ensure the computed
         //               properties are up to date.
-        if (element.not_rendered())
+        if (element.not_rendered(read))
+            return TraversalDecision::Continue;
+
+        // 2. If element has more than one box fragment, then continue.
+        if (has_more_than_one_box_fragment(read, element))
             return TraversalDecision::Continue;
 
         // 3. Let transitionName be the element’s document-scoped view transition name.
@@ -277,7 +287,7 @@ ErrorOr<void> ViewTransition::capture_the_old_state()
         // 5. If usedTransitionNames contains transitionName, then:
         if (used_transition_names.contains(transition_name.value())) {
             // 1. For each element in captureElements:
-            for (auto& element : capture_elements)
+            for (DOM::Element& element : capture_elements)
                 // 1. Set element’s captured in a view transition to false.
                 element.set_captured_in_a_view_transition(false);
 
@@ -304,7 +314,7 @@ ErrorOr<void> ViewTransition::capture_the_old_state()
         return Error::from_string_literal("Cannot include multiple elements with the same view-transition-name in a view transition.");
 
     // 8. For each element in captureElements:
-    for (auto& element : capture_elements) {
+    for (DOM::Element& element : capture_elements) {
         // 1. Let capture be a new captured element struct.
         auto capture = GC::Heap::the().allocate<CapturedElement>();
 
@@ -313,7 +323,7 @@ ErrorOr<void> ViewTransition::capture_the_old_state()
 
         // 3. Let originalRect be snapshot containing block if element is the document element, otherwise, the
         //    element's border box.
-        auto const* layout_node = element.layout_node();
+        auto const* layout_node = element.layout_node(read);
         VERIFY(element.is_document_element() || (layout_node && Painting::has_committed_box(*layout_node)));
         auto original_rect = element.is_document_element() ? snapshot_containing_block : Painting::absolute_border_box_rect(*layout_node);
 
@@ -329,32 +339,32 @@ ErrorOr<void> ViewTransition::capture_the_old_state()
         capture->old_transform = make_translation_transform(0, 0);
 
         // 7. Set capture’s old writing-mode to the computed value of writing-mode on element.
-        capture->old_writing_mode = element.layout_node()->writing_mode();
+        capture->old_writing_mode = element.layout_node(read)->writing_mode();
 
         // 8. Set capture’s old direction to the computed value of direction on element.
-        capture->old_direction = element.layout_node()->direction();
+        capture->old_direction = element.layout_node(read)->direction();
 
         // 9. Set capture’s old text-orientation to the computed value of text-orientation on element.
         // FIXME: Implement this once we have text-orientation.
 
         // 10. Set capture’s old mix-blend-mode to the computed value of mix-blend-mode on element.
-        capture->old_mix_blend_mode = element.layout_node()->mix_blend_mode();
+        capture->old_mix_blend_mode = element.layout_node(read)->mix_blend_mode();
 
         // 11. Set capture’s old backdrop-filter to the computed value of backdrop-filter on element.
-        capture->old_backdrop_filter = element.layout_node()->backdrop_filter().materialize();
+        capture->old_backdrop_filter = element.layout_node(read)->backdrop_filter().filter_list();
 
         // 12. Set capture’s old color-scheme to the computed value of color-scheme on element.
-        capture->old_color_scheme = element.layout_node()->color_scheme();
+        capture->old_color_scheme = element.layout_node(read)->color_scheme();
 
         // 13. Let transitionName be the computed value of view-transition-name for element.
-        auto transition_name = element.layout_node()->view_transition_name();
+        auto transition_name = element.layout_node(read)->view_transition_name();
 
         // 14. Set namedElements[transitionName] to capture.
         named_elements.set(transition_name.value(), capture);
     }
 
     // 9. For each element in captureElements:
-    for (auto& element : capture_elements) {
+    for (DOM::Element& element : capture_elements) {
         // 1. Set element’s captured in a view transition to false.
         element.set_captured_in_a_view_transition(false);
     }
@@ -370,6 +380,7 @@ ErrorOr<void> ViewTransition::capture_the_new_state()
     // 1. Let document be transition’s relevant global object’s associated document.
     auto& document = this->document();
 
+    Layout::ForcedReadScope read { document };
     document.update_layout(DOM::UpdateLayoutReason::ViewTransitionCapture);
 
     // 2. Let namedElements be transition’s named elements.
@@ -386,7 +397,7 @@ ErrorOr<void> ViewTransition::capture_the_new_state()
 
         // OPTIMIZATION: Continue early if the element is not rendered, so we don't have to ensure the computed
         //               properties are up to date.
-        if (element.not_rendered())
+        if (element.not_rendered(read))
             return TraversalDecision::Continue;
 
         // 2. Let transitionName be the element’s document-scoped view transition name.
@@ -397,7 +408,8 @@ ErrorOr<void> ViewTransition::capture_the_new_state()
             return TraversalDecision::Continue;
 
         // 4. If element has more than one box fragment, then continue.
-        // FIXME: Implement this once we have fragments
+        if (has_more_than_one_box_fragment(read, element))
+            return TraversalDecision::Continue;
 
         // 5. If usedTransitionNames contains transitionName, then return failure.
         if (used_transition_names.contains(transition_name.value()))
@@ -442,6 +454,9 @@ void ViewTransition::setup_transition_pseudo_elements()
 
     // 3. For each transitionName → capturedElement of transition’s named elements:
     for (auto [transition_name, captured_element] : m_named_elements) {
+        // NB: The name is an arbitrary identifier, which must be escaped where it goes into CSS text.
+        auto serialized_transition_name = CSS::serialize_an_identifier_to_utf16(transition_name);
+        auto serialized_keyframes_name = CSS::serialize_an_identifier_to_utf16(Utf16String::formatted("-ua-view-transition-group-anim-{}", transition_name));
         // 1. Let group be a new '::view-transition-group()', with its view transition name set to transitionName.
         auto group = GC::Heap::the().allocate<NamedViewTransitionPseudoElement>(CSS::PseudoElement::ViewTransitionGroup, transition_name);
 
@@ -491,7 +506,7 @@ void ViewTransition::setup_transition_pseudo_elements()
                     animation-name: -ua-view-transition-fade-in;
                 }}
             )",
-                                                              transition_name),
+                                                              serialized_transition_name),
                 stylesheet->native_rules().size()));
             captured_element->image_animation_name_rule = as<CSS::CSSStyleRule>(stylesheet->css_rules()->item(index));
         }
@@ -512,7 +527,7 @@ void ViewTransition::setup_transition_pseudo_elements()
                     animation-name: -ua-view-transition-fade-out;
                 }}
             )",
-                                                              transition_name),
+                                                              serialized_transition_name),
                 stylesheet->native_rules().size()));
             captured_element->image_animation_name_rule = as<CSS::CSSStyleRule>(stylesheet->css_rules()->item(index));
         }
@@ -547,7 +562,7 @@ void ViewTransition::setup_transition_pseudo_elements()
             //     }
             //    NOTE: The above code example contains variables to be replaced.
             unsigned index = MUST(stylesheet->insert_rule(Utf16String::formatted(R"(
-                @keyframes -ua-view-transition-group-anim-{} {{
+                @keyframes {} {{
                     from {{
                         transform: {};
                         width: {};
@@ -556,7 +571,7 @@ void ViewTransition::setup_transition_pseudo_elements()
                     }}
                 }}
             )",
-                                                              transition_name, "transform", width, height, "backdrop_filter"),
+                                                              serialized_keyframes_name, "transform", width, height, "backdrop_filter"),
                 stylesheet->native_rules().size()));
             // FIXME: all the strings above should be the identically named variables, serialized somehow.
             captured_element->group_keyframes = as<CSS::CSSKeyframesRule>(stylesheet->css_rules()->item(index));
@@ -569,10 +584,10 @@ void ViewTransition::setup_transition_pseudo_elements()
             //    NOTE: The above code example contains variables to be replaced.
             index = MUST(stylesheet->insert_rule(Utf16String::formatted(R"(
                 :root::view-transition-group({0}) {{
-                    animation-name: -ua-view-transition-group-anim-{0};
+                    animation-name: {1};
                 }}
             )",
-                                                     transition_name),
+                                                     serialized_transition_name, serialized_keyframes_name),
                 stylesheet->native_rules().size()));
             captured_element->group_animation_name_rule = as<CSS::CSSStyleRule>(stylesheet->css_rules()->item(index));
 
@@ -587,7 +602,7 @@ void ViewTransition::setup_transition_pseudo_elements()
                     isolation: isolate;
                 }}
             )",
-                                                     transition_name),
+                                                     serialized_transition_name),
                 stylesheet->native_rules().size()));
             captured_element->image_pair_isolation_rule = as<CSS::CSSStyleRule>(stylesheet->css_rules()->item(index));
 
@@ -615,7 +630,7 @@ void ViewTransition::setup_transition_pseudo_elements()
                     }}
                 }}
             )",
-                                                     transition_name),
+                                                     serialized_transition_name),
                 stylesheet->native_rules().size()));
             captured_element->image_animation_name_rule = as<CSS::CSSStyleRule>(stylesheet->css_rules()->item(index));
         }
@@ -625,7 +640,7 @@ void ViewTransition::setup_transition_pseudo_elements()
 // https://drafts.csswg.org/css-view-transitions-1/#call-the-update-callback
 void ViewTransition::call_the_update_callback()
 {
-    auto& realm = document().relevant_settings_object().realm();
+    auto& settings_object = document().relevant_settings_object();
     // To call the update callback of a ViewTransition transition:
 
     // 1. Assert: transition’s phase is "done", or before "update-callback-called".
@@ -635,7 +650,7 @@ void ViewTransition::call_the_update_callback()
     if (m_phase != Phase::Done)
         m_phase = Phase::UpdateCallbackCalled;
 
-    HTML::TemporaryExecutionContext execution_context(realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
+    HTML::TemporaryExecutionContext execution_context(settings_object, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
 
     // 3. Let callbackPromise be null.
     GC::Ptr<WebIDL::Promise> callback_promise;
@@ -649,41 +664,38 @@ void ViewTransition::call_the_update_callback()
 
     // 5. Otherwise, set callbackPromise to the result of invoking transition’s update callback.
     else {
-        callback_promise = GC::make_root(WebIDL::invoke_promise_callback(*m_update_callback, {}, {}));
+        callback_promise = WebIDL::web_webidl_invoke_promise_callback_without_arguments(*m_update_callback);
     }
 
     // 6. Let fulfillSteps be to following steps:
-    auto fulfill_steps = GC::create_function(GC::Heap::the(), [this, &realm](JS::Value) -> WebIDL::ExceptionOr<JS::Value> {
-        HTML::TemporaryExecutionContext context(realm);
+    auto fulfill_steps = GC::create_function<void()>(GC::Heap::the(), GC::captures(*this, settings_object), [](ViewTransition& self, auto& settings_object) {
+        HTML::TemporaryExecutionContext context(settings_object);
         // 1. Resolve transition’s update callback done promise with undefined.
-        WebIDL::resolve_promise(m_update_callback_done_promise);
+        WebIDL::resolve_promise(self.m_update_callback_done_promise);
 
         // 2. Activate transition.
-        activate_view_transition();
-
-        return JS::js_undefined();
+        self.activate_view_transition();
     });
 
     // 7. Let rejectSteps be the following steps given reason:
-    auto reject_steps = GC::create_function(GC::Heap::the(), [this, &realm](JS::Value reason) -> WebIDL::ExceptionOr<JS::Value> {
-        HTML::TemporaryExecutionContext context(realm);
+    // NB: The reason is the one that callbackPromise was rejected with.
+    auto reject_steps = GC::create_function<void()>(GC::Heap::the(), GC::captures(*this, settings_object, *callback_promise), [](ViewTransition& self, auto& settings_object, WebIDL::Promise& callback_promise) {
+        HTML::TemporaryExecutionContext context(settings_object);
         // 1. Reject transition’s update callback done promise with reason.
-        WebIDL::reject_promise(m_update_callback_done_promise, reason);
+        WebIDL::reject_promise_with_reason_of(self.m_update_callback_done_promise, callback_promise);
 
         // 2. If transition’s phase is "done", then return.
         // NOTE: This happens if transition was skipped before this point.
-        if (m_phase == Phase::Done)
-            return JS::js_undefined();
+        if (self.m_phase == Phase::Done)
+            return;
 
         // 3. Mark as handled transition’s ready promise.
         // NOTE: transition’s update callback done promise will provide the unhandledrejection. This
         // step avoids a duplicate.
-        WebIDL::mark_promise_as_handled(m_update_callback_done_promise);
+        WebIDL::mark_promise_as_handled(self.m_update_callback_done_promise);
 
         // 4. Skip the view transition transition with reason.
-        skip_the_view_transition(reason);
-
-        return JS::js_undefined();
+        self.skip_the_view_transition(GC::Ref { callback_promise });
     });
 
     // 8. React to callbackPromise with fulfillSteps and rejectSteps.
@@ -706,18 +718,18 @@ void ViewTransition::schedule_the_update_callback()
 
     // 2. Queue a global task on the DOM manipulation task source, given transition’s relevant global object, to flush
     //    the update callback queue.
-    HTML::queue_global_task(HTML::Task::Source::DOMManipulation, document().relevant_settings_object().realm().global_object(), GC::create_function(GC::Heap::the(), [&] {
+    HTML::queue_global_task(HTML::Task::Source::DOMManipulation, document().relevant_settings_object(), GC::create_function(GC::Heap::the(), GC::captures(*this), [](ViewTransition& self) {
         // AD-HOC: Spec doesn't say what document to flush it for.
         //         Lets just use the one we use elsewhere.
         //         (see https://github.com/w3c/csswg-drafts/issues/11986 )
-        document().flush_the_update_callback_queue();
+        self.document().flush_the_update_callback_queue();
     }));
 }
 
 // https://drafts.csswg.org/css-view-transitions-1/#skip-the-view-transition
-void ViewTransition::skip_the_view_transition(JS::Value reason)
+void ViewTransition::skip_the_view_transition(SkipReason reason)
 {
-    auto& realm = document().relevant_settings_object().realm();
+    auto& settings_object = document().relevant_settings_object();
     // To skip the view transition for ViewTransition transition with reason reason:
 
     // 1. Let document be transition’s relevant global object’s associated document.
@@ -742,23 +754,20 @@ void ViewTransition::skip_the_view_transition(JS::Value reason)
     m_phase = Phase::Done;
 
     // 7. Reject transition’s ready promise with reason.
-    HTML::TemporaryExecutionContext context(realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-    WebIDL::reject_promise(m_ready_promise, reason);
+    HTML::TemporaryExecutionContext context(settings_object, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
+    reason.visit(
+        [&](GC::Ref<WebIDL::DOMException> exception) { WebIDL::reject_promise(m_ready_promise, exception); },
+        [&](GC::Ref<WebIDL::Promise> rejected_promise) { WebIDL::reject_promise_with_reason_of(m_ready_promise, rejected_promise); });
 
     // 8. Resolve transition’s finished promise with the result of reacting to transition’s update callback done promise:
     //    - If the promise was fulfilled, then return undefined.
-    WebIDL::resolve_promise(m_finished_promise, WebIDL::react_to_promise(m_update_callback_done_promise, GC::create_function(GC::Heap::the(), [](JS::Value) -> WebIDL::ExceptionOr<JS::Value> { return JS::js_undefined(); }), nullptr)->promise());
-}
-
-void ViewTransition::skip_the_view_transition(GC::Ref<WebIDL::DOMException> reason)
-{
-    skip_the_view_transition(throw_completion(document().relevant_settings_object().realm(), reason).value());
+    WebIDL::resolve_promise(m_finished_promise, *WebIDL::upon_fulfillment(m_update_callback_done_promise, nullptr));
 }
 
 // https://drafts.csswg.org/css-view-transitions-1/#handle-transition-frame
 void ViewTransition::handle_transition_frame()
 {
-    auto& realm = document().relevant_settings_object().realm();
+    auto& settings_object = document().relevant_settings_object();
     // To handle transition frame given a ViewTransition transition
 
     // 1. Let document be transition’s relevant global object’s associated document.
@@ -794,7 +803,7 @@ void ViewTransition::handle_transition_frame()
         // 3. Resolve transition’s finished promise.
         // FIXME: Without this TemporaryExecutionContext, this would fail an assert later on about missing one.
         //        Figure out why and where this actually needs to be handled.
-        HTML::TemporaryExecutionContext context(realm);
+        HTML::TemporaryExecutionContext context(settings_object);
         WebIDL::resolve_promise(m_finished_promise);
 
         // 4. Return.
@@ -824,10 +833,15 @@ void ViewTransition::handle_transition_frame()
 // https://drafts.csswg.org/css-view-transitions-1/#update-pseudo-element-styles
 ErrorOr<void> ViewTransition::update_pseudo_element_styles()
 {
+    Layout::ForcedReadScope read { *m_document };
+    // NB: Ensure layout is up to date before reading the new elements' boxes.
+    m_document->update_layout(DOM::UpdateLayoutReason::ViewTransitionPseudoElementStyles);
     // To update pseudo-element styles for a ViewTransition transition:
 
     // 1. For each transitionName → capturedElement of transition’s named elements:
     for (auto [transition_name, captured_element] : m_named_elements) {
+        // NB: The name is an arbitrary identifier, which must be escaped where it goes into CSS text.
+        auto serialized_transition_name = CSS::serialize_an_identifier_to_utf16(transition_name);
         // 1. Let width, height, transform, writingMode, direction, textOrientation, mixBlendMode, backdropFilter and
         //    colorScheme be null.
         Optional<CSSPixels> width = {};
@@ -837,7 +851,7 @@ ErrorOr<void> ViewTransition::update_pseudo_element_styles()
         Optional<CSS::Direction> direction = {};
         // FIXME: Implement this once we have text-orientation.
         Optional<CSS::MixBlendMode> mix_blend_mode = {};
-        Optional<CSS::Filter> backdrop_filter = {};
+        CSS::RustStyleValueHandle backdrop_filter;
         Optional<CSS::PreferredColorScheme> color_scheme = {};
 
         // 2. If capturedElement’s new element is null, then:
@@ -874,27 +888,29 @@ ErrorOr<void> ViewTransition::update_pseudo_element_styles()
         else {
             // 1. Return failure if any of the following conditions is true:
 
+            //    - capturedElement’s new element is not rendered.
+            // NB: This is checked first, as ancestors of an element that is not rendered may have no computed style.
+            if (captured_element->new_element->not_rendered(read))
+                return Error::from_string_literal("capturedElement’s new element is not rendered.");
+
             //    - capturedElement’s new element has a flat tree ancestor that skips its contents.
             for (auto ancestor = captured_element->new_element->flat_tree_parent_element(); ancestor; ancestor = ancestor->flat_tree_parent_element()) {
                 if (ancestor->skips_its_contents())
                     return Error::from_string_literal("capturedElement’s new element has a flat tree ancestor that skips its contents.");
             }
 
-            //    - capturedElement’s new element is not rendered.
-            if (captured_element->new_element->not_rendered())
-                return Error::from_string_literal("capturedElement’s new element is not rendered.");
-
             //    - capturedElement has more than one box fragment.
-            // FIXME: Implement this once we have fragments.
             // FIXME: capturedElement would not have box fragments. Update this once the spec issue for that has been resolved:
             //        https://github.com/w3c/csswg-drafts/issues/11991
+            if (has_more_than_one_box_fragment(read, *captured_element->new_element))
+                return Error::from_string_literal("capturedElement has more than one box fragment.");
 
             // NOTE: Other rendering constraints are enforced via capturedElement’s new element being
             //       captured in a view transition.
 
             // 2. Let newRect be the snapshot containing block if capturedElement’s new element is the
             //    document element, otherwise, capturedElement’s border box.
-            auto const* layout_node = captured_element->new_element->layout_node();
+            auto const* layout_node = captured_element->new_element->layout_node(read);
             VERIFY(captured_element->new_element->is_document_element() || (layout_node && Painting::has_committed_box(*layout_node)));
             auto new_rect = captured_element->new_element->is_document_element() ? captured_element->new_element->navigable()->snapshot_containing_block() : Painting::absolute_border_box_rect(*layout_node);
 
@@ -910,10 +926,10 @@ ErrorOr<void> ViewTransition::update_pseudo_element_styles()
             transform = make_translation_transform(offset.x(), offset.y());
 
             // 6. Set writingMode to the computed value of writing-mode on capturedElement’s new element.
-            writing_mode = captured_element->new_element->layout_node()->writing_mode();
+            writing_mode = captured_element->new_element->layout_node(read)->writing_mode();
 
             // 7. Set direction to the computed value of direction on capturedElement’s new element.
-            direction = captured_element->new_element->layout_node()->direction();
+            direction = captured_element->new_element->layout_node(read)->direction();
 
             // 8. Set textOrientation to the computed value of text-orientation on capturedElement’s new
             //    element.
@@ -921,13 +937,13 @@ ErrorOr<void> ViewTransition::update_pseudo_element_styles()
 
             // 9. Set mixBlendMode to the computed value of mix-blend-mode on capturedElement’s new
             //    element.
-            mix_blend_mode = captured_element->new_element->layout_node()->mix_blend_mode();
+            mix_blend_mode = captured_element->new_element->layout_node(read)->mix_blend_mode();
 
             // 10. Set backdropFilter to the computed value of backdrop-filter on capturedElement’s new element.
-            backdrop_filter = captured_element->new_element->layout_node()->backdrop_filter().materialize();
+            backdrop_filter = captured_element->new_element->layout_node(read)->backdrop_filter().filter_list();
 
             // 11. Set colorScheme to the computed value of color-scheme on capturedElement’s new element.
-            color_scheme = captured_element->new_element->layout_node()->color_scheme();
+            color_scheme = captured_element->new_element->layout_node(read)->color_scheme();
         }
 
         // 4. If capturedElement’s group styles rule is null, then set capturedElement’s group styles rule to a new
@@ -960,7 +976,7 @@ ErrorOr<void> ViewTransition::update_pseudo_element_styles()
                     color-scheme: {};
                 }}
             )",
-                                                              transition_name, width, height, "transform", "writing_mode", "direction", "text_orientation", "mix_blend_mode", "backdrop_filter", "color_scheme"),
+                                                              serialized_transition_name, width, height, "transform", "writing_mode", "direction", "text_orientation", "mix_blend_mode", "backdrop_filter", "color_scheme"),
                 stylesheet->native_rules().size()));
             // FIXME: all the strings above should be the identically named variables, serialized somehow.
             captured_element->group_styles_rule = as<CSS::CSSStyleRule>(stylesheet->css_rules()->item(index));
@@ -979,7 +995,7 @@ ErrorOr<void> ViewTransition::update_pseudo_element_styles()
         // }
         // NOTE: The above code example contains variables to be replaced.
         else {
-            captured_element->group_styles_rule->set_selector_text(Utf16String::formatted(":root::view-transition-group({0})", transition_name));
+            captured_element->group_styles_rule->set_selector_text(Utf16String::formatted(":root::view-transition-group({0})", serialized_transition_name));
         }
 
         // 5. If capturedElement’s new element is not null, then:
@@ -987,7 +1003,7 @@ ErrorOr<void> ViewTransition::update_pseudo_element_styles()
             // 1. Let new be the ::view-transition-new() with the view transition name transitionName.
             ReplacedNamedViewTransitionPseudoElement* new_;
             m_transition_root_pseudo_element->for_each_in_inclusive_subtree_of_type<ReplacedNamedViewTransitionPseudoElement>([&](auto& element) {
-                if (element.m_type == CSS::PseudoElement::ViewTransitionNew && element.m_view_transition_name == transition_name) {
+                if (element.type() == CSS::PseudoElement::ViewTransitionNew && element.m_view_transition_name == transition_name) {
                     new_ = &element;
                     return TraversalDecision::Break;
                 }
@@ -1030,7 +1046,7 @@ void ViewTransition::clear_view_transition()
                 auto rules = stylesheet->css_rules();
                 for (u32 i = 0; i < rules->length(); i++) {
                     if (GC::Ptr { rules->item(i) } == style) {
-                        MUST(stylesheet->delete_rule(i));
+                        stylesheet->remove_rule(i);
                         break;
                     }
                 }

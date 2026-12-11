@@ -29,7 +29,6 @@
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
 #include <LibIPC/Transport.h>
-#include <LibJS/Runtime/Value.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/CSS.h>
 #include <LibWeb/Bindings/PlatformObject.h>
@@ -48,8 +47,8 @@
 #include <LibWeb/HTML/AnimationFrameCallbackDriver.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/BrowsingContext.h>
-#include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
+#include <LibWeb/HTML/HTMLCanvasElement.h>
 #include <LibWeb/HTML/HTMLDataListElement.h>
 #include <LibWeb/HTML/HTMLFrameElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
@@ -63,6 +62,7 @@
 #include <LibWeb/HTML/NavigationObserver.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/HTML/XMLSerializer.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
@@ -81,11 +81,13 @@
 #include <LibWeb/WebDriver/Screenshot.h>
 #include <LibWeb/WebDriver/UserPrompt.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
+#include <LibWebCommon/WebDriver/Screenshot.h>
 #include <WebContent/PageClient.h>
 #include <WebContent/WebDriverConnection.h>
 
 namespace WebContent {
 
+// NB: This is used in the callbacks of commands, which take the connection they run for as `connection`.
 #define WEBDRIVER_TRY(expression)                                                                    \
     ({                                                                                               \
         /* Ignore -Wshadow to allow nesting the macro. */                                            \
@@ -94,7 +96,7 @@ namespace WebContent {
         static_assert(!::AK::Detail::IsLvalueReference<decltype(_temporary_result.release_value())>, \
             "Do not return a reference from a fallible expression");                                 \
         if (_temporary_result.is_error()) [[unlikely]] {                                             \
-            driver_execution_complete({ _temporary_result.release_error() });                        \
+            connection->driver_execution_complete({ _temporary_result.release_error() });            \
             return;                                                                                  \
         }                                                                                            \
         _temporary_result.release_value();                                                           \
@@ -198,8 +200,12 @@ static Optional<Web::DOM::Element&> container_for_element(Web::DOM::Element& ele
     }
 }
 
-template<typename T>
-static bool fire_an_event(Utf16FlyString const& name, Optional<Web::DOM::Element&> target)
+enum class EventInterface : u8 {
+    Event,
+    MouseEvent,
+};
+
+static bool fire_an_event(EventInterface interface, Utf16FlyString const& name, Optional<Web::DOM::Element&> target)
 {
     // FIXME: This is supposed to call the https://dom.spec.whatwg.org/#concept-event-fire DOM algorithm,
     //        but that doesn't seem to be implemented elsewhere. So, we'll ad-hack it for now. :^)
@@ -207,12 +213,9 @@ static bool fire_an_event(Utf16FlyString const& name, Optional<Web::DOM::Element
     if (!target.has_value())
         return false;
 
-    GC::Ref<T> event = [&] {
-        if constexpr (IsSame<T, Web::UIEvents::MouseEvent>)
-            return T::create(name, {}, 0, 0, 0, 0, Web::HighResolutionTime::unsafe_shared_current_time());
-        else
-            return T::create(Web::HTML::relevant_global_object(*target), name);
-    }();
+    auto event = interface == EventInterface::MouseEvent
+        ? Web::UIEvents::create_mouse_event(name, {}, 0, 0, 0, 0, Web::HighResolutionTime::unsafe_shared_current_time())
+        : Web::DOM::Event::create(Web::HTML::relevant_settings_object(*target), name);
     return target->dispatch_event(event);
 }
 
@@ -227,9 +230,11 @@ NonnullRefPtr<WebDriverConnection> WebDriverConnection::create(PageClient& page_
 WebDriverConnection::WebDriverConnection(PageClient& page_client)
     : m_page_client(page_client)
 {
-    page_client.page().set_window_rect_observer(GC::create_function(GC::Heap::the(), [this](Web::DevicePixelRect rect, u64 request_id) {
-        if (m_pending_window_rect_requests.remove(request_id) && m_pending_window_rect_requests.is_empty())
-            driver_execution_complete(serialize_rect(rect.to_type<int>()));
+    page_client.page().set_window_rect_observer(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr()), [](auto& connection, Web::DevicePixelRect rect, u64 request_id) {
+        if (!connection)
+            return;
+        if (connection->m_pending_window_rect_requests.remove(request_id) && connection->m_pending_window_rect_requests.is_empty())
+            connection->driver_execution_complete(serialize_rect(rect.to_type<int>()));
     }));
     page_client.page().set_is_webdriver_active(true);
 }
@@ -245,7 +250,7 @@ void WebDriverConnection::driver_execution_complete(Web::WebDriver::Response res
     m_page_client->webdriver_command_complete(command_id, move(response));
 }
 
-void WebDriverConnection::run_command(u64 command_id, Optional<Web::HTML::CrossProcessId> navigable_id, String const& name, JsonValue payload, Vector<String> arguments)
+void WebDriverConnection::run_command(u64 command_id, Optional<Web::HTML::CrossProcessId> navigable_id, String const& name, JsonValue payload, Vector<String> arguments, Optional<Compositing::ScreenshotRequestId> screenshot_request_id)
 {
     VERIFY(!m_current_command_id.has_value());
     m_current_command_id = command_id;
@@ -389,9 +394,9 @@ void WebDriverConnection::run_command(u64 command_id, Optional<Web::HTML::CrossP
         if (name == "send_alert_text"sv)
             return synchronous(send_alert_text(move(payload)));
         if (name == "take_screenshot"sv)
-            return asynchronous(take_screenshot());
+            return asynchronous(take_screenshot(screenshot_request_id));
         if (name == "take_element_screenshot"sv)
-            return asynchronous(take_element_screenshot(argument(0)));
+            return asynchronous(take_element_screenshot(argument(0), screenshot_request_id));
         if (name == "print_page"sv)
             return synchronous(print_page(move(payload)));
         if (name == "ensure_top_level_browsing_context_is_open"sv)
@@ -415,7 +420,7 @@ void WebDriverConnection::set_session_config(Web::WebDriver::PageLoadStrategy pa
         MUST(Web::WebDriver::json_deserialize_as_a_timeouts_configuration_into(timeouts, m_timeouts_configuration));
 }
 
-void WebDriverConnection::visit_edges(JS::Cell::Visitor& visitor)
+void WebDriverConnection::visit_edges(GC::Cell::Visitor& visitor)
 {
     visitor.visit(m_page_client);
     visitor.visit(m_current_browsing_context);
@@ -424,6 +429,7 @@ void WebDriverConnection::visit_edges(JS::Cell::Visitor& visitor)
     visitor.visit(m_document_observer);
     visitor.visit(m_navigation_observer);
     visitor.visit(m_navigation_timer);
+    visitor.visit(m_script_timer);
 }
 
 // 10.2 Get Current URL, https://w3c.github.io/webdriver/#get-current-url
@@ -433,13 +439,15 @@ Web::WebDriver::Response WebDriverConnection::get_current_url()
     TRY(ensure_current_top_level_browsing_context_is_open());
 
     // 2. Handle any user prompts and return its value if it is an error.
-    handle_any_user_prompts([this]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr()), [](auto& connection) {
+        if (!connection)
+            return;
         // 3. Let url be the serialization of the current top-level browsing context’s active document’s document URL.
-        auto url = current_top_level_browsing_context()->active_document()->url();
+        auto url = connection->current_top_level_browsing_context()->active_document()->url();
 
         // 4. Return success with data url.
-        driver_execution_complete({ url.to_string() });
-    });
+        connection->driver_execution_complete({ url.to_string() });
+    }));
 
     return JsonValue {};
 }
@@ -458,13 +466,15 @@ Web::WebDriver::Response WebDriverConnection::get_title()
     TRY(ensure_current_top_level_browsing_context_is_open());
 
     // 2. Handle any user prompts and return its value if it is an error.
-    handle_any_user_prompts([this]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr()), [](auto& connection) {
+        if (!connection)
+            return;
         // 3. Let title be the initial value of the title IDL attribute of the current top-level browsing context's active document.
-        auto title = current_top_level_browsing_context()->active_document()->title().to_utf8();
+        auto title = connection->current_top_level_browsing_context()->active_document()->title().to_utf8();
 
         // 4. Return success with data title.
-        driver_execution_complete({ move(title) });
-    });
+        connection->driver_execution_complete({ move(title) });
+    }));
 
     return JsonValue {};
 }
@@ -476,22 +486,26 @@ Web::WebDriver::Response WebDriverConnection::close_window()
     TRY(ensure_current_top_level_browsing_context_is_open());
 
     // 2. Handle any user prompts and return its value if it is an error.
-    handle_any_user_prompts([this]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr()), [](auto& connection) {
+        if (!connection)
+            return;
         // 3. Close the current top-level browsing context.
         // FIXME: Spec issue: Closing browsing contexts is no longer a spec concept, we must instead close the top-level
         //        traversable. We must also do so asynchronously, as the implementation will spin the event loop in some
         //        steps. If a user dialog is open in another window within this agent, the event loop will be paused, and
         //        those spins will hang. So we must return control to the client, who can deal with the dialog.
-        Web::HTML::queue_a_task(Web::HTML::Task::Source::Unspecified, nullptr, nullptr, GC::create_function(current_top_level_browsing_context()->heap(), [this]() {
+        Web::HTML::queue_a_task(Web::HTML::Task::Source::Unspecified, nullptr, nullptr, GC::create_function(connection->current_top_level_browsing_context()->heap(), GC::captures(connection), [](auto& connection) {
+            if (!connection)
+                return;
             // The page can close this window on its own before this task runs, and a closed
             // context has no document or navigable left to reach its traversable through.
-            if (ensure_current_top_level_browsing_context_is_open().is_error())
+            if (connection->ensure_current_top_level_browsing_context_is_open().is_error())
                 return;
-            as<Web::HTML::LocalTraversableNavigable>(*m_page_client->page().top_level_traversable()).close_top_level_traversable(Web::HTML::LocalTraversableNavigable::PromptToUnload::No);
+            as<Web::HTML::LocalTraversableNavigable>(*connection->m_page_client->page().top_level_traversable()).close_top_level_traversable(Web::HTML::LocalTraversableNavigable::PromptToUnload::No);
         }));
 
-        driver_execution_complete(JsonValue {});
-    });
+        connection->driver_execution_complete(JsonValue {});
+    }));
 
     return JsonValue {};
 }
@@ -505,17 +519,19 @@ Web::WebDriver::Response WebDriverConnection::new_window(JsonValue payload)
     TRY(ensure_current_top_level_browsing_context_is_open());
 
     // 3. Handle any user prompts and return its value if it is an error.
-    handle_any_user_prompts([this, payload = move(payload)]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), move(payload)), [](auto& connection, auto& payload) {
+        if (!connection)
+            return;
         // 4. Let type hint be the result of getting the property "type" from the parameters argument.
         if (!payload.is_object()) {
-            driver_execution_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::InvalidArgument, "Payload is not a JSON object"sv));
+            connection->driver_execution_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::InvalidArgument, "Payload is not a JSON object"sv));
             return;
         }
 
         // FIXME: Actually use this value to decide between an OS window or tab.
         auto type_hint = payload.as_object().get("type"sv);
         if (type_hint.has_value() && !type_hint->is_null() && !type_hint->is_string()) {
-            driver_execution_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::InvalidArgument, "Payload property `type` is not null or a string"sv));
+            connection->driver_execution_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::InvalidArgument, "Payload property `type` is not null or a string"sv));
             return;
         }
 
@@ -527,7 +543,7 @@ Web::WebDriver::Response WebDriverConnection::new_window(JsonValue payload)
         //    is "window", and the implementation supports multiple browsing contexts in separate OS windows, the
         //    created browsing context should be in a new OS window. In all other cases the details of how the browsing
         //    context is presented to the user are implementation defined.
-        auto* active_window = current_browsing_context().active_window();
+        auto* active_window = connection->current_browsing_context().active_window();
         VERIFY(active_window);
 
         Web::HTML::TemporaryExecutionContext execution_context { active_window->document()->relevant_settings_object() };
@@ -545,8 +561,8 @@ Web::WebDriver::Response WebDriverConnection::new_window(JsonValue payload)
         result.set("type"sv, JsonValue { type });
 
         // 9. Return success with data result.
-        driver_execution_complete({ move(result) });
-    });
+        connection->driver_execution_complete({ move(result) });
+    }));
 
     return JsonValue {};
 }
@@ -572,12 +588,14 @@ Web::WebDriver::Response WebDriverConnection::switch_to_frame(JsonValue payload)
         TRY(ensure_current_top_level_browsing_context_is_open());
 
         // 2. Try to handle any user prompts with session.
-        handle_any_user_prompts([this]() {
+        handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr()), [](auto& connection) {
+            if (!connection)
+                return;
             // 3. Set the current browsing context with session and session's current top-level browsing context.
-            set_current_browsing_context(m_page_client->page().top_level_traversable());
+            connection->set_current_browsing_context(connection->m_page_client->page().top_level_traversable());
 
-            driver_execution_complete(JsonValue {});
-        });
+            connection->driver_execution_complete(JsonValue {});
+        }));
     }
 
     // -> id is a Number object
@@ -592,33 +610,38 @@ Web::WebDriver::Response WebDriverConnection::switch_to_frame(JsonValue payload)
         TRY(ensure_current_browsing_context_is_open());
 
         // 3. Try to handle any user prompts with session.
-        handle_any_user_prompts([this, id = *id_value]() {
-            Web::HTML::TemporaryExecutionContext execution_context { current_browsing_context().active_document()->relevant_settings_object() };
+        handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), *id_value), [](auto& connection, auto& id) {
+            if (!connection)
+                return;
+            Web::HTML::TemporaryExecutionContext execution_context { connection->current_browsing_context().active_document()->relevant_settings_object() };
 
             // 4. Let window be the associated window of session's current browsing context's active document.
-            auto window = current_browsing_context().active_document()->window()->window();
+            auto window = connection->current_browsing_context().active_document()->window();
 
             // 5. If id is not a supported property index of window, return error with error code no such frame.
-            auto property = window->get(id);
-
-            if (property.is_error() || !property.value().is_object() || !is<Web::HTML::WindowProxy>(property.value().as_object())) {
-                driver_execution_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchFrame, MUST(String::formatted("Frame ID {} not found", id))));
+            // NB: The supported property indices of a WindowProxy are those of the document-tree child navigables of
+            //     its Window's associated Document, whose [[GetOwnProperty]] gives their active WindowProxy.
+            auto children = window->associated_document().document_tree_child_navigables();
+            GC::Ptr<Web::HTML::WindowProxy> child_window;
+            if (id < children.size())
+                child_window = children[id]->active_window_proxy();
+            if (!child_window) {
+                connection->driver_execution_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchFrame, MUST(String::formatted("Frame ID {} not found", id))));
                 return;
             }
 
             // 6. Let child window be the WindowProxy object obtained by calling window.[[GetOwnProperty]] (id).
-            auto const& child_window = static_cast<Web::HTML::WindowProxy const&>(property.value().as_object());
 
             // 7. Set the current browsing context with session and child window's browsing context.
-            auto child_navigable = child_window.navigable();
+            auto child_navigable = child_window->navigable();
             if (!child_navigable) {
-                driver_execution_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchFrame, MUST(String::formatted("Frame ID {} not found", id))));
+                connection->driver_execution_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchFrame, MUST(String::formatted("Frame ID {} not found", id))));
                 return;
             }
-            set_current_browsing_context(*child_navigable);
+            connection->set_current_browsing_context(*child_navigable);
 
-            driver_execution_complete(JsonValue {});
-        });
+            connection->driver_execution_complete(JsonValue {});
+        }));
     }
 
     // -> id represents a web element
@@ -629,13 +652,15 @@ Web::WebDriver::Response WebDriverConnection::switch_to_frame(JsonValue payload)
         TRY(ensure_current_browsing_context_is_open());
 
         // 2. Try to handle any user prompts with session.
-        handle_any_user_prompts([this, element_id = move(element_id)]() {
+        handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), move(element_id)), [](auto& connection, auto& element_id) {
+            if (!connection)
+                return;
             // 3. Let element be the result of trying to get a known element with session and id.
-            auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(current_browsing_context(), element_id));
+            auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(connection->current_browsing_context(), element_id));
 
             // 4. If element is not a frame or iframe element, return error with error code no such frame.
             if (!is<Web::HTML::HTMLFrameElement>(*element) && !is<Web::HTML::HTMLIFrameElement>(*element)) {
-                driver_execution_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchFrame, "element is not a frame"sv));
+                connection->driver_execution_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchFrame, "element is not a frame"sv));
                 return;
             }
 
@@ -643,13 +668,13 @@ Web::WebDriver::Response WebDriverConnection::switch_to_frame(JsonValue payload)
             auto& navigable_container = static_cast<Web::HTML::NavigableContainer&>(*element);
             auto content_navigable = navigable_container.content_navigable();
             if (!content_navigable) {
-                driver_execution_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchFrame, "element has no content navigable"sv));
+                connection->driver_execution_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchFrame, "element has no content navigable"sv));
                 return;
             }
-            set_current_browsing_context(*content_navigable);
+            connection->set_current_browsing_context(*content_navigable);
 
-            driver_execution_complete(JsonValue {});
-        });
+            connection->driver_execution_complete(JsonValue {});
+        }));
     }
 
     // FIXME: 4. Update any implementation-specific state that would result from the user selecting session's current browsing context for interaction, without altering OS-level focus.
@@ -665,11 +690,13 @@ Web::WebDriver::Response WebDriverConnection::get_window_rect()
     TRY(ensure_current_top_level_browsing_context_is_open());
 
     // 2. Handle any user prompts and return its value if it is an error.
-    handle_any_user_prompts([this]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr()), [](auto& connection) {
+        if (!connection)
+            return;
         // 3. Return success with data set to the WindowRect object for the current top-level browsing context.
-        auto serialized_rect = serialize_rect(compute_window_rect(current_top_level_browsing_context()->page()));
-        driver_execution_complete(move(serialized_rect));
-    });
+        auto serialized_rect = serialize_rect(compute_window_rect(connection->current_top_level_browsing_context()->page()));
+        connection->driver_execution_complete(move(serialized_rect));
+    }));
 
     return JsonValue {};
 }
@@ -723,33 +750,37 @@ Web::WebDriver::Response WebDriverConnection::set_window_rect(JsonValue payload)
     TRY(ensure_current_top_level_browsing_context_is_open());
 
     // 9. Handle any user prompts and return its value if it is an error.
-    handle_any_user_prompts([this, x, y, width, height]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), x, y, width, height), [](auto& connection, auto& x, auto& y, auto& width, auto& height) {
+        if (!connection)
+            return;
         // 10. Fully exit fullscreen.
-        current_top_level_browsing_context()->active_document()->fully_exit_fullscreen();
+        connection->current_top_level_browsing_context()->active_document()->fully_exit_fullscreen();
 
         // 11. Restore the window.
-        restore_the_window(GC::create_function(current_top_level_browsing_context()->heap(), [this, x, y, width, height]() {
-            auto& page = current_top_level_browsing_context()->page();
+        connection->restore_the_window(GC::create_function(connection->current_top_level_browsing_context()->heap(), GC::captures(connection, x, y, width, height), [](auto& connection, auto& x, auto& y, auto& width, auto& height) {
+            if (!connection)
+                return;
+            auto& page = connection->current_top_level_browsing_context()->page();
 
             // 11. If width and height are not null:
             if (width.has_value() && height.has_value()) {
                 // a. Set the width, in CSS pixels, of the operating system window containing the current top-level browsing context, including any browser chrome and externally drawn window decorations to a value that is as close as possible to width.
                 // b. Set the height, in CSS pixels, of the operating system window containing the current top-level browsing context, including any browser chrome and externally drawn window decorations to a value that is as close as possible to height.
-                auto request_id = register_window_rect_request();
+                auto request_id = connection->register_window_rect_request();
                 page.client().page_did_request_resize_window({ *width, *height }, request_id);
             }
 
             // 12. If x and y are not null:
             if (x.has_value() && y.has_value()) {
                 // a. Run the implementation-specific steps to set the position of the operating system level window containing the current top-level browsing context to the position given by the x and y coordinates.
-                auto request_id = register_window_rect_request();
+                auto request_id = connection->register_window_rect_request();
                 page.client().page_did_request_reposition_window({ *x, *y }, request_id);
             }
 
-            if (m_pending_window_rect_requests.is_empty())
-                driver_execution_complete(serialize_rect(compute_window_rect(page)));
+            if (connection->m_pending_window_rect_requests.is_empty())
+                connection->driver_execution_complete(serialize_rect(compute_window_rect(page)));
         }));
-    });
+    }));
 
     // 14. Return success with data set to the WindowRect object for the current top-level browsing context.
     return JsonValue {};
@@ -764,16 +795,20 @@ Web::WebDriver::Response WebDriverConnection::maximize_window()
     TRY(ensure_current_top_level_browsing_context_is_open());
 
     // 3. Handle any user prompts and return its value if it is an error.
-    handle_any_user_prompts([this]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr()), [](auto& connection) {
+        if (!connection)
+            return;
         // 4. Fully exit fullscreen.
-        current_top_level_browsing_context()->active_document()->fully_exit_fullscreen();
+        connection->current_top_level_browsing_context()->active_document()->fully_exit_fullscreen();
 
         // 5. Restore the window.
-        restore_the_window(GC::create_function(current_top_level_browsing_context()->heap(), [this]() {
+        connection->restore_the_window(GC::create_function(connection->current_top_level_browsing_context()->heap(), GC::captures(connection), [](auto& connection) {
+            if (!connection)
+                return;
             // 6. Maximize the window of the current top-level browsing context.
-            maximize_the_window();
+            connection->maximize_the_window();
         }));
-    });
+    }));
 
     // 7. Return success with data set to the WindowRect object for the current top-level browsing context.
     return JsonValue {};
@@ -788,16 +823,20 @@ Web::WebDriver::Response WebDriverConnection::minimize_window()
     TRY(ensure_current_top_level_browsing_context_is_open());
 
     // 3. Handle any user prompts and return its value if it is an error.
-    handle_any_user_prompts([this]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr()), [](auto& connection) {
+        if (!connection)
+            return;
         // 4. Fully exit fullscreen.
-        current_top_level_browsing_context()->active_document()->fully_exit_fullscreen();
+        connection->current_top_level_browsing_context()->active_document()->fully_exit_fullscreen();
 
         // 5. Iconify the window.
-        iconify_the_window(GC::create_function(current_top_level_browsing_context()->heap(), [this]() {
-            auto& page = current_top_level_browsing_context()->page();
-            driver_execution_complete(serialize_rect(compute_window_rect(page)));
+        connection->iconify_the_window(GC::create_function(connection->current_top_level_browsing_context()->heap(), GC::captures(connection), [](auto& connection) {
+            if (!connection)
+                return;
+            auto& page = connection->current_top_level_browsing_context()->page();
+            connection->driver_execution_complete(serialize_rect(compute_window_rect(page)));
         }));
-    });
+    }));
 
     // 6. Return success with data set to the WindowRect object for the current top-level browsing context.
     return JsonValue {};
@@ -812,10 +851,14 @@ Web::WebDriver::Response WebDriverConnection::fullscreen_window()
     TRY(ensure_current_top_level_browsing_context_is_open());
 
     // 3. Handle any user prompts and return its value if it is an error.
-    handle_any_user_prompts([this]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr()), [](auto& connection) {
+        if (!connection)
+            return;
         // 4. Restore the window.
-        restore_the_window(GC::create_function(current_top_level_browsing_context()->heap(), [this]() {
-            auto* document = current_top_level_browsing_context()->active_document();
+        connection->restore_the_window(GC::create_function(connection->current_top_level_browsing_context()->heap(), GC::captures(connection), [](auto& connection) {
+            if (!connection)
+                return;
+            auto* document = connection->current_top_level_browsing_context()->active_document();
 
             Web::HTML::TemporaryExecutionContext execution_context { document->relevant_settings_object(), Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
@@ -823,23 +866,17 @@ Web::WebDriver::Response WebDriverConnection::fullscreen_window()
             //    document element.
             // FIXME: Spec issue: invoking "fullscreen an element" would not actually fullscreen the document.
             //        https://github.com/w3c/webdriver/issues/1888
-            auto& realm = document->relevant_settings_object().realm();
-            auto promise = Web::WebIDL::create_promise(realm);
+            auto promise = Web::WebIDL::create_promise_for(document->relevant_settings_object());
             document->document_element()->request_fullscreen(promise, Web::DOM::Element::FullscreenRequester::WebDriver);
 
-            Web::WebIDL::upon_fulfillment(promise, GC::create_function(GC::Heap::the(), [this, document](JS::Value) -> Web::WebIDL::ExceptionOr<JS::Value> {
-                driver_execution_complete(serialize_rect(compute_window_rect(document->page())));
-
-                return JS::js_undefined();
-            }));
-
-            Web::WebIDL::upon_rejection(promise, GC::create_function(GC::Heap::the(), [this, document](JS::Value) -> Web::WebIDL::ExceptionOr<JS::Value> {
-                driver_execution_complete(serialize_rect(compute_window_rect(document->page())));
-
-                return JS::js_undefined();
-            }));
+            auto on_settled = GC::create_function(GC::Heap::the(), GC::captures(connection, document), [](auto& connection, auto& document) {
+                if (!connection)
+                    return;
+                connection->driver_execution_complete(serialize_rect(compute_window_rect(document->page())));
+            });
+            Web::WebIDL::react_to_promise(promise, on_settled, on_settled);
         }));
-    });
+    }));
 
     // 6. Return success with data set to the WindowRect object for the current top-level browsing context.
     return JsonValue {};
@@ -897,10 +934,14 @@ Web::WebDriver::Response WebDriverConnection::find_element(JsonValue payload)
     TRY(ensure_current_browsing_context_is_open());
 
     // 6. Try to handle any user prompts with session.
-    handle_any_user_prompts([this, location_strategy, selector = move(selector)]() mutable {
-        auto get_start_node = GC::create_function(GC::Heap::the(), [this]() -> ErrorOr<GC::Ref<Web::DOM::ParentNode>, Web::WebDriver::Error> {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), location_strategy, move(selector)), [](auto& connection, auto& location_strategy, auto& selector) {
+        if (!connection)
+            return;
+        auto get_start_node = GC::create_function(GC::Heap::the(), GC::captures(connection), [](auto& connection) -> ErrorOr<GC::Ref<Web::DOM::ParentNode>, Web::WebDriver::Error> {
+            if (!connection)
+                return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchWindow, "The WebDriver connection is gone"sv);
             // 7. Let start node be session's current browsing context's document element.
-            auto* start_node = current_browsing_context().active_document();
+            auto* start_node = connection->current_browsing_context().active_document();
 
             // 8. If start node is null, return error with error code no such element.
             if (!start_node)
@@ -910,11 +951,13 @@ Web::WebDriver::Response WebDriverConnection::find_element(JsonValue payload)
         });
 
         // 9. Let result be the result of trying to Find with session, start node, location strategy, and selector.
-        find(*location_strategy, move(selector), get_start_node, GC::create_function(GC::Heap::the(), [this](Web::WebDriver::Response result) {
+        connection->find(*location_strategy, move(selector), get_start_node, GC::create_function(GC::Heap::the(), GC::captures(connection), [](auto& connection, Web::WebDriver::Response result) {
+            if (!connection)
+                return;
             // 10. If result is empty, return error with error code no such element. Otherwise, return the first element of result.
-            driver_execution_complete(extract_first_element(move(result)));
+            connection->driver_execution_complete(extract_first_element(move(result)));
         }));
-    });
+    }));
 
     return JsonValue {};
 }
@@ -939,10 +982,14 @@ Web::WebDriver::Response WebDriverConnection::find_elements(JsonValue payload)
     TRY(ensure_current_browsing_context_is_open());
 
     // 6. Try to handle any user prompts with session.
-    handle_any_user_prompts([this, location_strategy, selector = move(selector)]() mutable {
-        auto get_start_node = GC::create_function(GC::Heap::the(), [this]() -> ErrorOr<GC::Ref<Web::DOM::ParentNode>, Web::WebDriver::Error> {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), location_strategy, move(selector)), [](auto& connection, auto& location_strategy, auto& selector) {
+        if (!connection)
+            return;
+        auto get_start_node = GC::create_function(GC::Heap::the(), GC::captures(connection), [](auto& connection) -> ErrorOr<GC::Ref<Web::DOM::ParentNode>, Web::WebDriver::Error> {
+            if (!connection)
+                return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchWindow, "The WebDriver connection is gone"sv);
             // 7. Let start node be session's current browsing context's document element.
-            auto* start_node = current_browsing_context().active_document();
+            auto* start_node = connection->current_browsing_context().active_document();
 
             // 8. If start node is null, return error with error code no such element.
             if (!start_node)
@@ -952,10 +999,12 @@ Web::WebDriver::Response WebDriverConnection::find_elements(JsonValue payload)
         });
 
         // 9. Return the result of trying to Find with session, start node, location strategy, and selector.
-        find(*location_strategy, move(selector), get_start_node, GC::create_function(GC::Heap::the(), [this](Web::WebDriver::Response result) {
-            driver_execution_complete(move(result));
+        connection->find(*location_strategy, move(selector), get_start_node, GC::create_function(GC::Heap::the(), GC::captures(connection), [](auto& connection, Web::WebDriver::Response result) {
+            if (!connection)
+                return;
+            connection->driver_execution_complete(move(result));
         }));
-    });
+    }));
 
     return JsonValue {};
 }
@@ -979,18 +1028,24 @@ Web::WebDriver::Response WebDriverConnection::find_element_from_element(JsonValu
     TRY(ensure_current_browsing_context_is_open());
 
     // 6. Try to handle any user prompts with session.
-    handle_any_user_prompts([this, element_id, location_strategy, selector = move(selector)]() mutable {
-        auto get_start_node = GC::create_function(GC::Heap::the(), [this, element_id]() -> ErrorOr<GC::Ref<Web::DOM::ParentNode>, Web::WebDriver::Error> {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), element_id, location_strategy, move(selector)), [](auto& connection, auto& element_id, auto& location_strategy, auto& selector) {
+        if (!connection)
+            return;
+        auto get_start_node = GC::create_function(GC::Heap::the(), GC::captures(connection, element_id), [](auto& connection, auto& element_id) -> ErrorOr<GC::Ref<Web::DOM::ParentNode>, Web::WebDriver::Error> {
+            if (!connection)
+                return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchWindow, "The WebDriver connection is gone"sv);
             // 7. Let start node be the result of trying to get a known element with session and URL variables["element id"].
-            return Web::WebDriver::get_known_element(current_browsing_context(), element_id);
+            return Web::WebDriver::get_known_element(connection->current_browsing_context(), element_id);
         });
 
         // 8. Let result be the value of trying to Find with session, start node, location strategy, and selector.
-        find(*location_strategy, move(selector), get_start_node, GC::create_function(GC::Heap::the(), [this](Web::WebDriver::Response result) {
+        connection->find(*location_strategy, move(selector), get_start_node, GC::create_function(GC::Heap::the(), GC::captures(connection), [](auto& connection, Web::WebDriver::Response result) {
+            if (!connection)
+                return;
             // 9. If result is empty, return error with error code no such element. Otherwise, return the first element of result.
-            driver_execution_complete(extract_first_element(move(result)));
+            connection->driver_execution_complete(extract_first_element(move(result)));
         }));
-    });
+    }));
 
     return JsonValue {};
 }
@@ -1014,17 +1069,23 @@ Web::WebDriver::Response WebDriverConnection::find_elements_from_element(JsonVal
     TRY(ensure_current_browsing_context_is_open());
 
     // 6. Try to handle any user prompts with session.
-    handle_any_user_prompts([this, element_id, location_strategy, selector = move(selector)]() mutable {
-        auto get_start_node = GC::create_function(GC::Heap::the(), [this, element_id]() -> ErrorOr<GC::Ref<Web::DOM::ParentNode>, Web::WebDriver::Error> {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), element_id, location_strategy, move(selector)), [](auto& connection, auto& element_id, auto& location_strategy, auto& selector) {
+        if (!connection)
+            return;
+        auto get_start_node = GC::create_function(GC::Heap::the(), GC::captures(connection, element_id), [](auto& connection, auto& element_id) -> ErrorOr<GC::Ref<Web::DOM::ParentNode>, Web::WebDriver::Error> {
+            if (!connection)
+                return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchWindow, "The WebDriver connection is gone"sv);
             // 7. Let start node be the result of trying to get a known element with session and URL variables["element id"].
-            return Web::WebDriver::get_known_element(current_browsing_context(), element_id);
+            return Web::WebDriver::get_known_element(connection->current_browsing_context(), element_id);
         });
 
         // 8. Return the result of trying to Find with session, start node, location strategy, and selector.
-        find(*location_strategy, move(selector), get_start_node, GC::create_function(GC::Heap::the(), [this](Web::WebDriver::Response result) {
-            driver_execution_complete(move(result));
+        connection->find(*location_strategy, move(selector), get_start_node, GC::create_function(GC::Heap::the(), GC::captures(connection), [](auto& connection, Web::WebDriver::Response result) {
+            if (!connection)
+                return;
+            connection->driver_execution_complete(move(result));
         }));
-    });
+    }));
 
     return JsonValue {};
 }
@@ -1048,18 +1109,24 @@ Web::WebDriver::Response WebDriverConnection::find_element_from_shadow_root(Json
     TRY(ensure_current_browsing_context_is_open());
 
     // 6. Handle any user prompts and return its value if it is an error.
-    handle_any_user_prompts([this, shadow_id, location_strategy, selector = move(selector)]() mutable {
-        auto get_start_node = GC::create_function(GC::Heap::the(), [this, shadow_id]() -> ErrorOr<GC::Ref<Web::DOM::ParentNode>, Web::WebDriver::Error> {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), shadow_id, location_strategy, move(selector)), [](auto& connection, auto& shadow_id, auto& location_strategy, auto& selector) {
+        if (!connection)
+            return;
+        auto get_start_node = GC::create_function(GC::Heap::the(), GC::captures(connection, shadow_id), [](auto& connection, auto& shadow_id) -> ErrorOr<GC::Ref<Web::DOM::ParentNode>, Web::WebDriver::Error> {
+            if (!connection)
+                return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchWindow, "The WebDriver connection is gone"sv);
             // 7. Let start node be the result of trying to get a known shadow root with session and URL variables["shadow id"].
-            return Web::WebDriver::get_known_shadow_root(current_browsing_context(), shadow_id);
+            return Web::WebDriver::get_known_shadow_root(connection->current_browsing_context(), shadow_id);
         });
 
         // 8. Let result be the value of trying to Find with session, start node, location strategy, and selector.
-        find(*location_strategy, move(selector), get_start_node, GC::create_function(GC::Heap::the(), [this](Web::WebDriver::Response result) {
+        connection->find(*location_strategy, move(selector), get_start_node, GC::create_function(GC::Heap::the(), GC::captures(connection), [](auto& connection, Web::WebDriver::Response result) {
+            if (!connection)
+                return;
             // 9. If result is empty, return error with error code no such element. Otherwise, return the first element of result.
-            driver_execution_complete(extract_first_element(move(result)));
+            connection->driver_execution_complete(extract_first_element(move(result)));
         }));
-    });
+    }));
 
     return JsonValue {};
 }
@@ -1083,17 +1150,23 @@ Web::WebDriver::Response WebDriverConnection::find_elements_from_shadow_root(Jso
     TRY(ensure_current_browsing_context_is_open());
 
     // 6. Handle any user prompts and return its value if it is an error.
-    handle_any_user_prompts([this, shadow_id, location_strategy, selector = move(selector)]() mutable {
-        auto get_start_node = GC::create_function(GC::Heap::the(), [this, shadow_id]() -> ErrorOr<GC::Ref<Web::DOM::ParentNode>, Web::WebDriver::Error> {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), shadow_id, location_strategy, move(selector)), [](auto& connection, auto& shadow_id, auto& location_strategy, auto& selector) {
+        if (!connection)
+            return;
+        auto get_start_node = GC::create_function(GC::Heap::the(), GC::captures(connection, shadow_id), [](auto& connection, auto& shadow_id) -> ErrorOr<GC::Ref<Web::DOM::ParentNode>, Web::WebDriver::Error> {
+            if (!connection)
+                return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchWindow, "The WebDriver connection is gone"sv);
             // 7. Let start node be the result of trying to get a known shadow root with session and URL variables["shadow id"].
-            return Web::WebDriver::get_known_shadow_root(current_browsing_context(), shadow_id);
+            return Web::WebDriver::get_known_shadow_root(connection->current_browsing_context(), shadow_id);
         });
 
         // 8. Return the result of trying to Find with session, start node, location strategy, and selector.
-        find(*location_strategy, move(selector), get_start_node, GC::create_function(GC::Heap::the(), [this](Web::WebDriver::Response result) {
-            driver_execution_complete(move(result));
+        connection->find(*location_strategy, move(selector), get_start_node, GC::create_function(GC::Heap::the(), GC::captures(connection), [](auto& connection, Web::WebDriver::Response result) {
+            if (!connection)
+                return;
+            connection->driver_execution_complete(move(result));
         }));
-    });
+    }));
 
     return JsonValue {};
 }
@@ -1105,20 +1178,22 @@ Web::WebDriver::Response WebDriverConnection::get_active_element()
     TRY(ensure_current_browsing_context_is_open());
 
     // 2. Handle any user prompts and return its value if it is an error.
-    handle_any_user_prompts([this]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr()), [](auto& connection) {
+        if (!connection)
+            return;
         // 3. Let active element be the active element of the current browsing context’s document element.
-        auto const* active_element = current_browsing_context().active_document()->active_element();
+        auto const* active_element = connection->current_browsing_context().active_document()->active_element();
 
         // 4. If active element is a non-null element, return success with data set to web element reference object for active element.
         //    Otherwise, return error with error code no such element.
         if (active_element) {
-            auto serialized = Web::WebDriver::web_element_reference_object(current_browsing_context(), *active_element);
-            driver_execution_complete({ move(serialized) });
+            auto serialized = Web::WebDriver::web_element_reference_object(connection->current_browsing_context(), *active_element);
+            connection->driver_execution_complete({ move(serialized) });
             return;
         }
 
-        driver_execution_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchElement, "The current document does not have an active element"sv));
-    });
+        connection->driver_execution_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchElement, "The current document does not have an active element"sv));
+    }));
 
     return JsonValue {};
 }
@@ -1130,25 +1205,27 @@ Web::WebDriver::Response WebDriverConnection::get_element_shadow_root(String ele
     TRY(ensure_current_browsing_context_is_open());
 
     // 2. Handle any user prompts and return its value if it is an error.
-    handle_any_user_prompts([this, element_id = move(element_id)]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), move(element_id)), [](auto& connection, auto& element_id) {
+        if (!connection)
+            return;
         // 3. Let element be the result of trying to get a known element with session and URL variables[element id].
-        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(current_browsing_context(), element_id));
+        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(connection->current_browsing_context(), element_id));
 
         // 4. Let shadow root be element's shadow root.
         auto shadow_root = element->shadow_root();
 
         // 5. If shadow root is null, return error with error code no such shadow root.
         if (!shadow_root) {
-            driver_execution_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchShadowRoot, MUST(String::formatted("Element with ID '{}' does not have a shadow root", element_id))));
+            connection->driver_execution_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchShadowRoot, MUST(String::formatted("Element with ID '{}' does not have a shadow root", element_id))));
             return;
         }
 
         // 6. Let serialized be the shadow root reference object for session and shadow root.
-        auto serialized = Web::WebDriver::shadow_root_reference_object(current_browsing_context(), *shadow_root);
+        auto serialized = Web::WebDriver::shadow_root_reference_object(connection->current_browsing_context(), *shadow_root);
 
         // 7. Return success with data serialized.
-        driver_execution_complete({ move(serialized) });
-    });
+        connection->driver_execution_complete({ move(serialized) });
+    }));
 
     return JsonValue {};
 }
@@ -1160,9 +1237,11 @@ Web::WebDriver::Response WebDriverConnection::is_element_selected(String element
     TRY(ensure_current_browsing_context_is_open());
 
     // 2. Handle any user prompts and return its value if it is an error.
-    handle_any_user_prompts([this, element_id = move(element_id)]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), move(element_id)), [](auto& connection, auto& element_id) {
+        if (!connection)
+            return;
         // 3. Let element be the result of trying to get a known connected element with url variable element id.
-        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(current_browsing_context(), element_id));
+        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(connection->current_browsing_context(), element_id));
 
         // 4. Let selected be the value corresponding to the first matching statement:
         bool selected = false;
@@ -1179,14 +1258,14 @@ Web::WebDriver::Response WebDriverConnection::is_element_selected(String element
         // element is an option element
         else if (is<Web::HTML::HTMLOptionElement>(*element)) {
             // -> The result of element’s selectedness.
-            selected = static_cast<Web::HTML::HTMLOptionElement&>(*element).selected();
+            selected = Web::HTML::option_selectedness(static_cast<Web::HTML::HTMLOptionElement&>(*element));
         }
         // Otherwise
         //   -> False.
 
         // 5. Return success with data selected.
-        driver_execution_complete({ selected });
-    });
+        connection->driver_execution_complete({ selected });
+    }));
 
     return JsonValue {};
 }
@@ -1198,9 +1277,11 @@ Web::WebDriver::Response WebDriverConnection::get_element_attribute(String eleme
     TRY(ensure_current_browsing_context_is_open());
 
     // 2. Try to handle any user prompts with session.
-    handle_any_user_prompts([this, element_id = move(element_id), name]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), move(element_id), name), [](auto& connection, auto& element_id, auto& name) {
+        if (!connection)
+            return;
         // 3. Let element be the result of trying to get a known element with session and URL variables' element id.
-        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(current_browsing_context(), element_id));
+        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(connection->current_browsing_context(), element_id));
 
         // 4. Let name be URL variables["name"].
         // 5. Let result be the result of the first matching condition:
@@ -1222,8 +1303,8 @@ Web::WebDriver::Response WebDriverConnection::get_element_attribute(String eleme
         }
 
         // 5. Return success with data result.
-        driver_execution_complete({ move(result) });
-    });
+        connection->driver_execution_complete({ move(result) });
+    }));
 
     return JsonValue {};
 }
@@ -1235,29 +1316,19 @@ Web::WebDriver::Response WebDriverConnection::get_element_property(String elemen
     TRY(ensure_current_browsing_context_is_open());
 
     // 2. Try to handle any user prompts with session.
-    handle_any_user_prompts([this, element_id = move(element_id), name]() {
-        Web::WebDriver::Response result { JsonValue {} };
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), move(element_id), name), [](auto& connection, auto& element_id, auto& name) {
+        if (!connection)
+            return;
 
         // 3. Let element be the result of trying to get a known element with session and URL variables' element id.
-        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(current_browsing_context(), element_id));
+        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(connection->current_browsing_context(), element_id));
 
         // 4. Let name URL variables["name"].
         // 5. Let property be the result of calling the Object.[[GetProperty]](name) on element.
-        Web::HTML::TemporaryExecutionContext execution_context { current_browsing_context().active_document()->relevant_settings_object() };
-
-        auto& realm = Web::HTML::relevant_realm(*current_browsing_context().active_document());
-        auto wrapped_element = Web::Bindings::wrap(Web::Bindings::host_defined_wrapper_world(realm), realm, element);
-        if (auto property_or_error = wrapped_element->get(Utf16FlyString::from_utf8(name)); !property_or_error.is_throw_completion()) {
-            auto property = property_or_error.release_value();
-
-            // 6. Let result be the value of property if not undefined, or null.
-            if (!property.is_undefined())
-                result = Web::WebDriver::json_clone(current_browsing_context(), property);
-        }
-
+        // 6. Let result be the value of property if not undefined, or null.
         // 7. Return success with data result.
-        driver_execution_complete(move(result));
-    });
+        connection->driver_execution_complete(Web::WebDriver::get_element_property(connection->current_browsing_context(), element, name));
+    }));
 
     return JsonValue {};
 }
@@ -1269,22 +1340,24 @@ Web::WebDriver::Response WebDriverConnection::get_element_css_value(String eleme
     TRY(ensure_current_browsing_context_is_open());
 
     // 2. Try to handle any user prompts with session.
-    handle_any_user_prompts([this, element_id = move(element_id), name]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), move(element_id), name), [](auto& connection, auto& element_id, auto& name) {
+        if (!connection)
+            return;
         // 3. Let element be the result of trying to get a known element with URL variables["element id"].
-        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(current_browsing_context(), element_id));
+        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(connection->current_browsing_context(), element_id));
 
         // 4. Let computed value be the result of the first matching condition:
         String computed_value;
 
         // -> session's current browsing context's active document's type is not "xml"
-        if (auto* document = current_browsing_context().active_document(); !document->is_xml_document()) {
+        if (auto* document = connection->current_browsing_context().active_document(); !document->is_xml_document()) {
             document->update_style();
 
             // computed value of parameter URL variables["property name"] from element's style declarations.
             if (auto property = Web::CSS::PropertyNameAndID::from_name(Utf16FlyString::from_utf8(name)); property.has_value()) {
                 if (property->is_custom_property()) {
                     if (auto data = element->custom_property_data({}); data) {
-                        if (auto const* style_property = data->get(property->name()))
+                        if (auto style_property = data->get(property->name()); style_property.has_value())
                             computed_value = style_property->value->to_string(Web::CSS::SerializationMode::Normal);
                     }
                 } else if (auto computed_values = element->computed_style()) {
@@ -1296,8 +1369,8 @@ Web::WebDriver::Response WebDriverConnection::get_element_css_value(String eleme
         //     "" (empty string)
 
         // 5. Return success with data computed value.
-        driver_execution_complete({ move(computed_value) });
-    });
+        connection->driver_execution_complete({ move(computed_value) });
+    }));
 
     return JsonValue {};
 }
@@ -1309,17 +1382,19 @@ Web::WebDriver::Response WebDriverConnection::get_element_text(String element_id
     TRY(ensure_current_browsing_context_is_open());
 
     // 2. Handle any user prompts and return its value if it is an error.
-    handle_any_user_prompts([this, element_id = move(element_id)]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), move(element_id)), [](auto& connection, auto& element_id) {
+        if (!connection)
+            return;
         // 3. Let element be the result of trying to get a known connected element with url variable element id.
-        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(current_browsing_context(), element_id));
+        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(connection->current_browsing_context(), element_id));
 
         // 4. Let rendered text be the result of performing implementation-specific steps whose result is exactly the
         //    same as the result of a Function.[[Call]](null, element) with bot.dom.getVisibleText as the this value.
         auto rendered_text = Web::WebDriver::element_rendered_text(element);
 
         // 5. Return success with data rendered text.
-        driver_execution_complete({ move(rendered_text) });
-    });
+        connection->driver_execution_complete({ move(rendered_text) });
+    }));
 
     return JsonValue {};
 }
@@ -1331,9 +1406,11 @@ Web::WebDriver::Response WebDriverConnection::get_element_tag_name(String elemen
     TRY(ensure_current_browsing_context_is_open());
 
     // 2. Try to handle any user prompts with session.
-    handle_any_user_prompts([this, element_id = move(element_id)]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), move(element_id)), [](auto& connection, auto& element_id) {
+        if (!connection)
+            return;
         // 3. Let element be the result of trying to get a known element with URL variables["element id"].
-        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(current_browsing_context(), element_id));
+        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(connection->current_browsing_context(), element_id));
 
         // 4. Let qualified name be the result of getting element's tagName IDL attribute.
         // FIXME: Spec-issue: The tagName attribute is uppercase, but lowercase is used in other engines.
@@ -1341,8 +1418,8 @@ Web::WebDriver::Response WebDriverConnection::get_element_tag_name(String elemen
         auto qualified_name = element->local_name();
 
         // 5. Return success with data qualified name.
-        driver_execution_complete({ qualified_name.view().to_utf8_but_should_be_ported_to_utf16() });
-    });
+        connection->driver_execution_complete({ qualified_name.view().to_utf8_but_should_be_ported_to_utf16() });
+    }));
 
     return JsonValue {};
 }
@@ -1354,13 +1431,15 @@ Web::WebDriver::Response WebDriverConnection::get_element_rect(String element_id
     TRY(ensure_current_browsing_context_is_open());
 
     // 2. Handle any user prompts and return its value if it is an error.
-    handle_any_user_prompts([this, element_id = move(element_id)]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), move(element_id)), [](auto& connection, auto& element_id) {
+        if (!connection)
+            return;
         // 3. Let element be the result of trying to get a known connected element with url variable element id.
-        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(current_browsing_context(), element_id));
+        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(connection->current_browsing_context(), element_id));
 
         // 4. Calculate the absolute position of element and let it be coordinates.
         // 5. Let rect be element’s bounding rectangle.
-        auto rect = calculate_absolute_rect_of_element(*element);
+        auto rect = connection->calculate_absolute_rect_of_element(*element);
 
         // 6. Let body be a new JSON Object initialized with:
         // "x"
@@ -1374,8 +1453,8 @@ Web::WebDriver::Response WebDriverConnection::get_element_rect(String element_id
         auto body = serialize_rect(rect);
 
         // 7. Return success with data body.
-        driver_execution_complete(move(body));
-    });
+        connection->driver_execution_complete(move(body));
+    }));
 
     return JsonValue {};
 }
@@ -1387,13 +1466,15 @@ Web::WebDriver::Response WebDriverConnection::is_element_enabled(String element_
     TRY(ensure_current_browsing_context_is_open());
 
     // 2. Handle any user prompts and return its value if it is an error.
-    handle_any_user_prompts([this, element_id = move(element_id)]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), move(element_id)), [](auto& connection, auto& element_id) {
+        if (!connection)
+            return;
         // 3. Let element be the result of trying to get a known connected element with url variable element id.
-        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(current_browsing_context(), element_id));
+        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(connection->current_browsing_context(), element_id));
 
         // 4. Let enabled be a boolean initially set to true if the current browsing context’s active document’s type is not "xml".
         // 5. Otherwise, let enabled to false and jump to the last step of this algorithm.
-        bool enabled = !current_browsing_context().active_document()->is_xml_document();
+        bool enabled = !connection->current_browsing_context().active_document()->is_xml_document();
 
         // 6. Set enabled to false if a form control is disabled.
         if (auto* form_associated_element = as_if<Web::HTML::FormAssociatedElement>(*element); form_associated_element && enabled) {
@@ -1401,8 +1482,8 @@ Web::WebDriver::Response WebDriverConnection::is_element_enabled(String element_
         }
 
         // 7. Return success with data enabled.
-        driver_execution_complete({ enabled });
-    });
+        connection->driver_execution_complete({ enabled });
+    }));
 
     return JsonValue {};
 }
@@ -1414,20 +1495,22 @@ Web::WebDriver::Response WebDriverConnection::get_computed_role(String element_i
     TRY(ensure_current_browsing_context_is_open());
 
     // 2. Handle any user prompts and return its value if it is an error.
-    handle_any_user_prompts([this, element_id = move(element_id)]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), move(element_id)), [](auto& connection, auto& element_id) {
+        if (!connection)
+            return;
         // 3. Let element be the result of trying to get a known connected element with url variable element id.
-        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(current_browsing_context(), element_id));
+        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(connection->current_browsing_context(), element_id));
 
         // 4. Let role be the result of computing the WAI-ARIA role of element.
         auto role = element->role_or_default();
 
         // 5. Return success with data role.
         if (role.has_value()) {
-            driver_execution_complete({ Web::ARIA::role_name(*role).to_utf8() });
+            connection->driver_execution_complete({ Web::ARIA::role_name(*role).to_utf8() });
             return;
         }
-        driver_execution_complete(JsonValue {});
-    });
+        connection->driver_execution_complete(JsonValue {});
+    }));
 
     return JsonValue {};
 }
@@ -1439,16 +1522,18 @@ Web::WebDriver::Response WebDriverConnection::get_computed_label(String element_
     TRY(ensure_current_browsing_context_is_open());
 
     // 2. Handle any user prompts and return its value if it is an error.
-    handle_any_user_prompts([this, element_id = move(element_id)]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), move(element_id)), [](auto& connection, auto& element_id) {
+        if (!connection)
+            return;
         // 3. Let element be the result of trying to get a known element with url variable element id.
-        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(current_browsing_context(), element_id));
+        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(connection->current_browsing_context(), element_id));
 
         // 4. Let label be the result of a Accessible Name and Description Computation for the Accessible Name of the element.
         auto label = element->accessible_name(element->document()).release_value_but_fixme_should_propagate_errors();
 
         // 5. Return success with data label.
-        driver_execution_complete({ label.to_utf8() });
-    });
+        connection->driver_execution_complete({ label.to_utf8() });
+    }));
 
     return JsonValue {};
 }
@@ -1460,9 +1545,11 @@ Web::WebDriver::Response WebDriverConnection::element_click(String element_id)
     TRY(ensure_current_browsing_context_is_open());
 
     // 2. Handle any user prompts and return its value if it is an error.
-    handle_any_user_prompts([this, element_id = move(element_id)]() {
-        WEBDRIVER_TRY(element_click_impl(element_id));
-    });
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), move(element_id)), [](auto& connection, auto& element_id) {
+        if (!connection)
+            return;
+        WEBDRIVER_TRY(connection->element_click_impl(element_id));
+    }));
 
     return JsonValue {};
 }
@@ -1496,20 +1583,24 @@ Web::WebDriver::Response WebDriverConnection::element_click_impl(StringView elem
     if (Web::WebDriver::is_element_obscured(paint_tree, *element_container))
         return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::ElementClickIntercepted, "Element is obscured by another element"sv);
 
-    auto on_complete = GC::create_function(GC::Heap::the(), [this](Web::WebDriver::Response result) {
+    auto on_complete = GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr()), [](auto& connection, Web::WebDriver::Response result) {
+        if (!connection)
+            return;
         // 9. Wait until the user agent event loop has spun enough times to process the DOM events generated by the
         //    previous step.
-        m_action_executor = nullptr;
+        connection->m_action_executor = nullptr;
 
         // FIXME: 10. Perform implementation-defined steps to allow any navigations triggered by the click to start.
 
         // 11. Try to wait for navigation to complete.
-        wait_for_navigation_to_complete(GC::create_function(GC::Heap::the(), [this, result = move(result)](Web::WebDriver::Response navigation_result) mutable {
+        connection->wait_for_navigation_to_complete(GC::create_function(GC::Heap::the(), GC::captures(connection, move(result)), [](auto& connection, auto& result, Web::WebDriver::Response navigation_result) {
+            if (!connection)
+                return;
             WEBDRIVER_TRY(navigation_result);
 
             // FIXME: 12. Try to run the post-navigation checks.
 
-            driver_execution_complete(move(result));
+            connection->driver_execution_complete(move(result));
         }));
     });
 
@@ -1522,48 +1613,49 @@ Web::WebDriver::Response WebDriverConnection::element_click_impl(StringView elem
         auto parent_node = element_container;
 
         // 2. Fire a mouseOver event at parent node.
-        fire_an_event<Web::UIEvents::MouseEvent>(Web::UIEvents::EventNames::mouseover, parent_node);
+        fire_an_event(EventInterface::MouseEvent, Web::UIEvents::EventNames::mouseover, parent_node);
 
         // 3. Fire a mouseMove event at parent node.
-        fire_an_event<Web::UIEvents::MouseEvent>(Web::UIEvents::EventNames::mousemove, parent_node);
+        fire_an_event(EventInterface::MouseEvent, Web::UIEvents::EventNames::mousemove, parent_node);
 
         // 4. Fire a mouseDown event at parent node.
-        fire_an_event<Web::UIEvents::MouseEvent>(Web::UIEvents::EventNames::mousedown, parent_node);
+        fire_an_event(EventInterface::MouseEvent, Web::UIEvents::EventNames::mousedown, parent_node);
 
         // 5. Run the focusing steps on parent node.
-        Web::HTML::run_focusing_steps(parent_node.has_value() ? &*parent_node : nullptr);
+        if (parent_node.has_value())
+            parent_node->document().run_focusing_steps(*parent_node);
 
         // 6. If element is not disabled:
         if (!option_element.is_actually_disabled()) {
             // 1. Fire an input event at parent node.
-            fire_an_event<Web::DOM::Event>(Web::HTML::EventNames::input, parent_node);
+            fire_an_event(EventInterface::Event, Web::HTML::EventNames::input, parent_node);
 
             // 2. Let previous selectedness be equal to element selectedness.
-            auto previous_selectedness = option_element.selected();
+            auto previous_selectedness = Web::HTML::option_selectedness(option_element);
 
             // 3. If element’s container has the multiple attribute, toggle the element’s selectedness state
             //    by setting it to the opposite value of its current selectedness.
             if (parent_node.has_value() && parent_node->has_attribute(Web::HTML::AttributeNames::multiple)) {
-                option_element.set_selected(!option_element.selected());
+                Web::HTML::option_set_selected(option_element, !Web::HTML::option_selectedness(option_element));
             }
             //    Otherwise, set the element’s selectedness state to true.
             else {
-                option_element.set_selected(true);
+                Web::HTML::option_set_selected(option_element, true);
             }
 
             // 4. If previous selectedness is false, fire a change event at parent node.
             if (!previous_selectedness) {
-                fire_an_event<Web::DOM::Event>(Web::HTML::EventNames::change, parent_node);
+                fire_an_event(EventInterface::Event, Web::HTML::EventNames::change, parent_node);
             }
         }
 
         // 7. Fire a mouseUp event at parent node.
-        fire_an_event<Web::UIEvents::MouseEvent>(Web::UIEvents::EventNames::mouseup, parent_node);
+        fire_an_event(EventInterface::MouseEvent, Web::UIEvents::EventNames::mouseup, parent_node);
 
         // 8. Fire a click event at parent node.
-        fire_an_event<Web::UIEvents::MouseEvent>(Web::UIEvents::EventNames::click, parent_node);
+        fire_an_event(EventInterface::MouseEvent, Web::UIEvents::EventNames::click, parent_node);
 
-        Web::HTML::queue_a_task(Web::HTML::Task::Source::Unspecified, nullptr, nullptr, GC::create_function(GC::Heap::the(), [on_complete]() {
+        Web::HTML::queue_a_task(Web::HTML::Task::Source::Unspecified, nullptr, nullptr, GC::create_function(GC::Heap::the(), GC::captures(on_complete), [](auto& on_complete) {
             on_complete->function()(JsonValue {});
         }));
     }
@@ -1621,9 +1713,9 @@ Web::WebDriver::Response WebDriverConnection::element_click_impl(StringView elem
         Vector actions { move(pointer_move_action), move(pointer_down_action), move(pointer_up_action) };
 
         // 16. Dispatch a list of actions with input state, actions, current browsing context, and actions options.
-        m_action_executor = Web::WebDriver::dispatch_list_of_actions(input_state, move(actions), current_browsing_context(), move(actions_options), GC::create_function(GC::Heap::the(), [on_complete, &input_state, input_id = move(input_id)](Web::WebDriver::Response result) {
+        m_action_executor = Web::WebDriver::dispatch_list_of_actions(input_state, move(actions), current_browsing_context(), move(actions_options), GC::create_function(GC::Heap::the(), GC::captures(on_complete, GC::Ref<Web::HTML::Navigable> { *m_page_client->page().top_level_traversable() }, move(input_id)), [](auto& on_complete, auto& top_level_traversable, auto& input_id, Web::WebDriver::Response result) {
             // 17. Remove an input source with input state and input id.
-            Web::WebDriver::remove_input_source(input_state, input_id);
+            Web::WebDriver::remove_input_source(Web::WebDriver::get_input_state(top_level_traversable), input_id);
 
             on_complete->function()(move(result));
         }));
@@ -1640,9 +1732,11 @@ Web::WebDriver::Response WebDriverConnection::element_clear(String element_id)
     TRY(ensure_current_browsing_context_is_open());
 
     // 2. Try to handle any user prompts with session.
-    handle_any_user_prompts([this, element_id = move(element_id)]() {
-        driver_execution_complete(element_clear_impl(element_id));
-    });
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), move(element_id)), [](auto& connection, auto& element_id) {
+        if (!connection)
+            return;
+        connection->driver_execution_complete(connection->element_clear_impl(element_id));
+    }));
 
     return JsonValue {};
 }
@@ -1656,13 +1750,13 @@ Web::WebDriver::Response WebDriverConnection::element_clear_impl(StringView elem
             return;
 
         // 2. Run the focusing steps for element.
-        Web::HTML::run_focusing_steps(&element);
+        element.document().run_focusing_steps(element);
 
         // 3. Set element's innerHTML IDL attribute to an empty string.
         (void)element.set_inner_html(""_utf16);
 
         // 4. Run the unfocusing steps for the element.
-        Web::HTML::run_unfocusing_steps(&element);
+        element.document().run_unfocusing_steps(element);
     };
 
     // https://w3c.github.io/webdriver/#dfn-clear-a-resettable-element
@@ -1692,13 +1786,13 @@ Web::WebDriver::Response WebDriverConnection::element_clear_impl(StringView elem
             return;
 
         // 3. Invoke the focusing steps for element.
-        Web::HTML::run_focusing_steps(&element);
+        element.document().run_focusing_steps(element);
 
         // 4. Invoke the clear algorithm for element.
         form_associated_element.clear_algorithm();
 
         // 5. Invoke the unfocusing steps for the element.
-        Web::HTML::run_unfocusing_steps(&element);
+        element.document().run_unfocusing_steps(element);
     };
 
     // 3. Let element be the result of trying to get a known element with session and element id.
@@ -1755,9 +1849,11 @@ Web::WebDriver::Response WebDriverConnection::element_send_keys(String element_i
     TRY(ensure_current_browsing_context_is_open());
 
     // 4. Try to handle any user prompts with session.
-    handle_any_user_prompts([this, element_id = move(element_id), text = move(text)]() {
-        WEBDRIVER_TRY(element_send_keys_impl(element_id, text));
-    });
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), move(element_id), move(text)), [](auto& connection, auto& element_id, auto& text) {
+        if (!connection)
+            return;
+        WEBDRIVER_TRY(connection->element_send_keys_impl(element_id, text));
+    }));
 
     return JsonValue {};
 }
@@ -1789,7 +1885,7 @@ Web::WebDriver::Response WebDriverConnection::element_send_keys_impl(StringView 
 
         // 7. If element is not the active element run the focusing steps for the element.
         if (!element->is_the_active_element())
-            Web::HTML::run_focusing_steps(element);
+            element->document().run_focusing_steps(*element);
     }
 
     // 8. Run the substeps of the first matching condition:
@@ -1816,14 +1912,16 @@ Web::WebDriver::Response WebDriverConnection::element_send_keys_impl(StringView 
         // 6. Complete implementation specific steps equivalent to setting the selected files on the input element. If
         //    multiple is true files are be appended to element's selected files.
         // NB: Each file is opened in the unsandboxed UI process, because the WebContent sandbox blocks this
-        //     process from opening arbitrary paths.
-        auto read_files_and_apply_selection = [connection = this, input_element = GC::make_root(input_element)](this auto const& self, Vector<String> paths, size_t index, Vector<Web::HTML::SelectedFile> selected_files) -> void {
+        //     process from opening arbitrary paths. The UI process opens only the files listed in the command's text.
+        auto read_files_and_apply_selection = [connection = this, command_id = *m_current_command_id, input_element = GC::make_root(input_element)](this auto const& self, Vector<String> paths, size_t index, Vector<Web::HTML::SelectedFile> selected_files) -> void {
             if (index < paths.size()) {
                 auto path = paths[index].to_byte_string();
 
-                Web::FileRequest file_request(path, [connection, self, paths = move(paths), index, selected_files = move(selected_files), path](ErrorOr<i32> file_descriptor_or_error) mutable {
+                Web::FileRequest file_request(path, [connection, self, paths = move(paths), index, selected_files = move(selected_files), path](ErrorOr<Core::Handle> file_descriptor_or_error) mutable {
+                    Optional<i64> last_modified;
                     auto contents_or_error = [&]() -> ErrorOr<ByteBuffer> {
-                        auto opened_file = TRY(Core::File::adopt_fd(TRY(file_descriptor_or_error), Core::File::OpenMode::Read));
+                        auto opened_file = TRY(Core::File::adopt_handle(TRY(file_descriptor_or_error), Core::File::OpenMode::Read));
+                        last_modified = Web::HTML::SelectedFile::last_modified_time_of_file(opened_file->handle());
                         return opened_file->read_until_eof();
                     }();
 
@@ -1834,11 +1932,12 @@ Web::WebDriver::Response WebDriverConnection::element_send_keys_impl(StringView 
 
                     selected_files.append(Web::HTML::SelectedFile {
                         Utf16String::from_utf8(LexicalPath::basename(path)),
-                        contents_or_error.release_value() });
+                        contents_or_error.release_value(),
+                        last_modified });
                     self(move(paths), index + 1, move(selected_files));
                 });
 
-                connection->current_browsing_context().page().client().request_file(move(file_request));
+                connection->m_page_client->request_file_for_webdriver(command_id, move(file_request));
                 return;
             }
 
@@ -1918,13 +2017,15 @@ Web::WebDriver::Response WebDriverConnection::element_send_keys_impl(StringView 
     Web::WebDriver::add_input_source(input_state, input_id, move(source));
 
     // 13. Dispatch actions for a string with arguments input state, input id, and source, text, and session's current browsing context.
-    m_action_executor = Web::WebDriver::dispatch_actions_for_a_string(input_state, input_id, source, text, current_browsing_context(), GC::create_function(GC::Heap::the(), [this, &input_state, input_id](Web::WebDriver::Response result) {
-        m_action_executor = nullptr;
+    m_action_executor = Web::WebDriver::dispatch_actions_for_a_string(input_state, input_id, source, text, current_browsing_context(), GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), GC::Ref<Web::HTML::Navigable> { *m_page_client->page().top_level_traversable() }, input_id), [](auto& connection, auto& top_level_traversable, auto& input_id, Web::WebDriver::Response result) {
+        if (!connection)
+            return;
+        connection->m_action_executor = nullptr;
 
         // 14. Remove an input source with input state and input id.
-        Web::WebDriver::remove_input_source(input_state, input_id);
+        Web::WebDriver::remove_input_source(Web::WebDriver::get_input_state(top_level_traversable), input_id);
 
-        driver_execution_complete(move(result));
+        connection->driver_execution_complete(move(result));
     }));
 
     // 15. Return success with data null.
@@ -1938,8 +2039,10 @@ Web::WebDriver::Response WebDriverConnection::get_source()
     TRY(ensure_current_browsing_context_is_open());
 
     // 2. Try to handle any user prompts with session.
-    handle_any_user_prompts([this]() {
-        auto* document = current_browsing_context().active_document();
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr()), [](auto& connection) {
+        if (!connection)
+            return;
+        auto* document = connection->current_browsing_context().active_document();
         Optional<Utf16String> source;
 
         // 3. Let source be the result of invoking the fragment serializing algorithm on a fictional node whose only
@@ -1954,8 +2057,8 @@ Web::WebDriver::Response WebDriverConnection::get_source()
             source = MUST(document->serialize_fragment(Web::HTML::RequireWellFormed::No));
 
         // 5. Return success with data source.
-        driver_execution_complete({ source.release_value().to_utf8_but_should_be_ported_to_utf16() });
-    });
+        connection->driver_execution_complete({ source.release_value().to_utf8_but_should_be_ported_to_utf16() });
+    }));
 
     return JsonValue {};
 }
@@ -1970,19 +2073,22 @@ Web::WebDriver::Response WebDriverConnection::execute_script(JsonValue payload)
     TRY(ensure_current_browsing_context_is_open());
 
     // 3. Handle any user prompts, and return its value if it is an error.
-    handle_any_user_prompts([this, body = move(body), arguments = move(arguments)]() mutable {
-        auto script_execution_id = m_script_execution_id_counter++;
-        m_current_script_execution_id = script_execution_id;
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), move(body), move(arguments)), [](auto& connection, auto& body, auto& arguments) {
+        if (!connection)
+            return;
+        auto script_execution_id = connection->m_script_execution_id_counter++;
+        connection->m_current_script_execution_id = script_execution_id;
 
         // 4. Let timeout be session's session timeouts' script timeout.
-        auto timeout_ms = m_timeouts_configuration.script_timeout;
+        auto timeout_ms = connection->m_timeouts_configuration.script_timeout;
 
         // This handles steps 5 to 9 and produces the appropriate result type for the following steps.
-        Web::WebDriver::execute_script(current_browsing_context(), move(body), move(arguments), timeout_ms, GC::create_function(GC::Heap::the(), [this, script_execution_id](Web::WebDriver::ExecutionResult result) {
-            dbgln_if(WEBDRIVER_DEBUG, "Executing script returned: {}", result.value);
-            handle_script_response(result, script_execution_id);
+        connection->m_script_timer = Web::WebDriver::execute_script(connection->current_browsing_context(), move(body), *arguments, timeout_ms, GC::create_function(GC::Heap::the(), GC::captures(connection, script_execution_id), [](auto& connection, auto& script_execution_id, Function<Web::WebDriver::Response()> make_response) {
+            if (!connection)
+                return;
+            connection->handle_script_response(move(make_response), script_execution_id);
         }));
-    });
+    }));
 
     return JsonValue {};
 }
@@ -1997,53 +2103,35 @@ Web::WebDriver::Response WebDriverConnection::execute_async_script(JsonValue pay
     TRY(ensure_current_browsing_context_is_open());
 
     // 3. Handle any user prompts, and return its value if it is an error.
-    handle_any_user_prompts([this, body = move(body), arguments = move(arguments)]() mutable {
-        auto script_execution_id = m_script_execution_id_counter++;
-        m_current_script_execution_id = script_execution_id;
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), move(body), move(arguments)), [](auto& connection, auto& body, auto& arguments) {
+        if (!connection)
+            return;
+        auto script_execution_id = connection->m_script_execution_id_counter++;
+        connection->m_current_script_execution_id = script_execution_id;
 
         // 4. Let timeout be session's session timeouts' script timeout.
-        auto timeout_ms = m_timeouts_configuration.script_timeout;
+        auto timeout_ms = connection->m_timeouts_configuration.script_timeout;
 
         // This handles steps 5 to 9 and produces the appropriate result type for the following steps.
-        Web::WebDriver::execute_async_script(current_browsing_context(), move(body), move(arguments), timeout_ms, GC::create_function(GC::Heap::the(), [this, script_execution_id](Web::WebDriver::ExecutionResult result) {
-            dbgln_if(WEBDRIVER_DEBUG, "Executing async script returned: {}", result.value);
-            handle_script_response(result, script_execution_id);
+        connection->m_script_timer = Web::WebDriver::execute_async_script(connection->current_browsing_context(), move(body), *arguments, timeout_ms, GC::create_function(GC::Heap::the(), GC::captures(connection, script_execution_id), [](auto& connection, auto& script_execution_id, Function<Web::WebDriver::Response()> make_response) {
+            if (!connection)
+                return;
+            connection->handle_script_response(move(make_response), script_execution_id);
         }));
-    });
+    }));
 
     return JsonValue {};
 }
 
-void WebDriverConnection::handle_script_response(Web::WebDriver::ExecutionResult result, size_t script_execution_id)
+void WebDriverConnection::handle_script_response(Function<Web::WebDriver::Response()> make_response, size_t script_execution_id)
 {
     if (script_execution_id != m_current_script_execution_id)
         return;
     m_current_script_execution_id.clear();
+    m_script_timer = nullptr;
 
-    auto response = [&]() -> Web::WebDriver::Response {
-        switch (result.state) {
-        // 10. If promise is still pending and timer's timeout fired flag is set, return error with error code script
-        //     timeout.
-        case JS::Promise::State::Pending:
-            return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::ScriptTimeoutError, "Script timed out"sv);
-
-        // 11. If promise is fulfilled with value v, let result be JSON clone with session and v, and return success
-        //     with data result.
-        case JS::Promise::State::Fulfilled:
-            return Web::WebDriver::json_clone(current_browsing_context(), result.value);
-
-        // 12. If promise is rejected with reason r, let result be JSON clone with session and r, and return error
-        //     with error code javascript error and data result.
-        case JS::Promise::State::Rejected: {
-            auto reason = TRY(Web::WebDriver::json_clone(current_browsing_context(), result.value));
-            return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::JavascriptError, "Script returned an error"sv, move(reason));
-        }
-        }
-
-        VERIFY_NOT_REACHED();
-    }();
-
-    driver_execution_complete(move(response));
+    // NB: Steps 10 to 12 make the response of the execution.
+    driver_execution_complete(make_response());
 }
 
 // 14.1 Get All Cookies, https://w3c.github.io/webdriver/#dfn-get-all-cookies
@@ -2053,14 +2141,16 @@ Web::WebDriver::Response WebDriverConnection::get_all_cookies()
     TRY(ensure_current_browsing_context_is_open());
 
     // 2. Handle any user prompts, and return its value if it is an error.
-    handle_any_user_prompts([this]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr()), [](auto& connection) {
+        if (!connection)
+            return;
         // 3. Let cookies be a new JSON List.
         JsonArray cookies;
 
         // 4. For each cookie in all associated cookies of the current browsing context’s active document:
-        auto* document = current_browsing_context().active_document();
+        auto* document = connection->current_browsing_context().active_document();
 
-        for (auto const& cookie : current_browsing_context().page().client().page_did_request_all_cookies_webdriver(document->url())) {
+        for (auto const& cookie : connection->current_browsing_context().page().client().page_did_request_all_cookies_webdriver(document->url())) {
             // 1. Let serialized cookie be the result of serializing cookie.
             auto serialized_cookie = serialize_cookie(cookie);
 
@@ -2069,8 +2159,8 @@ Web::WebDriver::Response WebDriverConnection::get_all_cookies()
         }
 
         // 5. Return success with data cookies.
-        driver_execution_complete({ move(cookies) });
-    });
+        connection->driver_execution_complete({ move(cookies) });
+    }));
 
     return JsonValue {};
 }
@@ -2082,19 +2172,21 @@ Web::WebDriver::Response WebDriverConnection::get_named_cookie(String name)
     TRY(ensure_current_browsing_context_is_open());
 
     // 2. Handle any user prompts, and return its value if it is an error.
-    handle_any_user_prompts([this, name]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), name), [](auto& connection, auto& name) {
+        if (!connection)
+            return;
         // 3. If the url variable name is equal to a cookie’s cookie name amongst all associated cookies of the current browsing context’s active document, return success with the serialized cookie as data.
-        auto* document = current_browsing_context().active_document();
+        auto* document = connection->current_browsing_context().active_document();
 
-        if (auto cookie = current_browsing_context().page().client().page_did_request_named_cookie(document->url(), name); cookie.has_value()) {
+        if (auto cookie = connection->current_browsing_context().page().client().page_did_request_named_cookie(document->url(), name); cookie.has_value()) {
             auto serialized_cookie = serialize_cookie(*cookie);
-            driver_execution_complete(move(serialized_cookie));
+            connection->driver_execution_complete(move(serialized_cookie));
             return;
         }
 
         // 4. Otherwise, return error with error code no such cookie.
-        driver_execution_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchCookie, MUST(String::formatted("Cookie '{}' not found", name))));
-    });
+        connection->driver_execution_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchCookie, MUST(String::formatted("Cookie '{}' not found", name))));
+    }));
 
     return JsonValue {};
 }
@@ -2112,9 +2204,11 @@ Web::WebDriver::Response WebDriverConnection::add_cookie(JsonValue payload)
     TRY(ensure_current_browsing_context_is_open());
 
     // 4. Handle any user prompts, and return its value if it is an error.
-    handle_any_user_prompts([this, data = move(const_cast<JsonObject&>(data))]() {
-        driver_execution_complete(add_cookie_impl(data));
-    });
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), move(const_cast<JsonObject&>(data))), [](auto& connection, auto& data) {
+        if (!connection)
+            return;
+        connection->driver_execution_complete(connection->add_cookie_impl(data));
+    }));
 
     return JsonValue {};
 }
@@ -2193,7 +2287,7 @@ Web::WebDriver::Response WebDriverConnection::add_cookie_impl(JsonObject const& 
             return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::InvalidArgument, "Invalid same-site attribute"sv);
     }
 
-    current_browsing_context().page().client().page_did_set_cookie(document->url(), cookie, HTTP::Cookie::Source::Http);
+    current_browsing_context().page().client().page_did_set_cookie({}, document->url(), cookie, HTTP::Cookie::Source::Http);
 
     // If there is an error during this step, return error with error code unable to set cookie.
     // NOTE: This probably should only apply to the actual setting of the cookie in the Browser, which cannot fail in our case.
@@ -2209,13 +2303,15 @@ Web::WebDriver::Response WebDriverConnection::delete_cookie(String name)
     TRY(ensure_current_browsing_context_is_open());
 
     // 2. Handle any user prompts, and return its value if it is an error.
-    handle_any_user_prompts([this, name]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), name), [](auto& connection, auto& name) {
+        if (!connection)
+            return;
         // 3. Delete cookies using the url variable name parameter as the filter argument.
-        delete_cookies(name);
+        connection->delete_cookies(name);
 
         // 4. Return success with data null.
-        driver_execution_complete(JsonValue {});
-    });
+        connection->driver_execution_complete(JsonValue {});
+    }));
 
     return JsonValue {};
 }
@@ -2227,13 +2323,15 @@ Web::WebDriver::Response WebDriverConnection::delete_all_cookies()
     TRY(ensure_current_browsing_context_is_open());
 
     // 2. Handle any user prompts, and return its value if it is an error.
-    handle_any_user_prompts([this]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr()), [](auto& connection) {
+        if (!connection)
+            return;
         // 3. Delete cookies, giving no filtering argument.
-        delete_cookies();
+        connection->delete_cookies();
 
         // 4. Return success with data null.
-        driver_execution_complete(JsonValue {});
-    });
+        connection->driver_execution_complete(JsonValue {});
+    }));
 
     return JsonValue {};
 }
@@ -2245,9 +2343,11 @@ Web::WebDriver::Response WebDriverConnection::perform_actions(JsonValue payload)
     TRY(ensure_current_browsing_context_is_open());
 
     // 2. Try to handle any user prompts with session.
-    handle_any_user_prompts([this, payload = move(payload)]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), move(payload)), [](auto& connection, auto& payload) {
+        if (!connection)
+            return;
         // 3. Let input state be the result of get the input state with session and session's current top-level browsing context.
-        auto& input_state = Web::WebDriver::get_input_state(m_page_client->page().top_level_traversable());
+        auto& input_state = Web::WebDriver::get_input_state(connection->m_page_client->page().top_level_traversable());
 
         // 4. Let actions options be a new actions options with the is element origin steps set to represents a web element,
         //    and the get element origin steps set to get a WebElement origin.
@@ -2262,13 +2362,15 @@ Web::WebDriver::Response WebDriverConnection::perform_actions(JsonValue payload)
 
         // 6. Dispatch actions with input state, actions by tick, current browsing context, and actions options. If this
         //    results in an error return that error.
-        auto on_complete = GC::create_function(GC::Heap::the(), [this](Web::WebDriver::Response result) {
-            m_action_executor = nullptr;
-            driver_execution_complete(move(result));
+        auto on_complete = GC::create_function(GC::Heap::the(), GC::captures(connection), [](auto& connection, Web::WebDriver::Response result) {
+            if (!connection)
+                return;
+            connection->m_action_executor = nullptr;
+            connection->driver_execution_complete(move(result));
         });
 
-        m_action_executor = Web::WebDriver::dispatch_actions(input_state, move(actions_by_tick), current_browsing_context(), move(actions_options), on_complete);
-    });
+        connection->m_action_executor = Web::WebDriver::dispatch_actions(input_state, move(actions_by_tick), connection->current_browsing_context(), move(actions_options), on_complete);
+    }));
 
     // 7. Return success with data null.
     return JsonValue {};
@@ -2281,9 +2383,11 @@ Web::WebDriver::Response WebDriverConnection::release_actions()
     TRY(ensure_current_browsing_context_is_open());
 
     // 2. Try to handle any user prompts with session.
-    handle_any_user_prompts([this]() {
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr()), [](auto& connection) {
+        if (!connection)
+            return;
         // 3. Let input state be the result of get the input state with session and current top-level browsing context.
-        auto& input_state = Web::WebDriver::get_input_state(m_page_client->page().top_level_traversable());
+        auto& input_state = Web::WebDriver::get_input_state(connection->m_page_client->page().top_level_traversable());
 
         // 4. Let actions options be a new actions options with the is element origin steps set to represents a web element,
         //    and the get element origin steps set to get a WebElement origin.
@@ -2305,17 +2409,19 @@ Web::WebDriver::Response WebDriverConnection::release_actions()
         undo_actions.reverse();
 
         // 7. Try to dispatch actions with input state, undo actions, current browsing context, and actions options.
-        auto on_complete = GC::create_function(GC::Heap::the(), [this](Web::WebDriver::Response result) {
-            m_action_executor = nullptr;
+        auto on_complete = GC::create_function(GC::Heap::the(), GC::captures(connection), [](auto& connection, Web::WebDriver::Response result) {
+            if (!connection)
+                return;
+            connection->m_action_executor = nullptr;
 
             // 8. Reset the input state with session and session's current top-level browsing context.
-            Web::WebDriver::reset_input_state(m_page_client->page().top_level_traversable());
+            Web::WebDriver::reset_input_state(connection->m_page_client->page().top_level_traversable());
 
-            driver_execution_complete(move(result));
+            connection->driver_execution_complete(move(result));
         });
 
-        m_action_executor = Web::WebDriver::dispatch_actions(input_state, { move(undo_actions) }, current_browsing_context(), move(actions_options), on_complete);
-    });
+        connection->m_action_executor = Web::WebDriver::dispatch_actions(input_state, { move(undo_actions) }, connection->current_browsing_context(), move(actions_options), on_complete);
+    }));
 
     // 9. Return success with data null.
     return JsonValue {};
@@ -2332,8 +2438,10 @@ Web::WebDriver::Response WebDriverConnection::dismiss_alert()
         return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchAlert, "No user dialog is currently open"sv);
 
     // 3. Dismiss the current user prompt.
-    current_browsing_context().page().dismiss_dialog(GC::create_function(GC::Heap::the(), [this]() {
-        driver_execution_complete(JsonValue {});
+    current_browsing_context().page().dismiss_dialog(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr()), [](auto& connection) {
+        if (!connection)
+            return;
+        connection->driver_execution_complete(JsonValue {});
     }));
 
     // 4. Return success with data null.
@@ -2351,8 +2459,10 @@ Web::WebDriver::Response WebDriverConnection::accept_alert()
         return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchAlert, "No user dialog is currently open"sv);
 
     // 3. Accept the current user prompt.
-    current_browsing_context().page().accept_dialog(GC::create_function(GC::Heap::the(), [this]() {
-        driver_execution_complete(JsonValue {});
+    current_browsing_context().page().accept_dialog(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr()), [](auto& connection) {
+        if (!connection)
+            return;
+        connection->driver_execution_complete(JsonValue {});
     }));
 
     // 4. Return success with data null.
@@ -2407,7 +2517,8 @@ Web::WebDriver::Response WebDriverConnection::send_alert_text(JsonValue payload)
         break;
 
     // -> Otherwise
-    default:
+    case Web::Page::PendingDialog::BeforeUnload:
+    case Web::Page::PendingDialog::None:
         // Return error with error code unsupported operation.
         return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnsupportedOperation, "Unknown dialog type"sv);
     }
@@ -2419,89 +2530,114 @@ Web::WebDriver::Response WebDriverConnection::send_alert_text(JsonValue payload)
     return JsonValue {};
 }
 
-// 17.1 Take Screenshot, https://w3c.github.io/webdriver/#take-screenshot
-Web::WebDriver::Response WebDriverConnection::take_screenshot()
+static Web::WebDriver::Error no_screenshot_requested()
 {
+    return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnableToCaptureScreen, "The Browser did not ask for a screenshot"sv);
+}
+
+// 17.1 Take Screenshot, https://w3c.github.io/webdriver/#take-screenshot
+Web::WebDriver::Response WebDriverConnection::take_screenshot(Optional<Compositing::ScreenshotRequestId> request_id)
+{
+    if (!request_id.has_value())
+        return no_screenshot_requested();
+
     // 1. If session's current top-level browsing context is no longer open, return error with error code no such window.
     TRY(ensure_current_top_level_browsing_context_is_open());
 
     // FIXME: Spec issue: We must handle user prompts in this endpoint, just like we do in Take Element Screenshot.
     // https://github.com/w3c/webdriver/issues/1678
-    handle_any_user_prompts([this]() {
-        auto* document = current_top_level_browsing_context()->active_document();
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), *request_id), [](auto& connection, auto& request_id) {
+        if (!connection)
+            return;
+        auto* document = connection->current_top_level_browsing_context()->active_document();
         auto window = document->window();
 
         // 2. When the user agent is next to run the animation frame callbacks:
-        (void)window->animation_frame_callback_driver().add(GC::create_function(GC::Heap::the(), [this, document](double) mutable {
+        (void)window->animation_frame_callback_driver().add(GC::create_function(GC::Heap::the(), GC::captures(connection, document, request_id), [](auto& connection, auto& document, auto& request_id, double) {
+            if (!connection)
+                return;
             // a. Let root rect be session's current top-level browsing context's document element's rectangle.
-            auto root_rect = calculate_absolute_rect_of_element(*document->document_element());
+            auto root_rect = connection->calculate_absolute_rect_of_element(*document->document_element());
 
             // b. Let screenshot result be the result of trying to call draw a bounding box from the framebuffer, given root rect as an argument.
-            Web::WebDriver::draw_bounding_box_from_the_framebuffer(*current_top_level_browsing_context(), *document->document_element(), root_rect, [this](auto canvas_or_error) mutable {
-                if (canvas_or_error.is_error()) {
-                    driver_execution_complete(canvas_or_error.release_error());
+            Web::WebDriver::draw_bounding_box_from_the_framebuffer(*connection->current_top_level_browsing_context(), root_rect, request_id, [connection](auto region_or_error) mutable {
+                if (!connection)
+                    return;
+                if (region_or_error.is_error()) {
+                    connection->driver_execution_complete(region_or_error.release_error());
                     return;
                 }
 
                 // c. Let canvas be a canvas element of screenshot result's data.
-                auto canvas = canvas_or_error.release_value();
-
                 // d. Let encoding result be the result of trying encoding a canvas as Base64 canvas.
                 // e. Let encoded string be encoding result's data.
-                auto encoded_string = Web::WebDriver::encode_canvas_element(*canvas);
-
                 // 3. Return success with data encoded string.
-                driver_execution_complete(move(encoded_string));
+                // NB: The Browser draws the canvas and encodes it, from the framebuffer region answered with here.
+                connection->driver_execution_complete(Web::WebDriver::serialize_framebuffer_region(region_or_error.release_value()));
             });
         }));
         document->page().client().request_frame();
-    });
+    }));
 
     return JsonValue {};
 }
 
 // 17.2 Take Element Screenshot, https://w3c.github.io/webdriver/#dfn-take-element-screenshot
-Web::WebDriver::Response WebDriverConnection::take_element_screenshot(String element_id)
+Web::WebDriver::Response WebDriverConnection::take_element_screenshot(String element_id, Optional<Compositing::ScreenshotRequestId> request_id)
 {
+    if (!request_id.has_value())
+        return no_screenshot_requested();
+
     // 1. If session's current browsing context is no longer open, return error with error code no such window.
     TRY(ensure_current_browsing_context_is_open());
 
     // 2. Try to handle any user prompts with session.
-    handle_any_user_prompts([this, element_id]() {
-        auto* document = current_browsing_context().active_document();
+    handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), element_id, *request_id), [](auto& connection, auto& element_id, auto& request_id) {
+        if (!connection)
+            return;
+        auto* document = connection->current_browsing_context().active_document();
         auto window = document->window();
 
         // 3. Let element be the result of trying to get a known element with session and URL variables["element id"].
-        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(current_browsing_context(), element_id));
+        auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(connection->current_browsing_context(), element_id));
 
         // 4. Scroll into view the element.
         scroll_element_into_view(element);
 
         // 5. When the user agent is next to run the animation frame callbacks:
-        (void)window->animation_frame_callback_driver().add(GC::create_function(GC::Heap::the(), [this, element](double) {
+        (void)window->animation_frame_callback_driver().add(GC::create_function(GC::Heap::the(), GC::captures(connection, element, request_id), [](auto& connection, auto& element, auto& request_id, double) {
+            if (!connection)
+                return;
             // a. Let element rect be element's rectangle.
-            auto element_rect = calculate_absolute_rect_of_element(element);
+            // NB: The framebuffer is the viewport, so the rectangle is the element's bounding client rect, which is
+            //     relative to the viewport rather than to the document.
+            auto bounding_rect = Web::WebDriver::bounding_client_rect(*element);
+            Gfx::IntRect element_rect {
+                static_cast<int>(bounding_rect.x()),
+                static_cast<int>(bounding_rect.y()),
+                static_cast<int>(bounding_rect.width()),
+                static_cast<int>(bounding_rect.height())
+            };
 
             // b. Let screenshot result be the result of trying to call draw a bounding box from the framebuffer, given element rect as an argument.
-            Web::WebDriver::draw_bounding_box_from_the_framebuffer(current_browsing_context(), element, element_rect, [this](auto canvas_or_error) mutable {
-                if (canvas_or_error.is_error()) {
-                    driver_execution_complete(canvas_or_error.release_error());
+            Web::WebDriver::draw_bounding_box_from_the_framebuffer(connection->current_browsing_context(), element_rect, request_id, [connection](auto region_or_error) mutable {
+                if (!connection)
+                    return;
+                if (region_or_error.is_error()) {
+                    connection->driver_execution_complete(region_or_error.release_error());
                     return;
                 }
 
                 // c. Let canvas be a canvas element of screenshot result's data.
-                auto canvas = canvas_or_error.release_value();
-
                 // d. Let encoding result be the result of trying encoding a canvas as Base64 canvas.
                 // e. Let encoded string be encoding result's data.
-                auto encoded_string = Web::WebDriver::encode_canvas_element(*canvas);
-
                 // 6. Return success with data encoded string.
-                driver_execution_complete(move(encoded_string));
+                // NB: The Browser draws the canvas and encodes it, from the framebuffer region answered with here.
+                connection->driver_execution_complete(Web::WebDriver::serialize_framebuffer_region(region_or_error.release_value()));
             });
         }));
         document->page().client().request_frame();
-    });
+    }));
 
     return JsonValue {};
 }
@@ -2545,12 +2681,14 @@ ErrorOr<void, Web::WebDriver::Error> WebDriverConnection::ensure_current_top_lev
 }
 
 // https://w3c.github.io/webdriver/#dfn-handle-any-user-prompts
-void WebDriverConnection::handle_any_user_prompts(Function<void()> on_dialog_closed)
+void WebDriverConnection::handle_any_user_prompts(GC::Ref<GC::Function<void()>> on_dialog_closed)
 {
     Web::WebDriver::handle_any_user_prompts(m_page_client->page(),
-        GC::create_function(GC::Heap::the(), [this, on_dialog_closed = GC::create_function(GC::Heap::the(), move(on_dialog_closed))](Optional<Web::WebDriver::Error> error) {
+        GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), on_dialog_closed), [](auto& connection, auto& on_dialog_closed, Optional<Web::WebDriver::Error> error) {
+            if (!connection)
+                return;
             if (error.has_value()) {
-                driver_execution_complete(error.release_value());
+                connection->driver_execution_complete(error.release_value());
                 return;
             }
 
@@ -2561,8 +2699,10 @@ void WebDriverConnection::handle_any_user_prompts(Function<void()> on_dialog_clo
 // The step left of a command whose page was taken away by the navigation it started.
 Web::WebDriver::Response WebDriverConnection::wait_for_navigation()
 {
-    wait_for_navigation_to_complete(GC::create_function(GC::Heap::the(), [this](Web::WebDriver::Response response) {
-        driver_execution_complete(move(response));
+    wait_for_navigation_to_complete(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr()), [](auto& connection, Web::WebDriver::Response response) {
+        if (!connection)
+            return;
+        connection->driver_execution_complete(move(response));
     }));
 
     return JsonValue {};
@@ -2591,7 +2731,7 @@ void WebDriverConnection::wait_for_navigation_to_complete(OnNavigationComplete o
         return;
     }
 
-    auto reset_observers = [](auto& self) {
+    static constexpr auto reset_observers = [](auto& self) {
         if (self.m_navigation_observer) {
             self.m_navigation_observer->set_navigation_complete({});
             self.m_navigation_observer = nullptr;
@@ -2617,36 +2757,42 @@ void WebDriverConnection::wait_for_navigation_to_complete(OnNavigationComplete o
 
     // 6. Wait for the current browsing context’s document readiness state to reach readiness target,
     //    or for the session page load timeout to pass, whichever occurs sooner.
-    auto wait_for_document_readiness = [this, readiness_target, reset_observers]() {
-        reset_observers(*this);
+    auto wait_for_document_readiness = GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), readiness_target), [](auto& connection, auto& readiness_target) {
+        if (!connection)
+            return;
+        reset_observers(*connection);
 
-        auto* document = current_browsing_context().active_document();
+        auto* document = connection->current_browsing_context().active_document();
         if (!document || document->readiness() == readiness_target) {
-            m_navigation_timer->stop_and_fire_timeout_handler();
+            connection->m_navigation_timer->stop_and_fire_timeout_handler();
             return;
         }
 
-        m_document_observer = Web::DOM::DocumentObserver::create(*document);
-        m_document_observer->set_document_readiness_observer([this, readiness_target](Web::HTML::DocumentReadyState readiness) {
+        connection->m_document_observer = Web::DOM::DocumentObserver::create(*document);
+        connection->m_document_observer->set_document_readiness_observer(GC::create_function(GC::Heap::the(), GC::captures(connection, readiness_target), [](auto& connection, auto& readiness_target, Web::HTML::DocumentReadyState readiness) {
+            if (!connection)
+                return;
             if (readiness == readiness_target)
-                m_navigation_timer->stop_and_fire_timeout_handler();
-        });
-    };
+                connection->m_navigation_timer->stop_and_fire_timeout_handler();
+        }));
+    });
 
     // 3. Start a timer. If this algorithm has not completed before timer reaches the session’s session page load timeout
     //    in milliseconds, return an error with error code timeout.
     // NB: The waits below complete by firing this timer's handler early, so it is started before either is armed.
     m_navigation_timer = GC::Heap::the().allocate<GC::Timer>();
 
-    m_navigation_timer->start(m_timeouts_configuration.page_load_timeout.value_or(300'000), GC::create_function(GC::Heap::the(), [this, on_complete, reset_observers]() {
-        reset_observers(*this);
+    m_navigation_timer->start(m_timeouts_configuration.page_load_timeout.value_or(300'000), GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), on_complete), [](auto& connection, auto& on_complete) {
+        if (!connection)
+            return;
+        reset_observers(*connection);
 
-        auto did_time_out = m_navigation_timer->is_timed_out();
-        m_navigation_timer = nullptr;
+        auto did_time_out = connection->m_navigation_timer->is_timed_out();
+        connection->m_navigation_timer = nullptr;
 
         // 7. If the previous step completed by the session page load timeout being reached and the browser does
         //    not have an active user prompt, return error with error code timeout.
-        if (did_time_out && !current_browsing_context().active_document()->page().has_pending_dialog()) {
+        if (did_time_out && !connection->current_browsing_context().active_document()->page().has_pending_dialog()) {
             on_complete->function()(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::Timeout, "Navigation timed out"sv));
             return;
         }
@@ -2660,14 +2806,12 @@ void WebDriverConnection::wait_for_navigation_to_complete(OnNavigationComplete o
     // NB: A navigation matures when its document is activated, which is before that document is ready, so step 6
     //     stands on its own once there is nothing left to mature.
     if (navigable->ongoing_navigation().has<Empty>()) {
-        wait_for_document_readiness();
+        wait_for_document_readiness->function()();
         return;
     }
 
     m_navigation_observer = Web::HTML::NavigationObserver::create(*navigable);
-    m_navigation_observer->set_navigation_complete([wait_for_document_readiness]() {
-        wait_for_document_readiness();
-    });
+    m_navigation_observer->set_navigation_complete(wait_for_document_readiness);
 }
 
 void WebDriverConnection::page_did_open_dialog(Badge<PageClient>)
@@ -2684,6 +2828,7 @@ void WebDriverConnection::page_did_open_dialog(Badge<PageClient>)
     // [[Value]]: null, [[Target]]: empty }, but continue to run the other steps of this algorithm in parallel.
     if (m_current_script_execution_id.has_value()) {
         m_current_script_execution_id.clear();
+        m_script_timer = nullptr;
         driver_execution_complete(JsonValue {});
     }
 }
@@ -2743,21 +2888,23 @@ void WebDriverConnection::wait_for_visibility_state(GC::Ref<GC::Function<void()>
     auto timer = GC::Heap::the().allocate<GC::Timer>();
     m_document_observer = Web::DOM::DocumentObserver::create(*document);
 
-    m_document_observer->set_document_visibility_state_observer([timer, target_visibility_state](Web::HTML::VisibilityState visibility_state) {
+    m_document_observer->set_document_visibility_state_observer(GC::create_function(GC::Heap::the(), GC::captures(timer, target_visibility_state), [](auto& timer, auto& target_visibility_state, Web::HTML::VisibilityState visibility_state) {
         if (visibility_state == target_visibility_state)
             timer->stop_and_fire_timeout_handler();
-    });
+    }));
 
-    timer->start(VISIBILITY_STATE_TIMEOUT_MS, GC::create_function(GC::Heap::the(), [this, on_complete]() {
-        m_document_observer->set_document_visibility_state_observer({});
-        m_document_observer = nullptr;
+    timer->start(VISIBILITY_STATE_TIMEOUT_MS, GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), on_complete), [](auto& connection, auto& on_complete) {
+        if (!connection)
+            return;
+        connection->m_document_observer->set_document_visibility_state_observer(nullptr);
+        connection->m_document_observer = nullptr;
 
         on_complete->function()();
     }));
 }
 
-class ElementLocator final : public JS::Cell {
-    GC_CELL(ElementLocator, JS::Cell);
+class ElementLocator final : public GC::Cell {
+    GC_CELL(ElementLocator, GC::Cell);
     GC_DECLARE_ALLOCATOR(ElementLocator);
 
 public:
@@ -2779,18 +2926,29 @@ public:
     {
     }
 
+    void complete(Web::WebDriver::Response result)
+    {
+        if (m_completed)
+            return;
+        m_completed = true;
+        m_timer->stop();
+        m_on_complete->function()(move(result));
+    }
+
     void search_for_element()
     {
+        // https://w3c.github.io/webdriver/#dfn-find
+        // 7. While elements returned is empty and timer's timeout fired flag is not set:
+        if (m_completed || m_timer->is_timed_out())
+            return;
+
         if (auto result = perform_search(); result.has_value()) {
-            m_on_complete->function()(result.release_value());
+            complete(result.release_value());
             return;
         }
 
-        if (m_timer->is_timed_out())
-            return;
-
-        Web::HTML::queue_a_task(Web::HTML::Task::Source::Unspecified, nullptr, nullptr, GC::create_function(GC::Heap::the(), [this]() {
-            search_for_element();
+        Web::HTML::queue_a_task(Web::HTML::Task::Source::Unspecified, nullptr, nullptr, GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
+            self.search_for_element();
         }));
     }
 
@@ -2841,6 +2999,7 @@ private:
     WebDriverConnection::OnFindComplete m_on_complete;
 
     GC::Ref<GC::Timer> m_timer;
+    bool m_completed { false };
 };
 
 GC_DEFINE_ALLOCATOR(ElementLocator);
@@ -2857,33 +3016,32 @@ void WebDriverConnection::find(Web::WebDriver::LocationStrategy location_strateg
     // 4. Let timer be a new timer.
     auto timer = GC::Heap::the().allocate<GC::Timer>();
 
-    auto wrapped_on_complete = GC::create_function(GC::Heap::the(), [this, on_complete, timer](Web::WebDriver::Response result) {
-        m_element_locator = nullptr;
-        timer->stop();
+    auto wrapped_on_complete = GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), on_complete), [](auto& connection, auto& on_complete, Web::WebDriver::Response result) {
+        if (connection)
+            connection->m_element_locator = nullptr;
 
         on_complete->function()(move(result));
     });
 
+    auto locator = GC::Heap::the().allocate<ElementLocator>(current_browsing_context(), location_strategy, move(selector), get_start_node, wrapped_on_complete, timer);
+    m_element_locator = locator;
+
     // 5. If timeout is not null:
     if (timeout.has_value()) {
         // 1. Start the timer with timer and timeout.
-        timer->start(*timeout, GC::create_function(GC::Heap::the(), [wrapped_on_complete]() {
-            wrapped_on_complete->function()({ JsonArray {} });
+        timer->start(*timeout, GC::create_function(GC::Heap::the(), GC::captures(locator), [](auto& locator) {
+            locator->complete(JsonValue { JsonArray {} });
         }));
     }
 
     // 6. Let elements returned be an empty List.
     // 7. While elements returned is empty and timer's timeout fired flag is not set:
-    m_element_locator = GC::Heap::the().allocate<ElementLocator>(current_browsing_context(), location_strategy, move(selector), get_start_node, wrapped_on_complete, timer);
-    m_element_locator->search_for_element();
+    locator->search_for_element();
 }
 
 // https://w3c.github.io/webdriver/#dfn-extract-the-script-arguments-from-a-request
 ErrorOr<WebDriverConnection::ScriptArguments, Web::WebDriver::Error> WebDriverConnection::extract_the_script_arguments_from_a_request(JsonValue const& payload)
 {
-    // Creating JSON objects below requires an execution context.
-    Web::HTML::TemporaryExecutionContext execution_context { current_browsing_context().active_document()->relevant_settings_object() };
-
     // 1. Let script be the result of getting a property named script from the parameters.
     // 2. If script is not a String, return error with error code invalid argument.
     auto script = TRY(Web::WebDriver::get_property(payload, "script"sv));
@@ -2893,18 +3051,10 @@ ErrorOr<WebDriverConnection::ScriptArguments, Web::WebDriver::Error> WebDriverCo
     auto const& args = *TRY(Web::WebDriver::get_property<JsonArray const*>(payload, "args"sv));
 
     // 5. Let arguments be the result of calling the JSON deserialize algorithm with arguments args.
-    GC::RootVector<JS::Value> arguments;
-    auto& browsing_context = current_browsing_context();
-
-    TRY(args.try_for_each([&](JsonValue const& arg) -> ErrorOr<void, Web::WebDriver::Error> {
-        auto deserialized = TRY(Web::WebDriver::json_deserialize(browsing_context, arg));
-        arguments.append(deserialized);
-
-        return {};
-    }));
+    auto arguments = TRY(Web::WebDriver::json_deserialize_script_arguments(current_browsing_context(), args));
 
     // 6. Return success with data script and arguments.
-    return ScriptArguments { move(script), move(arguments) };
+    return ScriptArguments { move(script), GC::make_root(*arguments) };
 }
 
 // https://w3c.github.io/webdriver/#dfn-delete-cookies
@@ -2948,7 +3098,7 @@ Gfx::IntPoint WebDriverConnection::calculate_absolute_position_of_element(Web::C
 
 Gfx::IntRect WebDriverConnection::calculate_absolute_rect_of_element(Web::DOM::Element const& element)
 {
-    auto bounding_rect = element.get_bounding_client_rect();
+    auto bounding_rect = Web::WebDriver::bounding_client_rect(element);
     auto coordinates = calculate_absolute_position_of_element(bounding_rect);
 
     return {
