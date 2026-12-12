@@ -86,13 +86,21 @@ else
 fi
 
 case "@VCPKG_CMAKE_SYSTEM_NAME@" in
-    FreeBSD|OpenBSD)
+    *BSD)
         MAKE_BINARY="gmake"
         ;;
     *)
         MAKE_BINARY="make"
         ;;
 esac
+
+# Take jobs from Meta/Utils/vcpkg_deps.py's jobserver, which an explicit -j would opt out of. GNU Make takes a FIFO from 4.4.
+MAKE_JOBS="-j${JOBS}"
+if [[ "$MAKEFLAGS" == *--jobserver-auth=fifo:* && "$($MAKE_BINARY --version 2>/dev/null | head -n 1)" =~ ^GNU\ Make\ ([0-9]+)\.([0-9]+) ]]; then
+    if (( BASH_REMATCH[1] > 4 || (BASH_REMATCH[1] == 4 && BASH_REMATCH[2] >= 4) )); then
+        MAKE_JOBS=""
+    fi
+fi
 
 build_ffmpeg() {
     # extract build architecture
@@ -109,13 +117,22 @@ build_ffmpeg() {
 
     sh "$PATH_TO_SRC_DIR/configure" "--prefix=$PATH_TO_PACKAGE_DIR" @CONFIGURE_OPTIONS@ --arch=${BUILD_ARCH} ${!OPTION_VARIABLE} $@
 
+    # FFmpeg 9.1 uses a host-built mscl helper for MSVC -showIncludes tracking.
+    # Windows ARM64 cross-builds lack a native host C compiler (default: gcc).
+    # vcpkg uses fresh build directories, so skip dependency-file generation.
+    MAKE_DEPFLAGS=""
+    if [ "@VCPKG_DETECTED_MSVC@" = "1" ] && [ "@VCPKG_TARGET_ARCHITECTURE@" = "arm64" ]; then
+        MAKE_DEPFLAGS="CC_DEPFLAGS= CXX_DEPFLAGS= OBJCC_DEPFLAGS= AS_DEPFLAGS= HOSTCC_DEPFLAGS="
+    fi
+
     echo "=== BUILDING ==="
 
-    $MAKE_BINARY -j${JOBS} V=1
+    $MAKE_BINARY ${MAKE_JOBS} V=1 $MAKE_DEPFLAGS
 
     echo "=== INSTALLING ==="
 
-    $MAKE_BINARY install
+    # A jobserver would make the install parallel, so keep it serial as it was.
+    MAKEFLAGS= $MAKE_BINARY install $MAKE_DEPFLAGS
 }
 
 cd "$PATH_TO_BUILD_DIR"

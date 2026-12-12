@@ -5,32 +5,26 @@
  */
 
 #include "SVGFEImageElement.h"
-#include <LibCore/Timer.h>
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibWeb/Bindings/SVGFEImageElement.h>
-#include <LibWeb/CSS/ComputedValues.h>
-#include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/PotentialCORSRequest.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
+#include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Namespace.h>
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGFEImageElement);
-
-SVGFEImageElement::SVGFEImageElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGElement(document, qualified_name)
+SVGFEImageElement::SVGFEImageElement(DOM::RustMadePrefix prefix)
+    : SVGElement(prefix)
 {
 }
 
 void SVGFEImageElement::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    SVGFilterPrimitiveStandardAttributes::visit_edges(visitor);
-    SVGURIReferenceMixin::visit_edges(visitor);
     visitor.visit(m_resource_request);
 }
 
@@ -50,8 +44,27 @@ void SVGFEImageElement::attribute_changed(Utf16FlyString const& name, Optional<U
     }
 }
 
+void SVGFEImageElement::adopted_from(DOM::Document& old_document)
+{
+    Base::adopted_from(old_document);
+
+    // NB: See process_href().
+    if (old_document.is_temporary_document_for_fragment_parsing()) {
+        auto href = get_attribute_ns(Optional<Utf16FlyString> {}, SVG::AttributeNames::href);
+        if (!href.has_value())
+            href = get_attribute_ns(Namespace::XLink, SVG::AttributeNames::href);
+        process_href(href);
+    }
+}
+
 void SVGFEImageElement::process_href(Optional<Utf16String> const& href)
 {
+    // AD-HOC: An element in a temporary document for fragment parsing does not fetch anything, so that markup parsed
+    //         into such a document, for example by the Sanitizer API, causes no network requests for elements that
+    //         are never inserted anywhere. The URL is processed once the element is adopted into another document.
+    if (document().is_temporary_document_for_fragment_parsing())
+        return;
+
     if (!href.has_value()) {
         m_href = {};
         return;
@@ -61,19 +74,18 @@ void SVGFEImageElement::process_href(Optional<Utf16String> const& href)
     if (!m_href.has_value())
         return;
 
-    m_resource_request = HTML::SharedResourceRequest::get_or_create(document(), *m_href);
+    m_resource_request = HTML::SharedResourceRequest::get_or_create(document(), *m_href, HTML::CORSSettingAttribute::NoCORS);
     m_resource_request->add_callbacks(
-        [this, resource_request = GC::Root { m_resource_request }] {
-            document().style_computer().style_engine().record_element_style_input_change(style_node_id());
-            document().note_svg_paint_resources_changed();
-            document().schedule_full_accumulated_visual_context_rebuild(Layout::RustFFI::FfiVisualContextGlobalRebuildReason::FilterResourcesChanged);
-            document().set_needs_repaint(Badge<SVGFEImageElement> {}, InvalidateDisplayList::PaintCommands);
-        },
+        GC::create_function(GC::Heap::the(), GC::captures(*this), [](SVGFEImageElement& self) {
+            self.document().note_svg_paint_resources_changed();
+            self.document().schedule_full_accumulated_visual_context_rebuild(Layout::RustFFI::VisualContextUpdateScope::EveryBox);
+            self.document().set_needs_repaint(Badge<SVGFEImageElement> {}, InvalidateDisplayList::PaintCommands);
+        }),
         nullptr);
 
     if (m_resource_request->needs_fetching()) {
         auto request = HTML::create_potential_CORS_request(*m_href, Fetch::Infrastructure::Request::Destination::Image, HTML::CORSSettingAttribute::NoCORS);
-        request->set_client(&document().relevant_settings_object());
+        request->set_client(document().relevant_settings_object().address());
         m_resource_request->fetch_resource(request);
     }
 }
@@ -85,32 +97,32 @@ GC::Ptr<HTML::DecodedImageData> SVGFEImageElement::image_data() const
     return m_resource_request->image_data();
 }
 
-Optional<Gfx::DecodedImageFrame> SVGFEImageElement::current_image_frame(Gfx::IntSize size) const
-{
-    if (auto data = image_data())
-        return data->default_frame(size);
-    return {};
 }
 
-Optional<Gfx::IntRect> SVGFEImageElement::content_rect() const
+namespace Web::Layout::RustFFI {
+
+// NB: The filter graph that Rust builds draws the image of an feImage with these, see Rust/src/svg/filter.rs.
+bool web_svg_fe_image_natural_size(DOM::Node const* node, float* width, float* height, float* aspect_ratio)
 {
-    auto bitmap = current_image_frame();
-    if (!bitmap.has_value())
-        return {};
-    auto computed_style = this->computed_style();
-    if (!computed_style)
-        return {};
-    auto width = computed_style->width().to_px(0);
-    if (width == 0)
-        width = bitmap->width();
+    auto image_data = as<SVG::SVGFEImageElement>(*node).image_data();
+    if (!image_data)
+        return false;
+    auto natural_size = image_data->natural_size();
+    *width = natural_size.width.map([](auto width) { return width.to_float(); }).value_or(0);
+    *height = natural_size.height.map([](auto height) { return height.to_float(); }).value_or(0);
+    *aspect_ratio = natural_size.aspect_ratio.map([](auto ratio) { return ratio.to_float(); }).value_or(0);
+    return true;
+}
 
-    auto height = computed_style->height().to_px(0);
-    if (height == 0)
-        height = bitmap->height();
-
-    auto x = computed_style->x().to_px(0);
-    auto y = computed_style->y().to_px(0);
-    return Gfx::enclosing_int_rect({ x, y, width, height });
+void* web_svg_fe_image_frame(DOM::Node const* node, i32 width, i32 height)
+{
+    auto image_data = as<SVG::SVGFEImageElement>(*node).image_data();
+    if (!image_data)
+        return nullptr;
+    auto frame = image_data->default_frame({ width, height });
+    if (!frame.has_value())
+        return nullptr;
+    return new Gfx::DecodedImageFrame { frame.release_value() };
 }
 
 }

@@ -12,6 +12,8 @@
 #include <AK/String.h>
 #include <AK/Types.h>
 #include <AK/Vector.h>
+#include <LibIPC/File.h>
+#include <LibURL/Forward.h>
 #include <LibWebCommon/Forward.h>
 #include <LibWebCommon/WebView/Utilities.h>
 #include <LibWebView/Forward.h>
@@ -20,7 +22,16 @@ namespace WebView {
 
 WEBVIEW_API ErrorOr<Web::HTML::SelectedFile> create_selected_file(ByteString const&);
 
-ErrorOr<JsonObject> read_json_file(ByteString const& path);
-ErrorOr<void> write_json_file(ByteString const& path, JsonValue const& value);
+// Opens a local file a renderer asked for, read-only, once its symbolic links are resolved. Anything but a regular file
+// or a directory is refused, as Core::File::open_regular_file_or_directory() refuses it, and so is a file on devfs on
+// macOS, or a process information or sysfs file on Linux.
+WEBVIEW_API ErrorOr<IPC::File> open_local_file_for_renderer(ByteString const& path);
+
+WEBVIEW_API ErrorOr<JsonObject> read_json_file(ByteString const& path);
+
+// Shown by the desktop for an inhibition of sleep, as "Playing audio on example.com". Any application can read it, so
+// private pages leave their site out.
+WEBVIEW_API ByteString sleep_inhibition_reason(StringView activity, URL::URL const&, IsPrivate);
+WEBVIEW_API ErrorOr<void> write_json_file(ByteString const& path, JsonValue const& value);
 
 }

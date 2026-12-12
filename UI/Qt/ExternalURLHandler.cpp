@@ -14,6 +14,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/System.h>
 #include <LibThreading/ThreadPool.h>
+#include <LibWebView/DesktopPortal.h>
 #include <UI/Qt/ExternalURLActivationToken.h>
 #include <UI/Qt/ExternalURLHandler.h>
 #include <gio/gdesktopappinfo.h>
@@ -158,7 +159,11 @@ public:
     virtual void launch(URL::URL const& url, LaunchCallback callback) const override
     {
         NonnullRefPtr protected_this { *this };
-        request_external_url_activation_token([protected_this = move(protected_this), url, callback = move(callback)](Optional<String> activation_token) mutable {
+
+        auto const* desktop_id_ptr = g_app_info_get_id(m_app_info);
+        auto desktop_id = desktop_id_ptr ? StringView { desktop_id_ptr, strlen(desktop_id_ptr) } : StringView {};
+
+        request_external_url_activation_token(desktop_id, [protected_this = move(protected_this), url, callback = move(callback)](Optional<String> activation_token) mutable {
             callback(protected_this->launch(url, activation_token));
         });
     }
@@ -196,6 +201,23 @@ private:
     GAppInfo* m_app_info { nullptr };
 };
 
+// A sandbox hides the desktop's applications from GIO, so a sandboxed browser leaves the choice of application to the
+// desktop's OpenURI portal.
+class PortalExternalURLHandler final : public WebView::ExternalURLHandler {
+public:
+    PortalExternalURLHandler()
+        : WebView::ExternalURLHandler({}, false)
+    {
+    }
+
+    virtual void launch(URL::URL const& url, LaunchCallback callback) const override
+    {
+        request_external_url_activation_token({}, [url, callback = move(callback)](Optional<String> activation_token) mutable {
+            WebView::open_uri_through_portal(url, activation_token, move(callback));
+        });
+    }
+};
+
 void initialize_external_url_handler(Core::EventLoop& main_thread_event_loop)
 {
     VERIFY(!s_main_thread_event_loop);
@@ -211,6 +233,13 @@ void resolve_external_url_handler(URL::URL const& url, String ladybird_desktop_i
         ladybird_desktop_id = MUST(String::from_utf8(default_ladybird_desktop_id));
     else if (!ladybird_desktop_id.bytes_as_string_view().ends_with(".desktop"sv))
         ladybird_desktop_id = MUST(String::formatted("{}.desktop", ladybird_desktop_id));
+    if (WebView::is_in_an_app_sandbox()) {
+        s_main_thread_event_loop->deferred_invoke([callback = move(callback)]() mutable {
+            callback(adopt_ref(*new PortalExternalURLHandler));
+        });
+        return;
+    }
+
     auto ladybird_desktop_file = current_process_desktop_file();
     Threading::ThreadPool::the().submit([scheme = move(scheme), ladybird_desktop_id = move(ladybird_desktop_id), ladybird_desktop_file = move(ladybird_desktop_file), callback = move(callback)]() mutable {
         RefPtr<WebView::ExternalURLHandler> handler;

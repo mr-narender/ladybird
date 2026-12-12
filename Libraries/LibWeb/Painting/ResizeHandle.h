@@ -16,16 +16,21 @@ public:
     static NonnullRefPtr<ResizeHandle> create(Layout::NodeArena&, Compositing::RustFFI::NodeSlotId);
 
     virtual MouseAction handle_pointer_event(Utf16FlyString const& type, unsigned button, CSSPixelPoint visual_viewport_position) override;
-    virtual void mouse_enter() override { }
-    virtual void mouse_leave() override { }
 
     virtual Optional<CSS::CursorPredefined> cursor() const override;
 
 private:
     ResizeHandle(Layout::NodeArena&, Compositing::RustFFI::NodeSlotId);
 
+    // https://drafts.csswg.org/css-ui#resize
+    struct ResizeAction {
+        AK_ALLOC_WITH_KMALLOC;
+        CSSPixelPoint pointer_down_origin;
+        CSSPixelSize initial_border_box_size;
+    };
+
     GC::Weak<DOM::Element> m_element;
-    OwnPtr<ElementResizeAction> m_resize_action;
+    OwnPtr<ResizeAction> m_resize_action;
 };
 
 }

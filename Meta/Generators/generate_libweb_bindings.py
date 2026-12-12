@@ -17,24 +17,21 @@ from typing import TextIO
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
 from Generators.libweb_bindings import interfaces
+from Generators.libweb_bindings import rust_bindings
+from Generators.libweb_bindings import rust_types
 from Generators.libweb_bindings.context import GenerationContext
-from Generators.libweb_bindings.global_mixins import write_global_mixin_header
 from Generators.libweb_bindings.includes import GeneratedIncludes
 from Generators.libweb_bindings.intrinsics import collect_interface_sets
-from Generators.libweb_bindings.intrinsics import write_exposed_interface_header
-from Generators.libweb_bindings.intrinsics import write_exposed_interface_implementation
 from Generators.libweb_bindings.intrinsics import write_intrinsic_definitions_header
 from Generators.libweb_bindings.intrinsics import write_intrinsic_definitions_implementation
 from Generators.libweb_bindings.intrinsics import write_wrapper_factory_implementation
-from Generators.libweb_bindings.structured_serialize import write_structured_serialize_bindings_implementation
+from Generators.libweb_bindings.json_conversions import check_no_cpp_json_conversions
+from Generators.libweb_bindings.rust_interface_objects import write_rust_interface_objects
+from Generators.libweb_bindings.rust_interface_objects import write_rust_wrapper_classes
+from Generators.libweb_bindings.rust_usage import DefinitionUsage
 from Generators.libweb_bindings.to_idl_value import dictionaries_in_dependency_order
-from Generators.libweb_bindings.to_idl_value import write_dictionary_conversion
 from Generators.libweb_bindings.to_idl_value import write_dictionary_declaration
-from Generators.libweb_bindings.to_idl_value import write_enumeration_conversion
-from Generators.libweb_bindings.to_idl_value import write_enumeration_declaration
 from Generators.libweb_bindings.to_idl_value import write_enumeration_definition
-from Generators.libweb_bindings.to_js_value import write_dictionary_to_javascript_value_conversion
-from Generators.libweb_bindings.to_js_value import write_dictionary_to_javascript_value_declaration
 from Generators.libweb_bindings.to_js_value import write_enumeration_to_javascript_value_conversion
 from Generators.libweb_bindings.to_js_value import write_enumeration_to_javascript_value_declaration
 from Utils.webidl_parser import Module
@@ -101,22 +98,24 @@ def write_common_enumerations_header(out: TextIO, module: Module) -> None:
     out.write("} // namespace Web::Bindings\n")
 
 
-def write_idl_header(out: TextIO, module: Module, context: GenerationContext) -> None:
+def write_idl_header(out: TextIO, module: Module, context: GenerationContext, usage: DefinitionUsage) -> None:
     includes = GeneratedIncludes(local_type_names(module))
     body = StringIO()
 
     if module.enumerations:
         includes.add(f"LibWebCommon/Bindings/{module.path.stem}.h")
 
-    interfaces.write_declaration(body, includes, context, module.interface)
+    # NB: The bindings of an interface implemented in Rust are all Rust code.
+    if module.interface is not None and not rust_bindings.is_implemented_in_rust(module.interface):
+        interfaces.write_declaration(body, includes, context, module.interface)
 
     for enumeration in module.enumerations:
-        write_enumeration_declaration(body, enumeration, includes)
         write_enumeration_to_javascript_value_declaration(body, enumeration, includes)
 
-    for dictionary in dictionaries_in_dependency_order(module.dictionaries, context):
+    # NB: A dictionary that only the bindings of the interfaces implemented in Rust convert has no C++ representation.
+    for dictionary in dictionaries_in_dependency_order(usage.cpp_dictionaries(module), context):
         write_dictionary_declaration(body, dictionary, includes, context)
-        write_dictionary_to_javascript_value_declaration(body, dictionary)
+        check_no_cpp_json_conversions(dictionary)
 
     out.write("#pragma once\n\n")
     includes.write(out)
@@ -125,49 +124,31 @@ def write_idl_header(out: TextIO, module: Module, context: GenerationContext) ->
     out.write("} // namespace Web::Bindings\n")
 
 
-def write_idl_implementation(out: TextIO, module: Module, context: GenerationContext) -> None:
+def write_idl_implementation(out: TextIO, module: Module, context: GenerationContext, usage: DefinitionUsage) -> None:
     includes = GeneratedIncludes(local_type_names(module))
     includes.add_binding(module.path.stem)
     body = StringIO()
 
-    interfaces.write_implementation(body, includes, context, module.interface)
+    if module.interface is not None and not rust_bindings.is_implemented_in_rust(module.interface):
+        interfaces.write_implementation(body, includes, context, module.interface)
 
     for enumeration in module.enumerations:
-        write_enumeration_conversion(body, enumeration, includes)
         write_enumeration_to_javascript_value_conversion(body, enumeration)
 
-    for dictionary in module.dictionaries:
-        write_dictionary_conversion(body, dictionary, includes, context)
-        write_dictionary_to_javascript_value_conversion(body, dictionary, includes, context)
-
     includes.write(out)
     out.write("namespace Web::Bindings {\n\n")
     out.write(body.getvalue())
     out.write("} // namespace Web::Bindings\n")
 
 
-def write_global_mixin_idl_header(out: TextIO, interface, context: GenerationContext) -> None:
-    includes = GeneratedIncludes()
-    body = StringIO()
-
-    write_global_mixin_header(body, context, includes, interface)
-
-    out.write("""/*
- * Copyright (c) 2026-present, the Ladybird developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-""")
-    includes.write(out)
-    out.write("namespace Web::Bindings {\n\n")
-    out.write(body.getvalue())
-    out.write("} // namespace Web::Bindings\n")
+def write_rust_bindings(out: TextIO, context: GenerationContext, usage: DefinitionUsage, interface_sets) -> None:
+    rust_bindings.write_rust_bindings(out, context, usage, interface_sets.intrinsics)
+    values = rust_bindings.interface_name_values(interface_sets.intrinsics)
+    write_rust_interface_objects(out, context, interface_sets, values)
+    write_rust_wrapper_classes(out, context, interface_sets, values)
 
 
-def write_forward_header(out: TextIO, modules: List[Module]) -> None:
+def write_forward_header(out: TextIO, modules: List[Module], usage: DefinitionUsage) -> None:
     out.write(
         """#pragma once
 
@@ -179,6 +160,9 @@ def write_forward_header(out: TextIO, modules: List[Module]) -> None:
     for module in modules:
         interface = module.interface
         if interface is None or interface.is_namespace:
+            continue
+        # NB: An interface implemented in Rust has a C++ class only if the C++ bindings convert objects of it.
+        if rust_bindings.is_implemented_in_rust(interface) and interface.name not in usage.rust_interfaces_named_by_cpp:
             continue
 
         namespace_name = cpp_namespace_for_module_path(interface.path)
@@ -200,7 +184,7 @@ def write_forward_header(out: TextIO, modules: List[Module]) -> None:
 """
         )
 
-    dictionary_names = {dictionary.name for module in modules for dictionary in module.dictionaries}
+    dictionary_names = {dictionary.name for module in modules for dictionary in usage.cpp_dictionaries(module)}
 
     out.write(
         """namespace Web::Bindings {
@@ -259,6 +243,17 @@ def main() -> int:
 
     context = GenerationContext(modules)
     modules = context.modules
+    # NB: The list says which definitions the Rust bindings pass script values without the brand of a wrapper world.
+    dependency_paths.append(rust_types.RAW_SCRIPT_VALUE_DEFINITIONS_PATH)
+
+    interface_sets = collect_interface_sets(modules)
+
+    try:
+        usage = DefinitionUsage(context)
+        rust_bindings.check_rust_bindings(context, usage, interface_sets.intrinsics)
+    except rust_bindings.UnsupportedByRustBindings as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
 
     output_files: List[Path] = []
 
@@ -268,78 +263,42 @@ def main() -> int:
         implementation_path = output_directory / f"{path.stem}.cpp"
 
         common_header_path = common_output_directory / f"{path.stem}.h"
-        write_generated_file(header_path, write_idl_header, module, context)
-        write_generated_file(implementation_path, write_idl_implementation, module, context)
+        write_generated_file(header_path, write_idl_header, module, context, usage)
+        write_generated_file(implementation_path, write_idl_implementation, module, context, usage)
         write_generated_file(common_header_path, write_common_enumerations_header, module)
         output_files.append(common_header_path)
 
         output_files.append(header_path)
         output_files.append(implementation_path)
 
-    interface_sets = collect_interface_sets(modules)
-
     intrinsic_definitions_header_path = output_directory / "IntrinsicDefinitions.h"
     intrinsic_definitions_implementation_path = output_directory / "IntrinsicDefinitions.cpp"
 
     write_generated_file(intrinsic_definitions_header_path, write_intrinsic_definitions_header, interface_sets)
     write_generated_file(
-        intrinsic_definitions_implementation_path, write_intrinsic_definitions_implementation, interface_sets
+        intrinsic_definitions_implementation_path, write_intrinsic_definitions_implementation, interface_sets, context
     )
     output_files.extend([intrinsic_definitions_header_path, intrinsic_definitions_implementation_path])
 
-    for class_name in ("Window", "DedicatedWorker", "SharedWorker", "AudioWorklet"):
-        exposed_interface_header_path = output_directory / f"{class_name}ExposedInterfaces.h"
-        write_generated_file(exposed_interface_header_path, write_exposed_interface_header, class_name)
-        output_files.append(exposed_interface_header_path)
-
-    exposed_interface_implementations = [
-        ("Window", interface_sets.window_exposed),
-        ("DedicatedWorker", interface_sets.dedicated_worker_exposed),
-        ("SharedWorker", interface_sets.shared_worker_exposed),
-        ("AudioWorklet", interface_sets.audio_worklet_exposed),
-    ]
-    for class_name, exposed_interfaces in exposed_interface_implementations:
-        exposed_interface_implementation_path = output_directory / f"{class_name}ExposedInterfaces.cpp"
-        write_generated_file(
-            exposed_interface_implementation_path,
-            write_exposed_interface_implementation,
-            class_name,
-            exposed_interfaces,
-        )
-        output_files.append(exposed_interface_implementation_path)
-
     forward_header_path = output_directory / "Forward.h"
-    write_generated_file(forward_header_path, write_forward_header, modules)
+    write_generated_file(forward_header_path, write_forward_header, modules, usage)
     output_files.append(forward_header_path)
 
-    for global_mixin_interface_name in (
-        "AudioWorkletGlobalScope",
-        "DedicatedWorkerGlobalScope",
-        "SharedWorkerGlobalScope",
-        "Window",
-    ):
-        global_mixin_interface = context.interfaces.get(global_mixin_interface_name)
-        if global_mixin_interface is not None:
-            global_mixin_header_path = output_directory / f"{global_mixin_interface_name}GlobalMixin.h"
-            write_generated_file(
-                global_mixin_header_path,
-                write_global_mixin_idl_header,
-                global_mixin_interface,
-                context,
-            )
-            output_files.append(global_mixin_header_path)
-
     wrapper_factory_implementation_path = output_directory / "WrapperFactory.cpp"
-    write_generated_file(wrapper_factory_implementation_path, write_wrapper_factory_implementation, interface_sets)
+    write_generated_file(
+        wrapper_factory_implementation_path, write_wrapper_factory_implementation, interface_sets, context
+    )
     output_files.append(wrapper_factory_implementation_path)
 
-    structured_serialize_bindings_implementation_path = output_directory / "StructuredSerializeBindings.cpp"
-    write_generated_file(
-        structured_serialize_bindings_implementation_path,
-        write_structured_serialize_bindings_implementation,
-        interface_sets.intrinsics,
-    )
-    output_files.append(structured_serialize_bindings_implementation_path)
+    rust_bindings_path = output_directory / "RustBindings.rs"
+    write_generated_file(rust_bindings_path, write_rust_bindings, context, usage, interface_sets)
+    output_files.append(rust_bindings_path)
+
+    try:
+        rust_types.check_raw_script_value_definitions()
+    except rust_bindings.UnsupportedByRustBindings as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
 
     if arguments.depfile is not None:
         generate_depfile(arguments.depfile, dependency_paths, output_files)

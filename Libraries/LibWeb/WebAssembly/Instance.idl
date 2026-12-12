@@ -1,7 +1,8 @@
 // https://webassembly.github.io/spec/js-api/#instances
-[LegacyNamespace=WebAssembly, Exposed=*]
+// AD-HOC: Script of another wrapper world gets a clone of the object, or null, never a wrapper of it.
+[LegacyNamespace=WebAssembly, Exposed=*, ImplementedIn=Rust, NotSharedAcrossWorlds]
 interface Instance {
-    [ImplementedInBindings] constructor(Module module, optional object importObject);
+    constructor(Module module, optional object importObject);
 
-    [ImplementedInBindings, NeedsCallerRealm] readonly attribute object exports;
+    readonly attribute object exports;
 };

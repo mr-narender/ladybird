@@ -12,27 +12,27 @@
 #include <LibGC/Ptr.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
+#include <LibWeb/Layout/NodeArena.h>
 #include <LibWebCommon/PixelUnits.h>
 
 namespace Web::Painting {
 
-using Compositing::MomentumFlingEstimator;
-using Compositing::SnapAreaGeometry;
 using Compositing::SnapAreaIdentity;
-using Compositing::SnapAxes;
-using Compositing::SnapContainerGeometry;
 using Compositing::SnapDestination;
 using Compositing::SnappedAreas;
 using Compositing::SnapSelectionStrategy;
 
-WEB_API Compositing::SnapAxes snap_axes_of_scroll_container(Layout::Node const& snap_container);
+enum class RegisterScrollSnapContainer : u8 {
+    No,
+    Yes,
+};
 
-WEB_API bool is_scroll_snap_container(Layout::Node const&);
+// Whether the box is a scroll snap container, which the render state registers for the next re-snap where asked to.
+WEB_API bool is_scroll_snap_container(Layout::Node const&, RegisterScrollSnapContainer = RegisterScrollSnapContainer::No);
 
-// The geometry snap position selection runs over, collected from the layout of a snap container and of the snap areas
-// it captures.
-WEB_API Optional<Compositing::SnapContainerGeometry> snap_container_geometry(Layout::Node const& snap_container);
-WEB_API Vector<Compositing::SnapAreaGeometry> collect_snap_areas(Layout::Node const& snap_container);
+// Notes that the document may have scroll snap areas where a scroll container a layout tree build gave a style is a scroll
+// snap container, which the render state registers, or forgets its snapped areas if it does not snap.
+WEB_API void take_built_scroll_container(Layout::BegunRead const&, DOM::Document&, Compositing::RustFFI::NodeSlotId, bool is_scroll_snap_container);
 
 WEB_API Compositing::SnapDestination adjust_scroll_destination_for_snapping(Layout::Node const& snap_container, CSSPixelPoint destination, Compositing::SnapSelectionStrategy const& strategy = {});
 

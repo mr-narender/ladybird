@@ -6,14 +6,19 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
 #include <AK/Utf16StringBuilder.h>
-#include <LibWeb/CSS/CounterStyle.h>
-#include <LibWeb/CSS/CounterStyleDefinition.h>
+#include <LibCore/EventLoop.h>
+#include <LibCore/Timer.h>
+#include <LibFetch/Loader/ContentBlocker.h>
+#include <LibFetch/Loader/LoaderConfig.h>
 #include <LibWeb/CSS/Enums.h>
 #include <LibWeb/CSS/FontFaceSet.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/PropertyID.h>
+#include <LibWeb/CSS/RustMediaList.h>
+#include <LibWeb/CSS/StyleComputeFFI.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleScope.h>
@@ -23,9 +28,12 @@
 #include <LibWeb/ComputedValuesRustFFI.h>
 #include <LibWeb/DOM/AdoptedStyleSheets.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/Loader/ContentBlocker.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWeb/Platform/EventLoopPlugin.h>
+#include <LibWeb/ValueParserRustFFI.h>
 
 namespace Web::CSS {
 
@@ -104,10 +112,9 @@ void StyleScope::add_sheet(StyleSheetState& sheet, StyleEngineUpdate style_engin
 {
     sheet.add_owning_document_or_shadow_root(node());
 
-    sheet.load_pending_image_resources(document());
-
     insert_sheet_in_tree_order(sheet);
-    document().fonts()->synchronize_css_connected_font_order();
+    if (m_node->is_document())
+        document().fonts()->synchronize_css_connected_font_order();
 
     if (style_engine_update == StyleEngineUpdate::Record)
         record_stylesheet_attached(sheet, node(), following_sheet(sheet));
@@ -167,6 +174,10 @@ StyleSheetState* StyleScope::following_sheet(StyleSheetState& sheet)
                 following = &adopted_sheet;
         });
     }
+
+    // Injected author sheets cascade after every sheet of the document, adopted or not.
+    if (!following)
+        following = first_injected_author_style_sheet();
     return following;
 }
 
@@ -176,6 +187,8 @@ void StyleScope::remove_sheet(StyleSheetState& sheet, StyleEngineUpdate style_en
     sheet.remove_owning_document_or_shadow_root(node());
     bool did_remove = m_style_sheets.remove_first_matching([&](auto& entry) { return entry.ptr() == &sheet; });
     VERIFY(did_remove);
+    if (m_node->is_document())
+        document().fonts()->synchronize_css_connected_font_order();
     if (style_engine_update == StyleEngineUpdate::Record)
         record_stylesheet_detached(sheet, node());
 
@@ -195,7 +208,8 @@ void StyleScope::move_sheet(StyleSheetState& sheet, StyleScope& destination)
     VERIFY(position.has_value());
     m_style_sheets.remove(*position);
     insert_sheet_in_tree_order(sheet);
-    document().fonts()->synchronize_css_connected_font_order();
+    if (m_node->is_document())
+        document().fonts()->synchronize_css_connected_font_order();
     record_stylesheet_attached(sheet, node(), following_sheet(sheet));
     invalidate_rule_cache_after_style_sheet_change(node(), sheet);
 }
@@ -206,16 +220,13 @@ void StyleScope::attach_sheet_to_style_engine(StyleSheetState& sheet)
     record_stylesheet_conditions(sheet, node(), !sheet.disabled() && sheet.native_media_list().matches());
 }
 
-NonnullRefPtr<StyleCache> StyleCache::create()
-{
-    return adopt_ref(*new StyleCache);
-}
-
 void StyleScope::visit_edges(GC::Cell::Visitor& visitor)
 {
     visitor.visit(m_node);
     visitor.visit(m_user_style_sheet);
     visitor.visit(m_style_sheets);
+    for (auto& injected_sheet : m_injected_style_sheets)
+        visitor.visit(injected_sheet.sheet);
 }
 
 StyleScope::StyleScope(GC::Ref<DOM::Node> node)
@@ -223,155 +234,75 @@ StyleScope::StyleScope(GC::Ref<DOM::Node> node)
 {
 }
 
-StyleScope::~StyleScope() = default;
-
-bool SheetSetStyleCacheRegistry::entry_is_current(Entry const& entry)
+StyleScope::~StyleScope()
 {
-    for (size_t i = 0; i < entry.sheets.size(); ++i) {
-        if (entry.sheets[i]->shared_style_cache_generation() != entry.sheet_generations[i])
-            return false;
-    }
-    return true;
+    Parser::ValueParserFFI::rust_counter_styles_release(m_counter_styles);
+    StyleEngineFFI::style_engine_published_position_try_rules_release(m_published_position_try_rules);
 }
 
-static u32 hash_sheet_set(Vector<NonnullRefPtr<StyleSheetState>> const& sheets)
+// The rule cache of every scope that defines no rule.
+static StyleRuleCache const& empty_rule_cache()
 {
-    u32 hash = u64_hash(sheets.size());
-    for (auto const& sheet : sheets)
-        hash = pair_int_hash(hash, ptr_hash(sheet.ptr()));
-    return hash;
+    static auto& cache = *new StyleRuleCache;
+    return cache;
 }
 
-NonnullRefPtr<StyleCache> SheetSetStyleCacheRegistry::ensure_style_cache_for_sheet_set(Vector<NonnullRefPtr<StyleSheetState>> const& sheets)
+bool StyleScope::has_active_author_sheets() const
 {
-    auto hash = hash_sheet_set(sheets);
-    if (auto entries = m_entries_by_hash.get(hash); entries.has_value()) {
-        entries->remove_all_matching([](Entry const& entry) { return !entry_is_current(entry); });
-        for (auto& entry : *entries) {
-            if (entry.sheets == sheets)
-                return entry.style_cache;
-        }
-    }
-
-    // NB: Entries are only revalidated when their bucket is consulted, so purge entries registry-wide on every
-    //     insert: stale ones, and current ones whose cache no longer has any scope using it (the registry holds
-    //     the only reference). Otherwise abandoned sheet sets would keep their sheets and built caches alive
-    //     through visit_edges for the lifetime of the document. Inserts only happen once per distinct sheet set
-    //     and generation, so this walk stays rare.
-    m_entries_by_hash.remove_all_matching([](auto&, Vector<Entry>& entries) {
-        entries.remove_all_matching([](Entry const& entry) { return !entry_is_current(entry) || entry.style_cache->ref_count() == 1; });
-        return entries.is_empty();
-    });
-
-    Entry entry {
-        .sheets = sheets,
-        .sheet_generations = {},
-        .style_cache = StyleCache::create(),
-    };
-    entry.sheet_generations.ensure_capacity(sheets.size());
-    for (auto const& sheet : sheets)
-        entry.sheet_generations.append(sheet->shared_style_cache_generation());
-
-    auto style_cache = entry.style_cache;
-    m_entries_by_hash.ensure(hash).append(move(entry));
-    return style_cache;
-}
-
-void SheetSetStyleCacheRegistry::visit_edges(GC::Cell::Visitor& visitor)
-{
-    for (auto& [hash, entries] : m_entries_by_hash) {
-        for (auto& entry : entries) {
-            visitor.visit(entry.sheets);
-        }
-    }
-}
-
-StyleCache& StyleScope::ensure_style_cache()
-{
-    if (m_style_cache)
-        return *m_style_cache;
-
-    // NB: A quirks-mode scope folds id and class name case into its bucket keys, and neither shared cache
-    //     below keys on that, so such a scope keeps its own cache.
-    if (auto* shadow_root = as_if<DOM::ShadowRoot>(*m_node); shadow_root && !document().page().user_style().has_value() && !document().in_quirks_mode()) {
-        Vector<NonnullRefPtr<StyleSheetState>> sheets;
-        bool all_sheets_are_constructed = true;
-        shadow_root->for_each_active_css_style_sheet([&](StyleSheetState& style_sheet) {
-            if (!style_sheet.constructed())
-                all_sheets_are_constructed = false;
-            else
-                sheets.append(style_sheet);
-        });
-
-        if (all_sheets_are_constructed && !sheets.is_empty()) {
-            if (sheets.size() == 1) {
-                m_style_cache = sheets.first()->shared_single_constructed_sheet_style_cache();
-                return *m_style_cache;
-            }
-
-            // OPTIMIZATION: Scopes whose active stylesheets are the same ordered set of constructed sheets can
-            //               share one cache, for the same reason the single-constructed-sheet cache above is
-            //               shareable: the contents only depend on the sheets and document-wide state.
-            m_style_cache = document().sheet_set_style_cache_registry().ensure_style_cache_for_sheet_set(sheets);
-            return *m_style_cache;
-        }
-    }
-
-    m_style_cache = StyleCache::create();
-    return *m_style_cache;
-}
-
-StyleCache& StyleScope::ensure_style_cache() const
-{
-    return const_cast<StyleScope&>(*this).ensure_style_cache();
+    bool has_active_author_sheets = false;
+    for_each_active_css_style_sheet([&](auto&) { has_active_author_sheets = true; });
+    return has_active_author_sheets;
 }
 
 void StyleScope::build_rule_cache()
 {
-    auto& style_cache = ensure_style_cache();
-
-    if (!style_cache.rule_cache) {
-        ++document().style_invalidation_counters().scope_rule_cache_builds;
-
-        style_cache.rule_cache = make<StyleRuleCache>();
-        ++style_cache.rule_cache_generation;
-        populate_rule_cache(*style_cache.rule_cache);
+    // OPTIMIZATION: A shadow root's scope holds only its own sheets, so one with no active sheet defines no rule, and
+    //               has nothing to publish where it never published anything. That spares a rule cache for every shadow
+    //               root without sheets, such as the user-agent shadow tree of each form control. rule_cache() answers
+    //               with an empty one, shared by all of them, until a sheet change invalidates this scope's.
+    if (!m_rule_cache.has_value() && !m_node->is_document() && !m_has_published_named_layer_order && !m_has_published_animation_keyframes
+        && !m_published_position_try_rules && !has_active_author_sheets()) {
+        m_has_published_rule_cache = true;
+        return;
     }
 
-    // A constructed-sheet cache can be shared by several shadow scopes. Its keyframes and other
-    // reference data are reusable, but each scope owns a distinct engine layer order and publishes
-    // this cache generation into that slot once.
-    if (m_published_layer_order_generation != style_cache.rule_cache_generation) {
+    if (!m_rule_cache.has_value()) {
+        m_rule_cache.emplace();
+        add_rules_to_rule_cache(CascadeOrigin::Author);
+
+        // NB: A shadow root's scope holds only its own sheets. What the user and user-agent sheets define is found
+        //     in the document's scope, where every name a shadow root's scope does not define is looked for next.
+        if (m_node->is_document()) {
+            build_user_style_sheet_if_needed();
+
+            // A user-agent sheet is a process-wide singleton with no owning document, so nothing that walks a
+            // document's own sheets ever evaluates its media rules. Its `@media` answers are still per
+            // document - `(scripting)` is - so they are evaluated here, where the rule cache that consumes
+            // them is built. Without this the cache is built against whatever state some other document
+            // happened to leave behind, and `noscript` keeps the UA sheet's `display: none` only by accident.
+            for (auto origin : { CascadeOrigin::UserAgent, CascadeOrigin::User }) {
+                for_each_stylesheet(origin, [&](StyleSheetState& sheet) {
+                    sheet.evaluate_media_queries(document());
+                });
+            }
+            add_rules_to_rule_cache(CascadeOrigin::User);
+            add_rules_to_rule_cache(CascadeOrigin::UserAgent);
+        }
+    }
+
+    if (!m_has_published_rule_cache) {
         publish_cascade_layer_order();
-        m_published_layer_order_generation = style_cache.rule_cache_generation;
+        publish_animation_keyframes();
+        publish_position_try_rules();
+        m_has_published_rule_cache = true;
     }
-}
-
-void StyleScope::populate_rule_cache(StyleRuleCache& rule_cache)
-{
-    build_user_style_sheet_if_needed();
-
-    // A user-agent sheet is a process-wide singleton with no owning document, so nothing that walks a
-    // document's own sheets ever evaluates its media rules. Its `@media` answers are still per
-    // document - `(scripting)` is - so they are evaluated here, where the rule cache that consumes
-    // them is built. Without this the cache is built against whatever state some other document
-    // happened to leave behind, and `noscript` keeps the UA sheet's `display: none` only by accident.
-    for (auto origin : { CascadeOrigin::UserAgent, CascadeOrigin::User }) {
-        for_each_stylesheet(origin, [&](StyleSheetState& sheet) {
-            sheet.evaluate_media_queries(document());
-        });
-    }
-
-    make_rule_cache_for_cascade_origin(CascadeOrigin::Author, rule_cache);
-    make_rule_cache_for_cascade_origin(CascadeOrigin::User, rule_cache);
-    make_rule_cache_for_cascade_origin(CascadeOrigin::UserAgent, rule_cache);
 }
 
 void StyleScope::invalidate_style_cache()
 {
-    invalidate_counter_style_cache();
-    m_style_cache = nullptr;
-    m_published_layer_order_generation = 0;
+    document().note_style_sheet_set_change();
+    m_rule_cache.clear();
+    m_has_published_rule_cache = false;
     // The registered custom properties cache is built from the document's active stylesheets, so it only needs a
     // rebuild when the document scope's rule set changes.
     if (m_node->is_document())
@@ -380,22 +311,107 @@ void StyleScope::invalidate_style_cache()
 
 void StyleScope::invalidate_user_style_sheet()
 {
+    m_user_style_sheet_needs_update = true;
     m_user_style_sheet = nullptr;
     invalidate_style_cache();
+    invalidate_counter_style_cache();
+}
+
+u64 StyleScope::add_injected_style_sheet(Utf16String text, CascadeOrigin origin)
+{
+    VERIFY(m_node->is_document());
+    VERIFY(origin == CascadeOrigin::Author || origin == CascadeOrigin::User);
+    static u64 s_next_handle = 1;
+
+    auto sheet = parse_css_stylesheet(Parser::ParsingParams { document() }, text.utf16_view());
+    sheet->set_injected();
+    auto handle = s_next_handle++;
+    m_injected_style_sheets.append({ .handle = handle, .origin = origin, .text = move(text), .sheet = sheet });
+
+    if (origin == CascadeOrigin::User) {
+        injected_user_style_sheets_did_change();
+        return handle;
+    }
+
+    // NB: These are the steps of adding a sheet to the list of document CSS style sheets, without the list. As the last
+    //     injected author sheet, the sheet follows every other author sheet of the document.
+    sheet->add_owning_document_or_shadow_root(node());
+    document().fonts()->synchronize_css_connected_font_order();
+    record_stylesheet_attached(*sheet, node(), nullptr);
+    sheet->evaluate_media_queries(document());
+    record_stylesheet_conditions(*sheet, node(), !sheet->disabled() && sheet->native_media_list().matches());
+    invalidate_rule_cache_after_style_sheet_change(node(), *sheet);
+    return handle;
+}
+
+bool StyleScope::remove_injected_style_sheet(u64 handle)
+{
+    auto index = m_injected_style_sheets.find_first_index_if([&](auto const& injected_sheet) { return injected_sheet.handle == handle; });
+    if (!index.has_value())
+        return false;
+
+    auto injected_sheet = m_injected_style_sheets.take(*index);
+    if (injected_sheet.origin == CascadeOrigin::User) {
+        injected_user_style_sheets_did_change();
+        return true;
+    }
+
+    auto& sheet = *injected_sheet.sheet;
+    sheet.remove_owning_document_or_shadow_root(node());
+    document().fonts()->synchronize_css_connected_font_order();
+    record_stylesheet_detached(sheet, node());
+    invalidate_rule_cache_after_style_sheet_change(node(), sheet);
+    return true;
+}
+
+bool StyleScope::remove_injected_style_sheets(Utf16View text, CascadeOrigin origin)
+{
+    Vector<u64> handles;
+    for (auto const& injected_sheet : m_injected_style_sheets) {
+        if (injected_sheet.origin == origin && injected_sheet.text == text)
+            handles.append(injected_sheet.handle);
+    }
+    for (auto handle : handles)
+        remove_injected_style_sheet(handle);
+    return !handles.is_empty();
+}
+
+void StyleScope::injected_user_style_sheets_did_change()
+{
+    // NB: As with a new user style sheet, the style engine takes the change in when the document's user-agent and user
+    //     sheets are recorded, which happens now if the document has a style computer yet.
+    ++m_injected_user_style_sheets_version;
+    invalidate_style_cache();
+    invalidate_counter_style_cache();
+    if (document().style_computer_if_created())
+        record_non_author_stylesheets(document());
+}
+
+void StyleScope::for_each_injected_style_sheet(CascadeOrigin origin, Function<void(StyleSheetState&)> const& callback) const
+{
+    for (auto const& injected_sheet : m_injected_style_sheets) {
+        if (injected_sheet.origin == origin)
+            callback(*injected_sheet.sheet);
+    }
+}
+
+StyleSheetState* StyleScope::first_injected_author_style_sheet() const
+{
+    for (auto const& injected_sheet : m_injected_style_sheets) {
+        if (injected_sheet.origin == CascadeOrigin::Author)
+            return injected_sheet.sheet.ptr();
+    }
+    return nullptr;
 }
 
 void StyleScope::build_user_style_sheet_if_needed()
 {
-    if (m_user_style_sheet)
+    if (!m_user_style_sheet_needs_update || !is<DOM::Document>(*m_node))
         return;
 
-    if (!is<DOM::Document>(*m_node))
-        return;
-
+    m_user_style_sheet_needs_update = false;
     auto user_style_source = document().page().user_style();
     auto const& content_blocker_style_source = document().content_blocker_style_sheet();
-    if (!user_style_source.has_value() && content_blocker_style_source.is_empty())
-        return;
 
     Utf16StringBuilder source;
     if (user_style_source.has_value())
@@ -406,12 +422,30 @@ void StyleScope::build_user_style_sheet_if_needed()
         source.append(content_blocker_style_source.utf16_view());
     }
 
-    m_user_style_sheet = parse_css_stylesheet(CSS::Parser::ParsingParams(document()), source.view());
+    Parser::ParsingParams params(document());
+    if (!document().is_decoded_svg()) {
+        auto const& origin = document().origin();
+        auto top_level_origin = document().relevant_settings_object().top_level_origin.value_or(origin);
+        auto selectors = current_loader_config()->config.site_compatibility->data.selectors_to_hide(top_level_origin, origin);
+        for (auto const& selector : selectors) {
+            auto text = Utf16String::from_utf8(selector);
+            auto parsed = parse_selector(params, text.utf16_view());
+            if (!parsed.has_value())
+                continue;
+            source.append_ascii('\n');
+            auto serialized = serialize_a_group_of_selectors(*parsed);
+            source.append(serialized.utf16_view());
+            source.append_ascii(" { display: none !important; }"sv);
+        }
+    }
+    if (!source.is_empty())
+        m_user_style_sheet = parse_css_stylesheet(params, source.view());
 }
 
 void StyleScope::build_rule_cache_if_needed() const
 {
-    if (has_valid_rule_cache() && m_published_layer_order_generation == m_style_cache->rule_cache_generation)
+    // NB: Only build_rule_cache() sets this, and whatever makes what it built stale clears it.
+    if (m_has_published_rule_cache)
         return;
     const_cast<StyleScope&>(*this).build_rule_cache();
 }
@@ -419,7 +453,7 @@ void StyleScope::build_rule_cache_if_needed() const
 StyleRuleCache const& StyleScope::rule_cache() const
 {
     build_rule_cache_if_needed();
-    return *m_style_cache->rule_cache;
+    return m_rule_cache.has_value() ? *m_rule_cache : empty_rule_cache();
 }
 
 static StyleSheetState& default_stylesheet()
@@ -462,6 +496,36 @@ static StyleSheetState& svg_stylesheet()
     return *sheet;
 }
 
+void StyleScope::prepare_user_agent_rules(DOM::Document& document)
+{
+    // NB: A document outside an event loop has no task to do this in, and is only there to be looked at by a test.
+    static bool prepared = false;
+    if (prepared || !Core::EventLoop::is_running())
+        return;
+    prepared = true;
+    Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(document.heap(), GC::captures(GC::Ref { document }), [](auto& document) {
+        auto& sheet = default_stylesheet();
+        publish_user_agent_sheet(sheet, document);
+        MediaEnvironmentSnapshot environment { document };
+        Parser::ValueParserFFI::rust_user_agent_style_sheet_index_ahead(sheet.native_sheet().handle(), environment.ffi_environment());
+    }));
+
+    // What only the process keeps goes some time after its last use, however idle the process is by then.
+    static auto& prune_timer = *new RefPtr<Core::Timer>;
+    prune_timer = Core::Timer::create_repeating(AK::Duration::from_seconds(60), [] { Parser::ValueParserFFI::rust_style_prune_kept_data(); });
+    prune_timer->start();
+}
+
+void StyleScope::release_kept_data()
+{
+    Parser::ValueParserFFI::rust_style_release_kept_data();
+}
+
+void StyleScope::release_shaped_texts()
+{
+    Parser::ValueParserFFI::rust_style_release_shaped_texts();
+}
+
 void StyleScope::for_each_user_agent_stylesheet(bool include_quirks_mode_stylesheet, bool include_mathml_and_svg_stylesheets, Function<void(CSS::StyleSheetState&, StyleSheetIdentifier const&)> const& callback)
 {
     auto callback_with_identifier = [&](StyleSheetState& sheet, Utf16String url) {
@@ -484,16 +548,6 @@ void StyleScope::for_each_user_agent_stylesheet(bool include_quirks_mode_stylesh
     }
 }
 
-Optional<StyleSheetIdentifier> StyleScope::user_agent_style_sheet_identifier(CSS::StyleSheetState const& style_sheet)
-{
-    Optional<StyleSheetIdentifier> identifier;
-    for_each_user_agent_stylesheet(true, true, [&](auto& user_agent_style_sheet, auto const& user_agent_style_sheet_identifier) {
-        if (&style_sheet == &user_agent_style_sheet)
-            identifier = user_agent_style_sheet_identifier;
-    });
-    return identifier;
-}
-
 void StyleScope::for_each_stylesheet(CascadeOrigin cascade_origin, Function<void(CSS::StyleSheetState&)> const& callback) const
 {
     if (cascade_origin == CascadeOrigin::UserAgent) {
@@ -506,132 +560,61 @@ void StyleScope::for_each_stylesheet(CascadeOrigin cascade_origin, Function<void
         style_scope.build_user_style_sheet_if_needed();
         if (style_scope.m_user_style_sheet)
             callback(*style_scope.m_user_style_sheet);
+        for_each_injected_style_sheet(CascadeOrigin::User, callback);
     }
     if (cascade_origin == CascadeOrigin::Author) {
         for_each_active_css_style_sheet(move(callback));
     }
 }
 
-void StyleScope::make_rule_cache_for_cascade_origin(CascadeOrigin cascade_origin, StyleRuleCache& rule_cache)
+void StyleScope::add_rules_to_rule_cache(CascadeOrigin cascade_origin)
 {
     for_each_stylesheet(cascade_origin, [&](auto& sheet) {
         if (!sheet.native_media_list().matches())
             return;
-        auto& rule_sheet = sheet.shared_compiled_style_sheet() ? sheet.shared_compiled_style_sheet()->contents() : sheet;
-        rule_sheet.for_each_effective_rule_data(TraversalOrder::Preorder, [&](RustRuleView const& rule, Utf16View layer_prefix) {
-            if (rule.type() == RustRule::Type::Container && Parser::ValueParserFFI::rust_container_conditions_contains_size_feature(rule.container()))
-                rule_cache.has_size_container_queries = true;
-            if (rule.type() == RustRule::Type::Function) {
-                auto function = rule.compile_function();
-                auto name = Parser::ValueParserFFI::rust_function_signature_view(function.signature()).name;
-                rule_cache.function_rules_by_name.ensure(Utf16FlyString::from_utf16({ reinterpret_cast<char16_t const*>(name.utf16), name.length })).append({ move(function), Utf16FlyString::from_utf16(layer_prefix), cascade_origin });
-            }
-            if (rule.type() != RustRule::Type::Keyframes)
-                return;
-
-            // Loosely based on https://drafts.csswg.org/css-animations-2/#keyframe-processing
-            auto name = rule.name();
-            auto keyframe_set = adopt_ref(*new Animations::KeyframeEffect::KeyFrameSet);
-            auto base_url = sheet.style_resource_base_url();
-            keyframe_set->style_sheet_resource_context = {
-                .base_url = base_url.has_value() ? base_url->to_string() : String {},
-                .origin_clean = sheet.is_origin_clean(),
-            };
-            HashTable<PropertyNameAndID> animated_properties;
-
-            // Forwards pass, resolve all the user-specified keyframe properties.
-            Function<void(ReadonlySpan<double>, RustDeclarationBlockSnapshot const&)> append_keyframe = [&](ReadonlySpan<double> keys, RustDeclarationBlockSnapshot const& keyframe_style) {
-                Animations::KeyframeEffect::KeyFrameSet::ResolvedKeyFrame resolved_keyframe;
-
-                auto append_property = [&](Parser::ValueParserFFI::FfiDeclaredProperty const& declaration) {
-                    auto* value = static_cast<StyleValueFFI::StyleValueData const*>(declaration.value);
-                    if (declaration.name.length != 0) {
-                        auto name = Utf16FlyString::from_utf16({ reinterpret_cast<char16_t const*>(declaration.name.utf16), declaration.name.length });
-                        auto property = PropertyNameAndID::from_name(name);
-                        if (!property.has_value())
-                            return;
-                        animated_properties.set(*property);
-                        resolved_keyframe.properties.set(*property, RustStyleValueHandle::retained(value));
-                        return;
-                    }
-                    auto property_id = static_cast<PropertyID>(declaration.property_id);
-                    if (property_id == PropertyID::AnimationTimingFunction) {
-                        // animation-timing-function is a list property, but inside @keyframes only
-                        // a single value is meaningful.
-                        if (value->tag == StyleValueFFI::StyleValueData::Tag::ValueList) {
-                            auto const& list = value->value_list.values;
-                            if (list.length == 0)
-                                return;
-                            value = static_cast<StyleValueFFI::StyleValueData const*>(list.pointer[0].pointer);
-                        }
-                        if (value->tag == StyleValueFFI::StyleValueData::Tag::Easing || value->tag == StyleValueFFI::StyleValueData::Tag::Keyword) {
-                            auto easing_value = StyleValue::adopt_rust_style_value_data(StyleValueFFI::rust_style_value_retain(value));
-                            resolved_keyframe.easing = EasingFunction::from_style_value(*easing_value);
-                        } else {
-                            resolved_keyframe.easing = RustStyleValueHandle::retained(value);
-                        }
-                        return;
-                    }
-                    if (property_id == PropertyID::AnimationComposition) {
-                        AnimationComposition composition = AnimationComposition::Replace;
-                        if (value->tag == StyleValueFFI::StyleValueData::Tag::ValueList && value->value_list.values.length == 1)
-                            value = static_cast<StyleValueFFI::StyleValueData const*>(value->value_list.values.pointer[0].pointer);
-                        if (value->tag == StyleValueFFI::StyleValueData::Tag::Keyword) {
-                            if (static_cast<Keyword>(value->keyword.keyword) == Keyword::Add)
-                                composition = AnimationComposition::Add;
-                            else if (static_cast<Keyword>(value->keyword.keyword) == Keyword::Accumulate)
-                                composition = AnimationComposition::Accumulate;
-                        }
-                        resolved_keyframe.composite = Animations::css_animation_composition_to_composite_operation_or_auto(composition);
-                        return;
-                    }
-                    if (!is_animatable_property(property_id))
-                        return;
-
-                    // Unresolved properties will be resolved in collect_animation_into()
-                    auto expansion = ComputedValuesFFI::rust_expand_property_shorthands(
-                        to_underlying(property_id), value);
-                    for (size_t i = 0; i < expansion.count; ++i) {
-                        auto const& property = expansion.properties[i];
-                        auto longhand_property = PropertyNameAndID::from_id(static_cast<PropertyID>(property.property_id));
-                        animated_properties.set(longhand_property);
-                        resolved_keyframe.properties.set(longhand_property,
-                            RustStyleValueHandle::retained(static_cast<StyleValueFFI::StyleValueData const*>(property.data)));
-                    }
-                    ComputedValuesFFI::rust_shorthand_expansion_destroy(expansion.storage);
-                };
-                Parser::ValueParserFFI::rust_declaration_data_visit(keyframe_style.data(), &append_property, [](void* context, Parser::ValueParserFFI::FfiDeclaredProperty const* property) {
-                    (*static_cast<decltype(append_property)*>(context))(*property);
-                });
-
-                for (auto key : keys) {
-                    auto resolved_key = static_cast<u64>(key * Animations::KeyframeEffect::AnimationKeyFrameKeyScaleFactor);
-
-                    if (auto* existing_keyframe = keyframe_set->keyframes_by_key.find(resolved_key)) {
-                        for (auto& [property, value] : resolved_keyframe.properties)
-                            existing_keyframe->properties.set(property, value);
-                        if (resolved_keyframe.composite != Bindings::CompositeOperationOrAuto::Auto)
-                            existing_keyframe->composite = resolved_keyframe.composite;
-                        if (!resolved_keyframe.easing.has<Empty>())
-                            existing_keyframe->easing = resolved_keyframe.easing;
-                    } else {
-                        keyframe_set->keyframes_by_key.insert(resolved_key, resolved_keyframe);
-                    }
-                }
-            };
-            rule.for_each_keyframe(append_keyframe);
-
-            Animations::KeyframeEffect::generate_initial_and_final_frames(keyframe_set, animated_properties);
-
-            if constexpr (LIBWEB_CSS_DEBUG) {
-                dbgln("Resolved keyframe set '{}' into {} keyframes:", name, keyframe_set->keyframes_by_key.size());
-                for (auto it = keyframe_set->keyframes_by_key.begin(); it != keyframe_set->keyframes_by_key.end(); ++it)
-                    dbgln("    - keyframe {}: {} properties", it.key(), it->properties.size());
-            }
-
-            rule_cache.rules_by_animation_keyframes.set(Utf16FlyString { name }, move(keyframe_set));
-        });
+        // OPTIMIZATION: A constructed sheet may be adopted by many shadow roots, and a user-agent sheet is one for every
+        //               document of the process. What it defines is collected once, on the sheet, and every scope that
+        //               takes it takes that in.
+        // NB: This holds for a user-agent sheet because no @media in one holds what this collects.
+        if (sheet.constructed() || cascade_origin == CascadeOrigin::UserAgent)
+            m_rule_cache->add_rules_from_cache(sheet.rule_cache());
+        else
+            m_rule_cache->add_rules_from_sheet(sheet, cascade_origin);
     });
+}
+
+StyleRuleCache::StyleRuleCache()
+    : m_cache(StyleEngineFFI::style_engine_rule_cache_create())
+{
+}
+
+StyleRuleCache::~StyleRuleCache()
+{
+    StyleEngineFFI::style_engine_rule_cache_release(m_cache);
+}
+
+void StyleRuleCache::add_rules_from_cache(StyleRuleCache const& other)
+{
+    StyleEngineFFI::style_engine_rule_cache_add_rules_from_cache(m_cache, other.m_cache);
+}
+
+void StyleRuleCache::add_rules_from_sheet(StyleSheetState& sheet, CascadeOrigin cascade_origin)
+{
+    auto& rule_sheet = sheet.shared_compiled_style_sheet() ? sheet.shared_compiled_style_sheet()->contents() : sheet;
+    auto base_url = sheet.style_resource_base_url();
+    auto base_url_string = base_url.has_value() ? base_url->to_string() : String {};
+    StyleEngineFFI::style_engine_rule_cache_add_rules_from_sheet(
+        m_cache, rule_sheet.native_sheet().handle(), cascade_origin_precedence(cascade_origin), base_url_string.bytes(), sheet.is_origin_clean());
+}
+
+bool StyleRuleCache::has_functions() const
+{
+    return StyleEngineFFI::style_engine_rule_cache_has_functions(m_cache);
+}
+
+bool StyleRuleCache::has_starting_style_rules() const
+{
+    return StyleEngineFFI::style_engine_rule_cache_has_starting_style_rules(m_cache);
 }
 
 void StyleScope::publish_cascade_layer_order(StyleSheetState* pending_attachment)
@@ -653,9 +636,45 @@ void StyleScope::publish_cascade_layer_order(StyleSheetState* pending_attachment
         sheets.append(pending_attachment->native_sheet().handle());
 
     m_has_published_named_layer_order = Parser::ValueParserFFI::rust_style_sheet_publish_layer_order(
-        sheets.data(), sheets.size(), document().style_computer().style_engine().rust_handle(),
+        sheets.data(), sheets.size(), document().style_computer().style_engine().host(),
         style_engine_tree_scope().value(), m_has_published_named_layer_order, &document(),
         [](void* document) { static_cast<DOM::Document*>(document)->flush_deferred_style_change_event(); });
+}
+
+void StyleScope::publish_animation_keyframes()
+{
+    m_has_published_animation_keyframes = StyleEngineFFI::style_engine_rule_cache_publish_animation_keyframes(
+        m_rule_cache->handle(), document().style_computer().style_engine().host(), style_engine_tree_scope().value(), m_has_published_animation_keyframes);
+}
+
+void StyleScope::publish_position_try_rules()
+{
+    auto* published = StyleEngineFFI::style_engine_rule_cache_publish_position_try_rules(
+        m_rule_cache->handle(), document().style_computer().style_engine().host(), style_engine_tree_scope().value(), m_published_position_try_rules);
+    if (published == m_published_position_try_rules)
+        return;
+    StyleEngineFFI::style_engine_published_position_try_rules_release(exchange(m_published_position_try_rules, published));
+
+    // NB: The position options of a box are made from these rules as it is laid out, so a box whose options they
+    //     moved must be laid out again.
+    document().set_needs_full_layout_tree_update();
+}
+
+Optional<StyleScope::DepartedAnimationKeyframes> StyleScope::take_published_animation_keyframes()
+{
+    // The scope publishes again in the document it joins, if it joins one, under the tree scope that document gives it.
+    m_has_published_rule_cache = false;
+    bool const has_position_try_rules = m_published_position_try_rules != nullptr;
+    StyleEngineFFI::style_engine_published_position_try_rules_release(exchange(m_published_position_try_rules, nullptr));
+    auto* shadow_root = as_if<DOM::ShadowRoot>(*m_node);
+    bool const has_animation_keyframes = exchange(m_has_published_animation_keyframes, false);
+    if (!shadow_root || (!has_animation_keyframes && !has_position_try_rules))
+        return {};
+    return DepartedAnimationKeyframes {
+        .tree_scope = shadow_root->style_engine_tree_scope(),
+        .has_animation_keyframes = has_animation_keyframes,
+        .has_position_try_rules = has_position_try_rules,
+    };
 }
 
 TreeScopeID StyleScope::style_engine_tree_scope() const
@@ -666,16 +685,39 @@ TreeScopeID StyleScope::style_engine_tree_scope() const
 void StyleScope::invalidate_counter_style_cache()
 {
     m_needs_counter_style_cache_update = true;
+    if (auto* shadow_root = as_if<DOM::ShadowRoot>(*m_node))
+        document().note_counter_style_scope_to_settle(*shadow_root);
+    else
+        document().set_counter_style_scopes_need_update(true);
 
-    // FIXME: We only need to invalidate this style scope and those belonging to descendant shadow roots (since they may
-    //        include counter styles which extend the ones defined in this scope), not all style scopes in the document.
-    m_node->document().style_scope().m_needs_counter_style_cache_update = true;
+    // Only this style scope and those whose counter style names pass on to it, which may include counter styles that
+    // extend the ones defined in this scope, can resolve differently.
     m_node->document().for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) {
-        shadow_root.style_scope().m_needs_counter_style_cache_update = true;
+        auto& scope = shadow_root.style_scope();
+        for (auto const* ancestor = scope.parent_style_scope(); ancestor; ancestor = ancestor->parent_style_scope()) {
+            if (ancestor == this) {
+                scope.m_needs_counter_style_cache_update = true;
+                shadow_root.document().note_counter_style_scope_to_settle(shadow_root);
+                break;
+            }
+        }
     });
 }
 
-void StyleScope::build_counter_style_cache()
+// The precedence of a counter style rule's cascade origin: user agent, then user, then author.
+u8 cascade_origin_precedence(CascadeOrigin origin)
+{
+    switch (origin) {
+    case CascadeOrigin::UserAgent:
+        return 0;
+    case CascadeOrigin::User:
+        return 1;
+    default:
+        return 2;
+    }
+}
+
+void StyleScope::build_counter_style_cache(Layout::BegunRead const& read)
 {
     m_is_doing_counter_style_cache_update = true;
 
@@ -683,375 +725,147 @@ void StyleScope::build_counter_style_cache()
     // Publish this scope's layer order before comparing definitions from different layers.
     build_rule_cache_if_needed();
 
-    // A rebuild is triggered by any sheet arriving, and almost every rebuild produces the same
-    // counter styles it produced last time. A style names the one it resolved to by identity, so
-    // minting a fresh object for an unchanged style makes every element's inherited list group new,
-    // which is what a child reads of its parent.
-    auto previously_registered_counter_styles = move(m_registered_counter_styles);
-    m_registered_counter_styles.clear_with_capacity();
-
-    auto register_counter_style = [&](Utf16FlyString const& name, NonnullRefPtr<CSS::CounterStyle const> counter_style) {
-        if (auto previous = previously_registered_counter_styles.get(name); previous.has_value() && previous.value()->equals(*counter_style)) {
-            m_registered_counter_styles.set(name, *previous.value());
-            return;
-        }
-        m_registered_counter_styles.set(name, move(counter_style));
-    };
-
-    HashMap<Utf16FlyString, CSS::CounterStyleDefinition> counter_style_definitions;
-    struct CounterStylePriority {
-        u8 origin;
-        u32 layer;
-    };
-    HashMap<Utf16FlyString, CounterStylePriority> counter_style_priorities;
-
-    auto const define_complex_predefined_counter_styles = [&]() {
-        // https://drafts.csswg.org/css-counter-styles-3/#complex-predefined-counters
-        // While authors may define their own counter styles using the @counter-style rule or rely on the set of
-        // predefined counter styles, a few counter styles are described by rules that are too complex to be captured by
-        // the predefined algorithms.
-
-        // FIXME: All of the counter styles defined in this section have a spoken form of numbers
-
-        // https://drafts.csswg.org/css-counter-styles-3/#ethiopic-numeric-counter-style
-        // For this system, the name is "ethiopic-numeric", the range is 1 infinite, the suffix is "/ " (U+002F SOLIDUS
-        // followed by a U+0020 SPACE), and the rest of the descriptors have their initial value.
-        counter_style_definitions.set(
-            "ethiopic-numeric"_utf16_fly_string,
-            CSS::CounterStyleDefinition::create(
-                "ethiopic-numeric"_utf16_fly_string,
-                CSS::CounterStyleAlgorithmOrExtends { CSS::EthiopicNumericCounterStyleAlgorithm {} },
-                {},
-                {},
-                "/ "_utf16_fly_string,
-                Vector<CSS::CounterStyleRangeEntry> { { 1, AK::NumericLimits<i32>::max() } },
-                {},
-                {}));
-
-        // https://drafts.csswg.org/css-counter-styles-3/#extended-range-optional
-        // For all of these counter styles, the descriptors are the same as for the limited range variants, except for
-        // the range, which is calc(-1 * pow(10, 16) + 1) calc(pow(10, 16) - 1).
-        // AD-HOC: Ranges (as with all other CSS <integer>s are limited to i32 range)
-        Vector<CSS::CounterStyleRangeEntry> extended_cjk_range { { AK::clamp_to<i32>(-9999999999999999), AK::clamp_to<i32>(9999999999999999) } };
-
-        // https://drafts.csswg.org/css-counter-styles-3/#limited-chinese
-        // For all of these counter styles, the suffix is "、" U+3001, the fallback is cjk-decimal, the range is -9999
-        // 9999, and the negative value is given in the table of symbols for each style.
-
-        //                  simp-chinese-informal simp-chinese-formal trad-chinese-informal trad-chinese-formal
-        // Negative Sign    负 U+8D1F             负 U+8D1F           負 U+8CA0              負 U+8CA0
-
-        // https://drafts.csswg.org/css-counter-styles-3/#simp-chinese-informal
-        // simp-chinese-informal
-        counter_style_definitions.set(
-            "simp-chinese-informal"_utf16_fly_string,
-            CSS::CounterStyleDefinition::create(
-                "simp-chinese-informal"_utf16_fly_string,
-                CSS::CounterStyleAlgorithmOrExtends { CSS::ExtendedCJKCounterStyleAlgorithm { CSS::ExtendedCJKCounterStyleAlgorithm::Type::SimpChineseInformal } },
-                CSS::CounterStyleNegativeSign { "\U00008D1F"_utf16_fly_string, ""_utf16_fly_string },
-                {},
-                "\U00003001"_utf16_fly_string,
-                extended_cjk_range,
-                "cjk-decimal"_utf16_fly_string,
-                {}));
-
-        // https://drafts.csswg.org/css-counter-styles-3/#simp-chinese-formal
-        // simp-chinese-formal
-        counter_style_definitions.set(
-            "simp-chinese-formal"_utf16_fly_string,
-            CSS::CounterStyleDefinition::create(
-                "simp-chinese-formal"_utf16_fly_string,
-                CSS::CounterStyleAlgorithmOrExtends { CSS::ExtendedCJKCounterStyleAlgorithm { CSS::ExtendedCJKCounterStyleAlgorithm::Type::SimpChineseFormal } },
-                CSS::CounterStyleNegativeSign { "\U00008D1F"_utf16_fly_string, ""_utf16_fly_string },
-                {},
-                "\U00003001"_utf16_fly_string,
-                extended_cjk_range,
-                "cjk-decimal"_utf16_fly_string,
-                {}));
-
-        // https://drafts.csswg.org/css-counter-styles-3/#trad-chinese-informal
-        // trad-chinese-informal
-        counter_style_definitions.set(
-            "trad-chinese-informal"_utf16_fly_string,
-            CSS::CounterStyleDefinition::create(
-                "trad-chinese-informal"_utf16_fly_string,
-                CSS::CounterStyleAlgorithmOrExtends { CSS::ExtendedCJKCounterStyleAlgorithm { CSS::ExtendedCJKCounterStyleAlgorithm::Type::TradChineseInformal } },
-                CSS::CounterStyleNegativeSign { "\U00008CA0"_utf16_fly_string, ""_utf16_fly_string },
-                {},
-                "\U00003001"_utf16_fly_string,
-                extended_cjk_range,
-                "cjk-decimal"_utf16_fly_string,
-                {}));
-
-        // https://drafts.csswg.org/css-counter-styles-3/#trad-chinese-formal
-        // trad-chinese-formal
-        counter_style_definitions.set(
-            "trad-chinese-formal"_utf16_fly_string,
-            CSS::CounterStyleDefinition::create(
-                "trad-chinese-formal"_utf16_fly_string,
-                CSS::CounterStyleAlgorithmOrExtends { CSS::ExtendedCJKCounterStyleAlgorithm { CSS::ExtendedCJKCounterStyleAlgorithm::Type::TradChineseFormal } },
-                CSS::CounterStyleNegativeSign { "\U00008CA0"_utf16_fly_string, ""_utf16_fly_string },
-                {},
-                "\U00003001"_utf16_fly_string,
-                extended_cjk_range,
-                "cjk-decimal"_utf16_fly_string,
-                {}));
-
-        // https://drafts.csswg.org/css-counter-styles-3/#cjk-ideographic
-        // cjk-ideographic
-        // This counter style is identical to trad-chinese-informal. (It exists for legacy reasons.)
-        counter_style_definitions.set(
-            "cjk-ideographic"_utf16_fly_string,
-            CSS::CounterStyleDefinition::create(
-                "cjk-ideographic"_utf16_fly_string,
-                CSS::CounterStyleAlgorithmOrExtends { CSS::ExtendedCJKCounterStyleAlgorithm { CSS::ExtendedCJKCounterStyleAlgorithm::Type::TradChineseInformal } },
-                CSS::CounterStyleNegativeSign { "\U00008CA0"_utf16_fly_string, ""_utf16_fly_string },
-                {},
-                "\U00003001"_utf16_fly_string,
-                extended_cjk_range,
-                "cjk-decimal"_utf16_fly_string,
-                {}));
-
-        // https://drafts.csswg.org/css-counter-styles-3/#japanese-informal
-        // japanese-informal
-        counter_style_definitions.set(
-            "japanese-informal"_utf16_fly_string,
-            CSS::CounterStyleDefinition::create(
-                "japanese-informal"_utf16_fly_string,
-                CSS::CounterStyleAlgorithmOrExtends { CSS::ExtendedCJKCounterStyleAlgorithm { CSS::ExtendedCJKCounterStyleAlgorithm::Type::JapaneseInformal } },
-                CSS::CounterStyleNegativeSign { "\U000030DE\U000030A4\U000030CA\U000030B9"_utf16_fly_string, ""_utf16_fly_string },
-                {},
-                "\U00003001"_utf16_fly_string,
-                extended_cjk_range,
-                "cjk-decimal"_utf16_fly_string,
-                {}));
-
-        // https://drafts.csswg.org/css-counter-styles-3/#japanese-formal
-        // japanese-formal
-        counter_style_definitions.set(
-            "japanese-formal"_utf16_fly_string,
-            CSS::CounterStyleDefinition::create(
-                "japanese-formal"_utf16_fly_string,
-                CSS::CounterStyleAlgorithmOrExtends { CSS::ExtendedCJKCounterStyleAlgorithm { CSS::ExtendedCJKCounterStyleAlgorithm::Type::JapaneseFormal } },
-                CSS::CounterStyleNegativeSign { "\U000030DE\U000030A4\U000030CA\U000030B9"_utf16_fly_string, ""_utf16_fly_string },
-                {},
-                "\U00003001"_utf16_fly_string,
-                extended_cjk_range,
-                "cjk-decimal"_utf16_fly_string,
-                {}));
-
-        // https://drafts.csswg.org/css-counter-styles-3/#korean-hangul-formal
-        // korean-hangul-formal
-        counter_style_definitions.set(
-            "korean-hangul-formal"_utf16_fly_string,
-            CSS::CounterStyleDefinition::create(
-                "korean-hangul-formal"_utf16_fly_string,
-                CSS::CounterStyleAlgorithmOrExtends { CSS::ExtendedCJKCounterStyleAlgorithm { CSS::ExtendedCJKCounterStyleAlgorithm::Type::KoreanHangulFormal } },
-                CSS::CounterStyleNegativeSign { "\U0000B9C8\U0000C774\U0000B108\U0000C2A4 "_utf16_fly_string, ""_utf16_fly_string },
-                {},
-                ", "_utf16_fly_string,
-                extended_cjk_range,
-                "cjk-decimal"_utf16_fly_string,
-                {}));
-
-        // https://drafts.csswg.org/css-counter-styles-3/#korean-hanja-informal
-        // korean-hanja-informal
-        counter_style_definitions.set(
-            "korean-hanja-informal"_utf16_fly_string,
-            CSS::CounterStyleDefinition::create(
-                "korean-hanja-informal"_utf16_fly_string,
-                CSS::CounterStyleAlgorithmOrExtends { CSS::ExtendedCJKCounterStyleAlgorithm { CSS::ExtendedCJKCounterStyleAlgorithm::Type::KoreanHanjaInformal } },
-                CSS::CounterStyleNegativeSign { "\U0000B9C8\U0000C774\U0000B108\U0000C2A4 "_utf16_fly_string, ""_utf16_fly_string },
-                {},
-                ", "_utf16_fly_string,
-                extended_cjk_range,
-                "cjk-decimal"_utf16_fly_string,
-                {}));
-
-        // https://drafts.csswg.org/css-counter-styles-3/#korean-hanja-formal
-        // korean-hanja-formal
-        counter_style_definitions.set(
-            "korean-hanja-formal"_utf16_fly_string,
-            CSS::CounterStyleDefinition::create(
-                "korean-hanja-formal"_utf16_fly_string,
-                CSS::CounterStyleAlgorithmOrExtends { CSS::ExtendedCJKCounterStyleAlgorithm { CSS::ExtendedCJKCounterStyleAlgorithm::Type::KoreanHanjaFormal } },
-                CSS::CounterStyleNegativeSign { "\U0000B9C8\U0000C774\U0000B108\U0000C2A4 "_utf16_fly_string, ""_utf16_fly_string },
-                {},
-                ", "_utf16_fly_string,
-                extended_cjk_range,
-                "cjk-decimal"_utf16_fly_string,
-                {}));
-    };
-
-    CSS::ComputationContext computation_context {
-        .length_resolution_context = CSS::Length::ResolutionContext::for_document(document())
-    };
-
-    auto collect_counter_style_definitions = [&](CSS::CascadeOrigin cascade_origin, CSS::StyleSheetState const& style_sheet) {
+    bool const is_document = m_node->is_document();
+    // OPTIMIZATION: A shadow root's scope holds only its own sheets, so one without an active sheet has no rule to
+    //               collect.
+    auto* rules = (is_document || has_active_author_sheets()) ? Parser::ValueParserFFI::rust_counter_style_rules_create() : nullptr;
+    ScopeGuard release_rules = [&] { Parser::ValueParserFFI::rust_counter_style_rules_release(rules); };
+    auto& style_engine = document().style_computer().style_engine();
+    auto const tree_scope = style_engine_tree_scope();
+    auto collect_counter_style_rules = [&](CSS::CascadeOrigin cascade_origin, CSS::StyleSheetState const& style_sheet) {
         if (!style_sheet.native_media_list().matches())
             return;
-        auto& style_engine = document().style_computer().style_engine();
-        auto const tree_scope = style_engine_tree_scope();
-        auto const origin_priority = [&]() -> u8 {
-            switch (cascade_origin) {
-            case CSS::CascadeOrigin::UserAgent:
-                return 0;
-            case CSS::CascadeOrigin::User:
-                return 1;
-            case CSS::CascadeOrigin::Author:
-                return 2;
-            default:
-                VERIFY_NOT_REACHED();
-            }
-        }();
         auto const& rule_sheet = style_sheet.shared_compiled_style_sheet() ? style_sheet.shared_compiled_style_sheet()->contents() : style_sheet;
-        rule_sheet.for_each_effective_rule_data(TraversalOrder::Preorder, [&](RustRuleView const& rule, Utf16View layer_prefix) {
-            if (rule.type() != RustRule::Type::CounterStyle)
-                return;
-            auto name = Utf16FlyString { rule.name() };
-            auto qualified_layer_name = Utf16FlyString::from_utf16(layer_prefix);
-            auto const layer = qualified_layer_name.is_empty() ? 0 : style_engine.intern_atom(qualified_layer_name).value();
-            CounterStylePriority priority {
-                .origin = origin_priority,
-                .layer = style_engine.layer_index(tree_scope, layer),
-            };
-            if (auto existing = counter_style_priorities.get(name); existing.has_value()) {
-                if (existing->origin > priority.origin || (existing->origin == priority.origin && existing->layer > priority.layer))
-                    return;
-            }
-            if (auto const& definition = CSS::CounterStyleDefinition::from_descriptors(name.view(), rule.descriptors(), computation_context); definition.has_value()) {
-                counter_style_definitions.set(definition->name(), *definition);
-                counter_style_priorities.set(definition->name(), priority);
-            }
-        });
+        Parser::ValueParserFFI::rust_counter_style_rules_add_rules_from_sheet(rules, rule_sheet.native_sheet().handle(), cascade_origin_precedence(cascade_origin));
     };
 
-    if (m_node->is_document())
-        for_each_stylesheet(CSS::CascadeOrigin::User, [&](auto& sheet) { collect_counter_style_definitions(CSS::CascadeOrigin::User, sheet); });
-    for_each_stylesheet(CSS::CascadeOrigin::Author, [&](auto& sheet) { collect_counter_style_definitions(CSS::CascadeOrigin::Author, sheet); });
-
-    auto const finish_counter_style_cache_update = [&] {
-        bool counter_style_environment_changed = previously_registered_counter_styles.size() != m_registered_counter_styles.size();
-        if (!counter_style_environment_changed) {
-            for (auto const& [name, counter_style] : m_registered_counter_styles) {
-                auto previous = previously_registered_counter_styles.get(name);
-                if (!previous.has_value() || previous.value() != counter_style.ptr()) {
-                    counter_style_environment_changed = true;
-                    break;
-                }
-            }
-        }
-        if (counter_style_environment_changed)
-            m_counter_style_environment_identity = document().next_counter_style_environment_identity();
-
-        m_is_doing_counter_style_cache_update = false;
-        m_needs_counter_style_cache_update = false;
-    };
+    if (is_document)
+        for_each_stylesheet(CSS::CascadeOrigin::User, [&](auto& sheet) { collect_counter_style_rules(CSS::CascadeOrigin::User, sheet); });
+    if (rules)
+        for_each_stylesheet(CSS::CascadeOrigin::Author, [&](auto& sheet) { collect_counter_style_rules(CSS::CascadeOrigin::Author, sheet); });
 
     // OPTIMIZATION: The predefined counter styles are the same for every document (they all come from Default.css),
     //               and so is what a document that defines no counter style of its own registers. Every new iframe
     //               and SVG image registers them in its first style update, so they are made once.
-    static auto& user_agent_registered_counter_styles = *new HashMap<Utf16FlyString, NonnullRefPtr<CSS::CounterStyle const>>;
-    bool const registers_only_user_agent_counter_styles = m_node->is_document() && counter_style_definitions.is_empty();
-    if (registers_only_user_agent_counter_styles && !user_agent_registered_counter_styles.is_empty()) {
-        for (auto const& [name, counter_style] : user_agent_registered_counter_styles)
-            register_counter_style(name, counter_style);
-        finish_counter_style_cache_update();
-        return;
+    static Parser::ValueParserFFI::RegisteredCounterStyles const* user_agent_counter_styles = nullptr;
+    m_sheets_define_counter_styles = rules && !Parser::ValueParserFFI::rust_counter_style_rules_is_empty(rules);
+    bool const registers_only_user_agent_counter_styles = is_document && !m_sheets_define_counter_styles;
+    // OPTIMIZATION: A shadow root's scope registers only the counter styles its own sheets define, and leaves every other
+    //               name to the outer scopes, so one whose sheets define none registers nothing. That spares asking the
+    //               style engine for the layers of no rules, which waits on it, for every new shadow root, such as the
+    //               user-agent shadow tree of each form control.
+    bool const registers_no_counter_styles = !is_document && !m_sheets_define_counter_styles;
+    Parser::ValueParserFFI::RegisteredCounterStyles const* counter_styles = nullptr;
+    if (registers_only_user_agent_counter_styles && user_agent_counter_styles) {
+        counter_styles = Parser::ValueParserFFI::rust_counter_styles_retain(user_agent_counter_styles);
+    } else if (!registers_no_counter_styles) {
+        // NB: Only the document's style scope registers the predefined counter styles, so that overrides of them are
+        //     inherited by shadow roots.
+        if (is_document)
+            for_each_stylesheet(CSS::CascadeOrigin::UserAgent, [&](auto& sheet) { collect_counter_style_rules(CSS::CascadeOrigin::UserAgent, sheet); });
+        auto const* parent = parent_style_scope();
+        auto outer_scopes = parent ? parent->counter_style_lookup_chain(read) : CounterStyleLookupChain {};
+        auto length_resolution_context = to_ffi_length_resolution_context(CSS::Length::ResolutionContext::for_document(document()));
+        counter_styles = Parser::ValueParserFFI::rust_counter_styles_resolve(rules, style_engine.host(), &read, tree_scope.value(), is_document, outer_scopes.data(), outer_scopes.size(), m_counter_styles, &length_resolution_context);
+        if (registers_only_user_agent_counter_styles)
+            user_agent_counter_styles = Parser::ValueParserFFI::rust_counter_styles_retain(counter_styles);
     }
 
-    // NB: We should only register predefined counter styles in the document's style scope, this ensures overrides are
-    //     correctly inherited by shadow roots. A user or author definition wins over a predefined one whatever its
-    //     layer, so the ones collected above go over them.
-    if (m_node->is_document()) {
-        auto user_and_author_counter_style_definitions = move(counter_style_definitions);
-        counter_style_definitions.clear();
-        for_each_stylesheet(CSS::CascadeOrigin::UserAgent, [&](auto& sheet) { collect_counter_style_definitions(CSS::CascadeOrigin::UserAgent, sheet); });
-        define_complex_predefined_counter_styles();
-        for (auto& [name, definition] : user_and_author_counter_style_definitions)
-            counter_style_definitions.set(name, move(definition));
+    // NB: A scope that registers nothing resolves every name in the outer scopes, which may have changed, as they are what
+    //     rebuilds it then, so it takes a new identity every time but the first, before which no style can have read
+    //     its environment.
+    bool const outer_scopes_may_have_changed = registers_no_counter_styles && m_has_built_counter_style_cache;
+    m_has_built_counter_style_cache = true;
+    if (counter_styles != m_counter_styles || outer_scopes_may_have_changed) {
+        m_counter_style_environment_identity = document().next_counter_style_environment_identity();
+        // The style engine names the same registry on every record it computes against it.
+        StyleEngineFFI::style_engine_set_counter_style_environment_identity(style_engine.host(), tree_scope, m_counter_style_environment_identity);
     }
+    Parser::ValueParserFFI::rust_counter_styles_release(m_counter_styles);
+    m_counter_styles = counter_styles;
 
-    VERIFY(!m_node->is_document() || counter_style_definitions.contains("decimal"_utf16_fly_string));
-
-    auto const is_part_of_extends_cycle = [&](Utf16FlyString const& counter_style_name) {
-        HashTable<Utf16FlyString> visited;
-        auto current_counter_style_name = counter_style_name;
-
-        while (true) {
-            if (visited.contains(current_counter_style_name))
-                return true;
-
-            visited.set(current_counter_style_name);
-
-            auto const& current_definition = counter_style_definitions.get(current_counter_style_name);
-
-            // NB: If we don't have a definition for this counter style it means it's either undefined in this scope
-            //     (and will the counter style extending it will instead default to extending "decimal" instead) or it's
-            //     defined in an outer style scope (and thus can't extend a counter style in the current scope), neither
-            //     of which can lead to a cycle.
-            if (!current_definition.has_value())
-                return false;
-
-            if (current_definition->algorithm().has<CSS::CounterStyleAlgorithm>())
-                return false;
-
-            current_counter_style_name = current_definition->algorithm().get<CSS::CounterStyleSystemStyleValue::Extends>().name;
-        }
-
-        VERIFY_NOT_REACHED();
-    };
-
-    // NB: We register non-extending counter styles immediately and then extending counter styles after we have
-    //     registered their corresponding extended counter style.
-    Vector<CSS::CounterStyleDefinition> extending_counter_styles;
-
-    for (auto const& [name, definition] : counter_style_definitions) {
-        // NB: We don't need to wait for this counter style's extended counter style to be registered since it doesn't
-        //     have one - register it immediately.
-        if (definition.algorithm().has<CSS::CounterStyleAlgorithm>()) {
-            register_counter_style(name, CSS::CounterStyle::from_counter_style_definition(definition, *this));
-            continue;
-        }
-
-        auto extends = definition.algorithm().get<CSS::CounterStyleSystemStyleValue::Extends>();
-
-        if (is_part_of_extends_cycle(name)) {
-            auto copied = definition;
-            copied.set_algorithm(CSS::CounterStyleSystemStyleValue::Extends { "decimal"_utf16_fly_string });
-            extending_counter_styles.append(copied);
-        } else {
-            extending_counter_styles.append(definition);
-        }
-    }
-
-    // FIXME: This is O(n^2) in the worst case but we usually don't see many counter styles so it should be fine in practice.
-    while (!extending_counter_styles.is_empty()) {
-        for (size_t i = 0; i < extending_counter_styles.size(); ++i) {
-            auto const& definition = extending_counter_styles.at(i);
-            auto extends = definition.algorithm().get<CSS::CounterStyleSystemStyleValue::Extends>();
-
-            auto const& extends_name = extends.name;
-            if (!m_registered_counter_styles.contains(extends_name) && counter_style_definitions.contains(extends_name))
-                continue;
-
-            register_counter_style(definition.name(), CSS::CounterStyle::from_counter_style_definition(definition, *this));
-            extending_counter_styles.remove(i);
-            --i;
-        }
-    }
-
-    if (registers_only_user_agent_counter_styles)
-        user_agent_registered_counter_styles = m_registered_counter_styles;
-
-    finish_counter_style_cache_update();
+    m_is_doing_counter_style_cache_update = false;
+    m_needs_counter_style_cache_update = false;
 }
 
-u64 StyleScope::counter_style_environment_identity() const
+u64 StyleScope::counter_style_environment_identity(Layout::BegunRead const& read) const
 {
     if (m_needs_counter_style_cache_update && !m_is_doing_counter_style_cache_update)
-        const_cast<StyleScope*>(this)->build_counter_style_cache();
+        const_cast<StyleScope*>(this)->build_counter_style_cache(read);
+    // NB: This is asked for whenever a style that depends on the counter style environment is published, which is
+    //     what the layout tree build and the generated content counter style comparison resolve counter styles
+    //     for, against the published registry.
+    if (!m_is_doing_counter_style_cache_update)
+        publish_counter_style_lookup_chain(read);
     return m_counter_style_environment_identity;
+}
+
+StyleScope* StyleScope::parent_style_scope() const
+{
+    auto* shadow_root = as_if<DOM::ShadowRoot>(*m_node);
+    if (!shadow_root)
+        return nullptr;
+    auto* host = shadow_root->host();
+    if (!host)
+        return nullptr;
+    auto& root = host->root();
+    if (auto* host_shadow_root = as_if<DOM::ShadowRoot>(root)) {
+        if (host_shadow_root->uses_document_style_sheets())
+            return &root.document().style_scope();
+        return &host_shadow_root->style_scope();
+    }
+    if (auto* document = as_if<DOM::Document>(root))
+        return &document->style_scope();
+    // A detached host's node tree is rooted at an ordinary element, which carries no tree-scoped names of its own.
+    return nullptr;
+}
+
+// The counter styles of every scope a counter style name used in this scope is looked up in, nearest first.
+StyleScope::CounterStyleLookupChain StyleScope::counter_style_lookup_chain(Layout::BegunRead const& read) const
+{
+    CounterStyleLookupChain chain;
+    for (auto const* scope = this; scope; scope = scope->parent_style_scope()) {
+        if (scope->m_needs_counter_style_cache_update && !scope->m_is_doing_counter_style_cache_update)
+            const_cast<StyleScope*>(scope)->build_counter_style_cache(read);
+        if (scope->m_counter_styles)
+            chain.append(scope->m_counter_styles);
+    }
+    return chain;
+}
+
+bool StyleScope::list_style_type_depends_on_counter_value(StyleValueFFI::StyleValueData const* list_style_type) const
+{
+    Layout::ForcedReadScope read { document() };
+    auto scopes = counter_style_lookup_chain(read);
+    return Parser::ValueParserFFI::rust_list_style_type_depends_on_counter_value(list_style_type, scopes.span());
+}
+
+// Settles every scope a counter style name used in this scope may be looked up in, and publishes what each registers
+// to the layout node arena, so that the arena answers every lookup the way counter_style_lookup_chain() does.
+void StyleScope::publish_counter_style_lookup_chain(Layout::BegunRead const& read) const
+{
+    for (auto const* scope = this; scope; scope = scope->parent_style_scope()) {
+        if (scope->m_needs_counter_style_cache_update && !scope->m_is_doing_counter_style_cache_update)
+            const_cast<StyleScope*>(scope)->build_counter_style_cache(read);
+        scope->publish_counter_styles_if_changed();
+    }
+}
+
+void StyleScope::publish_counter_styles_if_changed() const
+{
+    auto const* parent = parent_style_scope();
+    auto parent_tree_scope = parent ? parent->style_engine_tree_scope() : Optional<TreeScopeID> {};
+    if (m_published_counter_style_environment_identity == m_counter_style_environment_identity && m_published_parent_counter_style_scope == parent_tree_scope)
+        return;
+
+    Parser::ValueParserFFI::render_state_publish_counter_styles(
+        document().layout_node_arena().host(),
+        style_engine_tree_scope().value(),
+        parent_tree_scope.has_value() ? parent_tree_scope->value() : 0,
+        parent_tree_scope.has_value(),
+        m_counter_styles);
+    m_published_counter_style_environment_identity = m_counter_style_environment_identity;
+    m_published_parent_counter_style_scope = parent_tree_scope;
 }
 
 DOM::Document& StyleScope::document() const
@@ -1066,136 +880,6 @@ void StyleScope::for_each_active_css_style_sheet(Function<void(CSS::StyleSheetSt
     } else {
         m_node->document().for_each_active_css_style_sheet(callback);
     }
-}
-
-RefPtr<CSS::CounterStyle const> StyleScope::get_registered_counter_style(Utf16FlyString const& name) const
-{
-    return dereference_global_tree_scoped_reference<CSS::CounterStyle const*>([&](StyleScope const& scope) {
-        if (scope.m_needs_counter_style_cache_update && !scope.m_is_doing_counter_style_cache_update)
-            const_cast<StyleScope&>(scope).build_counter_style_cache();
-
-        return scope.m_registered_counter_styles.get(name);
-    })
-        .value_or(nullptr);
-}
-
-Optional<StyleScope::FunctionDefinitionAndScope> StyleScope::get_function_definition(Utf16FlyString const& name) const
-{
-    return dereference_global_tree_scoped_reference<FunctionDefinitionAndScope>([&](StyleScope const& scope) -> Optional<FunctionDefinitionAndScope> {
-        auto const get_function_definition_for_cascade_origin = [&](CSS::CascadeOrigin cascade_origin) {
-            RustCompiledFunction const* cascade_origin_result = nullptr;
-            u32 existing_layer_index = 0;
-            auto& style_engine = scope.document().style_computer().style_engine();
-            auto const tree_scope = scope.style_engine_tree_scope();
-            auto layer_index_of = [&](Utf16FlyString const& qualified_layer_name) {
-                auto const layer = qualified_layer_name.is_empty() ? 0 : style_engine.intern_atom(qualified_layer_name);
-                return style_engine.layer_index(tree_scope, layer.value());
-            };
-
-            auto cached_rules = scope.rule_cache().function_rules_by_name.get(name);
-            if (!cached_rules.has_value())
-                return cascade_origin_result;
-
-            for (auto const& cached_rule : *cached_rules) {
-                if (cached_rule.cascade_origin != cascade_origin)
-                    continue;
-
-                auto layer_index = layer_index_of(cached_rule.qualified_layer_name);
-                if (!cascade_origin_result || layer_index >= existing_layer_index) {
-                    cascade_origin_result = &cached_rule.rule;
-                    existing_layer_index = layer_index;
-                }
-            }
-
-            return cascade_origin_result;
-        };
-
-        RustCompiledFunction const* result = nullptr;
-
-        if (scope.m_node->is_document()) {
-            if (auto const* user_agent_result = get_function_definition_for_cascade_origin(CSS::CascadeOrigin::UserAgent))
-                result = user_agent_result;
-
-            if (auto const* user_result = get_function_definition_for_cascade_origin(CSS::CascadeOrigin::User))
-                result = user_result;
-        }
-
-        if (auto const* author_result = get_function_definition_for_cascade_origin(CSS::CascadeOrigin::Author))
-            result = author_result;
-
-        if (!result)
-            return OptionalNone {};
-
-        return FunctionDefinitionAndScope { .function = *result, .scope = scope };
-    });
-}
-
-void StyleScope::for_each_visible_function_definition(Function<void(FunctionDefinitionAndScope const&)> const& callback) const
-{
-    HashTable<Utf16FlyString> names;
-    Function<void(StyleScope const&)> collect_names = [&](StyleScope const& scope) {
-        for (auto const& [name, rules] : scope.rule_cache().function_rules_by_name) {
-            (void)rules;
-            names.set(name);
-        }
-
-        if (auto* shadow_root = as_if<DOM::ShadowRoot>(*scope.m_node)) {
-            if (auto* host = shadow_root->host()) {
-                auto const& root = host->root();
-                if (root.is_shadow_root()) {
-                    auto const& parent_shadow_root = as<DOM::ShadowRoot>(root);
-                    if (parent_shadow_root.uses_document_style_sheets())
-                        collect_names(root.document().style_scope());
-                    else
-                        collect_names(parent_shadow_root.style_scope());
-                } else if (auto const* document = as_if<DOM::Document>(root)) {
-                    collect_names(document->style_scope());
-                }
-            }
-        }
-    };
-    collect_names(*this);
-
-    for (auto const& name : names) {
-        if (auto definition = get_function_definition(name); definition.has_value())
-            callback(*definition);
-    }
-}
-
-template<typename T>
-Optional<T> StyleScope::dereference_global_tree_scoped_reference(Function<Optional<T>(StyleScope const&)> const& callback) const
-{
-    // https://drafts.csswg.org/css-shadow-1/#tree-scoped-name-global
-    // If a tree-scoped name is global (such as @font-face names), then when a tree-scoped reference is dereferenced to
-    // find it, first search only the tree-scoped names associated with the same root as the tree-scoped reference. If
-    // no relevant tree-scoped name is found, and the root is a shadow root, then repeat this search in the root’s
-    // host’s node tree (recursively). (In other words, global tree-scoped names “inherit” into descendant shadow trees,
-    // so long as they don’t define the same name themselves.)
-    if (auto result = callback(*this); result.has_value())
-        return result;
-
-    if (auto* shadow_root = as_if<DOM::ShadowRoot>(*m_node)) {
-        if (auto* host = shadow_root->host()) {
-            auto const& root = host->root();
-
-            if (root.is_shadow_root()) {
-                auto const& shadow_root = as<DOM::ShadowRoot>(root);
-                if (shadow_root.uses_document_style_sheets())
-                    return root.document().style_scope().dereference_global_tree_scoped_reference(callback);
-
-                return shadow_root.style_scope().dereference_global_tree_scoped_reference(callback);
-            }
-
-            if (auto const* document = as_if<DOM::Document>(root))
-                return document->style_scope().dereference_global_tree_scoped_reference(callback);
-
-            // A detached host's node tree is rooted at an ordinary element. Such a tree carries no
-            // tree-scoped names of its own, so the inheritance chain ends here.
-            return OptionalNone {};
-        }
-    }
-
-    return {};
 }
 
 }

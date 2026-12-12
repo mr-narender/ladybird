@@ -22,9 +22,6 @@ enum class SegmenterGranularity {
     Sentence,
     Word,
 };
-SegmenterGranularity segmenter_granularity_from_string(StringView);
-SegmenterGranularity segmenter_granularity_from_string(Utf16View);
-Utf16String segmenter_granularity_to_string(SegmenterGranularity);
 
 class Segmenter {
 public:
@@ -37,6 +34,9 @@ public:
     virtual ~Segmenter() = default;
 
     static bool should_continue_beyond_word(Utf16View const&);
+
+    // Returns the offset in a grapheme cluster that deleting backward from the end of the cluster deletes from.
+    static size_t backward_deletion_offset(Utf16View const& grapheme_cluster);
 
     SegmenterGranularity segmenter_granularity() const { return m_segmenter_granularity; }
 
@@ -53,6 +53,10 @@ public:
     };
     virtual Optional<size_t> previous_boundary(size_t index, Inclusive = Inclusive::No) = 0;
     virtual Optional<size_t> next_boundary(size_t index, Inclusive = Inclusive::No) = 0;
+
+    // https://wicg.github.io/scroll-to-text-fragment/#word-boundaries
+    // A word boundary is defined in UAX29 in UAX29#Word_Boundaries.
+    bool is_boundary(size_t index) { return next_boundary(index, Inclusive::Yes) == index; }
 
     using SegmentationCallback = Function<IterationDecision(size_t)>;
     virtual void for_each_boundary(String, SegmentationCallback) = 0;

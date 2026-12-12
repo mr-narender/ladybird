@@ -6,47 +6,62 @@
  */
 
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/Geometry/DOMPoint.h>
 #include <LibWeb/Layout/Node.h>
-#include <LibWeb/SVG/AttributeParsing.h>
-#include <LibWeb/SVG/SVGTextContentElement.h>
+#include <LibWeb/Layout/RenderDocument.h>
+#include <LibWeb/Painting/BoxViews.h>
+#include <LibWeb/SVG/SVGTextPositioningElement.h>
 
 namespace Web::SVG {
 
-SVGTextContentElement::SVGTextContentElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGGraphicsElement(document, move(qualified_name))
+SVGTextContentElement::SVGTextContentElement(DOM::RustMadePrefix prefix)
+    : SVGGraphicsElement(prefix)
 {
 }
 
-Optional<TextAnchor> SVGTextContentElement::text_anchor(Layout::NodeWithStyle const& layout_node) const
-{
-    switch (layout_node.text_anchor()) {
-    case CSS::TextAnchor::Start:
-        return TextAnchor::Start;
-    case CSS::TextAnchor::Middle:
-        return TextAnchor::Middle;
-    case CSS::TextAnchor::End:
-        return TextAnchor::End;
-    default:
-        VERIFY_NOT_REACHED();
-    }
+// NB: The SVG DOM text methods are implemented in Bindings/Rust/src/svg/svg_text_content_element.rs, which asks for
+//     the glyph cells of the element's characters with the function below.
+static_assert(sizeof(Layout::RustFFI::FfiSvgTextCharacterCell) == 24);
+static_assert(offsetof(Layout::RustFFI::FfiSvgTextCharacterCell, alignment_point_y) == 16);
+static_assert(offsetof(Layout::RustFFI::FfiSvgTextCharacterCell, starts_typographic_character) == 20);
+
+extern "C" {
+void web_svg_text_content_element_character_cells(SVGTextContentElement*, void* context, void (*callback)(void*, Layout::RustFFI::FfiSvgTextCharacterCell const*, size_t));
 }
 
-Utf16String SVGTextContentElement::text_contents() const
+// Passes the glyph cell of every addressable character within the element, indexed as the SVG DOM text methods index
+// them, to the callback.
+// https://svgwg.org/svg2-draft/text.html#TermAddressableCharacter
+// A character that is addressable by text positioning attributes and SVG DOM text methods.
+// Characters discarded during layout such as collapsed white space characters are not addressable, neither are
+// characters within an element with a value of none for the display property.
+// Layout commits one cell per code unit of the character data in each rendered text content element's subtree, in
+// document order, after processing its white space. An element that isn't rendered has no committed box, and so no
+// cells at all.
+void web_svg_text_content_element_character_cells(SVGTextContentElement* element, void* context, void (*callback)(void*, Layout::RustFFI::FfiSvgTextCharacterCell const*, size_t))
 {
-    return child_text_content().trim_ascii_whitespace();
+    auto& document = element->document();
+    Layout::ForcedReadScope read { document };
+    document.update_layout_if_needed_for_node(*element, DOM::UpdateLayoutReason::SVGTextContentElementTextQuery);
+    auto const* layout_node = element->layout_node(read);
+    if (!layout_node || !Painting::has_committed_box(*layout_node))
+        return;
+    auto cells = Painting::svg_text_character_cells(*layout_node);
+    callback(context, cells.data(), cells.size());
 }
 
-// https://svgwg.org/svg2-draft/text.html#__svg__SVGTextContentElement__getNumberOfChars
-WebIDL::ExceptionOr<WebIDL::Long> SVGTextContentElement::get_number_of_chars() const
+void SVGTextContentElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
 {
-    return static_cast<WebIDL::Long>(text_contents().length_in_code_units());
-}
+    Base::attribute_changed(name, old_value, value, namespace_);
 
-GC::Ref<Geometry::DOMPoint> SVGTextContentElement::get_start_position_of_char(WebIDL::UnsignedLong charnum)
-{
-    dbgln("(STUBBED) SVGTextContentElement::get_start_position_of_char(charnum={}). Called on: {}", charnum, debug_description());
-    return Geometry::DOMPoint::create();
+    // The attributes adjust the advances of the element's characters, so the text has to be laid out with their new
+    // values.
+    if (old_value != value && name.is_one_of(AttributeNames::textLength, AttributeNames::lengthAdjust))
+        set_needs_layout_update(DOM::SetNeedsLayoutReason::StyleChange);
+
+    // The attributes position the characters of a text positioning element, so the text has to be laid out with their
+    // new values.
+    if (old_value != value && is<SVGTextPositioningElement>(*this) && name.is_one_of(AttributeNames::x, AttributeNames::y, AttributeNames::dx, AttributeNames::dy))
+        set_needs_layout_update(DOM::SetNeedsLayoutReason::StyleChange);
 }
 
 }

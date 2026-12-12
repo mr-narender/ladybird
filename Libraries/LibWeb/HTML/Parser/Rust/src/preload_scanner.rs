@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::code_units::RustFfiHtmlUtf16View;
 use crate::known_names::attribute_name;
 use crate::known_names::tag_name;
 use crate::token::Attribute;
@@ -14,8 +15,8 @@ use crate::token::TokenPayload;
 use crate::token::TokenType;
 use crate::tokenizer::HtmlTokenizer;
 use crate::tokenizer::State;
+use ak::Utf16View;
 use std::borrow::Cow;
-use std::ffi::c_void;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -24,6 +25,8 @@ pub enum RustFfiPreloadScannerAction {
     Fetch = 1,
     ModulePreload = 2,
     ModuleScript = 3,
+    Preconnect = 4,
+    DnsPrefetch = 5,
 }
 
 #[repr(C)]
@@ -55,123 +58,116 @@ pub enum RustFfiPreloadScannerCorsSetting {
 #[repr(C)]
 pub struct RustFfiPreloadScannerEntry {
     pub action: RustFfiPreloadScannerAction,
-    pub url_ptr: *const u8,
-    pub url_len: usize,
+    pub url: RustFfiHtmlUtf16View,
     pub destination: RustFfiPreloadScannerDestination,
     pub cors_setting: RustFfiPreloadScannerCorsSetting,
-    pub nonce_ptr: *const u8,
-    pub nonce_len: usize,
-    pub integrity_ptr: *const u8,
-    pub integrity_len: usize,
+    pub nonce: RustFfiHtmlUtf16View,
+    pub integrity: RustFfiHtmlUtf16View,
     pub integrity_present: bool,
-    pub referrer_policy_ptr: *const u8,
-    pub referrer_policy_len: usize,
-    pub fetch_priority_ptr: *const u8,
-    pub fetch_priority_len: usize,
-    pub media_ptr: *const u8,
-    pub media_len: usize,
+    pub referrer_policy: RustFfiHtmlUtf16View,
+    pub fetch_priority: RustFfiHtmlUtf16View,
+    pub media: RustFfiHtmlUtf16View,
 }
 
-/// Scan pending parser input for resources the speculative HTML parser can fetch.
-///
-/// # Safety
-/// `input` must point to `input_len` valid UTF-8 bytes. `callback` must not retain pointers
-/// from the provided entry beyond the callback invocation.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_preload_scanner_scan(
-    input: *const u8,
-    input_len: usize,
+/// A preload scanner that keeps its place in the parser's input from one run to the next, so that a speculative HTML
+/// parser started while another script blocks the parser goes on from where the last one stopped, rather than scanning
+/// the same input again.
+pub struct PreloadScanner {
+    tokenizer: HtmlTokenizer,
+    template_depth: u64,
+    foreign_depth: u64,
     scripting_enabled: bool,
-    ctx: *mut c_void,
-    callback: unsafe extern "C" fn(ctx: *mut c_void, entry: *const RustFfiPreloadScannerEntry) -> bool,
-) {
-    let input = if input.is_null() || input_len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(input, input_len) }
-    };
-
-    scan(input, scripting_enabled, |entry| unsafe {
-        callback(ctx, &raw const *entry)
-    });
 }
 
-/// Scan pending UTF-16 parser input for resources the speculative HTML parser can fetch.
-///
-/// # Safety
-/// `input` must point to `input_len` UTF-16 code units. `callback` must not retain
-/// pointers from the provided entry beyond the callback invocation.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_preload_scanner_scan_utf16(
-    input: *const u16,
-    input_len: usize,
-    scripting_enabled: bool,
-    ctx: *mut c_void,
-    callback: unsafe extern "C" fn(ctx: *mut c_void, entry: *const RustFfiPreloadScannerEntry) -> bool,
-) {
-    let input = if input.is_null() || input_len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(input, input_len) }
-    };
+impl PreloadScanner {
+    /// A preload scanner for a speculative HTML parser of a parser whose scripting is enabled if `scripting_enabled`.
+    pub fn new(scripting_enabled: bool) -> Self {
+        let mut tokenizer = HtmlTokenizer::new(Vec::<u8>::new());
+        // More input can arrive, so the scanner waits at the end of what it has for the rest of a token.
+        tokenizer.set_input_stream_closed(false);
+        PreloadScanner {
+            tokenizer,
+            template_depth: 0,
+            foreign_depth: 0,
+            scripting_enabled,
+        }
+    }
 
-    scan_utf16(input, scripting_enabled, |entry| unsafe {
-        callback(ctx, &raw const *entry)
-    });
+    fn reset(&mut self) {
+        *self = Self::new(self.scripting_enabled);
+    }
+
+    fn append_input(&mut self, code_units: Utf16View<'_>) {
+        self.tokenizer.append_input(code_units);
+    }
+
+    /// Hands the scanner the input of the parser whose tokenizer is `tokenizer` that it hasn't seen yet. Returns false if
+    /// the scanner had to start over at the parser's current position, because the parser got past where it stopped,
+    /// input was inserted before there, or the caller asked for it with `start_over`.
+    pub fn append_parser_input(&mut self, tokenizer: &mut HtmlTokenizer, start_over: bool) -> bool {
+        if start_over {
+            tokenizer.forget_speculative_scan_end();
+        }
+        let (input, continues) = tokenizer.input_for_speculative_scan();
+        if !continues {
+            self.reset();
+        }
+        self.append_input(input);
+        continues
+    }
+
+    /// Scans the input the scanner has for resources the speculative HTML parser can fetch, stopping at the end of it or
+    /// once `callback` returns false.
+    pub fn scan(&mut self, callback: &mut impl FnMut(&RustFfiPreloadScannerEntry) -> bool) {
+        while let Some(token) = self.tokenizer.next_token(false, false) {
+            let should_continue = match token.token_type {
+                TokenType::StartTag => {
+                    let should_continue =
+                        process_start_tag(&token, &mut self.template_depth, &mut self.foreign_depth, callback);
+
+                    // The tree builder switches the tokenizer out of the data state for these elements, so their
+                    // contents are text rather than markup. It never does so for foreign content.
+                    if self.foreign_depth == 0
+                        && let Some(state) = tokenizer_state_after_start_tag(token.tag_name(), self.scripting_enabled)
+                    {
+                        self.tokenizer.switch_to(state);
+                    }
+                    should_continue
+                }
+                TokenType::EndTag => {
+                    process_end_tag(&token, &mut self.template_depth, &mut self.foreign_depth);
+                    true
+                }
+                TokenType::EndOfFile => false,
+                _ => true,
+            };
+            if !should_continue {
+                break;
+            }
+        }
+
+        // Drop the input scanned so far, unless a token that isn't finished yet still needs it.
+        self.tokenizer.parser_did_run();
+    }
 }
 
-pub(crate) fn scan(
-    input: &[u8],
-    scripting_enabled: bool,
-    mut callback: impl FnMut(&RustFfiPreloadScannerEntry) -> bool,
-) {
-    // SAFETY: The FFI entry point guarantees valid UTF-8.
-    let code_units = unsafe { std::str::from_utf8_unchecked(input) }.encode_utf16().collect();
-    scan_code_units(code_units, scripting_enabled, &mut callback);
+#[cfg(test)]
+pub(crate) fn scan(input: &[u8], scripting_enabled: bool, callback: impl FnMut(&RustFfiPreloadScannerEntry) -> bool) {
+    // SAFETY: The tests pass valid UTF-8.
+    let code_units: Vec<u16> = unsafe { std::str::from_utf8_unchecked(input) }.encode_utf16().collect();
+    scan_utf16(&code_units, scripting_enabled, callback);
 }
 
+#[cfg(test)]
 pub(crate) fn scan_utf16(
     input: &[u16],
     scripting_enabled: bool,
     mut callback: impl FnMut(&RustFfiPreloadScannerEntry) -> bool,
 ) {
-    scan_code_units(input.to_vec(), scripting_enabled, &mut callback);
-}
-
-fn scan_code_units(
-    code_units: Vec<u16>,
-    scripting_enabled: bool,
-    callback: &mut impl FnMut(&RustFfiPreloadScannerEntry) -> bool,
-) {
-    let mut tokenizer = HtmlTokenizer::new(code_units);
-    let mut template_depth: u64 = 0;
-    let mut foreign_depth: u64 = 0;
-
-    while let Some(token) = tokenizer.next_token(false, false) {
-        let should_continue = match token.token_type {
-            TokenType::StartTag => {
-                let should_continue = process_start_tag(&token, &mut template_depth, &mut foreign_depth, callback);
-
-                // The tree builder switches the tokenizer out of the data state for these elements, so their
-                // contents are text rather than markup. It never does so for foreign content.
-                if foreign_depth == 0
-                    && let Some(state) = tokenizer_state_after_start_tag(token.tag_name(), scripting_enabled)
-                {
-                    tokenizer.switch_to(state);
-                }
-                should_continue
-            }
-            TokenType::EndTag => {
-                process_end_tag(&token, &mut template_depth, &mut foreign_depth);
-                true
-            }
-            TokenType::EndOfFile => false,
-            _ => true,
-        };
-        if !should_continue {
-            break;
-        }
-    }
+    let mut scanner = PreloadScanner::new(scripting_enabled);
+    scanner.append_input(Utf16View::Utf16(input));
+    scanner.tokenizer.set_input_stream_closed(true);
+    scanner.scan(&mut callback);
 }
 
 fn process_start_tag(
@@ -188,7 +184,10 @@ fn process_start_tag(
     }
 
     if *tag_name == tag_name!("svg") || *tag_name == tag_name!("math") {
-        *foreign_depth = foreign_depth.saturating_add(1);
+        // A self-closing svg or math element leaves no element open.
+        if !token.is_self_closing() {
+            *foreign_depth = foreign_depth.saturating_add(1);
+        }
         return true;
     }
 
@@ -222,7 +221,7 @@ fn process_end_tag(token: &Token, template_depth: &mut u64, foreign_depth: &mut 
     }
 }
 
-fn tokenizer_state_after_start_tag(tag_name: &HtmlName, scripting_enabled: bool) -> Option<State> {
+pub(crate) fn tokenizer_state_after_start_tag(tag_name: &HtmlName, scripting_enabled: bool) -> Option<State> {
     if *tag_name == tag_name!("script") {
         Some(State::ScriptData)
     } else if *tag_name == tag_name!("title") || *tag_name == tag_name!("textarea") {
@@ -329,17 +328,23 @@ fn script_type_from_attributes(attributes: &[Attribute]) -> Option<ScriptType> {
     //    - el has no type attribute but it has a language attribute and that attribute's value is the empty string; or
     //    - el has neither a type attribute nor a language attribute,
     //    then let the script block's type string for this script element be "text/javascript".
-    //    Otherwise, if el has a type attribute, then let the script block's type string be the value of that attribute
-    //    with leading and trailing ASCII whitespace stripped.
+    //    Otherwise, if el has a type attribute, then let the script block's type string be the value of that attribute.
     //    Otherwise, el has a non-empty language attribute; let the script block's type string be the concatenation of
     //    "text/" and the value of el's language attribute.
-    let type_string: Cow<'_, [u8]> = match (type_attribute, language_attribute) {
-        (Some(""), _) | (None, Some("")) | (None, None) => Cow::Borrowed(b"text/javascript"),
-        (Some(type_attribute), _) => Cow::Borrowed(type_attribute.as_bytes().trim_ascii()),
-        (None, Some(language)) => Cow::Owned([b"text/".as_slice(), language.as_bytes()].concat()),
+    // FIXME: Preserve whitespace in the type string; only the classic JavaScript MIME comparison strips it.
+    let type_attribute = type_attribute.map(keyword_bytes);
+    let language_attribute = language_attribute.map(keyword_bytes);
+    let type_string: Cow<'_, [u8]> = match (&type_attribute, &language_attribute) {
+        (Some(type_attribute), _) if type_attribute.is_empty() => Cow::Borrowed(b"text/javascript"),
+        (None, Some(language)) if language.is_empty() => Cow::Borrowed(b"text/javascript"),
+        (None, None) => Cow::Borrowed(b"text/javascript"),
+        (Some(type_attribute), _) => Cow::Borrowed(type_attribute.trim_ascii()),
+        (None, Some(language)) => Cow::Owned([b"text/".as_slice(), language].concat()),
     };
 
-    // 9. If the script block's type string is a JavaScript MIME type essence match, then set el's type to "classic".
+    // 9. If the script block's type string is a JavaScript MIME type essence match, or el has a type attribute whose
+    //    value with leading and trailing ASCII whitespace stripped is a JavaScript MIME type essence match, then set
+    //    el's type to "classic".
     if JAVASCRIPT_MIME_TYPE_ESSENCES
         .iter()
         .any(|essence| type_string.eq_ignore_ascii_case(essence))
@@ -380,19 +385,41 @@ fn process_link(attributes: &[Attribute], callback: &mut impl FnMut(&RustFfiPrel
     let Some(rel) = attribute_value(attributes, attribute_name!("rel")) else {
         return true;
     };
+    let rel = keyword_bytes(rel);
 
-    let (action, destination) = if rel_contains_keyword(rel.as_bytes(), b"stylesheet") {
+    // NB: A preconnect also resolves the origin's name, so a link with both keywords needs only the preconnect.
+    let connection_action = if rel_contains_keyword(&rel, b"preconnect") {
+        Some(RustFfiPreloadScannerAction::Preconnect)
+    } else if rel_contains_keyword(&rel, b"dns-prefetch") {
+        Some(RustFfiPreloadScannerAction::DnsPrefetch)
+    } else {
+        None
+    };
+    if let Some(action) = connection_action
+        && !emit_entry(
+            callback,
+            action,
+            href,
+            RustFfiPreloadScannerDestination::None,
+            cors_setting_from_attribute(attributes),
+            Some(attributes),
+        )
+    {
+        return false;
+    }
+
+    let (action, destination) = if rel_contains_keyword(&rel, b"stylesheet") {
         (
             RustFfiPreloadScannerAction::Fetch,
             RustFfiPreloadScannerDestination::Style,
         )
-    } else if rel_contains_keyword(rel.as_bytes(), b"modulepreload") {
+    } else if rel_contains_keyword(&rel, b"modulepreload") {
         let Some(destination) = translate_modulepreload_destination(attribute_value(attributes, attribute_name!("as")))
         else {
             return true;
         };
         (RustFfiPreloadScannerAction::ModulePreload, destination)
-    } else if rel_contains_keyword(rel.as_bytes(), b"preload") {
+    } else if rel_contains_keyword(&rel, b"preload") {
         let Some(destination) = translate_preload_destination(attribute_value(attributes, attribute_name!("as")))
         else {
             return true;
@@ -433,47 +460,47 @@ fn process_img(attributes: &[Attribute], callback: &mut impl FnMut(&RustFfiPrelo
 fn emit_entry(
     callback: &mut impl FnMut(&RustFfiPreloadScannerEntry) -> bool,
     action: RustFfiPreloadScannerAction,
-    url: &str,
+    url: Utf16View<'_>,
     destination: RustFfiPreloadScannerDestination,
     cors_setting: RustFfiPreloadScannerCorsSetting,
     attributes: Option<&[Attribute]>,
 ) -> bool {
-    let attribute_pointer_and_length = |name| {
-        attribute_value(attributes.unwrap_or_default(), name)
-            .map(|value| (value.as_ptr(), value.len()))
-            .unwrap_or((std::ptr::null(), 0))
-    };
-    let (nonce_ptr, nonce_len) = attribute_pointer_and_length(attribute_name!("nonce"));
-    let (integrity_ptr, integrity_len) = attribute_pointer_and_length(attribute_name!("integrity"));
-    let (referrer_policy_ptr, referrer_policy_len) = attribute_pointer_and_length(attribute_name!("referrerpolicy"));
-    let (fetch_priority_ptr, fetch_priority_len) = attribute_pointer_and_length(attribute_name!("fetchpriority"));
-    let (media_ptr, media_len) = attribute_pointer_and_length(attribute_name!("media"));
+    let attribute = |name| attribute_value(attributes.unwrap_or_default(), name);
+    let attribute_or_empty = |name| attribute(name).unwrap_or(Utf16View::Latin1(&[])).into();
     let entry = RustFfiPreloadScannerEntry {
         action,
-        url_ptr: url.as_ptr(),
-        url_len: url.len(),
+        url: url.into(),
         destination,
         cors_setting,
-        nonce_ptr,
-        nonce_len,
-        integrity_ptr,
-        integrity_len,
-        integrity_present: !integrity_ptr.is_null(),
-        referrer_policy_ptr,
-        referrer_policy_len,
-        fetch_priority_ptr,
-        fetch_priority_len,
-        media_ptr,
-        media_len,
+        nonce: attribute_or_empty(attribute_name!("nonce")),
+        integrity: attribute_or_empty(attribute_name!("integrity")),
+        integrity_present: attribute(attribute_name!("integrity")).is_some(),
+        referrer_policy: attribute_or_empty(attribute_name!("referrerpolicy")),
+        fetch_priority: attribute_or_empty(attribute_name!("fetchpriority")),
+        media: attribute_or_empty(attribute_name!("media")),
     };
     callback(&entry)
 }
 
-fn attribute_value(attributes: &[Attribute], name: KnownName) -> Option<&str> {
+fn attribute_value(attributes: &[Attribute], name: KnownName) -> Option<Utf16View<'_>> {
     attributes
         .iter()
         .find(|attribute| attribute.local_name == name)
-        .map(|attribute| attribute.value.as_str())
+        .map(|attribute| attribute.value.as_slice())
+}
+
+/// The code units of an attribute value as bytes, to look for ASCII keywords in. A code unit that doesn't fit in a
+/// byte becomes one that is in no keyword and isn't whitespace.
+fn keyword_bytes(value: Utf16View<'_>) -> Cow<'_, [u8]> {
+    match value {
+        Utf16View::Latin1(code_units) => Cow::Borrowed(code_units),
+        Utf16View::Utf16(code_units) => Cow::Owned(
+            code_units
+                .iter()
+                .map(|&code_unit| u8::try_from(code_unit).unwrap_or(0xFF))
+                .collect(),
+        ),
+    }
 }
 
 fn rel_contains_keyword(rel: &[u8], keyword: &[u8]) -> bool {
@@ -481,8 +508,8 @@ fn rel_contains_keyword(rel: &[u8], keyword: &[u8]) -> bool {
         .any(|token| token.eq_ignore_ascii_case(keyword))
 }
 
-fn translate_preload_destination(destination: Option<&str>) -> Option<RustFfiPreloadScannerDestination> {
-    Some(match destination?.as_bytes() {
+fn translate_preload_destination(destination: Option<Utf16View<'_>>) -> Option<RustFfiPreloadScannerDestination> {
+    Some(match &*keyword_bytes(destination?) {
         b"fetch" => RustFfiPreloadScannerDestination::None,
         b"font" => RustFfiPreloadScannerDestination::Font,
         b"image" => RustFfiPreloadScannerDestination::Image,
@@ -493,12 +520,12 @@ fn translate_preload_destination(destination: Option<&str>) -> Option<RustFfiPre
     })
 }
 
-fn translate_modulepreload_destination(destination: Option<&str>) -> Option<RustFfiPreloadScannerDestination> {
+fn translate_modulepreload_destination(destination: Option<Utf16View<'_>>) -> Option<RustFfiPreloadScannerDestination> {
     let Some(destination) = destination else {
         return Some(RustFfiPreloadScannerDestination::Script);
     };
 
-    let destination = destination.as_bytes();
+    let destination = &*keyword_bytes(destination);
 
     // A module preload destination is "json", "style", "text", or a script-like destination.
     if destination.eq_ignore_ascii_case(b"audioworklet") {
@@ -562,7 +589,7 @@ fn cors_setting_from_attribute(attributes: &[Attribute]) -> RustFfiPreloadScanne
         return RustFfiPreloadScannerCorsSetting::NoCors;
     };
 
-    if crossorigin.as_bytes().eq_ignore_ascii_case(b"use-credentials") {
+    if crossorigin.eq_ignore_ascii_case("use-credentials") {
         RustFfiPreloadScannerCorsSetting::UseCredentials
     } else {
         RustFfiPreloadScannerCorsSetting::Anonymous
@@ -588,10 +615,9 @@ mod tests {
     fn collect_with_scripting(input: &str, scripting_enabled: bool) -> Vec<ScannedEntry> {
         let mut entries = Vec::new();
         scan(input.as_bytes(), scripting_enabled, |entry| {
-            let url = unsafe { std::slice::from_raw_parts(entry.url_ptr, entry.url_len) };
             entries.push(ScannedEntry {
                 action: entry.action,
-                url: std::str::from_utf8(url).unwrap().to_string(),
+                url: entry.url.to_test_string(),
                 destination: entry.destination,
                 cors_setting: entry.cors_setting,
             });
@@ -604,10 +630,9 @@ mod tests {
         let input = input.encode_utf16().collect::<Vec<_>>();
         let mut entries = Vec::new();
         scan_utf16(&input, true, |entry| {
-            let url = unsafe { std::slice::from_raw_parts(entry.url_ptr, entry.url_len) };
             entries.push(ScannedEntry {
                 action: entry.action,
-                url: std::str::from_utf8(url).unwrap().to_string(),
+                url: entry.url.to_test_string(),
                 destination: entry.destination,
                 cors_setting: entry.cors_setting,
             });
@@ -743,6 +768,61 @@ mod tests {
     }
 
     #[test]
+    fn finds_connections_to_warm_up() {
+        let entries = collect(
+            r#"
+                <link rel="preconnect" href="https://a.example">
+                <link rel="DNS-Prefetch" href="//b.example">
+                <link rel="dns-prefetch preconnect" crossorigin href="https://c.example">
+                <link rel="preconnect stylesheet" href="https://d.example/style.css">
+                <link rel="preconnect" href="">
+            "#,
+        );
+        let entry = |action, url: &str, destination, cors_setting| ScannedEntry {
+            action,
+            url: url.to_string(),
+            destination,
+            cors_setting,
+        };
+
+        assert_eq!(
+            entries,
+            vec![
+                entry(
+                    RustFfiPreloadScannerAction::Preconnect,
+                    "https://a.example",
+                    RustFfiPreloadScannerDestination::None,
+                    RustFfiPreloadScannerCorsSetting::NoCors,
+                ),
+                entry(
+                    RustFfiPreloadScannerAction::DnsPrefetch,
+                    "//b.example",
+                    RustFfiPreloadScannerDestination::None,
+                    RustFfiPreloadScannerCorsSetting::NoCors,
+                ),
+                entry(
+                    RustFfiPreloadScannerAction::Preconnect,
+                    "https://c.example",
+                    RustFfiPreloadScannerDestination::None,
+                    RustFfiPreloadScannerCorsSetting::Anonymous,
+                ),
+                entry(
+                    RustFfiPreloadScannerAction::Preconnect,
+                    "https://d.example/style.css",
+                    RustFfiPreloadScannerDestination::None,
+                    RustFfiPreloadScannerCorsSetting::NoCors,
+                ),
+                entry(
+                    RustFfiPreloadScannerAction::Fetch,
+                    "https://d.example/style.css",
+                    RustFfiPreloadScannerDestination::Style,
+                    RustFfiPreloadScannerCorsSetting::NoCors,
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn maps_crossorigin_attribute_values() {
         let entries = collect(
             r#"
@@ -843,23 +923,26 @@ mod tests {
     }
 
     #[test]
+    fn self_closing_foreign_root_leaves_nothing_open() {
+        let urls = collect_urls(r#"<svg/><math/><img src="./after.png">"#, true);
+
+        assert_eq!(urls, vec!["./after.png".to_string()]);
+    }
+
+    #[test]
     fn preserves_modulepreload_fetch_options() {
         let mut options = None;
         scan(
             br#"<link rel="modulepreload" href="./module" nonce="abc" integrity="sha256-xyz" referrerpolicy="origin" fetchpriority="high" media="screen">"#,
             true,
             |entry| {
-                let string = |pointer, length| {
-                    let bytes = unsafe { std::slice::from_raw_parts(pointer, length) };
-                    std::str::from_utf8(bytes).unwrap().to_string()
-                };
                 options = Some((
-                    string(entry.nonce_ptr, entry.nonce_len),
-                    string(entry.integrity_ptr, entry.integrity_len),
+                    entry.nonce.to_test_string(),
+                    entry.integrity.to_test_string(),
                     entry.integrity_present,
-                    string(entry.referrer_policy_ptr, entry.referrer_policy_len),
-                    string(entry.fetch_priority_ptr, entry.fetch_priority_len),
-                    string(entry.media_ptr, entry.media_len),
+                    entry.referrer_policy.to_test_string(),
+                    entry.fetch_priority.to_test_string(),
+                    entry.media.to_test_string(),
                 ));
                 true
             },
@@ -954,5 +1037,85 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    fn code_units(input: &str) -> Vec<u16> {
+        input.encode_utf16().collect()
+    }
+
+    fn scan_urls(scanner: &mut PreloadScanner) -> Vec<String> {
+        let mut urls = Vec::new();
+        scanner.scan(&mut |entry| {
+            urls.push(entry.url.to_test_string());
+            true
+        });
+        urls
+    }
+
+    #[test]
+    fn goes_on_from_where_it_stopped() {
+        let mut scanner = PreloadScanner::new(true);
+
+        // The input runs out inside a tag, and then inside the text of a script.
+        scanner.append_input(Utf16View::Utf16(&code_units(r#"<img src="./a.png"><img sr"#)));
+        assert_eq!(scan_urls(&mut scanner), vec!["./a.png"]);
+
+        scanner.append_input(Utf16View::Utf16(&code_units(
+            r#"c="./b.png"><script>var trap = '<img src="./tr"#,
+        )));
+        assert_eq!(scan_urls(&mut scanner), vec!["./b.png"]);
+
+        scanner.append_input(Utf16View::Utf16(&code_units(
+            r#"ap.png">';</script><img src="./c.png">"#,
+        )));
+        assert_eq!(scan_urls(&mut scanner), vec!["./c.png"]);
+    }
+
+    #[test]
+    fn hands_on_only_input_not_scanned_yet() {
+        let mut parser_tokenizer = HtmlTokenizer::new(code_units("<img src=a>"));
+        parser_tokenizer.set_input_stream_closed(false);
+
+        let (input, continues) = parser_tokenizer.input_for_speculative_scan();
+        assert_eq!(input.to_utf16(), code_units("<img src=a>"));
+        assert!(!continues);
+
+        parser_tokenizer.append_input(Utf16View::Utf16(&code_units("<img src=b>")));
+        let (input, continues) = parser_tokenizer.input_for_speculative_scan();
+        assert_eq!(input.to_utf16(), code_units("<img src=b>"));
+        assert!(continues);
+
+        // Once the parser gets past the scanned input, the scan starts over where the parser is.
+        while parser_tokenizer.next_token(false, false).is_some() {}
+        parser_tokenizer.append_input(Utf16View::Utf16(&code_units("<img src=c>")));
+        let (input, continues) = parser_tokenizer.input_for_speculative_scan();
+        assert_eq!(input.to_utf16(), code_units("<img src=c>"));
+        assert!(continues);
+        parser_tokenizer.append_input(Utf16View::Utf16(&code_units("<img src=d><img src=e>")));
+        while parser_tokenizer.next_token(false, false).is_some() {}
+        parser_tokenizer.parser_did_run();
+        parser_tokenizer.append_input(Utf16View::Utf16(&code_units("<img src=f>")));
+        let (input, continues) = parser_tokenizer.input_for_speculative_scan();
+        assert_eq!(input.to_utf16(), code_units("<img src=f>"));
+        assert!(!continues);
+    }
+
+    #[test]
+    fn starts_over_after_input_is_inserted_before_the_scanned_input() {
+        let mut parser_tokenizer = HtmlTokenizer::new(code_units("<script></script><img src=a>"));
+        parser_tokenizer.set_input_stream_closed(false);
+        parser_tokenizer.next_token(false, false);
+        parser_tokenizer.next_token(false, false);
+        parser_tokenizer.update_insertion_point();
+
+        let (input, _) = parser_tokenizer.input_for_speculative_scan();
+        assert_eq!(input.to_utf16(), code_units("<img src=a>"));
+
+        // Input that document.write() inserts at the insertion point comes before the scanned input, so the scan has
+        // to take it in too.
+        parser_tokenizer.insert_input_at_insertion_point(Utf16View::Utf16(&code_units("<img src=w>")));
+        let (input, continues) = parser_tokenizer.input_for_speculative_scan();
+        assert_eq!(input.to_utf16(), code_units("<img src=w><img src=a>"));
+        assert!(!continues);
     }
 }

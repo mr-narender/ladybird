@@ -9,68 +9,80 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/HTMLCanvasElement.h>
+#include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLVideoElement.h>
+#include <LibWeb/HTML/ImageBitmapRenderingContext.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
-#include <LibWeb/Layout/Box.h>
-#include <LibWeb/Layout/ImageProvider.h>
 #include <LibWeb/Layout/LayoutRustBridge.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/PaintFacts.h>
-#include <LibWeb/SVG/SVGDecodedImageData.h>
-#include <LibWeb/SVG/SVGImageElement.h>
 
 namespace Web::Painting {
 
-static bool paints_form_control_from_facts(Layout::Node const& layout_node)
+// The facts read off an element are queued for the box bound to it, which the render state finds as it applies them. A
+// node the style mirror has not named, or one of a document with no boxes, has no box.
+template<typename Queue>
+static void queue_element_paint_facts(DOM::Element const& element, Queue queue)
 {
-    return layout_node.kind() == Layout::RustFFI::NodeKind::CheckBox || layout_node.kind() == Layout::RustFFI::NodeKind::RadioButton;
+    auto identity = DOM::NodeIdentity::of(element);
+    auto* arena = element.document().layout_node_arena_if_created();
+    if (identity && arena)
+        queue(arena->host(), identity.style_node().value());
 }
 
-static void push_form_control_paint_facts_onto(HTML::HTMLInputElement const& input, Layout::Node const& layout_node)
+static void queue_form_control_paint_facts(HTML::HTMLInputElement const& input)
 {
-    Layout::RustFFI::FfiFormControlPaintFacts facts {
-        .enabled = input.enabled(),
-        .checked = input.checked(),
-        .indeterminate = input.indeterminate(),
-        .being_activated = input.is_being_activated(),
-    };
-    Layout::RustFFI::layout_arena_set_form_control_paint_facts(layout_node.arena_handle(), Layout::Node::slot_id(&layout_node), facts);
+    queue_element_paint_facts(input, [&](auto* host, u32 element) {
+        DOM::RustFFI::rust_html_push_form_control_paint_facts(host, element, &input, input.is_being_activated());
+    });
 }
 
 void push_form_control_paint_facts(HTML::HTMLInputElement& input)
 {
-    auto const* layout_node = input.unsafe_layout_node();
-    if (!layout_node || !paints_form_control_from_facts(*layout_node))
-        return;
-    push_form_control_paint_facts_onto(input, *layout_node);
+    using enum HTML::HTMLInputElement::TypeAttributeState;
+    if (input.has_layout_box() && first_is_one_of(input.type_state(), Checkbox, RadioButton))
+        queue_form_control_paint_facts(input);
 }
 
-static void push_canvas_paint_facts_onto(HTML::HTMLCanvasElement const& canvas, Layout::Node const& layout_node)
+static void queue_canvas_paint_facts(HTML::HTMLCanvasElement const& canvas)
 {
+    // NB: The output bitmap of an ImageBitmapRenderingContext is painted as the image of the canvas.
+    if (auto const* bitmap_renderer = canvas.canvas_bitmap_renderer_context()) {
+        Layout::RustFFI::FfiReplacedImagePaintFacts image_facts {};
+        image_facts.natural.width = CSSPixels(canvas.width());
+        image_facts.natural.height = CSSPixels(canvas.height());
+        if (auto const* frame = bitmap_renderer->frame()) {
+            image_facts.content.kind = Layout::RustFFI::FfiImageContentKind::Raster;
+            image_facts.content.frame = frame;
+        }
+        queue_element_paint_facts(canvas, [&](auto* host, u32 element) {
+            Layout::RustFFI::render_state_set_element_image_paint_facts(host, element, image_facts);
+        });
+        return;
+    }
+
     Layout::RustFFI::FfiCanvasPaintFacts facts {};
     if (auto content_size = canvas.canvas_surface_content_size(); content_size.has_value()) {
         facts.has_content = true;
         facts.content_width = content_size->width();
         facts.content_height = content_size->height();
         facts.canvas_id = canvas.canvas_id().value().value();
-        facts.content_generation = canvas.content_generation();
     }
-    bool changed = Layout::RustFFI::layout_arena_set_canvas_paint_facts(layout_node.arena_handle(), Layout::Node::slot_id(&layout_node), facts);
-    if (changed && has_committed_box(layout_node))
-        invalidate_paint_cache(layout_node);
+    // Where the facts changed, the canvas's paint cache goes with them.
+    queue_element_paint_facts(canvas, [&](auto* host, u32 element) {
+        Layout::RustFFI::render_state_set_canvas_paint_facts(host, element, facts);
+    });
 }
 
 void push_canvas_paint_facts(HTML::HTMLCanvasElement const& canvas)
 {
-    auto const* layout_node = canvas.unsafe_layout_node();
-    if (!layout_node || layout_node->kind() != Layout::RustFFI::NodeKind::CanvasBox)
-        return;
-    push_canvas_paint_facts_onto(canvas, *layout_node);
+    if (canvas.has_layout_box())
+        queue_canvas_paint_facts(canvas);
 }
 
 static Optional<u64> composited_context_id_for_navigable_container(HTML::NavigableContainer const& navigable_container)
@@ -95,67 +107,39 @@ static Optional<u64> composited_context_id_for_navigable_container(HTML::Navigab
     return context_id->value();
 }
 
-void reconcile_navigable_container_paint_facts(DOM::Document const& document)
+bool reconcile_navigable_container_paint_facts(Layout::BegunRead const& read, DOM::Document const& document)
 {
+    bool has_composited_context = false;
     for (auto const* navigable_container : HTML::NavigableContainer::all_instances()) {
         if (&navigable_container->document() != &document)
             continue;
-        auto const* layout_node = navigable_container->layout_node();
+        auto const* layout_node = navigable_container->layout_node(read);
         if (!layout_node || !is_navigable_container_viewport_paintable(*layout_node))
             continue;
         Layout::RustFFI::FfiNavigableContainerPaintFacts facts {};
         if (auto context_id = composited_context_id_for_navigable_container(*navigable_container); context_id.has_value()) {
             facts.has_composited_context = true;
             facts.composited_context_id = *context_id;
+            has_composited_context = true;
         }
-        bool changed = Layout::RustFFI::layout_arena_set_navigable_container_paint_facts(layout_node->arena_handle(), Layout::Node::slot_id(layout_node), facts);
-        if (changed)
-            invalidate_paint_cache(*layout_node);
+        // Where the facts changed, the container's paint cache goes with them.
+        Layout::RustFFI::render_state_set_navigable_container_paint_facts(layout_node->document_host(), Layout::Node::slot_id(layout_node), facts);
     }
+    return has_composited_context;
 }
 
-static Layout::RustFFI::FfiNaturalSize natural_size_facts(Optional<CSSPixels> width, Optional<CSSPixels> height, Optional<CSSPixelFraction> aspect_ratio)
-{
-    Layout::RustFFI::FfiNaturalSize natural {};
-    natural.width = width;
-    natural.height = height;
-    if (aspect_ratio.has_value()) {
-        natural.has_aspect_ratio = true;
-        natural.aspect_ratio_numerator = aspect_ratio->numerator();
-        natural.aspect_ratio_denominator = aspect_ratio->denominator();
-    }
-    return natural;
-}
-
-static Layout::RustFFI::FfiImageContent image_content_facts(GC::Ptr<HTML::DecodedImageData> decoded_image_data, Optional<Gfx::DecodedImageFrame>& current_frame_storage)
-{
-    Layout::RustFFI::FfiImageContent content {};
-    if (!decoded_image_data)
-        return content;
-    if (auto const* svg_image_data = as_if<SVG::SVGDecodedImageData>(*decoded_image_data)) {
-        content.kind = Layout::RustFFI::FfiImageContentKind::Vector;
-        content.vector_content_identity = svg_image_data->vector_content_identity();
-        content.vector_has_active_view_box = svg_image_data->has_active_view_box();
-        return content;
-    }
-    content.kind = Layout::RustFFI::FfiImageContentKind::Raster;
-    current_frame_storage = decoded_image_data->current_frame();
-    if (current_frame_storage.has_value())
-        content.frame = &current_frame_storage.value();
-    return content;
-}
-
-static Layout::RustFFI::FfiLayerImagePaintFacts layer_image_paint_facts_for(CSS::AbstractImageStyleValue const& image, GC::Ptr<HTML::DecodedImageData> decoded_image_data, Optional<Gfx::DecodedImageFrame>& current_frame_storage)
+static Layout::RustFFI::FfiLayerImagePaintFacts layer_image_paint_facts_for(CSS::AbstractImageStyleValue const& image, GC::Ptr<HTML::DecodedImageData> decoded_image_data)
 {
     Layout::RustFFI::FfiLayerImagePaintFacts facts {};
     facts.is_paintable = image.is_paintable(decoded_image_data);
-    facts.content = image_content_facts(decoded_image_data, current_frame_storage);
+    Layout::RustFFI::rust_image_data_paint_content(decoded_image_data.ptr(), &facts.content);
+    auto const* image_set = as_if<CSS::ImageSetStyleValue>(image);
     if (decoded_image_data) {
-        auto natural_size = image.natural_size(*decoded_image_data);
-        facts.natural = natural_size_facts(natural_size.width, natural_size.height, natural_size.aspect_ratio);
+        // NB: The natural size of an option of an image-set() is that of its image at the option's resolution.
+        Layout::RustFFI::rust_image_data_natural_size(decoded_image_data.ptr(), image_set ? image_set->selected_resolution() : 0, &facts.natural);
         facts.single_pixel_color = decoded_image_data->color_if_single_pixel_bitmap();
     }
-    if (auto const* image_set = as_if<CSS::ImageSetStyleValue>(image)) {
+    if (image_set) {
         if (auto selected_option_index = image_set->selected_option_index(); selected_option_index.has_value()) {
             facts.has_image_set_selected_option = true;
             facts.image_set_selected_option_index = *selected_option_index;
@@ -164,54 +148,47 @@ static Layout::RustFFI::FfiLayerImagePaintFacts layer_image_paint_facts_for(CSS:
     return facts;
 }
 
-static GC::Ptr<HTML::DecodedImageData> decoded_image_data_of(Layout::NodeWithStyle::ImageObserver const* observer)
+// NB: This reads the images the node's observers hold rather than its style: it also runs as an image decodes beside a
+//     frame in flight, which may have swept the record the node's style points to.
+static void push_layer_image_paint_facts_onto(Layout::NodeWithStyle const& layout_node)
 {
-    if (!observer)
-        return nullptr;
-    return observer->decoded_image_data();
-}
-
-void push_layer_image_paint_facts(Layout::NodeWithStyle const& layout_node)
-{
-    auto const& background_layers = layout_node.background_layers();
-    auto const& mask_layers = layout_node.mask_layers();
+    auto const* observers = layout_node.image_observers();
+    if (!observers)
+        return;
     Vector<Layout::RustFFI::FfiLayerImagePaintFactsEntry> entries;
-    Vector<Optional<Gfx::DecodedImageFrame>> current_frames;
-    current_frames.ensure_capacity(background_layers.size() + mask_layers.size() + 1);
-    auto append_entry = [&](Layout::RustFFI::FfiLayerImageList list, size_t computed_index, CSS::AbstractImageStyleValue const* image, Layout::NodeWithStyle::ImageObserver const* observer) {
+    using StyleImageList = Layout::NodeWithStyle::StyleImageList;
+    auto append_entry = [&](Layout::RustFFI::FfiLayerImageList list, size_t computed_index, CSS::AbstractImageStyleValue const* image, StyleImageList style_image_list) {
         if (!image)
             return;
-        current_frames.append({});
         entries.append({
             .list = list,
             .computed_index = static_cast<u32>(computed_index),
-            .facts = layer_image_paint_facts_for(*image, decoded_image_data_of(observer), current_frames.last()),
+            .facts = layer_image_paint_facts_for(*image, observers->image_data_of(style_image_list, computed_index)),
         });
     };
-    for (size_t layer_index = 0; layer_index < background_layers.size(); ++layer_index)
-        append_entry(Layout::RustFFI::FfiLayerImageList::Background, layer_index, background_layers[layer_index].background_image.ptr(), layout_node.background_image_observer(layer_index));
-    for (size_t layer_index = 0; layer_index < mask_layers.size(); ++layer_index)
-        append_entry(Layout::RustFFI::FfiLayerImageList::Mask, layer_index, mask_layers[layer_index].background_image.ptr(), layout_node.mask_image_observer(layer_index));
-    append_entry(Layout::RustFFI::FfiLayerImageList::BorderImageSource, 0, layout_node.border_image().source.ptr(), layout_node.border_image_source_observer());
-    Layout::RustFFI::layout_arena_set_layer_image_paint_facts(layout_node.arena_handle(), Layout::Node::slot_id(&layout_node), entries.data(), entries.size());
+    for (size_t layer_index = 0; layer_index < observers->background_images.size(); ++layer_index)
+        append_entry(Layout::RustFFI::FfiLayerImageList::Background, layer_index, observers->background_images[layer_index].ptr(), StyleImageList::Background);
+    for (size_t layer_index = 0; layer_index < observers->mask_images.size(); ++layer_index)
+        append_entry(Layout::RustFFI::FfiLayerImageList::Mask, layer_index, observers->mask_images[layer_index].ptr(), StyleImageList::Mask);
+    append_entry(Layout::RustFFI::FfiLayerImageList::BorderImageSource, 0, observers->border_image_source_value.ptr(), StyleImageList::BorderImageSource);
+    append_entry(Layout::RustFFI::FfiLayerImageList::MaskBorderSource, 0, observers->mask_border_source_value.ptr(), StyleImageList::MaskBorderSource);
+    Layout::RustFFI::render_state_set_layer_image_paint_facts(layout_node.document_host(), Layout::Node::slot_id(&layout_node), entries.data(), entries.size());
 }
 
-bool push_replaced_image_paint_facts(Layout::ImageProvider const& image_provider, Layout::Node const& layout_node)
+static void queue_video_paint_facts(HTML::HTMLVideoElement const& element)
 {
-    if (layout_node.kind() != Layout::RustFFI::NodeKind::ImageBox && layout_node.kind() != Layout::RustFFI::NodeKind::SVGImageBox)
-        return false;
-    Optional<Gfx::DecodedImageFrame> current_frame;
-    Layout::RustFFI::FfiReplacedImagePaintFacts facts {
-        .natural = natural_size_facts(image_provider.intrinsic_width(), image_provider.intrinsic_height(), image_provider.intrinsic_aspect_ratio()),
-        .content = image_content_facts(image_provider.decoded_image_data(), current_frame),
-    };
-    return Layout::RustFFI::layout_arena_set_replaced_image_paint_facts(layout_node.arena_handle(), Layout::Node::slot_id(&layout_node), facts);
-}
+    // An element that shows another element's frames paints whatever that element would.
+    auto const& video_element = element.visual_source() ? *element.visual_source() : element;
 
-static bool push_video_paint_facts_onto(HTML::HTMLVideoElement const& video_element, Layout::Node const& layout_node)
-{
+    // https://w3c.github.io/picture-in-picture/#pip
+    // It is RECOMMENDED that video frames are not rendered in the page and in the Picture-in-Picture window at the
+    // same time but if they are, they MUST be kept in sync.
+    auto representation = element.is_picture_in_picture_element()
+        ? HTML::HTMLVideoElement::Representation::TransparentBlack
+        : video_element.current_representation();
+
     Layout::RustFFI::FfiVideoPaintFacts facts {};
-    switch (video_element.current_representation()) {
+    switch (representation) {
     case HTML::HTMLVideoElement::Representation::FirstVideoFrame:
     case HTML::HTMLVideoElement::Representation::VideoFrame: {
         facts.representation = Layout::RustFFI::FfiVideoRepresentation::VideoFrame;
@@ -221,7 +198,6 @@ static bool push_video_paint_facts_onto(HTML::HTMLVideoElement const& video_elem
             auto src_size = video_element.natural_media_size()->to_type<int>();
             facts.video_src_width = src_size.width();
             facts.video_src_height = src_size.height();
-            facts.video_sink_resource_id = video_element.video_sink_resource_id().value().value();
             facts.video_sink_handle = sink_handle->value();
         }
         break;
@@ -235,34 +211,95 @@ static bool push_video_paint_facts_onto(HTML::HTMLVideoElement const& video_elem
         facts.representation = Layout::RustFFI::FfiVideoRepresentation::TransparentBlack;
         break;
     }
-    return Layout::RustFFI::layout_arena_set_video_paint_facts(layout_node.arena_handle(), Layout::Node::slot_id(&layout_node), facts);
+    queue_element_paint_facts(element, [&](auto* host, u32 style_node) {
+        Layout::RustFFI::render_state_set_video_paint_facts(host, style_node, facts);
+    });
+}
+
+static bool paints_replaced_image_from_facts(Layout::Node const& layout_node)
+{
+    return layout_node.kind() == Layout::RustFFI::NodeKind::ImageBox || layout_node.kind() == Layout::RustFFI::NodeKind::SVGImageBox;
+}
+
+static void queue_box_image_paint_facts(Layout::Node const& layout_node)
+{
+    Layout::RustFFI::render_state_set_row_shown_image_paint_facts(layout_node.document_host(), Layout::Node::slot_id(&layout_node), as_if<DOM::Element>(layout_node.dom_node()));
+}
+
+void push_layer_image_paint_facts(Layout::NodeWithStyle& layout_node)
+{
+    push_layer_image_paint_facts_onto(layout_node);
+    mark_box(layout_node, repaint_marks(InvalidateDisplayList::PaintCommands));
+}
+
+void push_replaced_image_paint_facts(Layout::Node& layout_node)
+{
+    if (!paints_replaced_image_from_facts(layout_node))
+        return;
+    queue_box_image_paint_facts(layout_node);
+    request_document_repaint(layout_node.document(), InvalidateDisplayList::PaintCommands);
+}
+
+void push_replaced_image_paint_facts(DOM::Element const& element)
+{
+    if (!element.has_layout_box())
+        return;
+    queue_element_paint_facts(element, [&](auto* host, u32 style_node) {
+        Layout::RustFFI::render_state_set_element_shown_image_paint_facts(host, style_node, &element);
+    });
+    request_document_repaint(element.document(), InvalidateDisplayList::PaintCommands);
 }
 
 void push_video_paint_facts(HTML::HTMLVideoElement const& video_element)
 {
-    auto const* layout_node = video_element.unsafe_layout_node();
-    if (!layout_node || layout_node->kind() != Layout::RustFFI::NodeKind::VideoBox)
+    video_element.for_each_visual_clone([](HTML::HTMLVideoElement& clone) {
+        push_video_paint_facts(clone);
+    });
+    if (!video_element.has_layout_box())
         return;
-    if (push_video_paint_facts_onto(video_element, *layout_node))
-        set_needs_repaint(*layout_node, InvalidateDisplayList::PaintCommands);
+    queue_video_paint_facts(video_element);
+    request_document_repaint(video_element.document(), InvalidateDisplayList::PaintCommands);
 }
 
 void push_paint_facts_after_style_attach(Layout::NodeWithStyle& layout_node, StyleHoldsImageValues style_holds_image_values)
 {
+    // NB: An image with no map has no image map areas to write: a row starts out with no areas, and when an image loses
+    //     its map, the document's publication pass clears what its row had.
+    if (auto* image_element = as_if<HTML::HTMLImageElement>(layout_node.dom_node()); image_element && image_element->has_attribute(HTML::AttributeNames::usemap))
+        DOM::RustFFI::rust_html_publish_associated_image_map_areas(layout_node.document_host(), Layout::Node::slot_id(&layout_node), image_element);
     if (style_holds_image_values == StyleHoldsImageValues::Yes)
-        push_layer_image_paint_facts(layout_node);
+        push_layer_image_paint_facts_onto(layout_node);
     else
-        Layout::RustFFI::layout_arena_set_layer_image_paint_facts(layout_node.arena_handle(), Layout::Node::slot_id(&layout_node), nullptr, 0);
-    if (paints_form_control_from_facts(layout_node))
-        push_form_control_paint_facts_onto(as<HTML::HTMLInputElement>(*layout_node.dom_node()), layout_node);
-    else if (layout_node.kind() == Layout::RustFFI::NodeKind::CanvasBox)
-        push_canvas_paint_facts_onto(as<HTML::HTMLCanvasElement>(*layout_node.dom_node()), layout_node);
-    else if (layout_node.kind() == Layout::RustFFI::NodeKind::ImageBox)
-        push_replaced_image_paint_facts(static_cast<Layout::Box const&>(layout_node).image_provider(), layout_node);
-    else if (layout_node.kind() == Layout::RustFFI::NodeKind::SVGImageBox)
-        push_replaced_image_paint_facts(as<SVG::SVGImageElement>(*layout_node.dom_node()), layout_node);
-    else if (layout_node.kind() == Layout::RustFFI::NodeKind::VideoBox)
-        push_video_paint_facts_onto(as<HTML::HTMLVideoElement>(*layout_node.dom_node()), layout_node);
+        Layout::RustFFI::render_state_set_layer_image_paint_facts(layout_node.document_host(), Layout::Node::slot_id(&layout_node), nullptr, 0);
+    // NB: A box a layout built beside the removal of its element has no DOM node left to take facts from. It paints from
+    //     its style until the removal takes it away.
+    // NB: kind_takes_paint_facts_from_element() in Rust/src/layout/node_facts.rs lists the kinds this switch takes
+    //     facts for, and the two must stay in sync.
+    auto* dom_node = layout_node.dom_node();
+    switch (layout_node.kind()) {
+    case Layout::RustFFI::NodeKind::CheckBox:
+    case Layout::RustFFI::NodeKind::RadioButton:
+        if (dom_node)
+            queue_form_control_paint_facts(as<HTML::HTMLInputElement>(*dom_node));
+        break;
+    case Layout::RustFFI::NodeKind::CanvasBox:
+        if (dom_node)
+            queue_canvas_paint_facts(as<HTML::HTMLCanvasElement>(*dom_node));
+        break;
+    case Layout::RustFFI::NodeKind::ImageBox:
+    case Layout::RustFFI::NodeKind::SVGImageBox:
+        queue_box_image_paint_facts(layout_node);
+        request_document_repaint(layout_node.document(), InvalidateDisplayList::PaintCommands);
+        break;
+    case Layout::RustFFI::NodeKind::VideoBox:
+        if (!dom_node)
+            break;
+        queue_video_paint_facts(as<HTML::HTMLVideoElement>(*dom_node));
+        request_document_repaint(layout_node.document(), InvalidateDisplayList::PaintCommands);
+        break;
+    default:
+        break;
+    }
 }
 
 }

@@ -7,7 +7,7 @@
 #pragma once
 
 #include <AK/Noncopyable.h>
-#include <LibJS/Heap/Cell.h>
+#include <LibGC/Cell.h>
 #include <LibURL/Origin.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/Export.h>
@@ -15,12 +15,14 @@
 #include <LibWeb/HTML/SessionHistoryEntry.h>
 #include <LibWeb/HTML/TokenizedFeatures.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
+#include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
+#include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
 
 namespace Web::HTML {
 
-class WEB_API BrowsingContext final : public JS::Cell {
-    GC_CELL(BrowsingContext, JS::Cell);
+class WEB_API BrowsingContext final : public GC::Cell {
+    GC_CELL(BrowsingContext, GC::Cell);
     GC_DECLARE_ALLOCATOR(BrowsingContext);
 
 public:
@@ -29,8 +31,8 @@ public:
         GC::Ref<DOM::Document> document;
     };
 
-    static BrowsingContextAndDocument create_a_new_browsing_context_and_document(GC::Ref<Page> page, GC::Ptr<DOM::Document> creator, GC::Ptr<DOM::Element> embedder, GC::Ptr<WindowProxy> existing_window_proxy = {}, Optional<URL::Origin> determined_origin = {});
-    static BrowsingContextAndDocument create_a_new_auxiliary_browsing_context_and_document(GC::Ref<Page> page, GC::Ref<HTML::BrowsingContext> opener);
+    static BrowsingContextAndDocument create_a_new_browsing_context_and_document(GC::Ref<Page> page, GC::Ptr<DOM::Document> creator, GC::Ptr<DOM::Element> embedder, GC::Ptr<WindowProxy> existing_window_proxy = {}, Optional<URL::Origin> determined_origin = {}, Optional<CrossProcessId> document_id = {}, Optional<EnvironmentId> environment_id = {});
+    static BrowsingContextAndDocument create_a_new_auxiliary_browsing_context_and_document(GC::Ref<Page> page, GC::Ref<HTML::BrowsingContext> opener, Optional<CrossProcessId> document_id, Optional<EnvironmentId> environment_id = {});
 
     virtual ~BrowsingContext() override;
 
@@ -45,7 +47,9 @@ public:
 
     HTML::WindowProxy* window_proxy();
     HTML::WindowProxy const* window_proxy() const;
-    HTML::WindowProxy* window_proxy_for(Bindings::WrapperWorld&, JS::Realm&);
+    // NB: The Rust bindings create the exotic object of a new WindowProxy of a wrapper world in the realm of the world
+    //     that asked for it, and move it to the realm that its [[Window]] has in the world.
+    HTML::WindowProxy* window_proxy_for(Bindings::WrapperWorld&);
     void set_active_window(GC::Ref<HTML::Window>);
 
     void set_window_proxy(GC::Ptr<WindowProxy>);
@@ -61,18 +65,20 @@ public:
     Optional<u64> browsing_context_group_id() const { return m_browsing_context_group_id; }
     void set_browsing_context_group_id(Optional<u64> id) { m_browsing_context_group_id = id; }
 
-    // https://html.spec.whatwg.org/multipage/origin.html#one-permitted-sandboxed-navigator
-    BrowsingContext const* the_one_permitted_sandboxed_navigator() const;
-    void set_the_one_permitted_sandboxed_navigator(BrowsingContext const*)
-    {
-        // FIXME: Implement this
-    }
+    // https://html.spec.whatwg.org/multipage/browsers.html#one-permitted-sandboxed-navigator
+    GC::Ptr<BrowsingContext const> the_one_permitted_sandboxed_navigator() const { return m_the_one_permitted_sandboxed_navigator; }
+    void set_the_one_permitted_sandboxed_navigator(BrowsingContext const* browsing_context) { m_the_one_permitted_sandboxed_navigator = browsing_context; }
+    Optional<CrossProcessId> one_permitted_sandboxed_navigator_navigable_id() const;
+    GC::Ptr<Navigable> one_permitted_sandboxed_navigator_navigable() const;
 
     bool has_navigable_been_destroyed() const;
 
-    GC::Ptr<WindowProxy> opener_browsing_context_window_proxy() const { return m_opener_browsing_context_window_proxy; }
+    GC::Ptr<WindowProxy> opener_browsing_context_window_proxy() const;
+    Optional<CrossProcessId> opener_navigable_id() const;
+    GC::Ptr<Navigable> opener_navigable() const;
     void set_opener_browsing_context(GC::Ptr<BrowsingContext>);
-    void set_opener_browsing_context(RemoteNavigable&);
+    void set_opener_browsing_context(Navigable&);
+    void set_is_auxiliary(bool is_auxiliary) { m_is_auxiliary = is_auxiliary; }
 
     void set_is_popup(TokenizedFeature::Popup is_popup) { m_is_popup = is_popup; }
     [[nodiscard]] TokenizedFeature::Popup is_popup() const { return m_is_popup; }
@@ -88,11 +94,8 @@ private:
     GC::Ref<Page> m_page;
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context
+    // NB: It keeps the WindowProxies of the other wrapper worlds, see WindowProxy::window_proxy_for().
     GC::Ptr<WindowProxy> m_window_proxy;
-    // Non-main WindowProxy identity is weakly cached per WrapperWorld. A live
-    // world realm roots its global-this WindowProxy; otherwise the proxy may be
-    // collected and rematerialized because it carries no observable state.
-    Bindings::WrapperWorldWeakValueCacheMap<Bindings::WrapperWorld, WindowProxy> m_window_proxies;
 
     // https://html.spec.whatwg.org/multipage/browsers.html#active-document
     GC::Ptr<DOM::Document> m_active_document;
@@ -100,6 +103,9 @@ private:
     // https://html.spec.whatwg.org/multipage/browsers.html#opener-browsing-context
     // NB: Held as its WindowProxy, which also stands for a browsing context another process holds.
     GC::Ptr<WindowProxy> m_opener_browsing_context_window_proxy;
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#one-permitted-sandboxed-navigator
+    GC::Ptr<BrowsingContext const> m_the_one_permitted_sandboxed_navigator;
 
     // https://html.spec.whatwg.org/multipage/browsers.html#is-popup
     TokenizedFeature::Popup m_is_popup { TokenizedFeature::Popup::No };

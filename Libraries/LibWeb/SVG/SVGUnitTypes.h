@@ -5,3 +5,16 @@
  */
 
 #pragma once
+
+#include <AK/Types.h>
+
+namespace Web::SVG {
+
+// https://svgwg.org/svg2-draft/types.html#InterfaceSVGUnitTypes
+enum class SVGUnitType : u16 {
+    Unknown = 0,
+    UserSpaceOnUse = 1,
+    ObjectBoundingBox = 2,
+};
+
+}

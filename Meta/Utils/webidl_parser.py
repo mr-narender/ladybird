@@ -21,8 +21,14 @@ ALLOWED_EXTENDED_ATTRIBUTES = frozenset(
         "AllowShared",
         "AttributeCallbackName",
         "CEReactions",
+        # The Rust bindings convert JS values to the dictionary, which keeps its C++ struct for the C++ steps that take it.
+        "ConvertedInRust",
+        # Cache the immutable getter result in an engine-private receiver slot.
+        "CachedAccessor",
         "CachedAttribute",
         "Clamp",
+        # The Rust getter of an attribute returns the object that its C++ getter returns.
+        "CppGetter",
         "CreatesPromise",
         "Default",
         "DefinesAsyncIteratorReturn",
@@ -33,10 +39,13 @@ ALLOWED_EXTENDED_ATTRIBUTES = frozenset(
         "FIXME",
         "DirectGetter",
         "FlyString",
+        "GenerateFromJSON",
+        "GenerateToJSON",
         "GenerateToValue",
         "Global",
         "HTMLConstructor",
         "ImplementedAs",
+        "ImplementedIn",
         "ImplementedInBindings",
         "InvalidValueDefault",
         "LegacyFactoryFunction",
@@ -51,16 +60,28 @@ ALLOWED_EXTENDED_ATTRIBUTES = frozenset(
         "LegacyUnforgeable",
         "LegacyWindowAlias",
         "MissingValueDefault",
-        "NeedsArgumentCount",
+        # The construct exists only while the navigator claims the named engine, which alone has it.
+        "NavigatorCompatibilityMode",
         "NeedsCallerRealm",
+        # The C++ implementation of a member with C++ steps takes the settings object of the realm of the call.
+        "NeedsSettingsObject",
         "NewObject",
+        # Script of another wrapper world gets a clone of an object of the interface, or null, never a wrapper of it.
+        "NotSharedAcrossWorlds",
         "PutForwards",
-        "RealmFreeConstructor",
         "Reflect",
+        "ReflectDefault",
+        "ReflectNonNegative",
+        "ReflectPositive",
+        "ReflectPositiveWithFallback",
         "ReflectRange",
         "ReflectSetter",
         "Replaceable",
         "ReturnsJSValue",
+        # The operation hands script values of other wrapper worlds on purpose, which only a test hook may do.
+        "ReturnsValuesOfOtherWorlds",
+        # The Rust bindings check the this value and convert the arguments, and the C++ method runs the steps.
+        "RustBindings",
         "SameObject",
         "SecureContext",
         "Serializable",
@@ -87,6 +108,9 @@ class IDLType:
 
     def clone_with_nullable(self, nullable: bool) -> "IDLType":
         return IDLType(self.name, nullable, self.extended_attributes)
+
+    def with_extended_attributes(self, extended_attributes: Dict[str, str]) -> "IDLType":
+        return IDLType(self.name, self.nullable, extended_attributes)
 
     def without_nullable(self) -> "IDLType":
         return self.clone_with_nullable(False)
@@ -134,9 +158,15 @@ class IDLUnionType(IDLType):
     def clone_with_nullable(self, nullable: bool) -> "IDLUnionType":
         return IDLUnionType(self.member_types, nullable, self.extended_attributes)
 
+    def with_extended_attributes(self, extended_attributes: Dict[str, str]) -> "IDLUnionType":
+        return IDLUnionType(self.member_types, self.nullable, extended_attributes)
+
     def flattened_member_types(self) -> List[IDLType]:
         flattened_member_types: List[IDLType] = []
         for member_type in self.member_types:
+            member_type = member_type.with_extended_attributes(
+                {**self.extended_attributes, **member_type.extended_attributes}
+            )
             flattened_member_types.extend(member_type.flattened_member_types())
         return flattened_member_types
 
@@ -170,6 +200,9 @@ class IDLParameterizedType(IDLType):
 
     def clone_with_nullable(self, nullable: bool) -> "IDLParameterizedType":
         return IDLParameterizedType(self.name, self.parameters, nullable, self.extended_attributes)
+
+    def with_extended_attributes(self, extended_attributes: Dict[str, str]) -> "IDLParameterizedType":
+        return IDLParameterizedType(self.name, self.parameters, self.nullable, extended_attributes)
 
     def child_types(self) -> Tuple[IDLType, ...]:
         return self.parameters

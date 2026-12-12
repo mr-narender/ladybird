@@ -6,46 +6,88 @@
 
 #pragma once
 
+#include <AK/Utf16String.h>
+#include <LibGC/Cell.h>
 #include <LibGC/Function.h>
 #include <LibGC/Ptr.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibURL/URL.h>
-#include <LibWeb/DOM/DocumentLoadEventDelayer.h>
+#include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/Forward.h>
+#include <LibWeb/HTML/CORSSettingAttribute.h>
+#include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 
 namespace Web::HTML {
 
-class SharedResourceRequest final : public JS::Cell {
-    GC_CELL(SharedResourceRequest, JS::Cell);
-    GC_DECLARE_ALLOCATOR(SharedResourceRequest);
-
+// The state of a shared resource request and the callbacks of its users are kept in
+// Bindings/Rust/src/html/shared_resource_request.rs, which C++ reads the facts of a request from without a call.
+// C++ fetches the resource and decodes the image.
+class SharedResourceRequest final : public GC::ForeignCell {
 public:
-    [[nodiscard]] static GC::Ref<SharedResourceRequest> get_or_create(DOM::Document&, URL::URL const&);
+    // NB: Only requests with the same mode, credentials mode, integrity metadata and referrer policy share a
+    //     resource. The origin is the same for every request of a document.
+    struct Key {
+        URL::URL url;
+        Fetch::Infrastructure::Request::Mode mode;
+        Fetch::Infrastructure::Request::CredentialsMode credentials_mode;
+        Utf16String integrity_metadata;
+        ReferrerPolicy::ReferrerPolicy referrer_policy { ReferrerPolicy::ReferrerPolicy::EmptyString };
 
-    virtual ~SharedResourceRequest() override;
+        [[nodiscard]] bool operator==(Key const&) const = default;
+    };
 
-    URL::URL const& url() const { return m_url; }
+    // What the request owns of C++: its key, and the MIME type of the image once it is known.
+    struct Resource {
+        AK_ALLOC_WITH_KMALLOC;
 
-    [[nodiscard]] GC::Ptr<DecodedImageData> image_data() const;
+        Key key;
+        Optional<String> image_mime_type;
+    };
+
+    [[nodiscard]] static GC::Ref<SharedResourceRequest> get_or_create(DOM::Document&, URL::URL const&, CORSSettingAttribute);
+    [[nodiscard]] static GC::Ref<SharedResourceRequest> get_or_create(DOM::Document&, Fetch::Infrastructure::Request const&);
+
+    // Creates a private request that decodes a raster image from the body of a response,
+    // instead of fetching it. No fetch checks this resource against the policies of the document, so it is only for
+    // the element that presents it, and get_or_create() never returns it.
+    // Calls on_body_read once reading the body has ended, whether or not that succeeded.
+    [[nodiscard]] static GC::Ref<SharedResourceRequest> create_from_image_response_body(DOM::Document&, URL::URL const&, Fetch::Infrastructure::Body const&, bool is_cors_cross_origin, GC::Ptr<GC::Function<void()>> on_body_read);
+
+    // Ends a request created from a response body whose fetch was stopped or is no longer wanted, as that body will
+    // never be read to its end. Does nothing once the request has finished.
+    void response_body_fetch_was_stopped();
+
+    URL::URL const& url() const { return key().url; }
+    Key const& key() const { return facts().resource->key; }
+    Optional<String> const& image_mime_type() const { return facts().resource->image_mime_type; }
+    [[nodiscard]] bool can_be_shared() const { return facts().can_be_shared; }
+
+    [[nodiscard]] GC::Ptr<DecodedImageData> image_data() const { return facts().image_data; }
     [[nodiscard]] bool can_be_pruned_from_memory_cache() const;
-    [[nodiscard]] u64 cache_touch_serial() const { return m_cache_touch_serial; }
+    [[nodiscard]] u64 cache_touch_serial() const { return facts().cache_touch_serial; }
     void touch_memory_cache_entry();
 
-    [[nodiscard]] GC::Ptr<Fetch::Infrastructure::FetchController> fetch_controller();
-    void set_fetch_controller(GC::Ptr<Fetch::Infrastructure::FetchController>);
+    void fetch_resource(NonnullRefPtr<Fetch::Infrastructure::Request>);
 
-    void fetch_resource(GC::Ref<Fetch::Infrastructure::Request>);
+    // Records a user that waits for the fetch without callbacks, so that the fetch delays the load event for it.
+    void wait_without_callbacks();
 
-    void add_callbacks(Function<void()> on_finish, Function<void()> on_fail);
+    void add_callbacks(GC::Ptr<GC::Function<void()>> on_finish, GC::Ptr<GC::Function<void()>> on_fail, GC::Ptr<GC::Function<void()>> on_stop = {});
 
-    bool is_fetching() const;
-    bool needs_fetching() const;
+    enum class DelaysLoadEvent : u8 {
+        No,
+        Yes,
+    };
+
+    // Returns an ID for remove_callbacks(), or nothing if the callbacks already ran.
+    Optional<u64> add_removable_callbacks(GC::Ptr<GC::Function<void()>> on_finish, GC::Ptr<GC::Function<void()>> on_fail, GC::Ptr<GC::Function<void()>> on_stop = {}, DelaysLoadEvent = DelaysLoadEvent::Yes);
+    void remove_callbacks(u64 id);
+
+    bool is_fetching() const { return facts().state == State::Fetching; }
+    bool needs_fetching() const { return facts().state == State::New; }
+    bool is_stopped() const { return facts().state == State::Stopped; }
 
 private:
-    explicit SharedResourceRequest(GC::Ref<Page>, URL::URL, GC::Ref<DOM::Document>);
-
-    virtual void finalize() override;
-    virtual void visit_edges(JS::Cell::Visitor&) override;
+    [[nodiscard]] static GC::Ref<SharedResourceRequest> get_or_create(DOM::Document&, Key);
 
     enum class IsSVGImage {
         No,
@@ -54,33 +96,44 @@ private:
 
     void handle_successful_fetch(URL::URL const&, IsSVGImage, ByteBuffer data, bool image_data_is_cors_cross_origin);
     void handle_failed_fetch();
-    void handle_successful_resource_load();
+    void handle_stopped_fetch();
 
-    enum class State {
+    enum class State : u8 {
         New,
         Fetching,
         Finished,
         Failed,
+        Stopped,
     };
 
-    State m_state { State::New };
-
-    GC::Ref<Page> m_page;
-
-    struct Callbacks {
-        GC::Ptr<GC::Function<void()>> on_finish;
-        GC::Ptr<GC::Function<void()>> on_fail;
+    // What shared_resource_request.rs keeps at the start of a request, see SharedResourceRequestFacts there.
+    struct Facts {
+        GC::Ptr<DecodedImageData> image_data;
+        GC::Ref<DOM::Document> document;
+        Resource* resource;
+        u64 cache_touch_serial;
+        State state;
+        bool can_be_shared;
     };
-    Vector<Callbacks> m_callbacks;
+    static_assert(sizeof(Facts) == DOM::RustFFI::SHARED_RESOURCE_REQUEST_FACTS_SIZE);
 
-    URL::URL m_url;
-    GC::Ptr<DecodedImageData> m_image_data;
-    GC::Ptr<Fetch::Infrastructure::FetchController> m_fetch_controller;
-    u64 m_cache_touch_serial { 0 };
+    Facts const& facts() const { return *reinterpret_cast<Facts const*>(reinterpret_cast<u8 const*>(this) + DOM::RustFFI::SHARED_RESOURCE_REQUEST_FACTS_OFFSET); }
+    DOM::Document& document() const { return facts().document; }
+};
 
-    GC::Ptr<DOM::Document> m_document;
+}
 
-    Optional<DOM::DocumentLoadEventDelayer> m_load_event_delayer;
+namespace AK {
+
+template<>
+struct Traits<Web::HTML::SharedResourceRequest::Key> : public DefaultTraits<Web::HTML::SharedResourceRequest::Key> {
+    static unsigned hash(Web::HTML::SharedResourceRequest::Key const& key)
+    {
+        auto hash = pair_int_hash(Traits<URL::URL>::hash(key.url), to_underlying(key.mode));
+        hash = pair_int_hash(hash, to_underlying(key.credentials_mode));
+        hash = pair_int_hash(hash, key.integrity_metadata.hash());
+        return pair_int_hash(hash, to_underlying(key.referrer_policy));
+    }
 };
 
 }
