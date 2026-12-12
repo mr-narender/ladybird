@@ -3057,6 +3057,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     ];
     dom_config.export.include = vec![
         "NodeCore".to_string(),
+        "ImageProviderCore".to_string(),
         "TreeVersions".to_string(),
         "CharacterDataCore".to_string(),
         "TextCore".to_string(),
@@ -3180,10 +3181,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("FlyStringField", "AK::Utf16FlyString"),
         ("MoveScope", "Web::DOM::MoveScope"),
         // NB: Rust hands the registry back to C++, which alone names it.
-        ("FallbackRegistry", "Web::HTML::CustomElementRegistry*"),
+        ("RawCustomElementDefinition", "Web::HTML::CustomElementDefinition*"),
+        ("RawCustomElementRegistry", "Web::HTML::CustomElementRegistry*"),
         // NB: Rust hands the event handler of a navigable back to C++, which alone names it.
         ("EventHandlerRef", "Web::EventHandler*"),
         ("RangeCell", "Web::DOM::AbstractRange"),
+        ("RangeRef", "GC::Ref<Web::DOM::Range>"),
+        ("AbstractRangeRef", "GC::Ref<Web::DOM::AbstractRange>"),
         // NB: HTMLCollection and LiveNodeList share this base, whose start is theirs.
         ("CollectionCell", "Web::Bindings::GCAllocatedWrappable"),
         // NB: The visitor LibGC hands visit_edges(), which C++ passes as the GCVisitor of LibGC/CAPI.h.
@@ -3209,12 +3213,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     dom_config.export.exclude.push("ladybird_input_type_facts".to_string());
     expose_css_pixel_types_as_web_types(&mut dom_config);
     dom_config.after_includes.get_or_insert_with(String::new).push_str(
-        "\nnamespace Web { class EventHandler; }\nnamespace Web::DOM { class AbstractRange; class DOMEventListener; class Document; class Element; class Event; class EventTarget; class IDLEventListener; class MutationObserver; class Node; class ShadowRoot; struct MoveScope; }\nnamespace Web::Bindings { class GCAllocatedWrappable; }\nnamespace Web::HTML { class CustomElementRegistry; class Window; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; struct BegunRead; }\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; }",
+        "\nnamespace Web { class EventHandler; }\nnamespace Web::DOM { class AbstractRange; class DOMEventListener; class Document; class Element; class Event; class EventTarget; class IDLEventListener; class MutationObserver; class Node; class ShadowRoot; struct MoveScope; }\nnamespace Web::Bindings { class GCAllocatedWrappable; }\nnamespace Web::HTML { class CustomElementDefinition; class CustomElementRegistry; class Window; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; struct BegunRead; }\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; }",
     );
     generate_ffi_header_strict(
         dom_config,
         &[
+            manifest_dir.join("src/dom/document.rs"),
+            manifest_dir.join("src/dom/element.rs"),
             manifest_dir.join("src/dom/element_core.rs"),
+            manifest_dir.join("src/dom/element_factory.rs"),
             manifest_dir.join("src/dom/element_objects.rs"),
             manifest_dir.join("src/dom/element_interface.rs"),
             manifest_dir.join("src/dom/html_serialization.rs"),
@@ -3249,6 +3256,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/dom/prefix.rs"),
             manifest_dir.join("src/dom/range.rs"),
             manifest_dir.join("src/dom/range_contents.rs"),
+            manifest_dir.join("src/dom/raw_buffer.rs"),
             manifest_dir.join("src/dom/xml_serialization.rs"),
             manifest_dir.join("src/dom/rare_extras.rs"),
             manifest_dir.join("src/dom/remove.rs"),
@@ -3263,6 +3271,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/dom/trace.rs"),
             manifest_dir.join("src/dom/tree_version.rs"),
             manifest_dir.join("src/dom/user_select.rs"),
+            manifest_dir.join("src/dom/highlight_states.rs"),
             manifest_dir.join("src/dom/box_description.rs"),
             manifest_dir.join("src/dom/weak_cells.rs"),
             manifest_dir.join("src/dom/xpath.rs"),
@@ -3288,6 +3297,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/html/inner_text.rs"),
             manifest_dir.join("src/html/microsyntaxes.rs"),
             manifest_dir.join("src/html/text_directive.rs"),
+            manifest_dir.join("src/html/custom_element_reactions.rs"),
+            manifest_dir.join("src/html/custom_element_registry.rs"),
             manifest_dir.join("src/html/data_list.rs"),
             manifest_dir.join("src/html/details.rs"),
             manifest_dir.join("src/html/dialog.rs"),
@@ -3310,6 +3321,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/html/options_collection.rs"),
             manifest_dir.join("src/html/popover.rs"),
             manifest_dir.join("src/html/image.rs"),
+            manifest_dir.join("src/html/image_provider.rs"),
             manifest_dir.join("src/html/link.rs"),
             manifest_dir.join("src/html/radio_button_group.rs"),
             manifest_dir.join("src/html/select.rs"),
@@ -3950,6 +3962,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     // A keyframe set notes the attributes its values read through the document's host, and a scroll timeline measures
     // the boxes it follows there.
     declare_document_host_of_layout_header(&mut animations_config);
+    // A compositor animation update maps paint through the viewport the layout header describes.
+    expose_css_pixel_types_as_web_types(&mut animations_config);
+    animations_config.export.exclude.push("FfiViewportMapping".to_string());
+    animations_config.export.rename.insert(
+        "FfiViewportMapping".to_string(),
+        "Web::Layout::RustFFI::FfiViewportMapping".to_string(),
+    );
+    animations_config
+        .after_includes
+        .get_or_insert_with(String::new)
+        .push_str("\nnamespace Web::Layout::RustFFI { struct FfiViewportMapping; }");
     animations_config.export.exclude.push("NodeSlotId".to_string());
     animations_config
         .export
@@ -4195,6 +4218,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         .export
         .rename
         .insert("NodeCell".to_string(), "Web::DOM::Node".to_string());
+    // A recording reads the ranges of the document's text fragment directives, which C++ hands over as the cells it
+    // allocates.
+    layout_config.export.exclude.push("RangeCell".to_string());
+    layout_config
+        .export
+        .rename
+        .insert("RangeCell".to_string(), "Web::DOM::AbstractRange".to_string());
+    layout_config.export.exclude.push("RangeRef".to_string());
+    layout_config
+        .export
+        .rename
+        .insert("RangeRef".to_string(), "GC::Ref<Web::DOM::Range>".to_string());
     // A shape element whose geometry the DOM measures crosses as the cell C++ allocates it.
     layout_config.includes.push("LibGC/Ptr.h".to_string());
     layout_config.export.exclude.push("NodeRef".to_string());
@@ -4202,6 +4237,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         .export
         .rename
         .insert("NodeRef".to_string(), "GC::Ref<Web::DOM::Node>".to_string());
+    layout_config.export.exclude.push("NullableNodeRef".to_string());
+    layout_config
+        .export
+        .rename
+        .insert("NullableNodeRef".to_string(), "GC::Ptr<Web::DOM::Node>".to_string());
     // The line content of a text geometry source is opaque to C++, which holds it by pointer.
     layout_config
         .after_includes
@@ -4223,6 +4263,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/css/display.rs"),
             manifest_dir.join("src/layout/formatting_context.rs"),
             manifest_dir.join("src/layout/layout_changes.rs"),
+            manifest_dir.join("src/layout/generated_image.rs"),
+            manifest_dir.join("src/layout/style_images.rs"),
+            manifest_dir.join("src/layout/paint_timing.rs"),
             manifest_dir.join("src/layout/viewport_propagation.rs"),
             manifest_dir.join("src/layout/update_layout.rs"),
             manifest_dir.join("src/layout/update_layout/main_thread_entries.rs"),

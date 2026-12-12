@@ -33,7 +33,7 @@ use crate::gc::class::{BLOCK_CLASS_OFFSET, BLOCK_CLASS_TAIL_TAG, BLOCK_SIZE, Cla
 use crate::gc::defer_gc::DeferGc;
 use crate::interpreter::runtime_functions::runtime_function_addresses;
 use crate::interpreter::vm::{
-    FLY_STRING_CACHE_SIZE, KEY_CONCATENATION_CACHE_SIZE, KeyConcatenationCacheEntry, LARGE_NUMERIC_STRING_CACHE_SIZE,
+    KEY_CONCATENATION_CACHE_SIZE, KeyConcatenationCacheEntry, LARGE_NUMERIC_STRING_CACHE_SIZE,
     NUMERIC_STRING_CACHE_SIZE, NumericStringCacheEntry, Vm,
 };
 use crate::layout::accessor::Accessor;
@@ -57,8 +57,8 @@ use crate::layout::object::{
 use crate::layout::primitive_string::{DEFERRED_KIND_MASK, DeferredKind, INTERNED_FLAG, InlineString, PrimitiveString};
 use crate::layout::property_lookup_cache::{
     GlobalVariableCache, ObjectPropertyIteratorCacheData, ObjectPropertyIteratorFastPath,
-    PROPERTY_LOOKUP_CACHE_KEYED_GENERIC_DATA, PROPERTY_LOOKUP_CACHE_POLYMORPHIC_DATA_TAG, PropertyLookupCacheEntry,
-    PropertyLookupCacheEntryType,
+    PROPERTY_LOOKUP_CACHE_DATA_TAG_MASK, PROPERTY_LOOKUP_CACHE_KEYED_GENERIC_DATA,
+    PROPERTY_LOOKUP_CACHE_POLYMORPHIC_DATA_TAG, PropertyLookupCacheEntry, PropertyLookupCacheEntryType,
 };
 use crate::layout::realm::Realm;
 use crate::layout::shape::{Shape, WatchpointSet};
@@ -254,9 +254,11 @@ fn runtime_layout() -> RuntimeLayout {
         builtin_math_pow: Builtin::MathPow as u8,
         builtin_math_random: Builtin::MathRandom as u8,
         // NB: Filled in by runtime_info().
+        empty_string: 0,
         typeof_strings: TypeofStrings::default(),
         fly_string_cache: 0,
-        fly_string_cache_mask: (FLY_STRING_CACHE_SIZE - 1) as u32,
+        fly_string_hash_multiplier: crate::runtime::primitive_string::FLY_STRING_HASH_MULTIPLIER,
+        fly_string_hash_shift: crate::runtime::primitive_string::FLY_STRING_HASH_SHIFT,
         key_concatenation_cache: 0,
         key_concatenation_cache_mask: (KEY_CONCATENATION_CACHE_SIZE - 1) as u32,
         key_concatenation_cache_entry_size: size_of::<KeyConcatenationCacheEntry>() as u32,
@@ -344,9 +346,10 @@ fn runtime_layout() -> RuntimeLayout {
         property_iterator_property_offsets: offset(offset_of!(ObjectPropertyIteratorCacheData, property_offsets)),
         property_iterator_fast_path_none: ObjectPropertyIteratorFastPath::None as u8,
         property_iterator_fast_path_packed_indexed: ObjectPropertyIteratorFastPath::PackedIndexed as u8,
-        executable_property_lookup_caches: offset(offset_of!(ExecutableHead, property_lookup_caches.data)),
-        property_lookup_cache_data_pointer_mask:
-            !(crate::layout::property_lookup_cache::PROPERTY_LOOKUP_CACHE_DATA_TAG_MASK as u64),
+        property_lookup_cache_data_pointer_mask: {
+            const { assert!(PROPERTY_LOOKUP_CACHE_KEYED_GENERIC_DATA & !PROPERTY_LOOKUP_CACHE_DATA_TAG_MASK == 0) };
+            !(PROPERTY_LOOKUP_CACHE_DATA_TAG_MASK as u64)
+        },
         property_lookup_cache_entry_type: offset(offset_of!(PropertyLookupCacheEntry, entry_type)),
         property_lookup_cache_entry_property_offset: offset(offset_of!(PropertyLookupCacheEntry, property_offset)),
         property_lookup_cache_entry_dictionary_generation: offset(offset_of!(
@@ -383,7 +386,6 @@ fn runtime_layout() -> RuntimeLayout {
         property_lookup_cache_polymorphic_entry_count: MAX_NUMBER_OF_SHAPES_TO_REMEMBER as u32,
         property_lookup_cache_entry_size: offset(size_of::<PropertyLookupCacheEntry>()),
         property_lookup_cache_entry_key: offset(offset_of!(PropertyLookupCacheEntry, key)),
-        property_lookup_cache_keyed_generic: PROPERTY_LOOKUP_CACHE_KEYED_GENERIC_DATA as u64,
         property_lookup_cache_entry_new_shape: offset(offset_of!(PropertyLookupCacheEntry, new_shape)),
         property_lookup_cache_megamorphic_tag: MEGAMORPHIC_DATA_TAG as u64,
         property_lookup_cache_megamorphic_primary_entries: offset(MEGAMORPHIC_PRIMARY_ENTRIES_OFFSET),
@@ -513,6 +515,7 @@ pub fn runtime_info(
     layout.large_numeric_string_cache = vm.large_numeric_string_cache().as_ptr().expose_provenance() as u64;
     let strings = vm.cached_strings();
     let string = |string| Value::from_string(string).0;
+    layout.empty_string = string(vm.empty_string());
     layout.typeof_strings = TypeofStrings {
         number: string(strings.number),
         undefined: string(strings.undefined),
@@ -544,6 +547,7 @@ pub fn runtime_info(
         array_splice: jit_function_address!(super::intrinsics::libjs_jit_array_splice),
         store_holey_element: jit_function_address!(super::calls::libjs_jit_store_holey_element),
         slice_arguments: jit_function_address!(super::calls::libjs_jit_slice_arguments),
+        open_property_iteration: jit_function_address!(super::intrinsics::libjs_jit_open_property_iteration),
         open_array_iteration: jit_function_address!(super::intrinsics::libjs_jit_open_array_iteration),
         // NB: Filled in by capture_snapshot(), which lists the cells as embedded cells.
         array_iterator_next: None,

@@ -8,6 +8,7 @@
 //! map their coordinate systems.
 //! https://svgwg.org/svg2-draft/types.html#InterfaceSVGGraphicsElement
 
+use crate::stage::OnMainThread;
 use libgfx_rust::{AffineTransform, FloatRect, multiply_affine, scale_matrix};
 
 use crate::dom::cssom_view::{forced_read, host_of, layout_node};
@@ -78,14 +79,7 @@ fn outermost_svg_element(element: NodeRef) -> Option<NodeRef> {
 
 /// https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__viewportElement
 fn viewport_element(element: NodeRef) -> Option<NodeRef> {
-    let parent_or_shadow_host = |node: NodeRef| {
-        if node.is_shadow_root() {
-            node.host()
-        } else {
-            node.parent()
-        }
-    };
-    core::iter::successors(element.parent(), |&node| parent_or_shadow_host(node)).find(|node| {
+    core::iter::successors(element.parent(), |&node| node.parent_or_shadow_host()).find(|node| {
         // https://svgwg.org/svg2-draft/coords.html#EstablishingANewSVGViewport
         // The following elements establish new SVG viewports:
         // - The ‘svg’ element
@@ -199,8 +193,7 @@ fn screen_ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Affi
     //     their transform property is included exactly once.
     let device_scale = facts.device_pixels_per_css_pixel as f32;
     let read = host.begun_read_of_script_call(forced_read());
-    // SAFETY: The host is the live host of the element's document, and the call is made on its thread.
-    let viewport_mapping = unsafe { resolved_viewport_mapping(host, read, device_scale) };
+    let viewport_mapping = resolved_viewport_mapping(main_thread, host, read, device_scale);
     let spatial = host.read_rows(forced_read(), false, |rows| {
         if !rows.paintable_row_is_populated(slot) {
             return None;
@@ -308,41 +301,20 @@ fn ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<AffineTrans
 }
 
 /// The bounding box that getBBox() answers for `element`.
-///
-/// # Safety
-///
-/// The element must be a live SVG graphics element, and the call must be made on the main thread.
-pub unsafe fn svg_graphics_element_get_b_box(element: &NodeCell) -> BoundingBox {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+pub fn svg_graphics_element_get_b_box(cx: impl OnMainThread, element: &NodeCell) -> BoundingBox {
+    let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
     bounding_box(&mut main_thread, element)
 }
 
 /// The matrix that getScreenCTM() answers for `element`, if it answers one.
-///
-/// # Safety
-///
-/// The element must be a live SVG graphics element, and the call must be made on the main thread.
-pub unsafe fn svg_graphics_element_get_screen_ctm(element: &NodeCell) -> Option<AffineTransform> {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+pub fn svg_graphics_element_get_screen_ctm(cx: impl OnMainThread, element: &NodeCell) -> Option<AffineTransform> {
+    let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
     screen_ctm(&mut main_thread, element)
 }
 
 /// The matrix that getCTM() answers for `element`, if it answers one.
-///
-/// # Safety
-///
-/// The element must be a live SVG graphics element, and the call must be made on the main thread.
-pub unsafe fn svg_graphics_element_get_ctm(element: &NodeCell) -> Option<AffineTransform> {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+pub fn svg_graphics_element_get_ctm(cx: impl OnMainThread, element: &NodeCell) -> Option<AffineTransform> {
+    let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
     ctm(&mut main_thread, element)
 }
 
@@ -354,7 +326,9 @@ pub unsafe fn svg_graphics_element_get_ctm(element: &NodeCell) -> Option<AffineT
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_svg_graphics_element_get_ctm(element: &NodeCell, out: &mut FfiAffineTransform) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let Some(ctm) = (unsafe { svg_graphics_element_get_ctm(element) }) else {
+    let Some(ctm) =
+        (unsafe { svg_graphics_element_get_ctm(crate::dom::bindings::OnMainThreadByContract::new(), element) })
+    else {
         return false;
     };
     *out = ctm.into();

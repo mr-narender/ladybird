@@ -10,6 +10,8 @@
 #include <AK/Optional.h>
 #include <AK/String.h>
 #include <AK/StringView.h>
+#include <AK/Vector.h>
+#include <LibURL/Forward.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebView/Forward.h>
 
@@ -25,6 +27,12 @@ namespace WebView::ExtensionTabs {
 // Whether extensions see the view as a tab.
 bool is_tab(ViewImplementation const&);
 
+// The IDs of the tabs, in their order.
+Vector<u64> tab_ids();
+
+// The JSON of the tab, as the extension sees it.
+String tab_json(Extension const&, ViewImplementation const& tab);
+
 // The JSON of the tab that the page is part of, as the extension sees it, if the page is part of a tab.
 Optional<String> tab_json_of_page(Extension const&, WebContentPage const&);
 
@@ -37,7 +45,7 @@ void extension_did_load();
 
 // Runs the function of the tabs API that the document of the extension in the navigable called, with its arguments as
 // a JSON array, and answers the page.
-void handle_request(WebContentPage&, Extension const&, CanonicalNavigable const& sender, Web::HTML::CrossProcessId document_id, u64 request_id, StringView function_name, StringView arguments_json);
+void handle_request(WebContentPage&, Extension const&, CanonicalNavigable const& sender, URL::URL const& sender_url, Web::HTML::CrossProcessId document_id, u64 request_id, StringView function_name, StringView arguments_json);
 
 // What views tell of themselves, for the events of tabs.
 void view_did_open(ViewImplementation&);

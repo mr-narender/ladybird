@@ -12,16 +12,25 @@ use std::ffi::c_void;
 use crate::ffi_bytes::FfiBytes;
 use crate::rust_panic::abort_on_panic;
 
+use super::action::{self, ActionState};
+use super::alarms::{self, ExtensionAlarms};
 use super::api;
 use super::content_scripts::{ContentScriptInjection, ContentScripts};
 use super::extension_files::FileReader;
-use super::manifest::RunAt;
+use super::installed::InstallPrompt;
+use super::manifest::{ContentScriptWorld, RunAt};
+use super::permission_text;
 use super::popup;
-use super::registry::{Extension, ExtensionRegistry, ResourceAccess, ResourceSource};
-use super::storage::ExtensionStorage;
+use super::registry::{
+    self, Extension, ExtensionRegistry, InstallError, InstalledChange, ProfileOwnership, ResourceAccess,
+    ResourceSource, UndeclaredId, new_undeclared_id,
+};
+use super::storage::{self, ExtensionStorage};
 use super::tabs::{self, TabAccess};
-use super::ui_text::{MAX_TEXT_LENGTH, sanitize_ui_text};
+use super::toolbar;
+use super::ui_text::{MAX_NAME_LENGTH, MAX_TEXT_LENGTH, sanitize_ui_text};
 use super::web_accessible_resources::Requester;
+use super::web_navigation::{self, Frame, NavigationInfo, WebNavigationListeners};
 use super::web_request::{self, DocumentKey, RequestInfo, WebRequestListeners};
 
 type OnString = unsafe extern "C" fn(ctx: *mut c_void, string: FfiBytes);
@@ -31,13 +40,21 @@ pub struct FfiExtension {
     extension: Extension,
     base_url: String,
     background_page_url_path: Option<String>,
+    /// The path of the extension URL of the icon of the extension's toolbar button, see toolbar.rs.
+    action_icon_url_path: Option<String>,
     /// The storage of the extension, if it may use storage.
     storage: Option<ExtensionStorage>,
     /// The webRequest listeners of the extension's pages, if it may use webRequest.
     web_requests: Option<WebRequestListeners>,
+    /// The alarms of the extension, if it may use alarms.
+    alarms: Option<ExtensionAlarms>,
+    /// The webNavigation listeners of the extension's pages, if it may use webNavigation.
+    web_navigation: Option<WebNavigationListeners>,
     /// What the extension may see of tabs and open in them.
     tabs: TabAccess,
     content_scripts: ContentScripts,
+    /// What the extension's toolbar button shows, if it has one.
+    action: Option<ActionState>,
 }
 
 /// Text that an extension controls, as the browser prints it to the terminal: on one line, without control characters.
@@ -105,33 +122,409 @@ pub unsafe extern "C" fn web_extensions_registry_load(
         // SAFETY: The caller lends the bytes.
         let directory = unsafe { path_of(directory) };
         match registry.load(&directory) {
-            Ok(extension) => {
-                let background_page_url_path = extension.background_page_url_path();
-                let base_url = extension.base_url();
-                let storage = api::has_permission(&extension, "storage").then(|| {
-                    ExtensionStorage::new(
-                        registry.storage_directory(&extension.uuid),
-                        api::has_permission(&extension, "unlimitedStorage"),
-                    )
-                });
-                let web_requests = WebRequestListeners::new(&extension.manifest, extension.flavor, &extension.uuid);
-                let tabs = TabAccess::new(&extension.manifest, extension.flavor, &extension.uuid);
-                let content_scripts = ContentScripts::new(&extension.content_scripts);
-                Box::into_raw(Box::new(FfiExtension {
-                    extension,
-                    base_url,
-                    background_page_url_path,
-                    storage,
-                    web_requests,
-                    tabs,
-                    content_scripts,
-                }))
-            }
+            Ok(extension) => ffi_extension_of(registry, extension),
             Err(error) => {
                 report(ctx, on_error, &terminal_text(&error.to_string()));
                 std::ptr::null_mut()
             }
         }
+    })
+}
+
+/// Loads the extension in the directory as a new extension, with an ID of its own if its manifest declares none, as
+/// tests do that load an extension once for each copy of the test that runs. Otherwise as web_extensions_registry_load().
+///
+/// # Safety
+/// As for web_extensions_registry_load().
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_registry_load_with_new_id_for_testing(
+    registry: &mut ExtensionRegistry,
+    directory: FfiBytes,
+    ctx: *mut c_void,
+    on_error: OnString,
+) -> *mut FfiExtension {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let directory = unsafe { path_of(directory) };
+        let id = new_undeclared_id();
+        match registry.load_with(&directory, UndeclaredId::Given(&id)) {
+            Ok(extension) => ffi_extension_of(registry, extension),
+            Err(error) => {
+                report(ctx, on_error, &terminal_text(&error.to_string()));
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// Loads the extension with the ID, which was unloaded, again from where it last loaded. Returns null, after a call of
+/// `on_error` with why, if it could not load.
+///
+/// # Safety
+/// `registry` must be live, `id` must lend its bytes for the call, and `on_error` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_registry_load_again(
+    registry: &mut ExtensionRegistry,
+    id: FfiBytes,
+    ctx: *mut c_void,
+    on_error: OnString,
+) -> *mut FfiExtension {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let id = unsafe { id.to_string_lossy() };
+        match registry.load_again(&id) {
+            Ok(extension) => ffi_extension_of(registry, extension),
+            Err(error) => {
+                report(ctx, on_error, &terminal_text(&error));
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// The extension with the ID was unloaded, so another one with the ID may load.
+///
+/// # Safety
+/// `registry` must be live, and `id` must lend its bytes for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_registry_did_unload(registry: &mut ExtensionRegistry, id: FfiBytes) {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let id = unsafe { id.to_string_lossy() };
+        registry.did_unload(&id);
+    });
+}
+
+/// The extension with the ID was told that it was installed or updated. Returns false if that could not be kept, so that
+/// it is told again as it next loads.
+///
+/// # Safety
+/// `registry` must be live, and `id` must lend its bytes for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_registry_did_deliver_install_event(
+    registry: &mut ExtensionRegistry,
+    id: FfiBytes,
+) -> bool {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let id = unsafe { id.to_string_lossy() };
+        registry.did_deliver_install_event(&id).is_ok()
+    })
+}
+
+fn ffi_extension_of(registry: &ExtensionRegistry, extension: Extension) -> *mut FfiExtension {
+    let background_page_url_path = extension.background_page_url_path();
+    let base_url = extension.base_url();
+    let action_icon_url_path =
+        toolbar::action_icon_path(&extension.manifest, toolbar::TOOLBAR_ICON_SIZE).and_then(registry::url_path_of);
+    let storage = api::has_permission(&extension, "storage").then(|| {
+        ExtensionStorage::new(
+            registry.storage_directory(&extension.uuid),
+            api::has_permission(&extension, "unlimitedStorage"),
+        )
+    });
+    let web_requests = WebRequestListeners::new(&extension.manifest, extension.flavor, &extension.uuid);
+    let alarms = api::has_permission(&extension, "alarms").then(ExtensionAlarms::default);
+    let web_navigation = api::has_permission(&extension, "webNavigation").then(WebNavigationListeners::default);
+    let tabs = TabAccess::new(&extension.manifest, extension.flavor, &extension.uuid);
+    let content_scripts = ContentScripts::new(&extension.content_scripts);
+    let action = ActionState::new(&extension);
+    Box::into_raw(Box::new(FfiExtension {
+        extension,
+        base_url,
+        background_page_url_path,
+        action_icon_url_path,
+        storage,
+        web_requests,
+        alarms,
+        web_navigation,
+        tabs,
+        content_scripts,
+        action,
+    }))
+}
+
+/// What became of an installed extension that the user installed, enabled or removed, see InstalledChange.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FfiInstalledChange {
+    Failed,
+    Nothing,
+    AtNextStart,
+    LoadNow,
+    UnloadNow,
+    ReloadNow,
+    Done,
+}
+
+impl From<InstalledChange> for FfiInstalledChange {
+    fn from(change: InstalledChange) -> Self {
+        match change {
+            InstalledChange::AtNextStart => Self::AtNextStart,
+            InstalledChange::LoadNow => Self::LoadNow,
+            InstalledChange::UnloadNow => Self::UnloadNow,
+            InstalledChange::ReloadNow => Self::ReloadNow,
+            InstalledChange::Done => Self::Done,
+        }
+    }
+}
+
+fn change_or_report(
+    result: Result<InstalledChange, String>,
+    ctx: *mut c_void,
+    on_error: OnString,
+) -> FfiInstalledChange {
+    match result {
+        Ok(change) => change.into(),
+        Err(error) => {
+            report(ctx, on_error, &terminal_text(&error));
+            FfiInstalledChange::Failed
+        }
+    }
+}
+
+/// Calls `on_warning` with each warning about the list of installed extensions, once.
+///
+/// # Safety
+/// `registry` must be live, and `on_warning` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_registry_take_installed_warnings(
+    registry: &mut ExtensionRegistry,
+    ctx: *mut c_void,
+    on_warning: OnString,
+) {
+    abort_on_panic(|| {
+        for warning in registry.take_installed_warnings() {
+            report(ctx, on_warning, &terminal_text(&warning));
+        }
+    });
+}
+
+/// Deletes the installed extensions that the user removed, and calls `on_id` with the ID of each enabled one, which
+/// `web_extensions_registry_load_installed()` loads, and `on_warning` with each warning about what is skipped.
+///
+/// # Safety
+/// `registry` must be live, and the callbacks must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_registry_prepare_installed_for_start(
+    registry: &mut ExtensionRegistry,
+    owns_profile: bool,
+    ctx: *mut c_void,
+    on_id: OnString,
+    on_warning: OnString,
+) {
+    abort_on_panic(|| {
+        let ownership = if owns_profile {
+            ProfileOwnership::Owner
+        } else {
+            ProfileOwnership::NotOwner
+        };
+        let (ids, warnings) = registry.prepare_installed_for_start(ownership);
+        for warning in warnings {
+            report(ctx, on_warning, &terminal_text(&warning));
+        }
+        for id in ids {
+            report(ctx, on_id, &id);
+        }
+    });
+}
+
+/// Loads the installed extension with the ID, which the caller owns from then on. Calls `on_error` and `on_detail`, as
+/// report_install_error() does, and returns null if it cannot.
+///
+/// # Safety
+/// `registry` must be live, `id` must lend its bytes for the call, and the callbacks must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_registry_load_installed(
+    registry: &mut ExtensionRegistry,
+    id: FfiBytes,
+    ctx: *mut c_void,
+    on_error: OnString,
+    on_detail: OnString,
+) -> *mut FfiExtension {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let id = unsafe { id.to_string_lossy() };
+        match registry.load_installed(&id) {
+            Ok(extension) => ffi_extension_of(registry, extension),
+            Err(error) => {
+                report_install_error(ctx, on_error, on_detail, &error);
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+// Reports what the user is told of the error to `on_error`, and its details, for the terminal, to `on_detail`.
+fn report_install_error(ctx: *mut c_void, on_error: OnString, on_detail: OnString, error: &InstallError) {
+    report(ctx, on_detail, &terminal_text(&error.to_string()));
+    report(ctx, on_error, error.user_message());
+}
+
+fn prompt_json(request: u64, prompt: &InstallPrompt) -> String {
+    let text = prompt.text();
+    serde_json::json!({
+        "requestId": request,
+        "isUpdate": prompt.installed_version.is_some(),
+        "title": text.title,
+        "versionLine": text.version_line,
+        "intro": text.intro,
+        "groups": permission_text::groups_json(&prompt.groups),
+        "keptIntro": text.kept_intro,
+        "keptGroups": permission_text::groups_json(&prompt.kept_groups),
+        "notice": text.notice,
+        "replacesFolderCopy": prompt.replaces_folder_copy,
+    })
+    .to_string()
+}
+
+/// Copies the package at the path, which the user picked, into the profile and checks it. Calls `on_prompt` with what
+/// to ask the user, as a JSON object with the request ID that `web_extensions_registry_answer_install()` takes, or
+/// `on_error` and `on_detail` with why the package cannot be installed, as report_install_error() does.
+///
+/// # Safety
+/// `registry` must be live, `path` must lend its bytes for the call, and the callbacks must be safe to call with
+/// `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_registry_begin_install(
+    registry: &mut ExtensionRegistry,
+    path: FfiBytes,
+    ctx: *mut c_void,
+    on_prompt: OnString,
+    on_error: OnString,
+    on_detail: OnString,
+) {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let path = unsafe { path_of(path) };
+        match registry.begin_install(&path) {
+            Ok((request, prompt)) => report(ctx, on_prompt, &prompt_json(request, &prompt)),
+            Err(error) => report_install_error(ctx, on_error, on_detail, &error),
+        }
+    });
+}
+
+/// Installs the extension of the request if the user accepted it, and calls `on_id` with its ID, or drops it. `now` is
+/// the time in milliseconds since the epoch. Calls `on_error` and `on_detail` as report_install_error() does if it
+/// cannot.
+///
+/// # Safety
+/// `registry` must be live, and the callbacks must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_registry_answer_install(
+    registry: &mut ExtensionRegistry,
+    request: u64,
+    accepted: bool,
+    now: u64,
+    ctx: *mut c_void,
+    on_id: OnString,
+    on_error: OnString,
+    on_detail: OnString,
+) -> FfiInstalledChange {
+    abort_on_panic(|| match registry.answer_install(request, accepted, now) {
+        Ok(Some((id, change))) => {
+            report(ctx, on_id, &id);
+            change.into()
+        }
+        Ok(None) => FfiInstalledChange::Nothing,
+        Err(error) => {
+            report_install_error(ctx, on_error, on_detail, &error);
+            FfiInstalledChange::Failed
+        }
+    })
+}
+
+/// Calls `on_groups` with what the installed extension with the ID may do, in plain words, as a JSON array of groups
+/// with their headings and lines, or `on_error` with why that cannot be told.
+///
+/// # Safety
+/// `registry` must be live, `id` must lend its bytes for the call, and the callbacks must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_registry_installed_permissions(
+    registry: &ExtensionRegistry,
+    id: FfiBytes,
+    ctx: *mut c_void,
+    on_groups: OnString,
+    on_error: OnString,
+) {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let id = unsafe { id.to_string_lossy() };
+        match registry.installed_permissions(&id) {
+            Ok(groups) => report(ctx, on_groups, &permission_text::groups_json(&groups).to_string()),
+            Err(error) => report(ctx, on_error, &terminal_text(&error)),
+        }
+    });
+}
+
+/// Calls `on_list` with the installed extensions, as a JSON array.
+///
+/// # Safety
+/// `registry` must be live, and `on_list` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_registry_installed(
+    registry: &ExtensionRegistry,
+    ctx: *mut c_void,
+    on_list: OnString,
+) {
+    abort_on_panic(|| {
+        let list: Vec<serde_json::Value> = registry
+            .installed()
+            .iter()
+            .map(|state| {
+                let extension = &state.extension;
+                serde_json::json!({
+                    "id": extension.id,
+                    "name": extension.name,
+                    "version": sanitize_ui_text(&extension.version, MAX_NAME_LENGTH),
+                    "enabled": extension.enabled,
+                    "removed": extension.removed,
+                    "loaded": state.is_loaded,
+                    "updatePending": state.is_update_pending,
+                    "removalPending": state.is_removal_pending,
+                    "installTime": extension.install_time,
+                    "updateTime": extension.update_time,
+                })
+            })
+            .collect();
+        report(ctx, on_list, &serde_json::Value::Array(list).to_string());
+    });
+}
+
+/// Enables or disables the installed extension with the ID.
+///
+/// # Safety
+/// `registry` must be live, `id` must lend its bytes for the call, and `on_error` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_registry_set_installed_enabled(
+    registry: &mut ExtensionRegistry,
+    id: FfiBytes,
+    enabled: bool,
+    ctx: *mut c_void,
+    on_error: OnString,
+) -> FfiInstalledChange {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let id = unsafe { id.to_string_lossy() };
+        change_or_report(registry.set_installed_enabled(&id, enabled), ctx, on_error)
+    })
+}
+
+/// Removes the installed extension with the ID, with its package, its storage and its UUID.
+///
+/// # Safety
+/// `registry` must be live, `id` must lend its bytes for the call, and `on_error` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_registry_remove_installed(
+    registry: &mut ExtensionRegistry,
+    id: FfiBytes,
+    ctx: *mut c_void,
+    on_error: OnString,
+) -> FfiInstalledChange {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let id = unsafe { id.to_string_lossy() };
+        change_or_report(registry.remove_installed(&id), ctx, on_error)
     })
 }
 
@@ -152,6 +545,48 @@ pub unsafe extern "C" fn web_extensions_registry_forget(
         let id = unsafe { id.to_string_lossy() };
         match registry.forget(&id) {
             Ok(_) => true,
+            Err(error) => {
+                report(ctx, on_error, &error);
+                false
+            }
+        }
+    })
+}
+
+/// Whether the toolbar button of the extension with the ID shows in the toolbar.
+///
+/// # Safety
+/// `registry` must be live, and `id` must lend its bytes for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_registry_is_pinned_to_toolbar(
+    registry: &ExtensionRegistry,
+    id: FfiBytes,
+) -> bool {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let id = unsafe { id.to_string_lossy() };
+        registry.is_pinned_to_toolbar(&id)
+    })
+}
+
+/// Puts the toolbar button of the extension with the ID in the toolbar, or takes it off. Calls `on_error` and returns
+/// false if it cannot.
+///
+/// # Safety
+/// `registry` must be live, `id` must lend its bytes for the call, and `on_error` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_registry_set_pinned_to_toolbar(
+    registry: &mut ExtensionRegistry,
+    id: FfiBytes,
+    pinned: bool,
+    ctx: *mut c_void,
+    on_error: OnString,
+) -> bool {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let id = unsafe { id.to_string_lossy() };
+        match registry.set_pinned_to_toolbar(&id, pinned) {
+            Ok(()) => true,
             Err(error) => {
                 report(ctx, on_error, &error);
                 false
@@ -212,7 +647,14 @@ pub struct FfiExtensionInfo {
     pub background_page_url_path: FfiBytes,
     pub background_is_persistent: bool,
     pub has_browser_action: bool,
+    /// The path of the extension URL of the icon that the extension's toolbar button shows, or empty if it has none.
+    pub action_icon_url_path: FfiBytes,
     pub uses_web_requests: bool,
+    pub uses_web_navigation: bool,
+    pub is_new_to_profile: bool,
+    pub was_updated: bool,
+    /// The version that ran before the update, if the extension was updated.
+    pub previous_version: FfiBytes,
 }
 
 /// # Safety
@@ -238,7 +680,12 @@ pub unsafe extern "C" fn web_extensions_extension_info(extension: &FfiExtension)
                 .as_ref()
                 .is_some_and(|background| background.is_persistent()),
             has_browser_action: inner.manifest.browser_action.is_some(),
+            action_icon_url_path: bytes(extension.action_icon_url_path.as_deref().unwrap_or("")),
             uses_web_requests: extension.web_requests.is_some(),
+            uses_web_navigation: extension.web_navigation.is_some(),
+            is_new_to_profile: inner.is_new_to_profile,
+            was_updated: inner.previous_version.is_some(),
+            previous_version: bytes(inner.previous_version.as_deref().unwrap_or("")),
         }
     })
 }
@@ -457,6 +904,42 @@ pub unsafe extern "C" fn web_extensions_check_api_request(
     })
 }
 
+/// The milliseconds until the next alarm of the extension is due, 0 if one is due now, or -1 if it has no alarm.
+///
+/// # Safety
+/// `extension` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_milliseconds_until_next_alarm(extension: &FfiExtension) -> i64 {
+    abort_on_panic(|| {
+        let Some(scheduled_time) = extension.alarms.as_ref().and_then(ExtensionAlarms::next_scheduled_time) else {
+            return -1;
+        };
+        // NB: The cast saturates, and the time is never NaN.
+        (scheduled_time - alarms::now()).ceil().max(0.0) as i64
+    })
+}
+
+/// Calls `on_alarm` with the JSON of the arguments of alarms.onAlarm for each alarm of the extension that is due, see
+/// ExtensionAlarms::take_due().
+///
+/// # Safety
+/// `extension` must be live, and `on_alarm` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_take_due_alarms(
+    extension: &mut FfiExtension,
+    ctx: *mut c_void,
+    on_alarm: OnString,
+) {
+    abort_on_panic(|| {
+        let Some(extension_alarms) = extension.alarms.as_mut() else {
+            return;
+        };
+        for alarm in extension_alarms.take_due(alarms::now()) {
+            report(ctx, on_alarm, &serde_json::Value::Array(vec![alarm]).to_string());
+        }
+    });
+}
+
 /// What C++ does for a request of an extension page, which it gets with the JSON or the message, see api::Answer.
 #[repr(u8)]
 pub enum FfiAnswerKind {
@@ -464,23 +947,51 @@ pub enum FfiAnswerKind {
     Error,
     SendMessage,
     StorageChanged,
+    Connect,
+    PostPortMessage,
+    DisconnectPort,
+    Reload,
+}
+
+/// Whether the content scripts of the extension may use the storage area, such as "local", and hear of its changes.
+///
+/// # Safety
+/// `extension` must be live and `area` must lend its bytes for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_storage_area_is_open_to_content_scripts(
+    extension: &FfiExtension,
+    area: FfiBytes,
+) -> bool {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let area = unsafe { area.to_string_lossy() };
+        match (&extension.storage, storage::AreaName::parse(&area)) {
+            (Some(storage), Some(area)) => {
+                storage.access_level(area) == storage::AccessLevel::TrustedAndUntrustedContexts
+            }
+            _ => false,
+        }
+    })
 }
 
 /// Runs a request of a page of the extension, see api::handle_request(), and calls `on_answer` with what to do.
 ///
 /// # Safety
 /// `extension` must be live, the strings must lend their bytes for the call, and `on_answer` must be safe to call with
-/// `ctx`. A StorageChanged answer has no bytes if nothing changed.
+/// `ctx`. A StorageChanged answer has no bytes if nothing changed. The port ID is that of PostPortMessage and
+/// DisconnectPort, and 0 for any other answer. `is_content_script` says whether the request comes from a content script,
+/// in the process of a web page, as the Hub knows from the process that sent it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_extensions_extension_handle_api_request(
     extension: &mut FfiExtension,
     document_namespace_id: u64,
     document_local_id: u64,
+    is_content_script: bool,
     namespace: FfiBytes,
     function: FfiBytes,
     arguments_json: FfiBytes,
     ctx: *mut c_void,
-    on_answer: unsafe extern "C" fn(ctx: *mut c_void, kind: FfiAnswerKind, string: FfiBytes),
+    on_answer: unsafe extern "C" fn(ctx: *mut c_void, kind: FfiAnswerKind, port_id: u64, string: FfiBytes),
 ) {
     abort_on_panic(|| {
         // SAFETY: The caller lends the bytes.
@@ -494,20 +1005,182 @@ pub unsafe extern "C" fn web_extensions_extension_handle_api_request(
         let context = api::Context {
             extension_id: &extension.extension.id,
             document: (document_namespace_id, document_local_id),
+            is_content_script,
             storage: extension.storage.as_mut(),
             web_requests: extension.web_requests.as_mut(),
+            alarms: extension.alarms.as_mut(),
+            web_navigation: extension.web_navigation.as_mut(),
+            permissions: &extension.extension.manifest.permissions,
+            optional_permissions: &extension.extension.manifest.optional_permissions,
         };
         let answer = api::handle_request(context, &namespace, &function, &arguments_json);
-        let (kind, string) = match answer {
-            api::Answer::Result(json) => (FfiAnswerKind::Result, json),
-            api::Answer::Error(message) => (FfiAnswerKind::Error, message),
-            api::Answer::SendMessage(json) => (FfiAnswerKind::SendMessage, json),
+        let (kind, port_id, string) = match answer {
+            api::Answer::Result(json) => (FfiAnswerKind::Result, 0, json),
+            api::Answer::Error(message) => (FfiAnswerKind::Error, 0, message),
+            api::Answer::SendMessage(json) => (FfiAnswerKind::SendMessage, 0, json),
             api::Answer::StorageChanged(event_arguments) => {
-                (FfiAnswerKind::StorageChanged, event_arguments.unwrap_or_default())
+                (FfiAnswerKind::StorageChanged, 0, event_arguments.unwrap_or_default())
             }
+            api::Answer::Connect(name_json) => (FfiAnswerKind::Connect, 0, name_json),
+            api::Answer::PostPortMessage { port_id, message_json } => {
+                (FfiAnswerKind::PostPortMessage, port_id, message_json)
+            }
+            api::Answer::DisconnectPort(port_id) => (FfiAnswerKind::DisconnectPort, port_id, String::new()),
+            api::Answer::Reload => (FfiAnswerKind::Reload, 0, String::new()),
         };
         // SAFETY: The caller passes a callback for `ctx`.
-        unsafe { on_answer(ctx, kind, FfiBytes::from_slice(string.as_bytes())) };
+        unsafe { on_answer(ctx, kind, port_id, FfiBytes::from_slice(string.as_bytes())) };
+    });
+}
+
+/// A navigation, or a change of a frame's document, as the Hub describes it to webNavigation listeners.
+#[repr(C)]
+pub struct FfiNavigation {
+    pub tab_id: u64,
+    pub frame_id: u64,
+    pub parent_frame_id: i64,
+    pub url: FfiBytes,
+    /// Empty if the event has no transition.
+    pub transition_type: FfiBytes,
+    pub is_forward_back: bool,
+    /// Empty if the event has no error.
+    pub error: FfiBytes,
+    /// The tab that opened the tab, or -1 if the event does not tell of one, with the frame that opened it.
+    pub source_tab_id: i64,
+    pub source_frame_id: u64,
+}
+
+/// Calls `on_recipient` for each document of the extension whose webNavigation listeners see the event of the
+/// navigation, with the JSON of the event's arguments. The documents, as pairs of the parts of their IDs, are those of
+/// the extension that are active, and the listeners of any other are forgotten.
+///
+/// # Safety
+/// `extension` must be live, the strings must lend their bytes for the call, `documents` must point to
+/// `document_count` pairs, and `on_recipient` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_web_navigation_recipients(
+    extension: &mut FfiExtension,
+    event: FfiBytes,
+    navigation: &FfiNavigation,
+    documents: *const u64,
+    document_count: usize,
+    ctx: *mut c_void,
+    on_recipient: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        document_namespace_id: u64,
+        document_local_id: u64,
+        arguments_json: FfiBytes,
+    ),
+) {
+    abort_on_panic(|| {
+        let Some(web_navigation) = extension.web_navigation.as_mut() else {
+            return;
+        };
+        // SAFETY: The caller lends the bytes and the pairs.
+        let (event, url, transition_type, error, documents) = unsafe {
+            (
+                event.to_string_lossy(),
+                navigation.url.to_string_lossy(),
+                navigation.transition_type.to_string_lossy(),
+                navigation.error.to_string_lossy(),
+                ak::slice_from_raw_parts(documents, document_count.saturating_mul(2)),
+            )
+        };
+        let documents: Vec<DocumentKey> = documents
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[namespace_id, local_id]| (namespace_id, local_id))
+            .collect();
+        web_navigation.retain_documents(&documents);
+        let qualifiers: &[&str] = if navigation.is_forward_back {
+            &["forward_back"]
+        } else {
+            &[]
+        };
+        let info = NavigationInfo {
+            tab_id: navigation.tab_id,
+            frame_id: navigation.frame_id,
+            parent_frame_id: navigation.parent_frame_id,
+            url: &url,
+            transition: (!transition_type.is_empty()).then_some((transition_type.as_str(), qualifiers)),
+            error: (!error.is_empty()).then_some(error.as_str()),
+            source: u64::try_from(navigation.source_tab_id)
+                .ok()
+                .map(|source_tab_id| (source_tab_id, navigation.source_frame_id)),
+        };
+        for ((namespace_id, local_id), arguments_json) in web_navigation.recipients(&event, &info) {
+            let arguments = FfiBytes::from_slice(arguments_json.as_bytes());
+            // SAFETY: The caller passes a callback for `ctx`.
+            unsafe { on_recipient(ctx, namespace_id, local_id, arguments) };
+        }
+    });
+}
+
+/// A frame of a tab, for webNavigation.getFrame() and webNavigation.getAllFrames().
+#[repr(C)]
+pub struct FfiFrame {
+    pub tab_id: u64,
+    pub frame_id: u64,
+    pub parent_frame_id: i64,
+    pub url: FfiBytes,
+    pub error_occurred: bool,
+}
+
+/// Runs webNavigation.getFrame() or webNavigation.getAllFrames() for the extension, with the arguments, on the frames
+/// of all tabs, see web_navigation::handle_frames_request(). Calls `on_answer` with whether the call fails, and its
+/// result as JSON or its error.
+///
+/// # Safety
+/// `extension` must be live, the strings must lend their bytes for the call, `frames` must point to `frame_count`
+/// frames that lend their bytes for the call, and `on_answer` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_web_navigation_frames_request(
+    extension: &FfiExtension,
+    function: FfiBytes,
+    arguments_json: FfiBytes,
+    frames: *const FfiFrame,
+    frame_count: usize,
+    ctx: *mut c_void,
+    on_answer: unsafe extern "C" fn(ctx: *mut c_void, is_error: bool, string: FfiBytes),
+) {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes and the frames.
+        let (function, arguments_json, frames) = unsafe {
+            (
+                function.to_string_lossy(),
+                arguments_json.to_string_lossy(),
+                ak::slice_from_raw_parts(frames, frame_count),
+            )
+        };
+        let urls: Vec<String> = frames
+            .iter()
+            // SAFETY: The caller lends the bytes of each URL.
+            .map(|frame| unsafe { frame.url.to_string_lossy() })
+            .collect();
+        let frames: Vec<Frame> = frames
+            .iter()
+            .zip(&urls)
+            .map(|(frame, url)| Frame {
+                tab_id: frame.tab_id,
+                frame_id: frame.frame_id,
+                parent_frame_id: frame.parent_frame_id,
+                url,
+                error_occurred: frame.error_occurred,
+            })
+            .collect();
+        let answer = if extension.web_navigation.is_none() {
+            Err("The extension does not have the webNavigation permission".to_owned())
+        } else {
+            api::read_arguments("webNavigation", &function, &arguments_json)
+                .and_then(|arguments| web_navigation::handle_frames_request(&function, &arguments, &frames))
+        };
+        let (is_error, string) = match answer {
+            Ok(json) => (false, json),
+            Err(error) => (true, error),
+        };
+        // SAFETY: The caller passes a callback for `ctx`.
+        unsafe { on_answer(ctx, is_error, FfiBytes::from_slice(string.as_bytes())) };
     });
 }
 
@@ -530,6 +1203,10 @@ pub struct FfiWebRequest {
     pub response_header_count: usize,
     /// The ID of the tab that the request is for, or -1.
     pub tab_id: i64,
+    /// The URL that the response redirects to, for onBeforeRedirect, or empty.
+    pub redirect_url: FfiBytes,
+    /// The error that the request failed with, for onErrorOccurred, or empty.
+    pub error: FfiBytes,
 }
 
 /// A header of a request or a response.
@@ -572,6 +1249,54 @@ pub unsafe extern "C" fn web_extensions_extension_has_web_request_listeners(
     })
 }
 
+/// Forgets the webRequest listeners of each document of the extension that is not one of the documents, as pairs of the
+/// parts of their IDs, which are those of the extension that are active.
+///
+/// # Safety
+/// `extension` must be live, and `documents` must point to `document_count` pairs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_retain_web_request_documents(
+    extension: &mut FfiExtension,
+    documents: *const u64,
+    document_count: usize,
+) {
+    abort_on_panic(|| {
+        let Some(web_requests) = extension.web_requests.as_mut() else {
+            return;
+        };
+        // SAFETY: The caller lends the pairs.
+        let documents = unsafe { ak::slice_from_raw_parts(documents, document_count.saturating_mul(2)) };
+        let documents: Vec<DocumentKey> = documents
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[namespace_id, local_id]| (namespace_id, local_id))
+            .collect();
+        web_requests.retain_documents(&documents);
+    });
+}
+
+/// Calls `on_pattern` with each match pattern of the URLs whose requests a webRequest listener of the extension may see,
+/// or of more URLs.
+///
+/// # Safety
+/// `extension` must be live, and `on_pattern` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_web_request_url_patterns(
+    extension: &FfiExtension,
+    ctx: *mut c_void,
+    on_pattern: OnString,
+) {
+    abort_on_panic(|| {
+        let Some(web_requests) = extension.web_requests.as_ref() else {
+            return;
+        };
+        for pattern in web_requests.observed_url_patterns() {
+            report(ctx, on_pattern, &pattern);
+        }
+    });
+}
+
 /// Calls `on_recipient` for each document of the extension whose listeners the event of the request goes to, with
 /// whether those listeners block it and the JSON of the event's arguments. The documents, as pairs of the parts of
 /// their IDs, are those of the extension that are active, and the listeners of any other are forgotten.
@@ -600,13 +1325,15 @@ pub unsafe extern "C" fn web_extensions_extension_web_request_recipients(
             return;
         };
         // SAFETY: The caller lends the bytes and the pairs.
-        let (event, url, method, resource_type, document_url, documents) = unsafe {
+        let (event, url, method, resource_type, document_url, redirect_url, error, documents) = unsafe {
             (
                 event.to_string_lossy(),
                 request.url.to_string_lossy(),
                 request.method.to_string_lossy(),
                 request.resource_type.to_string_lossy(),
                 request.document_url.to_string_lossy(),
+                request.redirect_url.to_string_lossy(),
+                request.error.to_string_lossy(),
                 ak::slice_from_raw_parts(documents, document_count.saturating_mul(2)),
             )
         };
@@ -634,6 +1361,8 @@ pub unsafe extern "C" fn web_extensions_extension_web_request_recipients(
             status_code: (request.status_code != 0).then_some(request.status_code),
             response_headers: &response_headers,
             tab_id: request.tab_id,
+            redirect_url: (!redirect_url.is_empty()).then_some(redirect_url.as_str()),
+            error: (!error.is_empty()).then_some(error.as_str()),
         };
         for recipient in web_requests.recipients(&event, &request) {
             let (namespace_id, local_id) = recipient.document;
@@ -753,7 +1482,7 @@ impl FfiTab {
         unsafe {
             TabStrings {
                 url: self.url.to_string_lossy(),
-                title: self.title.to_string_lossy(),
+                title: tabs::bounded_title(&self.title.to_string_lossy()).to_owned(),
                 fav_icon_url: self.fav_icon_url.to_string_lossy(),
             }
         }
@@ -789,6 +1518,7 @@ pub enum FfiTabsActionKind {
     ExecuteScript,
     InsertCss,
     RemoveCss,
+    Connect,
 }
 
 /// A request of the tabs API, as C++ does it.
@@ -919,6 +1649,16 @@ pub unsafe extern "C" fn web_extensions_extension_handle_tabs_request(
                 action.frame_id = frame_id.map_or(-1, |id| id as i64);
                 action.string = FfiBytes::from_slice(message_json.as_bytes());
             }
+            Ok(tabs::Action::Connect {
+                tab_id,
+                frame_id,
+                name_json,
+            }) => {
+                action.kind = FfiTabsActionKind::Connect;
+                action.tab_id = *tab_id;
+                action.frame_id = frame_id.map_or(-1, |id| id as i64);
+                action.string = FfiBytes::from_slice(name_json.as_bytes());
+            }
             Ok(tabs::Action::Inject { tab_id, injection }) => {
                 action.kind = match injection.kind {
                     tabs::InjectionKind::Script => FfiTabsActionKind::ExecuteScript,
@@ -981,6 +1721,8 @@ pub unsafe extern "C" fn web_extensions_extension_tab_updated_event(
     url: bool,
     title: bool,
     fav_icon_url: bool,
+    pinned: bool,
+    audible: bool,
     ctx: *mut c_void,
     on_arguments: OnString,
 ) {
@@ -992,6 +1734,8 @@ pub unsafe extern "C" fn web_extensions_extension_tab_updated_event(
             url,
             title,
             fav_icon_url,
+            pinned,
+            audible,
         };
         if let Some(arguments) = extension.tabs.updated_event_arguments(&tab.tab(&strings), changes) {
             report(ctx, on_arguments, &arguments);
@@ -1000,7 +1744,7 @@ pub unsafe extern "C" fn web_extensions_extension_tab_updated_event(
 }
 
 /// Calls `on_file` with each file of the content scripts of the extension that goes into the document with the URL, with
-/// when it goes in, its path, and its contents, see
+/// when it goes in, whether it runs in the world of the page, its path, and its contents, see
 /// content_scripts::ContentScripts::for_each_file_of_document(). An empty `principal_url` is none.
 ///
 /// # Safety
@@ -1016,6 +1760,7 @@ pub unsafe extern "C" fn web_extensions_extension_content_scripts_of_document(
     on_file: unsafe extern "C" fn(
         ctx: *mut c_void,
         injection: ContentScriptInjection,
+        is_in_main_world: bool,
         path: FfiBytes,
         contents: FfiBytes,
     ),
@@ -1029,13 +1774,13 @@ pub unsafe extern "C" fn web_extensions_extension_content_scripts_of_document(
             &url,
             principal_url,
             is_top_level,
-            |injection, file| {
+            |injection, world, file| {
                 let (path, contents) = (
                     FfiBytes::from_slice(file.path.as_bytes()),
                     FfiBytes::from_slice(file.contents.as_bytes()),
                 );
                 // SAFETY: The caller passes a callback for `ctx`.
-                unsafe { on_file(ctx, injection, path, contents) };
+                unsafe { on_file(ctx, injection, world == ContentScriptWorld::Main, path, contents) };
             },
         );
     });
@@ -1081,6 +1826,164 @@ pub unsafe extern "C" fn web_extensions_extension_may_inject_into(
         let principal_url = (!principal_url.is_empty()).then_some(principal_url.as_str());
         extension.tabs.may_inject_into(&url, principal_url, match_about_blank)
     })
+}
+
+/// What the toolbar button of an extension shows for a tab, see action::ActionState::resolved(). Its texts are as the UI
+/// may show them, and its icon is the one that the extension set, if it set one, as pixels of RGBA, four bytes each.
+#[repr(C)]
+pub struct FfiActionState {
+    pub title: FfiBytes,
+    pub badge_text: FfiBytes,
+    pub badge_background_color: [u8; 4],
+    pub badge_text_color: [u8; 4],
+    pub enabled: bool,
+    /// Empty if a click on the button opens no popup.
+    pub popup_url_path: FfiBytes,
+    /// Whether the popup is one that the extension set, rather than that of the manifest.
+    pub popup_is_set: bool,
+    /// 0 if the extension set no icon.
+    pub icon_serial: u64,
+    pub icon_width: u32,
+    pub icon_height: u32,
+    pub icon_rgba: FfiBytes,
+}
+
+/// Runs a request of the action API of a page of the extension, and calls `on_answer` with its result or its error,
+/// and with whether what the button shows may have changed. `tab_ids` are the tabs that the extension sees.
+///
+/// # Safety
+/// `extension` must be live, the strings must lend their bytes for the call, `tab_ids` must point to `tab_count` IDs,
+/// and `on_answer` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_handle_action_request(
+    extension: &mut FfiExtension,
+    namespace: FfiBytes,
+    function: FfiBytes,
+    arguments_json: FfiBytes,
+    tab_ids: *const u64,
+    tab_count: usize,
+    ctx: *mut c_void,
+    on_answer: unsafe extern "C" fn(ctx: *mut c_void, is_error: bool, changed: bool, string: FfiBytes),
+) {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes and the IDs.
+        let (namespace, function, arguments_json, tab_ids) = unsafe {
+            (
+                namespace.to_string_lossy(),
+                function.to_string_lossy(),
+                arguments_json.to_string_lossy(),
+                ak::slice_from_raw_parts(tab_ids, tab_count),
+            )
+        };
+        let outcome = match (
+            &mut extension.action,
+            api::read_arguments(&namespace, &function, &arguments_json),
+        ) {
+            (None, _) => Err(format!("The extension has no {namespace} API")),
+            (_, Err(error)) => Err(error),
+            (Some(state), Ok(arguments)) => state.handle(
+                &extension.extension,
+                action::Request {
+                    namespace: &namespace,
+                    function: &function,
+                    arguments: &arguments,
+                    tab_ids,
+                },
+            ),
+        };
+        let (is_error, changed, string) = match outcome {
+            Ok(outcome) => (false, outcome.changed, outcome.result.to_string()),
+            Err(error) => (true, false, error),
+        };
+        // SAFETY: The caller passes a callback for `ctx`.
+        unsafe { on_answer(ctx, is_error, changed, FfiBytes::from_slice(string.as_bytes())) };
+    });
+}
+
+/// Calls `on_state` with what the toolbar button of the extension shows for the tab, or for a tab without values of its
+/// own if `has_tab` is false, if the extension has a toolbar button.
+///
+/// # Safety
+/// `extension` must be live, and `on_state` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_action_state(
+    extension: &FfiExtension,
+    has_tab: bool,
+    tab_id: u64,
+    ctx: *mut c_void,
+    on_state: unsafe extern "C" fn(ctx: *mut c_void, state: &FfiActionState),
+) {
+    abort_on_panic(|| {
+        let Some(state) = &extension.action else {
+            return;
+        };
+        let tab_id = has_tab.then_some(tab_id);
+        let resolved = state.resolved(tab_id);
+        let shown = state.shown(tab_id);
+        let icon = resolved.icon;
+        let ffi_state = FfiActionState {
+            title: FfiBytes::from_slice(shown.title.as_bytes()),
+            badge_text: FfiBytes::from_slice(shown.badge_text.as_bytes()),
+            badge_background_color: resolved.badge_background_color,
+            badge_text_color: resolved.badge_text_color,
+            enabled: resolved.enabled,
+            popup_url_path: FfiBytes::from_slice(resolved.popup_url_path.unwrap_or_default().as_bytes()),
+            popup_is_set: resolved.popup_is_set,
+            icon_serial: icon.map_or(0, |icon| icon.serial),
+            icon_width: icon.map_or(0, |icon| icon.width),
+            icon_height: icon.map_or(0, |icon| icon.height),
+            icon_rgba: FfiBytes::from_slice(icon.map_or(&[][..], |icon| &icon.rgba)),
+        };
+        // SAFETY: The caller passes a callback for `ctx`.
+        unsafe { on_state(ctx, &ffi_state) };
+    });
+}
+
+/// Calls `on_namespace` with the name of the API of the extension's toolbar button, if it has one.
+///
+/// # Safety
+/// `extension` must be live, and `on_namespace` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_action_namespace(
+    extension: &FfiExtension,
+    ctx: *mut c_void,
+    on_namespace: OnString,
+) {
+    abort_on_panic(|| {
+        if let Some(state) = &extension.action {
+            report(ctx, on_namespace, state.namespace());
+        }
+    });
+}
+
+/// Calls `on_tab` with the ID of each tab for which the toolbar button of the extension has values of its own.
+///
+/// # Safety
+/// `extension` must be live, and `on_tab` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_action_tabs(
+    extension: &FfiExtension,
+    ctx: *mut c_void,
+    on_tab: unsafe extern "C" fn(ctx: *mut c_void, tab_id: u64),
+) {
+    abort_on_panic(|| {
+        let Some(state) = &extension.action else {
+            return;
+        };
+        for tab_id in state.tabs_with_values() {
+            // SAFETY: The caller passes a callback for `ctx`.
+            unsafe { on_tab(ctx, tab_id) };
+        }
+    });
+}
+
+/// Forgets the values of the toolbar button of the extension for the tab, and returns whether it had any.
+///
+/// # Safety
+/// `extension` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_clear_action_tab(extension: &mut FfiExtension, tab_id: u64) -> bool {
+    abort_on_panic(|| extension.action.as_mut().is_some_and(|state| state.clear_tab(tab_id)))
 }
 
 #[cfg(test)]

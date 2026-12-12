@@ -462,6 +462,9 @@ pub const DOCUMENT_EXTRA_CUSTOM_ELEMENT_REGISTRY_IS_GLOBAL: u8 = 1 << 0;
 /// Whether the user has edited the document, which C++ sets as it records the first user edit, see
 /// DOM::Document::did_make_user_edit(). It is never cleared.
 pub const DOCUMENT_EXTRA_HAD_USER_EDITS: u8 = 1 << 1;
+/// Whether the areas of the image maps of the document's images need to be published again before its next hit test,
+/// which Rust keeps.
+const DOCUMENT_EXTRA_IMAGE_MAP_AREAS_NEED_PUBLICATION: u8 = 1 << 2;
 
 // The flags of a document's core that concern its style engine, a bit each in its style flags byte, which C++ keeps but
 // where noted.
@@ -764,6 +767,22 @@ impl DocumentCore {
         self.extra_flags.get() & DOCUMENT_EXTRA_HAD_USER_EDITS != 0
     }
 
+    /// Makes the document publish the areas of the image maps of its images again before its next hit test.
+    #[inline(always)]
+    pub(crate) fn set_image_map_areas_need_publication(&self) {
+        self.extra_flags
+            .set(self.extra_flags.get() | DOCUMENT_EXTRA_IMAGE_MAP_AREAS_NEED_PUBLICATION);
+    }
+
+    /// Whether the document is to publish the areas of the image maps of its images again, which it then no longer is.
+    #[inline(always)]
+    pub(crate) fn take_image_map_areas_need_publication(&self) -> bool {
+        let flags = self.extra_flags.get();
+        self.extra_flags
+            .set(flags & !DOCUMENT_EXTRA_IMAGE_MAP_AREAS_NEED_PUBLICATION);
+        flags & DOCUMENT_EXTRA_IMAGE_MAP_AREAS_NEED_PUBLICATION != 0
+    }
+
     /// The elements of the document tree by their IDs.
     #[inline(always)]
     pub(super) fn ids(&self) -> &IdMapField {
@@ -874,6 +893,18 @@ impl CppNodeFlags {
     #[inline(always)]
     pub(crate) fn has_layout_box(&self) -> bool {
         self.0.get() & 1 != 0
+    }
+
+    /// Whether the element is in its document's set of elements with rendered text, the last bit of the flags.
+    /// https://w3c.github.io/paint-timing/#set-of-elements-with-rendered-text
+    #[inline(always)]
+    pub(crate) fn is_in_set_of_elements_with_rendered_text(&self) -> bool {
+        self.0.get() & 0x80 != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn append_to_set_of_elements_with_rendered_text(&self) {
+        self.0.set(self.0.get() | 0x80);
     }
 }
 
@@ -1102,6 +1133,11 @@ impl NodeCore {
     #[inline(always)]
     pub(crate) fn has_layout_box(&self) -> bool {
         self.cpp_flags.has_layout_box()
+    }
+
+    #[inline(always)]
+    pub(crate) fn cpp_flags(&self) -> &CppNodeFlags {
+        &self.cpp_flags
     }
 
     #[inline(always)]

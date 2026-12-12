@@ -117,7 +117,7 @@ interface Internals {
 
     undefined sendText(HTMLElement target, DOMString text, optional unsigned short modifiers = 0);
     undefined sendTextThroughUIProcess(DOMString text);
-    undefined sendKeyThroughUIProcess(DOMString keyName);
+    undefined sendKeyThroughUIProcess(DOMString keyName, optional unsigned short modifiers = 0);
     undefined grantTransientActivation();
     // These send input as the UI process would send the user's, after the compositor has every frame rendered so far,
     // and resolve once the UI process reports that the input has been handled.
@@ -419,6 +419,23 @@ interface Internals {
     // Resolves with the state of the popup, as extensionPopupState() gives it, once the browser has changed it so that
     // it is no longer the state given.
     Promise<DOMString> extensionPopupStateChange(DOMString state);
+    // Loads the test extension with the name as a new extension, with an ID and a UUID of its own, as each copy of a
+    // test that runs at the same time needs. Resolves with {"id", "uuid"} as JSON once its background page has loaded,
+    // or with why it could not load.
+    Promise<DOMString> loadTestExtension(DOMString name);
+    // Unloads the extension with the ID, as disabling it would. Resolves with the empty string once it is unloaded, or
+    // with why it was not.
+    Promise<DOMString> unloadExtension(DOMString id);
+    // Clicks the toolbar button of the extension with the ID, in the tab of this page. Resolves with the empty string
+    // once the click is sent, or with why it was not.
+    Promise<DOMString> clickExtensionAction(DOMString id);
+    // Resolves with what the toolbar button of the extension with the ID shows for the tab of this page, as JSON.
+    Promise<DOMString> extensionActionState(DOMString id);
+    // Resolves with the empty string once the background page of the loaded extension with the ID has loaded, or with
+    // why it will not.
+    Promise<DOMString> extensionBackgroundPageLoaded(DOMString id);
+    // Resolves with "true" if a top-level page of the origin asked the browser for a prompt to unload, else "false".
+    Promise<DOMString> beforeUnloadPromptRequested(DOMString origin);
 
     // Runs a command of the WebAuthn WebDriver extension, https://w3c.github.io/webauthn/#sctn-automation, with its
     // parameters as JSON, and returns {"value": ...} or {"error": a WebDriver error code} as JSON.

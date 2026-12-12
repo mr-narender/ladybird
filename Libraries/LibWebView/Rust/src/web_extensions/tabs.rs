@@ -16,7 +16,7 @@ use liburl_rust::{BasicParseOptions, Url, basic_parse};
 use libwebcommon_rust::web_extensions::match_pattern::MatchPatternSet;
 use serde_json::{Map, Value, json};
 
-use super::api::MAX_ARGUMENTS_LENGTH;
+use super::api::{self, MAX_ARGUMENTS_LENGTH};
 use super::manifest::{Manifest, RunAt};
 
 /// The ID of the window that a tab is in, as extensions name it with windowId.
@@ -29,6 +29,17 @@ const MAX_URL_LENGTH: usize = 2 * 1024 * 1024;
 /// The most tabs that one call may remove, and the most URL patterns of a query.
 const MAX_TAB_IDS: usize = 1024;
 const MAX_QUERY_URL_PATTERNS: usize = 1024;
+
+/// The most characters of the title of a tab that extensions see, and of a pattern that a query matches titles with.
+pub const MAX_TITLE_LENGTH: usize = 4096;
+
+/// The title of a page, as extensions see it.
+pub fn bounded_title(title: &str) -> &str {
+    match title.char_indices().nth(MAX_TITLE_LENGTH) {
+        Some((end, _)) => &title[..end],
+        None => title,
+    }
+}
 
 /// A tab, as the Hub describes it.
 #[derive(Clone, Debug, Default)]
@@ -72,6 +83,13 @@ pub enum Action {
         tab_id: u64,
         frame_id: Option<u64>,
         message_json: String,
+    },
+    /// tabs.connect(): opens a port with the name, as JSON, to the content scripts of the extension in the tab, or in
+    /// the frame of the tab with the ID, and resolves with the ID of the port.
+    Connect {
+        tab_id: u64,
+        frame_id: Option<u64>,
+        name_json: String,
     },
     /// tabs.executeScript(), tabs.insertCSS() and tabs.removeCSS(): put the script or the style sheet into the frames
     /// of the tab that the injection names, or take the style sheet out of them, if the extension has the host
@@ -125,6 +143,8 @@ pub struct Changes {
     pub url: bool,
     pub title: bool,
     pub fav_icon_url: bool,
+    pub pinned: bool,
+    pub audible: bool,
 }
 
 /// What an extension may see of tabs and open in them.
@@ -163,6 +183,15 @@ fn properties<'a>(value: &'a Value, name: &str) -> Result<Option<&'a Map<String,
         Value::Null => Ok(None),
         Value::Object(object) => Ok(Some(object)),
         _ => Err(format!("The {name} are not an object")),
+    }
+}
+
+/// FIXME: Send messages and connect ports to the document that a documentId names. Until then, what is for one document
+///        goes to none rather than to the others.
+fn refuse_document_id(object: Option<&Map<String, Value>>) -> Result<(), String> {
+    match object.and_then(|object| object.get("documentId")) {
+        None | Some(Value::Null) => Ok(()),
+        Some(_) => Err("documentId is not supported".to_owned()),
     }
 }
 
@@ -270,6 +299,12 @@ impl TabAccess {
                 "status".to_owned(),
                 json!(if tab.loading { "loading" } else { "complete" }),
             );
+        }
+        if changes.pinned {
+            change_info.insert("pinned".to_owned(), json!(tab.pinned));
+        }
+        if changes.audible {
+            change_info.insert("audible".to_owned(), json!(tab.audible));
         }
         if self.sees_details_of(tab.url) {
             if changes.url {
@@ -483,14 +518,27 @@ impl TabAccess {
                 };
                 Ok(Action::Reload { tab_id, bypass_cache })
             }
-            // FIXME: Send the message to the document that options.documentId names.
             ("sendMessage", [id, message, options]) => {
                 let tab_id = find(tab_id_of(id)?)?.id;
-                let frame_id = optional_frame_id(properties(options, "options")?)?;
+                let options = properties(options, "options")?;
+                refuse_document_id(options)?;
+                let frame_id = optional_frame_id(options)?;
                 Ok(Action::SendMessage {
                     tab_id,
                     frame_id,
                     message_json: message.to_string(),
+                })
+            }
+            // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/connect
+            ("connect", [id, connect_info]) => {
+                let tab_id = find(tab_id_of(id)?)?.id;
+                let connect_info_object = properties(connect_info, "connectInfo")?;
+                refuse_document_id(connect_info_object)?;
+                let frame_id = optional_frame_id(connect_info_object)?;
+                Ok(Action::Connect {
+                    tab_id,
+                    frame_id,
+                    name_json: api::port_name_of(connect_info)?,
                 })
             }
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/executeScript
@@ -527,6 +575,9 @@ impl TabAccess {
         let audible = optional_bool(query_info, "audible")?;
         let discarded = optional_bool(query_info, "discarded")?;
         let title = optional_string(query_info, "title")?;
+        if title.is_some_and(|title| title.chars().nth(MAX_TITLE_LENGTH).is_some()) {
+            return Err("title is too long".to_owned());
+        }
         let window_id = match query_info.get("windowId") {
             None | Some(Value::Null) => None,
             Some(value) => Some(value.as_i64().ok_or("windowId is not an integer")?),
@@ -552,20 +603,15 @@ impl TabAccess {
             ),
             Some(_) => return Err("url is not a URL pattern or a list of them".to_owned()),
         };
-        let urls = urls
-            .map(|urls| MatchPatternSet::parse(urls).map_err(|error| format!("A URL pattern is not valid: {error}")))
-            .transpose()?;
+        let urls = urls.map(MatchPatternSet::parse_naming_invalid).transpose()?;
 
         // FIXME: Know which window each tab is in. Until the Hub does, a tab is in the current window unless it is the
-        //        active tab of another window, which it is if it is active while another tab has the focus.
+        //        active tab of another window, which it is if it is active while another tab has the focus. The one
+        //        window ID that tabs have names the current window too.
         let some_tab_has_focus = tabs.iter().any(|tab| tab.focused);
         let is_in_current_window = |tab: &Tab| !(some_tab_has_focus && tab.active && !tab.focused);
         let is_in_window = |tab: &Tab, id: i64| {
-            if id == WINDOW_ID_CURRENT {
-                is_in_current_window(tab)
-            } else {
-                u64::try_from(id) == Ok(tab.window_id)
-            }
+            (id == WINDOW_ID_CURRENT || u64::try_from(id) == Ok(tab.window_id)) && is_in_current_window(tab)
         };
 
         Ok(tabs
@@ -706,6 +752,8 @@ mod tests {
             ids(&query(&with_tabs, json!({"windowId": -2, "active": true})).unwrap()),
             [1]
         );
+        assert_eq!(ids(&query(&with_tabs, json!({"windowId": 1})).unwrap()), [1, 2]);
+        assert_eq!(ids(&query(&with_tabs, json!({"currentWindow": true})).unwrap()), [1, 2]);
 
         // NB: Without the permission, no tab matches a query for its URL or its title.
         let without = access(&[]);
@@ -731,6 +779,16 @@ mod tests {
         assert!(!title_matches("a*c", "abcd"));
         assert!(!title_matches("abc", "ab"));
         assert!(title_matches("*a", "*ba"));
+    }
+
+    #[test]
+    fn titles_and_title_patterns_are_bounded() {
+        let long = "a".repeat(MAX_TITLE_LENGTH + 1);
+        assert_eq!(bounded_title(&long).len(), MAX_TITLE_LENGTH);
+        assert_eq!(bounded_title("äb"), "äb");
+        let error = query(&access(&["tabs"]), json!({ "title": long })).unwrap_err();
+        assert_eq!(error, "title is too long");
+        assert!(query(&access(&["tabs"]), json!({ "title": "a".repeat(MAX_TITLE_LENGTH) })).is_ok());
     }
 
     #[test]
@@ -810,6 +868,34 @@ mod tests {
     }
 
     #[test]
+    fn ports_connect_to_a_tab_that_exists_and_to_a_frame_of_it() {
+        let connect = |arguments: Value| {
+            let Value::Array(arguments) = arguments else {
+                unreachable!()
+            };
+            access(&[]).handle("connect", &arguments, &tabs(), None)
+        };
+        assert_eq!(
+            connect(json!([2, {"name": "port", "frameId": 0}])),
+            Ok(Action::Connect {
+                tab_id: 2,
+                frame_id: Some(0),
+                name_json: r#""port""#.to_owned()
+            })
+        );
+        assert_eq!(
+            connect(json!([2, null])),
+            Ok(Action::Connect {
+                tab_id: 2,
+                frame_id: None,
+                name_json: "\"\"".to_owned()
+            })
+        );
+        assert!(connect(json!([1000, null])).is_err());
+        assert!(connect(json!([2, {"name": 1}])).is_err());
+    }
+
+    #[test]
     fn messages_go_to_a_tab_that_exists_and_to_a_frame_of_it() {
         let send = |arguments: Value| {
             let Value::Array(arguments) = arguments else {
@@ -835,6 +921,8 @@ mod tests {
         );
         assert!(send(json!([7, "hi", null])).is_err());
         assert!(send(json!([2, "hi", {"frameId": -1}])).is_err());
+        assert!(send(json!([2, "hi", {"documentId": "A"}])).is_err());
+        assert!(send(json!([2, "hi", {"documentId": null}])).is_ok());
         assert!(send(json!([2, "hi", "frame"])).is_err());
         assert!(send(json!([2, "hi"])).is_err());
     }
@@ -947,5 +1035,15 @@ mod tests {
         let arguments = access(&[]).updated_event_arguments(tab, status).unwrap();
         let arguments: Value = serde_json::from_str(&arguments).unwrap();
         assert_eq!(arguments[1], json!({"status": "complete"}));
+
+        // NB: Whether the tab is pinned or audible needs no permission.
+        let pinned = Changes {
+            pinned: true,
+            audible: true,
+            ..Changes::default()
+        };
+        let arguments = access(&[]).updated_event_arguments(tab, pinned).unwrap();
+        let arguments: Value = serde_json::from_str(&arguments).unwrap();
+        assert_eq!(arguments[1], json!({"pinned": false, "audible": false}));
     }
 }

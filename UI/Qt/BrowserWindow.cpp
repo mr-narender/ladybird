@@ -9,12 +9,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/NeverDestroyed.h>
 #include <AK/Platform.h>
 #include <AK/StdLibExtras.h>
 #include <AK/TypeCasts.h>
 #include <AK/Vector.h>
 #include <LibCore/BrowserVersion.h>
 #include <LibCore/EventLoop.h>
+#include <LibURL/Parser.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/HistoryStore.h>
 #include <LibWebView/URL.h>
@@ -530,6 +532,10 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
     main_layout->addWidget(m_tabs_container, 1);
 
     m_devtools_banner = new DevToolsBanner(main_widget);
+    connect(m_devtools_banner, &DevToolsBanner::help_requested, this, [this] {
+        static AK::NeverDestroyed<URL::URL> url = URL::Parser::basic_parse("https://github.com/LadybirdBrowser/ladybird/blob/master/Documentation/DevTools.md"sv).release_value();
+        new_tab_from_url(*url, Web::HTML::ActivateTab::Yes, TabLocation::after_current_tab());
+    });
     connect(m_devtools_banner, &DevToolsBanner::launch_client_requested, this, [] {
         HubConnection::the().async_launch_devtools_client();
     });
@@ -644,6 +650,9 @@ void BrowserWindow::initialize_ladybird_menu()
         toolbar().show_downloads_popover();
     });
     set_shortcut_hint(*downloads_action, *application.open_downloads_action());
+    add_menu_action(*m_ladybird_menu, "Extensions"sv, [this] {
+        new_tab_from_url(URL::URL::about("extensions"sv), Web::HTML::ActivateTab::Yes, TabLocation::after_current_tab());
+    });
     m_ladybird_menu->addSeparator();
 
     m_ladybird_menu_zoom_row = new MenuZoomRow(*m_ladybird_menu, *application.zoom_out_action(), *application.reset_zoom_action(), *application.zoom_in_action(), toolbar().zoom_level_action());

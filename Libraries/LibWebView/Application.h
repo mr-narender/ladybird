@@ -126,6 +126,27 @@ public:
     static ExtensionRegistry& extension_registry() { return *the().m_extension_registry; }
     // Loads the extension in the directory, which must be an absolute path, and starts its background page.
     ErrorOr<NonnullRefPtr<Extension>, String> load_extension(StringView directory);
+    // Stops the extension with the ID: its popups and the tabs that show its pages close, without a prompt to unload,
+    // its ports, messages and listeners go away, and requests that wait for it go on as if it had none. A tab that is
+    // still on its way to a page of the extension stays, and the load of that page fails, as for any page of an
+    // extension that is not loaded. Its pages in frames of other pages stay, as do its content scripts in their
+    // documents, but none of them can use its API any more. Its UUID and the storage it keeps stay.
+    ErrorOr<void, String> unload_extension(StringView id);
+    // Unloads the extension with the ID and loads it again from where it loaded, as runtime.reload() asks.
+    ErrorOr<void, String> reload_extension(StringView id);
+    // The directory of the extension with the name that tests load, if this browser runs tests.
+    virtual Optional<ByteString> test_extension_directory(StringView) const { return {}; }
+    // Loads the extension in the directory as a new one, see ExtensionRegistry::load_with_new_id_for_testing().
+    ErrorOr<NonnullRefPtr<Extension>, String> load_extension_with_new_id_for_testing(StringView directory);
+
+    // Installs the extension in the packed file at the path, which the user picked, once the user accepts the prompt
+    // that this has the UI show. Nothing is copied into the profile for good or loaded before then.
+    void begin_extension_install(StringView path);
+    void answer_extension_install(u64 request_id, bool accepted);
+    // Enables, disables or removes an extension that the user installed, which loads or unloads it at once. What cannot
+    // take effect at once, as in a browser that does not own the profile, does at the next start, which the UI tells.
+    void set_installed_extension_enabled(StringView id, bool enabled);
+    void remove_installed_extension(StringView id);
 
     // Opens the popup of the toolbar button of the extension with the ID, as part of the tab of the view, and closes the
     // one that the tab had open. See ExtensionPopup.h.
@@ -203,6 +224,13 @@ public:
     virtual OwnPtr<ExtensionPopup> create_extension_popup(ViewImplementation& owner_view, String extension_id);
     // An extension was loaded.
     virtual void extensions_did_change() { }
+    // Asks the user whether to install the extension, which the UI answers with answer_extension_install(). A browser
+    // without a UI installs nothing.
+    virtual void show_extension_install_prompt(ExtensionInstallPrompt const&);
+    // Tells the user what became of an install or another change to the installed extensions, or why it failed.
+    virtual void show_extension_notice(String const& title, String const& text);
+    // Has the UI ask the user for a packed extension to install.
+    virtual void choose_extension_to_install() { }
 
     // The platform's notification support; the NotificationManager asks once, the first time a page shows one.
     virtual NonnullOwnPtr<NotificationBackend> create_notification_backend();
@@ -299,6 +327,7 @@ public:
     Web::HTML::CrossProcessId allocate_ui_process_cross_process_id();
 
     void reset_private_browsing_session();
+    bool another_private_session_is_current(BrowsingSession const&) const;
 
     virtual void notify_webdriver_window_created(String const& handle);
     void notify_webdriver_window_closed(String const& handle);
@@ -357,11 +386,15 @@ public:
     Function<void()> on_compositor_process_death;
 
     virtual Optional<ViewImplementation&> active_web_view() const { return {}; }
-    virtual Optional<ViewImplementation&> activate_tab_with_url(URL::URL const&, URL::ExcludeFragment) const { return {}; }
 
-    virtual Optional<ViewImplementation&> open_blank_new_tab(Web::HTML::ActivateTab, ViewImplementation const* = nullptr) const { return {}; }
+    // Opens a tab like the related view, or like the active one if there is none. The tab is private only if that view
+    // is and `may_be_private` lets it be.
+    enum class MayBePrivate : u8 {
+        No,
+        Yes,
+    };
+    virtual Optional<ViewImplementation&> open_blank_new_tab(Web::HTML::ActivateTab, ViewImplementation const* = nullptr, MayBePrivate = MayBePrivate::Yes) const { return {}; }
     virtual void open_url_in_new_tab(URL::URL const&, Web::HTML::ActivateTab, ViewImplementation const* source_view = nullptr) const;
-    virtual void activate_or_open_tab_with_url(URL::URL const&) const;
     virtual void open_urls_in_new_tabs(ReadonlySpan<URL::URL>) const;
     virtual void open_url_in_new_window(URL::URL const&, IsPrivate) { }
     virtual void open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor, Web::HTML::ActivateTab, ViewImplementation const* source_view = nullptr) const;
@@ -576,7 +609,9 @@ private:
     void schedule_permission_expiry();
 
     void initialize_page_options();
-    void initialize_extensions();
+    void initialize_extensions(ProfileOwnership);
+    void did_load_extension(NonnullRefPtr<Extension> const&);
+    void load_installed_extension(StringView id, String const& error_title);
 
     void update_ui_process_loader_config();
 

@@ -376,6 +376,7 @@ struct Codegen<'a, 'c, M: PortableMacroAssembler> {
     block: BlockId,
     deferred_cache_probes: ZoneVec<'a, probes::DeferredCacheProbe>,
     deferred_vm_cache_probes: ZoneVec<'a, probes::DeferredVmCacheProbe>,
+    deferred_direct_calls: ZoneVec<'a, call::DeferredDirectCall<'a>>,
     deferred_allocations: ZoneVec<'a, allocation::DeferredAllocation<'a>>,
     deferred_storage_growths: ZoneVec<'a, named_storage::DeferredStorageGrowth>,
     /// `InitializeNamed` nodes whose constant the allocation of their object
@@ -542,6 +543,7 @@ pub fn generate<'a, M: PortableMacroAssembler>(
         block: BlockId(0),
         deferred_cache_probes: ZoneVec::new_in(work),
         deferred_vm_cache_probes: ZoneVec::new_in(work),
+        deferred_direct_calls: ZoneVec::new_in(work),
         deferred_allocations: ZoneVec::new_in(work),
         deferred_storage_growths: ZoneVec::new_in(work),
         absorbed_initializations: ZoneVec::new_in(work),
@@ -2186,7 +2188,8 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             Op::CallArrayPush => self.emit_call_array_push(node_id),
             Op::CallArraySplice => self.emit_call_array_splice(node_id),
             Op::CallStoreHoleyElement => self.emit_call_store_holey_element(node_id),
-            Op::OpenArrayIteration => self.emit_open_array_iteration(node_id),
+            Op::OpenArrayIteration => self.emit_open_iteration(node_id, self.runtime.open_array_iteration),
+            Op::OpenPropertyIteration => self.emit_open_iteration(node_id, self.runtime.open_property_iteration),
             Op::LoadArrayIteratorArray => self.emit_load_array_iterator_array(node_id),
             Op::LoadArrayIteratorIndex => self.emit_load_array_iterator_index(node_id),
             Op::LoadGeneratorCompletionType => {
@@ -2769,6 +2772,14 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             BranchCondition::Object => {
                 self.branch_on_tag(when(Condition::Equal), input, value::OBJECT_TAG, scratch, target);
             }
+            BranchCondition::IdentityComparable => {
+                let comparable = if invert { self.masm.new_label() } else { target };
+                self.branch_if_identity_comparable(node, comparable);
+                if invert {
+                    self.masm.jump(target);
+                    self.masm.bind(comparable);
+                }
+            }
             BranchCondition::ElementsKind(kind) => self.emit_branch_on_elements_kind(node, kind, target, invert),
             BranchCondition::IndexInBounds => {
                 let count = self.input(node, 1);
@@ -2805,10 +2816,11 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 }
                 self.masm.bind(other);
             }
-            BranchCondition::MagicalLength | BranchCondition::Extensible => {
+            BranchCondition::MagicalLength | BranchCondition::Extensible | BranchCondition::HtmlDdaObject => {
                 let flag = match condition {
                     BranchCondition::MagicalLength => self.runtime.layout.object_flag_has_magical_length,
-                    _ => self.runtime.layout.object_flag_is_extensible,
+                    BranchCondition::Extensible => self.runtime.layout.object_flag_is_extensible,
+                    _ => self.runtime.layout.object_flag_is_htmldda,
                 };
                 self.masm
                     .load16(scratch, &Address::new(input, self.runtime.offsets.object_flags as i32));
@@ -3474,21 +3486,31 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         outputs: &[(OutputSource, u32)],
         input_outputs: &[(OutputSource, u32)],
     ) -> Result<(), CompileFailure> {
-        let control = M::RETURN_GPRS[0];
+        let leave = self.new_leave_stub(input_outputs);
+        self.branch_unless_continuing(next_pc, leave);
+        self.store_outputs(outputs)
+    }
+
+    /// Record the current node's frame state now, even when the branch to
+    /// the stub will be emitted out of line.
+    fn new_leave_stub(&mut self, input_outputs: &[(OutputSource, u32)]) -> Label {
         let label = self.masm.new_label();
-        self.masm.branch64_imm(
-            Condition::NotEqual,
-            control,
-            (CONTINUATION_BIT | u64::from(next_pc)) as i64,
-            label,
-        );
         self.leave_stubs.push(LeaveStub {
             label,
             leave_frame: self.leave_frame,
             input_outputs: self.work.alloc_slice_copy(input_outputs),
             leave_arguments: self.work.alloc_slice_copy(&self.leave_arguments),
         });
-        self.store_outputs(outputs)
+        label
+    }
+
+    fn branch_unless_continuing(&mut self, next_pc: u32, leave: Label) {
+        self.masm.branch64_imm(
+            Condition::NotEqual,
+            M::RETURN_GPRS[0],
+            (CONTINUATION_BIT | u64::from(next_pc)) as i64,
+            leave,
+        );
     }
 
     /// The node whose frame state a slow path of `node` writes when it does

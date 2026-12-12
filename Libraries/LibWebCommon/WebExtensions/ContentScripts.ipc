@@ -5,14 +5,22 @@
 #include <LibWebCommon/WebExtensions/ContentScripts.h>
 
 [ExistingCpp]
+enum Web::WebExtensions::ContentScriptWorld : u8 {
+    Isolated,
+    Main,
+}
+
+[ExistingCpp]
 struct Web::WebExtensions::ContentScriptFile {
     String url;
     String source;
+    Web::WebExtensions::ContentScriptWorld world;
 }
 
 [ExistingCpp]
 struct Web::WebExtensions::ContentScriptsOfExtension {
     String extension_uuid;
+    u64 extension_load_serial;
     String api_bootstrap_json;
     Vector<Web::WebExtensions::ContentScriptFile> style_sheets;
     Vector<Web::WebExtensions::ContentScriptFile> document_start_scripts;
@@ -35,9 +43,17 @@ enum Web::WebExtensions::ContentInjectionTime : u8 {
 }
 
 [ExistingCpp]
+enum Web::WebExtensions::ContentInjectionOutcome : u8 {
+    Done,
+    Threw,
+    DocumentWentAway,
+}
+
+[ExistingCpp]
 struct Web::WebExtensions::ContentInjection {
     Web::WebExtensions::ContentInjectionKind kind;
     String extension_uuid;
+    u64 extension_load_serial;
     String api_bootstrap_json;
     String url;
     String source;

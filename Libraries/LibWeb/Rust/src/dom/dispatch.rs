@@ -354,17 +354,7 @@ pub(crate) fn fire_an_event(main_thread: &mut MainThread<'_>, target: NodeRef, e
     let event = unsafe { (hooks(main_thread).create_event)(target, event_type, init) };
 
     // 6. Let result be the result of dispatching event at target, with legacy target override flag set if set.
-    let target = EventTargetRef::from(target);
-    let mut legacy_output_did_listeners_throw = false;
-    dispatch_event(
-        main_thread,
-        event,
-        target,
-        target,
-        || EventKind::Other,
-        &mut legacy_output_did_listeners_throw,
-    )
-    .not_canceled
+    dispatch_event_at(main_thread, event, EventTargetRef::from(target)).not_canceled
 
     // FIXME: 7. If recordingTimingAsTask is true: ...
     // 8. Return result.
@@ -393,15 +383,7 @@ pub(crate) fn fire_focus_event(
             Option::<EventTargetRef>::from(window).expect("the relevant global object of a document is a Window")
         }
     };
-    let mut legacy_output_did_listeners_throw = false;
-    dispatch_event(
-        main_thread,
-        event,
-        target,
-        target,
-        || EventKind::Other,
-        &mut legacy_output_did_listeners_throw,
-    );
+    dispatch_event_at(main_thread, event, target);
 }
 
 /// Fires the input event of a user edit of `target`, a form control, whose inputType attribute is the interned string
@@ -427,16 +409,7 @@ pub(crate) fn fire_input_event(
             data.map_or(0, ak::Utf16String::raw_identity),
         )
     };
-    let target = EventTargetRef::from(target);
-    let mut legacy_output_did_listeners_throw = false;
-    dispatch_event(
-        main_thread,
-        event,
-        target,
-        target,
-        || EventKind::Other,
-        &mut legacy_output_did_listeners_throw,
-    );
+    dispatch_event_at(main_thread, event, EventTargetRef::from(target));
 }
 
 /// Fires the trusted event `event` of user input, which is no MouseEvent, at `target`, and answers whether its canceled
@@ -448,7 +421,15 @@ pub(crate) fn fire_user_input_event(
     event: EventRef,
     target: NodeRef,
 ) -> DispatchOutcome {
-    let target = EventTargetRef::from(target);
+    dispatch_event_at(main_thread, event, EventTargetRef::from(target))
+}
+
+/// Dispatches `event` at `target`, with no target override, for a caller that has no use for whether a listener
+/// threw.
+///
+/// Can run script, allocate and change the tree.
+#[inline(always)]
+fn dispatch_event_at(main_thread: &mut MainThread<'_>, event: EventRef, target: EventTargetRef) -> DispatchOutcome {
     let mut legacy_output_did_listeners_throw = false;
     dispatch_event(
         main_thread,
@@ -1021,7 +1002,6 @@ fn target_is_disabled_form_control(main_thread: &mut MainThread<'_>, target: Eve
 /// summaries of the targets' cores, and `flags` are DISPATCH_* flags. Returns the event's target as its listeners last
 /// saw it, before dispatch may clear it, and whether the event went through its path.
 /// https://dom.spec.whatwg.org/#concept-event-dispatch
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch(
     main_thread: &mut MainThread<'_>,
     event: EventRef,
@@ -2008,16 +1988,7 @@ enum ComposedPathPosition {
 
 /// The composed path of `event`, whose targets the event keeps alive for as long as it is not dispatched anew.
 /// https://dom.spec.whatwg.org/#dom-event-composedpath
-///
-/// # Safety
-///
-/// The event must be live, and the call must be made on the main thread.
-pub(crate) unsafe fn event_composed_path(event: &EventCell) -> VecDeque<EventTargetRef> {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The event is live.
-    let event = unsafe { EventRef::from_cell(event, &main_thread) };
-
+pub(crate) fn event_composed_path(event: EventRef) -> VecDeque<EventTargetRef> {
     // 1. Let composedPath be an empty list.
     let mut composed_path = VecDeque::new();
     let mut add = |target: EventTargetRef, position: ComposedPathPosition| match position {

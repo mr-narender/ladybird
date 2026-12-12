@@ -92,10 +92,13 @@ private:
     virtual void pip_hide(u64 view_id) override;
     virtual void pip_set_video_size(u64 view_id, Gfx::IntSize video_size) override;
     virtual void pip_close(u64 view_id) override;
-    virtual void extension_actions_changed(Vector<Hub::ExtensionAction> actions) override;
+    virtual void extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions) override;
     virtual void extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, Gfx::IntSize size) override;
     virtual void extension_popup_resize(u64 view_id, Gfx::IntSize size) override;
     virtual void extension_popup_close(u64 view_id) override;
+    virtual void extension_install_prompt(Hub::ExtensionInstallPrompt prompt) override;
+    virtual void extension_notice(String title, String text) override;
+    virtual void choose_extension_to_install() override;
     virtual void notification_show(u64 id, u64 page_id, Optional<u64> replaces, Web::NotificationsAPI::NotificationData data, String attribution, Optional<Gfx::ShareableBitmap> icon) override;
     virtual void notification_close(u64 id) override;
     virtual void media_session_update(Optional<Web::MediaSession::MediaSessionState>) override;
@@ -145,7 +148,6 @@ private:
     virtual void app_did_disable_devtools() override;
     virtual void app_gpu_painting_changed(bool gpu_painting_enabled) override;
     virtual void app_open_urls_in_new_tabs(Vector<URL::URL> urls) override;
-    virtual void app_activate_or_open_tab_with_url(URL::URL url) override;
     virtual void app_open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate is_private, Web::HTML::ActivateTab activate_tab) override;
     virtual void app_display_error_dialog(String message) override;
     virtual void app_display_openssl_mismatch(String curl_openssl_version, String linked_openssl_version) override;
@@ -155,6 +157,7 @@ private:
     virtual void app_read_clipboard_item(u64 request_id) override;
     virtual void app_ask_user_for_download_path(u64 request_id, ByteString file) override;
     virtual void settings_changed(ByteString settings_json, u64 last_applied_change_id) override;
+    virtual void private_host_settings_forgotten() override;
     virtual void web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private) override;
     virtual void web_ui_message(u64 web_ui_id, String name, JsonValue data) override;
     virtual void web_ui_closed(u64 web_ui_id) override;

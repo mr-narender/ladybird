@@ -9,6 +9,7 @@
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Optional.h>
 #include <AK/OwnPtr.h>
+#include <AK/String.h>
 #include <AK/Time.h>
 #include <AK/Weakable.h>
 #include <LibWebView/Export.h>
@@ -32,6 +33,8 @@ public:
     bool is_running() const { return m_view; }
     // Whether the page loaded and ran its scripts since it last started.
     bool has_finished_loading() const { return m_load_finished_at.has_value(); }
+    // Calls the callback once the page has finished loading, at once if it has, or with why it never will.
+    void when_loaded_for_testing(Function<void(Optional<String>)>);
 
     static constexpr u32 max_restarts_after_crashes = 3;
     static constexpr u32 max_restarts_in_total = 20;
@@ -42,6 +45,8 @@ private:
     explicit ExtensionBackgroundPage(Extension&);
 
     void did_crash();
+    void did_stop_for_good(String reason);
+    void fire_installed_once();
 
     Extension& m_extension;
     OwnPtr<BackgroundPageView> m_view;
@@ -49,6 +54,11 @@ private:
     u32 m_restarts_in_total { 0 };
     // When the load of the page finished last, if it did since the page started.
     Optional<MonotonicTime> m_load_finished_at;
+    // Whether runtime.onInstalled fired in the page, which it does once for an extension that is new to the profile.
+    bool m_has_fired_installed { false };
+    Vector<Function<void(Optional<String>)>> m_on_load_for_testing;
+    // Why the page will not start again, once it will not.
+    Optional<String> m_stopped_for_good_because;
 };
 
 }

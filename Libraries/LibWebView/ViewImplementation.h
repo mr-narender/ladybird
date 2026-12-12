@@ -37,6 +37,7 @@
 #include <LibGfx/SharedImage.h>
 #include <LibGfx/SharedImageBuffer.h>
 #include <LibHTTP/Header.h>
+#include <LibIPC/BufferCopiedOnReceipt.h>
 #include <LibRequests/CacheState.h>
 #include <LibRequests/Forward.h>
 #include <LibRequests/NetworkError.h>
@@ -717,7 +718,7 @@ public:
     virtual void did_receive_screenshot(Badge<ViewImplementation>, Gfx::ShareableBitmap const&);
 
     NonnullRefPtr<Core::Promise<String>> request_internal_page_info(PageInfoType);
-    void did_receive_internal_page_info(Badge<WebContentPage>, PageInfoType, Optional<Core::AnonymousBuffer> const&);
+    void did_receive_internal_page_info(Badge<WebContentPage>, PageInfoType, Optional<IPC::BufferCopiedOnReceipt> const&);
 
     ErrorOr<LexicalPath> dump_gc_graph();
 
@@ -1181,6 +1182,9 @@ protected:
 
         // Set while an answer of the compositor is still to come for a trip through it that WebContent already finished.
         bool expects_stale_compositor_answer { false };
+
+        // Set once a key event a page dropped went on to the page the focus had moved to meanwhile.
+        bool redirected_after_focus_moved { false };
 
         // A key event stays routed through the compositor until it forwards the event or hands it back. Later input
         // waits until then.

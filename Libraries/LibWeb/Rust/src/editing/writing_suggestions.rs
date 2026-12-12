@@ -18,6 +18,7 @@ use ak::{Utf16String, Utf16StringUnits};
 use libgc_api::{Trace, Visitor};
 
 use crate::dom::editability;
+use crate::dom::element::as_element;
 use crate::dom::element_core::{
     INPUT_TYPE_STATE_EMAIL, INPUT_TYPE_STATE_SEARCH, INPUT_TYPE_STATE_TELEPHONE, INPUT_TYPE_STATE_TEXT,
     INPUT_TYPE_STATE_URL,
@@ -208,7 +209,7 @@ fn is_eligible(main_thread: &mut MainThread<'_>, caret_container: NodeRef) -> bo
 
     // AD-HOC: The spec doesn't consider autocomplete. But a page that turns autocomplete off on a field likely doesn't
     //         want text predicted in it either.
-    let element_data = element.read(main_thread).as_element().expect("the node is an element");
+    let element_data = as_element(main_thread, element);
     if attribute(element_data, "autocomplete").is_some_and(|value| equals_ignoring_case(value.units(), "off")) {
         return false;
     }
@@ -308,7 +309,7 @@ fn showing_of(suggestions: &WritingSuggestions) -> Option<(NodeRef, usize, Utf16
 }
 
 /// Whether a suggestion is showing, with the caret still where it shows.
-fn caret_is_at_showing_suggestion(main_thread: &mut MainThread<'_>, document: NodeRef) -> bool {
+pub(crate) fn caret_is_at_showing_suggestion(main_thread: &mut MainThread<'_>, document: NodeRef) -> bool {
     let Some(suggestions) = suggestions_of(&document) else {
         return false;
     };
@@ -605,9 +606,7 @@ pub unsafe extern "C" fn rust_editing_did_receive_writing_suggestion(
     text: usize,
 ) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     let suggestion = has_suggestion.then(|| Suggestion {
         replacement_start,
         replacement_length,
@@ -626,9 +625,7 @@ pub unsafe extern "C" fn rust_editing_did_receive_writing_suggestion(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_did_start_input_method_composition(document: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     dismiss(&mut main_thread, document);
     update_follows_caret(document);
 }
@@ -641,9 +638,7 @@ pub unsafe extern "C" fn rust_editing_did_start_input_method_composition(documen
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_dismiss_writing_suggestion(document: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     dismiss_suggestion(&mut main_thread, document);
 }
 
@@ -651,11 +646,6 @@ pub unsafe extern "C" fn rust_editing_dismiss_writing_suggestion(document: &Node
 pub(crate) fn dismiss_suggestion(main_thread: &mut MainThread<'_>, document: NodeRef) {
     dismiss(main_thread, document);
     update_follows_caret(document);
-}
-
-/// Whether a writing suggestion shows in `document`, with the caret still where it shows.
-pub(crate) fn can_accept(main_thread: &mut MainThread<'_>, document: NodeRef) -> bool {
-    caret_is_at_showing_suggestion(main_thread, document)
 }
 
 /// Drops the writing suggestion that shows in `document`, and gives what it would add where the caret is still where it
@@ -683,9 +673,7 @@ pub unsafe extern "C" fn rust_editing_showing_writing_suggestion(
     remainder: Option<&mut usize>,
 ) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (_, document) = unsafe { main_thread_and_node(document) };
     let Some(showing) = suggestions_of(&document).and_then(showing_of) else {
         return false;
     };
@@ -703,7 +691,6 @@ pub unsafe extern "C" fn rust_editing_showing_writing_suggestion(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_writing_suggestions_are_settled(document: &NodeCell) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    is_settled(unsafe { NodeRef::from_cell(document, &main_thread) })
+    let (_, document) = unsafe { main_thread_and_node(document) };
+    is_settled(document)
 }

@@ -34,7 +34,9 @@
 #include <LibWebView/CanonicalSessionHistoryEntry.h>
 #include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/CrashReportReview.h>
+#include <LibWebView/ExtensionActions.h>
 #include <LibWebView/ExtensionTabs.h>
+#include <LibWebView/ExtensionWebNavigation.h>
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/HistoryDebug.h>
 #include <LibWebView/PageTranslation.h>
@@ -156,6 +158,8 @@ ViewImplementation::ViewImplementation(IsPrivate is_private)
 ViewImplementation::~ViewImplementation()
 {
     ExtensionTabs::view_will_close(*this);
+    ExtensionActions::view_will_close(*this);
+    ExtensionWebNavigation::view_will_close(*this);
     stop_counting_as_owned_view();
     Application::the().view_will_be_destroyed(view_id());
     if (m_pending_screenshot_request_id.has_value())
@@ -759,9 +763,10 @@ void ViewImplementation::start_being_hidden()
 
 void ViewImplementation::set_current_tab_of_window(bool current_tab_of_window)
 {
-    if (current_tab_of_window && !m_current_tab_of_window)
-        ExtensionTabs::view_did_become_active(*this);
+    auto became_current_tab_of_window = current_tab_of_window && !m_current_tab_of_window;
     m_current_tab_of_window = current_tab_of_window;
+    if (became_current_tab_of_window)
+        ExtensionTabs::view_did_become_active(*this);
     if (current_tab_of_window) {
         m_hidden_since.clear();
         m_discard_requested = false;
@@ -1038,6 +1043,7 @@ void ViewImplementation::set_pinned(bool pinned)
         m_discard_requested = false;
         TabDiscarder::did_hide_a_tab();
     }
+    ExtensionTabs::view_did_change(*this);
 }
 
 URL::Origin ViewImplementation::permission_origin() const
@@ -1118,11 +1124,13 @@ void ViewImplementation::load(Web::HTML::PreparedNavigationDescriptor navigation
 
 Optional<ViewImplementation&> ViewImplementation::open_blank_new_tab_for_extension(Web::HTML::ActivateTab activate_tab)
 {
-    // NB: A background page is in no window, so the tabs it opens go to the active one.
+    // NB: A background page is in no window, so the tabs it opens go to the active one, unless that is private, as an
+    //     extension never opens a private tab.
+    // FIXME: Let extensions run in private sessions once the user can allow them to.
     auto const* related_view = is_extension_background_page() ? nullptr : this;
-    if (auto view = Application::the().open_blank_new_tab(activate_tab, related_view); view.has_value())
+    if (auto view = Application::the().open_blank_new_tab(activate_tab, related_view, Application::MayBePrivate::No); view.has_value())
         return view;
-    if (auto* view = create_view_for_new_tab_or_window(is_private()))
+    if (auto* view = create_view_for_new_tab_or_window(IsPrivate::No))
         return *view;
     return {};
 }
@@ -1460,8 +1468,7 @@ void ViewImplementation::zoom_in()
     m_zoom_level = round_to<int>((m_zoom_level + ZOOM_STEP) * 100) / 100.0;
     update_zoom();
 
-    if (m_is_private == IsPrivate::No)
-        Application::settings().set_zoom_for_host(current_host_for_settings(), m_zoom_level);
+    Application::settings().set_zoom_for_host(current_host_for_settings(), m_zoom_level, m_is_private);
 }
 
 void ViewImplementation::zoom_out()
@@ -1471,8 +1478,7 @@ void ViewImplementation::zoom_out()
     m_zoom_level = round_to<int>((m_zoom_level - ZOOM_STEP) * 100) / 100.0;
     update_zoom();
 
-    if (m_is_private == IsPrivate::No)
-        Application::settings().set_zoom_for_host(current_host_for_settings(), m_zoom_level);
+    Application::settings().set_zoom_for_host(current_host_for_settings(), m_zoom_level, m_is_private);
 }
 
 void ViewImplementation::set_zoom(double zoom_level)
@@ -1486,8 +1492,7 @@ void ViewImplementation::reset_zoom()
     set_zoom(1.0);
     page().async_reset_zoom();
 
-    if (m_is_private == IsPrivate::No)
-        Application::settings().set_zoom_for_host(current_host_for_settings(), m_zoom_level);
+    Application::settings().set_zoom_for_host(current_host_for_settings(), m_zoom_level, m_is_private);
 }
 
 void ViewImplementation::set_display_metadata(Optional<u64> display_id, double maximum_frames_per_second, Optional<float> high_dynamic_range_headroom)
@@ -1981,6 +1986,20 @@ void ViewImplementation::did_finish_handling_input_event(Badge<WebContentPage>, 
         return;
     }
 
+    // The focus can move to a navigable in another process while a key event is on its way to the page that had it,
+    // which then drops the event. The page the focus moved to takes the event instead.
+    if (pending_input.event.has<Web::KeyEvent>() && event_result == Web::EventResult::Dropped && !pending_input.redirected_after_focus_moved) {
+        if (auto& host = focused_navigable_host(); &host != pending_input.endpoint.ptr()) {
+            pending_input.redirected_after_focus_moved = true;
+            pending_input.endpoint = host;
+            pending_input.sent = false;
+            pending_input.expects_stale_compositor_answer = pending_input.routed_through_compositor;
+            pending_input.routed_through_compositor = false;
+            send_queued_input_events();
+            return;
+        }
+    }
+
     auto pending = m_pending_input_events.take(*index);
     auto event = move(pending.event);
     send_queued_input_events();
@@ -2294,8 +2313,8 @@ static void send_offers_to_trust_certificates(WebContentPage const& page)
 // embedding an out-of-process iframe doesn't have.
 static void send_force_dark(WebContentPage const& page)
 {
-    auto const& settings = Application::settings().content_settings();
-    page.async_set_force_dark_settings(settings.enable_force_dark, settings.force_dark_per_host);
+    auto const& settings = Application::settings();
+    page.async_set_force_dark_settings(settings.content_settings().enable_force_dark, settings.force_dark_per_host(page.client().is_private()));
 }
 
 void ViewImplementation::send_preferences_to_page(WebContentPage& page)
@@ -3983,6 +4002,7 @@ void ViewImplementation::update_audibility()
     if (!audible && is_playing_audio())
         m_stopped_playing_audio_time = now;
     m_tab_indicators.set_active(TabIndicator::PlayingAudio, audible, now);
+    ExtensionTabs::view_did_change(*this);
 }
 
 void ViewImplementation::update_microphone_capture()
@@ -4157,7 +4177,7 @@ void ViewImplementation::update_zoom()
 
 void ViewImplementation::apply_zoom_for_current_host()
 {
-    auto zoom_level = Application::settings().zoom_for_host(current_host_for_settings());
+    auto zoom_level = Application::settings().zoom_for_host(current_host_for_settings(), m_is_private);
     if (zoom_level == m_zoom_level)
         return;
 
@@ -4685,8 +4705,12 @@ void ViewImplementation::prepare_page_for_tab(WebContentPage& page)
     page.async_set_window_handle(m_window_handle);
     if (m_is_extension_background_page)
         page.async_set_top_level_traversable_is_closable_by_script(false);
-    if (m_is_extension_popup)
-        page.async_set_is_extension_popup(true);
+    if (m_is_extension_background_page)
+        page.async_set_extension_view(Web::WebExtensions::ExtensionViewType::BackgroundPage, {});
+    else if (m_is_extension_popup)
+        page.async_set_extension_view(Web::WebExtensions::ExtensionViewType::Popup, {});
+    else if (ExtensionTabs::is_tab(*this))
+        page.async_set_extension_view(Web::WebExtensions::ExtensionViewType::Tab, view_id());
     Application::the().update_compositor_context_scales_frames_to_fit(page.compositor_context_id(), m_scales_frames_to_fit);
     page.async_set_viewport(viewport_size(), m_device_pixel_ratio, m_is_fullscreen);
     Application::the().update_compositor_viewport(page.compositor_context_id(), viewport_size().to_type<int>(), m_device_pixel_ratio);
@@ -5674,18 +5698,18 @@ Optional<String> ViewImplementation::crash_report_website() const
 
 bool ViewImplementation::force_dark_enabled() const
 {
-    return Application::settings().force_dark_for_host(current_host_for_settings());
+    return Application::settings().force_dark_for_host(current_host_for_settings(), m_is_private);
 }
 
 bool ViewImplementation::can_set_force_dark() const
 {
-    return m_is_private == IsPrivate::No && !current_host_for_settings().is_empty();
+    return !current_host_for_settings().is_empty();
 }
 
 void ViewImplementation::set_force_dark_enabled(bool enabled)
 {
     if (can_set_force_dark())
-        Application::settings().set_force_dark_for_host(current_host_for_settings(), enabled);
+        Application::settings().set_force_dark_for_host(current_host_for_settings(), enabled, m_is_private);
 }
 
 String ViewImplementation::current_host_for_settings() const
@@ -5716,7 +5740,7 @@ void ViewImplementation::content_settings_changed()
 // tab's own: what applies to the host of the tab's top-level document.
 void ViewImplementation::send_force_dark_to_embedded_page(WebContentPage& page) const
 {
-    page.async_set_force_dark_for_local_roots(Application::settings().force_dark_for_host(current_host_for_settings()));
+    page.async_set_force_dark_for_local_roots(Application::settings().force_dark_for_host(current_host_for_settings(), m_is_private));
 }
 
 void ViewImplementation::send_force_dark_to_embedded_pages() const
@@ -6184,11 +6208,18 @@ NonnullRefPtr<Core::Promise<String>> ViewImplementation::request_internal_page_i
     return promise;
 }
 
-void ViewImplementation::did_receive_internal_page_info(Badge<WebContentPage>, PageInfoType, Optional<Core::AnonymousBuffer> const& info)
+void ViewImplementation::did_receive_internal_page_info(Badge<WebContentPage>, PageInfoType, Optional<IPC::BufferCopiedOnReceipt> const& info)
 {
     // A renderer answers a page info request; any other page info it sends is misbehavior.
     if (!m_pending_info_request) {
         page().client().did_misbehave("did_get_internal_page_info"sv, "no page info was requested"sv);
+        return;
+    }
+
+    if (info.has_value() && !info->is_valid()) {
+        // The renderer sent no buffer, or one that this process could not copy.
+        m_pending_info_request->reject(Error::from_string_literal("Unable to copy the page info"));
+        m_pending_info_request = nullptr;
         return;
     }
 

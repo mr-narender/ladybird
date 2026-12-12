@@ -17,15 +17,11 @@
 #include <LibWeb/DOM/Utils.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
-#include <LibWeb/HTML/HTMLInsertion.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
 #include <LibWeb/HTML/HTMLTemplateElement.h>
-#include <LibWeb/HTML/Parser/HTMLParser.h>
-#include <LibWeb/HTML/XMLSerializer.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/TrustedTypes/RequireTrustedTypesForDirective.h>
-#include <LibWeb/TrustedTypes/TrustedTypePolicy.h>
 
 namespace Web::DOM {
 
@@ -134,43 +130,6 @@ GC::Ptr<Element> ShadowRoot::retargeted_picture_in_picture_element() const
 
     // 4. Return null.
     return nullptr;
-}
-
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-shadowroot-innerhtml
-WebIDL::ExceptionOr<Utf16String> ShadowRoot::inner_html() const
-{
-    return TRY(serialize_fragment(HTML::RequireWellFormed::Yes));
-}
-
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-shadowroot-innerhtml
-WebIDL::ExceptionOr<void> ShadowRoot::set_inner_html(Utf16View html, GC::Ptr<TrustedTypes::TrustedHTMLParserOptions> trusted_options)
-{
-    // 2. Let context be this's host.
-    auto context = this->host();
-    VERIFY(context);
-
-    // 3. Let fragment be the result of invoking the fragment parsing algorithm steps with context and compliantString.
-    // Keep the shadow root as the fragment parsing target so custom element
-    // creation uses this shadow tree's registry. The host is still used as
-    // the parser context by the fragment parsing algorithm.
-    auto fragment = TRY(Element::parse_fragment(Variant<GC::Ref<Element>, GC::Ref<DocumentFragment>> { *this }, html, HTML::ParserScriptingMode::Inert, HTML::FragmentFastPath::Allow, trusted_options));
-
-    // 4. Replace all with fragment within this.
-    this->replace_all(fragment);
-
-    return {};
-}
-
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-gethtml
-WebIDL::ExceptionOr<Utf16String> ShadowRoot::get_html(HTMLSerializationOptions const& options) const
-{
-    // ShadowRoot's getHTML(options) method steps are to return the result
-    // of HTML fragment serialization algorithm with this,
-    // options["serializableShadowRoots"], and options["shadowRoots"].
-    return HTML::HTMLParser::serialize_html_fragment(
-        *this,
-        options.serializable_shadow_roots ? HTML::HTMLParser::SerializableShadowRoots::Yes : HTML::HTMLParser::SerializableShadowRoots::No,
-        options.shadow_roots);
 }
 
 GC::Ptr<Element> ShadowRoot::active_element()
@@ -327,24 +286,19 @@ GC::Ptr<HTML::CustomElementRegistry> ShadowRoot::custom_element_registry() const
     return m_custom_element_registry;
 }
 
+HTML::CustomElementRegistry* RustFFI::web_dom_shadow_root_custom_element_registry(Node* shadow_root)
+{
+    return as<ShadowRoot>(*shadow_root).custom_element_registry().ptr();
+}
+
+void RustFFI::web_dom_shadow_root_set_custom_element_registry(Node* shadow_root, HTML::CustomElementRegistry* registry)
+{
+    as<ShadowRoot>(*shadow_root).set_custom_element_registry(registry);
+}
+
 }
 
 namespace Web::Bindings {
-
-WebIDL::ExceptionOr<TrustedTypes::TrustedHTMLOrString> inner_html(DOM::ShadowRoot& shadow_root)
-{
-    return TRY(shadow_root.inner_html());
-}
-
-WebIDL::ExceptionOr<void> set_inner_html(DOM::ShadowRoot& shadow_root, TrustedTypes::TrustedHTMLOrString const& value)
-{
-    // 1. Let (compliantString, compliantOptions) be the result of invoking the get trusted type compliant input
-    //    algorithm with this's relevant global object, the given value, a new SetHTMLUnsafeOptions dictionary,
-    //    "ShadowRoot innerHTML", this's node document's type, and false.
-    auto const [compliant_string, trusted_options] = TRY(HTML::get_trusted_type_compliant_input_for_legacy_sink(shadow_root, value, TrustedTypes::InjectionSink::ShadowRoot_innerHTML));
-
-    return shadow_root.set_inner_html(compliant_string, trusted_options);
-}
 
 GC::Ref<CSS::StyleSheetList> style_sheets(DOM::ShadowRoot& shadow_root)
 {

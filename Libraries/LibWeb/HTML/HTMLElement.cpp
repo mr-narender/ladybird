@@ -57,7 +57,7 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
-#include <LibWeb/Layout/Box.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/PaintFacts.h>
@@ -192,9 +192,7 @@ bool HTMLElement::is_focusable() const
         // not inert.
         // NB: Area elements are never rendered themselves, so the rendering and inertness requirements apply to an
         //     associated image element instead.
-        return HTMLImageElement::first_associated_with_area(*this, [](HTMLImageElement& image_element) {
-            return image_element.meets_focusable_area_rendering_requirements() && !image_element.is_inert();
-        }) != nullptr;
+        return DOM::RustFFI::rust_html_area_has_rendered_associated_image(this);
     }
 
     // https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute:the-a-element
@@ -934,7 +932,7 @@ WebIDL::ExceptionOr<GC::Ref<ElementInternals>> HTMLElement::attach_internals()
 
     // 2. Let definition be the result of looking up a custom element definition given this's custom element registry,
     //    this's namespace, this's local name, and null.
-    auto definition = look_up_a_custom_element_definition(custom_element_registry(), namespace_uri(), local_name(), {});
+    auto definition = look_up_a_custom_element_definition(*this, {});
 
     // 3. If definition is null, then throw an "NotSupportedError" DOMException.
     if (!definition)

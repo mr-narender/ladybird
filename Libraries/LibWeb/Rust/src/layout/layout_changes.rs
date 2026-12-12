@@ -517,8 +517,7 @@ pub(crate) fn queue(host: &DocumentHost, change: LayoutChange) {
     host.queue_change(ArenaChange::Layout(change));
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_needs_layout_update(host: &DocumentHost, node: NodeSlotId) {
+pub(crate) fn render_state_set_needs_layout_update(host: &DocumentHost, node: NodeSlotId) {
     queue(host, LayoutChange::SetNeedsLayoutUpdate { node });
 }
 
@@ -584,6 +583,21 @@ pub extern "C" fn render_state_verify_reused_layouts(host: &DocumentHost) {
 #[unsafe(no_mangle)]
 pub extern "C" fn render_state_record_partial_relayout_escape(host: &DocumentHost) {
     queue(host, LayoutChange::RecordPartialRelayoutEscape);
+}
+
+/// Marks the boxes laid out with position options for relayout where the host scrolled a box since the last layout
+/// update. A scroll leaves layout up to date until then, or until a geometry read, as hit testing and painting clamp
+/// scroll offsets after the layout they read.
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_relayout_position_options_after_scroll(host: &DocumentHost) {
+    if !host.take_scrolled_since_layout_update()
+        || host
+            .known_arena_facts()
+            .is_some_and(|facts| !facts.may_have_position_options)
+    {
+        return;
+    }
+    queue(host, LayoutChange::RelayoutBoxesWithPositionOptions);
 }
 
 #[unsafe(no_mangle)]
@@ -658,6 +672,7 @@ pub extern "C" fn render_state_set_element_scroll_offset(host: &DocumentHost, el
         return;
     };
     let offset = offset.into();
+    host.note_scrolled_since_layout_update();
     queue(host, LayoutChange::SetElementScrollOffset { element, offset });
 }
 
@@ -687,6 +702,7 @@ pub extern "C" fn render_state_set_pseudo_element_scroll_offset(
         generated_for,
         offset: offset.into(),
     };
+    host.note_scrolled_since_layout_update();
     queue(host, change);
 }
 
@@ -775,12 +791,8 @@ pub extern "C" fn render_state_set_node_flag(host: &DocumentHost, node: NodeSlot
     queue(host, LayoutChange::SetNodeFlag { node, flag, value });
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_owned_image_natural_size(
-    host: &DocumentHost,
-    node: NodeSlotId,
-    natural_size: FfiNaturalSize,
-) {
+/// The image box `node` shows an image of generated content of the natural size `natural_size`.
+pub(crate) fn set_owned_image_natural_size(host: &DocumentHost, node: NodeSlotId, natural_size: FfiNaturalSize) {
     let change = LayoutChange::SetOwnedImageNaturalSize {
         node,
         natural_size: natural_size.into(),

@@ -63,7 +63,8 @@
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/InvalidateDisplayList.h>
-#include <LibWeb/Layout/Box.h>
+#include <LibWeb/Layout/Node.h>
+#include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/PointerLock/PointerLock.h>
@@ -365,6 +366,16 @@ void PageClient::request_focusing_steps_for_remote_navigable(Web::HTML::RemoteNa
     client().async_did_request_focusing_steps_for_navigable(m_id, navigable.id(), focus_trigger);
 }
 
+void PageClient::request_sequential_focus_navigation_in_remote_navigable(Web::HTML::RemoteNavigable& navigable, bool forward)
+{
+    client().async_did_request_sequential_focus_navigation_into_navigable(m_id, navigable.id(), forward);
+}
+
+void PageClient::request_sequential_focus_navigation_in_remote_parent(Web::HTML::LocalNavigable& navigable, bool forward)
+{
+    client().async_did_request_sequential_focus_navigation_out_of_navigable(m_id, navigable.id(), forward);
+}
+
 void PageClient::request_window_focus_of_remote_navigable(Web::HTML::RemoteNavigable& navigable)
 {
     client().async_did_request_window_focus_of_navigable(m_id, navigable.id());
@@ -509,6 +520,11 @@ void PageClient::page_did_set_opener_browsing_context(Web::HTML::CrossProcessId 
     client().async_did_set_opener_browsing_context(m_id, navigable_id, opener_navigable_id);
 }
 
+void PageClient::page_did_dispatch_dom_content_loaded(Web::HTML::CrossProcessId navigable_id, Web::DOM::Document const& document)
+{
+    client().async_did_dispatch_dom_content_loaded(m_id, navigable_id, document.id());
+}
+
 void PageClient::page_did_completely_finish_loading(Web::HTML::CrossProcessId navigable_id, Web::DOM::Document const& document)
 {
     client().async_did_completely_finish_loading(m_id, navigable_id, document.id());
@@ -610,17 +626,23 @@ void PageClient::compositor_process_lost()
     request_rendering_opportunity_if_needed();
 }
 
-void PageClient::compositor_process_reconnected()
+void PageClient::compositor_process_reconnected(bool replaced_another_connection)
 {
     // Drop canvas commands recorded for the previous Compositor process: the
     // new process allocates canvas ids from scratch, so flushing stale
-    // segments could target the wrong canvas.
-    if (auto* compositor_host = m_owner.compositor_host())
-        compositor_host->discard_canvas_2d_stream();
+    // segments could target the wrong canvas. Without a previous process, every
+    // canvas with backing storage has it in this one.
+    if (replaced_another_connection) {
+        if (auto* compositor_host = m_owner.compositor_host())
+            compositor_host->discard_canvas_2d_stream();
+    }
 
     for (auto const& navigable : page().local_roots())
         navigable->repaint_after_compositor_process_reconnect();
-    page().notify_all_canvas_elements_of_lost_backing_storage();
+    if (replaced_another_connection)
+        page().notify_all_canvas_elements_of_lost_backing_storage();
+    else
+        page().restore_lost_webgl_contexts();
     page().prepare_canvas_contexts_for_compositing();
     page().restore_all_media_element_video_sinks();
     m_compositor_rendering_opportunity_outstanding = false;
@@ -1004,9 +1026,9 @@ void PageClient::will_begin_rendering_update()
     m_granted_rendering_opportunity_cadence.clear();
 }
 
-// The popup of an extension is as big as its content, which the browser keeps within its limits.
-// FIXME: The content is laid out in the popup's viewport, and fills it at least, so the popup can only grow. Lay it out
-//        at the largest size of a popup to find what it needs.
+// The popup of an extension is as big as its content, which the browser keeps within its limits: as wide as the
+// content's max-content width, and as tall as the content is at the width the popup has. A popup that takes a new width
+// thus lays out again, and then asks for the height at that width.
 void PageClient::report_preferred_size_if_changed()
 {
     if (!page().is_extension_popup() || !page().has_local_traversable())
@@ -1015,18 +1037,16 @@ void PageClient::report_preferred_size_if_changed()
     if (!document)
         return;
 
-    Web::Layout::ForcedReadScope read { *document };
     document->update_layout(Web::DOM::UpdateLayoutReason::ExtensionPopupPreferredSize);
-    auto const* layout_node = document->layout_node(read);
-    if (!layout_node || !Web::Painting::has_committed_box(*layout_node))
+    auto const* arena = document->layout_node_arena_if_created();
+    auto size_of_content = arena ? arena->size_of_content() : Optional<Web::CSSPixelSize> {};
+    if (!size_of_content.has_value())
         return;
-    auto scrolling_area = Web::Painting::scrollable_overflow_rect(*layout_node);
-    if (!scrolling_area.has_value())
-        return;
+
     // NB: The browser keeps a popup within 800x600 CSS pixels, so nothing larger is worth asking for. Clamping first also
-    //     keeps rounding up from overflowing on a huge scrolling area.
+    //     keeps rounding up from overflowing on a huge size.
     auto clamped = [](Web::CSSPixels length, int maximum) { return ceil(clamp(length, Web::CSSPixels(0), Web::CSSPixels(maximum))).to_int(); };
-    Gfx::IntSize size { clamped(scrolling_area->width(), 800), clamped(scrolling_area->height(), 600) };
+    Gfx::IntSize size { clamped(size_of_content->width(), 800), clamped(size_of_content->height(), 600) };
     if (m_last_reported_preferred_size == size)
         return;
     m_last_reported_preferred_size = size;
@@ -1554,6 +1574,13 @@ void PageClient::page_did_request_extension_popup_state_change_for_testing(Strin
     auto request_id = ++m_next_extension_popup_request_id_for_testing;
     m_pending_extension_popup_answers_for_testing.set(request_id, on_answer);
     client().async_did_request_extension_popup_state_change_for_testing(m_id, request_id, state);
+}
+
+void PageClient::page_did_request_extension_change_for_testing(String const& action, String const& argument, GC::Ref<GC::Function<void(String)>> on_answer)
+{
+    auto request_id = ++m_next_extension_popup_request_id_for_testing;
+    m_pending_extension_popup_answers_for_testing.set(request_id, on_answer);
+    client().async_did_request_extension_change_for_testing(m_id, request_id, action, argument);
 }
 
 void PageClient::did_answer_extension_popup_request_for_testing(u64 request_id, String const& answer)
@@ -2425,9 +2452,9 @@ void PageClient::request_file(Web::FileRequest file_request)
     client().request_file(m_id, move(file_request));
 }
 
-void PageClient::request_extension_resource(URL::URL const& url, Optional<Web::HTML::CrossProcessId> client_document_id, ExtensionResourceCallback on_complete)
+void PageClient::request_extension_resource(URL::URL const& url, Optional<Web::HTML::CrossProcessId> client_document_id, Optional<URL::URL> const& url_that_redirected, ExtensionResourceCallback on_complete)
 {
-    client().request_extension_resource(m_id, url, client_document_id, move(on_complete));
+    client().request_extension_resource(m_id, url, client_document_id, url_that_redirected, move(on_complete));
 }
 
 void PageClient::page_did_send_extension_api_request(Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 request_id, String namespace_name, String function_name, String arguments_json)

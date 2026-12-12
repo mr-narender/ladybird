@@ -64,13 +64,13 @@ partial interface Element {
     [CEReactions, ImplementedIn=Rust] undefined setHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
     [CEReactions, ImplementedIn=Rust] undefined appendHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
     [CEReactions, ImplementedIn=Rust] undefined prependHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
-    DOMString getHTML(optional GetHTMLOptions options = {});
+    [ImplementedIn=Rust] DOMString getHTML(optional GetHTMLOptions options = {});
 
     // FIXME: Only the DOMString variant should have the LegacyNullToEmptyString attribute.
-    [CEReactions, LegacyNullToEmptyString, ImplementedInBindings] attribute (TrustedHTML or DOMString) innerHTML;
+    [CEReactions, LegacyNullToEmptyString, ImplementedIn=Rust] attribute (TrustedHTML or DOMString) innerHTML;
     // FIXME: Only the DOMString variant should have the LegacyNullToEmptyString attribute.
-    [CEReactions, LegacyNullToEmptyString, ImplementedInBindings] attribute (TrustedHTML or DOMString) outerHTML;
-    [CEReactions, ImplementedInBindings] undefined insertAdjacentHTML(DOMString position, (TrustedHTML or DOMString) string);
+    [CEReactions, LegacyNullToEmptyString, ImplementedIn=Rust] attribute (TrustedHTML or DOMString) outerHTML;
+    [CEReactions, ImplementedIn=Rust] undefined insertAdjacentHTML(DOMString position, (TrustedHTML or DOMString) string);
 };
 
 dictionary GetHTMLOptions {

@@ -18,6 +18,7 @@
 #include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/CrashReportStore.h>
 #include <LibWebView/DefaultBrowser.h>
+#include <LibWebView/ExtensionActions.h>
 #include <LibWebView/ExtensionPopup.h>
 #include <LibWebView/GamepadManager.h>
 #include <LibWebView/PageTranslation.h>
@@ -44,6 +45,9 @@ ConnectionFromUI::ConnectionFromUI(NonnullOwnPtr<IPC::Transport> transport)
     Application::settings().on_persist = [this](JsonValue const& settings) {
         async_settings_changed(settings.serialized().to_byte_string(), m_last_applied_settings_change_id);
     };
+    Application::settings().on_private_host_settings_forgotten = [this] {
+        async_private_host_settings_forgotten();
+    };
     WebView::ApplicationWebUI::set_callbacks({
         .on_open = [this](u64 id, String const& host, WebView::IsPrivate is_private) { async_web_ui_opened(id, host, is_private); },
         .on_message = [this](u64 id, String name, JsonValue data) { async_web_ui_message(id, move(name), move(data)); },
@@ -60,6 +64,7 @@ ConnectionFromUI::~ConnectionFromUI()
 {
     WebView::ApplicationWebUI::set_callbacks({});
     Application::settings().on_persist = nullptr;
+    Application::settings().on_private_host_settings_forgotten = nullptr;
     auto& browser_process = Application::the().browser_process();
     browser_process.on_new_tab = nullptr;
     browser_process.on_new_window = nullptr;
@@ -269,6 +274,11 @@ void ConnectionFromUI::cancel_unresumable_downloads()
     Application::the().file_downloader().cancel_unresumable_downloads();
 }
 
+void ConnectionFromUI::set_extension_pinned(String extension_id, bool pinned)
+{
+    Application::the().set_extension_pinned(extension_id, pinned);
+}
+
 void ConnectionFromUI::extension_action_clicked(u64 owner_view_id, String extension_id)
 {
     // NB: The UI shows the toolbar buttons of extensions in the windows of tabs.
@@ -277,8 +287,8 @@ void ConnectionFromUI::extension_action_clicked(u64 owner_view_id, String extens
         dbgln("Hub: The popup of an extension can only open for a tab, which the view {} is not", owner_view_id);
         return;
     }
-    if (auto result = Application::the().open_extension_popup(*view, extension_id); result.is_error())
-        dbgln("Hub: Unable to open the popup of the extension {}: {}", extension_id, result.error());
+    if (auto result = WebView::ExtensionActions::click(*view, extension_id); result.is_error())
+        dbgln("Hub: Unable to run the toolbar button of the extension {}: {}", extension_id, result.error());
 }
 
 // The popup takes input once the user sees it, so that no input meant for what was there before lands on it as it
@@ -293,6 +303,18 @@ void ConnectionFromUI::extension_popup_dismissed(u64 view_id)
 {
     if (auto* popup = Application::the().extension_popup_with_view(view_id))
         Application::the().close_extension_popup(popup->owner_view_id());
+}
+
+// NB: The path is one that the user picked in the UI's file dialog. The Hub copies the package into the profile and
+//     judges that copy, so nothing is installed that the user did not see the prompt of.
+void ConnectionFromUI::install_extension_from_file(ByteString path)
+{
+    Application::the().begin_extension_install(path);
+}
+
+void ConnectionFromUI::answer_extension_install(u64 request_id, bool accepted)
+{
+    Application::the().answer_extension_install(request_id, accepted);
 }
 
 void ConnectionFromUI::pip_did_resize(u64 view_id, Gfx::IntSize size)
@@ -1012,6 +1034,14 @@ Messages::HubServer::ViewPageDescriptionResponse ConnectionFromUI::view_page_des
         return { URL::URL {}, String {}, Gfx::IntSize {}, 1.0, 1.0 };
     auto page = WebView::WebCompatReport::describe_page(*view);
     return { move(page.url), move(page.user_agent), page.viewport_size, page.device_pixel_ratio, page.zoom_level };
+}
+
+void ConnectionFromUI::set_private_force_dark_for_host(String host, Optional<bool> enabled)
+{
+    if (enabled.has_value())
+        Application::settings().set_force_dark_for_host(host, *enabled, WebView::IsPrivate::Yes);
+    else
+        Application::settings().reset_private_force_dark_for_host(host);
 }
 
 void ConnectionFromUI::update_settings(u64 change_id, ByteString changes_json)

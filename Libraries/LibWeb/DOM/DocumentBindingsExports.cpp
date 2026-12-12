@@ -21,7 +21,6 @@
 #include <LibWeb/SVG/SVGSVGElement.h>
 #include <LibWeb/SVG/SVGScriptElement.h>
 #include <LibWeb/Selection/Selection.h>
-#include <LibWeb/TrustedTypes/TrustedHTML.h>
 #include <LibWeb/WebIDL/Promise.h>
 
 // NB: The engine functions that the Rust bindings of the members of Document that read or change the state of the
@@ -90,12 +89,7 @@ u8 web_dom_document_ready_state(Document*);
 Element* web_dom_document_element(Document*, DocumentElement);
 void* web_dom_document_object(Document*, DocumentObject);
 HTML::WindowProxy* web_dom_document_default_view(Document*);
-bool web_dom_document_create_element(RustFFI::HookException*, Document*, bool is_namespaced, bool has_namespace, FlatPtr namespace_, FlatPtr name, bool options_is_string, bool has_is, FlatPtr is, bool has_registry, HTML::CustomElementRegistry* registry, Element** result);
-bool web_dom_document_import_node(RustFFI::HookException*, Document*, Node*, bool self_only, HTML::CustomElementRegistry* registry, Node** result);
-bool web_dom_document_open(RustFFI::HookException*, Document*);
 bool web_dom_document_open_window(RustFFI::HookException*, Document*, FlatPtr url, FlatPtr name, FlatPtr features, HTML::WindowProxy** result);
-bool web_dom_document_close(RustFFI::HookException*, Document*);
-bool web_dom_document_write(RustFFI::HookException*, Document*, bool is_writeln, TrustedTypes::TrustedHTML* const* trusted_html, FlatPtr const* strings, size_t count);
 void web_dom_document_run(Document*, DocumentSteps);
 void web_dom_document_exit_fullscreen(Document*, WebIDL::Promise*);
 void web_dom_document_exit_picture_in_picture(Document*, WebIDL::Promise*);
@@ -211,53 +205,6 @@ HTML::WindowProxy* web_dom_document_default_view(Document* document)
     return document->default_view().ptr();
 }
 
-bool web_dom_document_create_element(RustFFI::HookException* exception, Document* document, bool is_namespaced, bool has_namespace, FlatPtr namespace_, FlatPtr name, bool options_is_string, bool has_is, FlatPtr is, bool has_registry, HTML::CustomElementRegistry* registry, Element** result)
-{
-    *result = nullptr;
-    Document::ElementCreationOptions options;
-    if (options_is_string) {
-        options.is = Utf16FlyString { Utf16String::from_raw(is) };
-    } else {
-        if (has_is)
-            options.is = Utf16FlyString { Utf16String::from_raw(is) };
-        if (has_registry)
-            options.custom_element_registry = GC::Ptr<HTML::CustomElementRegistry> { registry };
-    }
-
-    auto element = [&] {
-        if (!is_namespaced)
-            return document->create_element(Utf16FlyString { Utf16String::from_raw(name) }, options);
-        Optional<Utf16String> element_namespace;
-        if (has_namespace)
-            element_namespace = Utf16String::from_raw(namespace_);
-        return document->create_element_ns(element_namespace, Utf16String::from_raw(name), options);
-    }();
-    if (!completed_normally(*exception, element))
-        return false;
-    *result = element.release_value().ptr();
-    return true;
-}
-
-bool web_dom_document_import_node(RustFFI::HookException* exception, Document* document, Node* node, bool self_only, HTML::CustomElementRegistry* registry, Node** result)
-{
-    *result = nullptr;
-    Document::ImportNodeOptions options;
-    options.self_only = self_only;
-    if (registry)
-        options.custom_element_registry = registry;
-    auto imported_node = document->import_node(*node, options);
-    if (!completed_normally(*exception, imported_node))
-        return false;
-    *result = imported_node.release_value().ptr();
-    return true;
-}
-
-bool web_dom_document_open(RustFFI::HookException* exception, Document* document)
-{
-    auto result = document->open();
-    return completed_normally(*exception, result);
-}
-
 bool web_dom_document_open_window(RustFFI::HookException* exception, Document* document, FlatPtr url, FlatPtr name, FlatPtr features, HTML::WindowProxy** result)
 {
     *result = nullptr;
@@ -266,24 +213,6 @@ bool web_dom_document_open_window(RustFFI::HookException* exception, Document* d
         return false;
     *result = window_proxy.release_value().ptr();
     return true;
-}
-
-bool web_dom_document_close(RustFFI::HookException* exception, Document* document)
-{
-    auto result = document->close();
-    return completed_normally(*exception, result);
-}
-
-bool web_dom_document_write(RustFFI::HookException* exception, Document* document, bool is_writeln, TrustedTypes::TrustedHTML* const* trusted_html, FlatPtr const* strings, size_t count)
-{
-    // NB: The TrustedHTML objects are arguments of the running function, which keeps them alive.
-    ReadonlySpan<TrustedTypes::TrustedHTML*> trusted_html_span { trusted_html, count };
-    Vector<Utf16String> text;
-    text.ensure_capacity(count);
-    for (size_t i = 0; i < count; ++i)
-        text.unchecked_append(trusted_html[i] ? Utf16String {} : Utf16String::from_raw(strings[i]));
-    auto result = is_writeln ? Bindings::writeln(*document, trusted_html_span, text) : Bindings::write(*document, trusted_html_span, text);
-    return completed_normally(*exception, result);
 }
 
 void web_dom_document_run(Document* document, DocumentSteps steps)

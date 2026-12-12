@@ -298,8 +298,7 @@ fn replace_range_of_relevant_value(
 /// Sets the data of `text_node`, a Text node, to `data`, as its data setter does.
 pub(crate) fn set_text_node_data(main_thread: &mut MainThread<'_>, text_node: NodeRef, data: &ak::Utf16String) {
     let length = text_node.read(main_thread).data().units().len();
-    // SAFETY: The string lives for the call.
-    let data_string = unsafe { crate::dom::strings::BorrowedString::from_raw(data.raw_identity()) };
+    let data_string = crate::dom::strings::BorrowedString::of(data);
     // NB: Since the offset is 0, it can never be above data's length, so this can never throw.
     let replaced = character_data::replace_data(main_thread, text_node, 0, length, data.as_units(), Some(data_string));
     debug_assert!(replaced);
@@ -955,9 +954,7 @@ pub(crate) fn selected_text_for_stringifier(
 /// The element must be a live input or textarea element, and the call must be made on the main thread.
 unsafe fn text_control_entry(element: &NodeCell) -> (MainThread<'static>, NodeRef) {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (main_thread, element) = unsafe { main_thread_and_node(element) };
     (main_thread, element)
 }
 
@@ -1012,37 +1009,6 @@ pub unsafe extern "C" fn rust_html_text_control_set_the_selection_range(
         direction,
         source,
     );
-}
-
-/// Runs setRangeText() for `text_control`, an input or textarea element, from its step 2, with the string whose raw
-/// reference `replacement` passes in, for C++. Answers false where that throws an "IndexSizeError" DOMException.
-///
-/// # Safety
-///
-/// The element must be live, `replacement` a raw reference to a string, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_text_control_set_range_text(
-    text_control: &NodeCell,
-    replacement: usize,
-    start: u32,
-    end: u32,
-    selection_mode: SelectionMode,
-    selection_source: SelectionSource,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, text_control) = unsafe { text_control_entry(text_control) };
-    // SAFETY: The caller passes one reference to the string.
-    let replacement = unsafe { ak::Utf16String::from_raw_owned(replacement) };
-    set_range_text(
-        &mut main_thread,
-        text_control,
-        &replacement,
-        start,
-        end,
-        selection_mode,
-        selection_source,
-    )
-    .is_ok()
 }
 
 /// The selected text of `text_control`, an input or textarea element, for the stringifier of the selection, which

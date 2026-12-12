@@ -17,11 +17,11 @@ use crate::dom::dispatch::{CHANGE, EVENT_INIT_BUBBLES, EVENT_INIT_COMPOSED, INPU
 use ak::Utf16StringUnits;
 use std::collections::HashMap;
 
-use crate::dom::attributes::set_an_attribute_value;
+use crate::dom::element_factory;
+use crate::dom::element_factory::CreatedElementName;
 use crate::dom::element_steps::ChildrenChangeKind;
 use crate::dom::event::EventRef;
 use crate::dom::hooks;
-use crate::dom::hooks::CreatedElementName;
 use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::hooks::SelectPickerItem;
 use crate::dom::hooks::SelectPickerItemKind;
@@ -41,6 +41,7 @@ use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::slots;
 use crate::dom::strings::BorrowedString;
 use crate::html::form_controls::is_disabled_form_control;
+use crate::html::html_element::set_attribute_value;
 use crate::html::option;
 use crate::html::presentational_hints::has_attribute;
 use crate::html::select;
@@ -70,10 +71,6 @@ fn set_member(member: &NodeMember, node: Option<NodeRef>) {
     member.set(node.map(NodeRef::pointer));
 }
 
-fn children(parent: NodeRef) -> impl Iterator<Item = NodeRef> {
-    core::iter::successors(parent.first_child(), |child| child.next_sibling())
-}
-
 fn has_attribute_named(main_thread: &MainThread<'_>, element: NodeRef, name: &str) -> bool {
     element
         .read(main_thread)
@@ -87,27 +84,21 @@ fn is_mutable(main_thread: &mut MainThread<'_>, select: NodeRef) -> bool {
     !is_disabled_form_control(main_thread, select)
 }
 
-/// Sets the attribute named `name` of `element` to `value`.
-fn set_attribute(main_thread: &mut MainThread<'_>, element: NodeRef, name: &str, value: ak::Utf16String) {
-    let local_name = ak::Utf16FlyString::from_utf8(name);
-    set_an_attribute_value(main_thread, element, local_name.raw_identity(), value, 0, 0);
-}
-
 /// Appends `child`, a node no tree holds, to `parent`, a node of an internal shadow tree.
-fn append(main_thread: &mut MainThread<'_>, parent: NodeRef, child: NodeRef) {
+pub(crate) fn append(main_thread: &mut MainThread<'_>, parent: NodeRef, child: NodeRef) {
     let validity = pre_insert(main_thread, child, parent, None, &[child]);
     debug_assert!(validity == PreInsertValidity::Valid, "the shadow tree takes the node");
 }
 
 /// A new element of the node document of `select`, which creating names `name`.
 fn create_element(main_thread: &mut MainThread<'_>, select: NodeRef, name: CreatedElementName) -> NodeRef {
-    hooks::create_html_element(main_thread, select.document(), name)
+    element_factory::create_html_element(main_thread, select.document(), name)
 }
 
 /// A new div element whose style attribute is `style`, appended to `parent`.
 fn append_div(main_thread: &mut MainThread<'_>, select: NodeRef, parent: NodeRef, style: &str) -> NodeRef {
     let div = create_element(main_thread, select, CreatedElementName::Div);
-    set_attribute(main_thread, div, "style", ak::Utf16String::from_utf8(style));
+    set_attribute_value(main_thread, div, "style", ak::Utf16String::from_utf8(style));
     append(main_thread, parent, div);
     div
 }
@@ -206,7 +197,7 @@ fn populate_shadow_tree(main_thread: &mut MainThread<'_>, select: NodeRef) {
     // NB: The chevron icon is positioned out of flow so that the label is the wrapper's only flex item, keeping the
     //     baseline of the select derived from the label text. The label's margin-inline-end reserves its space.
     let chevron_icon = create_element(main_thread, select, CreatedElementName::Div);
-    set_attribute(
+    set_attribute_value(
         main_thread,
         chevron_icon,
         "style",
@@ -217,13 +208,13 @@ fn populate_shadow_tree(main_thread: &mut MainThread<'_>, select: NodeRef) {
     set_member(&core.chevron_icon_element, Some(chevron_icon));
 
     let chevron_svg = create_element(main_thread, select, CreatedElementName::Svg);
-    set_attribute(
+    set_attribute_value(
         main_thread,
         chevron_svg,
         "xmlns",
         ak::Utf16String::from_utf8("http://www.w3.org/2000/svg"),
     );
-    set_attribute(
+    set_attribute_value(
         main_thread,
         chevron_svg,
         "viewBox",
@@ -232,13 +223,13 @@ fn populate_shadow_tree(main_thread: &mut MainThread<'_>, select: NodeRef) {
     append(main_thread, chevron_icon, chevron_svg);
 
     let chevron_path = create_element(main_thread, select, CreatedElementName::SvgPath);
-    set_attribute(
+    set_attribute_value(
         main_thread,
         chevron_path,
         "fill",
         ak::Utf16String::from_utf8("currentcolor"),
     );
-    set_attribute(
+    set_attribute_value(
         main_thread,
         chevron_path,
         "d",
@@ -275,8 +266,7 @@ pub(crate) fn clone_selected_option_into_select_button(main_thread: &mut MainThr
     if text.is_empty() {
         text = ak::Utf16String::from_utf16(&[0x200B]);
     }
-    // SAFETY: The string lives for the call.
-    let text_string = unsafe { BorrowedString::from_raw(text.raw_identity()) };
+    let text_string = BorrowedString::of(&text);
     with_rooted_nodes(main_thread, |main_thread, list| {
         string_replace_all(main_thread, selected_label, text_string, list);
     });
@@ -303,7 +293,7 @@ fn appearance_changed(main_thread: &mut MainThread<'_>, select: NodeRef, appeara
     } else {
         ("block", "20px")
     };
-    set_attribute(
+    set_attribute_value(
         main_thread,
         chevron_icon,
         "style",
@@ -312,7 +302,7 @@ fn appearance_changed(main_thread: &mut MainThread<'_>, select: NodeRef, appeara
              height: 16px;"
         )),
     );
-    set_attribute(
+    set_attribute_value(
         main_thread,
         inner_text,
         "style",
@@ -420,10 +410,7 @@ fn update_option_list_box_label(main_thread: &mut MainThread<'_>, option: NodeRe
     if let Some(root) = option.shadow_root() {
         let label_text = root.first_child().expect("the shadow tree of a row holds its label");
         if label_text.read(main_thread).data().to_utf16_string() != text {
-            // SAFETY: The string lives for the call.
-            replace_all_data(main_thread, label_text, unsafe {
-                BorrowedString::from_raw(text.raw_identity())
-            });
+            replace_all_data(main_thread, label_text, BorrowedString::of(&text));
         }
         return;
     }
@@ -469,13 +456,12 @@ fn update_option_label_sizer_text(main_thread: &mut MainThread<'_>, option: Node
     // NB: Nonempty labels have a block row, with the same inherited white-space as the selected label.
     if let Some(label_sizer_text) = label_sizer_text {
         if label_sizer_text.read(main_thread).data().to_utf16_string() != text {
-            // SAFETY: The string lives for the call.
-            let text_string = unsafe { BorrowedString::from_raw(text.raw_identity()) };
+            let text_string = BorrowedString::of(&text);
             replace_all_data(main_thread, label_sizer_text, text_string);
         }
         return;
     }
-    let row = hooks::create_html_element(main_thread, option.document(), CreatedElementName::Div);
+    let row = element_factory::create_html_element(main_thread, option.document(), CreatedElementName::Div);
     let new_text = create_text(main_thread, option.document(), text);
     label_sizer_text_member.set(Some(new_text.pointer()));
     append(main_thread, row, new_text);
@@ -541,7 +527,7 @@ fn update_list_box(main_thread: &mut MainThread<'_>, select: NodeRef) {
     let list_box = element_of(&core.list_box_element).expect("the select element has a list box");
 
     let rows = select::display_size(main_thread, select).max(1);
-    set_attribute(
+    set_attribute_value(
         main_thread,
         list_box,
         "style",
@@ -570,7 +556,7 @@ fn update_list_box(main_thread: &mut MainThread<'_>, select: NodeRef) {
             assigned.push(option);
         }
         let kept = assigned.len();
-        for child in children(select) {
+        for child in select.children() {
             match child.class_id() {
                 NodeClassId::HTMLOptionElement => {
                     assigned.push(child);
@@ -720,7 +706,7 @@ fn request_the_picker(main_thread: &mut MainThread<'_>, select: NodeRef) -> bool
         label: label.into_raw(),
         value: ak::Utf16String::default().into_raw(),
     };
-    for child in children(select) {
+    for child in select.children() {
         let hidden = has_attribute_named(main_thread, child, "hidden");
         match child.class_id() {
             NodeClassId::HTMLOptGroupElement if !hidden => {
@@ -731,7 +717,7 @@ fn request_the_picker(main_thread: &mut MainThread<'_>, select: NodeRef) -> bool
                     .map(|label| label.to_utf16_string())
                     .unwrap_or_default();
                 items.push(empty_item(SelectPickerItemKind::GroupStart, label));
-                for grandchild in children(child) {
+                for grandchild in child.children() {
                     if grandchild.class_id() == NodeClassId::HTMLOptionElement
                         && !has_attribute_named(main_thread, grandchild, "hidden")
                     {
@@ -1266,9 +1252,7 @@ pub unsafe extern "C" fn rust_html_select_list_box_mousedown(
     modifiers: ListBoxModifiers,
 ) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let select = unsafe { NodeRef::from_cell(select, &main_thread) };
+    let (mut main_thread, select) = unsafe { main_thread_and_node(select) };
     // SAFETY: The node is live.
     let target = target.map(|target| unsafe { NodeRef::from_cell(target, &main_thread) });
     handle_list_box_mousedown(&mut main_thread, select, target, button, modifiers);
@@ -1282,9 +1266,7 @@ pub unsafe extern "C" fn rust_html_select_list_box_mousedown(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_select_update_list_box(select: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let select = unsafe { NodeRef::from_cell(select, &main_thread) };
+    let (mut main_thread, select) = unsafe { main_thread_and_node(select) };
     select::set_flag(select, SELECT_LIST_BOX_UPDATE_QUEUED, false);
     if element_of(&select_core(&select).list_box_element).is_some() {
         update_list_box(&mut main_thread, select);
@@ -1299,9 +1281,7 @@ pub unsafe extern "C" fn rust_html_select_update_list_box(select: &NodeCell) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_select_update_picker(select: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let select = unsafe { NodeRef::from_cell(select, &main_thread) };
+    let (mut main_thread, select) = unsafe { main_thread_and_node(select) };
     select::set_flag(select, SELECT_PICKER_UPDATE_QUEUED, false);
     if !select::has_flag(select, SELECT_IS_OPEN) || select::renders_as_list_box(&main_thread, select) {
         return;
@@ -1323,9 +1303,7 @@ pub unsafe extern "C" fn rust_html_select_update_picker(select: &NodeCell) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_select_did_select_item(select: &NodeCell, has_id: bool, id: u32) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let select = unsafe { NodeRef::from_cell(select, &main_thread) };
+    let (mut main_thread, select) = unsafe { main_thread_and_node(select) };
     did_select_item(&mut main_thread, select, has_id.then_some(id));
 }
 
@@ -1337,9 +1315,7 @@ pub unsafe extern "C" fn rust_html_select_did_select_item(select: &NodeCell, has
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_select_appearance_changed(select: &NodeCell, appearance_is_none: bool) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let select = unsafe { NodeRef::from_cell(select, &main_thread) };
+    let (mut main_thread, select) = unsafe { main_thread_and_node(select) };
     appearance_changed(&mut main_thread, select, appearance_is_none);
 }
 
@@ -1351,9 +1327,7 @@ pub unsafe extern "C" fn rust_html_select_appearance_changed(select: &NodeCell, 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_option_label_may_have_changed(option: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let option = unsafe { NodeRef::from_cell(option, &main_thread) };
+    let (mut main_thread, option) = unsafe { main_thread_and_node(option) };
     option::update_selection_label(&mut main_thread, option);
 }
 

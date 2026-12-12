@@ -13,14 +13,14 @@ use core::ops::ControlFlow;
 use ak::Utf16StringUnits;
 
 use crate::dom::editability::{is_editable, is_editable_or_editing_host};
-use crate::dom::hooks::{self, ElementCreation};
+use crate::dom::element_factory::create_element_in_html_namespace;
 use crate::dom::node_core::{DOCUMENT_EDITING_CSS_STYLING_FLAG, DOCUMENT_EDITING_DEFAULT_SINGLE_LINE_CONTAINER_IS_P};
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::strings::{equals_ignoring_ascii_case, units_equal_ascii};
 use crate::editing::algorithms::JustifyAlignment;
 use crate::editing::algorithms::{
-    BoundaryPoint, NodeOrName, active_range, block_extend_a_range, is_additional_formattable_block_name,
+    BoundaryPoint, NodeOrName, active_range, ascii, block_extend_a_range, is_additional_formattable_block_name,
     is_allowed_child_of_node, is_br, is_formattable_block_name, is_html_element, is_in_same_editing_host,
     is_non_list_single_line_container, is_prohibited_paragraph_child, is_single_line_container, is_visible_node,
     local_name, next_in_pre_order, remove_node_preserving_its_descendants, split_the_parent_of_nodes,
@@ -194,14 +194,6 @@ impl EditingCommand {
     }
 }
 
-fn ascii(string: &str) -> Utf16StringUnits<'_> {
-    Utf16StringUnits::Ascii(string.as_bytes())
-}
-
-fn fly_string(name: &str) -> ak::Utf16FlyString {
-    ak::Utf16FlyString::from_utf8(name)
-}
-
 /// Whether `node` is an element whose local name is "dd" or "dt".
 fn is_dd_or_dt(node: NodeRef) -> bool {
     local_name(&node).is_some_and(|name| units_equal_ascii(name, "dd") || units_equal_ascii(name, "dt"))
@@ -301,7 +293,7 @@ fn format_block_action(main_thread: &mut MainThread<'_>, document: NodeRef, valu
         //    an allowed child of "p" or a dd or dt, and node is not the ancestor of a prohibited paragraph child.
         for_each_contained_node(main_thread, new_range, |main_thread, node| {
             if is_editable(main_thread, node)
-                && (node_list.is_empty() || !is_ancestor(node_list.last(), node))
+                && (node_list.is_empty() || !node_list.last().is_ancestor_of(node))
                 && (is_non_list_single_line_container(node)
                     || is_allowed_child_of_node(main_thread, NodeOrName::Node(node), NodeOrName::Name(ascii("p")))
                     || is_dd_or_dt(node))
@@ -410,14 +402,7 @@ fn format_block_action(main_thread: &mut MainThread<'_>, document: NodeRef, valu
                             && is_html_element_named_units(sibling, tag_name.as_units())
                             && !has_attributes(sibling)
                     },
-                    |main_thread| {
-                        Some(hooks::create_element_named(
-                            main_thread,
-                            document,
-                            &tag_name,
-                            ElementCreation::HtmlNamespace,
-                        ))
-                    },
+                    |main_thread| Some(create_element_in_html_namespace(main_thread, document, &tag_name)),
                     false,
                 );
                 if let Some(result) = result {
@@ -429,11 +414,6 @@ fn format_block_action(main_thread: &mut MainThread<'_>, document: NodeRef, valu
 
     // 11. Return true.
     true
-}
-
-/// Whether `ancestor` is an ancestor of `node`.
-fn is_ancestor(ancestor: NodeRef, node: NodeRef) -> bool {
-    core::iter::successors(node.parent(), |current| current.parent()).any(|current| current == ancestor)
 }
 
 /// https://w3c.github.io/editing/docs/execCommand/#the-formatblock-command
@@ -550,9 +530,7 @@ fn select_all_action(main_thread: &mut MainThread<'_>, document: NodeRef) -> boo
 
     // 1. Let target be the body element of the context object.
     // 2. If target is null, let target be the context object's documentElement.
-    let target = body_element(document).or_else(|| {
-        core::iter::successors(document.first_child(), |child| child.next_sibling()).find(|child| child.is_element())
-    });
+    let target = body_element(document).or_else(|| document.children().find(|child| child.is_element()));
 
     match target {
         // 3. If target is null, call getSelection() on the context object, and call removeAllRanges() on the result.
@@ -591,7 +569,7 @@ pub(super) fn take_the_action(
         // https://w3c.github.io/editing/docs/execCommand/#the-insertorderedlist-command
         EditingCommand::InsertOrderedList => {
             // Toggle lists with tag name "ol", then return true.
-            toggle_lists(main_thread, document, &fly_string("ol"));
+            toggle_lists(main_thread, document, &ak::Utf16FlyString::from_utf8("ol"));
             true
         }
         EditingCommand::InsertParagraph => insert_paragraph_action(main_thread, document),
@@ -599,7 +577,7 @@ pub(super) fn take_the_action(
         // https://w3c.github.io/editing/docs/execCommand/#the-insertunorderedlist-command
         EditingCommand::InsertUnorderedList => {
             // Toggle lists with tag name "ul", then return true.
-            toggle_lists(main_thread, document, &fly_string("ul"));
+            toggle_lists(main_thread, document, &ak::Utf16FlyString::from_utf8("ul"));
             true
         }
         EditingCommand::Outdent => outdent_command_action(main_thread, document),

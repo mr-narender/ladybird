@@ -76,8 +76,6 @@
 #include <LibWeb/Editing/Internal/Algorithms.h>
 #include <LibWeb/FileAPI/FileList.h>
 #include <LibWeb/HTML/CommandEvent.h>
-#include <LibWeb/HTML/CustomElements/CustomElementName.h>
-#include <LibWeb/HTML/CustomElements/CustomElementReactionNames.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventLoop/TaskQueue.h>
@@ -129,7 +127,6 @@
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/InvalidateDisplayList.h>
-#include <LibWeb/Layout/Box.h>
 #include <LibWeb/Layout/LayoutRustBridge.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/NodeArena.h>
@@ -152,6 +149,7 @@
 #include <LibWeb/UIEvents/EventNames.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
 #include <LibWeb/UIEvents/UIEvent.h>
+#include <LibWeb/WebExtensions/ContentScripts.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/XLink/AttributeNames.h>
 #include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
@@ -356,11 +354,6 @@ Element const* Node::enclosing_link_element() const
     return nullptr;
 }
 
-HTML::HTMLElement const* Node::enclosing_html_element() const
-{
-    return first_ancestor_of_type<HTML::HTMLElement>();
-}
-
 Optional<Utf16String> Node::alternative_text() const
 {
     return {};
@@ -527,13 +520,6 @@ WebIDL::ExceptionOr<void> throw_if_not_valid(RustFFI::PreInsertValidity validity
         return WebIDL::SyntaxError::create("Unknown position. Must be one of 'beforebegin', 'afterbegin', 'beforeend' or 'afterend'"_utf16);
     }
     VERIFY_NOT_REACHED();
-}
-
-// https://dom.spec.whatwg.org/#concept-node-ensure-pre-insertion-validity
-WebIDL::ExceptionOr<void> Node::ensure_pre_insertion_validity(GC::Ref<Node> node, GC::Ptr<Node> child, ChildrenToExclude children_to_exclude) const
-{
-    // NB: libweb_rust runs the checks, see Rust/src/dom/pre_insert.rs, and says which exception to throw.
-    return throw_if_not_valid(RustFFI::rust_dom_ensure_pre_insert_validity(node.ptr(), this, child.ptr(), children_to_exclude));
 }
 
 // https://dom.spec.whatwg.org/#concept-node-insert
@@ -1021,9 +1007,8 @@ void Node::end_move(MoveScope& scope, Node& old_parent, Node& new_parent, GC::Pt
 }
 
 // https://dom.spec.whatwg.org/#clone-a-single-node
-// NB: This leaves out the attributes of an element, which libweb_rust copies, see Rust/src/dom/clone.rs, and the nodes
-//     whose objects libweb_rust defines, which it copies itself, see Rust/src/dom/node_objects.rs.
-WebIDL::ExceptionOr<GC::Ref<Node>> Node::clone_single_node(Document& document, GC::Ptr<HTML::CustomElementRegistry> fallback_registry) const
+// NB: This clones a document or a document fragment. libweb_rust clones every other node, see Rust/src/dom/clone.rs.
+WebIDL::ExceptionOr<GC::Ref<Node>> Node::clone_single_node(Document& document) const
 {
     // To clone a single node given a node node, document document, and null or a CustomElementRegistry object fallbackRegistry:
 
@@ -1031,82 +1016,52 @@ WebIDL::ExceptionOr<GC::Ref<Node>> Node::clone_single_node(Document& document, G
     GC::Ptr<Node> copy = nullptr;
 
     // 2. If node is an element:
-    if (auto* element = as_if<Element>(this)) {
-        // 1. Let registry be node’s custom element registry.
-        auto registry = element->custom_element_registry();
-
-        // 2. If registry is null and node’s keep custom element registry null is false, then set registry to
-        //    fallbackRegistry.
-        if (!registry && !element->keep_custom_element_registry_null())
-            registry = fallback_registry;
-
-        // 3. If registry is a global custom element registry, then set registry to document’s effective global custom
-        //    element registry.
-        if (is_a_global_custom_element_registry(registry))
-            registry = document.effective_global_custom_element_registry();
-
-        // 4. Set copy to the result of creating an element, given document, node’s local name, node’s namespace,
-        //    node’s namespace prefix, node’s is value, false, and registry.
-        auto element_copy = TRY(DOM::create_element(document, element->local_name(), element->namespace_uri(), element->prefix(), element->is_value(), false, registry));
-
-        // 5. Set copy’s keep custom element registry null to node’s keep custom element registry null.
-        element_copy->set_keep_custom_element_registry_null(element->keep_custom_element_registry_null());
-
-        // 6. For each attribute of node’s attribute list:
-        //    1. Let copyAttribute be the result of cloning a single node given attribute, document, and null.
-        //    2. Append copyAttribute to copy.
-        // NB: libweb_rust copies the attributes after this, see Rust/src/dom/clone.rs, and
-        //     run_element_cloning_steps() then takes the inline style declarations.
-
-        copy = move(element_copy);
-    }
+    // NB: See above.
 
     // 3. Otherwise, set copy to a node that implements the same interfaces as node, and fulfills these additional
     //    requirements, switching on the interface node implements:
-    else {
-        if (is_document()) {
-            // -> Document
-            auto& document_ = as<Document>(*this);
-            auto document_copy = [&] -> GC::Ref<Document> {
-                switch (document_.document_type()) {
-                case Document::Type::XML:
-                    return XMLDocument::create(document.page(), document.relevant_global_event_target(), document_.url());
-                case Document::Type::HTML:
-                    return HTML::HTMLDocument::create(document.page(), document.relevant_global_event_target(), document_.url());
-                default:
-                    return Document::create(document.page(), document.relevant_global_event_target(), document_.url());
-                }
-            }();
+    if (is_document()) {
+        // -> Document
+        auto& document_ = as<Document>(*this);
+        auto document_copy = [&] -> GC::Ref<Document> {
+            switch (document_.document_type()) {
+            case Document::Type::XML:
+                return XMLDocument::create(document.page(), document.relevant_global_event_target(), document_.url());
+            case Document::Type::HTML:
+                return HTML::HTMLDocument::create(document.page(), document.relevant_global_event_target(), document_.url());
+            default:
+                return Document::create(document.page(), document.relevant_global_event_target(), document_.url());
+            }
+        }();
 
-            // 1. Set copy’s encoding, content type, URL, origin, type, mode, and allow declarative shadow roots to
-            //    those of node.
-            document_copy->set_encoding(document_.encoding());
-            document_copy->set_content_type(document_.content_type());
-            document_copy->set_url(document_.url());
-            document_copy->set_origin(document_.origin());
-            document_copy->set_document_type(document_.document_type());
-            document_copy->set_quirks_mode(document_.mode());
-            document_copy->set_allow_declarative_shadow_roots(document_.allow_declarative_shadow_roots());
+        // 1. Set copy’s encoding, content type, URL, origin, type, mode, and allow declarative shadow roots to
+        //    those of node.
+        document_copy->set_encoding(document_.encoding());
+        document_copy->set_content_type(document_.content_type());
+        document_copy->set_url(document_.url());
+        document_copy->set_origin(document_.origin());
+        document_copy->set_document_type(document_.document_type());
+        document_copy->set_quirks_mode(document_.mode());
+        document_copy->set_allow_declarative_shadow_roots(document_.allow_declarative_shadow_roots());
 
-            // 2. Set copy’s base URL override to the result of running node’s get the base URL.
-            document_copy->set_base_url_override(document_.get_the_base_url());
+        // 2. Set copy’s base URL override to the result of running node’s get the base URL.
+        document_copy->set_base_url_override(document_.get_the_base_url());
 
-            // 3. If node’s custom element registry’s is scoped is true, then set copy’s custom element registry to
-            //    node’s custom element registry.
-            if (auto registry = document_.custom_element_registry(); registry && registry->is_scoped())
-                document_copy->set_custom_element_registry(registry);
+        // 3. If node’s custom element registry’s is scoped is true, then set copy’s custom element registry to
+        //    node’s custom element registry.
+        if (auto registry = document_.custom_element_registry(); registry && registry->is_scoped())
+            document_copy->set_custom_element_registry(registry);
 
-            copy = move(document_copy);
-        }
-        // -> Otherwise
-        //    Do nothing.
-        else if (is<DocumentFragment>(this)) {
-            auto document_fragment_copy = DocumentFragment::create(document);
-            copy = move(document_fragment_copy);
-        } else {
-            dbgln("Missing code for cloning a '{}' node. Please add it to Node::clone_single_node()", class_name());
-            VERIFY_NOT_REACHED();
-        }
+        copy = move(document_copy);
+    }
+    // -> Otherwise
+    //    Do nothing.
+    else if (is<DocumentFragment>(this)) {
+        auto document_fragment_copy = DocumentFragment::create(document);
+        copy = move(document_fragment_copy);
+    } else {
+        dbgln("Missing code for cloning a '{}' node. Please add it to Node::clone_single_node()", class_name());
+        VERIFY_NOT_REACHED();
     }
 
     // 4. Assert: copy is a node.
@@ -1154,7 +1109,7 @@ void Node::set_document(Document& document)
 
         // NB: The set of elements with rendered text is the old document's, and the element is not in the new
         //     document's.
-        element->remove_from_set_of_elements_with_rendered_text();
+        m_core.cpp_flags.is_in_set_of_elements_with_rendered_text = false;
     }
 }
 
@@ -2047,59 +2002,19 @@ void Node::string_replace_all(Utf16String string)
     RustFFI::rust_dom_string_replace_all(this, string.raw_identity(), &nodes.core());
 }
 
+extern "C" {
+// Defined in Bindings/Rust/src/html/html_insertion.rs.
+bool web_rust_fragment_serializing_algorithm_steps(Node const*, bool require_well_formed, bool outer, FlatPtr* result);
+}
+
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#fragment-serializing-algorithm-steps
-WebIDL::ExceptionOr<Utf16String> Node::serialize_fragment(HTML::RequireWellFormed require_well_formed, FragmentSerializationMode fragment_serialization_mode) const
+Optional<Utf16String> Node::serialize_fragment(HTML::RequireWellFormed require_well_formed, FragmentSerializationMode fragment_serialization_mode) const
 {
-    // 1. Let context document be the value of node's node document.
-    auto const& context_document = document();
-
-    // 2. If context document is an HTML document, return the result of HTML fragment serialization algorithm with node, false, and « ».
-    if (context_document.is_html_document())
-        return HTML::HTMLParser::serialize_html_fragment(*this, HTML::HTMLParser::SerializableShadowRoots::No, {}, fragment_serialization_mode);
-
-    // 3. Return the XML serialization of node given require well-formed.
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/xml_serialization.rs, which serializes each child for inner.
-    auto exception = RustFFI::XmlSerializationException::None;
-    auto markup = RustFFI::rust_dom_xml_serialization(this, require_well_formed == HTML::RequireWellFormed::Yes, fragment_serialization_mode == FragmentSerializationMode::Inner, &exception);
-    switch (exception) {
-    case RustFFI::XmlSerializationException::None:
-        return Utf16String::adopt_raw(markup);
-    case RustFFI::XmlSerializationException::NotANodeOrAttribute:
-        return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "Can only serialize Nodes or Attributes."_utf16 };
-    case RustFFI::XmlSerializationException::ElementLocalNameContainsColon:
-        return WebIDL::InvalidStateError::create("Element's local name contains a colon"_utf16);
-    case RustFFI::XmlSerializationException::DuplicateAttribute:
-        return WebIDL::InvalidStateError::create("Element contains two attributes with identical namespaces and local names"_utf16);
-    case RustFFI::XmlSerializationException::XmlnsNamespaceDeclared:
-        return WebIDL::InvalidStateError::create("The XMLNS namespace cannot be used as an element's namespace"_utf16);
-    case RustFFI::XmlSerializationException::EmptyNamespacePrefixDeclaration:
-        return WebIDL::InvalidStateError::create("Attribute's value is empty"_utf16);
-    case RustFFI::XmlSerializationException::AttributeLocalNameContainsColon:
-        return WebIDL::InvalidStateError::create("Attribute's local name contains a colon"_utf16);
-    case RustFFI::XmlSerializationException::XmlnsAttributeWithoutNamespace:
-        return WebIDL::InvalidStateError::create("Attribute's local name is 'xmlns' and the attribute has no namespace"_utf16);
-    case RustFFI::XmlSerializationException::ElementPrefixIsXmlns:
-        return WebIDL::InvalidStateError::create("Elements prefix is 'xmlns'"_utf16);
-    case RustFFI::XmlSerializationException::DocumentWithoutDocumentElement:
-        return WebIDL::InvalidStateError::create("Document has no document element"_utf16);
-    case RustFFI::XmlSerializationException::CommentContainsDoubleHyphen:
-        return WebIDL::InvalidStateError::create("Comment data contains two adjacent hyphens"_utf16);
-    case RustFFI::XmlSerializationException::CommentEndsWithHyphen:
-        return WebIDL::InvalidStateError::create("Comment data ends with a hyphen"_utf16);
-    case RustFFI::XmlSerializationException::TextContainsInvalidCharacter:
-        return WebIDL::InvalidStateError::create("Text contains characters not allowed in XML"_utf16);
-    case RustFFI::XmlSerializationException::DoctypeSystemIdContainsBothQuotes:
-        return WebIDL::InvalidStateError::create("Document type system ID contains both a quotation mark and an apostrophe"_utf16);
-    case RustFFI::XmlSerializationException::ProcessingInstructionTargetContainsColon:
-        return WebIDL::InvalidStateError::create("Processing instruction target contains a colon"_utf16);
-    case RustFFI::XmlSerializationException::ProcessingInstructionTargetIsXml:
-        return WebIDL::InvalidStateError::create("Processing instruction target is equal to 'xml'"_utf16);
-    case RustFFI::XmlSerializationException::ProcessingInstructionDataContainsTerminator:
-        return WebIDL::InvalidStateError::create("Processing instruction data contains a terminator"_utf16);
-    case RustFFI::XmlSerializationException::CDATASectionDataContainsEndDelimiter:
-        return WebIDL::InvalidStateError::create("CDATA section data contains a CDATA section end delimiter"_utf16);
-    }
-    VERIFY_NOT_REACHED();
+    // NB: Bindings/Rust/src/html/html_insertion.rs runs the steps.
+    FlatPtr markup = 0;
+    if (!web_rust_fragment_serializing_algorithm_steps(this, require_well_formed == HTML::RequireWellFormed::Yes, fragment_serialization_mode == FragmentSerializationMode::Outer, &markup))
+        return {};
+    return Utf16String::adopt_raw(markup);
 }
 
 // https://dom.spec.whatwg.org/#locate-a-namespace
@@ -2126,17 +2041,6 @@ Optional<Utf16String> Node::locate_a_namespace(Optional<Utf16View> prefix) const
     if (prefix.has_value())
         prefix_string = Utf16String::from_utf16(*prefix);
     return located_namespace(RustFFI::rust_dom_locate_a_namespace(this, prefix_string.has_value() ? prefix_string->raw_identity() : 0, !prefix_string.has_value()));
-}
-
-// https://dom.spec.whatwg.org/#dom-node-lookupnamespaceuri
-Optional<Utf16String> Node::lookup_namespace_uri(Optional<Utf16View> prefix) const
-{
-    // 1. If prefix is the empty string, then set it to null.
-    if (prefix.has_value() && prefix->is_empty())
-        prefix = {};
-
-    // 2. Return the result of running locate a namespace for this using prefix.
-    return locate_a_namespace(prefix);
 }
 
 // https://dom.spec.whatwg.org/#dom-node-isdefaultnamespace
@@ -2451,20 +2355,6 @@ void Node::build_accessibility_tree(AccessibilityTreeNode& parent)
     }
 }
 
-// https://www.w3.org/TR/accname-1.2/#mapping_additional_nd_te
-static void for_each_ascii_whitespace_separated_token(Utf16View input, Function<IterationDecision(Utf16View)> const& callback)
-{
-    size_t start = 0;
-    for (size_t i = 0; i <= input.length_in_code_units(); ++i) {
-        if (i != input.length_in_code_units() && !Infra::is_ascii_whitespace(input.code_unit_at(i)))
-            continue;
-
-        if (i > start && callback(input.substring_view(start, i - start)) == IterationDecision::Break)
-            return;
-        start = i + 1;
-    }
-}
-
 // The elements that the given element's aria-labelledby or aria-describedby refers to: its attr-associated elements if
 // it has the attribute, and otherwise those given by its default ARIA state and property semantics.
 static Optional<GC::RootVector<GC::Ref<Element>>> elements_referenced_for_name_or_description(Element const& element, Utf16FlyString const& attribute, Optional<Vector<GC::Weak<Element>> const&> explicitly_set_elements)
@@ -2498,21 +2388,6 @@ ErrorOr<Utf16String> Node::accessible_description(Document const& document, bool
     Layout::ForcedReadScope read { document };
     AccessibleNameContext context { read, document };
     return Utf16String::adopt_raw(RustFFI::rust_html_accessible_description(this, &context, name_used_title));
-}
-
-Optional<Utf16View> Node::first_valid_id(Utf16View value, Document const& document)
-{
-    Optional<Utf16View> first_id;
-    for_each_ascii_whitespace_separated_token(value, [&](auto id) {
-        if (document.get_element_by_id(id)) {
-            first_id = id;
-            return IterationDecision::Break;
-        }
-        return IterationDecision::Continue;
-    });
-    if (first_id.has_value())
-        return first_id;
-    return {};
 }
 
 bool Node::has_inclusive_ancestor_with_display_none_ignoring_animations() const
@@ -2643,59 +2518,10 @@ public:
         subtree_insertion_scope.leave();
     }
 
-    // https://dom.spec.whatwg.org/#concept-node-insert
-    template<RustFFI::InsertionKind kind>
+    // https://dom.spec.whatwg.org/#concept-node-insert-ext
     static void run_insertion_steps(Node* inclusive_descendant)
     {
-        // 1. Run the insertion steps with inclusiveDescendant.
         inclusive_descendant->inserted();
-
-        // 2. If inclusiveDescendant is not connected, then continue.
-        // NB: The parser's insertions leave out the custom element steps below, see RustFFI::InsertionKind::Parser.
-        if (kind == RustFFI::InsertionKind::Parser || !inclusive_descendant->is_connected())
-            return;
-
-        // 3. If inclusiveDescendant is an element and inclusiveDescendant’s custom element registry is non-null:
-        // INTEROP: Already-custom elements still receive connectedCallback after adoption into a document with
-        //          no registry, as in Chromium and Firefox. Their definition supplies the callback independently of
-        //          the registry available to upgrade new elements.
-        if (auto* element = as_if<Element>(*inclusive_descendant)) {
-            // OPTIMIZATION: An uncustomized element is not custom and tries no upgrade, and the registry of an element
-            //               that uses its document's effective global custom element registry is not scoped, so such
-            //               an element, which most are, has nothing to do here, and its registry is not looked up.
-            //               connecting_element_insertion_steps_do_nothing() in Rust/src/dom/steps.rs relies on this.
-            auto uses_document_global_registry = element->has_element_core_flag(RustFFI::ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY);
-            if (uses_document_global_registry && element->custom_element_state() == CustomElementState::Uncustomized)
-                return;
-
-            auto registry = element->custom_element_registry();
-            // 1. If inclusiveDescendant’s custom element registry’s is scoped is true, then append
-            //    inclusiveDescendant’s node document to inclusiveDescendant’s custom element registry’s scoped
-            //    document set.
-            // OPTIMIZATION: The registry of an element that uses its document's effective global custom element
-            //               registry is a global custom element registry, which is not scoped, so it is not asked.
-            if (registry && !uses_document_global_registry && registry->is_scoped())
-                registry->append_scoped_document(element->document());
-
-            // 2. If inclusiveDescendant is custom, then enqueue a custom element callback reaction with
-            //    inclusiveDescendant, callback name "connectedCallback", and « ».
-            if (element->is_custom())
-                element->enqueue_a_custom_element_callback_reaction(HTML::CustomElementReactionNames::connectedCallback);
-
-            // 3. Otherwise, try to upgrade inclusiveDescendant.
-            else if (registry) {
-                element->try_to_upgrade();
-            }
-        }
-        // 4. Otherwise, if inclusiveDescendant is a shadow root, inclusiveDescendant’s custom element registry is
-        //    non-null, and inclusiveDescendant’s custom element registry’s is scoped is true, then append
-        //    inclusiveDescendant’s node document to inclusiveDescendant’s custom element registry’s scoped
-        //    document set.
-        else if (auto* shadow_root = as_if<ShadowRoot>(*inclusive_descendant);
-            shadow_root && shadow_root->custom_element_registry() && shadow_root->custom_element_registry()->is_scoped()) {
-
-            shadow_root->custom_element_registry()->append_scoped_document(shadow_root->document());
-        }
     }
 
     // https://dom.spec.whatwg.org/#concept-node-insert
@@ -2707,6 +2533,11 @@ public:
         // 9. Run the children changed steps for parent.
         Node::ChildrenChangedMetadata metadata { Node::ChildrenChangedMetadata::Type::Inserted, *node };
         parent->children_changed(metadata);
+
+        // AD-HOC: The content scripts of extensions that run at document_start run once the document has its document
+        //         element, of whatever kind it is.
+        if (auto* document = as_if<Document>(*parent); document && node->is_element() && document->document_element())
+            WebExtensions::run_content_scripts_whose_time_came(*document);
 
         // NB: The parser inserts into a tree the layout tree does not hold yet, see RustFFI::InsertionKind::Parser.
         if constexpr (kind == RustFFI::InsertionKind::Parser)
@@ -2866,18 +2697,13 @@ public:
         parent->children_changed(metadata);
     }
 
-    static void run_removing_steps(Node* node, Node::IsSubtreeRoot is_subtree_root, Node* parent, Node* parent_root, bool was_tracked_by_style_engine, bool is_parent_connected)
+    static void run_removing_steps(Node* node, Node::IsSubtreeRoot is_subtree_root, Node* parent, Node* parent_root, bool was_tracked_by_style_engine)
     {
         auto* element = as_if<Element>(*node);
         // OPTIMIZATION: An element whose animations were never created has none to cancel.
         if (element && was_tracked_by_style_engine && element->element_animations_if_created())
             element->cancel_css_animations_and_transitions();
         node->removed_from(is_subtree_root, parent, *parent_root);
-        // NB: For the root of the removed subtree, isParentConnected is read after its removing steps.
-        if (is_subtree_root == Node::IsSubtreeRoot::Yes)
-            is_parent_connected = parent->is_connected();
-        if (element && element->is_custom() && is_parent_connected)
-            element->enqueue_a_custom_element_callback_reaction(HTML::CustomElementReactionNames::disconnectedCallback);
     }
 
     // https://dom.spec.whatwg.org/#concept-node-adopt
@@ -2900,13 +2726,8 @@ public:
     }
 
     // https://dom.spec.whatwg.org/#move
-    static void run_moving_steps(Node* inclusive_descendant, Node::IsSubtreeRoot is_subtree_root, Node* old_parent, Node* new_parent)
+    static void run_moving_steps(Node* inclusive_descendant, Node::IsSubtreeRoot is_subtree_root, Node* old_parent)
     {
-        // 2. If inclusiveDescendant is custom and newParent is connected, then enqueue a custom element callback
-        //    reaction with inclusiveDescendant, callback name "connectedMoveCallback", and « ».
-        if (auto* element = as_if<Element>(*inclusive_descendant); element && element->is_custom() && new_parent->is_connected())
-            element->enqueue_a_custom_element_callback_reaction(HTML::CustomElementReactionNames::connectedMoveCallback);
-
         // 3. Run the moving steps with inclusiveDescendant, isSubtreeRoot, and oldParent.
         inclusive_descendant->moved_from(is_subtree_root, old_parent);
     }
@@ -2918,16 +2739,14 @@ public:
     }
 
     // https://dom.spec.whatwg.org/#clone-a-single-node
-    static bool clone_single_node(RustFFI::HookException* exception, Node* document, Node* node, HTML::CustomElementRegistry* fallback_registry, bool subtree, GC::Ptr<Node>* copy)
+    static bool clone_single_node(RustFFI::HookException* exception, Node* document, Node* node, bool subtree, GC::Ptr<Node>* copy)
     {
-        auto result = node->clone_single_node(as<Document>(*document), fallback_registry);
+        auto result = node->clone_single_node(as<Document>(*document));
         if (result.is_error()) {
             store_hook_exception(*exception, result.release_error());
             return false;
         }
         *copy = result.value();
-        if (node->is_element())
-            return true;
 
         // https://dom.spec.whatwg.org/#concept-node-clone
         // 3. Run any cloning steps defined for node in other applicable specifications and pass node, copy, and subtree
@@ -3109,24 +2928,6 @@ public:
         return collection.ptr();
     }
 
-    // https://dom.spec.whatwg.org/#concept-attach-a-shadow-root
-    static bool custom_element_definition_disables_shadow(Node* node)
-    {
-        auto& element = static_cast<Element&>(*node);
-
-        // 3. If element’s local name is a valid custom element name, or element’s is value is not null:
-        if (!HTML::is_valid_custom_element_name(element.local_name()) && !element.is_value().has_value())
-            return false;
-
-        // 1. Let definition be the result of looking up a custom element definition given element’s custom element
-        //    registry, its namespace, its local name, and its is value.
-        auto definition = HTML::look_up_a_custom_element_definition(element.custom_element_registry(), element.namespace_uri(), element.local_name(), element.is_value());
-
-        // 2. If definition is non-null and definition’s disable shadow is true, then throw a "NotSupportedError"
-        //    DOMException.
-        return definition && definition->disable_shadow();
-    }
-
     static void style_engine_staged_first_input(Node* document)
     {
         static_cast<Document&>(*document).style_computer().style_engine().note_staged_first_input();
@@ -3261,11 +3062,6 @@ public:
         auto navigable = document.navigable();
         if (navigable && navigable->is_traversable())
             navigable->page().client().page_did_change_title(document.title());
-    }
-
-    static void image_map_areas_need_publication(Node* document_node)
-    {
-        as<Document>(*document_node).set_image_map_areas_need_publication();
     }
 
     static void obtain_theme_color(Node* document_node)
@@ -3554,51 +3350,6 @@ public:
     static void disabled_state_may_have_changed(Node* element)
     {
         as<HTML::HTMLElement>(*element).disabled_state_may_have_changed();
-    }
-
-    static Node* create_html_element(Node* document, RustFFI::CreatedElementName name)
-    {
-        auto local_name = [&] {
-            switch (name) {
-            case RustFFI::CreatedElementName::Caption:
-                return HTML::TagNames::caption;
-            case RustFFI::CreatedElementName::THead:
-                return HTML::TagNames::thead;
-            case RustFFI::CreatedElementName::TBody:
-                return HTML::TagNames::tbody;
-            case RustFFI::CreatedElementName::TFoot:
-                return HTML::TagNames::tfoot;
-            case RustFFI::CreatedElementName::Tr:
-                return HTML::TagNames::tr;
-            case RustFFI::CreatedElementName::Td:
-                return HTML::TagNames::td;
-            case RustFFI::CreatedElementName::Option:
-                return HTML::TagNames::option;
-            case RustFFI::CreatedElementName::Br:
-                return HTML::TagNames::br;
-            case RustFFI::CreatedElementName::Title:
-            case RustFFI::CreatedElementName::SvgTitle:
-                return HTML::TagNames::title;
-            case RustFFI::CreatedElementName::Div:
-                return HTML::TagNames::div;
-            case RustFFI::CreatedElementName::Slot:
-                return HTML::TagNames::slot;
-            case RustFFI::CreatedElementName::Svg:
-                return SVG::TagNames::svg;
-            case RustFFI::CreatedElementName::SvgPath:
-                return SVG::TagNames::path;
-            case RustFFI::CreatedElementName::Li:
-                return HTML::TagNames::li;
-            case RustFFI::CreatedElementName::Span:
-                return HTML::TagNames::span;
-            }
-            VERIFY_NOT_REACHED();
-        }();
-        auto is_svg = name == RustFFI::CreatedElementName::SvgTitle || name == RustFFI::CreatedElementName::Svg || name == RustFFI::CreatedElementName::SvgPath;
-        auto namespace_ = is_svg ? Namespace::SVG : Namespace::HTML;
-        // NB: No custom element definition has the name of an HTML or SVG element, so creating one runs no script, and
-        //     throws nothing.
-        return MUST(DOM::create_element(as<Document>(*document), local_name, namespace_)).ptr();
     }
 
     static void svg_title_element_set_text(Node* element, size_t value)
@@ -4193,6 +3944,8 @@ public:
         case RustFFI::FocusStep::SequentialFocusNavigationStartingPoint:
             *result = as<Document>(*node).sequential_focus_navigation_starting_point().ptr();
             return true;
+        case RustFFI::FocusStep::MeetsFocusableAreaRenderingRequirements:
+            return as<Element>(*node).meets_focusable_area_rendering_requirements();
         }
         VERIFY_NOT_REACHED();
     }
@@ -4247,6 +4000,16 @@ public:
         case RustFFI::FocusAction::RequestFocusingStepsForRemoteNavigable: {
             auto& container = as<HTML::NavigableContainer>(*node);
             container.document().page().client().request_focusing_steps_for_remote_navigable(as<HTML::RemoteNavigable>(*container.content_navigable()), static_cast<HTML::FocusTrigger>(value));
+            return;
+        }
+        case RustFFI::FocusAction::RequestSequentialFocusNavigationInRemoteNavigable: {
+            auto& container = as<HTML::NavigableContainer>(*node);
+            container.document().page().client().request_sequential_focus_navigation_in_remote_navigable(as<HTML::RemoteNavigable>(*container.content_navigable()), value != 0);
+            return;
+        }
+        case RustFFI::FocusAction::RequestSequentialFocusNavigationInRemoteParent: {
+            auto& document = as<Document>(*node);
+            document.page().client().request_sequential_focus_navigation_in_remote_parent(as<HTML::LocalNavigable>(*document.navigable()), value != 0);
             return;
         }
         case RustFFI::FocusAction::PublishFocusState: {
@@ -4377,7 +4140,7 @@ public:
         VERIFY_NOT_REACHED();
     }
 
-    static double marquee_step(Node* marquee, RustFFI::MarqueeStep step, double value, u64 generation)
+    static void marquee_step(Node* marquee, RustFFI::MarqueeStep step, double value, u64 generation)
     {
         auto& element = as<HTML::HTMLElement>(*marquee);
         auto& document = element.document();
@@ -4409,33 +4172,24 @@ public:
             MUST(mover->append_child(MUST(create_element(document, HTML::TagNames::slot, Namespace::HTML))));
             MUST(container->append_child(mover));
             MUST(shadow_root->append_child(container));
-            return 0;
+            return;
         }
-        // The sizes leave out transforms, as the translation of the mover does.
-        case RustFFI::MarqueeStep::ContainerWidth:
-            return RustFFI::rust_dom_element_layout_metric(&container(), RustFFI::LayoutMetric::OffsetWidth);
-        case RustFFI::MarqueeStep::ContainerHeight:
-            return RustFFI::rust_dom_element_layout_metric(&container(), RustFFI::LayoutMetric::OffsetHeight);
-        case RustFFI::MarqueeStep::MoverWidth:
-            return RustFFI::rust_dom_element_layout_metric(&mover(), RustFFI::LayoutMetric::OffsetWidth);
-        case RustFFI::MarqueeStep::MoverHeight:
-            return RustFFI::rust_dom_element_layout_metric(&mover(), RustFFI::LayoutMetric::OffsetHeight);
         case RustFFI::MarqueeStep::MoveHorizontally:
             mover().set_attribute_value(HTML::AttributeNames::style, Utf16String::formatted("translate: {}px", value));
-            return 0;
+            return;
         case RustFFI::MarqueeStep::MoveVertically:
             mover().set_attribute_value(HTML::AttributeNames::style, Utf16String::formatted("translate: 0 {}px", value));
-            return 0;
+            return;
         case RustFFI::MarqueeStep::ResetPosition:
             if (element.shadow_root())
                 mover().remove_attribute(HTML::AttributeNames::style);
-            return 0;
+            return;
         case RustFFI::MarqueeStep::ScheduleFrame:
             document.schedule_marquee_frame(element, generation);
-            return 0;
+            return;
         case RustFFI::MarqueeStep::CancelFrame:
             document.cancel_marquee_frame(element);
-            return 0;
+            return;
         }
         VERIFY_NOT_REACHED();
     }
@@ -4767,11 +4521,6 @@ public:
             input->form_owner_changed();
     }
 
-    static void enqueue_form_associated_callback_reaction(Node* element, Node* form)
-    {
-        as<HTML::HTMLElement>(*element).enqueue_a_form_associated_callback_reaction(form ? &as<HTML::HTMLFormElement>(*form) : nullptr);
-    }
-
     static void set_has_form_or_fieldset_element(Node* document)
     {
         as<Document>(*document).set_has_form_or_fieldset_element();
@@ -4836,16 +4585,6 @@ public:
         static_cast<DOMTokenList*>(list)->associated_attribute_changed();
     }
 
-    static void enqueue_form_disabled_callback_reaction(Node* element, bool is_disabled)
-    {
-        as<HTML::HTMLElement>(*element).enqueue_a_form_disabled_callback_reaction(is_disabled);
-    }
-
-    static void enqueue_form_reset_callback_reaction(Node* element)
-    {
-        as<HTML::HTMLElement>(*element).enqueue_a_custom_element_callback_reaction(HTML::CustomElementReactionNames::formResetCallback);
-    }
-
     static void run_reset_algorithm(Node* element)
     {
         as<HTML::HTMLElement>(*element).reset_algorithm();
@@ -4862,9 +4601,28 @@ public:
 
 template<RustFFI::InsertionKind kind>
 static constexpr RustFFI::InsertionHooks s_rust_insertion_hooks {
-    .run_insertion_steps = RustDOMHooks::run_insertion_steps<kind>,
+    .run_insertion_steps = RustDOMHooks::run_insertion_steps,
     .end_insertion = RustDOMHooks::end_insertion<kind>,
 };
+
+// NB: What the Rust bindings do for custom elements, which libweb_rust calls through its DOM hooks. Defined in
+//     Libraries/LibWeb/Bindings/Rust/src/html.
+extern "C" {
+HTML::CustomElementDefinition* web_rust_custom_element_registry_definition_with_name_and_local_name(HTML::CustomElementRegistry*, size_t name, size_t local_name);
+bool web_rust_custom_element_registry_is_scoped(HTML::CustomElementRegistry*);
+void web_rust_custom_element_registry_append_scoped_document(HTML::CustomElementRegistry*, Node* document);
+size_t web_rust_custom_element_definition_name(HTML::CustomElementDefinition*, RustFFI::DefinitionName);
+bool web_rust_custom_element_definition_flag(HTML::CustomElementDefinition*, RustFFI::DefinitionFlag);
+void* web_rust_custom_element_definition_lifecycle_callback(HTML::CustomElementDefinition*, RustFFI::LifecycleCallback);
+bool web_rust_custom_element_definition_observes_attribute(HTML::CustomElementDefinition*, size_t attribute_name);
+bool web_html_upgrade_an_element_and_report(Node* element, HTML::CustomElementDefinition*);
+Node* web_html_construct_autonomous_custom_element_and_report(Node* document, size_t local_name, size_t prefix, HTML::CustomElementRegistry*, HTML::CustomElementDefinition*);
+void web_html_invoke_custom_element_callback(Node* element, void* callback);
+void web_html_invoke_custom_element_adopted_callback(Node* element, void* callback, Node* old_document, Node* new_document);
+void web_html_invoke_custom_element_attribute_changed_callback(Node* element, void* callback, size_t attribute_name, size_t old_value, size_t new_value, size_t namespace_);
+void web_html_invoke_custom_element_form_associated_callback(Node* element, void* callback, Node* form);
+void web_html_invoke_custom_element_form_disabled_callback(Node* element, void* callback, bool is_disabled);
+}
 
 static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .insertion = s_rust_insertion_hooks<RustFFI::InsertionKind::Dom>,
@@ -4918,7 +4676,6 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .selection_moved_by_user = Selection::RustSelectionHooks::selection_moved_by_user,
     .window_inner_height = Selection::RustSelectionHooks::window_inner_height,
     .style_engine_staged_first_input = RustDOMHooks::style_engine_staged_first_input,
-    .custom_element_definition_disables_shadow = RustDOMHooks::custom_element_definition_disables_shadow,
     .construct_shadow_root = RustDOMHooks::construct_shadow_root,
     .drop_hook_exception = [](RustFFI::HookException* exception) { WebIDL::discard_exception(take_hook_exception(*exception)); },
     .presentational_hints = {
@@ -4929,18 +4686,13 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .box_kind = RustDOMHooks::box_kind,
     .element_steps = {
         .document_title_changed = RustDOMHooks::document_title_changed,
-        .image_map_areas_need_publication = RustDOMHooks::image_map_areas_need_publication,
         .disabled_state_may_have_changed = RustDOMHooks::disabled_state_may_have_changed,
         .form_owner_changed = RustDOMHooks::form_owner_changed,
-        .enqueue_form_associated_callback_reaction = RustDOMHooks::enqueue_form_associated_callback_reaction,
         .set_has_form_or_fieldset_element = RustDOMHooks::set_has_form_or_fieldset_element,
         .click_labeled_control = RustDOMHooks::click_labeled_control,
         .create_dom_token_list = RustDOMHooks::create_dom_token_list,
         .dom_token_list_attribute_changed = RustDOMHooks::dom_token_list_attribute_changed,
-        .enqueue_form_disabled_callback_reaction = RustDOMHooks::enqueue_form_disabled_callback_reaction,
-        .enqueue_form_reset_callback_reaction = RustDOMHooks::enqueue_form_reset_callback_reaction,
         .run_reset_algorithm = RustDOMHooks::run_reset_algorithm,
-        .create_html_element = RustDOMHooks::create_html_element,
         .create_user_agent_shadow_root = RustDOMHooks::create_user_agent_shadow_root,
         .svg_title_element_set_text = RustDOMHooks::svg_title_element_set_text,
         .obtain_theme_color = RustDOMHooks::obtain_theme_color,
@@ -5026,6 +4778,9 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .image_step = HTML::HTMLImageElement::rust_image_step,
         .image_request_step = HTML::HTMLImageElement::rust_image_request_step,
         .queue_image_continuation = HTML::web_rust_html_image_queue_continuation,
+        .decoded_image_vector_natural_size = HTML::web_rust_decoded_image_data_vector_natural_size,
+        .create_image_client_set = web_rust_css_image_resources_create_client_set,
+        .drop_image_client_set = web_rust_css_image_resources_drop_client_set,
         .link_step = HTML::HTMLLinkElement::rust_link_step,
         .rendered_text_box = HTML::HTMLElement::rust_rendered_text_box,
         .aria_step = HTML::HTMLElement::rust_aria_step,
@@ -5041,7 +4796,6 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .editing = {
         .dispatch_history_input_event = Editing::RustEditingHooks::dispatch_history_input_event,
         .editing_history_state_changed = Editing::RustEditingHooks::editing_history_state_changed,
-        .create_element_named = Editing::RustEditingHooks::create_element_named,
         .set_inline_style_property = Editing::RustEditingHooks::set_inline_style_property,
         .parse_a_css_color = Editing::RustEditingHooks::parse_a_css_color,
         .author_style_sheet_sets_white_space = Editing::RustEditingHooks::author_style_sheet_sets_white_space,
@@ -5078,6 +4832,22 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .script_may_access_clipboard = Web::EventHandler::script_may_access_clipboard,
         .fire_clipboard_event = Web::EventHandler::fire_clipboard_event,
         .copy_selected_contents = Web::EventHandler::copy_selected_contents,
+    },
+    .custom_elements = {
+        .definition_with_name_and_local_name = web_rust_custom_element_registry_definition_with_name_and_local_name,
+        .is_scoped = web_rust_custom_element_registry_is_scoped,
+        .append_scoped_document = web_rust_custom_element_registry_append_scoped_document,
+        .definition_name = web_rust_custom_element_definition_name,
+        .definition_flag = web_rust_custom_element_definition_flag,
+        .definition_lifecycle_callback = web_rust_custom_element_definition_lifecycle_callback,
+        .definition_observes_attribute = web_rust_custom_element_definition_observes_attribute,
+        .upgrade_an_element_and_report = web_html_upgrade_an_element_and_report,
+        .construct_autonomous_custom_element_and_report = web_html_construct_autonomous_custom_element_and_report,
+        .invoke_callback = web_html_invoke_custom_element_callback,
+        .invoke_adopted_callback = web_html_invoke_custom_element_adopted_callback,
+        .invoke_attribute_changed_callback = web_html_invoke_custom_element_attribute_changed_callback,
+        .invoke_form_associated_callback = web_html_invoke_custom_element_form_associated_callback,
+        .invoke_form_disabled_callback = web_html_invoke_custom_element_form_disabled_callback,
     },
 };
 

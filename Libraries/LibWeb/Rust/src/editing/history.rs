@@ -62,6 +62,7 @@ use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::strings::{BorrowedString, units_equal, units_slice};
 use crate::dom::trace::WrappableMember;
 use crate::editing::command_values::Command;
+use crate::editing::formatting::attribute_value;
 use crate::html::text_area;
 use crate::html::text_control::{self, SelectionMode, SelectionSource};
 use crate::selection::caret_navigation::deep_equivalent_for_editing;
@@ -75,7 +76,6 @@ const MAXIMUM_UNDO_STACK_DEPTH: usize = 1000;
 
 /// The kind of user action that created (or was merged into) an undo step, used to decide which subsequent actions may
 /// coalesce into it.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UndoStepCategory {
     Insertion,
@@ -573,8 +573,7 @@ fn set_or_remove_attribute(
             );
         }
         None => {
-            // SAFETY: The name lives for the call.
-            let name = unsafe { BorrowedString::from_raw(local_name.raw_identity()) };
+            let name = BorrowedString::of(local_name);
             crate::dom::attributes::remove_an_attribute_by_name(main_thread, element, name);
         }
     }
@@ -1518,18 +1517,6 @@ pub(crate) fn remove_attribute(main_thread: &mut MainThread<'_>, element: NodeRe
     }
 }
 
-/// The value of the attribute of `element` whose qualified name is `name`, if it has one.
-fn attribute_value(
-    main_thread: &mut MainThread<'_>,
-    element: NodeRef,
-    name: &ak::Utf16FlyString,
-) -> Option<ak::Utf16String> {
-    // SAFETY: The name lives for the call.
-    let qualified_name = unsafe { BorrowedString::from_raw(name.raw_identity()) };
-    let index = crate::dom::attributes::get_an_attribute_by_name(main_thread, element, qualified_name)?;
-    Some(crate::dom::attributes::attribute_value_at(element, index))
-}
-
 /// Removes the attribute `name` of `element`, a clone that is not in the tree yet, as staging content: the eventual
 /// insertion of the completed clone records its state whole.
 pub(crate) fn remove_staging_attribute(main_thread: &mut MainThread<'_>, element: NodeRef, name: &ak::Utf16FlyString) {
@@ -1652,7 +1639,7 @@ pub(crate) fn insert_node_into_range(main_thread: &mut MainThread<'_>, range: &R
     let mut reference_node = if is_text {
         Some(start_container)
     } else {
-        core::iter::successors(start_container.first_child(), |child| child.next_sibling()).nth(start_offset as usize)
+        start_container.children().nth(start_offset as usize)
     };
 
     // 5. Let parent be range's start node if referenceNode is null, and referenceNode's parent otherwise.
@@ -1846,19 +1833,6 @@ pub(crate) fn selection_changed(main_thread: &mut MainThread<'_>, document: Node
     }
 }
 
-/// Runs `steps` with the main thread token and the node `node` is.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-unsafe fn with_node<R>(node: &NodeCell, steps: impl FnOnce(&mut MainThread<'_>, NodeRef) -> R) -> R {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    steps(&mut main_thread, node)
-}
-
 /// Starts recording a user editing action at `editing_host` onto the editing history of `document`, the document whose
 /// execCommand() runs, which the editing host need not be in.
 pub(crate) fn begin_recording(
@@ -1886,17 +1860,14 @@ pub(crate) fn end_recording(main_thread: &mut MainThread<'_>, document: NodeRef)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_history_proxy_mutation_scope(document: &NodeCell, enter: bool) {
     // SAFETY: Guaranteed by the caller.
-    unsafe {
-        with_node(document, |_, document| {
-            if let Some(history) = history_of(&document) {
-                let mut state = history.state.borrow_mut();
-                if enter {
-                    state.proxy_mutation_depth += 1;
-                } else {
-                    state.proxy_mutation_depth -= 1;
-                }
-            }
-        });
+    let (_, document) = unsafe { main_thread_and_node(document) };
+    if let Some(history) = history_of(&document) {
+        let mut state = history.state.borrow_mut();
+        if enter {
+            state.proxy_mutation_depth += 1;
+        } else {
+            state.proxy_mutation_depth -= 1;
+        }
     }
 }
 
@@ -1908,7 +1879,8 @@ pub unsafe extern "C" fn rust_editing_history_proxy_mutation_scope(document: &No
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_history_selection_changed(document: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(document, selection_changed) }
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+    selection_changed(&mut main_thread, document);
 }
 
 /// Tells the editing history of `document` that the DOM changed, see EditingHistory::notify_dom_mutation().
@@ -1919,7 +1891,8 @@ pub unsafe extern "C" fn rust_editing_history_selection_changed(document: &NodeC
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_history_notify_dom_mutation(document: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    unsafe { with_node(document, |_, document| notify_dom_mutation(document)) }
+    let (_, document) = unsafe { main_thread_and_node(document) };
+    notify_dom_mutation(document);
 }
 
 /// Whether the editing history of `document` has a step to undo, or to redo.
@@ -1952,11 +1925,8 @@ pub(crate) fn apply_history_action(main_thread: &mut MainThread<'_>, document: N
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_perform_history_action(document: &NodeCell, action: HistoryAction) {
     // SAFETY: Guaranteed by the caller.
-    unsafe {
-        with_node(document, |main_thread, document| {
-            perform_history_action(main_thread, document, action);
-        });
-    }
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+    perform_history_action(&mut main_thread, document, action);
 }
 
 /// Undoes or redoes the next step of the editing history of `document`, as the user does, firing the beforeinput event
@@ -1982,12 +1952,9 @@ pub(crate) fn perform_history_action(main_thread: &mut MainThread<'_>, document:
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_history_forget_steps_for(editing_host: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    unsafe {
-        with_node(editing_host, |main_thread, editing_host| {
-            if let Some(history) = history_of(&editing_host.document()) {
-                history.forget_steps_for(main_thread, editing_host);
-            }
-        });
+    let (mut main_thread, editing_host) = unsafe { main_thread_and_node(editing_host) };
+    if let Some(history) = history_of(&editing_host.document()) {
+        history.forget_steps_for(&mut main_thread, editing_host);
     }
 }
 

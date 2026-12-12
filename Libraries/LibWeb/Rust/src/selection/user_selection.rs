@@ -24,17 +24,8 @@ use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
-/// The used value of `user-select` on `node`, which the steps only read of an element.
-fn used_value(main_thread: &MainThread<'_>, node: NodeRef) -> u8 {
-    used_user_select_of_node(main_thread, node)
-}
-
 fn is_contain_element(main_thread: &MainThread<'_>, node: NodeRef) -> bool {
-    node.is_element() && used_value(main_thread, node) == user_select::CONTAIN
-}
-
-fn is_inclusive_ancestor_of(main_thread: &MainThread<'_>, node: NodeRef, other: NodeRef) -> bool {
-    node.read(main_thread).is_inclusive_ancestor_of(other.read(main_thread))
+    node.is_element() && used_user_select_of_node(main_thread, node) == user_select::CONTAIN
 }
 
 fn length(main_thread: &MainThread<'_>, node: NodeRef) -> usize {
@@ -85,13 +76,13 @@ pub(crate) fn set_user_selection(
         //     all. This takes care of the "selection trying to escape from a contain" case.
         while !is_contain_element(main_thread, potential_contain_node)
             && let Some(parent) = potential_contain_node.parent()
-            && !is_inclusive_ancestor_of(main_thread, potential_contain_node, focus_node)
+            && !potential_contain_node.is_inclusive_ancestor_of(focus_node)
         {
             potential_contain_node = parent;
         }
 
         if is_contain_element(main_thread, potential_contain_node)
-            && !is_inclusive_ancestor_of(main_thread, potential_contain_node, focus_node)
+            && !potential_contain_node.is_inclusive_ancestor_of(focus_node)
         {
             if is_before(focus_node, potential_contain_node) {
                 focus_offset = 0;
@@ -118,7 +109,7 @@ pub(crate) fn set_user_selection(
                 potential_contain_node = parent;
             }
             if is_contain_element(main_thread, potential_contain_node)
-                && !is_inclusive_ancestor_of(main_thread, potential_contain_node, anchor_node)
+                && !potential_contain_node.is_inclusive_ancestor_of(anchor_node)
             {
                 let moved = if is_before(potential_contain_node, anchor_node) {
                     move_focus_after_node(potential_contain_node, &mut focus_node, &mut focus_offset)
@@ -146,7 +137,7 @@ pub(crate) fn set_user_selection(
             // A selection started outside of this element must not end in this element. If the user attempts to create
             // such a selection, the UA must instead end the selection range at the element boundary.
             while let Some(parent) = focus_node.parent()
-                && used_value(main_thread, parent) == user_select::NONE
+                && used_user_select_of_node(main_thread, parent) == user_select::NONE
             {
                 focus_node = parent;
             }
@@ -168,7 +159,7 @@ pub(crate) fn set_user_selection(
             // element is selected and the used value of 'user-select' on its parent is 'all', then the parent must be
             // included in the selection, recursively.
             while let Some(parent) = focus_node.parent()
-                && used_value(main_thread, parent) == user_select::ALL
+                && used_user_select_of_node(main_thread, parent) == user_select::ALL
             {
                 if anchor_node == focus_node {
                     anchor_node = parent;
@@ -385,9 +376,7 @@ pub unsafe extern "C" fn rust_selection_line_bounds(
     end: &mut usize,
 ) {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let text = unsafe { NodeRef::from_cell(text, &main_thread) };
+    let (main_thread, text) = unsafe { main_thread_and_node(text) };
     (*start, *end) = line_bounds_in_text(&main_thread, text, offset);
 }
 

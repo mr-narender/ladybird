@@ -30,7 +30,6 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/HTML/LocalNavigable.h>
-#include <LibWeb/Layout/Box.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/RenderDocument.h>
 #include <LibWeb/Page/Page.h>
@@ -740,7 +739,7 @@ static bool property_needs_layout_for_resolved_value(DOM::AbstractElement abstra
 
     case PropertyID::Transform: {
         auto const* transform = static_cast<ComputedValues::TransformValues const*>(style.style_group_payload(StyleGroupIndex::TransformValues));
-        return transform && transform->has_transformations();
+        return transform && transform->transformations.pointer;
     }
 
     case PropertyID::TransformOrigin:

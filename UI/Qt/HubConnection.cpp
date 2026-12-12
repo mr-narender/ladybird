@@ -11,11 +11,15 @@
 #include <LibWebView/CrashReportOutbox.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/Bookmarks.h>
+#include <UI/Qt/ExtensionInstall.h>
+#include <UI/Qt/ExtensionPopover.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/RemoteDownloads.h>
 #include <UI/Qt/RemoteView.h>
+#include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/WebUIPage.h>
+#include <UI/Qt/WindowToolbar.h>
 
 namespace Ladybird {
 
@@ -389,11 +393,6 @@ void HubConnection::app_open_urls_in_new_tabs(Vector<URL::URL> urls)
     Application::the().open_urls_in_new_tabs(urls);
 }
 
-void HubConnection::app_activate_or_open_tab_with_url(URL::URL url)
-{
-    Application::the().activate_or_open_tab_with_url(url);
-}
-
 void HubConnection::app_open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate is_private, Web::HTML::ActivateTab activate_tab)
 {
     Application::the().open_view_in_new_tab(view_id, source_view_id, is_private, activate_tab);
@@ -471,21 +470,61 @@ void HubConnection::pip_close(u64 view_id)
     Application::the().close_picture_in_picture_window(view_id);
 }
 
-// FIXME: Show the toolbar buttons of extensions, and their popups.
-void HubConnection::extension_actions_changed(Vector<Hub::ExtensionAction>)
+void HubConnection::extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions)
 {
+    set_extension_actions(move(actions), has_loaded_extensions);
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        if (auto* window = as_if<BrowserWindow>(widget))
+            window->toolbar().update_extensions_button();
+    }
 }
 
-void HubConnection::extension_popup_open(u64, u64, String, Gfx::IntSize)
+// The popup shows in the window of the tab that it is part of, while that window shows the tab. Otherwise, the user has
+// moved on before it opened, so it closes.
+void HubConnection::extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, Gfx::IntSize size)
 {
+    auto* owner_view = RemoteView::find(owner_view_id);
+    auto* window = Application::the().window_of_view(owner_view_id);
+    auto* tab = window ? window->current_tab() : nullptr;
+    if (!owner_view || !tab || !tab->is_loaded() || &tab->view() != owner_view) {
+        async_extension_popup_dismissed(view_id);
+        return;
+    }
+
+    // NB: The header names the extension as the Hub knows it, never as its page calls itself.
+    auto extension_name = qstring_from_ak_string(extension_id);
+    for (auto const& action : extension_actions()) {
+        if (action.extension_id == extension_id)
+            extension_name = qstring_from_ak_string(action.display_name);
+    }
+    window->toolbar().show_extension_popup(*owner_view, view_id, extension_id, extension_name, size);
 }
 
-void HubConnection::extension_popup_resize(u64, Gfx::IntSize)
+void HubConnection::extension_popup_resize(u64 view_id, Gfx::IntSize size)
 {
+    if (auto* popover = ExtensionPopover::find(view_id))
+        popover->set_page_size(size);
 }
 
-void HubConnection::extension_popup_close(u64)
+void HubConnection::extension_popup_close(u64 view_id)
 {
+    if (auto* popover = ExtensionPopover::find(view_id))
+        popover->close();
+}
+
+void HubConnection::extension_install_prompt(Hub::ExtensionInstallPrompt prompt)
+{
+    show_extension_install_prompt(prompt);
+}
+
+void HubConnection::extension_notice(String title, String text)
+{
+    show_extension_notice(title, text);
+}
+
+void HubConnection::choose_extension_to_install()
+{
+    Ladybird::choose_extension_to_install();
 }
 
 void HubConnection::media_session_update(Optional<Web::MediaSession::MediaSessionState> state)
@@ -907,6 +946,11 @@ void HubConnection::settings_changed(ByteString settings_json, u64 last_applied_
     if (WebView::Settings::changes_between(current_settings.as_object(), new_settings).is_empty())
         return;
     Application::settings().replace_with_json(settings.value(), WebView::Settings::PersistChange::No);
+}
+
+void HubConnection::private_host_settings_forgotten()
+{
+    Application::settings().forget_private_host_settings();
 }
 
 void HubConnection::view_request_context_menu(u64 view_id, WebView::ContextMenuRequest request)

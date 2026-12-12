@@ -211,11 +211,12 @@ fn intrinsic_of(vm: &Vm, cell: Option<Gc<CellHeader>>) -> Option<Intrinsic> {
 }
 
 /// The intrinsics the compiler knows by their native functions (of any realm).
-static NATIVE_INTRINSICS: [(&RawNativeFunctionPointer, Intrinsic); 25] = [
+static NATIVE_INTRINSICS: [(&RawNativeFunctionPointer, Intrinsic); 26] = [
     (&function_prototype::APPLY_FUNCTION, Intrinsic::FunctionPrototypeApply),
     (&function_prototype::CALL_FUNCTION, Intrinsic::FunctionPrototypeCall),
     (&array_constructor::IS_ARRAY_FUNCTION, Intrinsic::ArrayIsArray),
     (&array_prototype::PUSH_FUNCTION, Intrinsic::ArrayPrototypePush),
+    (&array_prototype::SHIFT_FUNCTION, Intrinsic::ArrayPrototypeShift),
     (&array_prototype::SLICE_FUNCTION, Intrinsic::ArrayPrototypeSlice),
     (&array_prototype::SPLICE_FUNCTION, Intrinsic::ArrayPrototypeSplice),
     (
@@ -1249,8 +1250,11 @@ impl SnapshotBuilder<'_> {
                 .map(|builtin| builtin as u8),
             ..CallFeedbackSnapshot::default()
         };
-        if monomorphic {
+        let direct_target = direct_call_target(call);
+        if monomorphic || direct_target.is_some() {
             snapshot.inline_executable = self.inline_executable_index(target, entry);
+        }
+        if monomorphic {
             if flags & call_feedback_flags::SAW_CONSTRUCT != 0 {
                 snapshot.construct = self.construct_target(target, entry);
             }
@@ -1260,7 +1264,7 @@ impl SnapshotBuilder<'_> {
         }
         // NB: The environment of a direct call's function environment is the target's, so closures with their own
         //     environments are only called directly if they need no function environment.
-        if let Some((function, closures)) = direct_call_target(call)
+        if let Some((function, closures)) = direct_target
             && let Some(environment) = self.direct_call_environment(function)
             && !(closures && environment.is_some())
         {
@@ -1390,9 +1394,15 @@ impl SnapshotBuilder<'_> {
         let property_caches = self.snapshot.end(property_caches);
         let object_shape_caches = self.snapshot.begin();
         for cache in executable.object_shape_caches() {
-            let row = cache.shape.get().map(|shape| ObjectShapeCacheSnapshot {
-                shape: self.shape(shape),
-                property_offsets: self.snapshot.add(&cache.property_offsets.borrow()),
+            let row = cache.shape.get().map(|shape| {
+                let offsets = self.snapshot.begin();
+                for index in 0..cache.property_offsets.size() {
+                    self.snapshot.push(cache.property_offsets.get(index));
+                }
+                ObjectShapeCacheSnapshot {
+                    shape: self.shape(shape),
+                    property_offsets: self.snapshot.end(offsets),
+                }
             });
             self.snapshot.push(row);
         }
@@ -1449,6 +1459,7 @@ impl SnapshotBuilder<'_> {
             },
             feedback,
             property_caches,
+            property_caches_address: executable.property_lookup_caches().as_ptr() as u64,
             cell: self.cell(executable),
             function: entry.function.map(|function| match function {
                 InlinedFunction::Ecmascript(function) => self.inlined_function(function),
