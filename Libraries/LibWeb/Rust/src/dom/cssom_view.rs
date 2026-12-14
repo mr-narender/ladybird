@@ -18,6 +18,7 @@ use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeType;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::range::{RangeCell, range_boundary_points, range_contains_node};
+use crate::html::input_shadow_tree;
 use crate::layout::FfiCssPixelRect;
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::layout::script_entries::{TextRange, text_range_rects};
@@ -30,7 +31,6 @@ use crate::painting::{client_rects, paintable_geometry, style_queries};
 use crate::render_state::{DocumentHost, ScriptForcedRead};
 use crate::stage::MainThread;
 use crate::stage::OnMainThread;
-use core::ptr::NonNull;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -256,12 +256,16 @@ fn scroll_size(main_thread: &mut MainThread<'_>, element: NodeRef, metric: Layou
         GeometryRead::ScrollHeight
     };
     let facts = hooks::prepare_geometry_read(main_thread, element, read);
+    let scrolling_element = element_for_scrolling(main_thread, element);
     let host = host_of(main_thread, element).expect("an active document has a render state");
     let viewport_slot = host
         .row_identities(forced_read())
         .bound_viewport_row()
         .expect("an active document has a viewport box");
     let element_slot = layout_node(main_thread, host, element);
+    let scrolling_slot = (scrolling_element != element)
+        .then(|| layout_node(main_thread, host, scrolling_element))
+        .flatten();
     let size_of = |rect: CssPixelRect| if is_width { rect.width } else { rect.height };
     let (viewport_scrollable_overflow_rect, element_scrolling_area) = host.read_rows(forced_read(), true, |rows| {
         assert!(rows.paintable_row_is_populated(viewport_slot));
@@ -270,6 +274,15 @@ fn scroll_size(main_thread: &mut MainThread<'_>, element: NodeRef, metric: Layou
         let element_scrolling_area = element_slot
             .filter(|&slot| rows.paintable_row_is_populated(slot))
             .map(|slot| {
+                // INTEROP: A text field's scrolling area is that of the box its text scrolls in, grown by the field's
+                //          padding and anything else beside that box.
+                if let Some(scrolling_slot) = scrolling_slot.filter(|&inner| rows.paintable_row_is_populated(inner)) {
+                    let padding_box_size =
+                        |slot| size_of(paintable_geometry::first_fragment_padding_box_rect(rows, slot));
+                    let beside = padding_box_size(slot) - padding_box_size(scrolling_slot);
+                    return paintable_geometry::scrollable_overflow_rect(rows, scrolling_slot)
+                        .map(|rect| unscaled(size_of(rect) + beside, effective_zoom(rows, slot)));
+                }
                 paintable_geometry::scrollable_overflow_rect(rows, slot)
                     .map(|rect| unscaled(size_of(rect), effective_zoom(rows, slot)))
             });
@@ -567,10 +580,6 @@ fn scroll_window(
     hooks::scroll_step(main_thread, element, ScrollStep::ScrollWindow, &arguments, promise);
 }
 
-unsafe extern "C" {
-    fn web_html_input_element_scrolling_box_element(element: NonNull<NodeCell>) -> Option<NonNull<NodeCell>>;
-}
-
 /// The element whose box scrolls for the scrolling members of `element`.
 /// INTEROP: The text of a text field scrolls in a box inside the field, which other engines scroll for the field's
 ///          scrollTop, scrollLeft, scroll(), scrollTo() and scrollBy().
@@ -580,12 +589,7 @@ fn element_for_scrolling(main_thread: &mut MainThread<'_>, element: NodeRef) -> 
     }
     // NB: A field makes the box its text is in as layout is brought up to date for it.
     hooks::prepare_geometry_read(main_thread, element, GeometryRead::ScrollLeft);
-    // SAFETY: The element is a live input element, and the call is made on the main thread.
-    let inner = unsafe { web_html_input_element_scrolling_box_element(NonNull::from(element.cell())) };
-    // SAFETY: The input element keeps its inner text element alive.
-    inner.map_or(element, |inner| unsafe {
-        NodeRef::from_cell(inner.as_ref(), main_thread)
-    })
+    input_shadow_tree::inner_text_element(element).unwrap_or(element)
 }
 
 /// The host and row of the scrolling box of `element`, its effective zoom and whether it has a committed box, or none if

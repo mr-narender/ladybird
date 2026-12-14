@@ -431,8 +431,11 @@ pub mod keyed_feedback_bits {
     pub const OTHER_ELEMENTS: u32 = 1 << 7;
     pub const OUT_OF_BOUNDS: u32 = 1 << 8;
     pub const TYPED_ARRAY_SHIFT: u32 = 9;
+    /// Runtime kind IDs can have gaps between the kinds supported by the JIT.
+    pub const TYPED_ARRAY_MASK: u32 = MAGICAL_LENGTH - (1 << TYPED_ARRAY_SHIFT);
     /// GetLength receivers with the array's magical length property.
     pub const MAGICAL_LENGTH: u32 = 1 << 24;
+    pub const DIRECT_INDEXED_GETTER: u32 = 1 << 25;
 }
 
 impl CallFeedbackSnapshot {
@@ -731,27 +734,27 @@ pub struct NativeCallTarget {
     /// where native functions do not return their completion in two
     /// registers, and JIT code leaves calls of them to the runtime.
     pub entry: Option<core::num::NonZeroU64>,
-    /// Where the function, a getter of a platform object attribute backed by
-    /// a field, finds the wrapper it would return, if it is one and the
-    /// interpreter validated the cache entry for it (see
-    /// `PropertyLookupCacheEntry::getter`).
-    pub direct_getter: Option<DirectGetterFields>,
+    /// A field the embedder can read without running the native function.
+    pub direct_getter: Option<&'static DirectGetter>,
 }
 
-/// The byte offsets a `DirectGetterFunction` reads: the implementation of a
-/// wrapper, the field of the implementation the attribute returns, the weak
-/// reference of an implementation to its main world wrapper, and the cell of
-/// that weak reference. The getter returns the main world wrapper of the
-/// field's implementation, or null for a null field. The field holds a
-/// compressed cell pointer if `implementation_value_is_compressed`, and a
-/// full one otherwise.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DirectGetterFields {
-    pub wrapper_implementation: u32,
-    pub implementation_value: u32,
-    pub implementation_value_is_compressed: bool,
-    pub main_world_wrapper: u32,
-    pub weak_impl_value: u32,
+pub use libjs_abi::direct_getter::{
+    ClassIdRange, DirectGetter, DirectGetterClass, DirectGetterField, FieldKind, WrapperLink, WrapperOffsets,
+};
+
+pub fn direct_getter_repr(value: FieldKind) -> crate::code::Repr {
+    use crate::code::Repr;
+    match value {
+        FieldKind::Pointer | FieldKind::CompressedPointer => Repr::Tagged,
+        FieldKind::Float32 | FieldKind::Float64 => Repr::Float64,
+        FieldKind::Flag | FieldKind::HasCompressedPointer => Repr::Bool,
+        FieldKind::Int16
+        | FieldKind::Int32
+        | FieldKind::Uint8
+        | FieldKind::Uint16
+        | FieldKind::Uint32
+        | FieldKind::IndexedLength => Repr::Int32,
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -938,6 +941,12 @@ pub enum Intrinsic {
     ArrayConstructor,
     /// `Object`, the constructor, called as a function.
     ObjectConstructor,
+    /// `Number`, the constructor, called as a function.
+    NumberConstructor,
+    /// `isNaN`.
+    GlobalIsNaN,
+    /// `Number.isNaN`.
+    NumberIsNaN,
     /// `Boolean`, the constructor, called as a function.
     BooleanConstructor,
     /// The getter of `%TypedArray%.prototype.length`.
@@ -1097,6 +1106,13 @@ impl Intrinsic {
                 reads: Locations::SHAPES.union(Locations::ELEMENTS_AND_COUNTS),
                 writes: Locations::NONE,
             }),
+            Intrinsic::NumberConstructor => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[HelperOperand::Value],
+                result: HelperResult::Value,
+                reads: Locations::NONE,
+                writes: Locations::NONE,
+            }),
             Intrinsic::ObjectIs => Some(HelperCall {
                 receiver: HelperOperand::Value,
                 arguments: &[HelperOperand::Value, HelperOperand::Value],
@@ -1176,6 +1192,7 @@ pub struct RuntimeInfo {
     /// opcode, or 0 if there is none. `codegen::slow_path_symbol()` names the
     /// function for each opcode and the calling convention it is called with.
     pub slow_paths: &'static [u64],
+    pub direct_indexed_getter: Option<&'static libjs_abi::direct_getter::DirectIndexedGetter>,
     /// `i64 libjs_jit_call(VM*, ExecutionContext*, u32 pc)`: runs the call
     /// instruction at `pc` to completion, writes its result into its
     /// destination slot, and returns a slow path control word.
@@ -1434,6 +1451,11 @@ pub struct DynamicCallLayout {
     pub executable_registers_and_locals_and_constants_count: u32,
     /// `Shape::realm` (pointer).
     pub shape_realm: u32,
+    /// The exact class and fields of bound functions, or 0 without bound call support.
+    pub bound_function_class: u64,
+    pub bound_function_target: u32,
+    pub bound_function_this: u32,
+    pub bound_function_argument_count: u32,
     /// `Object::Flag::IsRawNativeFunction`, or 0 if JIT code makes no
     /// dynamic calls of raw native functions.
     pub object_flag_is_raw_native_function: u16,
@@ -2236,6 +2258,8 @@ pub struct RuntimeLayout {
     pub object_flag_is_htmldda: u16,
     /// `Object::Flag::IsPlatformObject` and `Object::Flag::IsGlobalObject`.
     pub object_flag_is_platform_object: u16,
+    pub host_object_host_class: u32,
+    pub host_class_parent: u32,
     pub object_flag_is_global_object: u16,
     /// `Object::Flag::RequiresSlowAddOwnProperty`.
     pub object_flag_requires_slow_add_own_property: u16,

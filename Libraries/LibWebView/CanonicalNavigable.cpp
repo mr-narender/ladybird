@@ -5,6 +5,7 @@
  */
 
 #include <LibWebView/CanonicalNavigable.h>
+#include <LibWebView/RequestServerManager.h>
 
 #include <AK/AnyOf.h>
 #include <AK/Random.h>
@@ -26,8 +27,10 @@
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/ExtensionActions.h>
+#include <LibWebView/ExtensionBackgroundPage.h>
 #include <LibWebView/ExtensionContentScripts.h>
 #include <LibWebView/ExtensionPorts.h>
+#include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionWebNavigation.h>
 #include <LibWebView/ExtensionWebRequests.h>
 #include <LibWebView/PictureInPictureManager.h>
@@ -37,6 +40,11 @@
 #include <LibWebView/WebDriverBiDi.h>
 
 namespace WebView {
+
+NavigationFrame CanonicalNavigable::navigation_frame() const
+{
+    return { extension_frame_id(), m_parent ? static_cast<i64>(m_parent->extension_frame_id()) : -1 };
+}
 
 CanonicalNavigable::CanonicalNavigable(Web::HTML::CrossProcessId id, RefPtr<CanonicalDocument> container_document)
     : m_id(id)
@@ -708,8 +716,10 @@ CanonicalNavigable::InitializedDocument CanonicalNavigable::create_and_initializ
 CanonicalNavigable::~CanonicalNavigable()
 {
     if (m_active_session_history_entry) {
-        if (auto const& document = m_active_session_history_entry->document_state->document)
+        if (auto const& document = m_active_session_history_entry->document_state->document) {
             ExtensionPorts::document_did_go_away(document->id());
+            ExtensionWebNavigation::document_did_go_away(document->id());
+        }
         m_active_session_history_entry->document_state->document = nullptr;
     }
 }
@@ -1323,8 +1333,19 @@ ErrorOr<CanonicalNavigable::PlacedDocument> CanonicalNavigable::place_document(C
     NonnullRefPtr document_state = state;
     auto document_id = Application::the().allocate_ui_process_cross_process_id();
     auto active_host = active_document().host();
+
+    // AD-HOC: The spec sets a reused window's associated Document to the new document as it is created, after which
+    //         the browsing context's active document is no longer the initial about:blank, and no other document can
+    //         reuse that window. Here a document becomes active only once it is activated, so a document populated
+    //         for another navigation of this navigable may hold the window already. The document this state held
+    //         before is abandoned below, so it does not count.
+    auto window_is_taken = false;
+    for_each_populated_document_state([&](CanonicalDocumentState const& other_state) {
+        if (&other_state != &state && &other_state.populated_document->relevant_global_object() == &active_document().relevant_global_object())
+            window_is_taken = true;
+    });
     auto initialized = create_and_initialize_a_document(to_place.navigation_params, document_id,
-        active_host && active_host->is_open() ? ReuseInitialWindow::Yes : ReuseInitialWindow::No);
+        active_host && active_host->is_open() && !window_is_taken ? ReuseInitialWindow::Yes : ReuseInitialWindow::No);
 
     // A new process cannot reuse the displayed window, even if the documents' origins permit it.
     if (initialized.initialization.window.has<Web::HTML::ReusedWindow>()) {
@@ -1758,12 +1779,18 @@ static void tell_extensions_of_completion(CanonicalNavigable const& navigable, C
     if (document.extensions_were_told_of_completion())
         return;
     document.set_extensions_were_told_of_completion();
-    if (document.is_initial_about_blank() && !document.has_dispatched_dom_content_loaded()) {
-        document.set_has_dispatched_dom_content_loaded();
-        ExtensionWebNavigation::initial_about_blank_did_complete(navigable);
-        return;
+    // NB: The initial about:blank document of a frame loads only when document.open() replaced its contents, which
+    //     extensions do not see as a load, but they are told of the URL that document.open() gave it.
+    if (!document.is_initial_about_blank() || navigable.is_top_level_traversable()) {
+        if (document.is_initial_about_blank() && !document.has_dispatched_dom_content_loaded()) {
+            document.set_has_dispatched_dom_content_loaded();
+            ExtensionWebNavigation::initial_about_blank_did_complete(navigable);
+        } else {
+            ExtensionWebNavigation::active_document_did_complete(navigable);
+        }
     }
-    ExtensionWebNavigation::active_document_did_complete(navigable);
+    for (auto const& update : document.take_url_updates_before_completion())
+        ExtensionWebNavigation::navigation_did_commit(navigable, update.url, update.is_fragment ? ExtensionWebNavigation::Commit::Fragment : ExtensionWebNavigation::Commit::URLAndHistoryUpdate, update.url);
 }
 
 void CanonicalNavigable::document_completely_finished_loading(CanonicalDocument& document)
@@ -1780,11 +1807,19 @@ void CanonicalNavigable::document_did_dispatch_dom_content_loaded(CanonicalDocum
 {
     // NB: A document that document.open() replaced the contents of fires DOMContentLoaded again, which extensions are
     //     told of only once.
-    if (document.has_dispatched_dom_content_loaded())
+    // NB: Extensions are told of all the load of an initial about:blank document once it completes.
+    if (document.has_dispatched_dom_content_loaded() || document.is_initial_about_blank())
         return;
     document.set_has_dispatched_dom_content_loaded();
-    if (&document == &active_document())
-        ExtensionWebNavigation::active_document_did_dispatch_dom_content_loaded(*this);
+    if (&document != &active_document())
+        return;
+    ExtensionWebNavigation::active_document_did_dispatch_dom_content_loaded(*this);
+    if (is_top_level_traversable()) {
+        for (auto const& extension : Application::extension_registry().extensions()) {
+            if (auto* background_page = extension->background_page())
+                background_page->top_level_document_did_dispatch_dom_content_loaded(*this);
+        }
+    }
 }
 
 void CanonicalNavigable::send_completely_finished_loading_to_container() const
@@ -1947,6 +1982,7 @@ void CanonicalNavigable::did_commit_navigation(CanonicalSessionHistoryEntry& ent
     // document, the page that hosted the displaced one holds the navigable remotely from now on.
     if (document != previous_document) {
         ExtensionPorts::document_did_go_away(previous_document->id());
+        ExtensionWebNavigation::document_did_go_away(previous_document->id());
         ExtensionWebRequests::documents_may_have_gone_away();
         auto& traversable = top_level_traversable();
         auto previous_host = previous_document->host();

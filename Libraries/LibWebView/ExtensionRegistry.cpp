@@ -90,6 +90,13 @@ Vector<String> ExtensionRegistry::take_installed_warnings()
     return warnings;
 }
 
+Vector<String> ExtensionRegistry::take_forgotten_origins()
+{
+    Vector<String> origins;
+    FFI::web_extensions_registry_take_forgotten_origins(m_registry, &origins, append_string);
+    return origins;
+}
+
 Vector<String> ExtensionRegistry::prepare_installed_for_start(ProfileOwnership ownership, Vector<String>& warnings)
 {
     struct Lists {
@@ -249,6 +256,24 @@ ErrorOr<ExtensionRegistry::InstallAnswer, ExtensionError> ExtensionRegistry::ans
     return InstallAnswer { move(answer.id), MUST(change_of(change, {})) };
 }
 
+ExtensionRegistry::ManagementAnswer ExtensionRegistry::management_request(Extension const& caller, StringView function_name, StringView arguments_json) const
+{
+    Vector<FFI::FfiExtension const*> extensions;
+    extensions.ensure_capacity(m_extensions.size());
+    for (auto const& extension : m_extensions)
+        extensions.unchecked_append(extension->ffi_extension({}));
+    ManagementAnswer answer;
+    FFI::web_extensions_registry_management_request(
+        m_registry, caller.ffi_extension({}), extensions.data(), extensions.size(), bytes_of(function_name), bytes_of(arguments_json), &answer,
+        [](void* context, FFI::FfiBytes result) { set_error(&static_cast<ManagementAnswer*>(context)->result_json, result); },
+        [](void* context, FFI::FfiBytes error) {
+            String message;
+            set_error(&message, error);
+            static_cast<ManagementAnswer*>(context)->error = move(message);
+        });
+    return answer;
+}
+
 Vector<InstalledExtension> ExtensionRegistry::installed() const
 {
     String list;
@@ -326,6 +351,17 @@ void ExtensionRegistry::did_deliver_install_event(Extension const& extension)
         warnln("Could not note that the extension {} was told that it was installed", extension.id());
 }
 
+void ExtensionRegistry::prime_web_request_listeners(Extension& extension)
+{
+    FFI::web_extensions_registry_prime_web_request_listeners(m_registry, extension.ffi_extension({}));
+}
+
+void ExtensionRegistry::record_blocking_web_request_listeners(Extension const& extension, Web::HTML::CrossProcessId background_document)
+{
+    if (!FFI::web_extensions_registry_record_blocking_listeners(m_registry, extension.ffi_extension({}), background_document.namespace_id, background_document.local_id))
+        warnln("Could not keep the webRequest listeners of the extension {} for its next start", extension.id());
+}
+
 RefPtr<Extension> ExtensionRegistry::find_by_id(StringView id) const
 {
     for (auto const& extension : m_extensions) {
@@ -354,6 +390,20 @@ RefPtr<Extension> ExtensionRegistry::extension_for_url(URL::URL const& url) cons
     if (!extension || extension->base_url().scheme() != url.scheme())
         return nullptr;
     return extension;
+}
+
+Vector<String> ExtensionRegistry::take_changed_settings()
+{
+    Vector<String> settings;
+    FFI::web_extensions_take_changed_settings(&settings, [](void* context, FFI::FfiBytes setting) {
+        static_cast<Vector<String>*>(context)->append(String::from_utf8_with_replacement_character({ reinterpret_cast<char const*>(setting.data), setting.length }));
+    });
+    return settings;
+}
+
+bool ExtensionRegistry::network_prediction_enabled()
+{
+    return FFI::web_extensions_network_prediction_enabled();
 }
 
 }

@@ -619,7 +619,7 @@ private:
     void replace_input_method_marked_text(Utf16View text);
     bool apply_input_method_commit_replacement(Utf16View text, i32 replacement_start, i32 replacement_length);
     bool dispatch_composition_event(Utf16FlyString const& event_name, Utf16View data);
-    bool dispatch_input_method_replacement_events(DOM::Document&, InputEventsTarget const* target, Utf16View text);
+    bool dispatch_input_method_replacement_events(DOM::Document&, DOM::Node const* target, Utf16View text);
     void end_input_method_composition(Optional<Utf16View> final_text);
     void forget_input_method_composition_session();
     GC::Ptr<DOM::Node> m_input_method_composition_node;
@@ -851,6 +851,6 @@ bool navigation_must_be_a_replace(URL::URL const& url, DOM::Document const& docu
 void finalize_a_cross_document_navigation(GC::Ref<LocalNavigable>, UserNavigationInvolvement, RefPtr<SessionHistoryEntry>, GC::Ptr<PendingDocument> pending_document, Utf16String navigation_id, bool is_javascript_url = false);
 
 WEB_API void check_if_unloading_is_canceled(Page&, Vector<GC::Root<LocalNavigable>> navigables_that_need_before_unload, GC::Ptr<LocalTraversableNavigable> owner, GC::Ptr<LocalTraversableNavigable> traversable, RefPtr<SessionHistoryEntry> target_entry, Optional<UserNavigationInvolvement> user_involvement_for_navigate_events, UnloadPromptShown, GC::Ref<GC::Function<void(CheckIfUnloadingIsCanceledResult, UnloadPromptShown)>> callback);
-void perform_url_and_history_update_steps(DOM::Document& document, URL::URL new_url, Optional<StorageSerializationRecord> = {}, HistoryHandlingBehavior history_handling = HistoryHandlingBehavior::Replace);
+void perform_url_and_history_update_steps(DOM::Document& document, URL::URL new_url, Optional<StorageSerializationRecord> = {}, HistoryHandlingBehavior history_handling = HistoryHandlingBehavior::Replace, SameDocumentNavigationKind = SameDocumentNavigationKind::URLAndHistoryUpdate);
 
 }

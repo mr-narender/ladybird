@@ -53,7 +53,7 @@ pub(crate) fn build_with_layout(program: &Program, layout: FrameLayout, never_ra
         .map(|index| program.offsets[*index])
         .collect::<Vec<_>>();
     let mut graph =
-        build_graph_with_feedback(&snapshot, &|pc| !never_ran_pcs.contains(&pc), crate::test_zone()).unwrap();
+        build_graph_with_feedback(&snapshot, Some(&|pc| !never_ran_pcs.contains(&pc)), crate::test_zone()).unwrap();
     crate::passes::optimize(
         &mut graph,
         &layout,
@@ -1217,22 +1217,29 @@ pub(crate) mod property_access {
     }
 
     #[test]
-    fn native_getters_read_wrappers_directly_only_through_validated_entries() {
+    fn native_getters_inline_a_guarded_field_and_keep_a_fallback_after_an_exit() {
         use crate::snapshot::AccessorFunctionSnapshot;
-        use crate::snapshot::DirectGetterFields;
+        use crate::snapshot::DirectGetter;
         use crate::snapshot::NativeCallTarget;
         let program = assemble(|_| vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
-        let entry = |shape: u64, validated: bool| {
+        let entry = |shape: u64, direct: bool| {
             let target = NativeCallTarget {
                 function: CellId::from_address(0x9000),
                 realm: CellId::from_address(inlining::REALM),
                 entry: core::num::NonZeroU64::new(0xb000),
-                direct_getter: validated.then_some(DirectGetterFields {
-                    wrapper_implementation: 8,
-                    implementation_value: 16,
-                    implementation_value_is_compressed: false,
-                    main_world_wrapper: 24,
-                    weak_impl_value: 32,
+                direct_getter: direct.then(|| {
+                    &*crate::test_zone().alloc(DirectGetter {
+                        wrapper_implementation: 8,
+                        class: crate::snapshot::DirectGetterClass {
+                            host: 0x1234,
+                            ..Default::default()
+                        },
+                        field: crate::snapshot::DirectGetterField::new(16, crate::snapshot::FieldKind::Pointer),
+                        wrappers: crate::snapshot::WrapperOffsets {
+                            main_world_wrapper: 24,
+                            weak_impl_value: 32,
+                        },
+                    })
                 }),
             };
             let mut entry = own(PropertyCacheEntryType::GetOwnProperty, shape, 1);
@@ -1246,14 +1253,24 @@ pub(crate) mod property_access {
             });
             entry
         };
-        let text = dump_with_caches(&program, vec![cache(vec![entry(0x100, true)])], Vec::new());
+        let dump_entries = |direct, exits: &[(u32, ExitKind)]| {
+            let mut snapshot = snapshot_for(&program, test_layout());
+            let entries = vec![entry(0x100, direct), entry(0x200, direct)];
+            snapshot.executables[0].property_caches = add_caches(&mut snapshot, &[cache(entries)]);
+            snapshot.executables[0].exit_sites = snapshot.add(exits);
+            snapshot.runtime.heap_region_offset_mask = (1 << 48) - 1;
+            dump(&optimized_graph(&snapshot), &test_layout())
+        };
+        let text = dump_entries(true, &[]);
+        assert!(text.contains("CheckAccessorFunction +1 Getter 0x9000"), "{text}");
+        assert!(text.contains("LoadDirectGetter +16"), "{text}");
+        assert!(!text.contains("CallNativeAccessor"), "{text}");
+        let text = dump_entries(true, &[(0, ExitKind::SlowPath)]);
         assert!(text.contains("CallNativeAccessor @0 Getter 0x9000 direct"), "{text}");
-        // The interpreter validates only the first entry of a cache.
-        for entries in [vec![entry(0x100, false)], vec![entry(0x100, true), entry(0x200, false)]] {
-            let text = dump_with_caches(&program, vec![cache(entries)], Vec::new());
-            assert!(text.contains("CallNativeAccessor @0 Getter 0x9000"), "{text}");
-            assert!(!text.contains("0x9000 direct"), "{text}");
-        }
+        let text = dump_entries(false, &[]);
+        assert!(text.contains("CallNativeAccessor @0 Getter 0x9000"), "{text}");
+        assert!(!text.contains("LoadDirectGetter"), "{text}");
+        assert!(!text.contains("0x9000 direct"), "{text}");
 
         // GetLength sites that saw arrays do not speculate on the getter of the other receivers.
         let get_length = assemble(|_| {
@@ -1267,22 +1284,25 @@ pub(crate) mod property_access {
                 Instruction::Return { value: r(5) },
             ]
         });
-        for (feedback, calls_getter) in [
+        for (feedback, reads_getter) in [
             (None, true),
             (Some(crate::snapshot::keyed_feedback_bits::MAGICAL_LENGTH), false),
         ] {
             let mut snapshot = snapshot_for(&get_length, test_layout());
-            snapshot.executables[0].property_caches = add_caches(&mut snapshot, &[cache(vec![entry(0x100, true)])]);
+            let entry = entry(0x100, true);
+            snapshot.executables[0].property_caches = add_caches(&mut snapshot, &[cache(vec![entry])]);
             let keyed = feedback.map(|bits| crate::snapshot::KeyedFeedbackSnapshot { bits });
             snapshot.executables[0].feedback.keyed = snapshot.add(keyed.as_slice());
             snapshot.runtime.heap_region_offset_mask = (1 << 48) - 1;
             let text = dump(&optimized_graph(&snapshot), &test_layout());
-            assert_eq!(text.contains("CallNativeAccessor"), calls_getter, "{text}");
+            assert_eq!(text.contains("LoadDirectGetter"), reads_getter, "{text}");
+            assert!(!text.contains("CallNativeAccessor"), "{text}");
         }
 
-        // Entries that validated the getter differently still share its cached value.
-        let cached = |shape: u64, validated: bool| {
-            let mut entry = entry(shape, validated);
+        // A cached value takes precedence over the field read.
+        let mut snapshot = snapshot_for(&program, test_layout());
+        let cached = |shape: u64| {
+            let mut entry = entry(shape, true);
             entry.entry_type = PropertyCacheEntryType::GetPropertyInPrototypeChain;
             entry.prototype = Some(CellId::from_address(0x7000));
             entry.prototype_chain_validity = Some(CellId::from_address(0x8000));
@@ -1291,11 +1311,10 @@ pub(crate) mod property_access {
             }
             entry
         };
-        let text = dump_with_caches(
-            &program,
-            vec![cache(vec![cached(0x100, true), cached(0x200, false)])],
-            Vec::new(),
-        );
+        let cache = cache(vec![cached(0x100), cached(0x200)]);
+        snapshot.executables[0].property_caches = add_caches(&mut snapshot, &[cache]);
+        snapshot.runtime.heap_region_offset_mask = (1 << 48) - 1;
+        let text = dump(&optimized_graph(&snapshot), &test_layout());
         assert!(text.contains("LoadNamed +2"), "{text}");
     }
 
@@ -1470,7 +1489,17 @@ pub(crate) mod property_access {
             snapshot.add(&[crate::snapshot::KeyedFeedbackSnapshot { bits: keyed_bits }]);
         snapshot.executables[0].exit_sites = snapshot.add(&exit_sites);
         snapshot.runtime.layout.typed_array_kind_uint16 = 3;
+        snapshot.runtime.layout.typed_array_kind_float32 = 10;
+        snapshot.runtime.layout.typed_array_kind_float64 = 11;
         dump(&optimized_graph(&snapshot), &test_layout())
+    }
+
+    #[test]
+    fn unprofiled_indexed_loads_cover_sparse_typed_array_kind_ids() {
+        let text = dump_element_loads(0, vec![(0, ExitKind::NoFeedback)]);
+        for element in ["Float32", "Float64"] {
+            assert!(text.contains(&format!("LoadElementAt TypedArray({element})")), "{text}");
+        }
     }
 
     #[test]
@@ -1511,11 +1540,19 @@ pub(crate) mod property_access {
         let text = dump_element_loads(1 | (1 << 5) | (1 << 6), Vec::new());
         assert!(text.contains("LoadElementAt Holey"), "{text}");
         assert!(text.contains("CheckNotHole"), "{text}");
-        // Out of bounds accesses, other keys, several kinds and failed
+        // Sites that have seen missing elements handle them directly and exit for
+        // unexpected receivers until an exit shows the slow path is needed.
+        for kind in [1 << 5, 1 << 6] {
+            let text = dump_element_loads(1 | kind | (1 << 8), Vec::new());
+            assert!(text.contains("BranchPlainArrayPrototypeChain"), "{text}");
+            assert!(text.contains("Exit SlowPath"), "{text}");
+            assert!(!text.contains("CallSlowPath GetByValue"), "{text}");
+        }
+        // Other keys, several kinds and failed
         // speculations branch on the elements kinds the feedback saw, and
         // take the slow path for anything else.
         for (bits, exit_sites) in [
-            (1 | (1 << 5) | (1 << 8), Vec::new()),
+            (1 | (1 << 5) | (1 << 8), vec![(0, ExitKind::SlowPath)]),
             (1 | 2 | (1 << 5), Vec::new()),
             (1 | (1 << 5) | (1 << 9), Vec::new()),
             (
@@ -1646,22 +1683,28 @@ pub(crate) mod property_access {
         layout.typed_array_kind_uint8_clamped = 1;
         layout.typed_array_kind_uint16 = 2;
         layout.typed_array_kind_uint32 = 3;
-        layout.typed_array_kind_int8 = 4;
-        layout.typed_array_kind_int16 = 5;
-        layout.typed_array_kind_int32 = 6;
-        layout.typed_array_kind_float32 = 7;
-        layout.typed_array_kind_float64 = 8;
+        layout.typed_array_kind_int8 = 5;
+        layout.typed_array_kind_int16 = 6;
+        layout.typed_array_kind_int32 = 7;
+        layout.typed_array_kind_float32 = 10;
+        layout.typed_array_kind_float64 = 11;
+        snapshot.executables[0].exit_sites = snapshot.add(&[(0, ExitKind::NoFeedback)]);
+        let unprofiled = dump(&optimized_graph(&snapshot), &test_layout());
         for (kind, element) in [
             (0, TypedArrayElement::Uint8),
             (1, TypedArrayElement::Uint8Clamped),
             (2, TypedArrayElement::Uint16),
             (3, TypedArrayElement::Uint32),
-            (4, TypedArrayElement::Int8),
-            (5, TypedArrayElement::Int16),
-            (6, TypedArrayElement::Int32),
-            (7, TypedArrayElement::Float32),
-            (8, TypedArrayElement::Float64),
+            (5, TypedArrayElement::Int8),
+            (6, TypedArrayElement::Int16),
+            (7, TypedArrayElement::Int32),
+            (10, TypedArrayElement::Float32),
+            (11, TypedArrayElement::Float64),
         ] {
+            assert!(
+                unprofiled.contains(&format!("StoreElementAt TypedArray({element:?})")),
+                "{unprofiled}"
+            );
             snapshot.executables[0].feedback.keyed = snapshot.add(&[crate::snapshot::KeyedFeedbackSnapshot {
                 bits: 1 | (1 << (9 + kind)),
             }]);
@@ -2957,6 +3000,26 @@ fn dump_bitwise_or(feedback: u8) -> String {
     let mut snapshot = snapshot_for(&program, test_layout());
     snapshot.executables[0].feedback.arith = snapshot.add(&[feedback]);
     dump(&optimized_graph(&snapshot), &test_layout())
+}
+
+#[test]
+fn subtract_boolean_operands_as_integers() {
+    let program = assemble(|_| {
+        vec![
+            Instruction::Sub {
+                dst: r(5),
+                lhs: a(0),
+                rhs: r(6),
+                arith_feedback: 0,
+            },
+            Instruction::Return { value: r(5) },
+        ]
+    });
+    let mut snapshot = snapshot_for(&program, test_layout());
+    snapshot.executables[0].feedback.arith = snapshot.add(&[crate::snapshot::arith_feedback::BOOLEAN]);
+    let text = dump(&optimized_graph(&snapshot), &test_layout());
+    assert_eq!(text.matches("BranchInt32OrBoolean").count(), 2, "{text}");
+    assert!(text.contains("Int32Sub") && !text.contains("CallSlowPath"), "{text}");
 }
 
 #[test]

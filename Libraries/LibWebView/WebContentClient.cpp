@@ -18,6 +18,7 @@
 #include <LibIPC/Transport.h>
 #include <LibIPC/TransportHandle.h>
 #include <LibRequests/Request.h>
+#include <LibURL/Parser.h>
 #include <LibURL/Site.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
 #include <LibWebCommon/Page/InputEvent.h>
@@ -41,6 +42,7 @@
 #include <LibWebView/ExtensionPopup.h>
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionTabs.h>
+#include <LibWebView/ExtensionWebRequests.h>
 #include <LibWebView/FileSystemStore.h>
 #include <LibWebView/GamepadManager.h>
 #include <LibWebView/HSTSStore.h>
@@ -1083,7 +1085,7 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
             answer(action == "menu-items"sv ? ExtensionMenus::items_for_testing(*view, argument) : ExtensionMenus::click_for_testing(*view, argument));
             return;
         }
-        if (action.is_one_of("window-report"sv, "window-request"sv, "window-request-done"sv)) {
+        if (action.is_one_of("window-report"sv, "window-request"sv, "window-request-done"sv, "tab-placement-hold"sv, "tab-placement-release"sv)) {
             auto view = view_id.has_value() ? ViewImplementation::find_view_by_id(*view_id) : Optional<ViewImplementation&> {};
             if (!view.has_value()) {
                 answer("The page has no view"_string);
@@ -1092,9 +1094,64 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
             ExtensionTabs::play_ui_for_testing(*view, action, argument, move(answer));
             return;
         }
+        if (action == "restart-at-start"sv) {
+            auto result = Application::the().restart_extension_as_at_browser_start_for_testing(argument);
+            answer(result.is_error() ? result.release_error() : String {});
+            return;
+        }
+        if (action == "start-background"sv) {
+            auto result = Application::the().start_extension_background_page_for_testing(argument);
+            answer(result.is_error() ? result.release_error() : String {});
+            return;
+        }
+        if (action == "wait-held"sv) {
+            ExtensionWebRequests::when_request_held_for_testing([answer = move(answer)] { answer(String {}); });
+            return;
+        }
+        if (action == "wait-no-event"sv) {
+            auto url = URL::Parser::basic_parse(argument);
+            if (!url.has_value()) {
+                answer("Invalid URL"_string);
+                return;
+            }
+            ExtensionWebRequests::when_no_event_waits_for_testing(url.release_value(), [answer = move(answer)] { answer(String {}); });
+            return;
+        }
+        if (action == "forget-and-load"sv) {
+            auto extension = Application::the().forget_extension_and_load_again_for_testing(argument);
+            if (extension.is_error()) {
+                answer(extension.release_error());
+                return;
+            }
+            auto* background_page = extension.value()->background_page();
+            if (!background_page) {
+                answer(String {});
+                return;
+            }
+            background_page->when_loaded_for_testing([answer = move(answer)](Optional<String> error) {
+                answer(error.has_value() ? error.release_value() : String {});
+            });
+            return;
+        }
+        if (action == "uninstall-url"sv) {
+            auto extension = Application::extension_registry().find_by_id(argument);
+            answer(extension ? extension->uninstall_url().value_or({}) : "No loaded extension has the ID"_string);
+            return;
+        }
         if (action == "unload"sv) {
             auto result = Application::the().unload_extension(argument);
             answer(result.is_error() ? result.release_error() : String {});
+            return;
+        }
+        if (action == "beforeunload-hold"sv) {
+            answer(WebContentPage::hold_before_unload_prompts_for_testing(argument));
+            return;
+        }
+        if (action.is_one_of("beforeunload-wait"sv, "beforeunload-accept"sv, "beforeunload-refuse"sv)) {
+            Optional<bool> accepted;
+            if (action != "beforeunload-wait"sv)
+                accepted = action == "beforeunload-accept"sv;
+            WebContentPage::answer_before_unload_prompt_for_testing(argument, accepted, move(answer));
             return;
         }
         if (action == "beforeunload-prompted"sv) {

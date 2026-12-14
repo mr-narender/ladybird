@@ -84,6 +84,7 @@ set(SOURCES
     PlatformFeatureDecisions.cpp
     Process.cpp
     ProcessManager.cpp
+    ProcessResponsiveness.cpp
     ProcessSnapshot.cpp
     SecurityKey.cpp
     TabDiscarder.cpp
@@ -166,7 +167,7 @@ endif()
 if (NOT WIN32)
     list(APPEND SOURCES TerminalInputParser.cpp TerminalWebView.cpp)
 else()
-    list(APPEND SOURCES CrashReportWindows.cpp HelperOutputRelay.cpp)
+    list(APPEND SOURCES CrashReportWindows.cpp HelperOutputRelay.cpp ZoneIdentifierWindows.cpp)
 endif()
 
 if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
@@ -182,6 +183,8 @@ set(GENERATED_SOURCES ${CURRENT_LIB_GENERATED})
 
 compile_ipc(UIProcessServer.ipc UIProcessServerEndpoint.h)
 compile_ipc(UIProcessClient.ipc UIProcessClientEndpoint.h)
+compile_ipc(../../Services/VideoDecoderServer/VideoDecoderServerControl.ipc ../../Services/VideoDecoderServer/VideoDecoderServerControlEndpoint.h)
+compile_ipc(../../Services/VideoDecoderServer/VideoDecoderServerControlClient.ipc ../../Services/VideoDecoderServer/VideoDecoderServerControlClientEndpoint.h)
 
 set(GENERATED_SOURCES
     ${GENERATED_SOURCES}
@@ -233,7 +236,7 @@ if (LADYBIRD_ENABLE_UPDATE_CHECK)
 endif()
 
 target_link_libraries(LibWebView PUBLIC LibCompositing LibFetch LibPlatformFeatures LibSandbox LibWebCommon)
-target_link_libraries(LibWebView PRIVATE LibCamera LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibIPC LibRequests LibMedia LibMediaClient LibUnicode LibURL LibTextCodec LibThreading LibWakeLock)
+target_link_libraries(LibWebView PRIVATE LibAudio LibCamera LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibIPC LibRequests LibMediaClient LibMediaCodecs LibUnicode LibURL LibTextCodec LibThreading LibWakeLock)
 
 import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebview_rust FEATURES allocator FFI_HEADER RustFFI.h)
 # The crate calls OpenSSL through libcrypto_rust, which leaves linking it to its users.
@@ -271,6 +274,10 @@ endif()
 
 if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
     target_link_libraries(LibWebView PRIVATE PkgConfig::DBUS)
+endif()
+
+if (WIN32)
+    target_link_libraries(LibWebView PRIVATE ntdll.dll)
 endif()
 
 # Third-party

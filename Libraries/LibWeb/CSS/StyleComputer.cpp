@@ -43,7 +43,6 @@
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/Parser/SyntaxParsing.h>
 #include <LibWeb/CSS/PropertyNameAndID.h>
-#include <LibWeb/CSS/SelectorMatching.h>
 #include <LibWeb/CSS/StyleComputeFFI.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
@@ -242,16 +241,7 @@ void StyleComputer::visit_edges(Visitor& visitor)
     visitor.visit(m_document);
     m_style_engine.visit_edges(visitor);
     StyleEngineFFI::style_engine_visit_style_nodes(m_style_engine.host(), &visitor);
-    // NB: Source sheets are weak references; their owners trace them.
-    visitor.ignore(m_style_engine_sheet_sources);
-    for (auto const& entry : m_non_author_style_sheets)
-        visitor.visit(entry.sheet);
-    for (auto const& entry : m_constructed_sheet_ids)
-        visitor.visit(entry.key);
-    for (auto const& entry : m_shared_compiled_style_sheets) {
-        if (entry.value)
-            entry.value->contents().visit_edges(visitor);
-    }
+    StyleEngineFFI::style_engine_visit_constructed_sheets(m_style_engine.host(), &visitor);
 }
 
 static u64 first_pass_transition_baseline_key(StyleNodeID style_node, u8 pseudo_kind)
@@ -1003,22 +993,18 @@ bool StyleComputer::has_animations_to_compose(DOM::AbstractElement abstract_elem
     return element.has_associated_animations() || has_provisional_transition_states(abstract_element);
 }
 
-void StyleComputer::register_style_engine_sheet_source(StyleSheetState const& sheet)
-{
-    auto identity = Parser::ValueParserFFI::rust_style_sheet_identity(sheet.native_sheet().handle());
-    m_style_engine_sheet_sources.set(identity, sheet.make_weak_ptr<StyleSheetState const>());
-}
-
 Optional<StyleEngineRuleTarget> StyleComputer::style_engine_rule_target(Layout::BegunRead const& read, StyleEngineRuleID rule_id) const
 {
     StyleEngineFFI::FfiNativeRuleTarget target {};
     if (!StyleEngineFFI::style_engine_native_rule_target(m_style_engine.host(), &read, rule_id.value(), &target))
         return {};
     RustDeclarationBlockSnapshot declaration { static_cast<Parser::ValueParserFFI::DeclarationBlockHeader const*>(target.declarations) };
-    auto source = m_style_engine_sheet_sources.get(target.source_identity);
-    if (!source.has_value())
-        return {};
-    RefPtr<StyleSheetState const> source_sheet = *source;
+    RefPtr<StyleSheetState const> source_sheet;
+    // NB: The contents of a shared compiled sheet are no sheet of the document, so only one of these names the source.
+    if (target.shared_rules)
+        source_sheet = StyleSheetState::create(RustRuleList { static_cast<Parser::ValueParserFFI::NativeRuleList const*>(target.shared_rules) }, m_document, RustMediaList {}, {});
+    else
+        source_sheet = static_cast<StyleSheetState const*>(StyleEngineFFI::style_engine_sheet_source(m_style_engine.host(), target.source_identity));
     if (!source_sheet)
         return {};
     auto layer_name = Utf16FlyString::from_utf16({ reinterpret_cast<char16_t const*>(target.layer_name), target.layer_name_length });
@@ -1036,21 +1022,6 @@ Optional<StyleEngineRuleTarget> StyleComputer::style_engine_rule_target(Layout::
 StyleEngineRuleID StyleComputer::style_engine_rule_id_for(Layout::BegunRead const& read, RustRule const& rule) const
 {
     return StyleEngineRuleID { StyleEngineFFI::style_engine_native_rule_id(m_style_engine.render_document().host(), &read, rule.identity()) };
-}
-
-SheetID StyleComputer::style_engine_sheet_id_for(StyleSheetState const& sheet) const
-{
-    if (sheet.constructed())
-        return m_constructed_sheet_ids.get(&sheet).value_or(0);
-    return sheet.style_engine_sheet_id();
-}
-
-void StyleComputer::set_style_engine_sheet_id_for(StyleSheetState& sheet, SheetID sheet_id)
-{
-    if (sheet.constructed())
-        m_constructed_sheet_ids.set(&sheet, sheet_id);
-    else
-        sheet.set_style_engine_sheet_id(sheet_id);
 }
 
 Vector<PresentationalHint> StyleComputer::collect_presentational_hint_properties(DOM::AbstractElement abstract_element)

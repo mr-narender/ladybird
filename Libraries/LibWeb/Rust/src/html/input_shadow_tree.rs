@@ -16,6 +16,7 @@
 use core::ptr::NonNull;
 
 use crate::css::property_metadata::property_id;
+use crate::css::style::element_facts::{ELEMENT_FACTS_BOX_KIND, record_element_facts};
 use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
@@ -149,6 +150,26 @@ fn allocation_at(input: NodeRef, offset: usize) -> Option<NonNull<u8>> {
 fn text_input_parts<'a>(input: NodeRef) -> Option<&'a TextInputParts> {
     // SAFETY: The parts start their allocation, which lives as long as the element.
     allocation_at(input, HTML_INPUT_ELEMENT_TEXT_INPUT_PARTS_OFFSET).map(|parts| unsafe { parts.cast().as_ref() })
+}
+
+/// Whether `element` is the inner text element of the input that hosts its root, a user agent shadow root.
+pub(crate) fn is_inner_editor_of_text_input(element: NodeRef) -> bool {
+    let root = element.root();
+    if !root.is_shadow_root() || !root.is_user_agent_internal_shadow_root() {
+        return false;
+    }
+    let Some(input) = root
+        .host()
+        .filter(|host| host.class_id().is_a(NodeClassId::HTMLInputElement))
+    else {
+        return false;
+    };
+    inner_text_element(input) == Some(element)
+}
+
+/// The element of the shadow tree of `input` that its text is in, where it has made one.
+pub(crate) fn inner_text_element(input: NodeRef) -> Option<NodeRef> {
+    text_input_parts(input).and_then(|parts| part(&parts.inner_text_element))
 }
 
 fn ensure_text_input_parts<'a>(main_thread: &mut MainThread<'_>, input: NodeRef) -> &'a TextInputParts {
@@ -1081,7 +1102,7 @@ fn remove_image_button_alt_text_shadow_tree(main_thread: &mut MainThread<'_>, in
 
 fn update_image_button_alt_text_shadow_tree(main_thread: &mut MainThread<'_>, input: NodeRef) {
     // Whether an image button renders as its alternative text decides which box it asks for.
-    hooks::input_step(main_thread, input, InputStep::RecordBoxKind, false);
+    record_element_facts(main_thread, input, ELEMENT_FACTS_BOX_KIND);
 
     if input.shadow_root().is_none()
         && !hooks::input_step(main_thread, input, InputStep::InstalledStyleNeedsShadowTree, false)

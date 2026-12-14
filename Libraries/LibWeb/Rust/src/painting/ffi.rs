@@ -164,12 +164,6 @@ pub unsafe extern "C" fn document_host_set_paint_preparation_host(
     host.host_tables().paint_preparation_host.set(Some(callbacks));
 }
 
-/// Has the next preparation of the paint and hit testing properties of `host`'s document update its visual contexts.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_note_visual_contexts_need_update(host: &DocumentHost) {
-    host.paint_preparation().visual_contexts_need_update.set(true);
-}
-
 /// Whether the next preparation of the paint and hit testing properties of `host`'s document updates its visual
 /// contexts.
 #[unsafe(no_mangle)]
@@ -437,40 +431,6 @@ pub extern "C" fn render_state_visible_rect_in_containing_blocks(
     });
 }
 
-/// Whether a row has ever been given a style with `content-visibility: auto`, which is when a
-/// layout commit collects the boxes with it. The host knows without asking right after the round that committed it.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_may_have_auto_content_visibility(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-) -> bool {
-    if let Some(facts) = host.known_arena_facts() {
-        return facts.may_have_auto_content_visibility;
-    }
-    read_arena(host, read, (), |arena, ()| arena.may_have_auto_content_visibility())
-}
-
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_collect_boxes_with_auto_content_visibility(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    root: NodeSlotId,
-) {
-    let boxes = read_arena(host, read, root, |arena, root| {
-        let mut boxes = Vec::new();
-        crate::painting::content_visibility::for_each_box_with_auto_content_visibility(
-            &arena.paintable_rows(),
-            root,
-            |slot| boxes.push(slot),
-        );
-        boxes
-    });
-    *host.host_tables().boxes_with_auto_content_visibility.borrow_mut() = boxes;
-}
-
 /// Hands `push_box` the boxes with 'content-visibility: auto' that the last layout tree change collected.
 ///
 /// # Safety
@@ -523,14 +483,12 @@ pub extern "C" fn render_state_inline_paintable_first_piece_position(
                 return result;
             };
             let border_widths = crate::painting::paintable_geometry::committed_border(arena, inline_paintable);
-            let padding_widths = crate::painting::paintable_geometry::committed_padding(arena, inline_paintable);
             with_inline_pieces(&paintable_rows, inline_paintable, |piece| {
                 let border_rect = CssPixelRect::from(piece.border_box_rect);
                 let rect = if piece.is_geometry_only_placeholder {
                     border_rect
                 } else {
-                    let padding_rect = piece.shrunken_by_present_edges(border_rect, border_widths);
-                    piece.shrunken_by_present_edges(padding_rect, padding_widths)
+                    piece.shrunken_by_present_edges(border_rect, border_widths)
                 };
                 let root_position = crate::painting::paintable_geometry::absolute_line_root_position(
                     &paintable_rows,
@@ -607,26 +565,12 @@ pub(crate) fn render_state_text_has_lines(host: &DocumentHost, primary: NodeSlot
 }
 
 /// The first and last DOM offsets on lines belonging to this text, including fragmentless preserved breaks.
-pub(crate) fn render_state_text_line_bounds(host: &DocumentHost, primary: NodeSlotId) -> Option<FfiVisualLine> {
-    fn line_bounds(rows: &impl PaintRead, primary: NodeSlotId) -> Option<FfiVisualLine> {
-        let lines = InlineCursor::new(rows).lines_of_text(primary);
-        Some(FfiVisualLine {
-            start_offset: lines.first()?.start_offset,
-            end_offset: lines.last()?.end_offset,
-        })
-    }
-
-    // A fragmentless break maps its rendered offset back to the DOM through the text of its row.
-    let known = host.read_known_rows(|snapshot, rows| {
-        snapshot
-            .text_awaiting_render()
-            .is_empty()
-            .then(|| line_bounds(rows, primary))
-    });
-    known.flatten().unwrap_or_else(|| {
-        read_arena(host, node_read(), primary, |arena, primary| {
-            line_bounds(&arena.paintable_rows(), primary)
-        })
+pub(crate) fn render_state_text_line_bounds(
+    host: &DocumentHost,
+    primary: NodeSlotId,
+) -> Option<std::ops::Range<usize>> {
+    read_arena(host, node_read(), primary, |arena, primary| {
+        InlineCursor::new(&arena.paintable_rows()).text_line_bounds(primary)
     })
 }
 
@@ -955,10 +899,8 @@ pub(crate) fn render_state_caret_inline_coordinate(
     });
 }
 
-#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
-pub enum FfiTextCaretMovement {
+pub(crate) enum TextCaretMovement {
     NextLine,
     PreviousLine,
     NextPage,
@@ -969,33 +911,28 @@ pub enum FfiTextCaretMovement {
     LineRight,
 }
 
-#[repr(C)]
-#[derive(Default)]
-pub struct FfiTextCaretMove {
-    pub found: bool,
-    pub offset: usize,
-    pub downstream: bool,
+pub(crate) struct TextCaretMove {
+    pub(crate) offset: usize,
+    pub(crate) downstream: bool,
     /// For a move to another line, the inline coordinate it kept, for the next such move to keep.
-    pub inline_coordinate: FfiOptionalCssPixels,
+    pub(crate) inline_coordinate: Option<CssPixels>,
 }
 
 /// Moves the caret at `offset` in the DOM text (`text_length` long) whose layout node is `primary`: to an edge of its
 /// line, or to the position nearest `inline_coordinate` (or else the caret's own) on the next or previous line, or on
 /// the farthest line no more than `page_distance` away. A move past the last or first line goes to the end or start of
 /// the text.
-#[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub extern "C" fn render_state_text_caret_move(
+pub(crate) fn text_caret_move(
     host: &DocumentHost,
     primary: NodeSlotId,
     offset: usize,
     downstream: bool,
     text_length: usize,
-    movement: FfiTextCaretMovement,
-    inline_coordinate: FfiOptionalCssPixels,
+    movement: TextCaretMovement,
+    inline_coordinate: Option<CssPixels>,
     page_distance: CssPixels,
-    out: &mut FfiTextCaretMove,
-) {
+) -> Option<TextCaretMove> {
     let args = (
         primary,
         offset,
@@ -1005,8 +942,8 @@ pub extern "C" fn render_state_text_caret_move(
         inline_coordinate,
         page_distance,
     );
-    *out = read_arena(host, node_read(), args, |arena, args| {
-        use FfiTextCaretMovement::*;
+    read_arena(host, node_read(), args, |arena, args| {
+        use TextCaretMovement::*;
         let (text, offset, downstream, text_length, movement, inline_coordinate, page_distance) = args;
         let rows = arena.paintable_rows();
         let cursor = InlineCursor::new(&rows);
@@ -1017,22 +954,19 @@ pub extern "C" fn render_state_text_caret_move(
                 text,
                 offset,
                 downstream,
-            }) if in_text(&text) => FfiTextCaretMove {
-                found: true,
+            }) if in_text(&text) => Some(TextCaretMove {
                 offset,
                 downstream,
-                inline_coordinate: FfiOptionalCssPixels::of(inline_coordinate),
-            },
-            _ => FfiTextCaretMove::default(),
+                inline_coordinate,
+            }),
+            _ => None,
         };
         let mut position = CaretPosition::Text {
             text,
             offset,
             downstream,
         };
-        let Some(start) = cursor.line_of(text, offset, downstream) else {
-            return FfiTextCaretMove::default();
-        };
+        let start = cursor.line_of(text, offset, downstream)?;
         let accepts = |fragment: &FragmentRecord| in_text(&fragment.layout_node);
         let edge = |edge| moved(cursor.line_edge(start.line, edge, accepts), None);
         let forward = match movement {
@@ -1044,12 +978,9 @@ pub extern "C" fn render_state_text_caret_move(
             PreviousLine | PreviousPage => false,
         };
         let page_distance = matches!(movement, NextPage | PreviousPage).then_some(page_distance);
-        let goal = if inline_coordinate.has_value {
-            inline_coordinate.value
-        } else if let Some(coordinate) = cursor.caret_inline_coordinate(start.line, position) {
-            coordinate
-        } else {
-            return FfiTextCaretMove::default();
+        let goal = match inline_coordinate {
+            Some(inline_coordinate) => inline_coordinate,
+            None => cursor.caret_inline_coordinate(start.line, position)?,
         };
         let start_coordinate = cursor.line_block_coordinate(start.line);
         let mut line = start.line;
@@ -1076,7 +1007,7 @@ pub extern "C" fn render_state_text_caret_move(
             }),
             Some(goal),
         )
-    });
+    })
 }
 
 /// # Safety
@@ -1272,6 +1203,7 @@ pub extern "C" fn render_state_note_svg_paint_resources_changed(host: &DocumentH
     let enrolled = host.svg_paint_resources_may_be_enrolled();
     if enrolled {
         queue(host, PaintChange::SvgPaintResourcesChanged);
+        host.paint_preparation().visual_contexts_need_update.set(true);
     }
     enrolled
 }

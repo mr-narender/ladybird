@@ -5,6 +5,7 @@
  */
 
 #include <AK/Format.h>
+#include <AK/JsonArray.h>
 #include <LibCore/BrowserVersion.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/MimeData.h>
@@ -17,6 +18,7 @@
 #include <LibWebView/Extension.h>
 #include <LibWebView/ExtensionBackgroundPage.h>
 #include <LibWebView/ExtensionRegistry.h>
+#include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentPage.h>
 #include <RustFFI.h>
@@ -343,6 +345,17 @@ Optional<String> Extension::action_namespace() const
     return result;
 }
 
+Optional<String> Extension::uninstall_url() const
+{
+    Optional<String> result;
+    if (m_extension) {
+        FFI::web_extensions_extension_uninstall_url(m_extension, &result, [](void* context, FFI::FfiBytes url) {
+            *static_cast<Optional<String>*>(context) = string_of(url);
+        });
+    }
+    return result;
+}
+
 Optional<ExtensionActionState> Extension::action_state(Optional<u64> tab_id) const
 {
     if (!m_extension)
@@ -479,13 +492,13 @@ ExtensionAPIAnswer Extension::handle_api_request(Web::HTML::CrossProcessId docum
     return answer;
 }
 
-ExtensionAPIAnswer Extension::dns_record(StringView arguments_json, ReadonlySpan<ByteString> addresses) const
+ExtensionAPIAnswer Extension::dns_record(StringView arguments_json, ReadonlySpan<ByteString> addresses, StringView canonical_name) const
 {
     if (!m_extension)
         return { ExtensionAPIAnswer::Kind::Error, "The extension is not loaded"_string };
     ExtensionAPIAnswer answer { ExtensionAPIAnswer::Kind::Error, {} };
     auto lines = ByteString::join('\n', addresses);
-    FFI::web_extensions_extension_dns_record(m_extension, bytes_of(arguments_json), bytes_of(lines), &answer, [](void* context, bool is_error, FFI::FfiBytes string) {
+    FFI::web_extensions_extension_dns_record(m_extension, bytes_of(arguments_json), bytes_of(lines), bytes_of(canonical_name), &answer, [](void* context, bool is_error, FFI::FfiBytes string) {
         auto& answer = *static_cast<ExtensionAPIAnswer*>(context);
         answer.kind = is_error ? ExtensionAPIAnswer::Kind::Error : ExtensionAPIAnswer::Kind::Result;
         answer.value = string_of(string);
@@ -559,6 +572,17 @@ bool Extension::has_cookie_access() const
     return m_extension && FFI::web_extensions_extension_has_cookie_access(m_extension);
 }
 
+Optional<String> Extension::setting_change_event(StringView setting) const
+{
+    Optional<String> arguments;
+    if (m_extension) {
+        FFI::web_extensions_extension_setting_change_event(m_extension, bytes_of(setting), &arguments, [](void* context, FFI::FfiBytes json) {
+            *static_cast<Optional<String>*>(context) = string_of(json);
+        });
+    }
+    return arguments;
+}
+
 Optional<String> Extension::cookie_changed_event(StringView cookie_json, bool removed, StringView cause) const
 {
     Optional<String> arguments;
@@ -573,6 +597,17 @@ Optional<String> Extension::cookie_changed_event(StringView cookie_json, bool re
 bool Extension::has_web_request_listeners(StringView event_name) const
 {
     return m_extension && FFI::web_extensions_extension_has_web_request_listeners(m_extension, bytes_of(event_name));
+}
+
+bool Extension::web_request_holds_at_start(StringView event_name, URL::URL const& url, StringView resource_type) const
+{
+    auto serialized_url = url.serialize();
+    return m_extension && FFI::web_extensions_extension_web_request_holds_at_start(m_extension, bytes_of(event_name), bytes_of(serialized_url.bytes_as_string_view()), bytes_of(resource_type));
+}
+
+bool Extension::clear_primed_web_request_listeners()
+{
+    return m_extension && FFI::web_extensions_extension_clear_primed_web_request_listeners(m_extension);
 }
 
 Vector<String> Extension::web_request_url_patterns() const
@@ -626,6 +661,8 @@ void Extension::for_each_web_request_recipient(StringView event_name, ExtensionW
     };
     auto request_headers = headers_of(request.request_headers);
     auto response_headers = headers_of(request.response_headers);
+    auto tab = request.tab_id.has_value() ? ViewImplementation::find_view_by_id(*request.tab_id) : Optional<ViewImplementation&> {};
+    auto window_id = tab.has_value() ? ExtensionTabs::window_id_of(*tab) : Optional<u64> {};
     FFI::FfiWebRequest ffi_request {
         .web_request_id = request.id,
         .url = bytes_of(url),
@@ -637,14 +674,32 @@ void Extension::for_each_web_request_recipient(StringView event_name, ExtensionW
         .status_code = request.status_code.value_or(0),
         .response_headers = response_headers.data(),
         .response_header_count = response_headers.size(),
+        .from_cache = request.from_cache,
         .tab_id = request.tab_id.has_value() ? static_cast<i64>(*request.tab_id) : -1,
+        .window_id = window_id.has_value() ? static_cast<i64>(*window_id) : -1,
         .redirect_url = bytes_of(redirect_url),
         .error = bytes_of(request.error),
+        .frame_id = static_cast<i64>(request.frame_id),
+        .parent_frame_id = request.parent_frame_id,
     };
     FFI::web_extensions_extension_web_request_recipients(m_extension, bytes_of(event_name), &ffi_request, document_ids.data(), documents.size(), const_cast<void*>(static_cast<void const*>(&callback)), [](void* context, u64 namespace_id, u64 local_id, bool blocking, FFI::FfiBytes arguments_json) {
         auto const& callback = *static_cast<Function<void(Web::HTML::CrossProcessId, bool, String)> const*>(context);
         callback({ .namespace_id = namespace_id, .local_id = local_id }, blocking, string_of(arguments_json));
     });
+}
+
+bool Extension::holds_parser_start(URL::URL const& url, u64 tab_id, ReadonlySpan<Web::HTML::CrossProcessId> documents)
+{
+    if (!m_extension)
+        return false;
+    Vector<u64> document_ids;
+    document_ids.ensure_capacity(documents.size() * 2);
+    for (auto const& document : documents) {
+        document_ids.unchecked_append(document.namespace_id);
+        document_ids.unchecked_append(document.local_id);
+    }
+    auto serialized_url = url.serialize();
+    return FFI::web_extensions_extension_holds_parser_start(m_extension, bytes_of(serialized_url.bytes_as_string_view()), tab_id, document_ids.data(), documents.size());
 }
 
 void Extension::for_each_web_navigation_recipient(StringView event_name, ExtensionNavigation const& navigation, ReadonlySpan<Web::HTML::CrossProcessId> documents, Function<void(Web::HTML::CrossProcessId, String)> const& callback)
@@ -698,7 +753,7 @@ ExtensionAPIAnswer Extension::handle_web_navigation_frames_request(StringView fu
     return answer;
 }
 
-ExtensionBlockingResponse Extension::parse_blocking_response(StringView json, StringView event_name, URL::URL const& request_url) const
+ExtensionBlockingResponse Extension::parse_blocking_response(StringView json, StringView event_name, URL::URL const& request_url, StringView resource_type, Optional<URL::URL> const& document_url) const
 {
     // NB: The answer of a page of an extension that is unloaded changes nothing.
     if (!m_extension)
@@ -706,19 +761,44 @@ ExtensionBlockingResponse Extension::parse_blocking_response(StringView json, St
     struct Context {
         ExtensionBlockingResponse response;
         Vector<HTTP::Header> headers;
-    } context;
+        bool has_lost_response_body { false };
+        URL::URL const& request_url;
+    } context { .response = {}, .headers = {}, .has_lost_response_body = false, .request_url = request_url };
     auto url = request_url.serialize().to_byte_string();
+    auto serialized_document_url = document_url.has_value() ? document_url->serialize().to_byte_string() : ByteString {};
     FFI::web_extensions_extension_parse_blocking_response(
-        m_extension, bytes_of(json), bytes_of(event_name), bytes_of(url), &context,
+        m_extension, bytes_of(json), bytes_of(event_name), bytes_of(url), bytes_of(resource_type), bytes_of(serialized_document_url), &context,
         [](void* context, FFI::FfiBytes name, FFI::FfiBytes value) {
             static_cast<Context*>(context)->headers.append({ string_view_of(name), string_view_of(value) });
+        },
+        [](void* context_pointer, FFI::FfiBytes mime_type, FFI::FfiBytes body) {
+            auto& context = *static_cast<Context*>(context_pointer);
+            auto copy = ByteBuffer::copy(body.data, body.length);
+            if (copy.is_error()) {
+                context.has_lost_response_body = true;
+                return;
+            }
+            context.response.response_content_type = string_view_of(mime_type);
+            context.response.response_body = copy.release_value();
+        },
+        [](void* context_pointer, FFI::FfiBytes reason, FFI::FfiBytes resource_type) {
+            auto& context = *static_cast<Context*>(context_pointer);
+            JsonArray refusal;
+            refusal.must_append(string_view_of(reason));
+            refusal.must_append(context.request_url.serialize());
+            refusal.must_append(string_view_of(resource_type));
+            context.response.refused_data_redirects.append(refusal.serialized());
         },
         [](void* context_pointer, bool cancel, FFI::FfiBytes redirect_url, bool has_headers) {
             auto& context = *static_cast<Context*>(context_pointer);
             context.response.cancel = cancel;
             // NB: The FFI gives a URL that it parsed, or nothing.
-            if (redirect_url.length > 0)
+            // NB: A redirect to a data: URL whose body did not fit in memory is not followed, and a body goes only with
+            //     the URL that it is of.
+            if (redirect_url.length > 0 && !context.has_lost_response_body)
                 context.response.redirect_url = URL::Parser::basic_parse(string_view_of(redirect_url));
+            if (!context.response.redirect_url.has_value())
+                context.response.response_body = {};
             if (has_headers)
                 context.response.headers = move(context.headers);
         });

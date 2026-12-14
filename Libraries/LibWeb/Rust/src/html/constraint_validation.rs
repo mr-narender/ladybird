@@ -364,7 +364,7 @@ pub(crate) fn report_validity_steps(main_thread: &mut MainThread<'_>, element: N
         //    element to the user's attention. User agents may report more than one constraint violation, if element
         //    suffers from multiple problems at once.
         if report {
-            hooks::form_step(main_thread, element, FormStep::ShowValidationMessage, None, false);
+            hooks::form_step(main_thread, element, FormStep::ShowValidationMessage, None);
         }
 
         // 3. Return false.
@@ -387,30 +387,6 @@ pub(crate) fn set_custom_validity(main_thread: &mut MainThread<'_>, element: Nod
 
     // AD-HOC: Setting a custom validity error changes which validity pseudo-classes match.
     hooks::invalidate_style_after_validity_change(main_thread, element);
-}
-
-/// Whether `element`, a form-associated element, is a candidate for constraint validation, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_is_candidate_for_constraint_validation(element: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, element) = unsafe { main_thread_and_node(element) };
-    is_candidate_for_constraint_validation(&main_thread, element)
-}
-
-/// Whether `element`, a form-associated element, satisfies its constraints, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_satisfies_its_constraints(element: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
-    satisfies_its_constraints(&mut main_thread, element)
 }
 
 /// The validation message that C++ shows the user for `element`, which passes to the caller as a raw reference.

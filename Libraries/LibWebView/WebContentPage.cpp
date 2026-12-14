@@ -8,6 +8,7 @@
 #include <AK/HashMap.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
+#include <AK/JsonValue.h>
 #include <AK/Random.h>
 #include <LibCore/ElapsedTimer.h>
 #include <LibCore/EventLoop.h>
@@ -17,6 +18,7 @@
 #include <LibFetch/HTML/Scripting/RemoteEnvironmentSettings.h>
 #include <LibHTTP/ContentDisposition.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
+#include <LibHTTP/Method.h>
 #include <LibWakeLock/SystemSleepInhibitor.h>
 #include <LibWebCommon/Geolocation/GeolocationPositionErrorCode.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
@@ -57,6 +59,7 @@
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/PictureInPictureManager.h>
+#include <LibWebView/ProcessResponsiveness.h>
 #include <LibWebView/RecordingNotificationBackend.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
@@ -548,6 +551,7 @@ Optional<WebContentPage::ViewPosition> WebContentPage::view_position(Web::HTML::
 // A dialog blocks the whole tab, so every other page of the tab is told of the one a document of this page opened.
 void WebContentPage::did_open_dialog(Web::PendingDialog dialog, Utf16String const& message)
 {
+    traversable().set_dialog_page(this);
     traversable().for_each_hosting_page([&](WebContentPage& page) {
         if (&page != this)
             page.async_did_open_dialog_in_another_process(dialog, message);
@@ -791,6 +795,7 @@ void WebContentPage::close()
     ExtensionPorts::page_did_close(*this);
     ExtensionContentScripts::page_did_close(*this);
     ExtensionWebRequests::page_did_close(*this);
+    ExtensionWebNavigation::page_did_close(*this);
     // NB: What the user is being asked for a request of this page goes away with the page.
     // NB: A prompt that goes away can end its request, which takes the request out of the map.
     Vector<NonnullRefPtr<AuthenticatorManager::CeremonyCancellation>> cancellations;
@@ -818,6 +823,7 @@ void WebContentPage::close()
             view->did_lose_input_event_endpoint({}, *this);
     }
     m_needs_beforeunload_check = true;
+    m_has_reported_needs_beforeunload_check = false;
     m_had_user_edits = false;
     m_history_recorded_url_for_current_load.clear();
     if (m_client) {
@@ -1571,6 +1577,7 @@ Messages::WebContentClient::ConnectToStorageAreaResponse WebContentPage::connect
 void WebContentPage::did_change_needs_beforeunload_check(bool needs_beforeunload_check)
 {
     m_needs_beforeunload_check = needs_beforeunload_check;
+    m_has_reported_needs_beforeunload_check = true;
 }
 
 void WebContentPage::did_change_had_user_edits(bool had_user_edits)
@@ -1864,11 +1871,11 @@ void WebContentPage::did_request_file(ByteString path, i32 request_id)
 
 // A process that hosts an extension's pages may load each of its files, and any other only the web-accessible files of
 // extensions. The response does not tell a file the process may not load from one that does not exist.
-void WebContentPage::did_request_extension_resource(URL::URL url, Optional<Web::HTML::CrossProcessId> client_document_id, Optional<URL::URL> url_that_redirected, i32 request_id)
+void WebContentPage::did_request_extension_resource(URL::URL url, ByteString method, Optional<Web::HTML::CrossProcessId> client_document_id, Optional<URL::URL> document_url, Optional<URL::URL> url_that_redirected, ByteString web_request_type, i32 request_id)
 {
     auto extension = Application::extension_registry().extension_for_url(url);
     // FIXME: Let extensions run in private sessions once the user can allow them to.
-    if (!extension || client().is_private() == IsPrivate::Yes) {
+    if (!extension || !HTTP::is_method(method) || client().is_private() == IsPrivate::Yes) {
         async_handle_extension_resource_return(request_id, {}, {});
         return;
     }
@@ -1879,9 +1886,22 @@ void WebContentPage::did_request_extension_resource(URL::URL url, Optional<Web::
     //     one the Hub knows. A process can name any document that it hosts, which site isolation keeps to documents of
     //     one site, so it can claim to be another document of that site, but never one of another site.
     ExtensionResourceRequester requester;
+    ExtensionWebRequest web_request { .id = 0, .url = url, .method = move(method), .resource_type = move(web_request_type), .document_url = {}, .request_headers = {}, .status_code = {}, .response_headers = {}, .from_cache = false, .tab_id = ExtensionTabs::tab_of_page(*this), .redirect_url = {}, .error = {}, .frame_id = 0, .parent_frame_id = -1, .is_of_background_page = false };
     if (client_document_id.has_value()) {
-        if (auto document = hosted_document_with_id(*client_document_id))
+        if (auto document = hosted_document_with_id(*client_document_id)) {
             requester.origin = document->origin();
+            // NB: The document's URL may have changed since it was created, by pushState(), which the Hub may not have
+            //     heard of yet. The process can name only a URL of the document's origin, as pushState() can. What it
+            //     names is the fallback base URL, which for an about:srcdoc or about:blank document is its parent's, so
+            //     such a document keeps its own.
+            if (document_url.has_value() && document->creation_url().scheme() != "about"sv && document_url->origin().is_same_origin(document->origin()))
+                web_request.document_url = move(document_url);
+            else
+                web_request.document_url = document->creation_url();
+            auto frame = ExtensionWebRequests::frame_of_document(*this, *client_document_id);
+            web_request.frame_id = frame.frame_id;
+            web_request.parent_frame_id = frame.parent_frame_id;
+        }
     }
     // NB: The process can only narrow what it loads by naming the URL that redirected: the extension's own process may
     //     load every file of the extension anyway.
@@ -1889,14 +1909,22 @@ void WebContentPage::did_request_extension_resource(URL::URL url, Optional<Web::
         async_handle_extension_resource_return(request_id, {}, {});
         return;
     }
-    extension->read_resource_in_background(url.serialize_path(), access, requester, [page = NonnullRefPtr { *this }, request_id](Optional<ExtensionResource> resource) {
+    ExtensionWebRequests::will_load_extension_resource(move(web_request), m_resource_requester_id, [page = NonnullRefPtr { *this }, extension = extension.release_nonnull(), path = url.serialize_path(), access, requester, request_id](bool may_load) {
         if (!page->is_open())
             return;
-        if (!resource.has_value()) {
+        if (!may_load) {
             page->async_handle_extension_resource_return(request_id, {}, {});
             return;
         }
-        page->async_handle_extension_resource_return(request_id, move(resource->data), move(resource->response_headers));
+        extension->read_resource_in_background(path, access, requester, [page, request_id](Optional<ExtensionResource> resource) {
+            if (!page->is_open())
+                return;
+            if (!resource.has_value()) {
+                page->async_handle_extension_resource_return(request_id, {}, {});
+                return;
+            }
+            page->async_handle_extension_resource_return(request_id, move(resource->data), move(resource->response_headers));
+        });
     });
 }
 
@@ -1942,8 +1970,12 @@ static JsonObject extension_page_sender(Extension const& extension, WebContentPa
     JsonObject message_sender;
     message_sender.set("id"sv, extension.id());
     message_sender.set("url"sv, sender.url.serialize());
+    message_sender.set("origin"sv, sender.document.origin().serialize());
     if (auto tab = ExtensionTabs::tab_json_of_page(extension, page); tab.has_value()) {
-        message_sender.set("tab"sv, MUST(JsonValue::from_string(*tab)));
+        auto tab_json = MUST(JsonValue::from_string(*tab));
+        if (auto window_id = tab_json.as_object().get("windowId"sv); window_id.has_value())
+            message_sender.set("windowId"sv, *window_id);
+        message_sender.set("tab"sv, move(tab_json));
         message_sender.set("frameId"sv, sender.navigable.extension_frame_id());
     }
     return message_sender;
@@ -2048,6 +2080,15 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
         return;
     }
 
+    if (namespace_name == "management"sv) {
+        auto answer = Application::extension_registry().management_request(*extension, function_name, arguments_json);
+        if (answer.error.has_value())
+            async_deliver_extension_api_response(document_id, {}, request_id, answer.error.release_value(), {});
+        else
+            async_deliver_extension_api_response(document_id, {}, request_id, {}, move(answer.result_json));
+        return;
+    }
+
     if (namespace_name == "runtime"sv && function_name == "openOptionsPage"sv) {
         auto opener = sender->navigable.top_level_traversable().view();
         auto result = ExtensionTabs::open_options_page(*extension, opener, [page = NonnullRefPtr { *this }, document_id, request_id] {
@@ -2082,8 +2123,13 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
     auto answer = extension->handle_api_request(document_id, Extension::APIRequester::ExtensionPage, namespace_name, function_name, arguments_json);
     if (namespace_name.is_one_of("webRequest"sv, "contentScripts"sv))
         ExtensionWebRequests::listeners_may_have_changed();
+    if (auto* background_page = extension->background_page(); background_page && namespace_name == "webRequest"sv)
+        background_page->web_request_listeners_did_change(document_id);
     if (namespace_name == "alarms"sv)
         extension->schedule_alarms();
+    // NB: The extensions hear of a change of a setting before the call that made it resolves.
+    if (namespace_name.starts_with_bytes("privacy."sv))
+        Application::the().extension_settings_may_have_changed();
     switch (answer.kind) {
     case ExtensionAPIAnswer::Kind::Result:
         async_deliver_extension_api_response(document_id, {}, request_id, {}, move(answer.value));
@@ -2118,8 +2164,8 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
     case ExtensionAPIAnswer::Kind::ResolveHost: {
         // NB: The lookup goes through the resolver that the requests of the session use, so that the DNS settings of
         //     the browser apply to it. A lookup that cannot start is one that found nothing.
-        auto on_resolved = [page = NonnullRefPtr { *this }, extension = extension.release_nonnull(), document_id, request_id, arguments_json = move(arguments_json)](Vector<ByteString> addresses) {
-            auto record = extension->dns_record(arguments_json, addresses);
+        auto on_resolved = [page = NonnullRefPtr { *this }, extension = extension.release_nonnull(), document_id, request_id, arguments_json = move(arguments_json)](Vector<ByteString> addresses, ByteString canonical_name) {
+            auto record = extension->dns_record(arguments_json, addresses, canonical_name);
             if (!page->is_open())
                 return;
             if (record.kind == ExtensionAPIAnswer::Kind::Result)
@@ -2127,11 +2173,18 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
             else
                 page->async_deliver_extension_api_response(document_id, {}, request_id, move(record.value), {});
         };
+        // NB: The Hub names the host, and how the lookup may use what the resolver remembers.
+        auto lookup = MUST(JsonValue::from_string(answer.value)).as_object();
+        auto cache_use = Requests::RequestClient::HostCacheUse::Normal;
+        if (lookup.get_bool("cacheOnly"sv).value_or(false))
+            cache_use = Requests::RequestClient::HostCacheUse::Only;
+        else if (lookup.get_bool("bypassCache"sv).value_or(false))
+            cache_use = Requests::RequestClient::HostCacheUse::Bypass;
         auto instance = Application::request_server_manager().browser_instance(Application::default_session());
         if (instance.is_error() || !instance.value()->ui_client().is_open())
-            on_resolved({});
+            on_resolved({}, {});
         else
-            instance.value()->ui_client().resolve_host(answer.value.to_byte_string(), move(on_resolved));
+            instance.value()->ui_client().resolve_host(lookup.get_string("host"sv)->to_byte_string(), cache_use, move(on_resolved));
         break;
     }
     }
@@ -2181,9 +2234,14 @@ void WebContentPage::did_send_content_script_api_request(Web::HTML::CrossProcess
         JsonObject message_sender;
         message_sender.set("id"sv, extension->id());
         message_sender.set("url"sv, sender->url.serialize());
+        message_sender.set("origin"sv, sender->document.origin().serialize());
         message_sender.set("frameId"sv, sender->navigable.extension_frame_id());
-        if (auto tab = ExtensionTabs::tab_json_of_page(*extension, *this); tab.has_value())
-            message_sender.set("tab"sv, MUST(JsonValue::from_string(*tab)));
+        if (auto tab = ExtensionTabs::tab_json_of_page(*extension, *this); tab.has_value()) {
+            auto tab_json = MUST(JsonValue::from_string(*tab));
+            if (auto window_id = tab_json.as_object().get("windowId"sv); window_id.has_value())
+                message_sender.set("windowId"sv, *window_id);
+            message_sender.set("tab"sv, move(tab_json));
+        }
         if (answer.kind == ExtensionAPIAnswer::Kind::Connect)
             ExtensionPorts::connect(*extension, { this, document_id, extension_uuid }, message_sender.serialized(), request_id, answer.value);
         else
@@ -2440,9 +2498,16 @@ void WebContentPage::send_extension_message_to_content_scripts(Extension const& 
 }
 
 // NB: A document answers each event that it got once, from the page that the event went to.
+void WebContentPage::did_check_responsiveness(u64 token)
+{
+    ResponsivenessWatch::page_did_answer_check(*this, token);
+}
+
 void WebContentPage::did_reply_to_extension_event(Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 token, bool has_listeners, bool has_response, Optional<String> response_json, Optional<String> error)
 {
     if (!content_script_extension_uuid.has_value() && ExtensionWebRequests::did_reply_to_event(*this, document_id, token, has_response, response_json))
+        return;
+    if (!content_script_extension_uuid.has_value() && ExtensionWebNavigation::did_reply_to_commit(*this, document_id, token))
         return;
     if (ExtensionPorts::did_reply_to_connect(*this, document_id, content_script_extension_uuid, token, has_listeners))
         return;
@@ -4184,20 +4249,30 @@ void WebContentPage::release_held_source_of_navigation(Utf16String const& naviga
     held_sources_of_navigation().remove(navigation_id);
 }
 
-NonnullRefPtr<NetworkLoader> WebContentPage::create_network_loader(MayReadLocalFile may_read_local_file)
+static NonnullRefPtr<NetworkLoader> create_network_loader_for(WebContentPage& page, MayReadLocalFile may_read_local_file, Optional<NavigationFrame> frame)
 {
     auto content_blocking = Application::the().content_blocking_enabled() ? NetworkLoader::ContentBlocking::Enabled : NetworkLoader::ContentBlocking::Disabled;
-    auto* performance_view = view_if_exists();
+    auto* performance_view = page.view_if_exists();
     auto performance_owner = performance_view ? performance_view->owner_view_id().value_or(performance_view->view_id()) : Optional<u64> {};
-    auto network_loader = NetworkLoader::create(NetworkLoader::client_provider_for(client().session(), performance_owner), content_blocking, may_read_local_file);
+    auto network_loader = NetworkLoader::create(NetworkLoader::client_provider_for(page.client().session(), performance_owner, frame), content_blocking, may_read_local_file);
     if (Application::web_content_options().proxy_autoconfig_url.has_value())
         network_loader->set_uses_proxy_autoconfig();
-    if (auto* view = view_if_exists(); view && view->disk_cache_enabled_for_navigations_for_testing())
+    if (auto* view = page.view_if_exists(); view && view->disk_cache_enabled_for_navigations_for_testing())
         network_loader->set_disk_cache_enabled_for_testing();
-    if (auto const& data = client().site_compatibility_data_for_testing())
+    if (auto const& data = page.client().site_compatibility_data_for_testing())
         network_loader->set_site_compatibility_data_for_testing(*data);
     network_loader->set_sites_without_content_blocking(Application::the().sites_without_content_blocking());
     return network_loader;
+}
+
+NonnullRefPtr<NetworkLoader> WebContentPage::create_network_loader(MayReadLocalFile may_read_local_file)
+{
+    return create_network_loader_for(*this, may_read_local_file, {});
+}
+
+NonnullRefPtr<NetworkLoader> WebContentPage::create_network_loader(MayReadLocalFile may_read_local_file, NavigationFrame const& frame)
+{
+    return create_network_loader_for(*this, may_read_local_file, frame);
 }
 
 // A navigation the user starts in the browser's UI may load every file of every extension, a traversal to an entry
@@ -4209,19 +4284,19 @@ static ExtensionNavigationAccess extension_navigation_access(WebContentClient co
     using Scope = ExtensionNavigationAccess::Scope;
     // FIXME: Let extensions run in private sessions once the user can allow them to.
     if (requesting_client.is_private() == IsPrivate::Yes)
-        return { Scope::None, {}, {} };
+        return { Scope::None, {}, {}, {}, {} };
     if (started_in_browser_ui == StartedInBrowserUI::Yes)
-        return { Scope::EveryExtension, {}, {} };
+        return { Scope::EveryExtension, {}, {}, {}, {} };
     ExtensionResourceRequester requester;
     if (source.has_value())
         requester.origin = source->client_context->origin;
     if (held_extension_uuid.has_value())
-        return { Scope::OneExtension, *held_extension_uuid, move(requester) };
+        return { Scope::OneExtension, *held_extension_uuid, move(requester), {}, {} };
     if (source.has_value()) {
         if (auto extension = source->page->client().hosted_extension())
-            return { Scope::OneExtension, extension->uuid(), move(requester) };
+            return { Scope::OneExtension, extension->uuid(), move(requester), {}, {} };
     }
-    return { Scope::WebAccessibleResources, {}, move(requester) };
+    return { Scope::WebAccessibleResources, {}, move(requester), {}, {} };
 }
 
 RefPtr<NavigationParamsCreation> WebContentPage::start_creating_navigation_params(CanonicalNavigable& navigable, Web::HTML::NavigationPopulationRequest const& request, OngoingNavigation expected_ongoing_navigation, Optional<SourceOfNavigation> const& given_source, AllowPOST allow_POST, MayReadLocalFile may_read_local_file, StartedInBrowserUI started_in_browser_ui, Optional<String> const& held_extension_uuid, NavigationParamsCreation::CompletionSteps completion_steps)
@@ -4230,8 +4305,12 @@ RefPtr<NavigationParamsCreation> WebContentPage::start_creating_navigation_param
     auto source = fetch_client.has_value() ? given_source : Optional<SourceOfNavigation> {};
 
     auto& session = client().session();
-    auto network_loader = create_network_loader(may_read_local_file);
-    network_loader->set_extension_access(extension_navigation_access(client(), started_in_browser_ui, source, held_extension_uuid));
+    // NB: The requests of the navigation are for the navigable, which the Hub names to extensions by its frame ID.
+    auto network_loader = create_network_loader(may_read_local_file, navigable.navigation_frame());
+    auto extension_access = extension_navigation_access(client(), started_in_browser_ui, source, held_extension_uuid);
+    extension_access.tab_id = ExtensionTabs::tab_of_page(*this);
+    extension_access.frame = navigable.navigation_frame();
+    network_loader->set_extension_access(move(extension_access));
     NavigationParamsCreation::OtherProcessSteps other_process_steps;
     if (source.has_value()) {
         other_process_steps.report_source_violation = [source_page = source->page, environment_id = fetch_client->id](auto directive, u64 policy_index, URL::URL const& url) {
@@ -4487,6 +4566,14 @@ void WebContentPage::did_update_child_frame_viewport(Web::HTML::CrossProcessId f
     child_frame->set_viewport(viewport_rect, viewport_intersection, device_pixel_ratio);
 }
 
+void WebContentPage::did_forward_hover_to_child_frame(Web::HTML::CrossProcessId frame_id, Optional<Web::CSSPixelPoint> position, Web::CSSPixelPoint screen_position, u32 buttons, u32 modifiers)
+{
+    auto child_frame = traversable().find(frame_id);
+    if (!child_frame.has_value() || !holds_container_of(*child_frame, "did_forward_hover_to_child_frame"sv) || !child_frame->has_remote_host())
+        return;
+    child_frame->remote_host().async_update_hover_in_hosted_root(frame_id, position, screen_position, buttons, modifiers);
+}
+
 // The page found the pointer over a child frame another process hosts, and hands the event down to that process. The
 // view displaying the tab waits for the event until the process it went to finishes it.
 void WebContentPage::did_forward_mouse_event_to_child_frame(Web::HTML::CrossProcessId frame_id, Web::MouseEvent event)
@@ -4567,8 +4654,11 @@ void WebContentPage::did_request_hyperlink_download(Web::HTML::SerializedEnviron
     auto may_read_local_file = client().may_read_local_files() ? MayReadLocalFile::Yes : MayReadLocalFile::No;
     static u64 s_next_pending_download_id = 0;
     auto pending_download_id = s_next_pending_download_id++;
-    auto webdriver_bidi_context = source->page->traversable().find(*source->client_context->navigable_id).map([](auto const& navigable) { return WebDriverBiDi::navigable_id(navigable); });
-    auto fetch_controller = WebView::fetch(session, request, create_network_loader(may_read_local_file), FetchController::ResponseBody::LeftInRequestServer, FetchController::ManualRedirects::NotProcessed,
+    auto source_navigable = source->page->traversable().find(*source->client_context->navigable_id);
+    auto webdriver_bidi_context = source_navigable.map([](auto const& navigable) { return WebDriverBiDi::navigable_id(navigable); });
+    // NB: The download is a request of the frame that the hyperlink is in.
+    auto network_loader = source_navigable.has_value() ? create_network_loader(may_read_local_file, source_navigable->navigation_frame()) : create_network_loader(may_read_local_file);
+    auto fetch_controller = WebView::fetch(session, request, move(network_loader), FetchController::ResponseBody::LeftInRequestServer, FetchController::ManualRedirects::NotProcessed,
         {
             .process_response = [weak_session = session.make_weak_ptr(), pending_download_id, request, proposed_filename = move(proposed_filename), interface_origin = source->client_context->origin, webdriver_bidi_context = move(webdriver_bidi_context)](NonnullRefPtr<Web::Fetch::Infrastructure::Response const> response, Web::Fetch::Engine::LocalBodyPresentation body) {
                 auto session = weak_session.strong_ref();
@@ -4992,6 +5082,49 @@ bool WebContentPage::has_requested_before_unload_prompt_for_testing(StringView o
     return origins_with_before_unload_prompts_for_testing().contains(origin);
 }
 
+// The prompts of an origin that a test holds, to answer them later, and how many it asked for since the test held them.
+struct HeldBeforeUnloadPrompts {
+    u32 count { 0 };
+    Vector<Function<void(bool)>> prompts;
+    // NB: Every call that waits for a prompt hears of it, so that a second call does not leave the first one waiting.
+    Vector<Function<void()>> prompt_waiters;
+};
+
+static HashMap<String, HeldBeforeUnloadPrompts>& held_before_unload_prompts_for_testing()
+{
+    static NeverDestroyed<HashMap<String, HeldBeforeUnloadPrompts>> prompts;
+    return *prompts;
+}
+
+// Holds the prompts of the origin from now on, and tells how many it asked for since then.
+String WebContentPage::hold_before_unload_prompts_for_testing(String origin)
+{
+    return String::number(held_before_unload_prompts_for_testing().ensure(move(origin)).count);
+}
+
+// Tells once the origin has a held prompt how many it asked for, or answers its oldest held prompt.
+void WebContentPage::answer_before_unload_prompt_for_testing(String const& origin, Optional<bool> accepted, Function<void(String)> answer)
+{
+    auto held = held_before_unload_prompts_for_testing().find(origin);
+    if (held == held_before_unload_prompts_for_testing().end()) {
+        answer("The prompts of the origin are not held"_string);
+        return;
+    }
+    if (held->value.prompts.is_empty()) {
+        if (accepted.has_value()) {
+            answer("The origin has no held prompt"_string);
+            return;
+        }
+        held->value.prompt_waiters.append([origin, answer = move(answer)]() mutable {
+            answer_before_unload_prompt_for_testing(origin, {}, move(answer));
+        });
+        return;
+    }
+    if (accepted.has_value())
+        held->value.prompts.take_first()(*accepted);
+    answer(String::number(held->value.count));
+}
+
 void WebContentPage::did_request_before_unload(String source)
 {
     if (Application::web_content_options().is_test_mode == IsTestMode::Yes)
@@ -5002,6 +5135,7 @@ void WebContentPage::did_request_before_unload(String source)
     auto close_prompt = [weak_traversable, origin_page_id](bool accepted) {
         if (!weak_traversable)
             return;
+        weak_traversable->set_dialog_page(nullptr);
 
         weak_traversable->for_each_hosting_page([&](WebContentPage& page) {
             if (page.id() != origin_page_id)
@@ -5013,6 +5147,14 @@ void WebContentPage::did_request_before_unload(String source)
 
     if (view().on_request_before_unload) {
         view().on_request_before_unload(source, move(close_prompt));
+        return;
+    }
+    if (auto held = held_before_unload_prompts_for_testing().find(source); held != held_before_unload_prompts_for_testing().end()) {
+        ++held->value.count;
+        held->value.prompts.append(move(close_prompt));
+        auto prompt_waiters = move(held->value.prompt_waiters);
+        for (auto& prompt_waiter : prompt_waiters)
+            prompt_waiter();
         return;
     }
 
@@ -5122,6 +5264,7 @@ Messages::WebContentClient::DidRequestNewWebViewResponse WebContentPage::did_req
         return { {}, {}, {}, {}, {}, {}, {}, Web::HTML::VisibilityState::Hidden, move(window_handle) };
     }
     traversable.represent_group_everywhere();
+    ExtensionTabs::view_did_open_from(view(), *traversable.view());
     if (auto source = hosted_navigable(current_navigable_id); source.has_value() && !picture_in_picture_navigable.has_value())
         ExtensionWebNavigation::navigation_target_did_open(*source, traversable);
 
@@ -5164,10 +5307,10 @@ void WebContentPage::did_close_select_dropdown()
         view->did_close_select_dropdown({}, *this);
 }
 
-void WebContentPage::did_request_select_dropdown(u64 request_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items)
+void WebContentPage::did_request_select_dropdown(u64 request_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, i32 minimum_width, float item_font_size, Vector<Web::HTML::SelectItem> items)
 {
     if (auto target = view_position(local_root_id, content_position); target.has_value())
-        target->view.did_request_select_dropdown({}, *this, request_id, target->position, minimum_width, move(items));
+        target->view.did_request_select_dropdown({}, *this, request_id, target->position, minimum_width, item_font_size, move(items));
 }
 
 void WebContentPage::did_request_primary_paste()

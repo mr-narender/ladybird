@@ -17,7 +17,7 @@ use crate::layout::cell::Gc;
 use crate::layout::function_object::FunctionObject;
 use crate::layout::shape::Shape;
 use crate::layout::value::Value;
-use crate::runtime::abstract_operations::call_function_object;
+use crate::runtime::abstract_operations::{call_function_object, call_getter};
 use crate::runtime::class_field_definition::ClassElementName;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
@@ -58,12 +58,21 @@ pub fn get_cached_property_value(vm: &Vm, value: Value, this_value: Value) -> Th
         return Ok(value);
     }
 
+    call_cached_getter(vm, value.as_accessor().getter(vm), this_value)
+}
+
+#[inline]
+pub(crate) fn call_cached_getter(
+    vm: &Vm,
+    getter: Option<Gc<FunctionObject>>,
+    this_value: Value,
+) -> ThrowCompletionOr<Value> {
     // https://tc39.es/ecma262/#sec-ordinaryget
     // If _getter_ is *undefined*, return *undefined*.
-    let Some(getter) = value.as_accessor().getter(vm) else {
+    let Some(getter) = getter else {
         return Ok(Value::UNDEFINED);
     };
-    call_function_object(vm, getter, accessor_this_value(&getter, this_value), &[])
+    call_getter(vm, getter, accessor_this_value(&getter, this_value))
 }
 
 pub fn object_can_cache_property_additions(object: &Object) -> bool {
@@ -90,6 +99,10 @@ fn remember_keyed_lookup(site_cache: &PropertyLookupCache, site_cache_key: u64, 
     });
 }
 
+fn can_use_keyed_slot(value: Value) -> bool {
+    !is_shared_accessor(value) && (!value.is_accessor() || value.as_accessor().cached_value_key().is_none())
+}
+
 /// Copies the entry of the VM's keyed property lookup cache for the shape of `object` and the name whose identity is
 /// `name_identity` into `site_cache`, the megamorphic cache of a named get whose compiled code missed its tables and
 /// then found that entry. The tables then have it inline the next time, unless the get sees more shapes than they
@@ -102,7 +115,17 @@ pub fn remember_vm_cache_get(vm: &Vm, object: Gc<Object>, site_cache: &PropertyL
     else {
         return;
     };
-    if entry.shape_key() == Some(ShapeKey::of(shape)) && site_cache.take_vm_cache_lesson() {
+    if entry.shape_key() != Some(ShapeKey::of(shape)) {
+        return;
+    }
+    // The JIT found the slot, but another object of this shape may have a different accessor.
+    // Apply the same restrictions as a keyed get before teaching the site about it.
+    if entry.entry_type != PropertyLookupCacheEntryType::GetMissingProperty
+        && !can_use_keyed_slot(entry.prototype.unwrap_or(object).get_direct(entry.property_offset))
+    {
+        return;
+    }
+    if site_cache.take_vm_cache_lesson() {
         remember_keyed_lookup(site_cache, 0, &entry);
     }
 }
@@ -139,21 +162,26 @@ pub fn get_by_value_with_keyed_cache(
         match entry.entry_type {
             PropertyLookupCacheEntryType::GetOwnProperty => {
                 let value = base_object.get_direct(entry.property_offset);
-                if !is_shared_accessor(value) {
+                if can_use_keyed_slot(value) {
                     remember(&entry);
                     return get_cached_property_value(vm, value, this_value);
                 }
             }
-            PropertyLookupCacheEntryType::GetPropertyInPrototypeChain => {
+            // NB: An exotic object can share a shape with an ordinary object but intercept
+            //     a name before the lookup reaches the prototype, e.g. "-1" on a typed array.
+            PropertyLookupCacheEntryType::GetPropertyInPrototypeChain
+                if prototype_chain_validity_is_valid && base_object.is_cacheable_for_absence_of(vm, property_key) =>
+            {
                 let prototype = entry.prototype.expect("an inherited property has a holder");
                 let value = prototype.get_direct(entry.property_offset);
-                if prototype_chain_validity_is_valid && !is_shared_accessor(value) {
+                if can_use_keyed_slot(value) {
                     remember(&entry);
                     return get_cached_property_value(vm, value, this_value);
                 }
             }
             PropertyLookupCacheEntryType::GetMissingProperty
                 if base_object.is_cacheable_for_property_absence()
+                    && base_object.is_cacheable_for_absence_of(vm, property_key)
                     && (shape.prototype().is_none() || prototype_chain_validity_is_valid) =>
             {
                 remember(&entry);
@@ -169,6 +197,9 @@ pub fn get_by_value_with_keyed_cache(
 
     let shape_key = ShapeKey::of(shape);
     let mut cacheable_metadata = CacheableGetPropertyMetadata {
+        // NB: The same keyed entry can serve different receivers. Neither the accessor's slot nor
+        //     the private slot holding its cached result captures that dependency.
+        allow_cached_accessors: false,
         // NB: Indexed properties live outside the shape, so a shape can't vouch for the absence of one.
         property_absence_is_cacheable: !property_key.is_number()
             && base_object.is_cacheable_for_absence_of(vm, property_key),
@@ -405,6 +436,20 @@ pub fn get_with_property_lookup_cache(
     if let Some(value) = cached_property_slot(base_obj, cache, cache_key) {
         return get_cached_property_value(vm, value, this_value);
     }
+    get_after_property_cache_miss(vm, base_obj, property_name, this_value, cache, cache_key)
+}
+
+/// Look up a property of a non-proxy object and fill the cache after a miss in cached_property_slot().
+#[inline(always)]
+pub(crate) fn get_after_property_cache_miss(
+    vm: &Vm,
+    base_obj: Gc<Object>,
+    property_name: &PropertyKey,
+    this_value: Value,
+    cache: &PropertyLookupCache,
+    cache_key: u64,
+) -> ThrowCompletionOr<Value> {
+    debug_assert!(!base_obj.is_proxy_object());
     if vm.is_static_property_lookup_cache(cache) && !base_obj.is_cacheable_across_realms() {
         return base_obj.internal_get(vm, property_name, this_value, None, PropertyLookupPhase::OwnProperty);
     }

@@ -575,7 +575,9 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         NodeClassId::HTMLLinkElement,
         ElementSteps::NONE
             .with_attribute_change_steps(link::attribute_change_steps)
-            .with_insertion_steps(link::insertion_steps),
+            .with_insertion_steps(link::insertion_steps)
+            .with_removing_steps(link::removing_steps)
+            .with_moving_steps(link::moving_steps),
     ),
     (
         NodeClassId::HTMLMapElement,
@@ -1012,7 +1014,7 @@ pub(super) fn legacy_activation_behaviors(class: NodeClassId) -> Option<(LegacyA
 /// The activation behavior that Rust has for `element`, if it has any: that of its class, where the class says the
 /// element has it.
 #[inline(always)]
-pub(super) fn activation_behavior_of(main_thread: &MainThread<'_>, element: NodeRef) -> Option<ActivationBehaviorStep> {
+pub(crate) fn activation_behavior_of(main_thread: &MainThread<'_>, element: NodeRef) -> Option<ActivationBehaviorStep> {
     let steps = element_steps(element.class_id());
     let activation_behavior = steps.activation_behavior?;
     steps
@@ -1396,18 +1398,6 @@ pub unsafe extern "C" fn rust_dom_element_append_presentational_hints(element: &
     if class.steps() & NODE_CLASS_HAS_PRESENTATIONAL_HINTS != 0 {
         hooks::apply_presentational_hints(&mut main_thread, element, hints);
     }
-}
-
-/// Which principal box `element` asks for, before its computed style has a say, as a CSS::ElementBoxKind.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_box_kind(element: &NodeCell) -> u8 {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
-    element_box_kind(&mut main_thread, element) as u8
 }
 
 pub(crate) fn element_box_kind(main_thread: &mut MainThread<'_>, element: NodeRef) -> ElementBoxKind {

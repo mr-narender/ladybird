@@ -2311,6 +2311,11 @@ static void send_global_privacy_control(WebContentPage const& page)
     page.async_set_enable_global_privacy_control(Application::settings().global_privacy_control() == GlobalPrivacyControl::Yes);
 }
 
+static void send_network_prediction_enabled(WebContentPage const& page)
+{
+    page.async_set_network_prediction_enabled(Application::the().network_prediction_enabled());
+}
+
 static void send_offers_to_trust_certificates(WebContentPage const& page)
 {
     auto const& settings = Application::settings();
@@ -2338,6 +2343,7 @@ void ViewImplementation::send_preferences_to_page(WebContentPage& page)
     send_browsing_behavior(page);
     send_autoplay_settings(page);
     send_global_privacy_control(page);
+    send_network_prediction_enabled(page);
     send_offers_to_trust_certificates(page);
     auto* spell_checker = Application::the().spell_checker();
     page.async_set_spell_checking_available(spell_checker != nullptr);
@@ -3753,6 +3759,7 @@ void ViewImplementation::set_is_fullscreen(Web::ViewportIsFullscreen is_fullscre
 // NB: Every page of the tab holds the dialog a document of one of them opened.
 void ViewImplementation::alert_closed()
 {
+    traversable().set_dialog_page(nullptr);
     traversable().for_each_hosting_page([&](WebContentPage& page) {
         page.async_alert_closed();
     });
@@ -3760,11 +3767,13 @@ void ViewImplementation::alert_closed()
 
 void ViewImplementation::before_unload_closed(bool accepted)
 {
+    traversable().set_dialog_page(nullptr);
     page().routed_proxy()->async_before_unload_closed(page().id(), accepted);
 }
 
 void ViewImplementation::confirm_closed(bool accepted)
 {
+    traversable().set_dialog_page(nullptr);
     traversable().for_each_hosting_page([&](WebContentPage& page) {
         page.async_confirm_closed(accepted);
     });
@@ -3772,6 +3781,7 @@ void ViewImplementation::confirm_closed(bool accepted)
 
 void ViewImplementation::prompt_closed(Optional<Utf16String> const& response)
 {
+    traversable().set_dialog_page(nullptr);
     traversable().for_each_hosting_page([&](WebContentPage& page) {
         page.async_prompt_closed(response);
     });
@@ -3837,7 +3847,7 @@ void ViewImplementation::file_picker_closed(Vector<Web::HTML::SelectedFile> sele
     target->async_file_picker_closed(move(selected_files));
 }
 
-void ViewImplementation::did_request_select_dropdown(Badge<WebContentPage>, WebContentPage& requesting_page, u64 page_request_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items)
+void ViewImplementation::did_request_select_dropdown(Badge<WebContentPage>, WebContentPage& requesting_page, u64 page_request_id, Gfx::IntPoint content_position, i32 minimum_width, float item_font_size, Vector<Web::HTML::SelectItem> items)
 {
     if (another_page_awaits(m_select_dropdown_page, requesting_page)) {
         requesting_page.async_select_dropdown_closed(page_request_id, {});
@@ -3854,7 +3864,7 @@ void ViewImplementation::did_request_select_dropdown(Badge<WebContentPage>, WebC
     m_select_dropdown_page = requesting_page;
     m_select_dropdown_page_request_id = page_request_id;
     if (on_request_select_dropdown)
-        on_request_select_dropdown(m_select_dropdown_request_id, to_widget_position(content_position), minimum_width / device_pixel_ratio(), move(items));
+        on_request_select_dropdown(m_select_dropdown_request_id, to_widget_position(content_position), minimum_width / device_pixel_ratio(), static_cast<float>(item_font_size / device_pixel_ratio()), move(items));
 }
 
 void ViewImplementation::did_close_select_dropdown(Badge<WebContentPage>, WebContentPage& closing_page)
@@ -5814,6 +5824,11 @@ void ViewImplementation::permission_settings_changed(Web::Permissions::Permissio
 void ViewImplementation::global_privacy_control_changed()
 {
     traversable().for_each_hosting_page(send_global_privacy_control);
+}
+
+void ViewImplementation::network_prediction_changed()
+{
+    traversable().for_each_hosting_page(send_network_prediction_enabled);
 }
 
 void ViewImplementation::config_variable_changed(ConfigVariableID id)
