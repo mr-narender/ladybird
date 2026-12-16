@@ -1715,6 +1715,11 @@ void ConnectionFromClient::storage_area_write_refused(Web::StorageAPI::StorageAr
     Web::StorageAPI::storage_area_did_refuse_write(area_id, move(keys), move(values));
 }
 
+void ConnectionFromClient::storage_area_write_failed(Web::StorageAPI::StorageAreaId area_id)
+{
+    Web::StorageAPI::storage_area_did_fail_write(area_id);
+}
+
 void ConnectionFromClient::storage_area_reset(Web::StorageAPI::StorageAreaId area_id, Vector<Utf16String> keys, Vector<Utf16String> values)
 {
     Web::StorageAPI::storage_area_did_reset(area_id, move(keys), move(values));
@@ -3430,6 +3435,53 @@ void ConnectionFromClient::unmark_text_from_input_method(Web::PageId page_id)
 
 static constexpr size_t maximum_input_method_surrounding_text_length = 1024;
 
+// https://html.spec.whatwg.org/multipage/interaction.html#input-modalities:-the-inputmode-attribute
+static Web::HTML::InputMode input_mode_of(Web::DOM::Node const& node)
+{
+    auto const* element = as_if<Web::HTML::HTMLElement>(node);
+    if (!element)
+        return Web::HTML::InputMode::Text;
+
+    if (auto input_mode = element->get_attribute(Web::HTML::AttributeNames::inputmode); input_mode.has_value()) {
+        if (input_mode->equals_ignoring_ascii_case("none"sv))
+            return Web::HTML::InputMode::None;
+        if (input_mode->equals_ignoring_ascii_case("text"sv))
+            return Web::HTML::InputMode::Text;
+        if (input_mode->equals_ignoring_ascii_case("tel"sv))
+            return Web::HTML::InputMode::Telephone;
+        if (input_mode->equals_ignoring_ascii_case("url"sv))
+            return Web::HTML::InputMode::URL;
+        if (input_mode->equals_ignoring_ascii_case("email"sv))
+            return Web::HTML::InputMode::Email;
+        if (input_mode->equals_ignoring_ascii_case("numeric"sv))
+            return Web::HTML::InputMode::Numeric;
+        if (input_mode->equals_ignoring_ascii_case("decimal"sv))
+            return Web::HTML::InputMode::Decimal;
+        if (input_mode->equals_ignoring_ascii_case("search"sv))
+            return Web::HTML::InputMode::Search;
+    }
+
+    // NB: An element without a valid inputmode gets the virtual keyboard its type suggests.
+    if (auto const* input_element = as_if<Web::HTML::HTMLInputElement>(*element)) {
+        using enum Web::HTML::HTMLInputElement::TypeAttributeState;
+        switch (input_element->type_state()) {
+        case Telephone:
+            return Web::HTML::InputMode::Telephone;
+        case URL:
+            return Web::HTML::InputMode::URL;
+        case Email:
+            return Web::HTML::InputMode::Email;
+        case Number:
+            return Web::HTML::InputMode::Decimal;
+        case Search:
+            return Web::HTML::InputMode::Search;
+        default:
+            break;
+        }
+    }
+    return Web::HTML::InputMode::Text;
+}
+
 void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
 {
     auto page = this->page(page_id);
@@ -3442,6 +3494,7 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
     Optional<Web::DevicePixelRect> caret_rect;
     bool is_enabled = false;
     bool is_sensitive = false;
+    auto input_mode = Web::HTML::InputMode::Text;
     i32 cursor_position = 0;
     i32 anchor_position = 0;
     Utf16String text_before_cursor;
@@ -3455,10 +3508,17 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
         if (auto const* text_control = as_if<Web::HTML::FormAssociatedTextControlElement>(document->focused_area().ptr())) {
             auto const& html_element = text_control->text_control_to_html_element();
             auto const* input_element = as_if<Web::HTML::HTMLInputElement>(html_element);
+            // NB: Of the input elements, only those that hold text to edit take text input. That includes the email
+            //     and number fields, which have no selection API: They take text input with no surrounding text.
+            if (input_element)
+                is_enabled = input_element->has_selectable_text() && input_element->is_mutable();
+            else if (auto const* text_area_element = as_if<Web::HTML::HTMLTextAreaElement>(html_element))
+                is_enabled = text_area_element->is_mutable();
+            input_mode = input_mode_of(html_element);
+
             if (input_element && input_element->type_state() == Web::HTML::HTMLInputElement::TypeAttributeState::Password) {
                 // NB: Password fields report no surrounding text and are marked as sensitive. Composition still
                 //     works without surrounding text.
-                is_enabled = input_element->is_mutable();
                 is_sensitive = true;
             } else if (text_control->selection_applies()) {
                 auto value = text_control->relevant_value();
@@ -3470,11 +3530,6 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
                 auto text_before_start = cursor > maximum_input_method_surrounding_text_length ? cursor - maximum_input_method_surrounding_text_length : 0;
                 auto text_after_length = min(value_length - cursor, maximum_input_method_surrounding_text_length);
 
-                if (input_element)
-                    is_enabled = input_element->is_mutable();
-                else if (auto const* text_area_element = as_if<Web::HTML::HTMLTextAreaElement>(html_element))
-                    is_enabled = text_area_element->is_mutable();
-
                 cursor_position = AK::clamp_to<i32>(cursor);
                 anchor_position = AK::clamp_to<i32>(anchor);
                 text_before_cursor = Utf16String::from_utf16(value.substring_view(text_before_start, cursor - text_before_start));
@@ -3484,6 +3539,7 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
             // The focused area is contenteditable, or a document with designMode enabled. Qt answers Qt::ImEnabled from
             // this. While it's false, no composition begins: A dead key would be dropped before the engine ever saw it.
             is_enabled = true;
+            input_mode = input_mode_of(*focused_area);
 
             // Approximate the surrounding text as the contents of the Text node containing the selection focus. This
             // reports exactly the text a replacement request can reach. With the caret between elements, an empty
@@ -3508,7 +3564,7 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
         }
     }
 
-    async_did_update_input_method_state(page_id, caret_rect, is_enabled, is_sensitive, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor));
+    async_did_update_input_method_state(page_id, caret_rect, is_enabled, is_sensitive, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor), input_mode);
 }
 
 void ConnectionFromClient::set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites)
@@ -3824,6 +3880,16 @@ void ConnectionFromClient::deliver_extension_web_request_event(Web::PageId page_
         async_did_reply_to_extension_event(page_id, document_id, {}, token, false, false, {}, {});
 }
 
+void ConnectionFromClient::deliver_extension_response_filter_data(Web::PageId, Web::HTML::CrossProcessId document_id, u64 filter_id, ByteBuffer data)
+{
+    Web::WebExtensions::deliver_response_filter_data(document_id, filter_id, data);
+}
+
+void ConnectionFromClient::end_extension_response_filter(Web::PageId, Web::HTML::CrossProcessId document_id, u64 filter_id, Optional<String> error)
+{
+    Web::WebExtensions::end_response_filter(document_id, filter_id, error);
+}
+
 // NB: The answer goes out once the process handles the message, which it cannot while a script runs for ever.
 void ConnectionFromClient::check_responsiveness(Web::PageId page_id, u64 token)
 {
@@ -4004,7 +4070,7 @@ void ConnectionFromClient::select_dropdown_closed(Web::PageId page_id, u64 reque
         page->page().select_dropdown_closed(request_id, selected_item_id);
 }
 
-void ConnectionFromClient::retrieved_clipboard_entries(Web::PageId page_id, u64 request_id, Vector<Web::Clipboard::SystemClipboardItem> items)
+void ConnectionFromClient::retrieved_clipboard_entries(Web::PageId page_id, u64 request_id, Optional<Vector<Web::Clipboard::SystemClipboardItem>> items)
 {
     if (auto page = this->page(page_id); page.has_value())
         page->page().retrieved_clipboard_entries(request_id, move(items));

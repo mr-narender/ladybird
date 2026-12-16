@@ -290,11 +290,6 @@ bool web_rust_document_intersection_observers_run_update_steps(void* document, G
 void web_rust_document_intersection_observers_visit(GC::ForeignCell*, void* context, void (*on_observer)(void*, Web::IntersectionObserver::ObserverView const*), void (*on_target)(void*, void*));
 }
 
-void Document::PendingScrollEvent::visit_edges(GC::Cell::Visitor& visitor) const
-{
-    visitor.visit(event_target);
-}
-
 struct AccessibilityTextStyleTraits : public DefaultTraits<WebView::AccessibilityShared<WebView::AccessibilityTextStyle>> {
     static unsigned hash(WebView::AccessibilityShared<WebView::AccessibilityTextStyle> const& style) { return style->hash(); }
 };
@@ -1125,14 +1120,11 @@ void Document::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_resize_observers);
     visitor.visit(m_video_viewport_intersection_observer);
     visitor.visit(m_visual_viewport);
-    for (auto& pending_scroll_event : m_pending_scroll_events)
-        visitor.visit(pending_scroll_event.event_target);
     // A MediaQueryList with change listeners must outlive its last script reference to receive change events.
     for (auto const& media_query_list : m_media_query_lists) {
         if (media_query_list && media_query_list->has_change_listener())
             visitor.visit(media_query_list.ptr());
     }
-    m_scroll_state_query_containers.visit_edges(visitor);
     visitor.visit(m_list_owners_pending_item_renumber);
     visitor.visit(m_list_owners_with_stale_item_counters);
 
@@ -2407,7 +2399,7 @@ GeometryReadConcern Document::geometry_read_concerns(Layout::BegunRead const& re
         concerns |= GeometryReadConcern::TransitionsMayObserveStyleChanges;
     if (document_element && document_element->is_style_query_container())
         concerns |= GeometryReadConcern::RootIsStyleQueryContainer;
-    if (m_scroll_state_query_containers.has_containers())
+    if (has_scroll_state_query_containers())
         concerns |= GeometryReadConcern::ScrollStateQueryContainers;
     if (CSS::StyleEngineFFI::style_engine_may_have_styles_decided_by_size_containers(style_engine.host(), &read))
         concerns |= GeometryReadConcern::StylesDecidedBySizeContainers;
@@ -5052,14 +5044,6 @@ void Document::run_the_resize_steps()
     }
 }
 
-bool Document::append_pending_scroll_event(PendingScrollEvent event)
-{
-    if (m_pending_scroll_events.contains_slow(event))
-        return false;
-    m_pending_scroll_events.append(move(event));
-    return true;
-}
-
 void Document::schedule_marquee_frame(GC::Ref<Element> marquee, u64 generation)
 {
     m_pending_marquee_frames.append({ marquee, generation });
@@ -5105,36 +5089,8 @@ void Document::run_the_scroll_steps(double frame_timestamp)
     if (auto navigable = this->navigable())
         navigable->event_handler().process_auto_scroll(frame_timestamp);
 
-    // FIXME: 1. For each scrolling box box that was scrolled:
-    //        ...
-
-    // 2. For each item (target, type) in doc’s pending scroll events, in the order they were added to the list, run
-    //    these substeps:
-    // NB: Firing an event allocates, and a target removed from its document may be referenced only by this list.
-    GC::RootVector<PendingScrollEvent> pending_scroll_events { exchange(m_pending_scroll_events, {}) };
-    for (auto const& [target, type] : pending_scroll_events) {
-        // 1. If target is a Document, and type is "scroll" or "scrollend", fire an event named type that bubbles at target.
-        if (is<Document>(*target) && (type == HTML::EventNames::scroll || type == HTML::EventNames::scrollend)) {
-            auto event = DOM::Event::create(
-                type,
-                HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this)));
-            event->set_bubbles(true);
-            target->dispatch_event(event);
-        }
-        // FIXME: 2. Otherwise, if type is "scrollsnapchange", then:
-        // FIXME: 3. Otherwise, if type is "scrollsnapchanging", then:
-        // 4. Otherwise, fire an event named type at target.
-        else {
-            auto event = DOM::Event::create(
-                type,
-                HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this)));
-            target->dispatch_event(event);
-        }
-    }
-
-    // 3. Empty doc’s pending scroll events.
-    // AD-HOC: We already emptied the scroll events by moving in step 2. This prevents us from removing new scroll
-    //         events that were added while dispatching the old scroll events.
+    // NB: libweb_rust runs the steps, see Rust/src/dom/cssom_view.rs.
+    RustFFI::rust_dom_run_the_scroll_steps(this);
 }
 
 void Document::add_media_query_list(GC::Ref<CSS::MediaQueryList> media_query_list)
@@ -8343,7 +8299,7 @@ void Document::subtree_was_moved(Badge<DOM::Node>, DOM::Node& subtree, DOM::Node
         subtree.for_each_shadow_including_inclusive_descendant([&](Node& node) {
             if (auto* element = as_if<Element>(node); element && element->id().has_value()) {
                 republish_svg_patterns_inheriting_from(*element->id());
-                rebuild_css_box_clip_path_referrers(*element->id());
+                svg_resource_id_changed(*element->id());
             }
             return TraversalDecision::Continue;
         });
@@ -8369,11 +8325,11 @@ void Document::element_id_changed(Badge<DOM::Element>, GC::Ref<DOM::Element> ele
     note_svg_paint_resources_changed();
     if (old_id.has_value()) {
         republish_svg_patterns_inheriting_from(*old_id);
-        rebuild_css_box_clip_path_referrers(*old_id);
+        svg_resource_id_changed(*old_id);
     }
     if (new_id.has_value()) {
         republish_svg_patterns_inheriting_from(*new_id);
-        rebuild_css_box_clip_path_referrers(*new_id);
+        svg_resource_id_changed(*new_id);
     }
 }
 
@@ -8392,7 +8348,7 @@ void Document::element_with_id_was_added(Badge<DOM::Element>, GC::Ref<DOM::Eleme
     if (auto id = element->id(); id.has_value()) {
         note_svg_paint_resources_changed();
         republish_svg_patterns_inheriting_from(*id);
-        rebuild_css_box_clip_path_referrers(*id);
+        svg_resource_id_changed(*id);
     }
 }
 
@@ -8407,7 +8363,7 @@ void Document::element_with_id_was_removed(Badge<DOM::Element>, GC::Ref<DOM::Ele
     if (auto id = element->id(); id.has_value()) {
         note_svg_paint_resources_changed();
         republish_svg_patterns_inheriting_from(*id);
-        rebuild_css_box_clip_path_referrers(*id);
+        svg_resource_id_changed(*id);
     }
 }
 
@@ -8875,9 +8831,9 @@ bool Document::is_render_blocked() const
     if (!m_render_blocking_elements.is_empty())
         return true;
 
-    // AD-HOC: A document can only be render blocked before the body element is inserted. We check that the parser is
-    //         still active so that the document doesn't become render blocked if the body element is later removed.
-    return allows_adding_render_blocking_elements() && active_parser();
+    // AD-HOC: HTML blocks a bodyless document even after parsing. Limit that to a pending or active parser so that
+    //         removing the body after parsing doesn't stop rendering.
+    return allows_adding_render_blocking_elements() && (has_loading_flag(RustFFI::DocumentLoadingFlag::NavigationParserIsPending) || active_parser());
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#allows-adding-render-blocking-elements
@@ -9360,6 +9316,34 @@ void Document::request_frame_for_pending_repaint()
         container->document().request_frame_for_pending_repaint();
 }
 
+void Document::update_svg_marker_references(Badge<SVG::SVGElement>, Element& referrer, Array<Utf16FlyString, 3> const& previous_marker_ids, Array<Utf16FlyString, 3> const& current_marker_ids)
+{
+    for (auto const& previous_marker_id : previous_marker_ids) {
+        if (previous_marker_id.is_empty() || current_marker_ids.contains_slow(previous_marker_id))
+            continue;
+        if (auto referrers = m_svg_marker_referrers.get(previous_marker_id); referrers.has_value()) {
+            referrers->remove(referrer);
+            if (referrers->is_empty())
+                m_svg_marker_referrers.remove(previous_marker_id);
+        }
+    }
+
+    for (auto const& marker_id : current_marker_ids) {
+        if (!marker_id.is_empty() && !previous_marker_ids.contains_slow(marker_id))
+            m_svg_marker_referrers.ensure(marker_id).set(referrer);
+    }
+}
+
+void Document::svg_resource_id_changed(Utf16FlyString const& id)
+{
+    rebuild_css_box_clip_path_referrers(id);
+
+    if (auto referrers = m_svg_marker_referrers.get(id); referrers.has_value()) {
+        for (auto& element : *referrers)
+            element.set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::SVGResourceContentChange);
+    }
+}
+
 // A pattern connecting or disconnecting needs no republication of its own here: one that can be named has an id, and
 // the id's arrival or departure republishes the patterns that name it.
 void Document::register_svg_pattern_element(Badge<SVG::SVGPatternElement>, SVG::SVGPatternElement& pattern)
@@ -9479,32 +9463,6 @@ void Document::schedule_accumulated_visual_context_update(Layout::BegunRead cons
         if (auto* pseudo_element_layout_node = pseudo_element.unsafe_layout_node(read))
             schedule_accumulated_visual_context_update(*pseudo_element_layout_node, scope);
     });
-}
-
-Compositing::SnappedAreas const& Document::snapped_areas_of_scroll_container(Web::AsyncScrollNodeStableID const& stable_node_id) const
-{
-    static NeverDestroyed<Compositing::SnappedAreas const> no_snapped_areas;
-    auto snapped_areas = m_scroll_container_snapped_areas.find(stable_node_id);
-    if (snapped_areas == m_scroll_container_snapped_areas.end())
-        return *no_snapped_areas;
-    return snapped_areas->value;
-}
-
-void Document::set_snapped_areas_of_scroll_container(Web::AsyncScrollNodeStableID const& stable_node_id, Compositing::SnappedAreas snapped_areas)
-{
-    if (snapped_areas.is_empty()) {
-        m_scroll_container_snapped_areas.remove(stable_node_id);
-        return;
-    }
-    m_scroll_container_snapped_areas.set(stable_node_id, move(snapped_areas));
-}
-
-void Document::forget_snapped_areas_of_scroll_container(Layout::Node const& scroll_container)
-{
-    if (m_scroll_container_snapped_areas.is_empty())
-        return;
-    if (auto stable_node_id = Painting::async_scroll_node_stable_id(scroll_container); stable_node_id.has_value())
-        m_scroll_container_snapped_areas.remove(*stable_node_id);
 }
 
 Vector<Compositing::RustFFI::NodeSlotId> Document::collect_scroll_snap_containers(Layout::BegunRead const& read)

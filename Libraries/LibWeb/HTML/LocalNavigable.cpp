@@ -8,6 +8,7 @@
 
 #include <AK/AllOf.h>
 #include <AK/AnyOf.h>
+#include <AK/Array.h>
 #include <AK/InsertionSort.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/ScopeGuard.h>
@@ -3021,36 +3022,32 @@ void LocalNavigable::set_parent_compositor_context(Optional<Web::CompositorConte
 
 CSSPixelRect LocalNavigable::to_page_rect(CSSPixelRect const& a_rect)
 {
-    auto rect = a_rect;
-    auto position = to_local_root_viewport_position(a_rect.location());
-    if (!position.has_value()) {
-        rect.set_location({});
-        return rect;
-    }
-    rect.set_location(*position);
+    auto rect = to_local_root_viewport_rect(a_rect);
+    if (!rect.has_value())
+        return { {}, a_rect.size() };
     if (auto document = local_root()->active_document())
-        return document->visual_viewport()->map_from_layout_viewport(rect);
-    return rect;
+        return document->visual_viewport()->map_from_layout_viewport(*rect);
+    return *rect;
 }
 
 CSSPixelPoint LocalNavigable::to_page_position(CSSPixelPoint a_position)
 {
-    auto position = to_local_root_viewport_position(a_position);
-    if (!position.has_value())
+    auto rect = to_local_root_viewport_rect({ a_position, { 0, 0 } });
+    if (!rect.has_value())
         return {};
     if (auto document = local_root()->active_document())
-        return document->visual_viewport()->map_from_layout_viewport(*position);
-    return *position;
+        return document->visual_viewport()->map_from_layout_viewport(rect->location());
+    return rect->location();
 }
 
-// Maps a position in this navigable's layout viewport to one in the layout viewport of its local root. The page sees
-// that through the local root's visual viewport, which the user may have pinch-zoomed.
-Optional<CSSPixelPoint> LocalNavigable::to_local_root_viewport_position(CSSPixelPoint a_position)
+Optional<CSSPixelRect> LocalNavigable::to_local_root_viewport_rect(CSSPixelRect rect)
 {
-    auto position = a_position;
-    for (GC::Ptr<LocalNavigable> ancestor = this; ancestor;) {
-        if (ancestor->is_local_root())
-            break;
+    if (is_local_root())
+        return rect;
+
+    Array corners { rect.top_left(), rect.top_right(), rect.bottom_left(), rect.bottom_right() };
+    auto points = corners.span().slice(0, rect.size() == CSSPixelSize {} ? 1 : corners.size());
+    for (GC::Ptr<LocalNavigable> ancestor = this; ancestor && !ancestor->is_local_root();) {
         if (!ancestor->container())
             return {};
         // Each container's box is the caller's own read of its document's render state.
@@ -3059,14 +3056,21 @@ Optional<CSSPixelPoint> LocalNavigable::to_local_root_viewport_position(CSSPixel
         if (!layout_node || !Painting::has_committed_box(*layout_node))
             return {};
 
-        auto point = Painting::absolute_position(*layout_node);
-        point.translate_by(position);
-        position = Painting::rect_to_viewport(*layout_node, { point, { 0, 0 } }, Layout::RustFFI::ViewportSpace::VisualViewport).location();
+        auto offset = Painting::absolute_position(*layout_node);
+        for (auto& point : points)
+            point = Painting::rect_to_viewport(*layout_node, { point.translated(offset), {} }, Layout::RustFFI::ViewportSpace::LayoutViewport).location();
 
         auto parent = ancestor->parent();
         ancestor = parent ? &as<LocalNavigable>(*parent) : nullptr;
     }
-    return position;
+
+    auto top_left = points.first();
+    auto bottom_right = points.first();
+    for (auto point : points.slice(1)) {
+        top_left = { min(top_left.x(), point.x()), min(top_left.y(), point.y()) };
+        bottom_right = { max(bottom_right.x(), point.x()), max(bottom_right.y(), point.y()) };
+    }
+    return CSSPixelRect { top_left, { bottom_right.x() - top_left.x(), bottom_right.y() - top_left.y() } };
 }
 
 void LocalNavigable::set_viewport_size_after_rendering_update_in_flight(CSSPixelSize size)
@@ -3209,7 +3213,7 @@ bool LocalNavigable::store_scroll_offset(Web::AsyncScrollNodeStableID stable_nod
 
         // 3. If (doc, "scroll") is already in doc’s pending scroll events, abort these steps.
         // 4. Append (doc, "scroll") to doc’s pending scroll events.
-        document->append_pending_scroll_event({ *document, EventNames::scroll });
+        DOM::RustFFI::rust_dom_append_pending_scroll_event(document.ptr(), document.ptr(), DOM::RustFFI::PendingScrollEventType::Scroll);
 
         document->set_needs_repaint(Badge<HTML::LocalNavigable> {}, InvalidateDisplayList::No);
         document->inform_all_viewport_clients_about_the_current_viewport_rect();
@@ -3236,9 +3240,8 @@ bool LocalNavigable::store_scroll_offset(Web::AsyncScrollNodeStableID stable_nod
         auto pseudo_element = pseudo_element_from_async_scroll_node_stable_id(stable_node_id);
         if (stable_node_id.kind == Web::AsyncScrollNodeKind::PseudoElement && (!pseudo_element.has_value() || !element->get_synthetic_pseudo_element(*pseudo_element).has_value()))
             return false;
-        if (element->scroll_offset(pseudo_element) == scroll_offset)
+        if (!element->store_scroll_offset({}, pseudo_element, scroll_offset))
             return false;
-        element->store_scroll_offset({}, pseudo_element, scroll_offset);
 
         // https://drafts.csswg.org/cssom-view-1/#scrolling-events
         // Whenever an element gets scrolled (whether in response to user interaction or by an API), the user agent must
@@ -3252,7 +3255,7 @@ bool LocalNavigable::store_scroll_offset(Web::AsyncScrollNodeStableID stable_nod
 
         // 3. If (element, "scroll") is already in doc’s pending scroll events, abort these steps.
         // 4. Append (element, "scroll") to doc’s pending scroll events.
-        document->append_pending_scroll_event({ scroll_event_target_for_element(*element), EventNames::scroll });
+        DOM::RustFFI::rust_dom_append_pending_scroll_event(document.ptr(), &scroll_event_target_for_element(*element), DOM::RustFFI::PendingScrollEventType::Scroll);
         document->set_needs_repaint(Badge<HTML::LocalNavigable> {}, InvalidateDisplayList::No);
         break;
     }
@@ -3547,7 +3550,7 @@ static void record_relative_scroll(DOM::Document& document, Web::AsyncScrollNode
     if (delta.is_zero())
         return;
     if (auto* scrolling_box = committed_scrolling_box_for_async_scroll_node(document, stable_node_id))
-        document.scroll_state_query_containers().did_scroll_relatively(*scrolling_box, delta);
+        DOM::RustFFI::rust_css_did_scroll_relatively(&document, scrolling_box->document_host(), &scrolling_box->held_read(), Painting::committed_row_slot(*scrolling_box), delta);
 }
 
 static void record_relative_scroll(DOM::Document& document, Web::AsyncScrollNodeStableID stable_node_id, Optional<CSSPixelPoint> old_offset, Optional<CSSPixelPoint> new_offset)
@@ -3556,20 +3559,22 @@ static void record_relative_scroll(DOM::Document& document, Web::AsyncScrollNode
         record_relative_scroll(document, stable_node_id, *new_offset - *old_offset);
 }
 
-static void record_snapped_areas_of_scroll_container(DOM::Document& document, Web::AsyncScrollNodeStableID stable_node_id, Compositing::SnapDestination& snap_destination)
-{
-    // https://drafts.csswg.org/css-scroll-snap-1/#re-snap
-    // If the scroll container was snapped before the content change and those same snap areas still exist (e.g. their
-    // associated elements were not deleted), the scroll container must be re-snapped to those same snap areas after the
-    // content change.
+static_assert(sizeof(Compositing::SnapAreaIdentity) == sizeof(Layout::RustFFI::FfiSnapAreaIdentity));
+static_assert(offsetof(Compositing::SnapAreaIdentity, pseudo_element_type) == offsetof(Layout::RustFFI::FfiSnapAreaIdentity, pseudo_element_type));
 
-    // NB: An axis the selection did not evaluate keeps the snap areas it is already snapped to.
-    Compositing::SnappedAreas snapped_areas = document.snapped_areas_of_scroll_container(stable_node_id);
-    if (snap_destination.evaluated_x)
-        snapped_areas.x = move(snap_destination.snapped_areas.x);
-    if (snap_destination.evaluated_y)
-        snapped_areas.y = move(snap_destination.snapped_areas.y);
-    document.set_snapped_areas_of_scroll_container(stable_node_id, move(snapped_areas));
+// NB: libweb_rust keeps the snap areas a scroll container is snapped to, see Rust/src/css/scroll_state.rs.
+static bool record_snapped_areas_of_scroll_container(DOM::Document& document, Web::AsyncScrollNodeStableID stable_node_id, Compositing::SnapDestination const& snap_destination, bool evaluated_x, bool evaluated_y)
+{
+    auto areas = [](Vector<Compositing::SnapAreaIdentity> const& areas) {
+        return ReadonlySpan<Layout::RustFFI::FfiSnapAreaIdentity> { reinterpret_cast<Layout::RustFFI::FfiSnapAreaIdentity const*>(areas.data()), areas.size() };
+    };
+    DOM::RustFFI::FfiAsyncScrollNodeStableId id { stable_node_id.node_id.value(), to_underlying(stable_node_id.kind), stable_node_id.pseudo_element_type };
+    return DOM::RustFFI::rust_css_record_snapped_areas(&document, &id, areas(snap_destination.snapped_areas.x), areas(snap_destination.snapped_areas.y), evaluated_x, evaluated_y);
+}
+
+static void record_snapped_areas_of_scroll_container(DOM::Document& document, Web::AsyncScrollNodeStableID stable_node_id, Compositing::SnapDestination const& snap_destination)
+{
+    (void)record_snapped_areas_of_scroll_container(document, stable_node_id, snap_destination, snap_destination.evaluated_x, snap_destination.evaluated_y);
 }
 
 static GC::Ptr<DOM::EventTarget> scroll_event_target_for_async_scroll_node(DOM::Document& document, Web::AsyncScrollNodeStableID stable_node_id)
@@ -3820,9 +3825,8 @@ void LocalNavigable::re_snap_scroll_containers_after_layout_change(Layout::Begun
         if (!current_scroll_offset.has_value())
             continue;
 
-        auto const& snapped_areas = document->snapped_areas_of_scroll_container(*stable_node_id);
         Painting::ResnapSelection resnap_selection {
-            .snapped_areas = snapped_areas,
+            .scroll_container = *stable_node_id,
             .focused_node = document->focused_area(),
             .targeted_element = document->target_element(),
         };
@@ -3833,14 +3837,7 @@ void LocalNavigable::re_snap_scroll_containers_after_layout_change(Layout::Begun
         // position as content is dynamically added earlier in the document in order to create the illusion of not
         // scrolling.
         // NB: Re-snapping to snap areas the container was already snapped to is therefore instant.
-        auto is_subset_of = [](Vector<Compositing::SnapAreaIdentity> const& areas, Vector<Compositing::SnapAreaIdentity> const& other_areas) {
-            return all_of(areas, [&](auto const& area) { return other_areas.contains_slow(area); });
-        };
-        bool re_snapped_to_same_areas = !snap_destination.snapped_areas.is_empty()
-            && is_subset_of(snap_destination.snapped_areas.x, snapped_areas.x)
-            && is_subset_of(snap_destination.snapped_areas.y, snapped_areas.y);
-
-        document->set_snapped_areas_of_scroll_container(*stable_node_id, move(snap_destination.snapped_areas));
+        bool re_snapped_to_same_areas = record_snapped_areas_of_scroll_container(*document, *stable_node_id, snap_destination, true, true);
 
         if (snap_destination.position == *current_scroll_offset)
             continue;
@@ -4089,7 +4086,7 @@ void LocalNavigable::end_completed_scroll_sequences()
         }
 
         auto ended_sequence = m_scroll_sequences.take(index);
-        if (ended_sequence.moved && document->append_pending_scroll_event({ ended_sequence.target, EventNames::scrollend }))
+        if (ended_sequence.moved && DOM::RustFFI::rust_dom_append_pending_scroll_event(document.ptr(), ended_sequence.target.ptr(), DOM::RustFFI::PendingScrollEventType::ScrollEnd))
             queued_any_scrollend_event = true;
     }
 

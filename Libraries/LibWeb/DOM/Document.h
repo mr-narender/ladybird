@@ -39,7 +39,6 @@
 #include <LibWeb/Bindings/NavigationType.h>
 #include <LibWeb/CSS/CustomPropertyRegistration.h>
 #include <LibWeb/CSS/RustInlineStyleBlocks.h>
-#include <LibWeb/CSS/ScrollStateContainerQuery.h>
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleUpdateInputs.h>
 #include <LibWeb/DOM/AccessibilityChangeTracker.h>
@@ -1104,7 +1103,8 @@ public:
 
     void set_needs_full_layout_tree_update();
 
-    CSS::ScrollStateQueryContainers& scroll_state_query_containers() { return m_scroll_state_query_containers; }
+    // Whether a scroll-state() query asked about a container of the document, see Rust/src/css/scroll_state.rs.
+    bool has_scroll_state_query_containers() const { return m_document_core.extra_flags & RustFFI::DOCUMENT_EXTRA_HAS_SCROLL_STATE_QUERY_CONTAINERS; }
 
     [[nodiscard]] Layout::NodeArena& layout_node_arena();
     [[nodiscard]] Layout::NodeArena* layout_node_arena_if_created() { return m_layout_node_arena; }
@@ -1156,16 +1156,6 @@ public:
 
     Utf16String domain() const;
     WebIDL::ExceptionOr<void> set_domain(Utf16View);
-
-    struct PendingScrollEvent {
-        GC::Ref<EventTarget> event_target;
-        Utf16FlyString event_type;
-        bool operator==(PendingScrollEvent const&) const = default;
-
-        void visit_edges(GC::Cell::Visitor&) const;
-    };
-    bool append_pending_scroll_event(PendingScrollEvent);
-    Vector<PendingScrollEvent>& pending_scroll_events() { return m_pending_scroll_events; }
 
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-loaded
     bool is_completely_loaded() const;
@@ -1467,6 +1457,7 @@ public:
     // Whether the DOM's SVG paint resources are as the frame being painted saw them: as they were when its layout flew,
     // for a frame that flew.
     bool svg_paint_resources_are_as_painted_frame_saw_them() const;
+    void update_svg_marker_references(Badge<SVG::SVGElement>, Element& referrer, Array<Utf16FlyString, 3> const& previous_marker_ids, Array<Utf16FlyString, 3> const& current_marker_ids);
     void register_svg_pattern_element(Badge<SVG::SVGPatternElement>, SVG::SVGPatternElement&);
     void unregister_svg_pattern_element(Badge<SVG::SVGPatternElement>, SVG::SVGPatternElement&);
     void republish_svg_patterns_inheriting_from(Utf16FlyString const& id);
@@ -1474,10 +1465,6 @@ public:
     void schedule_full_accumulated_visual_context_rebuild(Layout::RustFFI::VisualContextUpdateScope);
     void schedule_accumulated_visual_context_update(Layout::BegunRead const& read, Element&, AccumulatedVisualContextUpdateScope);
     void schedule_accumulated_visual_context_update(Layout::Node const&, AccumulatedVisualContextUpdateScope);
-
-    Compositing::SnappedAreas const& snapped_areas_of_scroll_container(Web::AsyncScrollNodeStableID const&) const;
-    void set_snapped_areas_of_scroll_container(Web::AsyncScrollNodeStableID const&, Compositing::SnappedAreas);
-    void forget_snapped_areas_of_scroll_container(Layout::Node const&);
 
     void schedule_list_item_renumber(Element& list_owner);
     void did_render_list_item_counter_value(Element&);
@@ -1783,6 +1770,14 @@ public:
     // AD-HOC: The WebExtension APIs of the document, which it keeps for as long as it lives.
     Vector<GC::Ref<GC::Cell>>& web_extension_contexts() { return m_web_extension_contexts; }
 
+    // AD-HOC: The embedder lets the document read and write the system clipboard without the user's activation.
+    struct ClipboardAccessGrantedByEmbedder {
+        bool read { false };
+        bool write { false };
+    };
+    ClipboardAccessGrantedByEmbedder clipboard_access_granted_by_embedder() const { return m_clipboard_access_granted_by_embedder; }
+    void set_clipboard_access_granted_by_embedder(ClipboardAccessGrantedByEmbedder access) { m_clipboard_access_granted_by_embedder = access; }
+
 protected:
     virtual void visit_edges(Cell::Visitor&) override;
 
@@ -1839,6 +1834,7 @@ private:
     friend class CSS::StyleScope;
     friend struct CompositorAnimationUpdatePass;
 
+    void svg_resource_id_changed(Utf16FlyString const&);
     void republish_svg_patterns_inheriting_from(Utf16FlyString const& id, HashTable<SVG::SVGPatternElement const*>& republished);
     void rebuild_css_box_clip_path_referrers(Utf16FlyString const& id);
 
@@ -2094,10 +2090,6 @@ private:
 
     HashTable<ViewportClient*> m_viewport_clients;
 
-    // https://drafts.csswg.org/cssom-view-1/#document-pending-scroll-events
-    // Each Document has an associated list of pending scroll events, which stores pairs of (EventTarget, DOMString), initially empty.
-    Vector<PendingScrollEvent> m_pending_scroll_events;
-
     // Used by evaluate_media_queries_and_report_changes().
     bool m_needs_media_query_list_evaluation { false };
     bool m_needs_media_rule_evaluation { false };
@@ -2115,7 +2107,6 @@ private:
     // engine read it then.
     GC::WeakHashSet<Element> m_elements_with_unreported_style_attributes;
     GC::WeakHashSet<Element> m_elements_with_viewport_dependent_style;
-    CSS::ScrollStateQueryContainers m_scroll_state_query_containers;
 
     bool m_is_decoded_svg { false };
     bool m_is_pdf_viewer { false };
@@ -2146,6 +2137,7 @@ private:
     // removal. This lets SVG elements notify interested use elements about mutations without traversing the entire
     // document. Not visited: registered elements are connected and thus kept alive by the tree.
     SVG::SVGUseElement::DocumentUseElementList m_svg_use_elements;
+    HashMap<Utf16FlyString, GC::WeakHashSet<Element>> m_svg_marker_referrers;
 
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-in-progress
     bool m_iframe_load_in_progress { false };
@@ -2344,7 +2336,6 @@ private:
 
     bool m_design_mode_enabled { false };
 
-    HashMap<Web::AsyncScrollNodeStableID, Compositing::SnappedAreas> m_scroll_container_snapped_areas;
     bool m_needs_scroll_container_resnap { false };
     // Whether an image box handed the provider it owns after a layout update found its image already there, so it lays
     // out again with it.
@@ -2485,6 +2476,7 @@ private:
     GC::Ptr<Element> m_picture_in_picture_element;
 
     Vector<GC::Ref<GC::Cell>> m_web_extension_contexts;
+    ClipboardAccessGrantedByEmbedder m_clipboard_access_granted_by_embedder;
 
     // https://html.spec.whatwg.org/multipage/dom.html#concept-document-internal-ancestor-origin-objects-list
     Optional<Vector<URL::Origin>> m_internal_ancestor_origin_objects_list;

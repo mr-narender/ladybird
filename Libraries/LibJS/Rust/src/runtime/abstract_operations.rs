@@ -16,13 +16,13 @@ use num_bigint::Sign;
 use num_integer::Integer;
 use num_traits::{Signed, Zero};
 
+use crate::bytecode::dump_options::should_dump_bytecode;
 use crate::bytecode::executable::{Executable, StaticPropertyLookupCacheSite};
 use crate::compile::{CompiledEval, EvalContext};
 use crate::gc::class::{Extends, GcCell};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::root::MarkedVec;
-use crate::interpreter::run::should_dump_bytecode;
 use crate::interpreter::runtime_functions::unimplemented_runtime_function;
 use crate::interpreter::vm::{CompilationType, EvalMode, Vm};
 use crate::layout::cell::Gc;
@@ -920,11 +920,7 @@ pub fn new_call_environment(
     if shared_data.function_environment_has_this_binding() {
         return new_function_environment(vm, function, new_target).upcast();
     }
-    DeclarativeEnvironment::create_with_binding_capacity(
-        vm,
-        function.environment(),
-        shared_data.function_environment_bindings_count(),
-    )
+    DeclarativeEnvironment::create_with_shape(vm, function.environment(), shared_data.function_environment_shape())
 }
 
 // 9.1.2.4 NewFunctionEnvironment ( F, newTarget ), https://tc39.es/ecma262/#sec-newfunctionenvironment
@@ -935,11 +931,11 @@ pub fn new_function_environment(
     new_target: Option<Gc<Object>>,
 ) -> Gc<FunctionEnvironment> {
     // 1. Let env be a new function Environment Record containing no bindings.
-    // NB: With room for the bindings the function's code creates.
+    // OPTIMIZATION: Allocate the statically known bindings of FunctionDeclarationInstantiation here.
     let env = FunctionEnvironment::create(
         vm,
         function.environment(),
-        function.shared_data().function_environment_bindings_count(),
+        function.shared_data().function_environment_shape(),
     );
 
     // 2. Set env.[[FunctionObject]] to F.
@@ -972,8 +968,8 @@ pub fn new_function_environment_for_native_javascript_backed_function(
     new_target: Option<Gc<Object>>,
 ) -> Gc<FunctionEnvironment> {
     // 1. Let env be a new function Environment Record containing no bindings.
-    // NB: With room for the bindings the function's code creates.
-    let env = FunctionEnvironment::create(vm, None, function.shared_data().function_environment_bindings_count());
+    // OPTIMIZATION: Allocate the statically known bindings of FunctionDeclarationInstantiation here.
+    let env = FunctionEnvironment::create(vm, None, function.shared_data().function_environment_shape());
 
     // 2. Set env.[[FunctionObject]] to F.
     env.set_function_object(function.upcast());
@@ -1286,7 +1282,7 @@ pub fn perform_eval(vm: &Vm, x: Value, strict_caller: CallerMode, direct: EvalMo
     )?;
 
     if should_dump_bytecode() {
-        executable.dump();
+        executable.dump(None);
     }
 
     // 22. Let evalContext be a new ECMAScript code execution context.

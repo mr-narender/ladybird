@@ -170,7 +170,11 @@ public:
 
     bool creates_a_hyperlink() const;
     Utf16String hyperlink_href() const;
-    void follow_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML::UserNavigationInvolvement = HTML::UserNavigationInvolvement::None);
+    enum class InNewTopLevelTraversable : u8 {
+        No,
+        Yes,
+    };
+    void follow_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML::UserNavigationInvolvement = HTML::UserNavigationInvolvement::None, InNewTopLevelTraversable = InNewTopLevelTraversable::No);
     ReferrerPolicy::ReferrerPolicy hyperlink_referrer_policy() const;
     void download_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML::UserNavigationInvolvement = HTML::UserNavigationInvolvement::None);
 
@@ -712,9 +716,8 @@ public:
     void set_resize_observer_registrations(GC::Ref<GC::ForeignCell>);
 
     CSSPixelPoint scroll_offset(Optional<CSS::PseudoElement> type) const;
-    void store_scroll_offset(Badge<HTML::LocalNavigable>, Optional<CSS::PseudoElement> type, CSSPixelPoint offset);
-    u8 last_relative_scroll_direction() const;
-    void set_last_relative_scroll_direction(u8);
+    // Returns whether the offset changed.
+    bool store_scroll_offset(Badge<HTML::LocalNavigable>, Optional<CSS::PseudoElement> type, CSSPixelPoint offset);
 
     // https://html.spec.whatwg.org/multipage/dom.html#translation-mode
     // NB: libweb_rust works out the translation mode, see Rust/src/html/html_element.rs.

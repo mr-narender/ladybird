@@ -289,8 +289,6 @@ fn constant_condition(graph: &Graph, condition: BranchCondition, input: NodeId, 
         | BranchCondition::ResolvedString
         | BranchCondition::Builtin(_)
         | BranchCondition::PropertyIteratorCacheValid
-        | BranchCondition::BindingMutable { .. }
-        | BranchCondition::NextBindingOfShape { .. }
         | BranchCondition::ElementsKind(_)
         | BranchCondition::IndexInBounds
         | BranchCondition::MagicalLength
@@ -736,7 +734,7 @@ fn simplify(graph: &mut Graph, dissolve_checks: bool, work: &Zone) {
         }
     }
     replacements.apply(graph);
-    edit::remove_nodes(graph, &removed);
+    edit::remove_body_nodes(graph, &removed);
     // NB: Folds can give a check users that need the int32, like the
     //     unboxing of a boxing of it, and the loop never visits the nodes
     //     that folds add before the node they replace. A check that any node
@@ -767,7 +765,7 @@ fn simplify(graph: &mut Graph, dissolve_checks: bool, work: &Zone) {
         removed.insert(check.index());
     }
     replacements.apply(graph);
-    edit::remove_nodes(graph, &removed);
+    edit::remove_body_nodes(graph, &removed);
     if changed_control_flow {
         edit::clean_up_control_flow(graph, work);
     }

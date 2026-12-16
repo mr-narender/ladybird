@@ -16,7 +16,7 @@ use libjs_abi::value as nan_box;
 use super::{strict_at, throw_error};
 use crate::bytecode::executable::{
     KeyedPropertyLookup, KeyedPropertyLookupCache, ObjectPropertyIteratorCache, ObjectPropertyIteratorCacheData,
-    ObjectPropertyIteratorFastPath, PropertyLookupCache, PropertyLookupCacheEntryType,
+    ObjectPropertyIteratorFastPath, PropertyLookupCache, PropertyLookupCacheEntry, PropertyLookupCacheEntryType,
 };
 use crate::bytecode::op;
 use crate::bytecode::operand::UNCACHED_SITE;
@@ -40,8 +40,11 @@ use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
-use crate::runtime::object::{IndexedStorageKind, Object, SeenObjects, WantedAccessorParts};
-use crate::runtime::private_environment::{PrivateEnvironment, PrivateName};
+use crate::runtime::object::{
+    CacheableGetPropertyMetadata, CacheableGetPropertyMetadataType, CacheableSetPropertyMetadata,
+    CacheableSetPropertyMetadataType, IndexedStorageKind, Object, SeenObjects, WantedAccessorParts,
+};
+use crate::runtime::private_environment::PrivateEnvironment;
 use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
 use crate::runtime::property_key::{NonSymbolPropertyKey, PropertyKey};
 use crate::runtime::reference::Reference;
@@ -76,50 +79,16 @@ fn running_private_environment(vm: &Vm) -> Gc<PrivateEnvironment> {
         .expect("private names are used where a private environment is active")
 }
 
+/// The key of cache entries for private accesses of the running code (see PropertyLookupCacheEntry::key), or nothing if
+/// its frames keep their own private environment, where the interpreter does not look.
+fn private_access_cache_key(vm: &Vm, private_environment: Gc<PrivateEnvironment>) -> Option<u64> {
+    (!vm.running_execution_context_ref().keeps_private_environment())
+        .then(|| Value::with_cell_tag(nan_box::IS_CELL_BIT, private_environment).0)
+}
+
 #[cold]
 fn throw_type_error(vm: &Vm, pc: u32, error_type: ErrorType) -> SlowPathControl {
     throw_error(vm, pc, ErrorKind::TypeError, error_type, &[])
-}
-
-// 6.2.4.9 MakePrivateReference ( baseValue, privateIdentifier ), https://tc39.es/ecma262/#sec-makeprivatereference
-/// The [[ReferencedName]] of the private reference, whose [[Base]] is the base value.
-fn make_private_reference(vm: &Vm, private_identifier: &Utf16FlyString) -> PrivateName {
-    // 1. Let privEnv be the running execution context's PrivateEnvironment.
-    // 2. Assert: privEnv is not null.
-    let private_environment = running_private_environment(vm);
-
-    // 3. Let privateName be ResolvePrivateIdentifier(privEnv, privateIdentifier).
-    // 4. Return the Reference Record { [[Base]]: baseValue, [[ReferencedName]]: privateName, [[Strict]]: true, [[ThisValue]]: empty }.
-    private_environment.resolve_private_identifier(private_identifier)
-}
-
-/// GetValue of a private reference, as Reference::get_value does it.
-// 6.2.4.5 GetValue ( V ), https://tc39.es/ecma262/#sec-getvalue
-fn get_private_reference_value(vm: &Vm, base_value: Value, private_name: &PrivateName) -> ThrowCompletionOr<Value> {
-    // 4. If IsPropertyReference(V) is true, then
-    // a. Let baseObj be ? ToObject(V.[[Base]]).
-    let base_obj = base_value.to_object(vm)?;
-
-    // b. If IsPrivateReference(V) is true, then
-    // i. Return ? PrivateGet(baseObj, V.[[ReferencedName]]).
-    base_obj.private_get(vm, private_name)
-}
-
-/// PutValue of a private reference, as Reference::put_value does it.
-// 6.2.4.6 PutValue ( V, W ), https://tc39.es/ecma262/#sec-putvalue
-fn put_private_reference_value(
-    vm: &Vm,
-    base_value: Value,
-    private_name: &PrivateName,
-    value: Value,
-) -> ThrowCompletionOr<()> {
-    // 5. If IsPropertyReference(V) is true, then
-    // a. Let baseObj be ? ToObject(V.[[Base]]).
-    let base_obj = base_value.to_object(vm)?;
-
-    // b. If IsPrivateReference(V) is true, then
-    // i. Return ? PrivateSet(baseObj, V.[[ReferencedName]], W).
-    base_obj.private_set(vm, private_name, value)
 }
 
 pub fn get_by_id(vm: &Vm, pc: u32, instruction: &op::GetById, values: &mut op::GetByIdValues) -> SlowPathControl {
@@ -144,6 +113,18 @@ pub fn get_by_id(vm: &Vm, pc: u32, instruction: &op::GetById, values: &mut op::G
     SlowPathControl::continue_at(pc + op::GetById::LENGTH)
 }
 
+// The interpreter has found a getter on a cache hit. Recover the entry it used.
+// A polymorphic cache can hit any of its four entries. For a megamorphic cache
+// the interpreter only reads the last hit, which entries() returns on its own.
+fn accessor_entry(cache: &PropertyLookupCache, object: Gc<Object>) -> Option<&PropertyLookupCacheEntry> {
+    let entries = cache.entries();
+    if let [entry] = entries {
+        return Some(entry);
+    }
+    let shape = object.shape();
+    entries.iter().find(|entry| entry.shape.get() == Some(shape))
+}
+
 pub fn get_by_id_cached_accessor(
     vm: &Vm,
     pc: u32,
@@ -153,9 +134,9 @@ pub fn get_by_id_cached_accessor(
     let object = values.base.as_object();
     let executable = vm.current_executable();
     let cache = executable.property_lookup_cache(instruction.cache as usize);
-    let entry = cache
-        .first_entry()
-        .expect("the interpreter found the accessor through the cache");
+    let entry = accessor_entry(cache, object)
+        .expect("the interpreter found the accessor through the cache")
+        .get();
 
     let holder = entry.prototype.unwrap_or(object);
     let value = holder.get_direct(entry.property_offset);
@@ -802,26 +783,6 @@ pub fn new_object_with_no_prototype(
     SlowPathControl::continue_at(pc + op::NewObjectWithNoPrototype::LENGTH)
 }
 
-pub fn cache_object_shape(
-    vm: &Vm,
-    pc: u32,
-    instruction: &op::CacheObjectShape,
-    values: &mut op::CacheObjectShapeValues,
-) -> SlowPathControl {
-    if u32::from(instruction.cache) == UNCACHED_SITE {
-        return SlowPathControl::continue_at(pc + op::CacheObjectShape::LENGTH);
-    }
-    let executable = vm.current_executable();
-    let cache = executable.object_shape_cache(instruction.cache.into());
-    if cache.shape.get().is_none() {
-        let object = values.object.as_object();
-        if !object.shape().is_dictionary() {
-            cache.shape.set(Some(object.shape()));
-        }
-    }
-    SlowPathControl::continue_at(pc + op::CacheObjectShape::LENGTH)
-}
-
 pub fn init_object_literal_property(
     vm: &Vm,
     pc: u32,
@@ -859,6 +820,11 @@ pub fn init_object_literal_property(
             property_offsets.append(0);
         }
         property_offsets.set(property_slot, metadata.offset);
+
+        // NB: The last property has slot 0. Sites without a cache of their own share an entry that stays empty.
+        if property_slot == 0 && cached_shape.is_none() && u32::from(instruction.shape_cache_index) != UNCACHED_SITE {
+            cache.shape.set(Some(object.shape()));
+        }
     }
 
     SlowPathControl::continue_at(pc + op::InitObjectLiteralProperty::LENGTH)
@@ -888,56 +854,107 @@ pub fn add_private_name(vm: &Vm, pc: u32, instruction: &op::AddPrivateName) -> S
     SlowPathControl::continue_at(pc + op::AddPrivateName::LENGTH)
 }
 
-// Direct handler for GetPrivateById: bypasses Reference indirection.
 pub fn get_private_by_id(
     vm: &Vm,
     pc: u32,
     instruction: &op::GetPrivateById,
     values: &mut op::GetPrivateByIdValues,
 ) -> SlowPathControl {
-    let base_value = values.base;
+    // 6.2.4.9 MakePrivateReference ( baseValue, privateIdentifier ), https://tc39.es/ecma262/#sec-makeprivatereference
+    // 1. Let privEnv be the running execution context's PrivateEnvironment.
+    // 2. Assert: privEnv is not null.
+    let private_environment = running_private_environment(vm);
 
-    if !base_value.is_object() {
-        asm_try!(vm, pc, base_value.to_object(vm));
-        let private_name = make_private_reference(vm, vm.current_executable().get_identifier(&instruction.property));
-        let result = asm_try!(vm, pc, get_private_reference_value(vm, base_value, &private_name));
-        values.dst = result;
+    // OPTIMIZATION: Try the entries of the cache that the interpreter does not look at.
+    let executable = vm.current_executable();
+    let cache = executable.property_lookup_cache(instruction.cache as usize);
+    let cache_key = private_access_cache_key(vm, private_environment);
+    if let Some(key) = cache_key
+        && values.base.is_object()
+        && let Some(value) = property_access::cached_property_slot(values.base.as_object(), cache, key)
+    {
+        values.dst = value;
         return SlowPathControl::continue_at(pc + op::GetPrivateById::LENGTH);
     }
 
-    let private_environment = running_private_environment(vm);
-    let private_name =
-        private_environment.resolve_private_identifier(vm.current_executable().get_identifier(&instruction.property));
-    let result = asm_try!(vm, pc, base_value.as_object().private_get(vm, &private_name));
-    values.dst = result;
+    // 3. Let privateName be ResolvePrivateIdentifier(privEnv, privateIdentifier).
+    let private_name = private_environment.resolve_private_identifier(executable.get_identifier(&instruction.property));
+
+    // 6.2.4.5 GetValue ( V ), https://tc39.es/ecma262/#sec-getvalue
+    // 4. If IsPropertyReference(V) is true, then
+    // a. Let baseObj be ? ToObject(V.[[Base]]).
+    let base_obj = asm_try!(vm, pc, values.base.to_object(vm));
+
+    // b. If IsPrivateReference(V) is true, then
+    // i. Return ? PrivateGet(baseObj, V.[[ReferencedName]]).
+    let mut cacheable_metadata = CacheableGetPropertyMetadata::default();
+    values.dst = asm_try!(vm, pc, base_obj.private_get(vm, &private_name, &mut cacheable_metadata));
+
+    if cacheable_metadata.r#type == CacheableGetPropertyMetadataType::GetOwnProperty
+        && let Some(key) = cache_key
+    {
+        cache.update(PropertyLookupCacheEntryType::GetOwnProperty, |entry| {
+            entry.key = key;
+            entry.shape = Some(ShapeKey::of(base_obj.shape()));
+            entry.property_offset = cacheable_metadata
+                .property_offset
+                .expect("cacheable metadata has an offset");
+        });
+    }
     SlowPathControl::continue_at(pc + op::GetPrivateById::LENGTH)
 }
 
-// Direct handler for PutPrivateById: bypasses Reference indirection.
 pub fn put_private_by_id(
     vm: &Vm,
     pc: u32,
     instruction: &op::PutPrivateById,
     values: &mut op::PutPrivateByIdValues,
 ) -> SlowPathControl {
-    let base_value = values.base;
-    let value = values.src;
+    // 6.2.4.9 MakePrivateReference ( baseValue, privateIdentifier ), https://tc39.es/ecma262/#sec-makeprivatereference
+    // 1. Let privEnv be the running execution context's PrivateEnvironment.
+    // 2. Assert: privEnv is not null.
+    let private_environment = running_private_environment(vm);
 
-    if !base_value.is_object() {
-        let object = asm_try!(vm, pc, base_value.to_object(vm));
-        let private_name = make_private_reference(vm, vm.current_executable().get_identifier(&instruction.property));
-        asm_try!(
-            vm,
-            pc,
-            put_private_reference_value(vm, Value::from_object(object), &private_name, value)
-        );
+    // OPTIMIZATION: Try the entries of the cache that the interpreter does not look at.
+    let executable = vm.current_executable();
+    let cache = executable.property_lookup_cache(instruction.cache as usize);
+    let cache_key = private_access_cache_key(vm, private_environment);
+    if let Some(key) = cache_key
+        && values.base.is_object()
+        && try_put_by_property_lookup_cache(vm, values.base.as_object(), values.src, cache, key, None)
+    {
         return SlowPathControl::continue_at(pc + op::PutPrivateById::LENGTH);
     }
 
-    let private_environment = running_private_environment(vm);
-    let private_name =
-        private_environment.resolve_private_identifier(vm.current_executable().get_identifier(&instruction.property));
-    asm_try!(vm, pc, base_value.as_object().private_set(vm, &private_name, value));
+    // 3. Let privateName be ResolvePrivateIdentifier(privEnv, privateIdentifier).
+    let private_name = private_environment.resolve_private_identifier(executable.get_identifier(&instruction.property));
+
+    // 6.2.4.6 PutValue ( V, W ), https://tc39.es/ecma262/#sec-putvalue
+    // 5. If IsPropertyReference(V) is true, then
+    // a. Let baseObj be ? ToObject(V.[[Base]]).
+    let base_obj = asm_try!(vm, pc, values.base.to_object(vm));
+
+    // b. If IsPrivateReference(V) is true, then
+    // i. Return ? PrivateSet(baseObj, V.[[ReferencedName]], W).
+    let mut cacheable_metadata = CacheableSetPropertyMetadata::default();
+    asm_try!(
+        vm,
+        pc,
+        base_obj.private_set(vm, &private_name, values.src, &mut cacheable_metadata)
+    );
+
+    if cacheable_metadata.r#type == CacheableSetPropertyMetadataType::ChangeOwnProperty
+        && let Some(key) = cache_key
+    {
+        cache.update(PropertyLookupCacheEntryType::ChangeOwnProperty, |entry| {
+            entry.key = key;
+            entry.shape = Some(ShapeKey::of(base_obj.shape()));
+            entry.property_offset = cacheable_metadata
+                .property_offset
+                .expect("cacheable metadata has an offset");
+            entry.writes_data_property = cacheable_metadata.writes_data_property;
+        });
+    }
     SlowPathControl::continue_at(pc + op::PutPrivateById::LENGTH)
 }
 
@@ -1333,7 +1350,7 @@ fn object_property_iterator_next_step(
         // Invariant 2: a property deleted before the iterator reaches it is skipped.
         let mut object = Some(receiver);
         let mut visited: Option<SeenObjects> = None;
-        let enumerable = loop {
+        let exists = loop {
             let Some(current) = object else { break false };
             // A prototype cycle passes through an object with its own [[GetPrototypeOf]].
             if !current.has_ordinary_get_prototype_of() {
@@ -1342,14 +1359,15 @@ fn object_property_iterator_next_step(
                     break false;
                 }
             }
-            if let Some(descriptor) =
-                current.internal_get_own_property_with_parts(vm, &entry, WantedAccessorParts::Neither)?
+            if current
+                .internal_get_own_property_with_parts(vm, &entry, WantedAccessorParts::Neither)?
+                .is_some()
             {
-                break descriptor.enumerable == Some(true);
+                break true;
             }
             object = current.internal_get_prototype_of(vm)?;
         };
-        if !enumerable {
+        if !exists {
             continue;
         }
 
@@ -1455,9 +1473,9 @@ pub fn try_inline_get_by_id_accessor(vm: &Vm, pc: u32, instruction: &op::GetById
     let object = values.base.as_object();
     let executable = vm.current_executable();
     let cache = executable.property_lookup_cache(instruction.cache as usize);
-    let entry = cache
-        .first_entry()
-        .expect("the interpreter found the accessor through the cache");
+    let entry = accessor_entry(cache, object)
+        .expect("the interpreter found the accessor through the cache")
+        .get();
 
     let holder = entry.prototype.unwrap_or(object);
     let value = holder.get_direct(entry.property_offset);
@@ -1469,7 +1487,7 @@ pub fn try_inline_get_by_id_accessor(vm: &Vm, pc: u32, instruction: &op::GetById
         return false;
     };
     if entry.prototype.is_none()
-        && let Some(slot) = cache.first_entry_slot()
+        && let Some(slot) = accessor_entry(cache, object)
     {
         slot.getter.set(Some(getter));
     }

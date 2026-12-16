@@ -16,11 +16,12 @@ use serde_json::{Map, Value};
 
 use super::browser_settings;
 use super::extension_files::{ExtensionFiles, FileReader, OpenError, ResolvedFile};
-use super::extension_uuids::{ExtensionUuids, UuidError, generate_uuid};
+use super::extension_uuids::{ExtensionUuids, UuidError, generate_uuid, is_valid_uuid};
 use super::installed::{self, InstallPrompt, InstalledExtension, InstalledExtensions};
-use super::manifest::{self, Background, ContentScriptEntry, Manifest, ManifestError};
+use super::manifest::{self, Background, ContentScriptEntry, Manifest, ManifestError, Permissions};
 use super::messages::{LocalizedMessages, MessageCatalog, locale_fallback_chain};
 use super::permission_text::{Grants, PermissionGroup, describe_grants};
+use super::permissions;
 use super::resource_path::{self, ResourcePathError};
 use super::storage;
 use super::toolbar_pins::ToolbarPins;
@@ -260,6 +261,8 @@ pub struct Extension {
     pub manifest_json: Map<String, Value>,
     pub messages: LocalizedMessages,
     pub content_scripts: Vec<ContentScript>,
+    /// The file of user_scripts.api_script, read with the files of the content scripts.
+    pub user_script_api_script: Option<ContentScriptFile>,
     web_accessible_resources: WebAccessibleResources,
     display_name: String,
     /// Whether the profile had no UUID for the extension before it loaded, as for an extension that was just installed,
@@ -268,6 +271,8 @@ pub struct Extension {
     /// The version that ran before, if the version of the extension changed since it was last told of its install or
     /// update.
     pub previous_version: Option<String>,
+    /// The optional permissions that the user granted the extension, which `manifest.permissions` has too.
+    pub granted_optional_permissions: Permissions,
 }
 
 // Where an extension loaded from, and the ID that it was given, if any, so that it can load again from there.
@@ -338,6 +343,10 @@ pub(crate) fn url_path_of(manifest_path: &str) -> Option<String> {
 
 /// The most bytes of the files of its content scripts that the browser keeps for an extension.
 pub const MAX_CONTENT_SCRIPT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// How many origins without an extension one start deletes the site data of, so that the start stays short. The rest
+/// are found again at the next start.
+const MAX_ORPHANED_ORIGINS_PER_START: usize = 256;
 
 fn resolve_file(files: &ExtensionFiles, manifest_path: &str, key: &str) -> Result<ResolvedFile, LoadError> {
     let missing = || LoadError::MissingFile {
@@ -549,9 +558,26 @@ impl Extension {
                             path: path.clone(),
                         });
                     }
-                    content_script_files.push((index, kind, key, path, resource));
+                    content_script_files.push((Some(index), kind, key, path, resource));
                 }
             }
+        }
+        // NB: The API script of the user scripts goes into documents as content scripts do, so it counts with them.
+        let api_script_key = "user_scripts.api_script";
+        if let Some(path) = manifest
+            .user_scripts
+            .as_ref()
+            .and_then(|user_scripts| user_scripts.api_script.as_ref())
+        {
+            let resource = resolve_file(&files, path, api_script_key)?;
+            total_length = total_length.saturating_add(resource.reader.length());
+            if total_length > MAX_CONTENT_SCRIPT_BYTES {
+                return Err(LoadError::ContentScriptsTooLarge {
+                    key: api_script_key.to_owned(),
+                    path: path.clone(),
+                });
+            }
+            content_script_files.push((None, "js", api_script_key.to_owned(), path, resource));
         }
         let mut content_scripts: Vec<ContentScript> = manifest
             .content_scripts
@@ -562,6 +588,7 @@ impl Extension {
                 css: Vec::new(),
             })
             .collect();
+        let mut user_script_api_script = None;
         let mut total_length = 0u64;
         for (index, kind, key, path, resource) in content_script_files {
             let contents = read_text(&resource, path, &key)?;
@@ -576,6 +603,10 @@ impl Extension {
             let file = ContentScriptFile {
                 path: url_path_of(path).unwrap_or_default().trim_start_matches('/').to_owned(),
                 contents,
+            };
+            let Some(index) = index else {
+                user_script_api_script = Some(file);
+                continue;
             };
             let script = &mut content_scripts[index];
             if kind == "js" {
@@ -637,10 +668,12 @@ impl Extension {
             manifest_json,
             messages,
             content_scripts,
+            user_script_api_script,
             web_accessible_resources,
             display_name,
             is_new_to_profile,
             previous_version,
+            granted_optional_permissions: Permissions::default(),
         })
     }
 
@@ -791,6 +824,9 @@ pub struct ExtensionRegistry {
     install_generations: HashMap<String, u64>,
     /// The origins of the UUIDs that were forgotten, whose site data the browser is still to delete.
     forgotten_origins: Vec<String>,
+    /// The optional permissions that the user granted extensions that are not installed, by ID, which are kept for as
+    /// long as the browser runs.
+    session_grants: HashMap<String, Permissions>,
 }
 
 #[derive(Debug)]
@@ -904,16 +940,48 @@ fn forget_with(
         Some(root) => storage::delete_directory(&root.join(uuid)),
         None => Ok(()),
     };
+    let origin_of = |uuid: &str| format!("{}://{uuid}", ExtensionFlavor::Firefox.scheme());
+    // NB: An ID with a pinned UUID may be bound in the file too, as before it was pinned, and both are forgotten.
+    let unpinned = match binding {
+        ForgetBinding::Any => uuids.unpin(id, delete_storage)?,
+        _ => None,
+    };
+    if let Some(uuid) = &unpinned {
+        forgotten_origins.push(origin_of(uuid));
+    }
     let forgotten = match binding {
         ForgetBinding::Any => uuids.forget(id, delete_storage)?,
         ForgetBinding::BoundTo(directory) => uuids.forget_if_bound_to(id, directory, delete_storage)?,
         ForgetBinding::Is(uuid, directory) => uuids.forget_if_binding_is(id, uuid, directory, delete_storage)?,
     };
-    let Some(uuid) = forgotten else {
-        return Ok(false);
-    };
-    forgotten_origins.push(format!("{}://{uuid}", ExtensionFlavor::Firefox.scheme()));
-    Ok(true)
+    // NB: The site data of a UUID that another entry of the file still holds is that entry's.
+    if let Some(forgotten) = &forgotten
+        && !forgotten.kept_for_another_entry
+    {
+        forgotten_origins.push(origin_of(&forgotten.uuid));
+    }
+    Ok(unpinned.is_some() || forgotten.is_some())
+}
+
+/// The permissions of the extension without the optional ones that it was granted.
+fn required_permissions(extension: &Extension) -> Permissions {
+    let mut required = extension.manifest.permissions.clone();
+    permissions::take_away(&mut required, &extension.granted_optional_permissions);
+    required
+}
+
+/// Grants the extension that just loaded those of the stored optional permissions that it may still have. Returns
+/// whether some of them were left out.
+fn grant_stored_permissions(extension: &mut Extension, stored: &Permissions) -> bool {
+    let granted = permissions::grantable(
+        stored,
+        &extension.manifest.optional_permissions,
+        &extension.manifest.permissions,
+    );
+    let is_changed = granted != *stored;
+    permissions::add(&mut extension.manifest.permissions, &granted);
+    extension.granted_optional_permissions = granted;
+    is_changed
 }
 
 impl ExtensionRegistry {
@@ -940,6 +1008,7 @@ impl ExtensionRegistry {
             installed_grants: RefCell::new(HashMap::new()),
             install_generations: HashMap::new(),
             forgotten_origins: Vec::new(),
+            session_grants: HashMap::new(),
         }
     }
 
@@ -1007,8 +1076,19 @@ impl ExtensionRegistry {
                 given_id: Some(id.to_owned()),
             },
         };
+        let is_installed = matches!(source, LoadSource::Installed);
         self.load_sources.insert(extension.id.clone(), source);
         browser_settings::did_load(&extension.id);
+        let mut extension = extension;
+        if !is_installed {
+            let granted = self.session_grants.get(&extension.id).cloned().unwrap_or_default();
+            // NB: Grants that this version does not name as optional are forgotten, so that a later one that names
+            //     them again does not get them back unasked.
+            if grant_stored_permissions(&mut extension, &granted) {
+                self.session_grants
+                    .insert(extension.id.clone(), extension.granted_optional_permissions.clone());
+            }
+        }
         Ok(extension)
     }
 
@@ -1039,6 +1119,53 @@ impl ExtensionRegistry {
         Ok(extension)
     }
 
+    /// Grants the loaded extension the optional permissions that the user accepted, or takes away those that it gave
+    /// up, and keeps that for the extension: in the list of installed extensions if it was loaded from there, else for
+    /// as long as the browser runs. Returns what changed. Nothing changes if the list cannot be written, or if a grant
+    /// does not fit in what is kept.
+    pub fn change_granted_permissions(
+        &mut self,
+        extension: &mut Extension,
+        change: &Permissions,
+        is_grant: bool,
+    ) -> Result<Permissions, String> {
+        let previous = &extension.granted_optional_permissions;
+        let mut granted = previous.clone();
+        if is_grant {
+            permissions::add(&mut granted, change);
+        } else {
+            permissions::take_away(&mut granted, change);
+        }
+        let required = required_permissions(extension);
+        let granted = permissions::grantable(&granted, &extension.manifest.optional_permissions, &required);
+        let (from, to) = if is_grant {
+            (previous, &granted)
+        } else {
+            (&granted, previous)
+        };
+        let mut delta = to.clone();
+        permissions::take_away(&mut delta, from);
+        // NB: A grant that the limit cuts is refused as a whole, so that what the extension is told it has, it has.
+        if is_grant
+            && (change.api.iter().any(|name| !granted.has(name) && !required.has(name))
+                || change
+                    .hosts
+                    .iter()
+                    .any(|host| !granted.hosts.contains(host) && !required.hosts.contains(host)))
+        {
+            return Err("The extension has too many permissions".to_owned());
+        }
+        if self.loaded_installed.contains_key(&extension.id) {
+            self.installed.set_granted_permissions(&extension.id, &granted)?;
+        } else {
+            self.session_grants.insert(extension.id.clone(), granted.clone());
+        }
+        extension.manifest.permissions = required;
+        permissions::add(&mut extension.manifest.permissions, &granted);
+        extension.granted_optional_permissions = granted;
+        Ok(delta)
+    }
+
     pub fn did_unload(&mut self, id: &str) {
         browser_settings::did_unload(id);
         self.loaded_versions.remove(id);
@@ -1055,6 +1182,7 @@ impl ExtensionRegistry {
         // NB: The extension that loads with the ID next starts in the toolbar, as any new one does. That is changed first,
         //     so that a failure leaves the ID to be forgotten again.
         self.toolbar_pins.set_pinned(id, true)?;
+        self.session_grants.remove(id);
         forget_with(
             &mut self.uuids,
             self.storage_root.as_ref(),
@@ -1068,6 +1196,51 @@ impl ExtensionRegistry {
     /// those origins kept, as nothing can reach it any more and an extension that gets the UUID again starts empty.
     pub fn take_forgotten_origins(&mut self) -> Vec<String> {
         std::mem::take(&mut self.forgotten_origins)
+    }
+
+    /// Lists the origins among the storage keys of the profile's stores whose UUID no extension has, so that the next
+    /// take_forgotten_origins() gives them too. That deletes what is left when a browser stopped before it deleted the
+    /// site data of a UUID it forgot, or a store failed to: as a forgotten UUID is never bound again, such data has no
+    /// owner, and finding it again at each start is what makes a failed deletion be tried again. Only the browser that
+    /// owns the profile does it, with the file of UUIDs as it is now, as another browser of the profile binds new ones.
+    ///
+    /// NB: Data whose UUID is not known for sure to be unused is never deleted: a missing UUID file, one that cannot be
+    ///     read, or one with an entry that is not understood, finds nothing, and so does a list of installed extensions
+    ///     that cannot be read or has an entry that is skipped. That error is returned.
+    /// The installed extension with the ID, as the list of installed extensions has it.
+    pub fn installed_entry(&self, id: &str) -> Option<&InstalledExtension> {
+        self.installed.find(id)
+    }
+
+    pub fn find_orphaned_origins(&mut self, storage_keys: &[String]) -> Result<(), String> {
+        // NB: A profile without site data of extensions, as one that never had any, has nothing to look up.
+        if self.ownership != ProfileOwnership::Owner || storage_keys.is_empty() {
+            return Ok(());
+        }
+        let uuids = self.uuids.as_mut().map_err(|error| error.clone())?;
+        uuids.reread()?;
+        if !uuids.knows_every_uuid() {
+            return Err("The file of extension UUIDs is missing or holds entries that are not understood".to_owned());
+        }
+        let installed_uuids = self.installed.uuids_of_all_entries()?;
+        let prefix = format!("{}://", ExtensionFlavor::Firefox.scheme());
+        for storage_key in storage_keys {
+            if self.forgotten_origins.len() >= MAX_ORPHANED_ORIGINS_PER_START {
+                break;
+            }
+            let Some(uuid) = storage_key.strip_prefix(&prefix) else {
+                continue;
+            };
+            if !is_valid_uuid(uuid)
+                || uuids.is_in_use(uuid)
+                || installed_uuids.iter().any(|installed| installed == uuid)
+                || self.forgotten_origins.contains(storage_key)
+            {
+                continue;
+            }
+            self.forgotten_origins.push(storage_key.clone());
+        }
+        Ok(())
     }
 
     /// The warnings about the list of installed extensions, which are given once.
@@ -1157,9 +1330,18 @@ impl ExtensionRegistry {
         let first_load_pending = extension.first_load_pending;
         let previous_version = extension.previous_version.clone();
         let approved_hosts = extension.approved_hosts.clone();
+        let granted_permissions = extension.granted_permissions.clone();
         // NB: The package in the profile was installed with this ID, so another one means it was changed since.
         let mut loaded = self.load_with(&path, UndeclaredId::Installed(id))?;
         loaded.manifest.keep_approved_hosts(approved_hosts.as_deref());
+        // NB: A new version keeps only the grants that it still names as optional, and the list forgets the others, so
+        //     that a later version that names them again does not get them back unasked.
+        if grant_stored_permissions(&mut loaded, &granted_permissions) {
+            let kept = loaded.granted_optional_permissions.clone();
+            if let Err(error) = self.installed.set_granted_permissions(id, &kept) {
+                self.installed_warnings.push(error);
+            }
+        }
         self.loaded_installed.insert(id.to_owned(), update_time);
         // NB: The UUID of an installed extension is bound as the user accepts the install, before it first loads, so the
         //     list tells whether it is new to the profile, or updated. Only the browser that owns the profile installs,
@@ -1458,8 +1640,8 @@ impl ExtensionRegistry {
             self.load_sources.remove(&id);
         }
         self.installed_package_will_change(&pending.prompt.id);
-        let path = match self.installed.install(&pending.staged_package, &pending.prompt, now) {
-            Ok((_, path)) => path,
+        let (installed, path) = match self.installed.install(&pending.staged_package, &pending.prompt, now) {
+            Ok(installed) => installed,
             Err(error) => {
                 std::fs::remove_file(&pending.staged_package).ok();
                 return Err(error.into());
@@ -1472,7 +1654,9 @@ impl ExtensionRegistry {
             uuids.bind(&id, &path, &pending.uuid).ok();
         }
         // NB: An extension that is developed with the same ID keeps the installed one from loading until the next start.
-        let change = if self.loaded_installed.contains_key(&id) {
+        let change = if !installed.enabled {
+            InstalledChange::Done
+        } else if self.loaded_installed.contains_key(&id) {
             InstalledChange::ReloadNow
         } else if self.loaded_versions.contains_key(&id) {
             InstalledChange::AtNextStart
@@ -2056,6 +2240,28 @@ mod tests {
     }
 
     #[test]
+    fn the_api_script_of_user_scripts_is_read_with_the_content_scripts() {
+        let directory = extension_directory(
+            r#"{ "manifest_version": 2, "name": "T", "version": "1", "user_scripts": { "api_script": "/api.js" } }"#,
+        );
+        directory.write("api.js", "api");
+        let extension = registry().load(&directory.path).unwrap();
+        let api_script = extension.user_script_api_script.unwrap();
+        assert_eq!(
+            (api_script.path.as_str(), api_script.contents.as_str()),
+            ("api.js", "api")
+        );
+
+        let directory = extension_directory(
+            r#"{ "manifest_version": 2, "name": "T", "version": "1", "user_scripts": { "api_script": "gone.js" } }"#,
+        );
+        assert!(matches!(
+            registry().load(&directory.path).unwrap_err(),
+            LoadError::MissingFile { .. }
+        ));
+    }
+
+    #[test]
     fn content_script_files_may_not_leave_the_directory() {
         let directory = TemporaryDirectory::new("extension-escape");
         directory.write("secret.js", "secret");
@@ -2303,6 +2509,95 @@ mod tests {
     }
 
     #[test]
+    fn granted_optional_permissions_are_kept_across_a_restart_while_the_manifest_names_them() {
+        const OPTIONAL_V1: &str = r#"{ "manifest_version": 2, "name": "Optional", "version": "1",
+            "browser_specific_settings": { "gecko": { "id": "optional@example.com" } },
+            "permissions": ["storage"], "optional_permissions": ["cookies", "https://*.example.org/*"] }"#;
+        const OPTIONAL_V2: &str = r#"{ "manifest_version": 2, "name": "Optional", "version": "2",
+            "browser_specific_settings": { "gecko": { "id": "optional@example.com" } },
+            "permissions": ["storage"], "optional_permissions": ["cookies"] }"#;
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let mut registry = profile_registry(&profile);
+        let (request, _) = registry
+            .begin_install(&write_package(&downloads, "v1.xpi", OPTIONAL_V1))
+            .unwrap();
+        let (id, _) = registry.answer_install(request, true, 10).unwrap().unwrap();
+        let mut extension = registry.load_installed(&id).unwrap();
+        let grant = Permissions {
+            api: vec!["cookies".to_owned()],
+            hosts: vec!["https://a.example.org/*".to_owned()],
+        };
+        registry
+            .change_granted_permissions(&mut extension, &grant, true)
+            .unwrap();
+        assert_eq!(extension.manifest.permissions.api, ["storage", "cookies"]);
+        assert_eq!(extension.manifest.permissions.hosts, ["https://a.example.org/*"]);
+
+        let mut restarted = profile_registry(&profile);
+        let mut extension = restarted.load_installed(&id).unwrap();
+        assert_eq!(extension.granted_optional_permissions, grant);
+        assert_eq!(extension.manifest.permissions.hosts, ["https://a.example.org/*"]);
+        let cookies = Permissions {
+            api: vec!["cookies".to_owned()],
+            hosts: Vec::new(),
+        };
+        // NB: A change that cannot be kept changes nothing, and the same call works once the list can be written.
+        restarted.installed.fail_list_writes = true;
+        assert!(
+            restarted
+                .change_granted_permissions(&mut extension, &cookies, false)
+                .is_err()
+        );
+        restarted.installed.fail_list_writes = false;
+        assert_eq!(extension.granted_optional_permissions, grant);
+        assert_eq!(extension.manifest.permissions.api, ["storage", "cookies"]);
+        assert_eq!(
+            restarted.change_granted_permissions(&mut extension, &cookies, false),
+            Ok(cookies.clone())
+        );
+        assert_eq!(extension.manifest.permissions.api, ["storage"]);
+        assert_eq!(
+            restarted.change_granted_permissions(&mut extension, &cookies, false),
+            Ok(Permissions::default())
+        );
+        // NB: What changed is only what the extension did not have.
+        assert_eq!(
+            restarted.change_granted_permissions(&mut extension, &grant, true),
+            Ok(cookies.clone())
+        );
+        // NB: A grant over the limit is refused as a whole.
+        let many = Permissions {
+            api: Vec::new(),
+            hosts: (0..permissions::MAX_GRANTED)
+                .map(|index| format!("https://a{index}.example.org/*"))
+                .collect(),
+        };
+        assert!(
+            restarted
+                .change_granted_permissions(&mut extension, &many, true)
+                .is_err()
+        );
+        assert_eq!(extension.granted_optional_permissions, grant);
+        restarted
+            .change_granted_permissions(&mut extension, &grant, false)
+            .unwrap();
+        restarted
+            .change_granted_permissions(&mut extension, &cookies, true)
+            .unwrap();
+        restarted.did_unload(&id);
+
+        // NB: An update keeps what it still names as optional, and the list forgets the rest.
+        let (request, _) = restarted
+            .begin_install(&write_package(&downloads, "v2.xpi", OPTIONAL_V2))
+            .unwrap();
+        restarted.answer_install(request, true, 20).unwrap();
+        let updated = restarted.load_installed(&id).unwrap();
+        assert_eq!(updated.granted_optional_permissions, cookies);
+        assert_eq!(restarted.installed_entry(&id).unwrap().granted_permissions, cookies);
+    }
+
+    #[test]
     fn an_extension_loads_again_from_where_it_loaded_with_its_changes() {
         let directory = extension_directory(
             r#"{ "manifest_version": 2, "name": "Test", "version": "1",
@@ -2334,6 +2629,38 @@ mod tests {
         // NB: Nothing was kept for the other ID, so the directory is new as that extension.
         assert!(!registry.load_sources.contains_key("other@example.com"));
         assert!(registry.load(&directory.path).unwrap().is_new_to_profile);
+    }
+
+    #[test]
+    fn a_session_grant_that_a_new_manifest_leaves_out_is_forgotten() {
+        const WITH_COOKIES: &str = r#"{ "manifest_version": 2, "name": "Test", "version": "1",
+            "browser_specific_settings": { "gecko": { "id": "test@example.com" } }, "optional_permissions": ["cookies"] }"#;
+        let directory = extension_directory(WITH_COOKIES);
+        let mut registry = registry();
+        let mut extension = registry.load(&directory.path).unwrap();
+        let cookies = Permissions {
+            api: vec!["cookies".to_owned()],
+            hosts: Vec::new(),
+        };
+        registry
+            .change_granted_permissions(&mut extension, &cookies, true)
+            .unwrap();
+        directory.write(
+            "manifest.json",
+            r#"{ "manifest_version": 2, "name": "Test", "version": "1",
+                "browser_specific_settings": { "gecko": { "id": "test@example.com" } } }"#,
+        );
+        registry.did_unload(&extension.id);
+        assert_eq!(
+            registry.load_again(&extension.id).unwrap().granted_optional_permissions,
+            Permissions::default()
+        );
+        directory.write("manifest.json", WITH_COOKIES);
+        registry.did_unload(&extension.id);
+        assert_eq!(
+            registry.load_again(&extension.id).unwrap().granted_optional_permissions,
+            Permissions::default()
+        );
     }
 
     #[test]
@@ -2415,6 +2742,50 @@ mod tests {
             registry.load(&directory.path).unwrap().previous_version.as_deref(),
             Some("3")
         );
+    }
+
+    #[test]
+    fn an_update_keeps_a_disabled_extension_disabled() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let mut registry = profile_registry(&profile);
+        let id = "installed@example.com";
+        let (request, _) = registry
+            .begin_install(&write_package(&downloads, "v1.xpi", INSTALLED_V1))
+            .unwrap();
+        registry.answer_install(request, true, 1).unwrap();
+        registry.set_installed_enabled(id, false).unwrap();
+        registry.set_pinned_to_toolbar(id, false).unwrap();
+
+        let (request, _) = registry
+            .begin_install(&write_package(&downloads, "v2.xpi", INSTALLED_V2))
+            .unwrap();
+        assert_eq!(
+            registry.answer_install(request, true, 2).unwrap(),
+            Some((id.to_owned(), InstalledChange::Done))
+        );
+        let state = &registry.installed()[0];
+        assert!(!state.extension.enabled && !state.is_loaded);
+        assert!(!profile_registry(&profile).installed()[0].extension.enabled);
+        assert!(!registry.is_pinned_to_toolbar(id));
+
+        assert_eq!(
+            registry.set_installed_enabled(id, true).unwrap(),
+            InstalledChange::LoadNow
+        );
+        assert_eq!(registry.load_installed(id).unwrap().manifest.version, "2");
+
+        // Installing the installed version again is how the user asks for a disabled extension back.
+        registry.set_installed_enabled(id, false).unwrap();
+        registry.did_unload(id);
+        let (request, _) = registry
+            .begin_install(&write_package(&downloads, "v2-again.xpi", INSTALLED_V2))
+            .unwrap();
+        assert_eq!(
+            registry.answer_install(request, true, 3).unwrap(),
+            Some((id.to_owned(), InstalledChange::LoadNow))
+        );
+        assert!(registry.installed()[0].extension.enabled);
     }
 
     #[test]
@@ -2619,6 +2990,185 @@ mod tests {
         assert!(storage.exists());
         let uuids = restarted.uuids.as_ref().unwrap();
         assert_eq!(uuids.lookup(&id, &extension.root).unwrap(), extension.uuid);
+    }
+
+    #[test]
+    fn site_data_that_no_uuid_owns_is_found_by_the_owner_of_the_profile() {
+        let profile = TemporaryDirectory::new("profile");
+        let kept = extension_directory(INSTALLED_V1);
+        let forgotten = extension_directory(
+            r#"{ "manifest_version": 2, "name": "Forgotten", "version": "1",
+            "browser_specific_settings": { "gecko": { "id": "forgotten@example.com" } } }"#,
+        );
+        let mut owner = profile_registry(&profile);
+        let kept_uuid = owner.load(&kept.path).unwrap().uuid;
+        let forgotten_extension = owner.load(&forgotten.path).unwrap();
+        owner.did_unload(&forgotten_extension.id);
+        assert!(owner.forget(&forgotten_extension.id).unwrap());
+        let forgotten_origin = format!("moz-extension://{}", forgotten_extension.uuid);
+        assert_eq!(owner.take_forgotten_origins(), [forgotten_origin.clone()]);
+
+        let orphaned = "moz-extension://00000000-0000-4000-8000-0000000000bb".to_owned();
+        let storage_keys = [
+            format!("moz-extension://{kept_uuid}"),
+            forgotten_origin.clone(),
+            orphaned.clone(),
+            orphaned.clone(),
+            "moz-extension://00000000-0000-4000-8000-0000000000BB".to_owned(),
+            "moz-extension://00000000-0000-4000-8000-0000000000cc/".to_owned(),
+            "moz-extension://not-a-uuid".to_owned(),
+            "https://00000000-0000-4000-8000-0000000000dd".to_owned(),
+        ];
+
+        // A browser that does not own the profile has none of its stores on disk to delete from.
+        let mut headless = profile_registry(&profile);
+        headless.prepare_installed_for_start(ProfileOwnership::NotOwner);
+        headless.find_orphaned_origins(&storage_keys).unwrap();
+        assert!(headless.take_forgotten_origins().is_empty());
+
+        owner.find_orphaned_origins(&storage_keys).unwrap();
+        assert_eq!(
+            owner.take_forgotten_origins(),
+            [forgotten_origin.clone(), orphaned.clone()]
+        );
+
+        // A pinned UUID is in use too.
+        owner
+            .pin_uuid("pinned@example.com", "00000000-0000-4000-8000-0000000000bb")
+            .unwrap();
+        owner.find_orphaned_origins(&storage_keys).unwrap();
+        assert_eq!(owner.take_forgotten_origins(), [forgotten_origin]);
+    }
+
+    #[test]
+    fn site_data_is_never_found_while_a_uuid_may_be_unknown() {
+        let profile = TemporaryDirectory::new("profile");
+        let uuids_path = profile.path.join("Extensions/ExtensionUUIDs.json");
+        let orphaned = ["moz-extension://00000000-0000-4000-8000-0000000000bb".to_owned()];
+        let mut owner = profile_registry(&profile);
+
+        // NB: A profile that never had extensions has no file, but no site data of extensions either.
+        owner.find_orphaned_origins(&[]).unwrap();
+        assert!(owner.find_orphaned_origins(&orphaned).is_err());
+        assert!(owner.take_forgotten_origins().is_empty());
+
+        let kept = extension_directory(INSTALLED_V1);
+        owner.load(&kept.path).unwrap();
+        owner.find_orphaned_origins(&orphaned).unwrap();
+        assert_eq!(owner.take_forgotten_origins(), orphaned);
+
+        let stored = std::fs::read_to_string(&uuids_path).unwrap();
+        for unknown in [
+            r#"{ "uuid": "00000000-0000-4000-8000-0000000000bb" }"#,
+            r#"{ "uuid": "00000000-0000-4000-8000-0000000000bb", "directoryBytes": "zz" }"#,
+            r#""00000000-0000-4000-8000-0000000000BB""#,
+            r#"{ "entries": { "b@example.com": "00000000-0000-4000-8000-0000000000bb" } }"#,
+            "2",
+        ] {
+            let damaged = stored.replacen('{', &format!(r#"{{ "b@example.com": {unknown},"#), 1);
+            std::fs::write(&uuids_path, damaged).unwrap();
+            assert!(owner.find_orphaned_origins(&orphaned).is_err(), "{unknown}");
+            assert!(owner.take_forgotten_origins().is_empty());
+        }
+        for damaged in ["", "{", "[]"] {
+            std::fs::write(&uuids_path, damaged).unwrap();
+            assert!(owner.find_orphaned_origins(&orphaned).is_err());
+            assert!(owner.take_forgotten_origins().is_empty());
+        }
+        std::fs::remove_file(&uuids_path).unwrap();
+        assert!(owner.find_orphaned_origins(&orphaned).is_err());
+        assert!(owner.take_forgotten_origins().is_empty());
+    }
+
+    #[test]
+    fn the_uuids_of_installed_extensions_are_in_use_even_if_the_uuid_file_lost_them() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let package = write_package(&downloads, "installed.xpi", INSTALLED_V1);
+        let mut owner = profile_registry(&profile);
+        let (request, _) = owner.begin_install(&package).unwrap();
+        owner.answer_install(request, true, 1).unwrap();
+        owner.set_installed_enabled("installed@example.com", false).unwrap();
+        let uuid = owner.installed.find("installed@example.com").unwrap().uuid.clone();
+        let storage_keys = [format!("moz-extension://{uuid}")];
+
+        std::fs::write(profile.path.join("Extensions/ExtensionUUIDs.json"), "{}").unwrap();
+        owner.find_orphaned_origins(&storage_keys).unwrap();
+        assert!(owner.take_forgotten_origins().is_empty());
+
+        // A list with an entry that is skipped may hold the UUID in that entry.
+        let list_path = profile.path.join("Extensions").join(installed::LIST_FILE_NAME);
+        let mut list: Value = serde_json::from_str(&std::fs::read_to_string(&list_path).unwrap()).unwrap();
+        list["extensions"][0]["id"] = Value::from(5);
+        std::fs::write(&list_path, list.to_string()).unwrap();
+        assert!(owner.find_orphaned_origins(&storage_keys).is_err());
+        std::fs::write(&list_path, "{").unwrap();
+        assert!(owner.find_orphaned_origins(&storage_keys).is_err());
+        assert!(owner.take_forgotten_origins().is_empty());
+    }
+
+    #[test]
+    fn forgetting_an_id_with_a_pinned_uuid_forgets_what_the_file_binds_too() {
+        let profile = TemporaryDirectory::new("profile");
+        let development = extension_directory(INSTALLED_V1);
+        let mut registry = profile_registry(&profile);
+        let bound = registry.load(&development.path).unwrap();
+        registry.did_unload(&bound.id);
+        let pinned_uuid = "00000000-0000-4000-8000-0000000000aa";
+        registry.pin_uuid(&bound.id, pinned_uuid).unwrap();
+
+        assert_eq!(registry.forget(&bound.id), Ok(true));
+        let mut forgotten = registry.take_forgotten_origins();
+        forgotten.sort();
+        assert_eq!(
+            forgotten,
+            [
+                format!("moz-extension://{pinned_uuid}"),
+                format!("moz-extension://{}", bound.uuid)
+            ]
+        );
+        let reloaded = registry.load(&development.path).unwrap();
+        assert_ne!(reloaded.uuid, bound.uuid);
+        assert_ne!(reloaded.uuid, pinned_uuid);
+    }
+
+    #[test]
+    fn site_data_is_found_with_the_uuids_as_the_file_holds_them_now() {
+        let profile = TemporaryDirectory::new("profile");
+        let development = extension_directory(INSTALLED_V1);
+        // NB: This registry read the file before the other browser of the profile bound the UUID.
+        let mut stale = profile_registry(&profile);
+        stale.prepare_installed_for_start(ProfileOwnership::Owner);
+        let mut other = profile_registry(&profile);
+        other.prepare_installed_for_start(ProfileOwnership::NotOwner);
+        let uuid = other.load(&development.path).unwrap().uuid;
+
+        stale
+            .find_orphaned_origins(&[format!("moz-extension://{uuid}")])
+            .unwrap();
+        assert!(stale.take_forgotten_origins().is_empty());
+
+        // A file that cannot be read finds nothing, as nothing can tell which UUIDs are in use.
+        std::fs::write(profile.path.join("Extensions/ExtensionUUIDs.json"), "[]").unwrap();
+        assert!(
+            stale
+                .find_orphaned_origins(&["moz-extension://00000000-0000-4000-8000-0000000000bb".to_owned()])
+                .is_err()
+        );
+        assert!(stale.take_forgotten_origins().is_empty());
+    }
+
+    #[test]
+    fn one_start_finds_a_bounded_number_of_origins() {
+        let profile = TemporaryDirectory::new("profile");
+        let mut owner = profile_registry(&profile);
+        std::fs::create_dir_all(profile.path.join("Extensions")).unwrap();
+        std::fs::write(profile.path.join("Extensions/ExtensionUUIDs.json"), "{}").unwrap();
+        let storage_keys: Vec<String> = (0..MAX_ORPHANED_ORIGINS_PER_START + 10)
+            .map(|index| format!("moz-extension://00000000-0000-4000-8000-{index:012x}"))
+            .collect();
+        owner.find_orphaned_origins(&storage_keys).unwrap();
+        assert_eq!(owner.take_forgotten_origins().len(), MAX_ORPHANED_ORIGINS_PER_START);
     }
 
     #[test]
@@ -2856,6 +3406,7 @@ mod tests {
         registry.did_unload(&id);
         install(&mut registry, "v2.xpi", INSTALLED_V2, 4);
         install(&mut registry, "v1.xpi", INSTALLED_V1, 5);
+        registry.set_installed_enabled(&id, true).unwrap();
         let mut restarted = profile_registry(&profile);
         restarted.prepare_installed_for_start(ProfileOwnership::Owner);
         let updated = restarted.load_installed(&id).unwrap();

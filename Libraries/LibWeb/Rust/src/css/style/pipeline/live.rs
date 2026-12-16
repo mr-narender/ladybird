@@ -14,7 +14,7 @@ use super::super::index::subtree_key_bits;
 use super::super::input_types::TransactionFactSide;
 use super::super::input_types::{
     STYLE_REACTION_FONT_INPUTS_CHANGED, STYLE_REACTION_PUBLISHED_STYLE, STYLE_REACTION_RECOMPUTE_DESCENDANT_STYLES,
-    StyleEnvironment, StyleUpdate, TreeRelations,
+    StyleEnvironment, StyleUpdate,
 };
 use super::super::selector_evaluation::StructuralRead;
 use super::super::*;
@@ -25,7 +25,7 @@ use super::invalidation::{
 };
 use super::projection::ProjectionEvaluator;
 use super::projection::{ElementChange, FactListsIdentity, Projection, ProjectionRow, StructuralFlags};
-use super::records::{ChildImpact, Record, RecordCells, Records, Replaced, RetainedRecords};
+use super::records::{BoxlessPseudoReads, ChildImpact, Record, RecordCells, Records, Replaced, RetainedRecords};
 use super::rule_changes::Restyled;
 use super::rule_store::RuleChanges;
 use super::rules::{IndexChanges, RuleIndex};
@@ -262,8 +262,6 @@ struct InvalidateScratch {
     moves: Vec<(StyleNodeID, bool, Option<StyleNodeID>)>,
     /// The elements whose previous sibling changed, with that sibling before and now.
     new_previous_siblings: Vec<(StyleNodeID, [Option<StyleNodeID>; 2])>,
-    /// The relations every element whose relations changed had before and has now.
-    relations_moved: HashMap<StyleNodeID, (Option<TreeRelations>, Option<TreeRelations>)>,
     /// The children of one parent, on one side.
     children: Vec<StyleNodeID>,
     /// Where each child of one parent stood before, sorted by child.
@@ -280,12 +278,11 @@ struct InvalidateScratch {
 
 impl InvalidateScratch {
     fn heap_size(&self) -> usize {
-        use crate::heap_size::{map_bytes, vec_bytes};
+        use crate::heap_size::vec_bytes;
         vec_bytes(&self.by_element)
             + vec_bytes(&self.sibling_parents)
             + vec_bytes(&self.moves)
             + vec_bytes(&self.new_previous_siblings)
-            + map_bytes(&self.relations_moved)
             + vec_bytes(&self.children)
             + vec_bytes(&self.positions_before)
             + vec_bytes(&self.positions)
@@ -299,10 +296,6 @@ impl InvalidateScratch {
         recycle(&mut self.sibling_parents);
         recycle(&mut self.moves);
         recycle(&mut self.new_previous_siblings);
-        self.relations_moved.clear();
-        if self.relations_moved.capacity() > KEPT_SCRATCH_CAPACITY {
-            self.relations_moved.shrink_to(KEPT_SCRATCH_CAPACITY);
-        }
         recycle(&mut self.children);
         recycle(&mut self.positions_before);
         recycle(&mut self.positions);
@@ -643,8 +636,10 @@ impl Live {
         // it. What the others inherit moves with their parents.
         if !transaction.environment.is_empty() && !self.pending_everything {
             let moved = transaction.environment;
-            self.restyle_records_where(state, |_, _, record| {
+            let boxless_reads = BoxlessPseudoReads::environment(moved);
+            self.restyle_records_where(state, |records, target, record| {
                 record.rare().reads.environment_reads.intersects(moved)
+                    || records.boxless_pseudo_reads(target.node(), boxless_reads)
             });
         }
         if !self.pending_everything {
@@ -812,7 +807,13 @@ impl Live {
         // The element's pseudo-elements inherit the composition too: the element is restyled
         // with them, as under a parent that changed. The host composed its animations, and owes
         // it no other composition for it.
-        if !self.records.pseudo_element_records(node).is_empty() {
+        let boxless_reads = match impact {
+            ChildImpact::ResetReaders => BoxlessPseudoReads::PARENT_RESET_VALUES,
+            _ => BoxlessPseudoReads::PARENT_RESET_VALUES | BoxlessPseudoReads::CUSTOM_PROPERTIES,
+        };
+        if !self.records.pseudo_element_records(node).is_empty()
+            || self.records.boxless_pseudo_reads(node, boxless_reads)
+        {
             self.hints.mark(node, RESTYLE_PSEUDO_ELEMENTS);
         }
         for child in state.projection.style_children(node) {
@@ -849,9 +850,12 @@ impl Live {
                 self.hints.mark(descendant, RESTYLE_SELF | PARENT_CHANGED);
             } else if self
                 .records
-                .pseudo_element_records(descendant)
-                .iter()
-                .any(|(_, record)| is_monospace(record))
+                .boxless_pseudo_reads(descendant, BoxlessPseudoReads::MONOSPACE)
+                || self
+                    .records
+                    .pseudo_element_records(descendant)
+                    .iter()
+                    .any(|(_, record)| is_monospace(record))
             {
                 self.hints.mark(descendant, RESTYLE_PSEUDO_ELEMENTS);
             }
@@ -955,6 +959,7 @@ impl Live {
                     .rare()
                     .custom_property_reads
                     .read_any_of(|name| texts.iter().any(|text| **text == *name))
+                || records.boxless_pseudo_reads(node, BoxlessPseudoReads::CUSTOM_PROPERTIES)
                 || record.facts().declares_css_animations()
                 || state
                     .animation_effect_descriptions
@@ -1049,8 +1054,9 @@ impl Live {
     fn note_custom_functions_moved(&mut self, state: &RetainedState) {
         self.scratch.matched_declarations.forget();
         self.kept_hidden_records.forget();
-        self.restyle_records_where(state, |_, _, record| {
-            record.rare().custom_property_reads == LonghandCustomPropertyReads::Any
+        self.restyle_records_where(state, |records, target, record| {
+            records.boxless_pseudo_reads(target.node(), BoxlessPseudoReads::CONDITIONS)
+                || record.rare().custom_property_reads == LonghandCustomPropertyReads::Any
                 || record.custom_declarations().is_some_and(|declarations| {
                     declarations
                         .iter()
@@ -1078,6 +1084,11 @@ impl Live {
     /// derives from the metrics of a first available font, or is not known not to.
     pub(in super::super) fn reads_font_metrics(&self, node: StyleNodeID) -> bool {
         self.records.reads_font_metrics(node)
+    }
+
+    pub(in super::super) fn boxless_pseudo_reads_font_metrics(&self, node: StyleNodeID) -> bool {
+        self.records
+            .boxless_pseudo_reads(node, BoxlessPseudoReads::FONT_METRICS)
     }
 
     /// The containers the container conditions of the rules the passes kept for `node` were
@@ -1171,7 +1182,6 @@ impl Live {
             sibling_parents,
             moves,
             new_previous_siblings,
-            relations_moved,
             children: children_scratch,
             positions_before,
             positions,
@@ -1196,7 +1206,6 @@ impl Live {
         for &(node, change) in element_changes {
             match change {
                 ElementChange::Relations(old, new) => {
-                    relations_moved.insert(node, (old, new));
                     let old_parent = old.and_then(|relations| relations.parent);
                     let new_parent = new.and_then(|relations| relations.parent);
                     match (old, new) {
@@ -1326,7 +1335,7 @@ impl Live {
 
         sibling_parents.sort_unstable();
         sibling_parents.dedup();
-        Self::note_moves_within_parents(&mut self.hints, projection, relations_moved, moves);
+        Self::note_moves_within_parents(&mut self.hints, projection, moves);
 
         // https://drafts.csswg.org/css-values-5/#tree-counting
         // An element arriving, leaving or moving among its siblings changes what `sibling-index()`
@@ -1350,6 +1359,7 @@ impl Live {
                     .records
                     .get(child)
                     .is_some_and(|record| record.rare().reads.reads_sibling_position)
+                    || self.records.boxless_pseudo_reads(child, BoxlessPseudoReads::CONDITIONS)
                     || self
                         .records
                         .pseudo_element_records(child)
@@ -1501,7 +1511,7 @@ impl Live {
         // Where siblings stand is measured again where the tree moved since the memos measured it,
         // or the transaction moved an element, which the tree before it places elsewhere.
         let dom_order_version = tree.dom_order_version();
-        let moved_any = !relations_moved.is_empty();
+        let moved_any = projection.changed_relations().next().is_some();
         if moved_any || self.scratch.memos_dom_order_version != Some(dom_order_version) {
             for scratch in self.scratch.memos.made() {
                 let mut scratch = scratch.lock().expect("no invalidation panicked");
@@ -1521,9 +1531,9 @@ impl Live {
         // NB: An element leaving with the subtree of another names no parent it left, and the
         //     tree as it was holds no subtree of an element that left, which a `:has()` can only
         //     be answered for as it is now.
-        let subtrees_left = relations_moved
-            .values()
-            .any(|&(old, new)| new.is_none() && old.is_some_and(|old| old.parent.is_none()));
+        let subtrees_left = projection
+            .changed_relations()
+            .any(|(_, old, new)| new.is_none() && old.is_some_and(|old| old.parent.is_none()));
         let mut follower = Follower::new(state, map, index, &mut serial_memo);
         follower.subtrees_left = subtrees_left;
 
@@ -1547,7 +1557,7 @@ impl Live {
             // witness of is restyled, from the element whose subtree it was.
             let mut departed_within: SmallVec<[u32; 4]> = SmallVec::new();
             let mut departed_roots: SmallVec<[StyleNodeID; 4]> = SmallVec::new();
-            for (&node, &(old, new)) in relations_moved.iter() {
+            for (node, old, new) in projection.changed_relations() {
                 let (Some(old), None) = (old, new) else {
                     continue;
                 };
@@ -1569,7 +1579,7 @@ impl Live {
                     follower.reach_anchors(query, root, TransactionFactSide::Before, true, &mut anchors);
                 }
             }
-            for (&node, &(old, new)) in relations_moved.iter() {
+            for (node, old, new) in projection.changed_relations() {
                 let (old_parent, new_parent) = (old.and_then(|old| old.parent), new.and_then(|new| new.parent));
                 let previous_siblings = (
                     old.and_then(|old| old.previous_element_sibling),
@@ -1640,7 +1650,11 @@ impl Live {
             }
             let known = past_departed.get_or_init(|| {
                 let mut known = HashMap::default();
-                let next_before = |node| relations_moved.get(&node)?.0?.next_element_sibling;
+                let next_before = |node| {
+                    projection
+                        .relations_on(TransactionFactSide::Before, node)?
+                        .next_element_sibling
+                };
                 for &(sibling, left, _) in moves.iter() {
                     if left {
                         first_past_run(sibling, |node| !tree.is_live(node), next_before, &mut known);
@@ -1683,7 +1697,6 @@ impl Live {
         let by_element = &*by_element;
         let moves = &*moves;
         let new_previous_siblings = &*new_previous_siblings;
-        let relations_moved = &*relations_moved;
         const MOVES_PER_TASK: usize = 4;
         const CHANGES_PER_TASK: usize = 2;
         let pool = state.style_layout_pool.as_ref().and_then(|pool| pool.started());
@@ -1704,10 +1717,12 @@ impl Live {
             follower.subtrees_left = subtrees_left;
             let mut local_links = Vec::new();
             for &(node, left, first_later_sibling) in chunk {
-                let parent = relations_moved
-                    .get(&node)
-                    .and_then(|&(old, new)| if left { old } else { new })
-                    .and_then(|relations| relations.parent);
+                let side = if left {
+                    TransactionFactSide::Before
+                } else {
+                    TransactionFactSide::After
+                };
+                let parent = projection.parent_on(side, node);
                 if parent.is_some_and(|parent| {
                     !projection
                         .structural_flags(parent)
@@ -1952,6 +1967,9 @@ impl Live {
             if let Some(path) = &mut memo.ancestors {
                 path.recycle();
             }
+            // The siblings matching an `of S` list can change even when no child moved.
+            recycle_map(&mut memo.before.of_indices);
+            recycle_map(&mut memo.after.of_indices);
             recycle_map(&mut memo.past_arrived);
             recycle_map(&mut memo.later_blooms);
         }
@@ -2006,7 +2024,7 @@ impl Live {
     /// https://drafts.csswg.org/css-values-5/#attr-notation
     /// The elements whose style reads the attributes of `node` through an `attr()`: the element,
     /// and the elements standing for its pseudo-elements.
-    fn attribute_readers<'a>(
+    pub(super) fn attribute_readers<'a>(
         &'a self,
         state: &'a RetainedState,
         node: StyleNodeID,
@@ -2019,6 +2037,9 @@ impl Live {
                     .is_some_and(|record| record.rare().reads.reads_attributes)
                     || self
                         .records
+                        .boxless_pseudo_reads(reader, BoxlessPseudoReads::ATTRIBUTES)
+                    || self
+                        .records
                         .pseudo_element_records(reader)
                         .iter()
                         .any(|(_, record)| record.rare().reads.reads_attributes)
@@ -2028,50 +2049,41 @@ impl Live {
     /// Note the elements that moved among their siblings within a parent, which leave where they
     /// stood and arrive where they stand now: they restyle with their descendants, and what their
     /// facts change for the siblings after them is followed from both places, as for an element
-    /// leaving one parent and arriving under another. `relations_moved` has the relations each
-    /// element whose relations changed had before and has now, and `moves` takes what is followed.
+    /// leaving one parent and arriving under another.
     ///
     /// The siblings that kept their order are the longest run of them in the same order before and
     /// now, so the fewest elements count as moved.
     fn note_moves_within_parents(
         hints: &mut Hints,
         projection: &Projection,
-        relations_moved: &HashMap<StyleNodeID, (Option<TreeRelations>, Option<TreeRelations>)>,
         moves: &mut Vec<(StyleNodeID, bool, Option<StyleNodeID>)>,
     ) {
-        let arrived_under = |node: StyleNodeID, parent: StyleNodeID| {
-            relations_moved.get(&node).is_some_and(|(old, new)| {
-                new.is_some_and(|new| new.parent == Some(parent)) && old.is_none_or(|old| old.parent != Some(parent))
-            })
-        };
-        let left_from = |node: StyleNodeID, parent: StyleNodeID| {
-            relations_moved.get(&node).is_some_and(|(old, new)| {
-                old.is_some_and(|old| old.parent == Some(parent)) && new.is_none_or(|new| new.parent != Some(parent))
-            })
-        };
-        // The nearest previous sibling of an element that stood under the parent both before and
-        // now, on either side: past the siblings that arrived, or past those that left.
-        let staying_before = |mut node: Option<StyleNodeID>, parent: StyleNodeID, now: bool| {
+        // Skip siblings that arrived or left to find the nearest previous sibling that stayed
+        // under this parent on both sides of the transaction.
+        let staying_before = |mut node: Option<StyleNodeID>, parent: StyleNodeID, side: TransactionFactSide| {
+            let other = match side {
+                TransactionFactSide::Before => TransactionFactSide::After,
+                TransactionFactSide::After => TransactionFactSide::Before,
+            };
             while let Some(current) = node {
-                let passed = match now {
-                    true => arrived_under(current, parent),
-                    false => left_from(current, parent),
+                let Some(relations) = projection.relations_on(side, current) else {
+                    break;
                 };
-                if !passed {
+                if relations.parent != Some(parent)
+                    || projection
+                        .relations_on(other, current)
+                        .is_some_and(|other| other.parent == Some(parent))
+                {
                     break;
                 }
-                let (old, new) = relations_moved[&current];
-                node = match now {
-                    true => new.and_then(|new| new.previous_element_sibling),
-                    false => old.and_then(|old| old.previous_element_sibling),
-                };
+                node = relations.previous_element_sibling;
             }
             node
         };
         // The children staying under a parent keep their order where each one follows the one it
         // followed, and only an element whose previous sibling changed can follow another.
         let mut reordered: SmallVec<[StyleNodeID; 4]> = SmallVec::new();
-        for (old, new) in relations_moved.values() {
+        for (_, old, new) in projection.changed_relations() {
             let (Some(old), Some(new)) = (old, new) else {
                 continue;
             };
@@ -2079,8 +2091,8 @@ impl Live {
                 continue;
             };
             if old.previous_element_sibling != new.previous_element_sibling
-                && staying_before(old.previous_element_sibling, parent, false)
-                    != staying_before(new.previous_element_sibling, parent, true)
+                && staying_before(old.previous_element_sibling, parent, TransactionFactSide::Before)
+                    != staying_before(new.previous_element_sibling, parent, TransactionFactSide::After)
                 && !reordered.contains(&parent)
             {
                 reordered.push(parent);
@@ -2090,34 +2102,25 @@ impl Live {
             if !projection.is_live(parent) || !projection.children_were_connected(parent) {
                 continue;
             }
-            let children_before: Vec<StyleNodeID> =
-                projection.children_on(TransactionFactSide::Before, parent).collect();
-            let children: Vec<StyleNodeID> = projection.children(parent).collect();
-            let staying: HashSet<StyleNodeID> = children.iter().copied().collect();
-            let rank_before: HashMap<StyleNodeID, usize> = children_before
-                .iter()
-                .copied()
-                .filter(|child| staying.contains(child))
+            let rank_before: HashMap<StyleNodeID, usize> = projection
+                .children_on(TransactionFactSide::Before, parent)
                 .enumerate()
                 .map(|(rank, child)| (child, rank))
                 .collect();
-            let staying: Vec<(StyleNodeID, usize)> = children
-                .iter()
-                .filter_map(|&child| Some((child, *rank_before.get(&child)?)))
+            let staying: Vec<(StyleNodeID, usize)> = projection
+                .children(parent)
+                .filter_map(|child| Some((child, *rank_before.get(&child)?)))
                 .collect();
-            let kept = longest_increasing_run(&staying);
-            for &(node, _) in staying.iter().filter(|(node, _)| !kept.contains(node)) {
+            let kept = first_kept_at_or_after(&staying, rank_before.len());
+            for (node, rank) in staying {
+                let first_kept = kept[rank];
+                if first_kept == Some(node) {
+                    continue;
+                }
                 hints.add(node, RESTYLE_SELF | RESTYLE_DESCENDANTS);
                 moves.push((node, false, projection.next_element_sibling(node)));
-                // The siblings that kept their order after where it stood all stand after the
-                // first of them now.
-                let first_kept_after = children_before
-                    .iter()
-                    .skip_while(|&&child| child != node)
-                    .skip(1)
-                    .copied()
-                    .find(|child| kept.contains(child));
-                moves.push((node, true, first_kept_after));
+                // All the later siblings that kept their order still follow the first of them.
+                moves.push((node, true, first_kept));
             }
         }
     }
@@ -2654,9 +2657,9 @@ fn rule_change_roots(state: &RetainedState, root: StyleNodeID, scopes: &[TreeSco
         .collect()
 }
 
-/// The facts of the element at `row` that selectors test, each as a trigger.
-/// The elements of the longest run of `sequence` whose ranks increase, which keep their order.
-fn longest_increasing_run(sequence: &[(StyleNodeID, usize)]) -> HashSet<StyleNodeID> {
+/// For each old position, the first child at or after it that kept its order. These
+/// children form a longest increasing subsequence of the old ranks in the new order.
+fn first_kept_at_or_after(sequence: &[(StyleNodeID, usize)], old_length: usize) -> Vec<Option<StyleNodeID>> {
     // The index of the element ending the shortest-ranked run of each length, and the element
     // before each one in its run.
     let mut ends: Vec<usize> = Vec::new();
@@ -2669,11 +2672,21 @@ fn longest_increasing_run(sequence: &[(StyleNodeID, usize)]) -> HashSet<StyleNod
             None => ends.push(index),
         }
     }
-    std::iter::successors(ends.last().copied(), |&index| previous[index])
-        .map(|index| sequence[index].0)
-        .collect()
+    // Fill the gaps once, rather than searching the old children for each moved sibling.
+    let mut kept = vec![None; old_length];
+    for index in std::iter::successors(ends.last().copied(), |&index| previous[index]) {
+        let (node, rank) = sequence[index];
+        kept[rank] = Some(node);
+    }
+    let mut next = None;
+    for child in kept.iter_mut().rev() {
+        next = child.or(next);
+        *child = next;
+    }
+    kept
 }
 
+/// The facts of the element at `row` that selectors test, each as a trigger.
 fn triggers_of(facts: ProjectionRow<'_>) -> SmallVec<[Trigger; 16]> {
     let mut triggers = unordered_triggers_of(facts);
     triggers.sort_unstable_by_key(|trigger| trigger_order(*trigger));
@@ -2797,9 +2810,9 @@ struct FollowScratch {
     later_blooms: HashMap<StyleNodeID, u64>,
 }
 
-/// What the changed element being followed matches of each compound on its own and from it
-/// leftwards, after and before, by the map's memo slot of the compound or of its kind of own tests,
-/// which a follower forgets for the next element.
+/// The answers for one changed element, before and after the transaction. We cache
+/// a compound's own tests separately from the walk to its left, so compounds with
+/// different tests can still share the result of that walk.
 struct CompoundMemo {
     /// The stamp of the element whose answers each slot holds: starting the next element is a new
     /// stamp, not a clearing.
@@ -2809,8 +2822,7 @@ struct CompoundMemo {
     stamp: u16,
 }
 
-/// What a memo answer of a compound is: of the element on its own or from it leftwards, after or
-/// before the transaction.
+/// Which part of the selector was matched and on which side of the transaction.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MemoKind {
     Own { before: bool },
@@ -3813,7 +3825,8 @@ impl<'a> Follower<'a> {
         if self.all_in_the_document {
             return Some(None);
         }
-        let scopes = self.index.scopes_of(self.index.entries.placement(entry as usize).group);
+        let group = self.index.entries.placement(entry as usize).group;
+        let scopes = self.index.scopes_of(group);
         let scope = match *scopes {
             [] => return None,
             [TreeScopeID::DOCUMENT] => return Some(None),
@@ -3830,7 +3843,7 @@ impl<'a> Follower<'a> {
                     )
                     .chain(state.scopes_slotted_into(element))
                     .chain(state.part_exposure_scopes(element))
-                    .filter(|scope| scopes.contains(scope));
+                    .filter(|scope| self.index.group_of(*scope) == Some(group));
                 let scope = reaching.next()?;
                 if reaching.any(|other| other != scope) {
                     return None;
@@ -4219,68 +4232,50 @@ impl<'a> Follower<'a> {
         //     their own tests, which most selectors of a sheet have a few kinds of.
         // NB: Which shadow root a compound is matched in is of the group of trees its rule decides
         //     in, so only the compounds of the document's sheets share answers by their own tests.
-        let compound_slot = self.map.compound_memo_slot(compound);
         let shares = self.all_in_the_document
             || self.index.entries.placement(compound.entry as usize).group == super::rules::ScopeGroupID::DOCUMENT;
-        let own = match self.map.own_tests_memo_slot(compound) {
-            Some(slot) if shares => slot,
-            _ => compound_slot,
-        };
-        let leftwards = match self.map.chain_memo_slot(compound) {
-            Some(slot) if shares => slot,
-            _ => compound_slot,
-        };
-        let memoized = |follower: &mut Self, kind: MemoKind| {
-            let slot = match kind {
-                MemoKind::Own { .. } => own,
-                MemoKind::Leftwards { .. } => leftwards,
-            };
+        let (own, leftwards) = self.map.memo_slots(compound, shares);
+        let memoized = |follower: &mut Self, slot: u32, kind: MemoKind| {
             if let MemoAnswer::Answered(answer) = follower.memo.get(slot, kind) {
                 return answer;
             }
             let answer = match kind {
                 MemoKind::Own { before } => follower.evaluate(compound, element, before),
-                // NB: The compound's own tests were answered first, which the walk leftwards starts from.
-                MemoKind::Leftwards { before } => {
-                    let known = follower.memo.get(own, MemoKind::Own { before });
-                    follower.matches_from_knowing(compound, element, before, known)
-                }
+                MemoKind::Leftwards { before } => follower.matches_left_of(compound, element, before),
             };
             follower.memo.set(slot, kind, answer);
             answer
         };
-        let after = memoized(self, MemoKind::Own { before: false });
-        if after.is_some() && after == memoized(self, MemoKind::Own { before: true }) {
+        let after = memoized(self, own, MemoKind::Own { before: false });
+        let before = memoized(self, own, MemoKind::Own { before: true });
+        if after.is_some() && after == before {
             return false;
         }
-        let after = memoized(self, MemoKind::Leftwards { before: false });
-        let before = memoized(self, MemoKind::Leftwards { before: true });
+        let Some(leftwards) = leftwards else {
+            return true;
+        };
+
+        // Only a match of the compound itself can depend on the rest of the selector.
+        let mut matches = |own, before| match own {
+            Some(true) => memoized(self, leftwards, MemoKind::Leftwards { before }),
+            answer => answer,
+        };
+        let after = matches(after, false);
+        let before = matches(before, true);
         !matches!((before, after), (Some(before), Some(after)) if before == after)
     }
 
-    /// Whether `element` matches the selector `compound` is of, from that compound leftwards, in
-    /// the facts from before the transaction where it is `before`, or none where that cannot be
-    /// told.
+    /// Whether `element` matched `compound` and everything to its left, or none if unknown.
     fn matches_from(&mut self, compound: Dependency, element: StyleNodeID, before: bool) -> Option<bool> {
-        self.matches_from_knowing(compound, element, before, MemoAnswer::Unasked)
-    }
-
-    /// As [`Self::matches_from`], with what the element answers for the compound's own tests
-    /// where `own` says it is known.
-    fn matches_from_knowing(
-        &mut self,
-        compound: Dependency,
-        element: StyleNodeID,
-        before: bool,
-        own: MemoAnswer,
-    ) -> Option<bool> {
-        let own = match own {
-            MemoAnswer::Answered(own) => own,
-            MemoAnswer::Unasked => self.evaluate(compound, element, before),
-        };
-        if !own? {
+        if !self.evaluate(compound, element, before)? {
             return Some(false);
         }
+        self.matches_left_of(compound, element, before)
+    }
+
+    /// Whether an element matching `compound` matches the selector to its left,
+    /// using the facts before the transaction where `before` is set.
+    fn matches_left_of(&mut self, compound: Dependency, element: StyleNodeID, before: bool) -> Option<bool> {
         let Some((combinator, left)) = self.map.left(compound) else {
             return Some(true);
         };
@@ -4938,6 +4933,43 @@ mod tests {
     }
 
     #[test]
+    fn invalidation_checks_a_common_selector_prefix_once() {
+        use super::super::counters::StyleCounter;
+        use super::super::test_support::*;
+
+        fn tests_for(selectors: &str) -> u64 {
+            let (mut engine, nodes) = document_with_children(2);
+            let sheet = add_sheet(&mut engine, TreeScopeID::DOCUMENT);
+            add_rules(&mut engine, sheet, &format!("{selectors} {{ color: green }}"));
+            add_class(&mut engine, nodes[0], "list");
+            start_live_on(&mut engine, nodes[0], 1);
+            let tests = |engine: &StyleEngine| {
+                engine
+                    .retained
+                    .live_counters
+                    .get(StyleCounter::InvalidationTests as u32)
+            };
+            let before = tests(&engine);
+            add_class(&mut engine, nodes[1], "on");
+            run_style_update(&mut engine, nodes[0]);
+            let checked = tests(&engine) - before;
+            assert_live_matches_cold(&mut engine, nodes[0]);
+            checked
+        }
+
+        // There are no descendants to visit. Only the shared prefix has to be tested.
+        let one = tests_for(".list > .on .a");
+        assert!(one > 0);
+        assert_eq!(tests_for(".list > .on .a, .list > .on .b, .list > .on .c"), one);
+
+        // The second compound has different tests, but still walks to the same parent.
+        assert_eq!(
+            tests_for(".list > .on .a, .list > div.on .b"),
+            one + tests_for("div.on .b")
+        );
+    }
+
+    #[test]
     fn compound_memo_forgets_answers_when_the_stamp_wraps() {
         let mut memo = CompoundMemo::default();
         let kind = MemoKind::Own { before: false };
@@ -4959,6 +4991,32 @@ mod tests {
     }
 
     #[test]
+    fn positions_in_a_filtered_list_change_when_a_sibling_changes_class() {
+        use super::super::test_support::*;
+        let (mut engine, nodes) = document_with_children(32);
+        let sheet = add_sheet(&mut engine, TreeScopeID::DOCUMENT);
+        add_rules(
+            &mut engine,
+            sheet,
+            ":nth-child(2n of .item) { width: 3px; } :nth-last-child(3n of .item) + * { height: 7px; }",
+        );
+        for &node in &nodes[1..] {
+            add_class(&mut engine, node, "item");
+        }
+        start_live_on(&mut engine, nodes[0], 1);
+        for &node in &nodes[1..6] {
+            remove_class(&mut engine, node, "item");
+            run_style_update(&mut engine, nodes[0]);
+            assert_live_matches_cold(&mut engine, nodes[0]);
+        }
+        for &node in &nodes[1..6] {
+            add_class(&mut engine, node, "item");
+            run_style_update(&mut engine, nodes[0]);
+            assert_live_matches_cold(&mut engine, nodes[0]);
+        }
+    }
+
+    #[test]
     fn the_bloom_of_later_siblings_is_found_once_from_any_of_them() {
         let bloom_of = |node: StyleNodeID| 1u64 << (node.element_index().unwrap() % 64);
         let expected = |first: u32| (first..=SIBLINGS).fold(0, |bits, index| bits | 1u64 << (index % 64));
@@ -4975,6 +5033,17 @@ mod tests {
             }
             assert!(steps.get() <= SIBLINGS);
         }
+    }
+
+    #[test]
+    fn old_ranks_find_the_next_kept_sibling_across_departures_and_moves() {
+        let [a, b, c, d, e] = [1, 2, 4, 6, 7].map(StyleNodeID::element);
+        // Two children left and the others now stand in the order c, a, e, b, d.
+        let staying = [(c, 3), (a, 0), (e, 6), (b, 1), (d, 5)];
+        assert_eq!(
+            first_kept_at_or_after(&staying, 7),
+            [Some(a), Some(b), Some(d), Some(d), Some(d), Some(d), None]
+        );
     }
 
     #[test]

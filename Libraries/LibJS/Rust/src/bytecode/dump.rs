@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use libjs_abi::{ArgumentsKind, GetIteratorMode};
+
 use super::executable::{Executable, append_constant, append_double_formatted_like_ak, append_value_formatted_like_ak};
 use super::executable_data::ExceptionHandler;
 use super::instruction::dump_instruction_from_bytes;
@@ -12,8 +14,8 @@ use super::instruction::instruction_length_from_bytes;
 use super::instruction::instruction_name_from_opcode;
 use super::instruction::visit_labels_from_bytes;
 use super::native_disassembler::disassemble;
-use super::operand::Operand;
-use crate::interpreter::run::should_dump_interpreter_assembly;
+use super::operand::{IdentifierTableIndex, Operand};
+use crate::bytecode::dump_options::should_dump_interpreter_assembly;
 use crate::layout::value::Value;
 use crate::utf16::Utf16View;
 
@@ -68,6 +70,7 @@ pub struct BytecodeDumper<'a> {
     executable: &'a Executable,
     basic_block_start_offsets: &'a [u32],
     first_piece: bool,
+    binding_names: core::slice::Iter<'a, IdentifierTableIndex>,
 }
 
 fn append_native_code(dumper: &mut BytecodeDumper<'_>, code: &[u8]) {
@@ -218,6 +221,12 @@ impl BytecodeDumper<'_> {
         ));
     }
 
+    /// The name of the binding that the instruction has the coordinate of.
+    pub fn append_binding_name_quoted(&mut self) {
+        let name = self.binding_names.next().expect("a name per binding");
+        self.append_identifier_quoted(name.0);
+    }
+
     pub fn append_identifier_plain(&mut self, index: u32) {
         Utf16View::of_fly_string(&self.executable.identifier_table()[index as usize]).append_as_wtf8_to(self.output);
     }
@@ -267,6 +276,29 @@ impl BytecodeDumper<'_> {
         self.append(name);
         self.append(":");
         self.append(kind);
+    }
+
+    pub fn append_arguments_kind(&mut self, name: &str, value: u8) {
+        let kind = match value {
+            kind if kind == ArgumentsKind::Mapped as u8 => "Mapped",
+            kind if kind == ArgumentsKind::Unmapped as u8 => "Unmapped",
+            _ => unreachable!("invalid ArgumentsKind"),
+        };
+        self.append(name);
+        self.append(":");
+        self.append(kind);
+    }
+
+    pub fn append_get_iterator_mode(&mut self, name: &str, value: u8) {
+        let mode = match value {
+            mode if mode == GetIteratorMode::Sync as u8 => "Sync",
+            mode if mode == GetIteratorMode::SyncAllowFastArray as u8 => "SyncAllowFastArray",
+            mode if mode == GetIteratorMode::Async as u8 => "Async",
+            _ => unreachable!("invalid GetIteratorMode"),
+        };
+        self.append(name);
+        self.append(":");
+        self.append(mode);
     }
 
     pub fn append_operand_list(&mut self, name: &str, bytes: &[u8], offset: usize, count: usize) {
@@ -394,6 +426,7 @@ pub fn dump_bytecode(output: &mut Vec<u8>, executable: &Executable) {
         executable,
         basic_block_start_offsets: &basic_block_start_offsets,
         first_piece: true,
+        binding_names: executable.binding_names().iter(),
     };
     let mut basic_block_offset_index = 0;
     let mut cold_code_ranges = Vec::new();

@@ -773,7 +773,8 @@ impl RuntimeFunctions for Runtime {
         instruction: &op::GetPrivateById,
         values: &mut op::GetPrivateByIdValues,
     ) -> SlowPathControl {
-        property_access::get_private_by_id(vm, pc, instruction, values)
+        let control = property_access::get_private_by_id(vm, pc, instruction, values);
+        feedback::record_cache_value_after(vm, control, instruction.cache, || values.dst)
     }
 
     fn put_private_by_id(
@@ -810,15 +811,6 @@ impl RuntimeFunctions for Runtime {
         values: &mut op::InitObjectLiteralPropertyValues,
     ) -> SlowPathControl {
         property_access::init_object_literal_property(vm, pc, instruction, values)
-    }
-
-    fn cache_object_shape(
-        vm: &Vm,
-        pc: u32,
-        instruction: &op::CacheObjectShape,
-        values: &mut op::CacheObjectShapeValues,
-    ) -> SlowPathControl {
-        property_access::cache_object_shape(vm, pc, instruction, values)
     }
 
     fn new_object(vm: &Vm, pc: u32, instruction: &op::NewObject, values: &mut op::NewObjectValues) -> SlowPathControl {
@@ -956,15 +948,6 @@ impl RuntimeFunctions for Runtime {
         bindings::create_variable_environment_slow_path(vm, pc, instruction, values)
     }
 
-    fn create_variable(
-        vm: &Vm,
-        pc: u32,
-        instruction: &op::CreateVariable,
-        values: &mut op::CreateVariableValues,
-    ) -> SlowPathControl {
-        bindings::create_variable_slow_path(vm, pc, instruction, values)
-    }
-
     fn create_private_environment(
         vm: &Vm,
         pc: u32,
@@ -1011,15 +994,6 @@ impl RuntimeFunctions for Runtime {
         values: &mut op::DynamicInitializeLexicalBindingValues,
     ) -> SlowPathControl {
         bindings::dynamic_initialize_lexical_binding(vm, pc, instruction, values)
-    }
-
-    fn dynamic_initialize_variable_binding(
-        vm: &Vm,
-        pc: u32,
-        instruction: &op::DynamicInitializeVariableBinding,
-        values: &mut op::DynamicInitializeVariableBindingValues,
-    ) -> SlowPathControl {
-        bindings::dynamic_initialize_variable_binding(vm, pc, instruction, values)
     }
 
     fn dynamic_set_lexical_binding(
@@ -1075,33 +1049,6 @@ impl RuntimeFunctions for Runtime {
     ) -> SlowPathControl {
         let control = bindings::get_binding(vm, pc, instruction, values);
         feedback::record_value_after(vm, control, instruction.value_feedback, || values.dst)
-    }
-
-    fn get_initialized_binding(
-        vm: &Vm,
-        pc: u32,
-        instruction: &op::GetInitializedBinding,
-        values: &mut op::GetInitializedBindingValues,
-    ) -> SlowPathControl {
-        bindings::get_initialized_binding(vm, pc, instruction, values)
-    }
-
-    fn initialize_lexical_binding(
-        vm: &Vm,
-        pc: u32,
-        instruction: &op::InitializeLexicalBinding,
-        values: &mut op::InitializeLexicalBindingValues,
-    ) -> SlowPathControl {
-        bindings::initialize_lexical_binding(vm, pc, instruction, values)
-    }
-
-    fn initialize_variable_binding(
-        vm: &Vm,
-        pc: u32,
-        instruction: &op::InitializeVariableBinding,
-        values: &mut op::InitializeVariableBindingValues,
-    ) -> SlowPathControl {
-        bindings::initialize_variable_binding(vm, pc, instruction, values)
     }
 
     fn get_global(vm: &Vm, pc: u32, instruction: &op::GetGlobal, values: &mut op::GetGlobalValues) -> SlowPathControl {
@@ -1198,15 +1145,6 @@ impl RuntimeFunctions for Runtime {
         bindings::set_lexical_binding(vm, pc, instruction, values)
     }
 
-    fn set_variable_binding(
-        vm: &Vm,
-        pc: u32,
-        instruction: &op::SetVariableBinding,
-        values: &mut op::SetVariableBindingValues,
-    ) -> SlowPathControl {
-        bindings::set_variable_binding(vm, pc, instruction, values)
-    }
-
     fn get_resolved_binding(
         vm: &Vm,
         pc: u32,
@@ -1232,15 +1170,6 @@ impl RuntimeFunctions for Runtime {
         values: &mut op::DeleteVariableValues,
     ) -> SlowPathControl {
         bindings::delete_variable(vm, pc, instruction, values)
-    }
-
-    fn typeof_binding(
-        vm: &Vm,
-        pc: u32,
-        instruction: &op::TypeofBinding,
-        values: &mut op::TypeofBindingValues,
-    ) -> SlowPathControl {
-        bindings::typeof_binding(vm, pc, instruction, values)
     }
 
     // Calls, functions and classes: calls.rs.
@@ -1676,10 +1605,10 @@ impl RuntimeFunctions for Runtime {
     fn throw_if_tdz(
         vm: &Vm,
         pc: u32,
-        _instruction: &op::ThrowIfTDZ,
+        instruction: &op::ThrowIfTDZ,
         values: &mut op::ThrowIfTDZValues,
     ) -> SlowPathControl {
-        control::throw_if_tdz(vm, pc, values)
+        control::throw_if_tdz(vm, pc, instruction, values)
     }
 
     fn throw_if_not_object(

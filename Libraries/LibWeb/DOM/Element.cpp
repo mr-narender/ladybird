@@ -568,7 +568,9 @@ Optional<URL::Origin> Element::extract_an_origin() const
 }
 
 // https://html.spec.whatwg.org/multipage/links.html#following-hyperlinks-2
-void Element::follow_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML::UserNavigationInvolvement user_involvement)
+// NB: With InNewTopLevelTraversable::Yes, the hyperlink is followed as if it had target="_blank" and rel="noopener", so
+//     that it opens as a popup that script opens does.
+void Element::follow_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML::UserNavigationInvolvement user_involvement, InNewTopLevelTraversable in_new_top_level_traversable)
 {
     // 1. If subject cannot navigate, then return.
     if (cannot_navigate())
@@ -580,6 +582,8 @@ void Element::follow_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML:
     // 3. If subject is an a or area element, then set targetAttributeValue to the result of getting an element's target given subject.
     if (is_html_anchor_element() || is_html_area_element() || is_svg_a_element() || is_mathml_anchor_element())
         target_attribute_value = get_an_elements_target();
+    if (in_new_top_level_traversable == InNewTopLevelTraversable::Yes)
+        target_attribute_value = "_blank"_utf16;
 
     // 4. Let urlRecord be the result of encoding-parsing a URL given subject's href attribute value, relative to subject's node document.
     auto href = get_attribute_ns({}, HTML::AttributeNames::href);
@@ -593,8 +597,14 @@ void Element::follow_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML:
     if (!url_record.has_value())
         return;
 
+    // INTEROP: Other browsers do not open a javascript: URL in a new top-level traversable for a link.
+    if (in_new_top_level_traversable == InNewTopLevelTraversable::Yes && url_record->scheme() == "javascript"sv)
+        return;
+
     // 6. Let noopener be the result of getting an element's noopener with subject, urlRecord, and targetAttributeValue.
-    auto noopener = get_an_elements_noopener(*url_record, target_attribute_value);
+    auto noopener = in_new_top_level_traversable == InNewTopLevelTraversable::Yes
+        ? HTML::TokenizedFeature::NoOpener::Yes
+        : get_an_elements_noopener(*url_record, target_attribute_value);
 
     // 7. Let targetNavigable be the first return value of applying the rules for choosing a navigable given
     //    targetAttributeValue, subject's node navigable, and noopener.
@@ -1000,6 +1010,10 @@ void Element::run_attribute_change_steps(Utf16FlyString const& local_name, Optio
             RustFFI::rust_editing_did_change_checking_state(this);
     }
 
+    // NB: Whether the focused area is mutable is part of the input method state, which asks the UI for a keyboard.
+    if (value_changed == AttributeValueChanged::Yes && local_name == HTML::AttributeNames::readonly && document().focused_area().ptr() == this)
+        document().page().client().page_did_change_input_method_context();
+
     if (value_changed == AttributeValueChanged::Yes) {
         // An SVG element's parsed attributes are layout input, published under its style node. Published here,
         // after the change steps, rather than from SVGElement's: each SVG element runs its base class's steps before it
@@ -1014,6 +1028,12 @@ void Element::run_attribute_change_steps(Utf16FlyString const& local_name, Optio
                         SVG::AttributeNames::maskContentUnits,
                         SVG::AttributeNames::patternUnits,
                         SVG::AttributeNames::patternContentUnits,
+                        SVG::AttributeNames::markerWidth,
+                        SVG::AttributeNames::markerHeight,
+                        SVG::AttributeNames::markerUnits,
+                        SVG::AttributeNames::refX,
+                        SVG::AttributeNames::refY,
+                        SVG::AttributeNames::orient,
                         SVG::AttributeNames::x1,
                         SVG::AttributeNames::y1,
                         SVG::AttributeNames::x2,
@@ -1320,7 +1340,7 @@ void Element::record_engine_container_query_effects(Layout::BegunRead const& rea
                 root->set_is_style_query_container();
             break;
         case CSS::StyleEngineFFI::FfiContainerEffectKind::ScrollStateContainerUsage:
-            (void)document.scroll_state_query_containers().snapshot_for_query(*container);
+            RustFFI::rust_css_scroll_state_container_queried(container.ptr());
             break;
         case CSS::StyleEngineFFI::FfiContainerEffectKind::NeedsEvaluationAfterLayout:
             if (!document.layout_is_up_to_date())
@@ -2415,8 +2435,8 @@ void Element::set_style_node_id(CSS::StyleNodeID style_node_id)
     // What the element and its pseudo-elements have scrolled to is held against its identity for the rows a build
     // stamps for them, so it arrives with the identity, as the element connects or its identity changes.
     if (style_node_id != 0) {
-        if (!scroll_offset({}).is_zero())
-            Layout::publish_element_scroll_offset(*this);
+        if (rare_data())
+            RustFFI::rust_dom_element_publish_scroll_offset(this);
         for_each_synthetic_pseudo_element([](CSS::PseudoElement, SyntheticPseudoElement const& pseudo_element) {
             if (!pseudo_element.scroll_offset().is_zero())
                 pseudo_element.publish_scroll_offset();
@@ -2843,9 +2863,7 @@ bool Element::rust_scroll_step(Node* node, RustFFI::ScrollStep step, RustFFI::Sc
             WebIDL::resolve_promise(*promise, *scroll_promise);
         return true;
     }
-    case RustFFI::ScrollStep::IsUnscrolledAndDoesNotSnap: {
-        if (!element.scroll_offset({}).is_zero())
-            return false;
+    case RustFFI::ScrollStep::DoesNotSnap: {
         document.update_style();
         auto const* misc_interaction_values = element.style_group<CSS::ComputedValues::MiscInteractionValues>();
         return !misc_interaction_values || misc_interaction_values->scroll_snap_strictness_value() == CSS::ScrollSnapStrictness::None;
@@ -4295,35 +4313,20 @@ CSSPixelPoint Element::scroll_offset(Optional<CSS::PseudoElement> pseudo_element
             return pseudo_element->scroll_offset();
         return {};
     }
-    auto const* rare_data = element_rare_data();
-    return rare_data ? rare_data->scroll_offset : CSSPixelPoint {};
+    CSSPixelPoint offset;
+    RustFFI::rust_dom_element_scroll_offset(this, &offset);
+    return offset;
 }
 
-u8 Element::last_relative_scroll_direction() const
+bool Element::store_scroll_offset(Badge<HTML::LocalNavigable>, Optional<CSS::PseudoElement> pseudo_element_type, CSSPixelPoint offset)
 {
-    auto const* rare_data = element_rare_data();
-    return rare_data ? rare_data->last_relative_scroll_direction : 0;
-}
-
-void Element::set_last_relative_scroll_direction(u8 direction)
-{
-    if (direction == last_relative_scroll_direction())
-        return;
-    ensure_element_rare_data().last_relative_scroll_direction = direction;
-}
-
-void Element::store_scroll_offset(Badge<HTML::LocalNavigable>, Optional<CSS::PseudoElement> pseudo_element_type, CSSPixelPoint offset)
-{
-    if (pseudo_element_type.has_value()) {
-        if (auto pseudo_element = get_synthetic_pseudo_element(*pseudo_element_type); pseudo_element.has_value())
-            pseudo_element->set_scroll_offset(offset);
-        return;
-    }
-    if (!offset.is_zero())
-        ensure_element_rare_data().scroll_offset = offset;
-    else if (auto* rare_data = element_rare_data())
-        rare_data->scroll_offset = {};
-    Layout::publish_element_scroll_offset(*this);
+    if (!pseudo_element_type.has_value())
+        return RustFFI::rust_dom_element_store_scroll_offset(this, offset);
+    if (scroll_offset(pseudo_element_type) == offset)
+        return false;
+    if (auto pseudo_element = get_synthetic_pseudo_element(*pseudo_element_type); pseudo_element.has_value())
+        pseudo_element->set_scroll_offset(offset);
+    return true;
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#translation-mode

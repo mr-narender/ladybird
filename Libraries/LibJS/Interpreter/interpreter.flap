@@ -242,6 +242,26 @@ inline fn load_keyed_property_lookup_cache(
     property_cache
 }
 
+# The first entry of the property lookup cache of a private access, if it is for `object` and the private environment
+# of the running function.
+inline fn load_private_element_cache(
+    cache: PropertyLookupCacheIndex,
+    object: Object,
+    else miss: Label
+) -> PropertyLookupCache {
+    guard let property_cache = load_keyed_property_lookup_cache(cache, miss) else miss;
+    let shape = object.shape;
+    guard property_cache.shape == shape else miss;
+    guard property_cache.shape_dictionary_generation == shape.dictionary_generation else miss;
+    let function = exec_ctx.function;
+    assert(function != 0);
+    guard function.class_bits has ECMASCRIPT_FUNCTION_FLAG_HAS_RARE_DATA else miss;
+    let ecmascript_function: ECMAScriptFunctionObject = alias(function);
+    let environment: Environment = alias(ecmascript_function.private_environment);
+    guard property_cache.key is box_cell(environment) else miss;
+    property_cache
+}
+
 inline fn array_index(value: Value, else failure: Label) -> u32 {
     guard let Value<i32>(signed_index) = value else failure;
     let index = u32(signed_index);
@@ -327,7 +347,7 @@ inline fn walk_cached_environment_chain(
     declarative_environment
 }
 
-inline fn initialize_binding(
+inline fn store_binding(
     source_operand: in Operand,
     cache: EnvironmentCoordinate,
     initial_environment: Environment
@@ -337,9 +357,10 @@ inline fn initialize_binding(
     dispatch_next;
 }
 
-inline fn set_binding(
+# Only mutable bindings are cached for assignment. They can still be in the TDZ.
+inline fn dynamic_set_binding(
     source_operand: in Operand,
-    cache: EnvironmentCoordinate,
+    cache: EnvironmentCoordinateCacheIndex,
     initial_environment: Environment,
     slow: SlowPath
 ) {
@@ -347,30 +368,12 @@ inline fn set_binding(
         call_slow_path(slow);
     };
 
-    let [environment, binding_index] = walk_environment_chain(initial_environment, cache);
+    guard let [hops, binding_index] = load_cached_environment_coordinate(cache) else failure;
+    guard let environment = walk_cached_environment_chain(initial_environment, hops) else failure;
     let binding_values = environment.binding_values;
     guard binding_values[binding_index] is not Value<Empty> else failure;
-    guard i32(load_binding_flag(environment, binding_index)) has BINDING_FLAG_MUTABLE else failure;
     binding_values[binding_index] = load(source_operand);
     dispatch_next;
-}
-
-inline fn load_binding_flag(
-    environment: DeclarativeEnvironment,
-    binding_index: u32
-) -> u8 {
-    let binding_shape = environment.shape;
-    if binding_shape == 0 {
-        environment.rare_data.binding_flags[binding_index]
-    } else {
-        let shape_size: u64 = alias(binding_shape.binding_flags_size);
-        if shape_size <= alias(binding_index) {
-            let local_index: u64 = alias(binding_index) - shape_size;
-            environment.rare_data.binding_flags[local_index]
-        } else {
-            binding_shape.binding_flags[binding_index]
-        }
-    }
 }
 
 inline fn caged_primitive_storage_address(
@@ -2309,7 +2312,6 @@ handler SetLexicalEnvironment(
 handler GetBinding(
     value_feedback: ValueFeedbackIndex,
     dst: out Operand,
-    identifier: IdentifierTableIndex,
     cache: EnvironmentCoordinate
 ) {
     let [environment, binding_index] =
@@ -2343,10 +2345,9 @@ handler DynamicGetBinding(
     dispatch_next;
 }
 
-handler GetInitializedBinding(
+inline fn get_initialized_binding(
     value_feedback: ValueFeedbackIndex,
     dst: out Operand,
-    identifier: IdentifierTableIndex,
     cache: EnvironmentCoordinate
 ) {
     let [environment, binding_index] =
@@ -2356,6 +2357,12 @@ handler GetInitializedBinding(
     store(dst, value);
     dispatch_next;
 }
+
+handler GetInitializedBinding(
+    value_feedback: ValueFeedbackIndex,
+    dst: out Operand,
+    cache: EnvironmentCoordinate
+) = get_initialized_binding(value_feedback, dst, cache);
 
 handler DynamicGetInitializedBinding(
     value_feedback: ValueFeedbackIndex,
@@ -2379,16 +2386,9 @@ handler DynamicGetInitializedBinding(
 }
 
 handler InitializeLexicalBinding(
-    identifier: IdentifierTableIndex,
-    src: in Operand,
-    cache: EnvironmentCoordinate
-) = initialize_binding(src, cache, exec_ctx.lexical_environment);
-
-handler InitializeVariableBinding(
-    identifier: IdentifierTableIndex,
-    src: in Operand,
-    cache: EnvironmentCoordinate
-) = initialize_binding(src, cache, exec_ctx.variable_environment);
+    cache: EnvironmentCoordinate,
+    src: in Operand
+) = store_binding(src, cache, exec_ctx.lexical_environment);
 
 handler DynamicInitializeLexicalBinding(
     identifier: IdentifierTableIndex,
@@ -2408,56 +2408,38 @@ handler DynamicInitializeLexicalBinding(
     dispatch_next;
 }
 
-handler DynamicInitializeVariableBinding(
-    identifier: IdentifierTableIndex,
-    src: in Operand,
-    cache: EnvironmentCoordinateCacheIndex
+# Static assignments always name a mutable slot. Only SetLexicalBinding can find it uninitialized.
+handler SetLexicalBinding(
+    cache: EnvironmentCoordinate,
+    src: in Operand
 ) {
-    let slow = || @cold {
-        call_slow_path(dynamic_initialize_variable_binding);
+    let failure = || @cold {
+        call_slow_path(set_lexical_binding);
     };
 
-    guard let [hops, binding_index] = load_cached_environment_coordinate(cache) else slow;
-    guard let environment = walk_cached_environment_chain(
-        exec_ctx.variable_environment,
-        hops
-    ) else slow;
-    environment.binding_values[binding_index] = load(src);
+    let [environment, binding_index] = walk_environment_chain(exec_ctx.lexical_environment, cache);
+    let binding_values = environment.binding_values;
+    guard binding_values[binding_index] is not Value<Empty> else failure;
+    binding_values[binding_index] = load(src);
     dispatch_next;
 }
 
-handler SetLexicalBinding(
-    identifier: IdentifierTableIndex,
-    src: in Operand,
-    cache: EnvironmentCoordinate
-) = set_binding(src, cache, exec_ctx.lexical_environment, set_lexical_binding);
+# Keep assignments distinct from initialization so the JIT can recognize writes to mapped parameters.
+handler SetInitializedBinding(
+    cache: EnvironmentCoordinate,
+    src: in Operand
+) = store_binding(src, cache, exec_ctx.lexical_environment);
 
 handler SetVariableBinding(
-    identifier: IdentifierTableIndex,
-    src: in Operand,
-    cache: EnvironmentCoordinate
-) = set_binding(src, cache, exec_ctx.variable_environment, set_variable_binding);
+    cache: EnvironmentCoordinate,
+    src: in Operand
+) = store_binding(src, cache, exec_ctx.variable_environment);
 
 handler DynamicSetLexicalBinding(
     identifier: IdentifierTableIndex,
     src: in Operand,
     cache: EnvironmentCoordinateCacheIndex
-) {
-    let failure = || @cold {
-        call_slow_path(dynamic_set_lexical_binding);
-    };
-
-    guard let [hops, binding_index] = load_cached_environment_coordinate(cache) else failure;
-    guard let environment = walk_cached_environment_chain(
-        exec_ctx.lexical_environment,
-        hops
-    ) else failure;
-    let binding_values = environment.binding_values;
-    guard binding_values[binding_index] is not Value<Empty> else failure;
-    guard i32(load_binding_flag(environment, binding_index)) has BINDING_FLAG_MUTABLE else failure;
-    binding_values[binding_index] = load(src);
-    dispatch_next;
-}
+) = dynamic_set_binding(src, cache, exec_ctx.lexical_environment, dynamic_set_lexical_binding);
 
 # Declaration instantiation enables each Annex B assignment for this execution of the program.
 handler SetVariableBindingOfBlockFunction(
@@ -2470,22 +2452,7 @@ handler DynamicSetVariableBinding(
     identifier: IdentifierTableIndex,
     src: in Operand,
     cache: EnvironmentCoordinateCacheIndex
-) {
-    let failure = || @cold {
-        call_slow_path(dynamic_set_variable_binding);
-    };
-
-    guard let [hops, binding_index] = load_cached_environment_coordinate(cache) else failure;
-    guard let environment = walk_cached_environment_chain(
-        exec_ctx.variable_environment,
-        hops
-    ) else failure;
-    let binding_values = environment.binding_values;
-    guard binding_values[binding_index] is not Value<Empty> else failure;
-    guard i32(load_binding_flag(environment, binding_index)) has BINDING_FLAG_MUTABLE else failure;
-    binding_values[binding_index] = load(src);
-    dispatch_next;
-}
+) = dynamic_set_binding(src, cache, exec_ctx.variable_environment, dynamic_set_variable_binding);
 
 handler ResolveBinding(
     dst: out Operand,
@@ -2507,12 +2474,6 @@ handler SetResolvedBinding(
     identifier: IdentifierTableIndex,
     src: Operand
 ) @cold = call_slow_path(set_resolved_binding);
-
-handler TypeofBinding(
-    dst: out Operand,
-    identifier: IdentifierTableIndex,
-    cache: EnvironmentCoordinate
-) @cold = call_slow_path(typeof_binding);
 
 handler DynamicTypeofBinding(
     dst: out Operand,
@@ -2550,13 +2511,6 @@ handler ArrayAppend(
     src: Operand,
     is_spread: bool
 ) @cold = call_slow_path(array_append);
-
-handler CreateVariable(
-    identifier: IdentifierTableIndex,
-    mode: EnvironmentMode,
-    is_immutable: bool,
-    is_strict: bool
-) @cold = call_slow_path(create_variable);
 
 handler EnterObjectEnvironment(
     dst: out Operand,
@@ -3511,8 +3465,12 @@ handler GetById(
 
     let load_polymorphic_value = |holder: Object, entry: PropertyLookupCache| {
         let polymorphic_value = holder.named_properties[entry.property_offset];
-        # The runtime's quick cache probe also bails out on accessors.
-        guard polymorphic_value is not Value<Accessor> else slow;
+        guard polymorphic_value is not Value<Accessor> else @cold {
+            let object: Object = unbox_object(load(base));
+            # A getter on a global object may need a different receiver (see accessor_this_value()).
+            guard object.flags lacks OBJECT_FLAG_IS_GLOBAL_OBJECT else slow;
+            goto invoke_accessor(polymorphic_value, object, entry);
+        };
         record_cache_value_feedback(cache, polymorphic_value);
         store(dst, polymorphic_value);
         dispatch_next;
@@ -3947,8 +3905,7 @@ handler GetIterator(
     dst_iterator_next: out Operand,
     dst_iterator_done: out Operand,
     iterable: Operand,
-    hint: IteratorHint,
-    fast_array_mode_allowed: bool,
+    mode: GetIteratorMode,
     cache: PropertyLookupCacheIndex
 ) @cold = call_slow_path(get_iterator);
 
@@ -4041,7 +3998,6 @@ handler SetGlobal(
         let binding_index = global_cache.environment_binding_index;
         let binding_values = environment.binding_values;
         guard binding_values[binding_index] is not Value<Empty> else slow;
-        guard i32(load_binding_flag(environment, binding_index)) has BINDING_FLAG_MUTABLE else slow;
         binding_values[binding_index] = load(src);
         dispatch_next;
     };
@@ -4657,11 +4613,6 @@ handler NewObjectWithNoPrototype(
     dst: out Operand
 ) @cold = call_slow_path(new_object_with_no_prototype);
 
-handler CacheObjectShape(
-    object: Operand,
-    cache: ObjectShapeCacheIndex
-) @cold = call_slow_path(cache_object_shape);
-
 handler InitObjectLiteralProperty(
     object: Operand,
     property: PropertyKeyTableIndex,
@@ -4770,23 +4721,20 @@ handler CreateRestParams(
 
 handler CreateArguments(
     dst: out Optional<Operand>,
-    kind: ArgumentsKind,
-    is_immutable: bool,
-    creates_parameter_bindings: bool
+    kind: ArgumentsKind
 ) @cold = call_slow_path(create_arguments);
 
 handler CreateLexicalEnvironment(
     dst: out Operand,
     parent: Operand,
-    capacity: u32,
-    shape_cache: EnvironmentShapeCacheIndex,
-    is_catch_environment: bool
+    layout: u32
 ) @cold = call_slow_path(create_lexical_environment);
 
 handler CreatePrivateEnvironment() @cold = call_slow_path(create_private_environment);
 
 handler CreateVariableEnvironment(
-    capacity: u32
+    dst: out Operand,
+    layout: u32
 ) @cold = call_slow_path(create_variable_environment);
 
 handler DeleteById(
@@ -4880,12 +4828,41 @@ handler ResolveThisBinding() {
 
 handler GetPrivateById(
     dst: out Operand,
-    base: Operand,
-    property: IdentifierTableIndex
-) @cold = call_slow_path(get_private_by_id);
+    base: in Operand,
+    property: IdentifierTableIndex,
+    cache: ProfiledPropertyLookupCacheIndex
+) {
+    let slow = || @cold {
+        call_slow_path(get_private_by_id);
+    };
+
+    guard let Value<Object>(object) = load(base) else slow;
+    guard let property_cache = load_private_element_cache(cache, object) else slow;
+    let value = object.named_properties[property_cache.property_offset];
+    record_cache_value_feedback(cache, value);
+    store(dst, value);
+    dispatch_next;
+}
 
 handler PutPrivateById(
-    base: Operand,
+    base: in Operand,
     property: IdentifierTableIndex,
-    src: Operand
-) @cold = call_slow_path(put_private_by_id);
+    src: in Operand,
+    cache: PropertyLookupCacheIndex
+) {
+    let slow = || @cold {
+        call_slow_path(put_private_by_id);
+    };
+
+    guard let Value<Object>(object) = load(base) else slow;
+    guard let property_cache = load_private_element_cache(cache, object) else slow;
+    object.named_properties[property_cache.property_offset] = load(src);
+    dispatch_next;
+}
+
+# An initialized immutable binding keeps its value for the lifetime of this environment.
+handler GetImmutableBinding(
+    value_feedback: ValueFeedbackIndex,
+    dst: out Operand,
+    cache: EnvironmentCoordinate
+) = get_initialized_binding(value_feedback, dst, cache);
