@@ -367,12 +367,10 @@ void SkiaPainter::draw_composited_context(RustFFI::CompositedContextDraw const& 
 // outside the replay.
 void SkiaPainter::draw_surface(RustFFI::SurfaceDraw const& draw)
 {
-    auto image = static_cast<Gfx::PaintingSurface*>(draw.surface)->sk_image_snapshot<sk_sp<SkImage>>();
-    if (!image)
-        return;
+    auto const& source = *static_cast<Gfx::PaintingSurface const*>(draw.surface);
     SkPaint paint;
     paint.setBlendMode(SkBlendMode::kSrcOver);
-    Gfx::draw_tile_image_rect(surface().canvas(), *image, to_skia_rect(draw.source_rect), to_skia_rect(draw.target_rect), draw.filtered, paint);
+    source.draw_into(surface().canvas(), draw.source_rect, draw.target_rect, draw.filtered, paint);
 }
 
 void SkiaPainter::play_command(DrawCanvas const& command)
@@ -1124,7 +1122,6 @@ static SkPaint gradient_paint_style_to_skia_paint(
     DisplayListGradientPaintStyle const& paint_style,
     ReadonlySpan<Color> color_stop_colors,
     ReadonlySpan<float> color_stop_positions,
-    Gfx::FloatRect const& bounding_rect,
     MakeShader make_shader)
 {
     SkPaint paint;
@@ -1134,9 +1131,8 @@ static SkPaint gradient_paint_style_to_skia_paint(
     auto colors = to_skia_gradient_colors(color_stop_colors);
 
     SkMatrix matrix;
-    matrix.setTranslate(bounding_rect.x(), bounding_rect.y());
     if (paint_style.gradient_transform.has_value())
-        matrix = matrix * to_skia_matrix(paint_style.gradient_transform.value());
+        matrix = to_skia_matrix(paint_style.gradient_transform.value());
 
     auto tile_mode = to_skia_tile_mode(paint_style.spread_method);
 
@@ -1148,14 +1144,13 @@ static SkPaint gradient_paint_style_to_skia_paint(
     return paint;
 }
 
-SkPaint SkiaPainter::paint_style_to_skia_paint(DisplayListPaintStyle const& paint_style, Gfx::FloatRect const& bounding_rect, sk_sp<SkImage> pattern_tile_raster)
+SkPaint SkiaPainter::paint_style_to_skia_paint(DisplayListPaintStyle const& paint_style, sk_sp<SkImage> pattern_tile_raster)
 {
     auto make_gradient_paint = [&](auto make_shader) {
         return gradient_paint_style_to_skia_paint(
             paint_style.gradient,
             gradient_colors(paint_style.gradient.color_stops),
             gradient_positions(paint_style.gradient.color_stops),
-            bounding_rect,
             make_shader);
     };
 
@@ -1229,7 +1224,7 @@ void SkiaPainter::fill_path(FillPath const& command, sk_sp<SkImage> pattern_tile
 
     SkPaint paint;
     if (command.paint_kind == PathPaintKind::PaintStyle) {
-        paint = paint_style_to_skia_paint(command.paint_style, command.path_bounding_rect, move(pattern_tile_raster));
+        paint = paint_style_to_skia_paint(command.paint_style, move(pattern_tile_raster));
         paint.setAlphaf(command.opacity);
     } else {
         paint.setColor(to_skia_color(command.color));
@@ -1243,7 +1238,7 @@ void SkiaPainter::stroke_path(StrokePath const& command, sk_sp<SkImage> pattern_
     auto path = path_from_data(command.path_data);
     SkPaint paint;
     if (command.paint_kind == PathPaintKind::PaintStyle) {
-        paint = paint_style_to_skia_paint(command.paint_style, command.path_bounding_rect, move(pattern_tile_raster));
+        paint = paint_style_to_skia_paint(command.paint_style, move(pattern_tile_raster));
         paint.setAlphaf(command.opacity);
     } else {
         paint.setColor(to_skia_color(command.color));

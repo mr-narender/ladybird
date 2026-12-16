@@ -285,7 +285,6 @@ static DownloadState state_of_download(WebView::FileDownloader::Download const& 
     state.error = download.error;
     state.can_resume = download.can_resume;
     state.can_retry = download.can_retry;
-    state.connection_count = download.connection_count;
     state.bytes_per_second = download.bytes_per_second;
     state.is_waiting_to_retry = download.is_waiting_to_retry;
     state.created_time = download.created_time;
@@ -343,7 +342,7 @@ void ConnectionFromUI::remove_inactive_download(u64 id)
 
 void ConnectionFromUI::prune_inactive_downloads(WebView::IsPrivate is_private)
 {
-    (void)Application::the().file_downloader().prune_inactive_downloads(is_private);
+    Application::the().file_downloader().prune_inactive_downloads(is_private);
 }
 
 void ConnectionFromUI::pause_active_downloads()

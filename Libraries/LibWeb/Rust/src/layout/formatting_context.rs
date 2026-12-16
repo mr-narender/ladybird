@@ -338,30 +338,23 @@ pub(crate) enum BaselineSet {
     Last,
 }
 
-/// Lays out absolutely positioned boxes whose containing blocks are placed, each in the frame of its containing
-/// block's writing mode, and returns where each was placed.
-pub(crate) fn lay_out_pending_abspos_children(
+/// Lay out a pending absolutely positioned box in the frame of its containing block.
+pub(crate) fn lay_out_pending_abspos_child(
     run: &FormattingContextRun,
-    batch: Vec<abspos_inputs::PendingAbsposChild>,
-) -> Vec<fragment_tree::PlacedAbsposBox> {
-    let engine = abspos_engine::AbsposEngine::for_run(run);
-    let mut placed = Vec::with_capacity(batch.len());
-    for entry in batch {
-        let child_box = entry.child_box;
-        let containing_block = entry.containing_block();
-        let containing_block_frame = frame_established_by(&run.pass, containing_block);
-        let border_box_block_end = if containing_block_frame == run.pass.frame {
-            engine.layout_pending_child(run, entry)
-        } else {
-            let framed_run = run.in_frame_of(containing_block_frame);
-            abspos_engine::AbsposEngine::for_run(&framed_run).layout_pending_child(&framed_run, entry)
-        };
-        placed.push(fragment_tree::PlacedAbsposBox {
-            box_: child_box,
-            border_box_block_end,
-        });
+    entry: abspos_inputs::PendingAbsposChild,
+) -> fragment_tree::PlacedAbsposBox {
+    let frame = frame_established_by(&run.pass, entry.containing_block());
+    let framed_run;
+    let run = if frame == run.pass.frame {
+        run
+    } else {
+        framed_run = run.in_frame_of(frame);
+        &framed_run
+    };
+    fragment_tree::PlacedAbsposBox {
+        box_: entry.child_box,
+        border_box_block_end: abspos_engine::AbsposEngine::for_run(run).layout_pending_child(run, entry),
     }
-    placed
 }
 
 /// What placing a child takes from its layout and from its parent: what the child's fragment shows of the box's own
@@ -635,7 +628,7 @@ fn place_child_slow(
         if batch.is_empty() {
             break;
         }
-        abspos_boxes_placed_with_it.extend(lay_out_pending_abspos_children(run, batch));
+        abspos_boxes_placed_with_it.extend(batch.into_iter().map(|entry| lay_out_pending_abspos_child(run, entry)));
     }
     if has_url_clip_path {
         let metrics = &geometry.cells;
@@ -1863,18 +1856,22 @@ impl<'pass> FormattingContextAlgorithms<'pass> {
         &mut self,
         run: &FormattingContextRun<'pass>,
         root_cells_in_own_frame: used_values::RootInputCells,
-        subgrid_parent: Option<&grid_formatting_context::SubgridParent<'pass>>,
+        subgrid_parent: Option<&'pass grid_formatting_context::SubgridParent<'pass>>,
         fc_type: FormattingContextType,
         previous_line_data: Option<std::sync::Arc<inline_content::InlineContent>>,
         inline_layout_of_child_table_box: Option<std::sync::Arc<table_formatting_context::TableInlineLayout>>,
     ) -> &mut dyn FormattingContextAlgorithm<'pass> {
         match fc_type {
-            FormattingContextType::Block => self.block.insert(block_formatting_context::BlockFormattingContext::new(
-                run,
-                root_cells_in_own_frame,
-                previous_line_data,
-                inline_layout_of_child_table_box,
-            )),
+            FormattingContextType::Block => {
+                let block = self.block.insert(block_formatting_context::BlockFormattingContext::new(
+                    run,
+                    root_cells_in_own_frame,
+                    previous_line_data,
+                    inline_layout_of_child_table_box,
+                ));
+                block.fieldset_subgrid_parent = subgrid_parent;
+                block
+            }
             FormattingContextType::Flex => self.flex.insert(flex_formatting_context::FlexFormattingContext::new(
                 run,
                 root_cells_in_own_frame,
@@ -3175,7 +3172,7 @@ fn lay_out_abspos_contained_by_run_root(
     let mut ready = std::collections::VecDeque::from(batch);
     while let Some(entry) = ready.pop_front() {
         let handed_by = entry.child_box;
-        lay_out_pending_abspos_children(body_run, vec![entry]);
+        lay_out_pending_abspos_child(body_run, entry);
         let mut handed = fragments.take_abspos_contained_by_root(&body_run.pass);
         debug_assert!(handed.iter().all(|handed| {
             body_run.pass.is_before(handed_by, handed.child_box)
@@ -3689,8 +3686,11 @@ pub(crate) fn layout_inside_child_with_input_cells(
         percentage_block_insets_of_containing_block_have_definite_basis,
     );
     let subgrid_parent = parent_grid
-        .filter(|_| plan.fc_type == FormattingContextType::Grid)
-        .and_then(|grid| grid.subgrid_parent_of(child));
+        .filter(|_| {
+            plan.fc_type == FormattingContextType::Grid || facts.is_fieldset_box() && facts.display().is_grid_inside()
+        })
+        .and_then(|grid| grid.subgrid_parent_of(child))
+        .or_else(|| parent_block?.subgrid_parent_for_fieldset_content(child));
     let side = RunSideInputs {
         subgrid_parent: subgrid_parent.as_ref(),
         table_inline_layout,

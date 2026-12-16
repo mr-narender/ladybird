@@ -30,6 +30,7 @@
 #include <LibGC/Weak.h>
 #include <LibGC/WeakHashMap.h>
 #include <LibGC/WeakHashSet.h>
+#include <LibGfx/Bitmap.h>
 #include <LibGfx/Point.h>
 #include <LibHTTP/Cache/CacheMode.h>
 #include <LibURL/Origin.h>
@@ -76,6 +77,7 @@
 #include <LibWebCommon/Fullscreen/FullscreenRequestType.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
+#include <LibWebCommon/HTML/FaviconChangeCause.h>
 #include <LibWebCommon/HTML/FocusTrigger.h>
 #include <LibWebCommon/HTML/RegistrableDomainSuffix.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
@@ -1011,6 +1013,9 @@ public:
         m_needs_media_query_list_evaluation = true;
         m_needs_media_rule_evaluation = true;
     }
+    bool has_matching_dark_color_scheme_query() const;
+    void note_matching_dark_color_scheme_query();
+    void invalidate_dark_color_scheme_query_cache();
     void add_media_query_list(GC::Ref<CSS::MediaQueryList>);
 
     GC::Ref<CSS::VisualViewport> visual_viewport();
@@ -1114,11 +1119,11 @@ public:
     // root set; the layout node arena keeps the escape bit next to those roots.
     void record_partial_relayout_escape(PartialRelayoutEscapeReason);
 
+    GC::Ptr<Node> active_favicon() const { return m_active_favicon; }
     bool has_active_favicon() const { return !!m_active_favicon; }
-    void check_favicon_after_loading_link_resource();
-    void set_fallback_svg_favicon(HTML::DecodedImageData&, URL::URL icon_url, CSS::PreferredColorScheme);
+    void update_favicon(HTML::FaviconChangeCause);
+    void set_fallback_svg_favicon(HTML::DecodedImageData&, NonnullRefPtr<Gfx::Bitmap const>, URL::URL icon_url, CSS::PreferredColorScheme);
     void clear_fallback_svg_favicon() { m_fallback_svg_favicon.clear(); }
-    void update_svg_favicon_for_color_scheme();
 
     // https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
     bool is_initial_about_blank() const { return has_loading_flag(RustFFI::DocumentLoadingFlag::IsInitialAboutBlank); }
@@ -1928,6 +1933,7 @@ private:
     GC::Ptr<Node> m_active_favicon;
     struct FallbackSVGFavicon {
         GC::Ref<HTML::DecodedImageData> image;
+        NonnullRefPtr<Gfx::Bitmap const> bitmap;
         URL::URL url;
         CSS::PreferredColorScheme color_scheme;
     };
@@ -2096,6 +2102,9 @@ private:
 
     // Viewport axes whose readers have been marked since the last style update.
     StyleEnvironmentChange m_invalidated_viewport_axes {};
+    bool m_script_matched_dark_color_scheme { false };
+    mutable u64 m_dark_color_scheme_query_generation { 0 };
+    mutable Optional<bool> m_style_sheets_match_dark_color_scheme;
     Vector<GC::Weak<CSS::MediaQueryList>> m_media_query_lists;
 
     bool m_has_completed_style_update { false };
@@ -2133,9 +2142,7 @@ private:
     // It's responsibility of object that requires DocumentObserver to keep it alive.
     GC::WeakHashSet<DocumentObserver> m_document_observers;
 
-    // Every SVG use element connected to this document's node tree, maintained by SVGUseElement on insertion and
-    // removal. This lets SVG elements notify interested use elements about mutations without traversing the entire
-    // document. Not visited: registered elements are connected and thus kept alive by the tree.
+    // Not visited: registered elements are connected and thus kept alive by the tree.
     SVG::SVGUseElement::DocumentUseElementList m_svg_use_elements;
     HashMap<Utf16FlyString, GC::WeakHashSet<Element>> m_svg_marker_referrers;
 
