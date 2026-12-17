@@ -67,8 +67,11 @@ Extension::Extension(FFI::FfiExtension* extension)
     m_version = string_of(info.version);
     m_content_security_policy = string_of(info.content_security_policy);
     m_has_browser_action = info.has_browser_action;
+    m_has_sidebar_action = info.has_sidebar_action;
     if (info.action_icon_url_path.length != 0)
         m_action_icon_url_path = string_of(info.action_icon_url_path);
+    if (info.sidebar_icon_url_path.length != 0)
+        m_sidebar_icon_url_path = string_of(info.sidebar_icon_url_path);
     if (info.options_url_path.length != 0)
         m_options_url_path = string_of(info.options_url_path);
     m_is_new_to_profile = info.is_new_to_profile;
@@ -93,6 +96,7 @@ void Extension::permissions_did_change(Badge<ExtensionRegistry>)
 void Extension::read_permission_state()
 {
     auto info = FFI::web_extensions_extension_info(m_extension);
+    m_has_side_panel_permission = info.has_side_panel_permission;
     m_uses_web_requests = info.uses_web_requests;
     m_uses_web_navigation = info.uses_web_navigation;
     FFI::web_extensions_extension_api_bootstrap(m_extension, bytes_of(BROWSER_NAME ""sv), bytes_of(BROWSER_VERSION ""sv), &m_api_bootstrap_json, [](void* context, FFI::FfiBytes json) {
@@ -368,6 +372,73 @@ Optional<String> Extension::uninstall_url() const
     return result;
 }
 
+Optional<ExtensionActionState> Extension::toolbar_state(Optional<u64> tab_id, bool sidebar) const
+{
+    if (!sidebar)
+        return action_state(tab_id);
+    if (!has_sidebar())
+        return {};
+    if (auto panel = sidebar_state(tab_id); panel.has_value())
+        return move(panel->action);
+    ExtensionActionState disabled;
+    disabled.title = name();
+    disabled.enabled = false;
+    return disabled;
+}
+
+bool Extension::has_side_panel(Optional<u64> tab_id) const
+{
+    return m_extension && FFI::web_extensions_extension_has_side_panel(m_extension, tab_id.has_value(), tab_id.value_or(0));
+}
+
+void Extension::register_side_panel(u64 window_id, u64 tab_id)
+{
+    m_side_panel_windows.set(window_id);
+    m_side_panel_tabs.set(tab_id);
+}
+
+void Extension::update_side_panel_registration(FFI::FfiPlacementEvent const& event)
+{
+    using Kind = FFI::FfiPlacementEventKind;
+    if (event.kind == Kind::WindowRemoved)
+        m_side_panel_windows.remove(event.window_id);
+    else if (event.kind == Kind::TabRemoved)
+        m_side_panel_tabs.remove(event.tab_id);
+    else if (has_side_panel_permission() && event.kind == Kind::WindowCreated)
+        m_side_panel_windows.set(event.window_id);
+    else if (has_side_panel_permission() && event.kind == Kind::TabCreated)
+        m_side_panel_tabs.set(event.tab_id);
+}
+
+bool Extension::has_side_panel_registration(u64 window_id, Optional<u64> tab_id) const
+{
+    return tab_id.has_value() ? m_side_panel_tabs.contains(*tab_id) : m_side_panel_windows.contains(window_id);
+}
+
+bool Extension::opens_sidebar_on_click() const
+{
+    return m_extension && FFI::web_extensions_extension_opens_sidebar_on_click(m_extension);
+}
+
+Optional<ExtensionSidebarState> Extension::sidebar_state(Optional<u64> tab_id) const
+{
+    Optional<ExtensionSidebarState> result;
+    if (m_extension) {
+        FFI::web_extensions_extension_sidebar_state(m_extension, tab_id.has_value(), tab_id.value_or(0), &result, [](void* context, FFI::FfiBytes title, FFI::FfiBytes path, u64 serial, u32 width, u32 height, FFI::FfiBytes pixels) {
+            ExtensionSidebarState state;
+            state.path = string_of(path);
+            state.action.title = string_of(title);
+            state.action.icon_serial = serial;
+            state.action.icon_width = width;
+            state.action.icon_height = height;
+            if (serial)
+                state.action.icon_rgba = MUST(ByteBuffer::copy(pixels.data, pixels.length));
+            *static_cast<Optional<ExtensionSidebarState>*>(context) = move(state);
+        });
+    }
+    return result;
+}
+
 Optional<ExtensionActionState> Extension::action_state(Optional<u64> tab_id) const
 {
     if (!m_extension)
@@ -385,6 +456,7 @@ Optional<ExtensionActionState> Extension::action_state(Optional<u64> tab_id) con
         state.badge_background_color = color_of(ffi_state->badge_background_color, ffi_state->badge_background_color_is_set);
         state.badge_text_color = color_of(ffi_state->badge_text_color, ffi_state->badge_text_color_is_set);
         state.enabled = ffi_state->enabled;
+        state.opens_sidebar = ffi_state->opens_sidebar;
         if (ffi_state->popup_url_path.length > 0)
             state.popup_url_path = string_of(ffi_state->popup_url_path);
         state.popup_is_set = ffi_state->popup_is_set;
@@ -395,6 +467,10 @@ Optional<ExtensionActionState> Extension::action_state(Optional<u64> tab_id) con
             state.icon_rgba = MUST(ByteBuffer::copy(ffi_state->icon_rgba.data, ffi_state->icon_rgba.length));
         *static_cast<Optional<ExtensionActionState>*>(context) = move(state);
     });
+    if (result.has_value() && result->opens_sidebar) {
+        result->opens_sidebar = Application::the().can_toggle_extension_sidebar(*this, tab_id);
+        result->enabled = result->enabled || result->opens_sidebar;
+    }
     return result;
 }
 
@@ -684,6 +760,11 @@ bool Extension::has_cookie_access() const
     return m_extension && FFI::web_extensions_extension_has_cookie_access(m_extension);
 }
 
+u64 Extension::manifest_version() const
+{
+    return m_extension ? FFI::web_extensions_extension_manifest_version(m_extension) : 0;
+}
+
 bool Extension::has_api_permission(StringView name) const
 {
     return m_extension && FFI::web_extensions_extension_has_api_permission(m_extension, bytes_of(name));
@@ -938,6 +1019,8 @@ void Extension::for_each_web_request_recipient(StringView event_name, ExtensionW
         .request_headers = request_headers.data(),
         .request_header_count = request_headers.size(),
         .status_code = request.status_code.value_or(0),
+        .status_line = bytes_of(request.status_line),
+        .ip = bytes_of(request.ip),
         .response_headers = response_headers.data(),
         .response_header_count = response_headers.size(),
         .from_cache = request.from_cache,

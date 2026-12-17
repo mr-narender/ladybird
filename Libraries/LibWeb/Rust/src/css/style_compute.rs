@@ -5437,14 +5437,17 @@ pub(crate) fn transition_entries(
             continue;
         };
         properties.clear();
-        append_transition_longhands(&mut properties, transition_property, &mut || (writing_mode, direction));
         if transition_property == prop::ALL
             && let Some(mask) = for_all()
         {
-            properties.retain(|&property| {
-                let index = usize::from(property - crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID);
-                mask[index / 64] & (1 << (index % 64)) != 0
-            });
+            crate::css::computed_values::append_masked_transition_longhands(
+                &mut properties,
+                writing_mode,
+                direction,
+                mask,
+            );
+        } else {
+            append_transition_longhands(&mut properties, transition_property, &mut || (writing_mode, direction));
         }
         // A `transition: all` entry names every longhand, and each takes the same attributes.
         let delay = time_value_to_milliseconds(delay_values[index % delay_values.len()].data());
@@ -6680,7 +6683,6 @@ pub struct FfiHostAnimationSample {
     pub base_custom_property_store: *const c_void,
     /// The store of the element the sampled one inherits from.
     pub inheritance_custom_property_store: *const c_void,
-    pub element_declares_own_custom_properties: bool,
     /// The identities of the element's custom-property environment and the one it inherits, under
     /// which values substituted against the element hold.
     pub custom_property_environments: [u64; 2],
@@ -6925,7 +6927,6 @@ impl FfiHostAnimationSample {
                 substitution: self.custom_property_store,
                 base: self.base_custom_property_store,
                 inheritance: self.inheritance_custom_property_store,
-                element_declares_custom_properties: self.element_declares_own_custom_properties,
             },
             custom_property_environments: self.custom_property_environments,
             custom_property_registration_generation: self.custom_property_registration_generation,
@@ -7477,6 +7478,20 @@ fn begin_animation_sample(
             .clone_into(old_implicit_will_change_entries);
     }
     if composed.is_empty() {
+        return finished(Evaluated);
+    }
+
+    // A single transition between computed values can often be sampled without resolving
+    // declarations or preparing keyframes. Leave clearing any former inheritance dependency
+    // to the full sample.
+    if let [effect] = composed.as_slice()
+        && description(effect).is_some()
+        && !engine.keyframes_read_parent_reset_values(node)
+        && let Some((property, value)) = effect.simple_transition_value()
+    {
+        mutated_overlay.animation_preparation = None;
+        mutated_overlay.keyframe_conversions = None;
+        mutated_overlay.set_owned(property, value, false, true);
         return finished(Evaluated);
     }
 

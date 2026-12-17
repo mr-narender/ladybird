@@ -72,6 +72,7 @@
 #include <LibWeb/SVG/SVGPatternElement.h>
 #include <LibWeb/SVG/SVGUseElement.h>
 #include <LibWeb/TrustedTypes/TrustedHTML.h>
+#include <LibWeb/ValueParserRustFFI.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWebCommon/CSS/PreferredColorScheme.h>
 #include <LibWebCommon/Fullscreen/FullscreenRequestType.h>
@@ -749,8 +750,7 @@ public:
     // held one can skip the removal-time bookkeeping that only such an element makes necessary.
     // NB: The flag is in the document's core, where libweb_rust reads it.
     bool has_element_with_auto_directionality() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_HAS_ELEMENT_WITH_AUTO_DIRECTIONALITY; }
-    bool has_form_or_fieldset_element() const { return m_has_form_or_fieldset_element; }
-    void set_has_form_or_fieldset_element() { m_has_form_or_fieldset_element = true; }
+    bool has_form_or_fieldset_element() const { return m_document_core.extra_flags & RustFFI::DOCUMENT_EXTRA_HAS_FORM_OR_FIELDSET_ELEMENT; }
 
     SubtreeInsertionScope* subtree_insertion_scope() const { return m_subtree_insertion_scope; }
     void set_subtree_insertion_scope(Badge<SubtreeInsertionScope>, SubtreeInsertionScope* scope) { m_subtree_insertion_scope = scope; }
@@ -993,6 +993,7 @@ public:
     void update_the_visibility_state(HTML::VisibilityState);
 
     void run_the_resize_steps();
+    bool has_resize_steps_to_run();
     void run_the_scroll_steps(double frame_timestamp);
 
     u32 increment_video_frame_request_callback_identifier() { return ++m_video_frame_request_callback_identifier; }
@@ -1013,6 +1014,9 @@ public:
         m_needs_media_query_list_evaluation = true;
         m_needs_media_rule_evaluation = true;
     }
+    void set_needs_media_query_evaluation_for_viewport_change();
+    CSS::Parser::ValueParserFFI::FfiSteadyViewport& steady_viewport_for_media_query_lists() const { return m_steady_viewport_for_media_query_lists; }
+    CSS::Parser::ValueParserFFI::FfiSteadyViewport& steady_viewport_for_media_rules() const { return m_steady_viewport_for_media_rules; }
     bool has_matching_dark_color_scheme_query() const;
     void note_matching_dark_color_scheme_query();
     void invalidate_dark_color_scheme_query_cache();
@@ -1650,24 +1654,15 @@ public:
     };
     StepsToFireBeforeunloadResult steps_to_fire_beforeunload(bool unload_prompt_shown);
 
-    // https://drafts.csswg.org/css-view-transitions-1/#dom-document-startviewtransition
-    GC::Ptr<ViewTransition::ViewTransition> start_view_transition(GC::Ptr<WebIDL::CallbackType> update_callback, GC::Ref<WebIDL::Promise> ready_promise, GC::Ref<WebIDL::Promise> update_callback_done_promise, GC::Ref<WebIDL::Promise> finished_promise);
-    // https://drafts.csswg.org/css-view-transitions-1/#perform-pending-transition-operations
+    GC::Ptr<GC::ForeignCell> view_transitions() const { return m_view_transitions; }
+    void set_view_transitions(GC::Ref<GC::ForeignCell> view_transitions) { m_view_transitions = view_transitions; }
+    bool has_active_view_transition() const;
     void perform_pending_transition_operations();
-    // https://drafts.csswg.org/css-view-transitions-1/#flush-the-update-callback-queue
-    void flush_the_update_callback_queue();
-    // https://drafts.csswg.org/css-view-transitions-1/#view-transition-page-visibility-change-steps
-    void view_transition_page_visibility_change_steps();
-
-    GC::Ptr<ViewTransition::ViewTransition> active_view_transition() const { return m_active_view_transition; }
-    bool has_active_view_transition() const { return !!m_active_view_transition; }
-    void set_active_view_transition(GC::Ptr<ViewTransition::ViewTransition> view_transition) { m_active_view_transition = view_transition; }
-    static constexpr size_t active_view_transition_offset() { return offsetof(Document, m_active_view_transition); }
+    void update_view_transition_pseudo_element_styles();
     bool rendering_suppression_for_view_transitions() const { return m_rendering_suppression_for_view_transitions; }
     void set_rendering_suppression_for_view_transitions(bool);
     CSS::StyleSheetState* dynamic_view_transition_style_sheet() const;
-    void set_show_view_transition_tree(bool value) { m_show_view_transition_tree = value; }
-    Vector<GC::Ptr<ViewTransition::ViewTransition>>& update_callback_queue() { return m_update_callback_queue; }
+    void ensure_dynamic_view_transition_style_sheet();
 
     void reset_cursor_blink_cycle();
 
@@ -2007,7 +2002,6 @@ private:
     bool m_decoded_svg_holds_foreign_content { false };
 
     bool m_needs_mathml_and_svg_user_agent_style_sheets { false };
-    bool m_has_form_or_fieldset_element { false };
     SubtreeInsertionScope* m_subtree_insertion_scope { nullptr };
 
     bool m_parser_cannot_change_the_mode { false };
@@ -2092,6 +2086,7 @@ private:
 
         bool operator==(VisualViewportState const& other) const = default;
     };
+    VisualViewportState visual_viewport_state();
     Optional<VisualViewportState> m_last_visual_viewport_state;
 
     HashTable<ViewportClient*> m_viewport_clients;
@@ -2099,6 +2094,11 @@ private:
     // Used by evaluate_media_queries_and_report_changes().
     bool m_needs_media_query_list_evaluation { false };
     bool m_needs_media_rule_evaluation { false };
+
+    // The viewport sizes over which what was evaluated last answers the same. Evaluating in the environments lent to
+    // libweb_rust narrows them, and nothing is evaluated yet where they hold no size.
+    mutable CSS::Parser::ValueParserFFI::FfiSteadyViewport m_steady_viewport_for_media_query_lists {};
+    mutable CSS::Parser::ValueParserFFI::FfiSteadyViewport m_steady_viewport_for_media_rules {};
 
     // Viewport axes whose readers have been marked since the last style update.
     StyleEnvironmentChange m_invalidated_viewport_axes {};
@@ -2438,19 +2438,11 @@ private:
     HashTable<GC::Ref<Element>> m_render_blocking_elements;
     bool m_has_been_rendered { false };
 
-    // https://drafts.csswg.org/css-view-transitions-1/#document-active-view-transition
-    GC::Ptr<ViewTransition::ViewTransition> m_active_view_transition;
+    // The DocumentViewTransitions of Bindings/Rust/src/view_transition/document_view_transitions.rs.
+    GC::Ptr<GC::ForeignCell> m_view_transitions;
 
     // https://drafts.csswg.org/css-view-transitions-1/#document-rendering-suppression-for-view-transitions
     bool m_rendering_suppression_for_view_transitions { false };
-
-    // https://drafts.csswg.org/css-view-transitions-1/#document-dynamic-view-transition-style-sheet
-
-    // https://drafts.csswg.org/css-view-transitions-1/#document-show-view-transition-tree
-    bool m_show_view_transition_tree { false };
-
-    // https://drafts.csswg.org/css-view-transitions-1/#document-update-callback-queue
-    Vector<GC::Ptr<ViewTransition::ViewTransition>> m_update_callback_queue = {};
 
     // https://www.w3.org/TR/css-properties-values-api-1/#dom-window-registeredpropertyset-slot
     HashMap<Utf16FlyString, CSS::CustomPropertyRegistration> m_registered_property_set;

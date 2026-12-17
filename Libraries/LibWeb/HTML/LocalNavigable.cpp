@@ -344,7 +344,7 @@ bool LocalNavigable::is_script_closable()
         return false;
 
     // AD-HOC: Script of an extension's popup can close it, however far the popup navigated.
-    if (page().is_extension_popup())
+    if (page().is_extension_popup() || page().is_extension_sidebar())
         return true;
 
     return as<LocalTraversableNavigable>(this)->is_created_by_web_content()
@@ -3109,12 +3109,9 @@ void LocalNavigable::set_viewport_size(CSSPixelSize size, InvalidateDisplayList 
     }
 
     if (auto document = active_document()) {
-        // NB: A display list invalidated with the viewport is for a device pixel ratio that moved, as a zoom moves it.
-        if (invalidate_display_list == InvalidateDisplayList::PaintCommandsAndHitTestList)
-            document->record_style_environment_change(DOM::StyleEnvironmentChange::DevicePixelRatio | DOM::StyleEnvironmentChange::MediaFeatures);
         if (previous_viewport_size != size)
             document->invalidate_style_for_viewport_change(previous_viewport_size);
-        document->set_needs_media_query_evaluation();
+        document->set_needs_media_query_evaluation_for_viewport_change();
         document->set_needs_layout_update(DOM::SetNeedsLayoutReason::NavigableSetViewportSize);
     }
 
@@ -6361,7 +6358,7 @@ GC::Ref<WebIDL::Promise> LocalNavigable::perform_a_scroll_of_an_element(DOM::Ele
 
 bool LocalNavigable::perform_a_scroll_step_for_key_input(Layout::Node& scroll_container, CSSPixelPoint delta, Compositing::SnapSelectionStrategy::Type strategy_type)
 {
-    if (perform_a_snapped_relative_user_scroll(scroll_container, delta, strategy_type))
+    if (perform_a_snapped_scroll_for_key_input(scroll_container, delta, strategy_type))
         return true;
 
     auto document = active_document();
@@ -6376,9 +6373,9 @@ bool LocalNavigable::perform_a_scroll_step_for_key_input(Layout::Node& scroll_co
     if (!current_scroll_offset.has_value())
         return false;
 
-    // A key continues the pending destination of a smooth user scroll, including a snap on the other axis, so a burst
+    // A key continues the pending destination of a keyboard scroll, including a snap on the other axis, so a burst
     // of presses travels the sum of their distances however far the animation has progressed.
-    auto step_start = in_flight_user_scroll_destination(*stable_node_id, Compositing::ScrollAnimationKind::SmoothScroll).value_or(*current_scroll_offset);
+    auto step_start = in_flight_user_scroll_destination(*stable_node_id, Compositing::ScrollAnimationKind::Keyboard).value_or(*current_scroll_offset);
     auto destination = Painting::clamp_scroll_offset(scroll_container, step_start + delta);
     if (destination == step_start)
         return true;
@@ -6388,7 +6385,7 @@ bool LocalNavigable::perform_a_scroll_step_for_key_input(Layout::Node& scroll_co
     if (scroll_container.is_viewport()) {
         // NB: The viewport's scroll is expressed relative to the visual viewport's page position, which can be offset
         //     from the layout viewport's scroll offset while pinch-zoomed.
-        scroll_viewport_by_delta(destination - step_start, Bindings::ScrollBehavior::Smooth, Painting::ScrollKind::Relative);
+        scroll_viewport_by_delta(destination - step_start, Bindings::ScrollBehavior::Smooth, Painting::ScrollKind::Relative, Compositing::ScrollAnimationKind::Keyboard);
         return true;
     }
     TemporaryExecutionContext temporary_execution_context { document->relevant_settings_object() };
@@ -6397,12 +6394,13 @@ bool LocalNavigable::perform_a_scroll_step_for_key_input(Layout::Node& scroll_co
                                                              .behavior = Bindings::ScrollBehavior::Smooth,
                                                              .trigger = ScrollTrigger::UserInput,
                                                              .relative_displacement = delta,
+                                                             .animation_kind = Compositing::ScrollAnimationKind::Keyboard,
                                                              .scroll_kind = Painting::ScrollKind::Relative,
                                                          });
     return true;
 }
 
-bool LocalNavigable::perform_a_snapped_relative_user_scroll(Layout::Node& scroll_container, CSSPixelPoint delta, Compositing::SnapSelectionStrategy::Type strategy_type, Painting::ScrollKind scroll_kind)
+bool LocalNavigable::perform_a_snapped_scroll_for_key_input(Layout::Node& scroll_container, CSSPixelPoint delta, Compositing::SnapSelectionStrategy::Type strategy_type, Painting::ScrollKind scroll_kind)
 {
     auto document = active_document();
     if (!document)
@@ -6469,6 +6467,7 @@ bool LocalNavigable::perform_a_snapped_relative_user_scroll(Layout::Node& scroll
                                                              .position = snap_destination.position,
                                                              .behavior = Bindings::ScrollBehavior::Smooth,
                                                              .trigger = ScrollTrigger::UserInput,
+                                                             .animation_kind = Compositing::ScrollAnimationKind::Keyboard,
                                                              .scroll_kind = scroll_kind,
                                                          });
     return true;
@@ -6501,7 +6500,7 @@ bool LocalNavigable::continued_scroll_step_moves(Layout::Node& scrolling_box, CS
             // A key travels from the offset its gesture's input deltas have reached while a snap scroll is in flight,
             // so a box scrolling to a snap position at its extent goes on taking keys until their input reaches it.
             auto* gesture = user_scroll_gesture_for(*stable_node_id);
-            if (animation_kind == Compositing::ScrollAnimationKind::SmoothScroll && gesture && gesture->unsnapped_scroll_destination.has_value())
+            if (animation_kind == Compositing::ScrollAnimationKind::Keyboard && gesture && gesture->unsnapped_scroll_destination.has_value())
                 step_start = *gesture->unsnapped_scroll_destination;
         }
     }

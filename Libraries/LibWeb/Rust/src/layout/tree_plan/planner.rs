@@ -16,7 +16,8 @@ use super::child_list::ChildPosition;
 use super::content_items::{ContentCounters, ContentPlan, PendingContent, PendingKind, QuoteStep, RetainedQuotes};
 use super::counter_walk::{CounterFrame, CounterPlan, CounterWalk, PlacedOwner, ResolvedCounters};
 use super::{
-    OneByOneRowSource, PlanNode, PlanTree, RowCommittedOneByOne, box_fact, box_facts_of_display, box_facts_of_style,
+    OneByOneRowSource, PlanNode, PlanTree, PlannedBox, RowCommittedOneByOne, box_fact, box_facts_of_display,
+    box_facts_of_style,
 };
 use crate::css::style::RetainedState;
 use crate::css::style::bridge::{ElementBoxKind, element_adjustment_fact, element_construction_fact};
@@ -640,53 +641,11 @@ impl SubtreePlan {
     }
 }
 
-/// Fetches what the walk reads of the elements of a child list some children ahead of planning them, a stage of
-/// [`crate::css::style::LayoutInputsPrefetch`] at a time, each closer to the child the walk plans than the one it reads.
-/// OPTIMIZATION: The walk reads each element through a chain of loads that miss the cache where the style pass left
-///               the element's style long ago; asking for the loads of the children ahead overlaps their misses.
-struct ChildReadAhead {
-    /// The child each stage fetches next, the stages in the order of [`Self::STAGES`].
-    cursors: [Option<StyleNodeID>; 3],
-}
-
-impl ChildReadAhead {
-    const STAGES: [(crate::css::style::LayoutInputsPrefetch, usize); 3] = [
-        (crate::css::style::LayoutInputsPrefetch::Rows, 8),
-        (crate::css::style::LayoutInputsPrefetch::Record, 4),
-        (crate::css::style::LayoutInputsPrefetch::Groups, 2),
-    ];
-
-    fn new(engine: &RetainedState, first_child: Option<StyleNodeID>) -> Self {
-        let mut read_ahead = Self {
-            cursors: [first_child; 3],
-        };
-        for (stage, &(kind, distance)) in Self::STAGES.iter().enumerate() {
-            for _ in 0..distance {
-                read_ahead.fetch(engine, stage, kind);
-            }
-        }
-        read_ahead
-    }
-
-    /// Fetches the stages of the children one child further ahead.
-    fn advance(&mut self, engine: &RetainedState) {
-        for (stage, &(kind, _)) in Self::STAGES.iter().enumerate() {
-            self.fetch(engine, stage, kind);
-        }
-    }
-
-    fn fetch(&mut self, engine: &RetainedState, stage: usize, kind: crate::css::style::LayoutInputsPrefetch) {
-        let Some(child) = self.cursors[stage] else {
-            return;
-        };
-        engine.prefetch_element_layout_inputs(child, kind);
-        self.cursors[stage] = engine.next_sibling_in_dom_order(child);
-    }
-}
-
 /// What planning the descendants of an element's box reads of the element, besides its box.
 #[derive(Clone, Copy)]
 struct DescendantFacts {
+    /// See `bridge::element_adjustment_fact`.
+    type_facts: u32,
     /// See `bridge::element_construction_fact`.
     construction_facts: u32,
     content_visibility: u8,
@@ -905,6 +864,7 @@ enum PrecedingBox {
 }
 
 pub(crate) struct Planner<'a> {
+    summaries: StyleSummaries,
     engine: &'a RetainedState,
     arena: &'a LayoutNodeArena,
     shared: &'a JobShared<'a>,
@@ -1001,7 +961,7 @@ fn child_list_child_may_change_counters(engine: &RetainedState, arena: &LayoutNo
     {
         return false;
     }
-    let prepared = prepare_element(engine, arena, child, false, false);
+    let prepared = prepare_element(engine, arena, child, false, false, None);
     let has = |fact: u32| prepared.type_facts & fact != 0;
     // NB: See plan_element(): a top layer member is skipped at its place, and an SVG element outside an `<svg>` gets no
     //     box.
@@ -1053,6 +1013,7 @@ impl<'a> Planner<'a> {
             arena,
             shared,
             tree: PlanTree::new(shared.claims.clone()),
+            summaries: StyleSummaries::default(),
             events: Vec::new(),
             stale_subtrees: Vec::new(),
             answered_marks: Vec::new(),
@@ -1471,6 +1432,7 @@ impl<'a> Planner<'a> {
                     let inputs = engine.element_layout_inputs(identity);
                     let summary = inputs.record.map(|record| record.summary());
                     let descendant_facts = DescendantFacts {
+                        type_facts: inputs.adjustment_facts,
                         construction_facts: inputs.construction_facts,
                         content_visibility: summary.map_or(0, |summary| summary.content_visibility),
                         publishes_no_pseudo_element_records: engine.publishes_no_pseudo_element_records(identity),
@@ -1824,13 +1786,7 @@ impl<'a> Planner<'a> {
         {
             self.plan_prepared_dom_children(&long_list);
         } else {
-            let mut child = first_child;
-            let mut read_ahead = ChildReadAhead::new(engine, child);
-            while let Some(current) = child {
-                read_ahead.advance(engine);
-                self.plan_node(current);
-                child = next_child(current);
-            }
+            self.plan_siblings(std::iter::successors(first_child, |&child| next_child(child)));
         }
         // NB: The jobs of the list run once the walk is past it, as its boxes are then final.
         self.seal_jobs_from(first_job);
@@ -1853,14 +1809,39 @@ impl<'a> Planner<'a> {
                 capacity: capacity.clamp(budget.splits.minimum_roots_per_job, ForkBudget::MAXIMUM_ROOTS_PER_JOB),
             });
         }
-        // OPTIMIZATION: The children are siblings in DOM order: the walk reads ahead along them as along a child list.
-        let mut read_ahead = ChildReadAhead::new(self.engine, children.first().copied());
-        for &child in children {
-            read_ahead.advance(self.engine);
-            self.plan_node(child);
-        }
+        self.plan_siblings(children.iter().copied());
         self.seal_jobs_from(first_job);
         self.batch = enclosing_batch;
+    }
+
+    /// Read the child list once. On long lists overlap the cache misses of reading the
+    /// rows, records and groups by prefetching each stage closer to the child we plan.
+    /// On short lists there is little distance to prefetch across.
+    fn plan_siblings(&mut self, mut children: impl Iterator<Item = StyleNodeID>) {
+        use crate::css::style::LayoutInputsPrefetch::{Groups, Record, Rows};
+        const DISTANCE: usize = 8;
+        let mut ahead = [None; DISTANCE];
+        for entry in &mut ahead {
+            let Some(child) = children.next() else {
+                for child in ahead.into_iter().flatten() {
+                    self.plan_node(child);
+                }
+                return;
+            };
+            *entry = Some(child);
+        }
+
+        let mut first = 0;
+        while let Some(child) = ahead[first] {
+            ahead[first] = children.next();
+            for (stage, distance) in [(Rows, DISTANCE), (Record, 4), (Groups, 2)] {
+                if let Some(upcoming) = ahead[(first + distance) % DISTANCE] {
+                    self.engine.prefetch_element_layout_inputs(upcoming, stage);
+                }
+            }
+            self.plan_node(child);
+            first = (first + 1) % DISTANCE;
+        }
     }
 
     /// Plans the children of `parent`, a long child list of the box the walk is in, in runs whose boxes are placed
@@ -1912,6 +1893,7 @@ impl<'a> Planner<'a> {
                     element_boxes_above,
                     element: parent,
                     descendant_facts: DescendantFacts {
+                        type_facts: 0,
                         construction_facts: 0,
                         content_visibility: 0,
                         publishes_no_pseudo_element_records: true,
@@ -1984,7 +1966,7 @@ impl<'a> Planner<'a> {
         if child.text_index().is_some() {
             return false;
         }
-        let prepared = prepare_element(self.engine, self.arena, child, false, false);
+        let prepared = prepare_element(self.engine, self.arena, child, false, false, None);
         if prepared.type_facts
             & (element_adjustment_fact::RENDERED_IN_TOP_LAYER
                 | element_adjustment_fact::IS_SVG_CONTAINER
@@ -2025,9 +2007,11 @@ impl<'a> Planner<'a> {
         for window in children.chunks(splits.prepared_children_per_window) {
             let tasks: Vec<&[StyleNodeID]> = window.chunks(splits.prepared_children_per_task).collect();
             let prepared = run_tree_build_jobs(arena, engine, &self.shared.progress, tasks, |task| {
+                let mut summaries = StyleSummaries::default();
                 task.iter()
                     .map(|&child| {
-                        (child.text_index().is_none()).then(|| prepare_element(engine, arena, child, false, false))
+                        (child.text_index().is_none())
+                            .then(|| prepare_element(engine, arena, child, false, false, Some(&mut summaries)))
                     })
                     .collect::<Vec<_>>()
             });
@@ -2141,6 +2125,7 @@ impl<'a> Planner<'a> {
                 element,
                 self.layout_svg_resource_with_forced_root,
                 self.layout_svg_pattern,
+                None,
             );
             let Some(style) = prepared.style else {
                 return false;
@@ -2254,6 +2239,7 @@ impl<'a> Planner<'a> {
             element,
             self.layout_svg_resource_with_forced_root,
             self.layout_svg_pattern,
+            None,
         );
         assert_eq!(
             fresh.style.as_ref().and_then(fresh_box_shape),
@@ -2297,6 +2283,7 @@ impl<'a> Planner<'a> {
                 element,
                 self.layout_svg_resource_with_forced_root,
                 self.layout_svg_pattern,
+                Some(&mut self.summaries),
             )
         });
         let type_facts = prepared.type_facts;
@@ -2365,7 +2352,9 @@ impl<'a> Planner<'a> {
         } = prepared_style;
         // https://html.spec.whatwg.org/multipage/rendering.html#frames-and-framesets
         // A frameset's grid holds only the frame and frameset elements that are its children.
-        let frameset_refuses_element = self.tree.node(self.current_parent()).kind() == NodeKind::FrameSetBox
+        let parent = self.current_parent();
+        let parent_kind = self.tree.node(parent).kind();
+        let frameset_refuses_element = parent_kind == NodeKind::FrameSetBox
             && !matches!(box_kind, ElementBoxKind::Frame | ElementBoxKind::FrameSet);
         if display.is_none() || frameset_refuses_element {
             self.stale_subtrees.push((element, StaleSubtreeScope::Inclusive));
@@ -2403,11 +2392,9 @@ impl<'a> Planner<'a> {
         // A clipPath's content is shape elements, text and use elements. Any other child, a container such as g
         // included, gets no box and draws nothing into the clipping path. The clipPath that clips a clipPath has its
         // box there too.
-        if self.tree.node(self.current_parent()).kind() == NodeKind::SVGClipBox
+        if parent_kind == NodeKind::SVGClipBox
             && type_facts & element_adjustment_fact::IS_SVG_CLIP_PATH_ELEMENT == 0
-            && self.engine.element_construction_facts(element)
-                & element_construction_fact::IS_SVG_CLIP_PATH_CONTENT_ELEMENT
-                == 0
+            && construction_facts & element_construction_fact::IS_SVG_CLIP_PATH_CONTENT_ELEMENT == 0
         {
             self.stale_subtrees.push((element, StaleSubtreeScope::Inclusive));
             return;
@@ -2417,7 +2404,6 @@ impl<'a> Planner<'a> {
             self.stale_subtrees.push((element, StaleSubtreeScope::Inclusive));
             return;
         }
-        let parent = self.current_parent();
         // https://html.spec.whatwg.org/multipage/rendering.html#rendered-legend
         // If the element's box has a child box that matches the conditions in the list below, then the first such
         // child box is the 'fieldset' element's rendered legend:
@@ -2427,7 +2413,7 @@ impl<'a> Planner<'a> {
         if box_kind == ElementBoxKind::Legend
             && layout_kind == ElementLayoutKind::Normal
             && box_facts & (box_fact::FLOATING | box_fact::ABSOLUTELY_POSITIONED) == 0
-            && self.tree.node(parent).kind() == NodeKind::FieldSetBox
+            && parent_kind == NodeKind::FieldSetBox
             && !self.tree.node(parent).has_fact(box_fact::HAS_RENDERED_LEGEND)
         {
             *self.tree.facts_mut(parent) |= box_fact::HAS_RENDERED_LEGEND;
@@ -2493,6 +2479,7 @@ impl<'a> Planner<'a> {
         }
 
         let descendant_facts = DescendantFacts {
+            type_facts,
             construction_facts,
             content_visibility,
             publishes_no_pseudo_element_records,
@@ -2558,6 +2545,7 @@ impl<'a> Planner<'a> {
         counters: OwnerCounters,
     ) {
         let DescendantFacts {
+            type_facts,
             construction_facts,
             content_visibility,
             publishes_no_pseudo_element_records,
@@ -2578,7 +2566,7 @@ impl<'a> Planner<'a> {
         // content-visibility applies to elements for which layout containment can apply, which an inline box is not. An
         // inline fieldset is one, as it behaves as an inline-block, and so is any replaced box.
         let content_visibility_hidden = content_visibility == crate::css::css_enums::content_visibility::HIDDEN
-            && self.tree.style_of(node).is_none_or(|style| {
+            && planned.style().is_none_or(|style| {
                 crate::layout::node_facts::kind_is_replaced_box(kind)
                     || crate::css::computed_value_views::containment_applies_to_principal_box(
                         crate::layout::tree_builder::used_display_of_box(kind, flags, style.display()),
@@ -2590,7 +2578,7 @@ impl<'a> Planner<'a> {
         //     1. Children of a table-column.
         //     2. Children of a table-column-group which are not a table-column.
         let table_display = (facts & box_fact::TABLE_NON_ROOT != 0)
-            .then(|| self.tree.style_of(node).map(|style| style.display()))
+            .then(|| planned.style().map(|style| style.display()))
             .flatten();
         let is_table_column = table_display.is_some_and(|display| display.is_table_column());
         let is_table_column_group = table_display.is_some_and(|display| display.is_table_column_group());
@@ -2607,6 +2595,15 @@ impl<'a> Planner<'a> {
         // NB: Its children therefore generate no boxes.
         let can_have_children = kind_can_have_children(kind, flags)
             && MathLayoutKind::from_construction_facts(construction_facts) != MathLayoutKind::Mspace;
+        // FIXME: Clip fragmented inline boxes, table boxes and replaced boxes with a clipPath element too.
+        let may_reference_clip_path = can_have_children
+            && kind != NodeKind::InlineNode
+            && facts & (box_fact::TABLE_INSIDE | box_fact::TABLE_NON_ROOT) == 0
+            && type_facts & element_adjustment_fact::IS_SVG_ELEMENT == 0
+            && planned
+                .style()
+                .is_some_and(|style| crate::painting::style_queries::clip_path_is_url(style.mask()));
+
         let may_have_pseudo_elements =
             can_have_children && !children_are_discarded && !self.has_svg_root && !publishes_no_pseudo_element_records;
         let can_have_generated_children =
@@ -2667,16 +2664,6 @@ impl<'a> Planner<'a> {
                 .push((element, StaleSubtreeScope::DescendantsBoundedToRoot));
         }
 
-        // FIXME: Clip fragmented inline boxes, table boxes and replaced boxes with a clipPath element too.
-        let may_reference_clip_path = can_have_children
-            && kind != NodeKind::InlineNode
-            && facts & (box_fact::TABLE_INSIDE | box_fact::TABLE_NON_ROOT) == 0
-            && engine.element_adjustment_facts(element) & element_adjustment_fact::IS_SVG_ELEMENT == 0
-            && self
-                .tree
-                .style_of(node)
-                .is_some_and(|style| crate::painting::style_queries::clip_path_is_url(style.mask()));
-
         let lays_out_dom_children = !has_assigned_nodes && engine.first_dom_child(element).is_some();
         if (shadow_root.is_some() || lays_out_dom_children) && can_have_children && !children_are_discarded {
             self.tree.open_parent(node);
@@ -2699,7 +2686,7 @@ impl<'a> Planner<'a> {
                 if is_replaced_box_with_children {
                     self.tree.close_parent();
                 }
-            } else if engine.element_adjustment_facts(element) & element_adjustment_fact::IS_SVG_SWITCH_ELEMENT != 0 {
+            } else if type_facts & element_adjustment_fact::IS_SVG_SWITCH_ELEMENT != 0 {
                 self.plan_svg_switch_children(element);
             } else {
                 // NB: Only the box's ::after and the box of a clip path it references go after its children here, and
@@ -2745,7 +2732,7 @@ impl<'a> Planner<'a> {
             self.plan_svg_resources(element, node, *svg_attributes);
             self.in_unit_list = in_unit_list;
         } else if plans_svg_resources
-            && self.engine.element_adjustment_facts(element) & element_adjustment_fact::IS_SVG_CLIP_PATH_ELEMENT != 0
+            && type_facts & element_adjustment_fact::IS_SVG_CLIP_PATH_ELEMENT != 0
             && let Some(clip_path) = self
                 .arena
                 .element_by_svg_reference(element, svg_attributes.clip_path_reference_atom)
@@ -3843,15 +3830,20 @@ impl<'a> Planner<'a> {
     fn plan_text(&mut self, text: StyleNodeID) {
         let engine = self.engine;
         let parent = self.current_parent();
-        // NB: See plan_element_box_descendants(): a table-column-group keeps only its table-column children.
-        if self.tree.node(parent).kind() == NodeKind::FrameSetBox || self.in_column_group_list {
-            self.note_text_without_box(text);
-            self.note_stale_text(text);
-            return;
-        }
+        let parent_box = self.tree.node(parent);
         let text_is_ascii_whitespace = engine.text_is_ascii_whitespace(text);
-        if text_is_ascii_whitespace && !self.whitespace_text_needs_box(parent, text) {
-            self.note_text_without_box(text);
+        let collapses = text_is_ascii_whitespace && engine.text_collapses_white_space(text) == Some(true);
+        // NB: See plan_element_box_descendants(): a table-column-group keeps only its table-column children.
+        if parent_box.kind() == NodeKind::FrameSetBox
+            || self.in_column_group_list
+            || (text_is_ascii_whitespace && !self.whitespace_text_needs_box(parent_box, text, collapses))
+        {
+            // Even without a box, nonempty collapsing white space affects the next text.
+            if collapses && !engine.text_data_ends(text).0 {
+                self.preceding_content.push(PrecedingContent::Text {
+                    ends_in_collapsible_white_space: true,
+                });
+            }
             self.note_stale_text(text);
             return;
         }
@@ -3995,7 +3987,7 @@ impl<'a> Planner<'a> {
     fn layout_parent_holds_no_children(&self, element: StyleNodeID) -> bool {
         let mut ancestor = self.arena.flat_tree_parent(element);
         while let Some(current) = ancestor {
-            let prepared = prepare_element(self.engine, self.arena, current, false, false);
+            let prepared = prepare_element(self.engine, self.arena, current, false, false, None);
             let Some(style) = prepared.style else {
                 return false;
             };
@@ -4011,26 +4003,6 @@ impl<'a> Planner<'a> {
         false
     }
 
-    /// A text's contribution to what comes before later white space texts among its layout parent's boxes.
-    fn text_preceding_content(&self, text: StyleNodeID, has_box: bool) -> Option<PrecedingContent> {
-        let engine = self.engine;
-        let (is_empty, ends_in_white_space) = engine.text_data_ends(text);
-        let is_collapsing_whitespace =
-            engine.text_is_ascii_whitespace(text) && !is_empty && engine.text_collapses_white_space(text) == Some(true);
-        if is_collapsing_whitespace {
-            return Some(PrecedingContent::Text {
-                ends_in_collapsible_white_space: true,
-            });
-        }
-        if !has_box {
-            return None;
-        }
-        Some(PrecedingContent::Text {
-            ends_in_collapsible_white_space: ends_in_white_space
-                && engine.text_collapses_white_space(text) == Some(true),
-        })
-    }
-
     /// Notes that the text node `text` gets no box, which clears what it held. A text that holds no box and no layout
     /// tree update mark holds nothing to clear.
     fn note_stale_text(&mut self, text: StyleNodeID) {
@@ -4040,19 +4012,15 @@ impl<'a> Planner<'a> {
     }
 
     fn note_text_with_box(&mut self, text: StyleNodeID) {
-        if let Some(content) = self.text_preceding_content(text, true) {
-            self.preceding_content.push(content);
-        }
+        let (_, ends_in_white_space) = self.engine.text_data_ends(text);
+        self.preceding_content.push(PrecedingContent::Text {
+            ends_in_collapsible_white_space: ends_in_white_space
+                && self.engine.text_collapses_white_space(text) == Some(true),
+        });
     }
 
-    fn note_text_without_box(&mut self, text: StyleNodeID) {
-        if let Some(content) = self.text_preceding_content(text, false) {
-            self.preceding_content.push(content);
-        }
-    }
-
-    /// The nearest box before a text among the boxes of `layout_parent`.
-    fn preceding_box(&self, layout_parent: NodeSlotId) -> PrecedingBox {
+    /// The nearest box before a text among the boxes of `parent`.
+    fn preceding_box(&self, parent: PlannedBox<'_>) -> PrecedingBox {
         for content in self.preceding_content[self.preceding_content_start..].iter().rev() {
             match *content {
                 PrecedingContent::Text {
@@ -4065,7 +4033,7 @@ impl<'a> Planner<'a> {
                 PrecedingContent::Box(node) => {
                     let data = self.tree.node(node);
                     if crate::layout::tree_builder::node_kind_is_node_with_style(data.kind())
-                        && self.tree.is_out_of_flow_child_of(layout_parent, node)
+                        && data.is_out_of_flow_child_of(&parent)
                     {
                         continue;
                     }
@@ -4085,16 +4053,13 @@ impl<'a> Planner<'a> {
         PrecedingBox::Nothing
     }
 
-    /// Whether the text node `text`, which holds nothing but white space, gets a box among the children of
-    /// `layout_parent`.
-    fn whitespace_text_needs_box(&self, layout_parent: NodeSlotId, text: StyleNodeID) -> bool {
+    /// Whether the text node `text`, which holds nothing but white space, gets a box among the children of `parent`.
+    fn whitespace_text_needs_box(&self, parent: PlannedBox<'_>, text: StyleNodeID, collapses: bool) -> bool {
         let engine = self.engine;
-        let parent = self.tree.node(layout_parent);
         if parent.is_svg_content() {
             // SVG renders text only inside a text content element.
-            let mut ancestor = layout_parent;
+            let mut node = parent;
             loop {
-                let node = self.tree.node(ancestor);
                 match node.kind() {
                     NodeKind::SVGTextBox | NodeKind::SVGTextPathBox => return true,
                     NodeKind::SVGSVGBox => return false,
@@ -4103,7 +4068,7 @@ impl<'a> Planner<'a> {
                 if node.parent().is_invalid() {
                     break;
                 }
-                ancestor = node.parent();
+                node = self.tree.node(node.parent());
             }
             // Above the plan's root, the ancestors are rows of the tree.
             let mut row = self.arena.data(self.shared.root_row).parent.get();
@@ -4116,7 +4081,7 @@ impl<'a> Planner<'a> {
             }
             return false;
         }
-        if engine.text_collapses_white_space(text) != Some(true)
+        if !collapses
             || crate::layout::tree_builder::text_produces_line_box_fragment_when_empty(
                 engine,
                 text,
@@ -4125,7 +4090,7 @@ impl<'a> Planner<'a> {
         {
             return true;
         }
-        let preceding = self.preceding_box(layout_parent);
+        let preceding = self.preceding_box(parent);
         if parent.has_fact(box_fact::FLEX_OR_GRID_INSIDE | box_fact::MATH_INSIDE) {
             // Only white space that continues a run of text joins an item; a run of nothing but white space is none.
             return preceding
@@ -4173,6 +4138,14 @@ pub(crate) struct PreparedElement {
     type_facts: u32,
     /// What its published style says, or `None` where nothing published a style for the element.
     style: Option<PreparedStyle>,
+}
+
+/// Published records are immutable throughout the walk. Reuse their box facts
+/// across elements of a list, keeping the facts of each element and box separate.
+/// Each job has its own entries, indexed by slot and checked by full identity.
+#[derive(Default)]
+struct StyleSummaries {
+    entries: [Option<(u64, super::style_summary::StyleBoxSummary)>; 16],
 }
 
 #[derive(Clone, Copy)]
@@ -4257,6 +4230,7 @@ fn prepare_element(
     element: StyleNodeID,
     layout_svg_resource_with_forced_root: bool,
     layout_svg_pattern: bool,
+    summaries: Option<&mut StyleSummaries>,
 ) -> PreparedElement {
     let inputs = engine.element_layout_inputs(element);
     let type_facts = inputs.adjustment_facts;
@@ -4266,8 +4240,20 @@ fn prepare_element(
             style: None,
         };
     };
-    let summary = published.summary();
     let record = published.raw;
+    let summary = if let Some(summaries) = summaries {
+        let slot = &mut summaries.entries[record as usize % 16];
+        match *slot {
+            Some((key, summary)) if key == record => summary,
+            _ => {
+                let summary = published.summary();
+                *slot = Some((record, summary));
+                summary
+            }
+        }
+    } else {
+        published.summary()
+    };
     let box_kind = inputs.box_kind;
     let mut published_display = summary.display;
 

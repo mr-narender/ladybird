@@ -197,6 +197,7 @@ struct Hub::ExtensionAction {
     bool is_page_action;
     // Whether the extension has an options page, which the menu of the button opens.
     bool has_options_page;
+    bool is_sidebar;
 }
 
 // A group of what an extension may do, with its heading. See LibWebView/ExtensionRegistry.h.
@@ -217,6 +218,8 @@ struct Hub::ExtensionInstallPrompt {
     Optional<String> kept_intro;
     Vector<Hub::ExtensionPermissionGroup> kept_groups;
     String notice;
+    bool is_signed;
+    bool is_reapproval;
     bool replaces_folder_copy;
 }
 
@@ -395,6 +398,9 @@ endpoint HubClient
     pip_set_video_size(u64 view_id, Gfx::IntSize video_size) =|
     pip_close(u64 view_id) =|
     extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions) =|
+    extension_sidebar_open(u64 view_id, u64 window_key, String extension_id) =|
+    extension_sidebar_visibility(u64 view_id, bool visible) =|
+    extension_sidebar_close(u64 view_id) =|
     extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, Gfx::IntSize size) =|
     extension_popup_resize(u64 view_id, Gfx::IntSize size) =|
     extension_popup_close(u64 view_id) =|

@@ -1641,6 +1641,17 @@ static bool may_synthesize_input(WebContentPage const& page)
     return view.has_value() && view->is_running_webdriver_input_command_in(page);
 }
 
+void WebContentPage::note_extension_click(Web::HTML::CrossProcessId document_id, u64 token, MonotonicTime now)
+{
+    m_extension_clicks.set(document_id, ExtensionClick { token, now + AK::Duration::from_seconds(30) });
+}
+
+bool WebContentPage::has_extension_user_activation(Web::HTML::CrossProcessId document_id) const
+{
+    auto click = m_extension_clicks.get(document_id);
+    return (click.has_value() && MonotonicTime::now() < click->expires) || has_transient_user_activation();
+}
+
 bool WebContentPage::has_transient_user_activation() const
 {
     // NB: Automation lets a renderer synthesize the input that gives it activation.
@@ -1871,9 +1882,43 @@ void WebContentPage::did_request_file(ByteString path, i32 request_id)
         async_handle_file_return(0, file.release_value(), request_id);
 }
 
+namespace {
+
+// The document that sent a request of the API of an extension, with its navigable and its URL.
+struct ExtensionRequestSender {
+    CanonicalNavigable const& navigable;
+    CanonicalDocument const& document;
+    URL::URL const& url;
+};
+
+}
+
+// NB: A document sends requests before it is active too: the page runs its scripts, and the content scripts that run at
+//     document_start, as it creates it. The Hub takes a request of a document that the page hosts only if it is the
+//     active document of its navigable, or the document that the navigable commits next, and the predicate accepts
+//     it. Its URL is that of its history entry when it is active, and the URL it was created with before.
+static Optional<ExtensionRequestSender> extension_request_sender(WebContentPage const& page, Web::HTML::CrossProcessId document_id, Function<bool(CanonicalNavigable const&, CanonicalDocument const&)> const& predicate)
+{
+    Optional<ExtensionRequestSender> sender;
+    page.traversable().for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
+        if (page.hosts_active_document_of(navigable) && navigable.active_document().id() == document_id) {
+            if (predicate(navigable, navigable.active_document()))
+                sender = ExtensionRequestSender { navigable, navigable.active_document(), navigable.active_document_url() };
+            return IterationDecision::Break;
+        }
+        auto document = navigable.document_to_commit();
+        if (!document || document->id() != document_id)
+            return IterationDecision::Continue;
+        if (document->host() == &page && predicate(navigable, *document))
+            sender = ExtensionRequestSender { navigable, *document, document->creation_url() };
+        return IterationDecision::Break;
+    });
+    return sender;
+}
+
 // A process that hosts an extension's pages may load each of its files, and any other only the web-accessible files of
 // extensions. The response does not tell a file the process may not load from one that does not exist.
-void WebContentPage::did_request_extension_resource(URL::URL url, ByteString method, Optional<Web::HTML::CrossProcessId> client_document_id, Optional<URL::URL> document_url, Optional<URL::URL> url_that_redirected, ByteString web_request_type, i32 request_id)
+void WebContentPage::did_request_extension_resource(URL::URL url, ByteString method, Optional<Web::HTML::CrossProcessId> client_document_id, bool has_origin_of_url_unlike_client, Optional<URL::URL> document_url, Optional<URL::URL> url_that_redirected, ByteString web_request_type, i32 request_id)
 {
     auto extension = Application::extension_registry().extension_for_url(url);
     // FIXME: Let extensions run in private sessions once the user can allow them to.
@@ -1882,6 +1927,13 @@ void WebContentPage::did_request_extension_resource(URL::URL url, ByteString met
         return;
     }
     auto access = client().hosted_extension() == extension ? ExtensionResourceAccess::All : ExtensionResourceAccess::WebAccessibleOnly;
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Content_scripts#xhr_and_fetch
+    // NB: In Manifest V2, the content scripts of an extension load each of its files, with its origin, in a document in
+    //     which they run. The process can claim this for its own scripts too, so it can read the files of an extension
+    //     whose content scripts, which it has already, run in one of its documents.
+    if (access == ExtensionResourceAccess::WebAccessibleOnly && has_origin_of_url_unlike_client && client_document_id.has_value() && extension->manifest_version() == 2
+        && extension_request_sender(*this, *client_document_id, [&](CanonicalNavigable const& navigable, CanonicalDocument const& document) { return ExtensionContentScripts::run_in(*extension, *this, navigable, document); }).has_value())
+        access = ExtensionResourceAccess::All;
 
     // NB: The requester is the document that the process names, if this page hosts it or one was populated for this
     //     page to host, with the origin that the Hub knows it by. A request that names no such document comes from no
@@ -1928,40 +1980,6 @@ void WebContentPage::did_request_extension_resource(URL::URL url, ByteString met
             page->async_handle_extension_resource_return(request_id, move(resource->data), move(resource->response_headers));
         });
     });
-}
-
-namespace {
-
-// The document that sent a request of the API of an extension, with its navigable and its URL.
-struct ExtensionRequestSender {
-    CanonicalNavigable const& navigable;
-    CanonicalDocument const& document;
-    URL::URL const& url;
-};
-
-}
-
-// NB: A document sends requests before it is active too: the page runs its scripts, and the content scripts that run at
-//     document_start, as it creates it. The Hub takes a request of a document that the page hosts only if it is the
-//     active document of its navigable, or the document that the navigable commits next, and the predicate accepts
-//     it. Its URL is that of its history entry when it is active, and the URL it was created with before.
-static Optional<ExtensionRequestSender> extension_request_sender(WebContentPage const& page, Web::HTML::CrossProcessId document_id, Function<bool(CanonicalNavigable const&, CanonicalDocument const&)> const& predicate)
-{
-    Optional<ExtensionRequestSender> sender;
-    page.traversable().for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
-        if (page.hosts_active_document_of(navigable) && navigable.active_document().id() == document_id) {
-            if (predicate(navigable, navigable.active_document()))
-                sender = ExtensionRequestSender { navigable, navigable.active_document(), navigable.active_document_url() };
-            return IterationDecision::Break;
-        }
-        auto document = navigable.document_to_commit();
-        if (!document || document->id() != document_id)
-            return IterationDecision::Continue;
-        if (document->host() == &page && predicate(navigable, *document))
-            sender = ExtensionRequestSender { navigable, *document, document->creation_url() };
-        return IterationDecision::Break;
-    });
-    return sender;
 }
 
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/MessageSender
@@ -2094,6 +2112,38 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
 
     if (namespace_name == "webNavigation"sv && function_name.is_one_of("getFrame"sv, "getAllFrames"sv)) {
         ExtensionWebNavigation::handle_frames_request(*this, *extension, document_id, request_id, function_name, arguments_json);
+        return;
+    }
+
+    if (namespace_name.is_one_of("sidebarAction"sv, "sidePanel"sv)) {
+        auto run = [extension, document_id, request_id, namespace_name, function_name, arguments_json, activated = has_extension_user_activation(document_id)](WebContentPage& page, CanonicalNavigable const& source) {
+            auto view = source.top_level_traversable().view();
+            auto result = ExtensionActions::handle_sidebar_request(*extension, view.has_value() ? ExtensionTabs::window_id_of(*view) : Optional<u64> {}, activated, namespace_name, function_name, arguments_json);
+            if (result.is_error())
+                page.async_deliver_extension_api_response(document_id, {}, request_id, result.release_error(), {});
+            else
+                page.async_deliver_extension_api_response(document_id, {}, request_id, {}, result.release_value());
+        };
+        Optional<u64> tab_id;
+        if (auto arguments = JsonValue::from_string(arguments_json); !arguments.is_error() && arguments.value().is_array()) {
+            auto const& array = arguments.value().as_array();
+            if (array.size() == 1 && array[0].is_object())
+                tab_id = array[0].as_object().get_u64("tabId"sv);
+        }
+        if (tab_id.has_value()) {
+            auto after_placement = [page = NonnullRefPtr { *this }, document_id, request_id, run, source = sender->navigable.make_weak_ptr()] {
+                if (!page->is_open())
+                    return;
+                if (!source || !page->hosted_document_with_id(document_id)) {
+                    page->async_deliver_extension_api_response(document_id, {}, request_id, "The document cannot use the API of the extension"_string, {});
+                    return;
+                }
+                run(*page, *source);
+            };
+            if (ExtensionTabs::when_placed(*this, { &*tab_id, 1 }, move(after_placement)))
+                return;
+        }
+        run(*this, sender->navigable);
         return;
     }
 
@@ -2566,6 +2616,11 @@ void WebContentPage::did_reply_to_extension_event(Web::HTML::CrossProcessId docu
         return;
     if (ExtensionPorts::did_reply_to_connect(*this, document_id, content_script_extension_uuid, token, has_listeners))
         return;
+    if (!content_script_extension_uuid.has_value()) {
+        auto click = m_extension_clicks.find(document_id);
+        if (click != m_extension_clicks.end() && click->value.token == token)
+            m_extension_clicks.remove(click);
+    }
     if (!content_script_extension_uuid.has_value() && ExtensionActions::did_reply_to_click(*this, document_id, token, has_listeners))
         return;
     auto it = pending_extension_messages().find(token);
@@ -4351,12 +4406,13 @@ void WebContentPage::release_held_source_of_navigation(Utf16String const& naviga
     held_sources_of_navigation().remove(navigation_id);
 }
 
-static NonnullRefPtr<NetworkLoader> create_network_loader_for(WebContentPage& page, MayReadLocalFile may_read_local_file, Optional<NavigationFrame> frame)
+static NonnullRefPtr<NetworkLoader> create_network_loader_for(WebContentPage& page, MayReadLocalFile may_read_local_file, Optional<NavigationFrame> frame, RefPtr<PartitionedRequestServerClient> previous_client = {})
 {
     auto content_blocking = Application::the().content_blocking_enabled() ? NetworkLoader::ContentBlocking::Enabled : NetworkLoader::ContentBlocking::Disabled;
     auto* performance_view = page.view_if_exists();
     auto performance_owner = performance_view ? performance_view->owner_view_id().value_or(performance_view->view_id()) : Optional<u64> {};
-    auto network_loader = NetworkLoader::create(NetworkLoader::client_provider_for(page.client().session(), performance_owner, frame), content_blocking, may_read_local_file);
+    auto client_provider = NetworkLoader::client_provider_for(page.client().session(), performance_owner, frame, move(previous_client));
+    auto network_loader = NetworkLoader::create(move(client_provider), content_blocking, may_read_local_file);
     if (Application::web_content_options().proxy_autoconfig_url.has_value())
         network_loader->set_uses_proxy_autoconfig();
     if (auto* view = page.view_if_exists(); view && view->disk_cache_enabled_for_navigations_for_testing())
@@ -4408,7 +4464,7 @@ RefPtr<NavigationParamsCreation> WebContentPage::start_creating_navigation_param
 
     auto& session = client().session();
     // NB: The requests of the navigation are for the navigable, which the Hub names to extensions by its frame ID.
-    auto network_loader = create_network_loader(may_read_local_file, navigable.navigation_frame());
+    auto network_loader = create_network_loader_for(*this, may_read_local_file, navigable.navigation_frame(), navigable.active_document().navigation_client());
     auto extension_access = extension_navigation_access(client(), started_in_browser_ui, source, held_extension_uuid);
     extension_access.tab_id = ExtensionTabs::tab_of_page(*this);
     extension_access.frame = navigable.navigation_frame();

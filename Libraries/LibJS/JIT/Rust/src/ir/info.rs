@@ -367,7 +367,7 @@ impl Op<'_> {
                 }
             }
             Op::Int32WrappingBinary { .. } | Op::Int32Compare { .. } => OpInfo::pure(I::INT32_2),
-            Op::TaggedEquals { .. } | Op::SameValue => OpInfo::pure(I::TAGGED_2),
+            Op::TaggedEquals { .. } | Op::SameValue | Op::StrictlyEquals { .. } => OpInfo::pure(I::TAGGED_2),
             // NB: The elements kind of a typed array never changes.
             Op::CheckElements {
                 kind: ElementsKind::TypedArray(_),
@@ -447,6 +447,7 @@ impl Op<'_> {
                 })
                 .exiting(ExitKind::ArgumentsIndex)
                 .never_empty(),
+            Op::CheckNoAlias => OpInfo::pure(I::TAGGED_2).exiting(ExitKind::Hoisted),
             Op::CheckIdentityComparable => OpInfo::check(ExitKind::BadType, I::TAGGED_2),
             Op::CheckObject => OpInfo::check(ExitKind::NotObject, I::TAGGED),
             Op::CheckObjectOrNull => OpInfo::check(ExitKind::BadType, I::TAGGED),
@@ -579,9 +580,9 @@ impl Op<'_> {
             Op::StringLength => OpInfo::pure(I::POINTER),
             Op::LoadStringCodeUnit => OpInfo::pure(I::POINTER_INT32),
             Op::SingleCharacterString => OpInfo::pure(I::INT32),
-            // NB: A cache miss and strings whose characters only the slow
-            //     path reads stay that way until the slow path ran.
-            Op::StringsEqual | Op::StringEqualsValue => OpInfo::pure(I::TAGGED_2),
+            Op::StringsEqual { .. } | Op::StringEqualsValue { .. } => OpInfo::pure(I::TAGGED_2),
+            // NB: Where these result in the empty value, they do so until the
+            //     slow path ran.
             Op::ConcatenateStrings { .. } => OpInfo::pure(I::TAGGED_2).with_properties(P {
                 allocates: true,
                 ..P::PURE

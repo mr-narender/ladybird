@@ -61,6 +61,7 @@ pub struct FfiExtension {
     base_url: String,
     background_page_url_path: Option<String>,
     action_icon_url_path: Option<String>,
+    sidebar_icon_url_path: Option<String>,
     options_url_path: Option<String>,
     storage: Option<ExtensionStorage>,
     web_requests: Option<WebRequestListeners>,
@@ -70,6 +71,7 @@ pub struct FfiExtension {
     content_scripts: ContentScripts,
     registered_content_scripts: Option<RegisteredContentScripts>,
     action: Option<ActionState>,
+    sidebar: Option<super::sidebar::Sidebar>,
     /// The items of the context menus, with the menus or contextMenus permission.
     menus: Option<ExtensionMenus>,
     /// The cookies that the extension may see, with the cookies permission.
@@ -108,6 +110,13 @@ pub unsafe extern "C" fn web_extensions_registry_create(
         let uuids_path = (!uuids_path.as_os_str().is_empty()).then_some(uuids_path.as_path());
         Box::into_raw(Box::new(ExtensionRegistry::new(uuids_path, &ui_locale)))
     })
+}
+
+/// # Safety
+/// `registry` must be live and exclusively borrowed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_registry_allow_unsigned(registry: &mut ExtensionRegistry, allow: bool) {
+    registry.set_allow_unsigned(allow);
 }
 
 /// # Safety
@@ -236,6 +245,8 @@ pub unsafe extern "C" fn web_extensions_registry_did_deliver_install_event(
 fn ffi_extension_of(registry: &ExtensionRegistry, extension: Extension) -> *mut FfiExtension {
     let background_page_url_path = extension.background_page_url_path();
     let base_url = extension.base_url();
+    let sidebar_icon_url_path =
+        toolbar::sidebar_icon_path(&extension.manifest, toolbar::TOOLBAR_ICON_SIZE).and_then(registry::url_path_of);
     let action_icon_url_path =
         toolbar::action_icon_path(&extension.manifest, toolbar::TOOLBAR_ICON_SIZE).and_then(registry::url_path_of);
     let options_url_path = extension
@@ -251,6 +262,7 @@ fn ffi_extension_of(registry: &ExtensionRegistry, extension: Extension) -> *mut 
         base_url,
         background_page_url_path,
         action_icon_url_path,
+        sidebar_icon_url_path,
         options_url_path,
         storage: None,
         web_requests: None,
@@ -260,6 +272,7 @@ fn ffi_extension_of(registry: &ExtensionRegistry, extension: Extension) -> *mut 
         content_scripts,
         registered_content_scripts: None,
         action,
+        sidebar: None,
         menus: None,
         cookies: None,
         downloads: ExtensionDownloads::default(),
@@ -308,6 +321,11 @@ fn permissions_did_change(registry: &ExtensionRegistry, ffi_extension: &mut FfiE
         permissions.has("webNavigation"),
         || Some(WebNavigationListeners::default()),
     );
+    if permissions.has("sidePanel") || extension.manifest.sidebar_action.is_some() {
+        ffi_extension
+            .sidebar
+            .get_or_insert_with(|| super::sidebar::Sidebar::new(extension));
+    }
     ffi_extension.tabs.permissions_did_change(&extension.manifest);
     browser_settings::permissions_did_change(&extension.id, permissions);
     // NB: The scripting API keeps the content scripts that persist across sessions. Those of contentScripts, of
@@ -442,7 +460,7 @@ pub unsafe extern "C" fn web_extensions_registry_change_granted_permissions(
         else {
             return false;
         };
-        if change.api.is_empty() && change.hosts.is_empty() {
+        if change.is_empty() {
             return true;
         }
         let changed = match registry.change_granted_permissions(&mut extension.extension, &change, is_grant) {
@@ -453,7 +471,7 @@ pub unsafe extern "C" fn web_extensions_registry_change_granted_permissions(
             }
         };
         permissions_did_change(registry, extension);
-        if !changed.api.is_empty() || !changed.hosts.is_empty() {
+        if !changed.is_empty() {
             report(ctx, on_changed, &permissions::to_json(&changed).to_string());
         }
         true
@@ -495,6 +513,7 @@ pub enum FfiInstalledChange {
     LoadNow,
     UnloadNow,
     ReloadNow,
+    ReplacementBlocked,
     Done,
 }
 
@@ -505,6 +524,7 @@ impl From<InstalledChange> for FfiInstalledChange {
             InstalledChange::LoadNow => Self::LoadNow,
             InstalledChange::UnloadNow => Self::UnloadNow,
             InstalledChange::ReloadNow => Self::ReloadNow,
+            InstalledChange::ReplacementBlocked => Self::ReplacementBlocked,
             InstalledChange::Done => Self::Done,
         }
     }
@@ -653,6 +673,7 @@ fn prompt_json(request: u64, prompt: &InstallPrompt) -> String {
     serde_json::json!({
         "requestId": request,
         "isUpdate": prompt.installed_version.is_some(),
+        "isReapproval": prompt.is_reapproval,
         "title": text.title,
         "versionLine": text.version_line,
         "intro": text.intro,
@@ -660,6 +681,7 @@ fn prompt_json(request: u64, prompt: &InstallPrompt) -> String {
         "keptIntro": text.kept_intro,
         "keptGroups": permission_text::groups_json(&prompt.kept_groups),
         "notice": text.notice,
+        "signed": prompt.signed,
         "replacesFolderCopy": prompt.replaces_folder_copy,
     })
     .to_string()
@@ -669,21 +691,26 @@ fn prompt_json(request: u64, prompt: &InstallPrompt) -> String {
 /// or report_install_error().
 ///
 /// # Safety
-/// `registry` must be live, `path` must lend its bytes for the call, and the callbacks must be safe to call with
+/// `registry` must be live, `source` must lend its bytes for the call, and the callbacks must be safe to call with
 /// `ctx`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_extensions_registry_begin_install(
     registry: &mut ExtensionRegistry,
-    path: FfiBytes,
+    source: FfiBytes,
+    is_reapproval: bool,
     ctx: *mut c_void,
     on_prompt: OnString,
     on_error: OnString,
     on_detail: OnString,
 ) {
     abort_on_panic(|| {
-        // SAFETY: The caller lends the bytes.
-        let path = unsafe { path_of(path) };
-        match registry.begin_install(&path) {
+        // SAFETY: The caller lends the bytes for this call.
+        let result = if is_reapproval {
+            registry.begin_reapproval(&unsafe { source.to_string_lossy() })
+        } else {
+            registry.begin_install(&unsafe { path_of(source) })
+        };
+        match result {
             Ok((request, prompt)) => report(ctx, on_prompt, &prompt_json(request, &prompt)),
             Err(error) => report_install_error(ctx, on_error, on_detail, &error),
         }
@@ -763,6 +790,8 @@ pub unsafe extern "C" fn web_extensions_registry_installed(
                     "enabled": extension.enabled,
                     "removed": extension.removed,
                     "loaded": state.is_loaded,
+                    "loadError": registry.installed_load_error(&extension.id),
+                    "canReview": registry.can_review(&extension.id),
                     "updatePending": state.is_update_pending,
                     "removalPending": state.is_removal_pending,
                     "installTime": extension.install_time,
@@ -968,8 +997,11 @@ pub struct FfiExtensionInfo {
     pub has_background: bool,
     pub background_page_url_path: FfiBytes,
     pub has_browser_action: bool,
+    pub has_sidebar_action: bool,
+    pub has_side_panel_permission: bool,
     /// The path of the extension URL of the icon that the extension's toolbar button shows, or empty if it has none.
     pub action_icon_url_path: FfiBytes,
+    pub sidebar_icon_url_path: FfiBytes,
     /// The path of the extension URL of the options page, or empty if it has none.
     pub options_url_path: FfiBytes,
     pub uses_web_requests: bool,
@@ -997,7 +1029,10 @@ pub unsafe extern "C" fn web_extensions_extension_info(extension: &FfiExtension)
             has_background: extension.background_page_url_path.is_some(),
             background_page_url_path: bytes(extension.background_page_url_path.as_deref().unwrap_or("")),
             has_browser_action: inner.manifest.browser_action.is_some(),
+            has_sidebar_action: inner.manifest.sidebar_action.is_some(),
+            has_side_panel_permission: inner.manifest.permissions.has("sidePanel"),
             action_icon_url_path: bytes(extension.action_icon_url_path.as_deref().unwrap_or("")),
+            sidebar_icon_url_path: bytes(extension.sidebar_icon_url_path.as_deref().unwrap_or("")),
             options_url_path: bytes(extension.options_url_path.as_deref().unwrap_or("")),
             uses_web_requests: extension.web_requests.is_some(),
             uses_web_navigation: extension.web_navigation.is_some(),
@@ -1040,6 +1075,13 @@ pub unsafe extern "C" fn web_extensions_extension_for_each_warning(
     on_warning: OnString,
 ) {
     abort_on_panic(|| {
+        if !extension.extension.signed {
+            report(
+                ctx,
+                on_warning,
+                "This extension is unsigned. Only load it if you trust its source.",
+            );
+        }
         let manifest = &extension.extension.manifest;
         if let Some(error) = &manifest.content_security_policy_error {
             report(
@@ -1786,6 +1828,15 @@ pub unsafe extern "C" fn web_extensions_extension_downloads_save_as_ended(extens
     abort_on_panic(|| extension.downloads.save_as_ended())
 }
 
+/// The version of the manifest of the extension.
+///
+/// # Safety
+/// `extension` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_manifest_version(extension: &FfiExtension) -> u64 {
+    extension.extension.manifest.manifest_version
+}
+
 /// Whether the extension has the cookies permission, which it needs to hear of changes of cookies.
 ///
 /// # Safety
@@ -2249,6 +2300,8 @@ pub struct FfiWebRequest {
     pub request_header_count: usize,
     /// The status code of the response, for onHeadersReceived, or 0.
     pub status_code: u32,
+    pub status_line: FfiBytes,
+    pub ip: FfiBytes,
     /// The headers of the response, for onHeadersReceived, as `response_header_count` names and values each.
     pub response_headers: *const FfiHeader,
     pub response_header_count: usize,
@@ -2600,13 +2653,15 @@ pub unsafe extern "C" fn web_extensions_extension_web_request_recipients(
             return;
         };
         // SAFETY: The caller lends the bytes and the pairs.
-        let (event, url, method, resource_type, document_url, redirect_url, error, documents) = unsafe {
+        let (event, url, method, resource_type, document_url, status_line, ip, redirect_url, error, documents) = unsafe {
             (
                 event.to_string_lossy(),
                 request.url.to_string_lossy(),
                 request.method.to_string_lossy(),
                 request.resource_type.to_string_lossy(),
                 request.document_url.to_string_lossy(),
+                request.status_line.to_string_lossy(),
+                request.ip.to_string_lossy(),
                 request.redirect_url.to_string_lossy(),
                 request.error.to_string_lossy(),
                 ak::slice_from_raw_parts(documents, document_count.saturating_mul(2)),
@@ -2640,6 +2695,8 @@ pub unsafe extern "C" fn web_extensions_extension_web_request_recipients(
             document_url: (!document_url.is_empty()).then_some(document_url.as_str()),
             request_headers: &request_headers,
             status_code: (request.status_code != 0).then_some(request.status_code),
+            status_line: &status_line,
+            ip: &ip,
             from_cache: request.from_cache,
             response_headers: &response_headers,
             tab_id: request.tab_id,
@@ -3214,6 +3271,12 @@ pub extern "C" fn web_extensions_window_model_strip_position(
 
 /// 0 if there is none.
 #[unsafe(no_mangle)]
+pub extern "C" fn web_extensions_window_model_key_of(model: &WindowModel, window_id: u64) -> u64 {
+    abort_on_panic(|| model.key_of(window_id).unwrap_or(0))
+}
+
+/// 0 if there is none.
+#[unsafe(no_mangle)]
 pub extern "C" fn web_extensions_window_model_window_with_key(model: &WindowModel, key: u64) -> u64 {
     abort_on_panic(|| model.window_with_key(key).map_or(0, |window| window.id))
 }
@@ -3234,6 +3297,15 @@ pub extern "C" fn web_extensions_window_model_focused_window(model: &WindowModel
 #[unsafe(no_mangle)]
 pub extern "C" fn web_extensions_window_model_last_focused_window(model: &WindowModel) -> u64 {
     abort_on_panic(|| windows::last_focused_window_id(model.windows()).unwrap_or(0))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_extensions_window_model_last_focused_window_for_testing(
+    model: &WindowModel,
+    test_view_id: u64,
+    owns: extern "C" fn(u64, u64) -> bool,
+) -> u64 {
+    abort_on_panic(|| model.last_focused_window_in(|key| owns(test_view_id, key)).unwrap_or(0))
 }
 
 /// What C++ does for a request of the tabs API, see tabs::Action.
@@ -3975,9 +4047,73 @@ pub unsafe extern "C" fn web_extensions_extension_tab_did_change(
     abort_on_panic(|| {
         // SAFETY: The caller lends the bytes.
         let url = unsafe { url.to_string_lossy() };
+        if is_gone && let Some(sidebar) = &mut extension.sidebar {
+            sidebar.clear_tab(tab_id);
+        }
         extension
             .tabs
             .tab_did_change(tab_id, (!is_gone).then_some(url.as_str()));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_extensions_extension_has_side_panel(
+    extension: &FfiExtension,
+    has_tab: bool,
+    tab_id: u64,
+) -> bool {
+    abort_on_panic(|| {
+        extension
+            .sidebar
+            .as_ref()
+            .is_some_and(|sidebar| sidebar.has_panel(has_tab.then_some(tab_id)))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_extensions_extension_opens_sidebar_on_click(extension: &FfiExtension) -> bool {
+    abort_on_panic(|| extension.sidebar.as_ref().is_some_and(|sidebar| sidebar.open_on_click))
+}
+
+/// # Safety
+/// The caller lends the extension and accepts the title and path for the duration of the callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_sidebar_state(
+    extension: &FfiExtension,
+    has_tab: bool,
+    tab_id: u64,
+    ctx: *mut c_void,
+    on_state: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        title: FfiBytes,
+        path: FfiBytes,
+        serial: u64,
+        width: u32,
+        height: u32,
+        pixels: FfiBytes,
+    ),
+) {
+    abort_on_panic(|| {
+        let Some(sidebar) = &extension.sidebar else { return };
+        let tab = has_tab.then_some(tab_id);
+        if !sidebar.enabled(tab) {
+            return;
+        }
+        let Some(path) = sidebar.path(tab) else { return };
+        let title = sidebar.shown_title(tab);
+        let icon = sidebar.icon(tab);
+        // SAFETY: The caller accepts the strings and pixels for the call.
+        unsafe {
+            on_state(
+                ctx,
+                FfiBytes::from_slice(title.as_bytes()),
+                FfiBytes::from_slice(path.as_bytes()),
+                icon.map_or(0, |i| i.serial),
+                icon.map_or(0, |i| i.width),
+                icon.map_or(0, |i| i.height),
+                FfiBytes::from_slice(icon.map_or(&[], |i| i.rgba.as_slice())),
+            );
+        };
     });
 }
 
@@ -3993,6 +4129,7 @@ pub struct FfiActionState {
     pub badge_text_color: [u8; 4],
     pub badge_text_color_is_set: bool,
     pub enabled: bool,
+    pub opens_sidebar: bool,
     /// Empty if a click on the button opens no popup.
     pub popup_url_path: FfiBytes,
     /// Whether the popup is one that the extension set, rather than that of the manifest.
@@ -4028,22 +4165,28 @@ pub unsafe extern "C" fn web_extensions_extension_handle_action_request(
                 ak::slice_from_raw_parts(tab_ids, tab_count),
             )
         };
-        let outcome = match (
-            &mut extension.action,
-            api::read_arguments(&namespace, &function, &arguments_json),
-        ) {
-            (None, _) => Err(format!("The extension has no {namespace} API")),
-            (_, Err(error)) => Err(error),
-            (Some(state), Ok(arguments)) => state.handle(
-                &extension.extension,
-                action::Request {
-                    namespace: &namespace,
-                    function: &function,
-                    arguments: &arguments,
-                    tab_ids,
-                },
-            ),
-        };
+        let outcome = api::read_arguments(&namespace, &function, &arguments_json).and_then(|arguments| {
+            let request = action::Request {
+                namespace: &namespace,
+                function: &function,
+                arguments: &arguments,
+                tab_ids,
+            };
+            let unavailable = || format!("The extension has no {namespace} API");
+            if namespace == "sidebarAction" || namespace == "sidePanel" {
+                extension
+                    .sidebar
+                    .as_mut()
+                    .ok_or_else(unavailable)?
+                    .handle(&extension.extension, request)
+            } else {
+                extension
+                    .action
+                    .as_mut()
+                    .ok_or_else(unavailable)?
+                    .handle(&extension.extension, request)
+            }
+        });
         let (is_error, changed, string) = match outcome {
             Ok(outcome) => (false, outcome.changed, outcome.result.to_string()),
             Err(error) => (true, false, error),
@@ -4073,6 +4216,10 @@ pub unsafe extern "C" fn web_extensions_extension_action_state(
         let resolved = state.resolved(tab_id);
         let shown = state.shown(tab_id);
         let icon = resolved.icon;
+        let opens_sidebar = extension
+            .sidebar
+            .as_ref()
+            .is_some_and(|sidebar| sidebar.open_on_click && sidebar.enabled(tab_id) && sidebar.path(tab_id).is_some());
         let ffi_state = FfiActionState {
             title: FfiBytes::from_slice(shown.title.as_bytes()),
             badge_text: FfiBytes::from_slice(shown.badge_text.as_bytes()),
@@ -4081,6 +4228,7 @@ pub unsafe extern "C" fn web_extensions_extension_action_state(
             badge_text_color: resolved.badge_text_color.unwrap_or_default(),
             badge_text_color_is_set: resolved.badge_text_color.is_some(),
             enabled: resolved.enabled,
+            opens_sidebar,
             popup_url_path: FfiBytes::from_slice(resolved.popup_url_path.unwrap_or_default().as_bytes()),
             popup_is_set: resolved.popup_is_set,
             icon_serial: icon.map_or(0, |icon| icon.serial),

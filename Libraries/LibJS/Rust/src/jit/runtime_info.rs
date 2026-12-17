@@ -13,10 +13,10 @@ use std::sync::OnceLock;
 use libjs_abi::Builtin;
 use libjs_abi::value as nan_box;
 use libjs_jit::bytecode::OpCode;
-use libjs_jit::codegen::slow_path_symbol;
+use libjs_jit::codegen::{SlowPathCall, slow_path_call};
 use libjs_jit::snapshot::{
     CellId, DynamicCallLayout, Float64FunctionAddresses, HelperCallAddresses, IntrinsicHelpers, RawNativeResult,
-    RuntimeInfo, RuntimeLayout, RuntimeOffsets, TypeofStrings,
+    RuntimeInfo, RuntimeLayout, RuntimeOffsets, SlowPath, TypeofStrings,
 };
 use libjs_runtime_macros::jit_function_address;
 
@@ -78,15 +78,29 @@ use crate::runtime::string_prototype::StringPrototype;
 const _: () =
     assert!(libjs_jit::snapshot::COMPRESSED_POINTER_SHIFT as u32 == libgc_api::member::COMPRESSED_POINTER_SHIFT);
 
+include!(concat!(env!("OUT_DIR"), "/jit_slow_paths.rs"));
+
+fn slow_path(opcode: OpCode, functions: &[(&'static str, usize)]) -> Option<SlowPath> {
+    let call = slow_path_call(opcode).filter(|call| *call != SlowPathCall::JitCall)?;
+    let (function_call, index) =
+        slow_path_function(opcode).unwrap_or_else(|| panic!("{} has no slow path", opcode.name()));
+    assert_eq!(call, function_call, "the calling convention of {}", opcode.name());
+    let (symbol, address) = functions[index];
+    Some(SlowPath {
+        symbol,
+        address: address as u64,
+    })
+}
+
 /// The addresses of the runtime functions JIT code calls, which every compile job's runtime info has.
 pub struct RuntimeFunctionAddresses {
-    /// The address of the slow path JIT code calls for each generic opcode, indexed by opcode, or 0 for opcodes
-    /// without one (the compiler refuses to compile those generically).
-    slow_paths: &'static [u64],
+    /// The slow path JIT code calls for each generic opcode, indexed by opcode.
+    slow_paths: &'static [Option<SlowPath>],
     try_get_by_id_cache: u64,
     try_put_by_id_cache: u64,
     raw_native_exception: u64,
     to_boolean: u64,
+    strictly_equals: u64,
 }
 
 impl RuntimeFunctionAddresses {
@@ -102,18 +116,19 @@ impl RuntimeFunctionAddresses {
                 .unwrap_or_else(|| panic!("the runtime has no function {symbol}"))
         };
         // NB: The table holds addresses of functions, which are the same for every VM of the process.
-        static SLOW_PATHS: OnceLock<Box<[u64]>> = OnceLock::new();
+        static SLOW_PATHS: OnceLock<Box<[Option<SlowPath>]>> = OnceLock::new();
         Self {
             slow_paths: SLOW_PATHS.get_or_init(|| {
                 (0..=u8::MAX)
                     .map_while(OpCode::from_u8)
-                    .map(|opcode| slow_path_symbol(opcode).map_or(0, |symbol| address(&symbol.to_string())))
+                    .map(|opcode| slow_path(opcode, &addresses))
                     .collect()
             }),
             try_get_by_id_cache: address("asm_try_get_by_id_cache"),
             try_put_by_id_cache: address("asm_try_put_by_id_cache"),
             raw_native_exception: address("asm_helper_handle_raw_native_exception"),
             to_boolean: address("asm_helper_to_boolean"),
+            strictly_equals: address("asm_helper_strictly_equals"),
         }
     }
 }
@@ -399,11 +414,6 @@ fn runtime_layout() -> RuntimeLayout {
     }
 }
 
-const _: () = assert!(
-    libjs_jit::bytecode::NO_YIELD_CONTINUATION
-        == crate::layout::execution_context::ExecutionContext::NO_YIELD_CONTINUATION
-);
-
 // NB: JIT code takes an offset of 0 to mean that there is no such field for it to read.
 const _: () = assert!(offset_of!(ObjectMethods, is_cacheable_for_property_absence) != 0);
 
@@ -544,6 +554,7 @@ pub fn runtime_info(
         array_iterator_method_watchpoint_set_address: None,
         jit_exit: jit_function_address!(super::entry_exit::libjs_jit_exit),
         to_boolean: addresses.to_boolean,
+        strictly_equals: addresses.strictly_equals,
         primitive_to_string: jit_function_address!(super::calls::libjs_jit_primitive_to_string),
         helper_calls: HelperCallAddresses(super::helper_calls::address),
         float64_functions: Float64FunctionAddresses(super::calls::float64_function_address),
@@ -564,7 +575,6 @@ pub fn runtime_info(
         array_prototype: CellId::from_address(realm.array_prototype().as_ptr() as u64),
         object_prototype: CellId::from_address(realm.object_prototype().as_ptr() as u64),
         array_constructor: CellId::from_address(realm.intrinsics().array_constructor(vm).as_ptr() as u64),
-        no_yield_continuation: ExecutionContext::NO_YIELD_CONTINUATION,
         heap_region_base: vm.head.heap_region_base.get() as u64,
         heap_region_offset_mask: HEAP_REGION_OFFSET_MASK,
         primitive_storage_cage_base: vm.head.primitive_storage_cage_base.get() as u64,

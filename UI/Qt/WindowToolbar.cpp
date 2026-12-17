@@ -730,6 +730,8 @@ static constexpr int TOOLBAR_LOCATION_EDIT_MARGIN = 6;
 // downloads button 6 px after the field.
 static constexpr int TOOLBAR_LOCATION_FOCUS_RING_ROOM = 4;
 static constexpr int UPDATE_POPOVER_WIDTH = 400;
+// The logomark is shorter than its tile, which only shows under the pointer.
+static constexpr int UPDATE_POPOVER_LADYBIRD_TILE_OVERLAP = 4;
 // In the open sidebar, the navigation buttons have a row of their own, above the address field, and the toolbar's other
 // buttons sit in a footer at its bottom.
 static constexpr QSize SIDEBAR_NAVIGATION_BUTTON_SIZE { 26, 28 };
@@ -2368,10 +2370,10 @@ void WindowToolbar::update_extensions_button()
     m_extension_buttons_bar->setVisible(!m_extension_buttons.is_empty());
 }
 
-void WindowToolbar::click_extension_action(String const& extension_id)
+void WindowToolbar::click_extension_action(String const& extension_id, bool sidebar)
 {
     if (m_tab && m_tab->is_loaded())
-        HubConnection::the().async_extension_action_clicked(m_tab->view().view_id(), extension_id);
+        HubConnection::the().async_extension_action_clicked(m_tab->view().view_id(), extension_id, sidebar);
 }
 
 void WindowToolbar::open_extensions_page()
@@ -2437,7 +2439,8 @@ static QWidgetAction* extension_menu_row(QMenu& menu, Hub::ExtensionAction const
     open_button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     open_button->setObjectName("extensionMenuOpenButton");
     // NB: A button takes '&' as the start of a shortcut, so the name escapes it to show as written.
-    open_button->setText(escape_ampersands(qstring_from_ak_string(action.display_name)));
+    auto name = escape_ampersands(qstring_from_ak_string(action.display_name));
+    open_button->setText(action.is_sidebar ? QString("Toggle %1 Sidebar").arg(name) : name);
     show_extension_menu_row_state(*open_button, state, can_open);
     QObject::connect(open_button, &QToolButton::clicked, &menu, [&menu, on_open = move(on_open)] {
         menu.close();
@@ -2446,6 +2449,7 @@ static QWidgetAction* extension_menu_row(QMenu& menu, Hub::ExtensionAction const
     layout->addWidget(open_button, 1);
 
     auto* pin_button = new QToolButton(row);
+    pin_button->setVisible(!action.is_sidebar);
     pin_button->setAutoRaise(true);
     pin_button->setText("Pin");
     pin_button->setToolTip("Pin to Toolbar");
@@ -2458,6 +2462,7 @@ static QWidgetAction* extension_menu_row(QMenu& menu, Hub::ExtensionAction const
 
     row_action->setDefaultWidget(row);
     row_action->setProperty("extensionId", qstring_from_ak_string(action.extension_id));
+    row_action->setProperty("sidebar", action.is_sidebar);
     return row_action;
 }
 
@@ -2476,7 +2481,7 @@ void WindowToolbar::update_extensions_menu_rows(Optional<u64> tab_id)
         if (!open_button)
             continue;
         for (auto const& action : extension_actions()) {
-            if (qstring_from_ak_string(action.extension_id) != extension_id)
+            if (qstring_from_ak_string(action.extension_id) != extension_id || row_action->property("sidebar").toBool() != action.is_sidebar)
                 continue;
             auto const& state = extension_action_state(action, tab_id);
             show_extension_menu_row_state(*open_button, state, state.enabled && !in_private_window);
@@ -2502,7 +2507,7 @@ void WindowToolbar::show_extensions_menu()
         if (action.is_page_action && !state.enabled)
             continue;
         auto can_open = state.enabled && !in_private_window;
-        auto open = [this, extension_id = action.extension_id] { click_extension_action(extension_id); };
+        auto open = [this, extension_id = action.extension_id, sidebar = action.is_sidebar] { click_extension_action(extension_id, sidebar); };
         auto pin = [extension_id = action.extension_id] { HubConnection::the().async_set_extension_pinned(extension_id, true); };
         m_extensions_menu->addAction(extension_menu_row(*m_extensions_menu, action, state, can_open, AK::move(open), AK::move(pin)));
         has_rows = true;
@@ -2754,7 +2759,7 @@ void WindowToolbar::open_update_popover(QWidget& anchor, QString const& title, Q
         }
         auto& ladybird_button = browser_window().ladybird_button();
         auto is_on_trailing_side = ladybird_button.mapTo(&browser_window(), ladybird_button.rect().center()).x() > browser_window().width() / 2;
-        move_popover_below(*m_update_popover, ladybird_button, is_on_trailing_side ? PopoverAlignment::Trailing : PopoverAlignment::Leading, ladybird_button.tile_rect());
+        move_popover_below(*m_update_popover, ladybird_button, is_on_trailing_side ? PopoverAlignment::Trailing : PopoverAlignment::Leading, ladybird_button.tile_rect().adjusted(0, 0, 0, -UPDATE_POPOVER_LADYBIRD_TILE_OVERLAP));
     };
     position();
     m_update_popover->show();

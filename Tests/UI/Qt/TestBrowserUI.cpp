@@ -5,6 +5,7 @@
  */
 
 #include <AK/AnyOf.h>
+#include <LibGfx/Bitmap.h>
 #include <LibMain/Main.h>
 #include <LibTest/TestSuite.h>
 #include <LibURL/Parser.h>
@@ -12,6 +13,8 @@
 #include <UI/Qt/Application.h>
 #include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/BrowserWindow.h>
+#include <UI/Qt/ExtensionPopover.h>
+#include <UI/Qt/ExtensionSidePanel.h>
 #include <UI/Qt/ExtensionWindow.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/JavaScriptDialog.h>
@@ -22,6 +25,10 @@
 #include <UI/Qt/WebContentView.h>
 
 #include <QAction>
+#include <QCheckBox>
+#include <QDialogButtonBox>
+#include <QDir>
+#include <QFileInfo>
 #include <QKeyEvent>
 #include <QKeySequence>
 #include <QLabel>
@@ -29,8 +36,10 @@
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QPointer>
+#include <QPushButton>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QToolButton>
 #include <QtCore/qtestsupport_core.h>
 
 using namespace Ladybird;
@@ -231,6 +240,51 @@ static HubWindow* open_popup_window(WebView::WindowRequest const& request)
             return window;
     }
     return nullptr;
+}
+
+TEST_CASE(unsigned_extension_install_requires_opt_in_and_confirmation)
+{
+    auto& settings = Application::settings();
+    constexpr auto allow_unsigned = WebView::ConfigVariableID::AllowUnsignedExtensions;
+    EXPECT(!settings.config_variable_as_bool(allow_unsigned));
+
+    auto path = QFileInfo(__FILE__).dir().absoluteFilePath("../../LibWeb/Extensions/packed.xpi");
+    VERIFY(QFileInfo::exists(path));
+    auto ask_to_install = [&] {
+        HubConnection::the().async_install_extension_from_file(ak_byte_string_from_qstring(path));
+        VERIFY(QTest::qWaitFor([] { return QApplication::activeModalWidget(); }));
+        return QPointer<QDialog>(qobject_cast<QDialog*>(QApplication::activeModalWidget()));
+    };
+
+    auto notice = ask_to_install();
+    auto* message = qobject_cast<QMessageBox*>(notice.data());
+    VERIFY(message);
+    EXPECT(message->informativeText().contains("Allow unsigned extensions"));
+    message->accept();
+    VERIFY(QTest::qWaitFor([&] { return !notice; }));
+
+    settings.set_config_variable(allow_unsigned, true);
+    auto prompt = ask_to_install();
+    VERIFY(prompt);
+    auto* confirmation = prompt->findChild<QCheckBox*>();
+    auto* buttons = prompt->findChild<QDialogButtonBox*>();
+    VERIFY(confirmation && buttons);
+    EXPECT(buttons->button(QDialogButtonBox::Cancel)->isDefault());
+    QAbstractButton* accept = nullptr;
+    for (auto* button : buttons->buttons()) {
+        if (buttons->buttonRole(button) == QDialogButtonBox::AcceptRole)
+            accept = button;
+    }
+    VERIFY(accept);
+    EXPECT(!confirmation->isChecked());
+    EXPECT(!accept->isEnabled());
+    confirmation->click();
+    EXPECT(accept->isEnabled());
+    confirmation->click();
+    EXPECT(!accept->isEnabled());
+    prompt->reject();
+    VERIFY(QTest::qWaitFor([&] { return !prompt; }));
+    settings.set_config_variable(allow_unsigned, false);
 }
 
 static QPointer<ExtensionWindow> open_extension_window()
@@ -683,4 +737,143 @@ TEST_CASE(close_action_closes_the_active_extension_window)
     }
     EXPECT(QTest::qWaitFor([&] { return !window; }));
     EXPECT_EQ(browser_window.tab_count(), 1);
+}
+
+TEST_CASE(extension_side_panels_follow_the_window_geometry_even_when_hidden)
+{
+    auto& window = Application::the().new_window({ URL::about_blank() });
+    window.resize(1100, 720);
+    QCoreApplication::processEvents();
+    auto& panel = window.open_extension_side_panel({}, "example"_string);
+    auto check_geometry = [&](WebContentView& view) {
+        view.load_html("<script>document.title = [outerWidth, outerHeight, screenX, screenY].join(',')</script>"sv);
+        EXPECT(QTest::qWaitFor([&] {
+            return view.title().to_utf8() == MUST(String::formatted("{},{},{},{}", window.width(), window.height(), window.x(), window.y()));
+        }));
+    };
+    check_geometry(panel.view());
+
+    auto& other = window.open_extension_side_panel({}, "example"_string);
+    window.resize(950, 650);
+    window.move(window.pos() + QPoint { 15, 20 });
+    QCoreApplication::processEvents();
+    EXPECT(!panel.isVisible());
+    check_geometry(panel.view());
+    check_geometry(other.view());
+    window.close_extension_side_panel(other);
+    window.close_extension_side_panel(panel);
+}
+
+TEST_CASE(extension_side_panel_shares_the_page_row_across_tabs)
+{
+    Application::settings().set_appearance({ .show_bookmarks_bar = WebView::ShowBookmarksBar::Always });
+    auto& window = Application::the().new_window({ URL::about_blank(), URL::about_blank() });
+    window.resize(1100, 720);
+    window.activate_tab(0);
+    QCoreApplication::processEvents();
+    auto page_width = window.view().width();
+    auto& panel = window.open_extension_side_panel({}, "example"_string);
+    EXPECT(QTest::qWaitFor([&] { return window.view().width() == page_width - 320; }));
+    EXPECT_EQ(panel.mapTo(&window, QPoint {}).y(), window.view().mapTo(&window, QPoint {}).y());
+    EXPECT(panel.mapTo(&window, QPoint {}).y() >= window.bookmarks_bar().mapTo(&window, QPoint {}).y() + window.bookmarks_bar().height());
+    EXPECT(panel.view().on_request_alert);
+    EXPECT(panel.view().on_request_file_picker);
+    EXPECT(panel.view().on_request_permission);
+    EXPECT_NE(panel.view().page_host(), window.view().page_host());
+    EXPECT(panel.view().is_shown_by_page_host());
+
+    window.activate_tab(1);
+    EXPECT(QTest::qWaitFor([&] { return window.view().width() == page_width - 320; }));
+    auto& other = window.open_extension_side_panel({}, "example"_string);
+    EXPECT(!panel.isVisible());
+    EXPECT(other.isVisible());
+    auto* host = panel.view().page_host();
+    window.set_extension_side_panel_visible(panel, true);
+    EXPECT(!other.isVisible());
+    EXPECT(panel.isVisible());
+    EXPECT_EQ(panel.view().page_host(), host);
+    window.close_extension_side_panel(other);
+    EXPECT(panel.isVisible());
+
+    auto* handle = panel.childAt(1, 10);
+    VERIFY(handle);
+    EXPECT_EQ(handle->width(), 4);
+    auto start = handle->mapToGlobal(QPoint { 1, 10 });
+    auto drag = [&](QEvent::Type type, QPoint position, Qt::MouseButton button, Qt::MouseButtons buttons) {
+        QMouseEvent event(type, handle->mapFromGlobal(position), position, button, buttons, Qt::NoModifier);
+        QCoreApplication::sendEvent(handle, &event);
+    };
+    auto end = start - QPoint { 180, 0 };
+    drag(QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
+    drag(QEvent::MouseMove, end, Qt::NoButton, Qt::LeftButton);
+    drag(QEvent::MouseButtonRelease, end, Qt::LeftButton, Qt::NoButton);
+    EXPECT(QTest::qWaitFor([&] { return panel.width() == 500 && window.view().width() == page_width - 500; }));
+    EXPECT_EQ(Application::settings().tab_settings().extension_side_panel_width.value_or(0), 500);
+
+    window.resize(900, 720);
+    EXPECT(QTest::qWaitFor([&] { return panel.width() == 450; }));
+    start = handle->mapToGlobal(QPoint { 1, 10 });
+    drag(QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
+    drag(QEvent::MouseButtonRelease, start, Qt::LeftButton, Qt::NoButton);
+    EXPECT_EQ(Application::settings().tab_settings().extension_side_panel_width.value_or(0), 500);
+    drag(QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
+    drag(QEvent::MouseMove, start - QPoint { 10, 0 }, Qt::NoButton, Qt::LeftButton);
+    drag(QEvent::MouseButtonRelease, start - QPoint { 10, 0 }, Qt::LeftButton, Qt::NoButton);
+    window.resize(1100, 720);
+    EXPECT(QTest::qWaitFor([&] { return panel.width() == 500; }));
+
+    panel.set_panel_width(800);
+    EXPECT(QTest::qWaitFor([&] { return panel.width() == window.width() / 2 && window.view().width() == page_width - panel.width(); }));
+    window.resize(900, 720);
+    EXPECT(QTest::qWaitFor([&] { return panel.width() == window.width() / 2; }));
+    panel.set_panel_width(100);
+    EXPECT(QTest::qWaitFor([&] { return panel.width() == 200; }));
+    window.resize(1100, 720);
+    EXPECT(QTest::qWaitFor([&] { return window.view().width() == page_width - 200; }));
+    auto* close_button = panel.findChild<QToolButton*>("closeButton");
+    VERIFY(close_button);
+    EXPECT_EQ(close_button->focusPolicy(), Qt::NoFocus);
+    close_button->click();
+    EXPECT(QTest::qWaitFor([&] { return window.view().width() == page_width; }));
+    auto& reopened = window.open_extension_side_panel({}, "example"_string);
+    EXPECT_EQ(reopened.width(), 500);
+    window.close_extension_side_panel(reopened);
+    auto tabs = Application::settings().tab_settings();
+    tabs.extension_side_panel_width.clear();
+    Application::settings().set_tab_settings(tabs);
+}
+
+TEST_CASE(extension_side_panel_header_uses_the_selected_tabs_sidebar_action)
+{
+    auto& window = Application::the().new_window({ URL::about_blank(), URL::about_blank() });
+    window.activate_tab(0);
+    auto bitmap = MUST(Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::RGBA8888, Gfx::AlphaType::Unpremultiplied, { 1, 1 }));
+    bitmap->set_pixel(0, 0, Gfx::Color::Red);
+    Hub::ExtensionAction button { .extension_id = "example"_string, .state = { .title = "Button"_string } };
+    Hub::ExtensionAction sidebar {
+        .extension_id = "example"_string,
+        .state = { .title = "Default"_string },
+        .is_sidebar = true,
+    };
+    sidebar.tabs.append({ .tab_id = window.view().view_id(), .state = { .title = "<b>Books</b>"_string, .icon = bitmap->to_shareable_bitmap() } });
+    set_extension_actions({ button, sidebar }, true);
+    auto& panel = window.open_extension_side_panel({}, "example"_string);
+    auto* title = panel.findChild<QLabel*>();
+    VERIFY(title);
+    auto* icon = title->parentWidget()->findChild<QToolButton*>();
+    VERIFY(icon);
+    EXPECT(title->text() == "<b>Books</b>");
+    EXPECT(title->textFormat() == Qt::PlainText);
+    EXPECT(!icon->icon().isNull());
+
+    window.activate_tab(1);
+    EXPECT(title->text() == "Default");
+    EXPECT(icon->icon().isNull());
+    sidebar.is_sidebar = false;
+    sidebar.state.title = "Updated"_string;
+    set_extension_actions({ sidebar }, true);
+    window.update_extension_side_panel_header();
+    EXPECT(title->text() == "Updated");
+    window.close_extension_side_panel(panel);
+    set_extension_actions({}, false);
 }

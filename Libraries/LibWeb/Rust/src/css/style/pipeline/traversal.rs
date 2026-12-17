@@ -33,7 +33,7 @@ use super::matching::{ElementMatch, MatchCounters, Matcher};
 use super::records::{BoxlessPseudoReads, ChildImpact, RareStyleFacts, Record, Records};
 use super::rule_changes::all_lose_every_longhand;
 use super::rules::{ContainerGateID, RuleIndex};
-use super::sharing::SharingCache;
+use super::sharing::{ParallelCandidates, SharingCache};
 #[cfg(test)]
 use super::write_once::WriteOnce;
 use crate::css::computed_values::{GroupSeed, GroupValueFacts, LonghandID};
@@ -596,6 +596,7 @@ struct Scratch<'a> {
     statistics: Statistics,
     substitutions: std::cell::RefCell<super::custom_properties::SubstitutionCache>,
     sharing: SharingCache,
+    tested_names: super::sharing::TestedNames,
     moved_names: super::custom_property_moves::MovedCustomProperties,
     /// The hashes of the keys of the elements and pseudo-elements whose computations waited on
     /// fonts or random base values, where the pass lets another with the same key, which mostly
@@ -646,6 +647,7 @@ impl<'a> Scratch<'a> {
             statistics: Statistics::default(),
             substitutions: Default::default(),
             sharing: SharingCache::default(),
+            tested_names: Default::default(),
             moved_names: Default::default(),
             waiting_keys: SmallVec::new(),
             own_declaration_lookups: OwnDeclarationLookups::default(),
@@ -845,6 +847,7 @@ impl<'a> Scratch<'a> {
     fn style_element(
         &mut self,
         context: &PassContext<'_>,
+        first_computations: Option<&FirstComputations>,
         node: StyleNodeID,
         reasons: Option<&[u32]>,
         moved: HintBits,
@@ -902,7 +905,16 @@ impl<'a> Scratch<'a> {
         }
         let key = facts
             .filter(|_| backed.is_none() && context.uses_caches)
-            .and_then(|facts| super::sharing::key_of(state, context.index, context.records, node, facts));
+            .and_then(|facts| {
+                super::sharing::key_of(
+                    state,
+                    context.index,
+                    &mut self.tested_names,
+                    context.records,
+                    node,
+                    facts,
+                )
+            });
         // A rematched element already has all its matches, including the ones that
         // revalidate for style sharing. Only a fresh match needs the ancestor filter.
         if !rematched {
@@ -913,48 +925,50 @@ impl<'a> Scratch<'a> {
         }
         // An element matching what it matched before shares the style of another as one matched
         // anew does: the revalidation answers and what the key holds decide its matches alike.
-        if let (Some(facts), Some(key)) = (facts, &key) {
+        let share = |scratch: &mut Self, have_matches: bool| {
+            let facts = facts?;
+            let key = key.as_ref()?;
             let (matcher, filter, revalidation_matches) = (
-                &mut self.matcher,
-                &self.ancestors.filter,
-                &mut self.revalidation_matches,
+                &mut scratch.matcher,
+                &scratch.ancestors.filter,
+                &mut scratch.revalidation_matches,
             );
-            let shared = self
-                .sharing
-                .find(&state.projection, context.records, node, key, facts, || {
-                    if rematched {
-                        return Some(super::sharing::revalidation_of(context.index, &self.matches));
-                    }
-                    revalidation_matches.clear();
-                    matcher
-                        .match_revalidation_entries(node, facts, filter, revalidation_matches)
-                        .ok()
-                        .map(|()| super::sharing::revalidation_of(context.index, revalidation_matches))
-                });
-            if let Some((record, identity)) = shared {
-                let matches = context.records.insert_shared(node, record, identity);
-                if let Some(before) = &matched_before {
-                    self.backing_elements_moved = Self::moves_backing_elements(
-                        context,
-                        node,
-                        before.as_ref().map(|before| &before[..]),
-                        matches.map(|matches| matches.iter().copied()),
-                    );
+            let (record, identity) = scratch.sharing.find(state, context.records, node, key, facts, || {
+                if have_matches {
+                    return Some(super::sharing::revalidation_of(context.index, &scratch.matches));
                 }
-                self.statistics.outcomes.note(&Outcome::Shared);
-                if context.traces {
-                    self.statistics
-                        .traced_outcomes
-                        .push((node, super::counters::TracedOutcome::Shared));
-                }
-                self.audit_caches(context, node, cache_audit::Reuse::SharedStyle);
-                #[cfg(test)]
-                context.set_output(node, || ElementOutput {
-                    matches: None,
-                    outcome: Outcome::Shared,
-                });
-                return Self::children_are_styled(context, node);
+                revalidation_matches.clear();
+                matcher
+                    .match_revalidation_entries(node, facts, filter, revalidation_matches)
+                    .ok()
+                    .map(|()| super::sharing::revalidation_of(context.index, revalidation_matches))
+            })?;
+            let matches = context.records.insert_shared(node, record, identity);
+            if let Some(before) = &matched_before {
+                scratch.backing_elements_moved = Self::moves_backing_elements(
+                    context,
+                    node,
+                    before.as_ref().map(|before| &before[..]),
+                    matches.map(|matches| matches.iter().copied()),
+                );
             }
+            scratch.statistics.outcomes.note(&Outcome::Shared);
+            if context.traces {
+                scratch
+                    .statistics
+                    .traced_outcomes
+                    .push((node, super::counters::TracedOutcome::Shared));
+            }
+            scratch.audit_caches(context, node, cache_audit::Reuse::SharedStyle);
+            #[cfg(test)]
+            context.set_output(node, || ElementOutput {
+                matches: None,
+                outcome: Outcome::Shared,
+            });
+            Some(Self::children_are_styled(context, node))
+        };
+        if let Some(style_children) = share(self, rematched) {
+            return style_children;
         }
         let matched = rematched || {
             self.matches.clear();
@@ -974,6 +988,21 @@ impl<'a> Scratch<'a> {
             true => self.matched_key(context, node, backed),
             false => None,
         };
+        // A task holds at most one claim. Computing this element neither visits another element
+        // nor waits for another task. A missing input suspends the element until a later round.
+        let mut waited = false;
+        let computing = first_computations.and_then(|slots| {
+            let hash = matched_key.as_ref()?.hash();
+            slots[hash as usize % slots.len()].start(hash, &mut waited)
+        });
+        // The worker we waited for may have published a sharing candidate as well.
+        // Taking its identity lets descendants share even across these parallel subtrees.
+        if waited
+            && !self.gated
+            && let Some(style_children) = share(self, true)
+        {
+            return style_children;
+        }
         let found = matched_key
             .as_ref()
             .and_then(|key| self.find_matched_declarations(context, node, key));
@@ -1026,6 +1055,7 @@ impl<'a> Scratch<'a> {
                         let revalidation = super::sharing::revalidation_of(context.index, &self.matches);
                         self.sharing.insert(key, record, node, revalidation);
                     }
+                    drop(computing);
                     self.audit_caches(
                         context,
                         node,
@@ -2181,7 +2211,6 @@ impl<'a> Scratch<'a> {
             node,
             matches,
             MatchedContext {
-                parent_inherited_groups: std::array::from_fn(|group| parent_record.payloads[group].as_ptr() as usize),
                 parent_color: parent_record.payloads.current_color(),
                 parent_inherited_values: parent_record.payloads.inherited_values(),
                 parent_dependency_flags: parent_record.facts().publication_dependency_flags(),
@@ -2238,7 +2267,6 @@ impl<'a> Scratch<'a> {
             node,
             matches,
             MatchedContext {
-                parent_inherited_groups: inherited.groups,
                 parent_color: inherited.color,
                 parent_inherited_values: inherited.inherited_values,
                 parent_dependency_flags: inherited.dependency_flags,
@@ -2551,7 +2579,6 @@ struct PseudoElementInheritance<'r> {
     inherited_values: crate::css::computed_value_types::InheritedSetValues,
     /// What a view of that element says its style depends on.
     dependency_flags: u8,
-    groups: [usize; super::super::computed::ENGINE_INHERITED_GROUP_COUNT],
     color: u32,
     /// The custom properties the element hands down, and the ones it holds.
     handed_down: super::records::HeldCustomProperties,
@@ -2583,7 +2610,6 @@ impl<'r> PseudoElementInheritance<'r> {
                 || element.facts().publication_dependency_flags(),
                 |view| view.dependency_flags,
             ),
-            groups: std::array::from_fn(|group| inherited_payloads[group].as_ptr() as usize),
             color: context
                 .records
                 .current_color_of(node)
@@ -2654,9 +2680,46 @@ struct ComputedFacts {
 // buffer holds no reference between elements.
 unsafe impl Send for Scratch<'_> {}
 
+/// Several workers can reach their first element with the same matched declarations at once.
+/// Give the first one a chance to fill the cache before the others look. Only the first computation
+/// in a slot ever holds anyone up, even if its result cannot be cached. A hash collision can cost
+/// a wait or allow redundant work. The cache still checks the full key.
+#[derive(Default)]
+struct FirstComputation {
+    hash: std::sync::OnceLock<u64>,
+    finished: std::sync::OnceLock<()>,
+}
+
+struct Computing<'a>(&'a FirstComputation);
+
+impl Drop for Computing<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.finished.set(());
+    }
+}
+
+impl FirstComputation {
+    fn start(&self, hash: u64, waited: &mut bool) -> Option<Computing<'_>> {
+        if self.finished.get().is_none() {
+            if self.hash.set(hash).is_ok() {
+                return Some(Computing(self));
+            }
+            if self.hash.get() == Some(&hash) {
+                self.finished.wait();
+                *waited = true;
+            }
+        }
+        None
+    }
+}
+
+type FirstComputations = [FirstComputation; 256];
+
 /// The scratch of every thread of the pool, plus one for a traversal on the calling thread. Each
 /// is boxed, as a scratch is large and moving it costs more than the pass of one element.
 struct Scratches<'a> {
+    parallel: std::sync::OnceLock<std::sync::Arc<ParallelCandidates>>,
+    first_computations: std::sync::OnceLock<Box<FirstComputations>>,
     pool: Option<&'a rayon::ThreadPool>,
     slots: Vec<Mutex<Option<Box<Scratch<'a>>>>>,
 }
@@ -2730,6 +2793,15 @@ fn style_trees<'scope, 'a: 'scope>(
     hand_off_size: usize,
 ) -> VecDeque<Queued> {
     scratches.with(context, |scratch| {
+        if scope.is_some() && context.uses_caches && scratch.sharing.parallel.is_none() {
+            scratch.sharing.parallel = Some(scratches.parallel.get_or_init(Default::default).clone());
+        }
+        let first_computations = (scope.is_some() && context.uses_caches).then(|| {
+            scratches
+                .first_computations
+                .get_or_init(|| Box::new(std::array::from_fn(|_| FirstComputation::default())))
+                .as_ref()
+        });
         let mut remaining_at_current_depth = discovered.len();
         while let Some(Queued {
             node,
@@ -2780,6 +2852,7 @@ fn style_trees<'scope, 'a: 'scope>(
                     };
                     scratch.style_element(
                         context,
+                        first_computations,
                         node,
                         reasons,
                         hint & (PARENT_CHANGED | PARENT_RESTYLED | CONTAINERS_MOVED | RECOMPUTE_SELF),
@@ -3031,6 +3104,8 @@ fn style_queued<T: Sync>(
 ) -> Statistics {
     let workers = pool.map_or(0, rayon::ThreadPool::current_num_threads);
     let scratches = Scratches {
+        parallel: Default::default(),
+        first_computations: Default::default(),
         pool,
         slots: (0..=workers).map(|_| Mutex::new(None)).collect(),
     };
@@ -3137,7 +3212,7 @@ fn style_queued<T: Sync>(
 pub(super) fn style_chain(context: &PassContext<'_>, chain: &[StyleNodeID]) -> Statistics {
     let mut scratch = Box::new(Scratch::new(context));
     for &node in chain {
-        scratch.style_element(context, node, None, PARENT_CHANGED);
+        scratch.style_element(context, None, node, None, PARENT_CHANGED);
         if !context.records.computed(node) {
             break;
         }

@@ -161,7 +161,11 @@ public:
 
     // Installs the extension in the packed file at the path, which the user picked, once the user accepts the prompt
     // that this has the UI show. Nothing is copied into the profile for good or loaded before then.
-    void begin_extension_install(StringView path);
+    enum class ExtensionInstallSource {
+        File,
+        Installed,
+    };
+    void begin_extension_install(StringView source, ExtensionInstallSource = ExtensionInstallSource::File);
     void answer_extension_install(u64 request_id, bool accepted);
     // Enables, disables or removes an extension that the user installed, which loads or unloads it at once. What cannot
     // take effect at once, as in a browser that does not own the profile, does at the next start, which the UI tells.
@@ -186,6 +190,20 @@ public:
     ErrorOr<void, String> open_extension_popup(ViewImplementation& owner_view, StringView extension_id);
     // The URL of the popup that open_extension_popup() would open, or why it would not.
     ErrorOr<URL::URL, String> extension_popup_url(ViewImplementation const& owner_view, StringView extension_id) const;
+    ErrorOr<void, String> open_extension_sidebar(u64 window_id, Extension const&);
+    ErrorOr<void, String> open_extension_sidebar(u64 window_id, Extension const&, Optional<u64> tab_id);
+    ErrorOr<void, String> close_extension_side_panel(u64 window_id, Extension const&, Optional<u64> tab_id);
+    void refresh_extension_sidebar(u64 window_id, bool tab_changed = false);
+    void refresh_extension_sidebars(StringView extension_id);
+    void extension_sidebar_opened(u64 view_id);
+    bool close_extension_sidebar(u64 window_id, StringView extension_id);
+    void close_extension_sidebar_view(u64 view_id);
+    void close_extension_sidebar_for_tab(u64 window_id, u64 tab_id);
+    void close_extension_sidebars_in_window(u64 window_id);
+    void close_all_extension_sidebars();
+    bool can_toggle_extension_sidebar(Extension const&, Optional<u64> tab_id) const;
+    bool extension_sidebar_is_open(u64 window_id, StringView extension_id) const;
+    bool extension_sidebar_may_show(u64 view_id, URL::URL const&) const;
     void close_extension_popup(u64 owner_view_id);
     void close_all_extension_popups();
     ExtensionPopup* extension_popup_of_tab(u64 owner_view_id);
@@ -259,6 +277,7 @@ public:
     virtual Vector<u64> platform_presentation_drm_format_modifiers() const { return {}; }
 
     virtual OwnPtr<PictureInPictureWindow> create_picture_in_picture_window(WebContentPage& requesting_page, CanonicalTraversable&, Gfx::IntSize video_size);
+    virtual OwnPtr<ExtensionSidebar> create_extension_sidebar(ViewImplementation&, u64 window_id, String extension_id);
     virtual OwnPtr<ExtensionPopup> create_extension_popup(ViewImplementation& owner_view, String extension_id);
     // An extension was loaded.
     virtual void extensions_did_change() { }
@@ -844,6 +863,10 @@ private:
     // The extensions whose background pages wait for start_extension_background_page_for_testing().
     HashTable<String> m_extensions_held_from_start_for_testing;
     // The popup that each tab has open, by the ID of the tab's view.
+    ExtensionSidebar* visible_extension_sidebar(u64 window_id) const;
+    ExtensionSidebar* extension_sidebar_for_scope(u64 window_id, Optional<u64> tab_id) const;
+    HashMap<u64, NonnullOwnPtr<ExtensionSidebar>> m_extension_sidebars;
+    HashMap<u64, String> m_extension_sidebars_to_open_on_activation;
     HashMap<u64, NonnullOwnPtr<ExtensionPopup>> m_extension_popups;
     struct ExtensionPopupStateWaiter {
         String state;

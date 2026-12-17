@@ -17,12 +17,14 @@
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/ExtensionInstall.h>
 #include <UI/Qt/ExtensionPopover.h>
+#include <UI/Qt/ExtensionSidePanel.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/RemoteDownloads.h>
 #include <UI/Qt/RemoteView.h>
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Tab.h>
+#include <UI/Qt/WebContentView.h>
 #include <UI/Qt/WebUIPage.h>
 #include <UI/Qt/WindowToolbar.h>
 
@@ -558,9 +560,44 @@ void HubConnection::extension_actions_changed(Vector<Hub::ExtensionAction> actio
 {
     set_extension_actions(move(actions), has_loaded_extensions);
     for (auto* widget : QApplication::topLevelWidgets()) {
-        if (auto* window = as_if<BrowserWindow>(widget))
+        if (auto* window = as_if<BrowserWindow>(widget)) {
             window->toolbar().update_extensions_button();
+            window->update_extension_side_panel_header();
+        }
     }
+}
+
+static ExtensionSidePanel* extension_side_panel(u64 view_id)
+{
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        if (auto* window = as_if<BrowserWindow>(widget)) {
+            if (auto* panel = window->extension_side_panel(view_id))
+                return panel;
+        }
+    }
+    return nullptr;
+}
+
+void HubConnection::extension_sidebar_open(u64 view_id, u64 window_key, String extension_id)
+{
+    if (auto* window = as_if<BrowserWindow>(Application::window_with_hub_key(window_key))) {
+        window->open_extension_side_panel(view_id, move(extension_id));
+        async_extension_sidebar_opened(view_id);
+    } else {
+        async_destroy_view(view_id);
+    }
+}
+
+void HubConnection::extension_sidebar_visibility(u64 view_id, bool visible)
+{
+    if (auto* panel = extension_side_panel(view_id))
+        panel->browser_window().set_extension_side_panel_visible(*panel, visible);
+}
+
+void HubConnection::extension_sidebar_close(u64 view_id)
+{
+    if (auto* panel = extension_side_panel(view_id))
+        panel->browser_window().close_extension_side_panel(*panel);
 }
 
 // The popup shows in the window of the tab that it is part of, while that window shows the tab. Otherwise, the user has

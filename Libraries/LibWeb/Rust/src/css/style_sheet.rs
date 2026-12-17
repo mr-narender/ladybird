@@ -1075,6 +1075,51 @@ mod tests {
     }
 
     #[test]
+    fn shared_sheet_notes_font_rules_including_nested_ones() {
+        let parsed = parse(".item { font-family: Family }");
+        assert!(!parsed.has_font_rules);
+        assert!(parse("@media all { @font-face { font-family: Family; src: local(Test) } }").has_font_rules);
+        assert!(parse("@font-feature-values Family { @styleset { nice: 1 } }").has_font_rules);
+        assert!(parse("@font-palette-values --colors { font-family: Family }").has_font_rules);
+    }
+
+    #[test]
+    fn counter_styles_follow_edits_to_an_imported_sheet() {
+        let parent = sheet(&parse("@import 'other.css';"));
+        let child = sheet(&parse(".item { list-style-type: custom }"));
+        let import = crate::css::rule::rule_list_identity_at(parent.rules(), 0);
+        parent.set_import(import, Some(child.clone()));
+        let collects_counter_styles = || {
+            let mut rules = crate::css::counter_style::CounterStyleRules::default();
+            rules.add_rules_from_sheet(&parent, 0);
+            !rules.is_empty()
+        };
+        assert!(!collects_counter_styles());
+        let counter = sheet(&parse("@counter-style custom { system: cyclic; symbols: x; }"));
+        child.rules.insert(0, counter.rules.rule_at(0));
+        assert!(collects_counter_styles());
+        child.rules.remove(0);
+        assert!(!collects_counter_styles());
+    }
+
+    #[test]
+    fn counter_style_rules_follow_edits_to_a_shared_sheet() {
+        let parsed = parse(".item { list-style-type: custom }");
+        let first = sheet(&parsed);
+        let second = sheet(&parsed);
+        let counter = sheet(&parse(
+            "@media all { @counter-style custom { system: cyclic; symbols: x; } }",
+        ));
+        let has_counter_styles = crate::css::rule::read::rust_rule_list_has_counter_style_rules;
+        assert!(has_counter_styles(counter.rules()));
+        first.rules.insert(0, counter.rules.rule_at(0));
+        assert!(has_counter_styles(first.rules()));
+        assert!(!has_counter_styles(second.rules()));
+        first.rules.remove(0);
+        assert!(!has_counter_styles(first.rules()));
+    }
+
+    #[test]
     fn layer_names_follow_edits_to_initially_unlayered_sheets() {
         let parsed = parse(".item { color: green }");
         assert!(!parsed.has_layer_or_import_rules);

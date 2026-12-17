@@ -79,11 +79,12 @@ public:
     enum class ContentBlocking : u8 {
         Disabled,
         Enabled,
+        EnabledWithoutRedirects,
     };
 
     static NonnullRefPtr<NetworkLoader> create(ClientProvider, ContentBlocking, MayReadLocalFile);
 
-    static ClientProvider client_provider_for(BrowsingSession&, Optional<u64> performance_owner, Optional<NavigationFrame> = {});
+    static ClientProvider client_provider_for(BrowsingSession&, Optional<u64> performance_owner, Optional<NavigationFrame> = {}, RefPtr<PartitionedRequestServerClient> previous_client = {});
 
     void set_disk_cache_enabled_for_testing() { m_disk_cache_enabled_for_testing = true; }
 
@@ -112,7 +113,8 @@ public:
 private:
     NetworkLoader(ClientProvider, ContentBlocking, MayReadLocalFile);
 
-    bool content_blocking_applies_to(Web::Fetch::Engine::NetworkLoadRequest const&) const;
+    virtual bool content_blocking_enabled_for_url(Optional<URL::URL> const&) const override;
+    virtual bool allows_content_blocker_redirects() const override { return m_content_blocking == ContentBlocking::Enabled; }
     RefPtr<Web::Fetch::Engine::NetworkTransportHandle> load_over_the_network(Web::Fetch::Engine::NetworkLoadRequest&, OnHeadersReceived, OnDataReceived, OnCachedBodyAvailable, OnComplete, Requests::RequestClient::TransferLease);
     void load_local_file(Web::Fetch::Engine::NetworkLoadRequest&, OnHeadersReceived, OnDataReceived, OnComplete);
     void load_local_resource(Web::Fetch::Engine::NetworkLoadRequest&, OnHeadersReceived, OnDataReceived, OnComplete);

@@ -113,12 +113,18 @@ NetworkLoader::NetworkLoader(ClientProvider client_provider, ContentBlocking con
 {
 }
 
-NetworkLoader::ClientProvider NetworkLoader::client_provider_for(BrowsingSession& session, Optional<u64> performance_owner, Optional<NavigationFrame> frame)
+NetworkLoader::ClientProvider NetworkLoader::client_provider_for(BrowsingSession& session, Optional<u64> performance_owner, Optional<NavigationFrame> frame, RefPtr<PartitionedRequestServerClient> previous_client)
 {
-    return [weak_session = session.make_weak_ptr(), performance_owner, frame](Optional<NavigationRequestSites> const& sites) -> ErrorOr<NonnullRefPtr<PartitionedRequestServerClient>> {
+    return [weak_session = session.make_weak_ptr(), performance_owner, frame, previous_client = move(previous_client)](Optional<NavigationRequestSites> const& sites) -> ErrorOr<NonnullRefPtr<PartitionedRequestServerClient>> {
         auto session = weak_session.strong_ref();
         if (!session)
             return Error::from_string_literal("The browsing session has ended");
+        if (previous_client && sites.has_value() && previous_client->sites() == sites && previous_client->client().is_open()) {
+            auto id = previous_client->client_id();
+            auto instance = RequestServerManager::the().instance_for_client(id);
+            if (instance && &instance->session() == session.ptr() && instance->navigation_client_matches(id, performance_owner, frame))
+                return NonnullRefPtr { *previous_client };
+        }
         return PartitionedRequestServerClient::connect(*session, sites, performance_owner, frame);
     };
 }
@@ -129,9 +135,10 @@ void NetworkLoader::requester_did_close()
     ExtensionWebRequests::requester_did_close(m_resource_requester_id);
 }
 
-bool NetworkLoader::content_blocking_applies_to(Web::Fetch::Engine::NetworkLoadRequest const& request) const
+bool NetworkLoader::content_blocking_enabled_for_url(Optional<URL::URL> const& top_level_creation_url) const
 {
-    auto const& top_level_creation_url = request.top_level_creation_url();
+    if (m_content_blocking == ContentBlocking::Disabled)
+        return false;
     if (!top_level_creation_url.has_value())
         return true;
     auto site = Web::content_blocking_site(*top_level_creation_url);
@@ -143,9 +150,9 @@ RefPtr<Web::Fetch::Engine::NetworkTransportHandle> NetworkLoader::load(Web::Fetc
     auto const& url = request.url().value();
     request.start_timer();
 
-    if (m_content_blocking == ContentBlocking::Enabled && content_blocking_applies_to(request)) {
+    if (!url.scheme().is_one_of("http"sv, "https"sv) && content_blocking_enabled_for_url(request.top_level_creation_url())) {
         auto source_url = request.source_url().value_or(url);
-        if (Web::ContentBlocker::the().is_filtered(url, source_url, request.destination(), request.initiator_type(), request.request_mode())) {
+        if (Web::ContentBlocker::the().is_filtered(url, source_url, request.destination(), request.initiator_type(), request.request_mode(), request.method())) {
             on_complete(false, {}, "Request was blocked"sv, {});
             return nullptr;
         }

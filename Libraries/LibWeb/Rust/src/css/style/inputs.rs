@@ -895,6 +895,14 @@ impl RetainedState {
         self.projection.language_tag_of(node)
     }
 
+    pub(super) fn generic_font_language(&self, node: StyleNodeID) -> bridge::GenericFontLanguage {
+        if cfg!(target_os = "macos") {
+            bridge::GenericFontLanguage::from_tag(self.element_language_tag(node))
+        } else {
+            bridge::GenericFontLanguage::Default
+        }
+    }
+
     /// The language tag a text node's transform reads: the one its DOM parent element resolves to.
     /// A text node under a shadow root or the document has no element above it and reads none.
     pub(crate) fn text_language_tag(&self, node: StyleNodeID) -> &[u16] {
@@ -957,6 +965,7 @@ impl RetainedState {
     }
 
     /// Record whether the text node holds the value of a password input.
+    #[cfg(test)]
     pub fn set_text_is_password_input(&mut self, node: StyleNodeID, value: bool) {
         self.tree.set_text_is_password_input(node, value);
     }
@@ -967,6 +976,7 @@ impl RetainedState {
     }
 
     /// Record which kind of tree the text node arrived in.
+    #[cfg(test)]
     pub fn set_text_is_in_user_agent_shadow_tree(&mut self, node: StyleNodeID, value: bool) {
         self.tree.set_text_is_in_user_agent_shadow_tree(node, value);
     }
@@ -1152,10 +1162,14 @@ impl RetainedState {
         sheet
     }
 
+    pub(crate) fn keyframes_read_parent_reset_values(&self, node: StyleNodeID) -> bool {
+        self.keyframes_reading_parent_reset_values.contains(&node)
+    }
+
     /// Keep whether the keyframes of the animations of `node`, as the host sampled them, say
     /// `inherit` for a property that does not inherit.
     pub(crate) fn note_keyframes_read_parent_reset_values(&mut self, node: StyleNodeID, reads: bool) {
-        if reads == self.keyframes_reading_parent_reset_values.contains(&node) {
+        if reads == self.keyframes_read_parent_reset_values(node) {
             return;
         }
         match reads {

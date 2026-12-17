@@ -11,6 +11,7 @@
 #include <AK/ByteBuffer.h>
 #include <AK/ByteString.h>
 #include <AK/Function.h>
+#include <AK/HashTable.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/Optional.h>
 #include <AK/OwnPtr.h>
@@ -137,6 +138,7 @@ struct ExtensionActionState {
     Optional<Array<u8, 4>> badge_background_color;
     Optional<Array<u8, 4>> badge_text_color;
     bool enabled { true };
+    bool opens_sidebar { false };
     // The path of the extension URL of the popup that a click opens, if one does.
     Optional<String> popup_url_path;
     // Whether the popup is one that the extension set, rather than that of the manifest.
@@ -147,6 +149,11 @@ struct ExtensionActionState {
     u32 icon_width { 0 };
     u32 icon_height { 0 };
     ByteBuffer icon_rgba;
+};
+
+struct ExtensionSidebarState {
+    ExtensionActionState action;
+    String path;
 };
 
 // A navigation, or a change of a frame's document, that the webNavigation listeners of extensions may see.
@@ -196,6 +203,8 @@ struct ExtensionWebRequest {
     Vector<HTTP::Header> request_headers;
     // The status code and the headers of the response, for onHeadersReceived and the events after it.
     Optional<u32> status_code;
+    ByteString status_line {};
+    ByteString ip {};
     Vector<HTTP::Header> response_headers;
     // Whether the response is one that the HTTP cache stored.
     bool from_cache { false };
@@ -379,7 +388,15 @@ public:
     void pages_process_lost();
 
     bool has_browser_action() const { return m_has_browser_action; }
+    bool has_sidebar_action() const { return m_has_sidebar_action; }
+    bool has_side_panel_permission() const { return m_has_side_panel_permission; }
+    bool opens_sidebar_on_click() const;
+    void register_side_panel(u64 window_id, u64 tab_id);
+    void update_side_panel_registration(FFI::FfiPlacementEvent const&);
+    bool has_side_panel_registration(u64 window_id, Optional<u64> tab_id) const;
+    bool has_sidebar() const { return has_sidebar_action() || has_side_panel_permission(); }
     Optional<String> const& action_icon_url_path() const { return m_action_icon_url_path; }
+    Optional<String> const& sidebar_icon_url_path() const { return m_sidebar_icon_url_path; }
     // The URL of the page that the extension's toolbar button opens in a popup for the tab, or for any tab without
     // one of its own, if the extension or the manifest names a file of the extension for it, or why it has none.
     ErrorOr<URL::URL, String> popup_url(Optional<u64> tab_id = {}) const;
@@ -394,6 +411,9 @@ public:
     // The URL that runtime.setUninstallURL() set, which opens once the user removes the extension.
     Optional<String> uninstall_url() const;
     // What the extension's toolbar button shows for the tab, or for any tab without values of its own.
+    Optional<ExtensionActionState> toolbar_state(Optional<u64> tab_id, bool sidebar) const;
+    bool has_side_panel(Optional<u64> tab_id) const;
+    Optional<ExtensionSidebarState> sidebar_state(Optional<u64> tab_id) const;
     Optional<ExtensionActionState> action_state(Optional<u64> tab_id) const;
     Vector<u64> action_tabs() const;
     // Forgets what the extension set its toolbar button to show for the tab. Returns whether it set anything.
@@ -454,6 +474,7 @@ public:
     // The save dialog of a download closed. Whether the download may start.
     bool download_save_as_ended() const;
     bool has_cookie_access() const;
+    u64 manifest_version() const;
 
     bool has_api_permission(StringView name) const;
     // What a call of history.search() with the arguments asks the UI for, see ExtensionPlaces.h, or the error of the call.
@@ -604,7 +625,12 @@ private:
     u64 m_load_serial { 0 };
     Optional<URL::URL> m_background_page_url;
     bool m_has_browser_action { false };
+    bool m_has_sidebar_action { false };
+    bool m_has_side_panel_permission { false };
+    HashTable<u64> m_side_panel_windows;
+    HashTable<u64> m_side_panel_tabs;
     Optional<String> m_action_icon_url_path;
+    Optional<String> m_sidebar_icon_url_path;
     Optional<String> m_options_url_path;
     OwnPtr<ExtensionBackgroundPage> m_background_page;
     String m_api_bootstrap_json;

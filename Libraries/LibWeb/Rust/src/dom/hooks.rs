@@ -636,8 +636,6 @@ pub struct ElementStepHooks {
     pub disabled_state_may_have_changed: unsafe extern "C" fn(element: RawNodeRef),
     /// See [`form_owner_changed`].
     pub form_owner_changed: unsafe extern "C" fn(element: RawNodeRef, old_form: RawNullableNodeRef),
-    /// See [`set_has_form_or_fieldset_element`].
-    pub set_has_form_or_fieldset_element: unsafe extern "C" fn(document: RawNodeRef),
     /// See [`click_labeled_control`].
     pub click_labeled_control: unsafe extern "C" fn(label: RawNodeRef, event: RawEventRef, control: RawNodeRef) -> bool,
     /// See [`create_dom_token_list`].
@@ -704,7 +702,7 @@ pub struct ElementStepHooks {
         element: RawNodeRef,
         hyperlink_suffix: usize,
         user_involvement: u8,
-        in_new_top_level_traversable: bool,
+        in_new_top_level_traversable: u8,
     ),
     /// See [`download_the_hyperlink`].
     pub download_the_hyperlink:
@@ -717,6 +715,8 @@ pub struct ElementStepHooks {
     pub set_slider_fill_width: unsafe extern "C" fn(fill: RawNodeRef, has_width: bool, percentage: f64),
     /// See [`invalidate_style_after_validity_change`].
     pub invalidate_style_after_validity_change: unsafe extern "C" fn(element: RawNodeRef),
+    /// See [`invalidate_style_after_form_control_left`].
+    pub invalidate_style_after_form_control_left: unsafe extern "C" fn(old_parent: RawNodeRef),
     /// See [`is_fully_active`].
     pub is_fully_active: unsafe extern "C" fn(document: RawNodeRef) -> bool,
     /// See [`is_search_cancel_button`].
@@ -762,9 +762,6 @@ pub struct ElementStepHooks {
         context: *mut c_void,
         on_file: unsafe extern "C" fn(context: *mut c_void, file: NonNull<c_void>),
     ),
-    /// See [`face_submission_value`].
-    pub face_submission_value:
-        unsafe extern "C" fn(element: RawNodeRef, entry_list: NonNull<c_void>) -> FaceSubmissionValue,
     /// See [`choose_a_navigable_for_form`].
     pub choose_a_navigable_for_form: unsafe extern "C" fn(
         form: RawNodeRef,
@@ -1138,15 +1135,6 @@ pub(crate) fn form_owner_changed(main_thread: &mut MainThread<'_>, element: Node
     unsafe { (hooks(main_thread).element_steps.form_owner_changed)(element, old_form.into()) };
 }
 
-/// Tells `document` that a form or fieldset element was connected to it.
-///
-/// Allocates nothing. Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn set_has_form_or_fieldset_element(main_thread: &mut MainThread<'_>, document: NodeRef) {
-    // SAFETY: The callback is called on the main thread with a live document.
-    unsafe { (hooks(main_thread).element_steps.set_has_form_or_fieldset_element)(document) };
-}
-
 /// Fires a click event at `control`, the labeled control of `label`, a label element whose activation behavior runs for
 /// `event`, a MouseEvent, as other browsers do: a copy of `event` that keeps its properties, with its offsets relative
 /// to `control`. Answers false, and fires nothing, for a click that ended a drag selection, which leaves the selected
@@ -1171,6 +1159,19 @@ pub(crate) fn click_labeled_control(
 pub(crate) fn invalidate_style_after_validity_change(main_thread: &mut MainThread<'_>, element: NodeRef) {
     // SAFETY: The callback is called on the main thread with a live element.
     unsafe { (hooks(main_thread).element_steps.invalidate_style_after_validity_change)(element) };
+}
+
+/// Record validity changes for forms and fieldsets at and above `old_parent` after a control left.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(super) fn invalidate_style_after_form_control_left(main_thread: &mut MainThread<'_>, old_parent: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live node.
+    unsafe {
+        (hooks(main_thread)
+            .element_steps
+            .invalidate_style_after_form_control_left)(old_parent);
+    }
 }
 
 /// Whether `document` is fully active.
@@ -1598,44 +1599,6 @@ pub(crate) fn selected_files(main_thread: &mut MainThread<'_>, input: NodeRef) -
     //         returns.
     unsafe { (hooks(main_thread).element_steps.selected_files)(input, (&raw mut files).cast(), on_file) };
     files
-}
-
-/// What the submission value of a form-associated custom element is.
-/// https://html.spec.whatwg.org/multipage/custom-elements.html#face-submission-value
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FaceSubmissionValueKind {
-    /// Null.
-    Null,
-    /// A list of entries, which C++ appended to the entry list.
-    Entries,
-    /// A File, whose cell C++ lends.
-    File,
-    /// A string, a raw AK::Utf16String that C++ hands over.
-    String,
-}
-
-/// The submission value of a form-associated custom element, as C++ returns it.
-#[repr(C)]
-pub struct FaceSubmissionValue {
-    pub kind: FaceSubmissionValueKind,
-    pub file: *mut c_void,
-    pub string: usize,
-}
-
-/// The submission value of `element`, a form-associated custom element, which C++ keeps. Where it is a list of entries,
-/// C++ appends each of them to the entry list `entry_list` and answers Entries.
-/// https://html.spec.whatwg.org/multipage/custom-elements.html#face-submission-value
-///
-/// Allocates. Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn face_submission_value(
-    main_thread: &mut MainThread<'_>,
-    element: NodeRef,
-    entry_list: NonNull<c_void>,
-) -> FaceSubmissionValue {
-    // SAFETY: The callback is called on the main thread with a live element and a live entry list.
-    unsafe { (hooks(main_thread).element_steps.face_submission_value)(element, entry_list) }
 }
 
 /// The navigable that C++ chose for a form submission.
@@ -3352,6 +3315,9 @@ pub struct HyperlinkActivationFacts {
     pub is_mouse_event: bool,
     /// Whether the event is a MouseEvent with the modifier key of the platform for opening a link in a new tab.
     pub platform_ctrl_key: bool,
+    /// Whether that is the only modifier key of the event, with which the browser opens the link in a background tab,
+    /// and an event that script dispatched may open it there too.
+    pub opens_in_background_tab: bool,
     /// Whether the element is editable or an editing host.
     pub is_editable_or_editing_host: bool,
     /// The user navigation involvement of the event, as HTML::UserNavigationInvolvement numbers it.
@@ -3374,8 +3340,17 @@ pub(crate) fn hyperlink_activation_facts(
     unsafe { (hooks(main_thread).element_steps.hyperlink_activation_facts)(element, event) }
 }
 
-/// Follows the hyperlink that `element` creates, with `hyperlink_suffix` and `user_involvement`, and with
-/// `in_new_top_level_traversable` as if it had target="_blank" and rel="noopener".
+/// Where a hyperlink is followed, laid out as C++'s DOM::Element::InNewTopLevelTraversable.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InNewTopLevelTraversable {
+    No,
+    InForeground,
+    InBackground,
+}
+
+/// Follows the hyperlink that `element` creates, with `hyperlink_suffix` and `user_involvement`, and in a new top-level
+/// traversable as if it had target="_blank" and rel="noopener" unless `in_new_top_level_traversable` is No.
 /// https://html.spec.whatwg.org/multipage/links.html#following-hyperlinks-2
 ///
 /// Can run script, allocate and change the tree.
@@ -3384,7 +3359,7 @@ pub(crate) fn follow_the_hyperlink(
     element: NodeRef,
     hyperlink_suffix: Option<&ak::Utf16String>,
     user_involvement: u8,
-    in_new_top_level_traversable: bool,
+    in_new_top_level_traversable: InNewTopLevelTraversable,
 ) {
     // SAFETY: The callback is called on the main thread with a live element, and the suffix lives for the call.
     unsafe {
@@ -3392,7 +3367,7 @@ pub(crate) fn follow_the_hyperlink(
             element,
             hyperlink_suffix.map_or(0, ak::Utf16String::raw_identity),
             user_involvement,
-            in_new_top_level_traversable,
+            in_new_top_level_traversable as u8,
         );
     }
 }
