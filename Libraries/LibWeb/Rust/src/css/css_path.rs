@@ -8,7 +8,8 @@ use std::sync::{Arc, OnceLock};
 
 struct PathData {
     parsed: crate::svg::ParsedPath,
-    serialized: OnceLock<Vec<u16>>,
+    // NB: Boxed rather than a Vec, as the serialization never grows, which keeps the shared allocation within 64 bytes.
+    serialized: OnceLock<Box<[u16]>>,
 }
 
 /// Shared parsed path instructions, with serialization produced only when requested.
@@ -40,12 +41,17 @@ impl CssPath {
         unsafe { &*(self.raw as *const PathData) }
     }
 
+    pub(crate) fn parsed(&self) -> Option<&crate::svg::ParsedPath> {
+        (self.raw != 0).then(|| &self.data().parsed)
+    }
+
     pub(crate) fn units(&self) -> &[u16] {
         if self.raw == 0 {
             return &[];
         }
         let data = self.data();
-        data.serialized.get_or_init(|| data.parsed.serialize_utf16())
+        data.serialized
+            .get_or_init(|| data.parsed.serialize_utf16().into_boxed_slice())
     }
 
     /// Hash the path consistently with `PartialEq`, without serializing it.
@@ -58,7 +64,7 @@ impl CssPath {
         self.data().parsed.write_content_hash(hasher);
     }
 
-    pub(crate) fn to_gfx_path(&self) -> libgfx_rust::path::OwnedPath {
+    pub(crate) fn to_gfx_path(&self) -> libgfx_rust::path::Path {
         self.data().parsed.to_gfx_path()
     }
 }
@@ -90,13 +96,6 @@ impl std::fmt::Debug for CssPath {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.units().fmt(formatter)
     }
-}
-
-/// # Safety
-/// `path` must be a live, nonempty CSS path. The caller owns the returned Gfx::Path.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_css_path_to_gfx_path(path: &CssPath) -> *mut std::ffi::c_void {
-    path.to_gfx_path().into_raw()
 }
 
 #[cfg(test)]

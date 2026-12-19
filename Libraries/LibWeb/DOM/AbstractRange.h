@@ -8,8 +8,9 @@
 
 #pragma once
 
-#include <LibJS/Forward.h>
-#include <LibWeb/Bindings/Wrappable.h>
+#include <LibWeb/Bindings/AbstractRange.h>
+#include <LibWeb/Bindings/RustInterface.h>
+#include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/Forward.h>
 #include <LibWebCommon/WebIDL/Types.h>
 
@@ -22,21 +23,20 @@ struct BoundaryPoint {
 };
 
 // https://dom.spec.whatwg.org/#abstractrange
-class WEB_API AbstractRange : public Bindings::GCAllocatedWrappable {
-    WEB_WRAPPABLE(AbstractRange, Bindings::GCAllocatedWrappable);
+class WEB_API AbstractRange : public Bindings::RustInterfaceCell {
+    WEB_RUST_INTERFACE(AbstractRange, abstract_range)
 
 public:
-    static constexpr size_t start_container_offset() { return offsetof(AbstractRange, m_start_container); }
-    static constexpr size_t end_container_offset() { return offsetof(AbstractRange, m_end_container); }
-    virtual ~AbstractRange() override;
+    template<typename T>
+    bool fast_is() const = delete;
 
-    BoundaryPoint start() const { return { m_start_container, m_start_offset }; }
-    GC::Ref<Node> start_container() const { return m_start_container; }
-    WebIDL::UnsignedLong start_offset() const { return m_start_offset; }
+    BoundaryPoint start() const { return { start_container(), start_offset() }; }
+    GC::Ref<Node> start_container() const { return *core().start_container; }
+    WebIDL::UnsignedLong start_offset() const { return core().start_offset; }
 
-    BoundaryPoint end() const { return { m_end_container, m_end_offset }; }
-    GC::Ref<Node> end_container() const { return m_end_container; }
-    WebIDL::UnsignedLong end_offset() const { return m_end_offset; }
+    BoundaryPoint end() const { return { end_container(), end_offset() }; }
+    GC::Ref<Node> end_container() const { return *core().end_container; }
+    WebIDL::UnsignedLong end_offset() const { return core().end_offset; }
 
     // https://dom.spec.whatwg.org/#range-collapsed
     bool collapsed() const
@@ -44,6 +44,8 @@ public:
         // A range is collapsed if its start node is its end node and its start offset is its end offset.
         return start_container() == end_container() && start_offset() == end_offset();
     }
+
+    GC::Ref<Node> common_ancestor_container() const;
 
     bool operator==(AbstractRange const& other) const
     {
@@ -54,15 +56,10 @@ public:
     }
 
 protected:
-    AbstractRange(GC::Ref<Node> start_container, WebIDL::UnsignedLong start_offset, GC::Ref<Node> end_container, WebIDL::UnsignedLong end_offset);
-
-    virtual void visit_edges(GC::Cell::Visitor&) override;
-
-    GC::Ref<Node> m_start_container;
-    WebIDL::UnsignedLong m_start_offset;
-
-    GC::Ref<Node> m_end_container;
-    WebIDL::UnsignedLong m_end_offset;
+    RustFFI::RangeCore const& core() const
+    {
+        return *reinterpret_cast<RustFFI::RangeCore const*>(reinterpret_cast<u8 const*>(this) + RustFFI::RANGE_CORE_OFFSET);
+    }
 };
 
 }

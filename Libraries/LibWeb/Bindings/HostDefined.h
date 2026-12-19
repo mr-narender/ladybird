@@ -7,31 +7,45 @@
 #pragma once
 
 #include <AK/RefPtr.h>
+#include <LibGC/Cell.h>
+#include <LibGC/CellAllocator.h>
 #include <LibGC/Ptr.h>
-#include <LibJS/Runtime/Realm.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 
 namespace Web::Bindings {
 
-struct WEB_API HostDefined : public JS::Realm::HostDefined {
-    enum class PrincipalRealmUnderConstruction {
-        No,
-        Yes,
-    };
+class PrincipalHostDefined;
 
-    HostDefined(GC::Ref<Intrinsics> intrinsics, GC::Ref<WrapperWorld> wrapper_world, GC::Ref<JS::Realm> principal_realm, PrincipalRealmUnderConstruction principal_realm_under_construction = PrincipalRealmUnderConstruction::No);
+class WEB_API HostDefined : public GC::Cell {
+    GC_CELL(HostDefined, GC::Cell);
+    GC_DECLARE_ALLOCATOR(HostDefined);
+
+public:
     virtual ~HostDefined() override;
-    virtual void visit_edges(JS::Cell::Visitor& visitor) override;
 
-    GC::Ref<Intrinsics> intrinsics;
+    template<typename T>
+    bool fast_is() const = delete;
+
+    virtual bool is_principal_host_defined() const { return false; }
+
     GC::Ref<WrapperWorld> wrapper_world;
-    // Principal realms point this at themselves via PrincipalHostDefined's construction path. Non-principal realms must
-    // point at an already-created principal realm with a PrincipalHostDefined.
-    GC::Ref<JS::Realm> principal_realm;
-    // Created on demand by WebAssembly::Detail::get_cache(). The realm is the only owner that traces it, so the wrapper
-    // maps are visited exactly once per collection no matter how many WebAssembly objects are live.
-    RefPtr<WebAssembly::Detail::WebAssemblyCache> wasm_cache;
+
+    // NB: The host defined data of the principal realm of the realm,
+    //     https://whatpr.org/html/9893/webappapis.html#concept-realm-principal-realm, which is the realm itself for a
+    //     principal realm.
+    [[nodiscard]] PrincipalHostDefined& principal_host_defined();
+
+protected:
+    HostDefined(GC::Ref<WrapperWorld>, GC::Ref<PrincipalHostDefined> principal_host_defined);
+    // NB: For a PrincipalHostDefined, which is the host defined data of its own principal realm.
+    explicit HostDefined(GC::Ref<WrapperWorld>);
+
+    virtual void visit_edges(Cell::Visitor&) override;
+
+private:
+    // NB: Null for the host defined data of a principal realm.
+    GC::Ptr<PrincipalHostDefined> m_principal_host_defined;
 };
 
 }

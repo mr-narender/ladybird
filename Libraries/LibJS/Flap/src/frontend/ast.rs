@@ -35,6 +35,8 @@ pub(crate) struct InlineFunctionDeclaration {
     pub(crate) name: String,
     pub(crate) parameters: Vec<Parameter>,
     pub(crate) return_type: Option<Type>,
+    /// Only the profiling variant of the interpreter runs the body.
+    pub(crate) profiling: bool,
     pub(crate) body: Block,
     pub(crate) span: SourceSpan,
 }

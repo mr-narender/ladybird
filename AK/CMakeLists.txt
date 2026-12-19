@@ -4,23 +4,22 @@ set(SOURCES
     ByteString.cpp
     ByteStringImpl.cpp
     CircularBuffer.cpp
-    ConstrainedStream.cpp
-    CountingStream.cpp
+    Demangle.cpp
     Error.cpp
     FFIHelpers.cpp
-    FlyString.cpp
     Format.cpp
-    GenericLexer.cpp
     Hex.cpp
     JsonArray.cpp
     JsonObject.cpp
     JsonParser.cpp
     JsonValue.cpp
+    MathFunctions.cpp
     MemoryStream.cpp
     NumberFormat.cpp
     OptionParser.cpp
     Random.cpp
     StackInfo.cpp
+    StackUnwinder.cpp
     Stream.cpp
     String.cpp
     StringBase.cpp
@@ -56,9 +55,33 @@ else()
     )
 endif()
 
+# The table of static fly strings. See Utf16StringData.h.
+set(UTF16_STATIC_STRING_GENERATOR "${LADYBIRD_SOURCE_DIR}/Meta/Generators/generate_utf16_static_strings.py")
+set(UTF16_STATIC_STRING_MANIFEST "${LADYBIRD_SOURCE_DIR}/Meta/static-fly-string-sources.txt")
+file(STRINGS "${UTF16_STATIC_STRING_MANIFEST}" UTF16_STATIC_STRING_LISTS REGEX "^[^#]")
+list(TRANSFORM UTF16_STATIC_STRING_LISTS PREPEND "${LADYBIRD_SOURCE_DIR}/")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${UTF16_STATIC_STRING_MANIFEST}")
+# NB: The generator writes an output only if it changes, and the depfile names the IDL files and the Python modules
+#     that it reads besides the lists. The ak crate of every cargo build takes the Rust output (see AK/Rust/build.rs).
+add_custom_command(
+    OUTPUT Utf16StaticStringTable.h Utf16StaticStringTable.cpp Utf16StaticStringEntries.h Utf16StaticFlyStrings.rs
+    COMMAND ${Python3_EXECUTABLE} "${UTF16_STATIC_STRING_GENERATOR}"
+            --manifest "${UTF16_STATIC_STRING_MANIFEST}" --source-root "${LADYBIRD_SOURCE_DIR}"
+            --header Utf16StaticStringTable.h --implementation Utf16StaticStringTable.cpp
+            --entries Utf16StaticStringEntries.h --rust Utf16StaticFlyStrings.rs
+            --depfile "${CMAKE_CURRENT_BINARY_DIR}/Utf16StaticStringTable.d"
+    VERBATIM
+    DEPENDS "${UTF16_STATIC_STRING_GENERATOR}" "${UTF16_STATIC_STRING_MANIFEST}" ${UTF16_STATIC_STRING_LISTS}
+    DEPFILE "${CMAKE_CURRENT_BINARY_DIR}/Utf16StaticStringTable.d"
+)
+list(APPEND SOURCES "${CMAKE_CURRENT_BINARY_DIR}/Utf16StaticStringTable.cpp")
+set(LADYBIRD_STATIC_FLY_STRINGS "${CMAKE_CURRENT_BINARY_DIR}/Utf16StaticFlyStrings.rs" PARENT_SCOPE)
+
 ladybird_lib(AK ak)
 
 configure_file(Debug.h.in Debug.h @ONLY)
+
+target_include_directories(AK SYSTEM PRIVATE "${LLVM_LIBC_INCLUDE_DIR}/llvm-libc")
 
 
 if(cpptrace_FOUND AND LADYBIRD_ENABLE_CPPTRACE)
@@ -76,7 +99,7 @@ else()
 endif()
 configure_file(Backtrace.h.in Backtrace.h @ONLY)
 
-target_link_libraries(AK PRIVATE FastFloat::fast_float fmt::fmt simdutf::simdutf)
+target_link_libraries(AK PRIVATE FastFloat::fast_float simdutf::simdutf zmij::zmij)
 
 set(MIMALLOC_VISIBILITY PRIVATE)
 if (NOT BUILD_SHARED_LIBS)
@@ -100,12 +123,7 @@ if (WIN32)
     # FIXME: Windows on ARM
     target_link_libraries(AK PRIVATE clang_rt.builtins-x86_64.lib)
     target_link_libraries(AK PRIVATE Bcrypt.lib)
-    target_link_libraries(AK PRIVATE delayimp.lib)
-    set(DELAYLOAD_DBGHLP_VISIBILITY PRIVATE)
-    if (NOT BUILD_SHARED_LIBS)
-        set(DELAYLOAD_DBGHLP_VISIBILITY INTERFACE)
-    endif()
-    target_link_options(AK ${DELAYLOAD_DBGHLP_VISIBILITY} /DELAYLOAD:dbghelp.dll)
+    ladybird_delay_load(AK dbghelp.dll)
     # FIXME: Add support for building LibUnicode in sanitize
     #   lld-link: error: /failifmismatch: mismatch detected for 'annotate_string':
     #   >>> lagom-ak.lib(Utf16View.cpp.obj) has value 1
@@ -132,6 +150,8 @@ if (ENABLE_INSTALL_HEADERS)
     install(FILES
         ${CMAKE_CURRENT_BINARY_DIR}/Debug.h
         ${CMAKE_CURRENT_BINARY_DIR}/Backtrace.h
+        ${CMAKE_CURRENT_BINARY_DIR}/Utf16StaticStringEntries.h
+        ${CMAKE_CURRENT_BINARY_DIR}/Utf16StaticStringTable.h
         COMPONENT Lagom_Development
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/AK"
     )

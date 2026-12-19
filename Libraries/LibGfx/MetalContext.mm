@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Function.h>
 #include <AK/OwnPtr.h>
+#include <LibCore/EventLoop.h>
 #include <LibGfx/MetalContext.h>
 
 #import <Metal/Metal.h>
@@ -38,6 +40,8 @@ static MTLPixelFormat metal_pixel_format(MetalTextureFormat format)
     switch (format) {
     case MetalTextureFormat::BGRA8:
         return MTLPixelFormatBGRA8Unorm;
+    case MetalTextureFormat::RGBA8:
+        return MTLPixelFormatRGBA8Unorm;
     case MetalTextureFormat::R8:
         return MTLPixelFormatR8Unorm;
     case MetalTextureFormat::RG8:
@@ -46,6 +50,8 @@ static MTLPixelFormat metal_pixel_format(MetalTextureFormat format)
         return MTLPixelFormatR16Unorm;
     case MetalTextureFormat::RG16:
         return MTLPixelFormatRG16Unorm;
+    case MetalTextureFormat::RGBA16Float:
+        return MTLPixelFormatRGBA16Float;
     }
     VERIFY_NOT_REACHED();
 }
@@ -65,8 +71,9 @@ public:
 
     OwnPtr<MetalTexture> create_texture_from_iosurface(Core::IOSurfaceHandle const& iosurface, MetalTextureFormat format, size_t plane) override
     {
+        auto pixel_format = metal_pixel_format(format);
         auto* const descriptor = [[MTLTextureDescriptor alloc] init];
-        descriptor.pixelFormat = metal_pixel_format(format);
+        descriptor.pixelFormat = pixel_format;
         descriptor.width = iosurface.plane_count() > 0 ? iosurface.plane_width(plane) : iosurface.width();
         descriptor.height = iosurface.plane_count() > 0 ? iosurface.plane_height(plane) : iosurface.height();
         descriptor.storageMode = MTLStorageModeShared;
@@ -77,6 +84,31 @@ public:
         if (!texture)
             return {};
         return make<MetalTextureImpl>(texture);
+    }
+
+    bool rows_have_linear_texture_alignment(Core::IOSurfaceHandle const& iosurface, MetalTextureFormat format, size_t plane) const override
+    {
+        auto bytes_per_row = iosurface.plane_count() > 0 ? iosurface.bytes_per_row_of_plane(plane) : iosurface.bytes_per_row();
+        return bytes_per_row % [m_device minimumLinearTextureAlignmentForPixelFormat:metal_pixel_format(format)] == 0;
+    }
+
+    void when_committed_work_is_scheduled(Function<void()>&& callback) override
+    {
+        // The queue schedules its command buffers in the order they were committed.
+        @autoreleasepool {
+            // Metal runs the handler on a thread of its own, so it only hands the callback back to this thread: Running
+            // or destroying it there would race this thread on whatever the callback holds.
+            auto* callback_to_invoke = new Function<void()>(move(callback));
+            auto event_loop = Core::EventLoop::current_weak();
+            id<MTLCommandBuffer> command_buffer = [m_queue commandBuffer];
+            [command_buffer addScheduledHandler:^(id<MTLCommandBuffer>) {
+                event_loop->deferred_invoke([callback_to_invoke] {
+                    (*callback_to_invoke)();
+                    delete callback_to_invoke;
+                });
+            }];
+            [command_buffer commit];
+        }
     }
 
     virtual ~MetalContextImpl() override

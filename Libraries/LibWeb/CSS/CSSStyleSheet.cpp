@@ -7,64 +7,188 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibGC/Cell.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
+#include <LibWeb/CSS/CSSImportRule.h>
+#include <LibWeb/CSS/CSSRuleList.h>
 #include <LibWeb/CSS/CSSStyleSheet.h>
+#include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleSheetImport.h>
-#include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Window.h>
+#include <LibWeb/CSS/StyleSheetState.h>
+#include <LibWeb/DOM/Document.h>
+#include <LibWeb/DOM/Element.h>
 
 namespace Web::CSS {
 
-GC_DEFINE_ALLOCATOR(CSSStyleSheet);
+// What the CSSStyleSheet of a sheet holds it by, as the object is a cell that keeps it alive and traces its edges.
+// It also keeps the observable owner chain alive, which the state only refers to weakly.
+class StyleSheetStateCell final : public GC::Cell {
+    GC_CELL(StyleSheetStateCell, GC::Cell);
+    GC_DECLARE_ALLOCATOR(StyleSheetStateCell);
 
-StyleSheetState* css_style_sheet_from_value(JS::Value value)
-{
-    auto* sheet = value.is_object() ? Bindings::impl_from<CSSStyleSheet>(&value.as_object()) : nullptr;
-    return sheet ? &sheet->state() : nullptr;
+public:
+    explicit StyleSheetStateCell(StyleSheetState& state)
+        : m_state(state)
+    {
+    }
+
+    StyleSheetState& state() const { return m_state; }
+
+    void update_owner_chain()
+    {
+        auto* parent = m_state->parent_style_sheet();
+        m_parent_sheet = parent ? &parent->cssom_sheet() : nullptr;
+        m_owner_import = m_state->owner_import();
+    }
+
+private:
+    virtual void visit_edges(GC::Cell::Visitor& visitor) override
+    {
+        Base::visit_edges(visitor);
+        visitor.visit(m_state);
+        visitor.visit(m_parent_sheet);
+        visitor.visit(m_owner_import);
+    }
+
+    NonnullRefPtr<StyleSheetState> m_state;
+    GC::Ptr<CSSStyleSheet> m_parent_sheet;
+    RefPtr<StyleSheetImport> m_owner_import;
+};
+
+GC_DEFINE_ALLOCATOR(StyleSheetStateCell);
+
+// NB: What the implementation of the sheets in Rust offers to the C++ code of LibWeb.
+extern "C" {
+void* web_css_style_sheet_create(void* state, Parser::ValueParserFFI::NativeStyleSheet const* native);
+void* web_css_style_sheet_state(void* sheet);
 }
 
-JS::Value css_style_sheet(JS::Realm& realm, StyleSheetState& style_sheet)
-{
-    return Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, GC::Ref { style_sheet.cssom_sheet() });
+// NB: What the implementation of the sheets in Rust asks of the C++ code of LibWeb.
+extern "C" {
+void* web_css_style_sheet_construct(void* document, bool has_base_url, FlatPtr base_url, void* media_list, FlatPtr media_text, bool disabled);
+size_t web_css_sheet_state_external_memory_size(void* state);
+bool web_css_sheet_state_location(void* state, FlatPtr* location);
+void* web_css_sheet_state_parent_style_sheet(void* state);
+void* web_css_sheet_state_media(void* state);
+void* web_css_sheet_state_owner_rule(void* state);
+void* web_css_sheet_state_rule_list(void* state);
+Parser::ValueParserFFI::NativeRule const* web_css_sheet_state_parse_rule(void* state, FlatPtr rule);
+void web_css_sheet_state_remove_rule(void* state, u32 index);
+void web_css_sheet_state_replace(void* state, FlatPtr text, WebIDL::Promise* promise);
+void web_css_sheet_state_replace_rules(void* state, FlatPtr text);
+void* web_css_sheet_state_cssom_sheet(void const* companion);
 }
 
-GC::Ref<JS::SyntheticModule> create_css_style_sheet_default_export_module(JS::Realm& realm, StyleSheetState& style_sheet, StringView filename)
+static StyleSheetStateCell& state_cell_of(void* cell)
 {
-    return JS::SyntheticModule::create_default_export_synthetic_module(realm, css_style_sheet(realm, style_sheet), filename);
+    return *static_cast<StyleSheetStateCell*>(static_cast<GC::Cell*>(cell));
 }
 
-WebIDL::ExceptionOr<GC::Ref<CSSStyleSheet>> CSSStyleSheet::create_for_constructor(JS::Object& relevant_global_object, CSSStyleSheetOptions const& options)
+static StyleSheetState& state_of(void* cell)
 {
-    auto associated_document = HTML::relevant_window(relevant_global_object).document();
-    auto state = TRY(StyleSheetState::create_constructed(*associated_document, options));
-    return GC::Ref { state->cssom_sheet() };
+    return state_cell_of(cell).state();
 }
 
 GC::Ref<CSSStyleSheet> CSSStyleSheet::create(StyleSheetState& state)
 {
-    return GC::Heap::the().allocate<CSSStyleSheet>(state);
+    auto cell = GC::Heap::the().allocate<StyleSheetStateCell>(state);
+    cell->update_owner_chain();
+    auto* sheet = web_css_style_sheet_create(static_cast<GC::Cell*>(cell.ptr()), state.native_sheet().handle());
+    return *static_cast<CSSStyleSheet*>(sheet);
 }
 
-CSSStyleSheet::CSSStyleSheet(StyleSheetState& state)
-    : StyleSheet(state)
+StyleSheetState& CSSStyleSheet::state() const
 {
-    update_owner_chain();
+    return state_of(web_css_style_sheet_state(const_cast<CSSStyleSheet*>(this)));
 }
-
-CSSStyleSheet::~CSSStyleSheet() = default;
 
 void CSSStyleSheet::update_owner_chain()
 {
-    auto* parent = state().parent_style_sheet();
-    m_parent_sheet = parent ? &parent->cssom_sheet() : nullptr;
-    m_owner_import = state().owner_import();
+    state_cell_of(web_css_style_sheet_state(this)).update_owner_chain();
 }
 
-void CSSStyleSheet::visit_edges(GC::Cell::Visitor& visitor)
+void* web_css_style_sheet_construct(void* document, bool has_base_url, FlatPtr base_url, void* media_list, FlatPtr media_text, bool disabled)
 {
-    Base::visit_edges(visitor);
-    visitor.visit(m_parent_sheet);
-    visitor.visit(m_owner_import);
+    auto base_url_text = Utf16String::adopt_raw(base_url);
+    auto media_text_string = Utf16String::adopt_raw(media_text);
+
+    CSSStyleSheetOptions options;
+    if (has_base_url)
+        options.base_url = move(base_url_text);
+    if (media_list)
+        options.media = GC::Ref { *static_cast<MediaList*>(media_list) };
+    else
+        options.media = move(media_text_string);
+    options.disabled = disabled;
+
+    auto state = StyleSheetState::create_constructed(*static_cast<DOM::Document*>(static_cast<GC::Cell*>(document)), options);
+    if (state.is_error())
+        return nullptr;
+    return &state.value()->cssom_sheet();
+}
+
+size_t web_css_sheet_state_external_memory_size(void* state)
+{
+    return state_of(state).external_memory_size();
+}
+
+bool web_css_sheet_state_location(void* state, FlatPtr* location)
+{
+    auto href = state_of(state).href_for_bindings();
+    if (!href.has_value())
+        return false;
+    *location = href.release_value().into_raw();
+    return true;
+}
+
+void* web_css_sheet_state_parent_style_sheet(void* state)
+{
+    auto* parent = state_of(state).parent_style_sheet();
+    return parent ? &parent->cssom_sheet() : nullptr;
+}
+
+void* web_css_sheet_state_media(void* state)
+{
+    return state_of(state).media().ptr();
+}
+
+void* web_css_sheet_state_owner_rule(void* state)
+{
+    return state_of(state).owner_rule().ptr();
+}
+
+void* web_css_sheet_state_rule_list(void* state)
+{
+    return &state_of(state).rules();
+}
+
+Parser::ValueParserFFI::NativeRule const* web_css_sheet_state_parse_rule(void* state, FlatPtr rule)
+{
+    auto text = Utf16String::adopt_raw(rule);
+    auto parsed_rule = state_of(state).parse_rule(text.utf16_view());
+    if (!parsed_rule.has_value())
+        return nullptr;
+    return Parser::ValueParserFFI::rust_rule_retain(parsed_rule->handle());
+}
+
+void web_css_sheet_state_remove_rule(void* state, u32 index)
+{
+    state_of(state).remove_rule(index);
+}
+
+void web_css_sheet_state_replace(void* state, FlatPtr text, WebIDL::Promise* promise)
+{
+    state_of(state).replace(Utf16String::adopt_raw(text), *promise);
+}
+
+void web_css_sheet_state_replace_rules(void* state, FlatPtr text)
+{
+    state_of(state).replace_rules(Utf16String::adopt_raw(text));
+}
+
+void* web_css_sheet_state_cssom_sheet(void const* companion)
+{
+    return &static_cast<StyleSheetState const*>(companion)->cssom_sheet();
 }
 
 }

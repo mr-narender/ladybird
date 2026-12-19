@@ -9,40 +9,32 @@
 #include <AK/HashMap.h>
 #include <AK/NeverDestroyed.h>
 #include <LibWeb/CSS/PropertyID.h>
+#include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
 #include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/DOM/ShadowRoot.h>
+#include <LibWeb/DOM/ElementRareData.h>
+#include <LibWeb/HTML/AttributeNames.h>
+#include <LibWeb/Layout/LayoutRustBridge.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Painting/BoxViews.h>
-#include <LibWeb/SVG/AttributeParsing.h>
-#include <LibWeb/SVG/SVGAnimatedLength.h>
-#include <LibWeb/SVG/SVGDescElement.h>
+#include <LibWeb/SVG/ParserRustFFI.h>
+#include <LibWeb/SVG/SVGClipPathElement.h>
 #include <LibWeb/SVG/SVGElement.h>
 #include <LibWeb/SVG/SVGFilterElement.h>
-#include <LibWeb/SVG/SVGForeignObjectElement.h>
 #include <LibWeb/SVG/SVGGradientElement.h>
 #include <LibWeb/SVG/SVGGraphicsElement.h>
+#include <LibWeb/SVG/SVGMaskElement.h>
 #include <LibWeb/SVG/SVGPatternElement.h>
-#include <LibWeb/SVG/SVGSVGElement.h>
-#include <LibWeb/SVG/SVGSymbolElement.h>
-#include <LibWeb/SVG/SVGTitleElement.h>
 #include <LibWeb/SVG/SVGUseElement.h>
 #include <LibWeb/SVG/TagNames.h>
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGElement);
-
-SVGElement::SVGElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : Element(document, move(qualified_name))
+SVGElement::SVGElement(DOM::RustMadePrefix prefix)
+    : Element(prefix)
 {
-}
-
-Layout::Node* SVGElement::create_layout_node(CSS::LayoutStyle)
-{
-    return nullptr;
 }
 
 struct NamedPropertyID {
@@ -68,6 +60,8 @@ static ReadonlySpan<NamedPropertyID> attribute_style_properties()
     static auto const& properties = *new Array {
         // FIXME: The `fill` attribute and CSS `fill` property are not the same! But our support is limited enough that they are equivalent for now.
         NamedPropertyID(CSS::PropertyID::Fill),
+        NamedPropertyID(CSS::PropertyID::AlignmentBaseline),
+        NamedPropertyID(CSS::PropertyID::BaselineShift),
         // FIXME: The `stroke` attribute and CSS `stroke` property are not the same! But our support is limited enough that they are equivalent for now.
         NamedPropertyID(CSS::PropertyID::ClipPath),
         NamedPropertyID(CSS::PropertyID::ClipRule),
@@ -88,6 +82,7 @@ static ReadonlySpan<NamedPropertyID> attribute_style_properties()
         NamedPropertyID(CSS::PropertyID::FloodOpacity),
         NamedPropertyID(CSS::PropertyID::FontFamily),
         NamedPropertyID(CSS::PropertyID::FontSize),
+        NamedPropertyID(CSS::PropertyID::FontSizeAdjust),
         NamedPropertyID(CSS::PropertyID::FontStyle),
         NamedPropertyID(CSS::PropertyID::FontVariant),
         NamedPropertyID(CSS::PropertyID::FontWeight),
@@ -95,6 +90,9 @@ static ReadonlySpan<NamedPropertyID> attribute_style_properties()
         NamedPropertyID(CSS::PropertyID::Height, { SVG::TagNames::foreignObject, SVG::TagNames::image, SVG::TagNames::rect, SVG::TagNames::svg, SVG::TagNames::symbol, SVG::TagNames::use }),
         NamedPropertyID(CSS::PropertyID::ImageRendering),
         NamedPropertyID(CSS::PropertyID::LetterSpacing),
+        NamedPropertyID(CSS::PropertyID::MarkerEnd),
+        NamedPropertyID(CSS::PropertyID::MarkerMid),
+        NamedPropertyID(CSS::PropertyID::MarkerStart),
         NamedPropertyID(CSS::PropertyID::Mask),
         NamedPropertyID(CSS::PropertyID::MaskType),
         NamedPropertyID(CSS::PropertyID::Opacity),
@@ -121,8 +119,8 @@ static ReadonlySpan<NamedPropertyID> attribute_style_properties()
         NamedPropertyID(CSS::PropertyID::TextRendering),
         NamedPropertyID(CSS::PropertyID::TextOverflow),
         NamedPropertyID(CSS::PropertyID::Transform),
-        NamedPropertyID(CSS::PropertyID::Transform, "gradientTransform"_utf16_fly_string, { SVG::TagNames::linearGradient, SVG::TagNames::radialGradient }),
-        NamedPropertyID(CSS::PropertyID::Transform, "patternTransform"_utf16_fly_string, { SVG::TagNames::pattern }),
+        NamedPropertyID(CSS::PropertyID::Transform, SVG::AttributeNames::gradientTransform, { SVG::TagNames::linearGradient, SVG::TagNames::radialGradient }),
+        NamedPropertyID(CSS::PropertyID::Transform, SVG::AttributeNames::patternTransform, { SVG::TagNames::pattern }),
         NamedPropertyID(CSS::PropertyID::TransformOrigin),
         NamedPropertyID(CSS::PropertyID::UnicodeBidi),
         NamedPropertyID(CSS::PropertyID::Visibility),
@@ -152,7 +150,7 @@ static Optional<CSS::PropertyID> property_id_for_presentational_attribute(Utf16F
     // https://svgwg.org/svg2-draft/styling.html#PresentationAttributes
     // The pattern and gradient elements take patternTransform and gradientTransform instead of the
     // plain transform presentation attribute.
-    if (name == "transform"_utf16_fly_string
+    if (name == SVG::AttributeNames::transform
         && (tag_name == TagNames::pattern || tag_name == TagNames::linearGradient || tag_name == TagNames::radialGradient))
         return {};
 
@@ -222,12 +220,20 @@ struct PresentationAttributeValueKeyTraits : DefaultTraits<PresentationAttribute
 
 static RefPtr<CSS::StyleValue const> parse_presentation_attribute_uncached(DOM::Document const& document, CSS::PropertyID property_id, Utf16View value)
 {
-    CSS::Parser::ParsingParams parsing_context { document, CSS::Parser::ParsingMode::SVGPresentationAttribute };
-    // NB: <path>'s `d` presentational attribute is a special case - the attribute and the CSS properties
-    //     syntaxes differ with the attribute being a raw path string but the CSS property only accepting a
-    //     path() function. To account for this we wrap the attribute value in a path function before parsing.
+    auto svg_input = [&] {
+        return RustFFI::FfiUtf16View {
+            .latin1 = value.has_latin1_storage() ? value.latin1_span().data() : nullptr,
+            .utf16 = value.has_latin1_storage() ? nullptr : reinterpret_cast<u16 const*>(value.utf16_span().data()),
+            .length = value.length_in_code_units(),
+        };
+    };
+
+    // The d attribute is raw SVG path data. Avoid serializing and tokenizing it as a CSS path() function.
     if (property_id == CSS::PropertyID::D) {
-        return parse_css_value(parsing_context, Utf16String::formatted("path({})", CSS::serialize_a_string(value)), property_id);
+        auto const* parsed = RustFFI::rust_parse_svg_path_presentation_attribute(svg_input());
+        if (!parsed)
+            return {};
+        return CSS::StyleValue::adopt_rust_style_value_data(static_cast<CSS::StyleValueFFI::StyleValueData const*>(parsed));
     }
 
     // NB: The transform, gradientTransform, and patternTransform attributes use the SVG
@@ -236,23 +242,25 @@ static RefPtr<CSS::StyleValue const> parse_presentation_attribute_uncached(DOM::
     //     grammar and re-express the resulting matrix as a single-function transform
     //     list, the shape the CSS parser produces for the transform property.
     if (property_id == CSS::PropertyID::Transform) {
-        auto transform_list = parse_transform(Utf16String::from_utf16(value));
-        if (!transform_list.has_value())
+        RustFFI::FfiSvgTransformMatrix matrix;
+        if (!RustFFI::rust_parse_svg_transform_matrix(svg_input(), &matrix))
             return {};
-        auto matrix = transform_from_transform_list(*transform_list);
         CSS::StyleValueVector matrix_parameters {
-            CSS::NumberStyleValue::create(matrix.a()),
-            CSS::NumberStyleValue::create(matrix.b()),
-            CSS::NumberStyleValue::create(matrix.c()),
-            CSS::NumberStyleValue::create(matrix.d()),
-            CSS::NumberStyleValue::create(matrix.e()),
-            CSS::NumberStyleValue::create(matrix.f()),
+            CSS::NumberStyleValue::create(matrix.a),
+            CSS::NumberStyleValue::create(matrix.b),
+            CSS::NumberStyleValue::create(matrix.c),
+            CSS::NumberStyleValue::create(matrix.d),
+            CSS::NumberStyleValue::create(matrix.e),
+            CSS::NumberStyleValue::create(matrix.f),
         };
-        return CSS::StyleValueList::create(
-            CSS::StyleValueVector { CSS::TransformationStyleValue::create(CSS::PropertyID::Transform, CSS::TransformFunction::Matrix, move(matrix_parameters)) },
-            CSS::StyleValueList::Separator::Space);
+        Vector<CSS::StyleValueFFI::StyleValueData const*> pointers;
+        for (auto const& value : matrix_parameters)
+            pointers.append(CSS::StyleValueFFI::rust_style_value_retain(value->rust_style_value_data()));
+        auto matrix_function = CSS::StyleValue::adopt_rust_style_value_data(CSS::StyleValueFFI::rust_style_value_create_transformation(to_underlying(CSS::PropertyID::Transform), static_cast<u8>(to_underlying(CSS::TransformFunction::Matrix)), pointers.data(), pointers.size()));
+        return CSS::StyleValueList::create(CSS::StyleValueVector { matrix_function }, CSS::StyleValueList::Separator::Space);
     }
 
+    CSS::Parser::ParsingParams parsing_context { document, CSS::Parser::ParsingMode::SVGPresentationAttribute };
     return parse_css_value(parsing_context, value, property_id);
 }
 
@@ -261,6 +269,10 @@ static RefPtr<CSS::StyleValue const> parse_presentation_attribute_uncached(DOM::
 // mode, and a parsed value is immutable, so the copies share one.
 RefPtr<CSS::StyleValue const> SVGElement::parse_presentation_attribute(CSS::PropertyID property_id, Utf16View value) const
 {
+    // OPTIMIZATION: Avoid hashing, copying, and thrashing the shared cache for large unique values (e.g. chart paths).
+    if (value.length_in_code_units() > 256)
+        return parse_presentation_attribute_uncached(document(), property_id, value);
+
     if (property_id != CSS::PropertyID::D && property_id != CSS::PropertyID::Transform && value.contains(u'('))
         return parse_presentation_attribute_uncached(document(), property_id, value);
 
@@ -297,6 +309,8 @@ void SVGElement::update_presentation_attribute_style(Utf16FlyString const& name,
     });
     if (style_value) {
         if (existing_index.has_value()) {
+            if (*(*m_presentation_attribute_style)[*existing_index].value == *style_value)
+                return;
             (*m_presentation_attribute_style)[*existing_index].value = style_value.release_nonnull();
         } else {
             m_presentation_attribute_style->append({ .property_id = *property_id, .value = style_value.release_nonnull() });
@@ -307,74 +321,21 @@ void SVGElement::update_presentation_attribute_style(Utf16FlyString const& name,
         return;
     }
 
-    publish_presentation_attribute_style();
+    if (is_connected()) {
+        document().flush_deferred_style_change_event();
+        document().mark_svg_presentation_attribute_style_dirty(*this);
+    }
 }
 
 void SVGElement::publish_presentation_attribute_style()
 {
     document().flush_deferred_style_change_event();
-
-    Vector<CSS::StyleProperty> properties;
-    Base::apply_presentational_hints(properties);
-    ReadonlySpan<CSS::StyleProperty> hints = *m_presentation_attribute_style;
-    if (!properties.is_empty()) {
-        properties.extend(*m_presentation_attribute_style);
-        HashTable<CSS::PropertyID> seen_properties;
-        for (size_t i = properties.size(); i > 0; --i) {
-            if (seen_properties.set(properties[i - 1].property_id) != AK::HashSetResult::InsertedNewEntry)
-                properties.remove(i - 1);
-        }
-        hints = properties;
-    }
-
-    if (presentational_hint_properties_need_publication(hints)
-        && CSS::record_element_presentational_hint_properties(*this, hints))
-        did_publish_presentational_hint_properties(hints);
-}
-
-bool SVGElement::should_include_in_accessibility_tree() const
-{
-    bool has_title_or_desc = false;
-    auto role = role_from_role_attribute_value();
-    for_each_child_of_type<SVGElement>([&has_title_or_desc](auto& child) {
-        if ((is<SVGTitleElement>(child) || is<SVGDescElement>(child)) && !child.text_content()->utf16_view().trim_ascii_whitespace().is_empty()) {
-            has_title_or_desc = true;
-            return IterationDecision::Break;
-        }
-        return IterationDecision::Continue;
-    });
-    // https://w3c.github.io/svg-aam/#include_elements
-    // TODO: Add support for the SVG tabindex attribute, and include a check for it here.
-    return has_title_or_desc
-        || (aria_label().has_value() && !aria_label()->utf16_view().trim_ascii_whitespace().is_empty())
-        || (aria_labelled_by().has_value() && !aria_labelled_by()->utf16_view().trim_ascii_whitespace().is_empty())
-        || (aria_described_by().has_value() && !aria_described_by()->utf16_view().trim_ascii_whitespace().is_empty())
-        || (role.has_value() && ARIA::is_abstract_role(role.value()) && role != ARIA::Role::none && role != ARIA::Role::presentation);
-}
-
-Optional<ARIA::Role> SVGElement::default_role() const
-{
-    // https://w3c.github.io/svg-aam/#mapping_role_table
-    if (local_name() == TagNames::a && (has_attribute(SVG::AttributeNames::href) || has_attribute(AttributeNames::xlink_href)))
-        return ARIA::Role::link;
-    if (local_name().is_one_of(TagNames::foreignObject, TagNames::g)
-        && should_include_in_accessibility_tree())
-        return ARIA::Role::group;
-    if (local_name() == TagNames::image && should_include_in_accessibility_tree())
-        return ARIA::Role::image;
-    if (local_name() == TagNames::circle && should_include_in_accessibility_tree())
-        return ARIA::Role::graphicssymbol;
-    if (local_name().is_one_of(TagNames::ellipse, TagNames::path, TagNames::polygon, TagNames::polyline)
-        && should_include_in_accessibility_tree())
-        return ARIA::Role::graphicssymbol;
-    return ARIA::Role::generic;
+    (void)CSS::StyleComputer::collect_presentational_hint_properties({ *this });
 }
 
 void SVGElement::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    visitor.visit(m_class_name_animated_string);
-    visitor.visit(m_reflected_attribute_cache);
 }
 
 void SVGElement::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
@@ -382,10 +343,27 @@ void SVGElement::attribute_changed(Utf16FlyString const& local_name, Optional<Ut
     Base::attribute_changed(local_name, old_value, value, namespace_);
     HTMLOrSVGOrMathMLElement::attribute_changed(local_name, old_value, value, namespace_);
 
-    if (old_value != value)
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-attributes:concept-element-attributes-change-ext
+    // 1. If namespace is not null, or localName is not the name of an event handler content attribute on element, then return.
+    if (!namespace_.has_value() && local_name.view().starts_with(u"on"sv))
+        element_event_handler_attribute_changed(local_name, value);
+
+    // NB: The elements that fit their content into a viewport lay it out by their viewBox and preserveAspectRatio.
+    if (local_name.is_one_of(AttributeNames::viewBox, AttributeNames::preserveAspectRatio) && !namespace_.has_value())
+        set_needs_layout_update(DOM::SetNeedsLayoutReason::SVGViewBoxChange);
+
+    // NB: The boxes that reference a <mask>, <clipPath> or <marker> are laid out by its area and coordinate systems.
+    if ((is<SVGMaskElement>(*this) && local_name.is_one_of(AttributeNames::maskUnits, AttributeNames::maskContentUnits, AttributeNames::x, AttributeNames::y, AttributeNames::width, AttributeNames::height))
+        || (is<SVGClipPathElement>(*this) && local_name == AttributeNames::clipPathUnits)
+        || (is_svg_marker_element() && local_name.is_one_of(AttributeNames::markerWidth, AttributeNames::markerHeight, AttributeNames::markerUnits, AttributeNames::refX, AttributeNames::refY, AttributeNames::orient, AttributeNames::viewBox, AttributeNames::preserveAspectRatio)))
+        mark_resource_box_referencing_elements_for_layout_update();
+
+    if (old_value != value) {
         update_presentation_attribute_style(local_name, value, namespace_);
-    update_use_elements_that_reference_this();
-    note_svg_paint_resource_description_may_have_changed();
+        DOM::RustFFI::rust_svg_element_changed(this);
+        if (is_connected())
+            note_svg_paint_resource_description_may_have_changed();
+    }
 }
 
 bool SVGElement::describes_svg_paint_resource() const
@@ -397,10 +375,24 @@ bool SVGElement::describes_svg_paint_resource() const
     return false;
 }
 
+bool SVGElement::is_resource_element() const
+{
+    return is_svg_marker_element() || is_svg_gradient_element() || is_svg_pattern_element() || is_svg_clip_path_element() || is_svg_mask_element() || is_svg_filter_element();
+}
+
+bool SVGElement::is_referenceable_in_display_none_subtree() const
+{
+    if (is_svg_geometry_element() && id().has_value())
+        return true;
+    for (auto const* element = this; element; element = as_if<SVGElement>(element->parent_or_shadow_host_element())) {
+        if (element->is_resource_element())
+            return true;
+    }
+    return false;
+}
+
 void SVGElement::note_svg_paint_resource_description_may_have_changed()
 {
-    if (!document().has_enrolled_svg_paint_resources())
-        return;
     if (describes_svg_paint_resource())
         document().note_svg_paint_resources_changed();
 }
@@ -408,8 +400,6 @@ void SVGElement::note_svg_paint_resource_description_may_have_changed()
 void SVGElement::moved_from(IsSubtreeRoot is_subtree_root, GC::Ptr<Node> old_ancestor)
 {
     Base::moved_from(is_subtree_root, old_ancestor);
-    if (!document().has_enrolled_svg_paint_resources())
-        return;
     auto const* old_svg_ancestor = as_if<SVGElement>(old_ancestor.ptr());
     if (describes_svg_paint_resource() || (old_svg_ancestor && old_svg_ancestor->describes_svg_paint_resource()))
         document().note_svg_paint_resources_changed();
@@ -433,7 +423,7 @@ void SVGElement::inserted()
     Base::inserted();
     HTMLOrSVGOrMathMLElement::inserted();
 
-    update_use_elements_that_reference_this();
+    DOM::RustFFI::rust_svg_element_inserted(this);
     note_svg_paint_resource_description_may_have_changed();
 }
 
@@ -441,30 +431,23 @@ void SVGElement::children_changed(ChildrenChangedMetadata const& metadata)
 {
     Base::children_changed(metadata);
 
-    update_use_elements_that_reference_this();
+    DOM::RustFFI::rust_svg_element_changed(this);
     note_svg_paint_resource_description_may_have_changed();
 }
 
-void SVGElement::update_use_elements_that_reference_this()
+// NB: The state of a use element and its shadow root are made in Rust, see Rust/src/svg/use_element.rs.
+void SVGElement::initialize_element()
 {
-    if (is<SVGUseElement>(this)
-        // If this element is in a shadow root, it already represents a clone and is not itself referenced.
-        || is<DOM::ShadowRoot>(this->root())
-        // If this does not have an id it cannot be referenced, no point in notifying use elements.
-        || !id().has_value()
-        // An unconnected node cannot have valid references.
-        // This also prevents searches for elements that are in the process of being constructed - as clones.
-        || !this->is_connected()) {
+    if (is<SVGUseElement>(*this))
+        DOM::RustFFI::rust_svg_use_element_initialize(this);
+}
 
-        return;
-    }
-
-    for (auto& use_element : document().svg_use_elements()) {
-        if (document().is_completely_loaded())
-            use_element.svg_element_changed(*this);
-        else
-            use_element.svg_element_changed_before_document_complete(*this);
-    }
+// NB: A use element clones its shadow tree anew as it is prepared for its style computation, if it needs it then, see
+//     Rust/src/svg/use_element.rs.
+void SVGElement::prepare_for_style_computation()
+{
+    if (is<SVGUseElement>(*this))
+        DOM::RustFFI::rust_svg_use_element_prepare_for_style_computation(this);
 }
 
 void SVGElement::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor, Node& old_root)
@@ -472,19 +455,8 @@ void SVGElement::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor,
     Base::removed_from(is_subtree_root, old_ancestor, old_root);
     note_svg_paint_resource_description_may_have_changed();
 
-    auto is_use_element_shadow_root = [](Node& node) {
-        auto* shadow_root = as_if<DOM::ShadowRoot>(node);
-        return shadow_root && shadow_root->host() && is<SVGUseElement>(*shadow_root->host());
-    };
-
-    // If this element is in a shadow root hosted by a use element,
-    // it already represents a clone and is not itself referenced.
-    // NB: We check both old_root (for when the element is removed from the shadow tree directly)
-    //     and root() (for when the use element host is removed from the document).
-    if (is_use_element_shadow_root(old_root) || is_use_element_shadow_root(root()))
+    if (!DOM::RustFFI::rust_svg_element_removed(this, &old_root))
         return;
-
-    remove_from_use_element_that_reference_this();
 
     // A <mask>, <clipPath>, or <pattern> referenced via url(#id) is laid out as a resource box attached to the
     // referencing element's layout subtree. So it outlives this element's own DOM node. Rebuild those referencing
@@ -499,164 +471,111 @@ void SVGElement::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor,
         document().set_needs_repaint(Badge<SVGElement> {}, InvalidateDisplayList::PaintCommands);
 }
 
-void SVGElement::register_resource_box_referencing_element(Badge<Layout::LayoutTreeBuilderAccess>, DOM::Element& referencing_element)
+void SVGElement::register_resource_box_referencing_element(Badge<DOM::CommitMessages>, DOM::Element& referencing_element)
 {
-    m_resource_box_referencing_elements.remove_all_matching([&](auto& weak_element) {
+    if (!m_resource_box_referencing_elements)
+        m_resource_box_referencing_elements = make<Vector<GC::Weak<DOM::Element>>>();
+    m_resource_box_referencing_elements->remove_all_matching([&](auto& weak_element) {
         return !weak_element || weak_element == &referencing_element;
     });
-    m_resource_box_referencing_elements.append(referencing_element);
+    m_resource_box_referencing_elements->append(referencing_element);
 }
 
 void SVGElement::mark_resource_box_referencing_elements_for_layout_tree_update()
 {
-    for (auto& weak_referencing_element : m_resource_box_referencing_elements) {
+    if (!m_resource_box_referencing_elements)
+        return;
+    for (auto& weak_referencing_element : *m_resource_box_referencing_elements) {
         if (auto referencing_element = weak_referencing_element.ptr())
             referencing_element->set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::SVGResourceElementRemoved);
     }
-    m_resource_box_referencing_elements.clear();
+    m_resource_box_referencing_elements->clear();
 }
 
 void SVGElement::mark_resource_box_referencing_elements_for_content_change()
 {
-    m_resource_box_referencing_elements.remove_all_matching([](auto& weak_element) { return !weak_element; });
-    for (auto& weak_referencing_element : m_resource_box_referencing_elements)
+    if (!m_resource_box_referencing_elements)
+        return;
+    m_resource_box_referencing_elements->remove_all_matching([](auto& weak_element) { return !weak_element; });
+    for (auto& weak_referencing_element : *m_resource_box_referencing_elements)
         weak_referencing_element->set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::SVGResourceContentChange);
+}
+
+void SVGElement::update_boxes_clipped_by_enclosing_clip_path_after_style_change(Layout::BegunRead const& read, CSS::InstalledStyle const& old_style, CSS::InstalledStyle const& new_style)
+{
+    auto const* old_groups = old_style.groups();
+    auto const* new_groups = new_style.groups();
+    if (!old_groups || !new_groups)
+        return;
+    auto visibility = [](auto const* groups) { return CSS::visibility_from_inherited_bits(CSS::style_record_inherited_values(groups).bits); };
+    auto clip_rule = [](auto const* groups) { return CSS::style_record_group<CSS::ComputedValues::InheritedSVGValues>(groups).clip_rule; };
+    if (visibility(old_groups) == visibility(new_groups) && clip_rule(old_groups) == clip_rule(new_groups))
+        return;
+    for (DOM::Node* node = this; node && node->is_svg_element(); node = node->parent()) {
+        auto* clip_path = as_if<SVGClipPathElement>(*node);
+        if (!clip_path)
+            continue;
+        if (!clip_path->m_resource_box_referencing_elements)
+            continue;
+        for (auto& weak_referencing_element : *clip_path->m_resource_box_referencing_elements) {
+            if (auto referencing_element = weak_referencing_element.ptr())
+                document().schedule_accumulated_visual_context_update(read, *referencing_element, DOM::Document::AccumulatedVisualContextUpdateScope::Structure);
+        }
+    }
 }
 
 void SVGElement::mark_resource_box_referencing_elements_for_layout_update()
 {
-    m_resource_box_referencing_elements.remove_all_matching([](auto& weak_element) { return !weak_element; });
-    for (auto& weak_referencing_element : m_resource_box_referencing_elements)
+    if (!m_resource_box_referencing_elements)
+        return;
+    m_resource_box_referencing_elements->remove_all_matching([](auto& weak_element) { return !weak_element; });
+    for (auto& weak_referencing_element : *m_resource_box_referencing_elements)
         weak_referencing_element->set_needs_layout_update(DOM::SetNeedsLayoutReason::SVGResourceElementAttributeChange);
 }
 
-void SVGElement::remove_from_use_element_that_reference_this()
+void SVGElement::publish_svg_attribute_facts()
 {
-    if (is<SVGUseElement>(this) || !id().has_value()) {
-        return;
-    }
-
-    for (auto& use_element : document().svg_use_elements()) {
-        // Use elements that are part of the same subtree removal may still be registered, since removal hooks run
-        // after the subtree has been detached. They are no longer reachable from the document and should not be
-        // notified. NB: This must check the tree structure, not Node::is_connected(), because the connected flag of
-        // nodes later in tree order has not been updated yet when we get here.
-        if (!use_element.root().is_document())
-            continue;
-        use_element.svg_element_removed(*this);
-    }
+    // An element that has not been named by the style tree yet publishes when it is: its style node is what the
+    // publication is keyed by.
+    if (style_node_id() != 0)
+        Layout::publish_svg_attribute_facts(*this);
 }
 
-// https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__classNames
-GC::Ref<SVGAnimatedString> SVGElement::class_name()
+Gfx::Size<double> SVGElement::viewport_size_for_percentage_resolution(Layout::BegunRead const& read)
 {
-    // The className IDL attribute reflects the ‘class’ attribute.
-    if (!m_class_name_animated_string)
-        m_class_name_animated_string = SVGAnimatedString::create(*this, DOM::QualifiedName { AttributeNames::class_, OptionalNone {}, OptionalNone {} });
-
-    return *m_class_name_animated_string;
-}
-
-// https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__ownerSVGElement
-GC::Ptr<SVGSVGElement> SVGElement::owner_svg_element()
-{
-    // The ownerSVGElement IDL attribute represents the nearest ancestor ‘svg’ element.
-    // On getting ownerSVGElement, the nearest ancestor ‘svg’ element is returned;
-    // if the current element is the outermost svg element, then null is returned.
-    if (is_svg_svg_element()) {
-        auto const* parent = this->parent();
-
-        if (!parent)
-            return nullptr;
-
-        if (is<SVGForeignObjectElement>(parent))
-            return nullptr;
-
-        // NB: A shadow root belonging to a use element is the only non-SVG parent node for which we are not the
-        //     outermost svg element.
-        if (auto const* shadow_root = as_if<DOM::ShadowRoot>(parent)) {
-            if (!is<SVGUseElement>(shadow_root->host()))
-                return nullptr;
-        } else if (!is<SVGElement>(parent)) {
-            return nullptr;
-        }
-    }
-
-    for (auto* element = parent_or_shadow_host_element(); element; element = element->parent_or_shadow_host_element()) {
-        if (auto* svg_element = as_if<SVGSVGElement>(element))
-            return svg_element;
-    }
-
-    return nullptr;
-}
-
-// https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__viewportElement
-GC::Ptr<SVGElement> SVGElement::viewport_element()
-{
-    for (auto* node = parent(); node; node = node->parent_or_shadow_host()) {
-        // https://svgwg.org/svg2-draft/coords.html#EstablishingANewSVGViewport
-        // The following elements establish new SVG viewports:
-        // - The ‘svg’ element
-        // - A ‘symbol’ element that is instanced by a ‘use’ element.
-        if (is<SVGSVGElement>(*node) || is<SVGSymbolElement>(*node)) {
-            return static_cast<SVGElement*>(node);
-        }
-    }
-    return nullptr;
-}
-
-Gfx::Size<double> SVGElement::viewport_size_for_percentage_resolution()
-{
-    auto viewport_size_from_layout = [&](SVGSVGElement const& viewport_element) -> Gfx::Size<double> {
+    auto committed_geometry = [&](SVGElement const& element) -> Optional<Layout::RustFFI::SvgGeometry> {
         // NB: A disconnected element may have stale layout objects from before it was removed.
-        if (!viewport_element.is_connected())
+        auto const* layout_node = element.is_connected() ? element.layout_node(read) : nullptr;
+        if (!layout_node)
             return {};
-
-        auto const* layout_node = viewport_element.layout_node();
-        if (layout_node && Painting::has_committed_box(*layout_node) && Painting::is_svg_svg_paintable(*layout_node))
-            return Painting::svg_viewport_size(*layout_node).to_type<double>();
-
-        return {};
+        return Painting::svg_geometry(*layout_node);
     };
 
-    // NB: Percentages for SVGSVGElements are resolved irrespective of it's own viewBox (which only affects the internal
-    //     coordinate system)
-    if (auto* svg_element = as_if<SVGSVGElement>(*this)) {
-        auto const* parent = svg_element->parent_or_shadow_host_element();
+    // NB: Layout committed the SVG viewport that a rendered element's own lengths resolve against. An outermost svg
+    //     element resolves against its own size, irrespective of its viewBox.
+    if (auto geometry = committed_geometry(*this); geometry.has_value())
+        return geometry->viewport_user_rect.size().to_type<double>();
 
-        // https://w3c.github.io/svgwg/svg2-draft/coords.html#InitialViewport
-        if (!parent || !is<SVGElement>(*parent))
-            return viewport_size_from_layout(*svg_element);
-
-        // https://w3c.github.io/svgwg/svg2-draft/coords.html#EstablishingANewSVGViewport
-        if (is<SVGForeignObjectElement>(*parent))
-            return viewport_size_from_layout(*svg_element);
-    }
-
-    auto const& viewport_element = const_cast<SVGElement*>(this)->owner_svg_element().ptr();
-
+    // An element without geometry resolves against the SVG viewport that its nearest svg ancestor establishes.
+    auto* viewport_element = static_cast<SVGElement*>(const_cast<DOM::Node*>(Layout::RustFFI::rust_svg_owner_svg_element(this)));
     if (!viewport_element)
         return {};
-
-    if (auto view_box = viewport_element->active_view_box(); view_box.has_value() && view_box->width > 0 && view_box->height > 0)
-        return { view_box->width, view_box->height };
-
-    return viewport_size_from_layout(*viewport_element);
+    if (auto geometry = committed_geometry(*viewport_element); geometry.has_value() && geometry->establishes_viewport)
+        return geometry->established_viewport_user_rect.size().to_type<double>();
+    if (Layout::RustFFI::FfiSvgViewBox view_box; Layout::RustFFI::rust_svg_active_view_box(viewport_element, &view_box) && view_box.width > 0 && view_box.height > 0)
+        return { view_box.width, view_box.height };
+    return {};
 }
 
-GC::Ref<SVGAnimatedLength> SVGElement::svg_animated_length_for_attribute(Utf16FlyString const& attribute_name, SVGLength::Directionality directionality, SVGLengthValue default_value)
+}
+
+void Web::DOM::RustFFI::web_svg_request_layout_tree_rebuild(Node* element, LayoutTreeRebuild reason)
 {
-    if (auto cached = m_reflected_attribute_cache.get(attribute_name); cached.has_value())
-        return as<SVGAnimatedLength>(*cached.value());
-
-    auto base_length = SVGLength::create_reflected_attribute(document().relevant_settings_object().realm(), *this, attribute_name, directionality, SVGLength::ReflectedAttributeType::BaseValue, default_value, SVGLength::ReadOnly::No);
-    // AD-HOC: The spec says this should reflect the base value of the attribute but other browsers reflect the SMIL
-    //         animated value instead.
-    auto anim_length = SVGLength::create_reflected_attribute(document().relevant_settings_object().realm(), *this, attribute_name, directionality, SVGLength::ReflectedAttributeType::AnimatedValue, default_value, SVGLength::ReadOnly::Yes);
-
-    auto animated_length = SVGAnimatedLength::create(base_length, anim_length);
-    m_reflected_attribute_cache.set(attribute_name, animated_length);
-    return animated_length;
-}
-
+    switch (reason) {
+    case LayoutTreeRebuild::UseElementShadowTree:
+        return element->set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::SVGUseElementShadowTreeRebuild);
+    case LayoutTreeRebuild::ResourceContentChange:
+        return element->set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::SVGResourceContentChange);
+    }
+    VERIFY_NOT_REACHED();
 }

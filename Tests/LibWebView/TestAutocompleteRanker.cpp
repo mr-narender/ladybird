@@ -393,6 +393,37 @@ TEST_CASE(adaptive_url_prefix_can_complete)
     EXPECT(suggestions[0].can_be_inline_completed);
 }
 
+TEST_CASE(adaptive_site_can_complete_after_one_use)
+{
+    auto rank = [](StringView query, StringView input, StringView destination) {
+        auto used_once = engagement(input, WebView::OmniboxDestinationKind::URL, destination, 0, 1);
+        auto now = UnixDateTime::from_seconds_since_epoch(now_seconds);
+        auto suggestions = WebView::rank_engagement_suggestions(query, { used_once }, 8, now);
+        VERIFY(suggestions.size() == 1);
+        return suggestions.take_first();
+    };
+
+    for (auto input : { "lady"sv, "ladybird"sv, "ladybird.org"sv }) {
+        auto site = rank("lady"sv, input, "https://ladybird.org/"sv);
+        EXPECT(site.can_be_automatically_selected);
+        EXPECT(site.can_be_inline_completed);
+    }
+
+    for (auto address : { "ladybird.org/docs"sv, "ladybird.org/?session=secret"sv }) {
+        auto page = rank("lady"sv, address, MUST(String::formatted("https://{}", address)));
+        EXPECT(!page.can_be_automatically_selected);
+        EXPECT(!page.can_be_inline_completed);
+    }
+
+    auto credentials = rank("user"sv, "user:secret@ladybird.org"sv, "https://user:secret@ladybird.org/"sv);
+    EXPECT(!credentials.can_be_automatically_selected);
+    EXPECT(!credentials.can_be_inline_completed);
+
+    auto one_character = rank("l"sv, "ladybird.org"sv, "https://ladybird.org/"sv);
+    EXPECT(!one_character.can_be_automatically_selected);
+    EXPECT(!one_character.can_be_inline_completed);
+}
+
 TEST_CASE(query_string_completion_requires_an_exact_adaptive_association)
 {
     auto suggestions = WebView::rank_engagement_suggestions("exa"sv, {
@@ -432,6 +463,26 @@ TEST_CASE(exact_search_like_adaptive_url_requires_one_explicit_use)
     EXPECT_EQ(suggestions.size(), 1u);
     EXPECT(suggestions[0].can_be_automatically_selected);
     EXPECT(!suggestions[0].can_be_inline_completed);
+}
+
+TEST_CASE(deep_adaptive_page_is_the_default_only_when_it_completes)
+{
+    auto rank = [](i64 explicit_use_count, i64 default_use_count) {
+        return WebView::rank_engagement_suggestions("ama"sv, {
+                                                                 engagement("ama"sv, WebView::OmniboxDestinationKind::URL, "https://www.amazon.example/book/dp/123/"sv, explicit_use_count, default_use_count),
+                                                             },
+            8, UnixDateTime::from_seconds_since_epoch(now_seconds));
+    };
+
+    auto picked_once = rank(1, 2);
+    EXPECT_EQ(picked_once.size(), 1u);
+    EXPECT(!picked_once[0].can_be_automatically_selected);
+    EXPECT(!picked_once[0].can_be_inline_completed);
+
+    auto picked_twice = rank(2, 0);
+    EXPECT_EQ(picked_twice.size(), 1u);
+    EXPECT(picked_twice[0].can_be_automatically_selected);
+    EXPECT(picked_twice[0].can_be_inline_completed);
 }
 
 TEST_CASE(previous_searches_never_become_automatic_completions)

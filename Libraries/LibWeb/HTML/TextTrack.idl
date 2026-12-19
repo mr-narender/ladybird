@@ -5,7 +5,7 @@ enum TextTrackMode { "disabled",  "hidden",  "showing" };
 enum TextTrackKind { "subtitles",  "captions",  "descriptions",  "chapters",  "metadata" };
 
 // https://html.spec.whatwg.org/multipage/media.html#texttrack
-[Exposed=Window]
+[Exposed=Window, ImplementedIn=Rust]
 interface TextTrack : EventTarget {
     readonly attribute TextTrackKind kind;
     readonly attribute DOMString label;
@@ -16,11 +16,11 @@ interface TextTrack : EventTarget {
 
     attribute TextTrackMode mode;
 
-    [FIXME] readonly attribute TextTrackCueList? cues;
-    [FIXME] readonly attribute TextTrackCueList? activeCues;
+    readonly attribute TextTrackCueList? cues;
+    readonly attribute TextTrackCueList? activeCues;
 
-    [FIXME] undefined addCue(TextTrackCue cue);
-    [FIXME] undefined removeCue(TextTrackCue cue);
+    undefined addCue(TextTrackCue cue);
+    undefined removeCue(TextTrackCue cue);
 
     attribute EventHandler oncuechange;
 };

@@ -6,47 +6,28 @@
  */
 
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/Geometry/DOMPoint.h>
-#include <LibWeb/Layout/Node.h>
-#include <LibWeb/SVG/AttributeParsing.h>
-#include <LibWeb/SVG/SVGTextContentElement.h>
+#include <LibWeb/SVG/SVGTextPositioningElement.h>
 
 namespace Web::SVG {
 
-SVGTextContentElement::SVGTextContentElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGGraphicsElement(document, move(qualified_name))
+SVGTextContentElement::SVGTextContentElement(DOM::RustMadePrefix prefix)
+    : SVGGraphicsElement(prefix)
 {
 }
 
-Optional<TextAnchor> SVGTextContentElement::text_anchor(Layout::NodeWithStyle const& layout_node) const
+void SVGTextContentElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
 {
-    switch (layout_node.text_anchor()) {
-    case CSS::TextAnchor::Start:
-        return TextAnchor::Start;
-    case CSS::TextAnchor::Middle:
-        return TextAnchor::Middle;
-    case CSS::TextAnchor::End:
-        return TextAnchor::End;
-    default:
-        VERIFY_NOT_REACHED();
-    }
-}
+    Base::attribute_changed(name, old_value, value, namespace_);
 
-Utf16String SVGTextContentElement::text_contents() const
-{
-    return child_text_content().trim_ascii_whitespace();
-}
+    // The attributes adjust the advances of the element's characters, so the text has to be laid out with their new
+    // values.
+    if (old_value != value && name.is_one_of(AttributeNames::textLength, AttributeNames::lengthAdjust))
+        set_needs_layout_update(DOM::SetNeedsLayoutReason::StyleChange);
 
-// https://svgwg.org/svg2-draft/text.html#__svg__SVGTextContentElement__getNumberOfChars
-WebIDL::ExceptionOr<WebIDL::Long> SVGTextContentElement::get_number_of_chars() const
-{
-    return static_cast<WebIDL::Long>(text_contents().length_in_code_units());
-}
-
-GC::Ref<Geometry::DOMPoint> SVGTextContentElement::get_start_position_of_char(WebIDL::UnsignedLong charnum)
-{
-    dbgln("(STUBBED) SVGTextContentElement::get_start_position_of_char(charnum={}). Called on: {}", charnum, debug_description());
-    return Geometry::DOMPoint::create();
+    // The attributes position the characters of a text positioning element, so the text has to be laid out with their
+    // new values.
+    if (old_value != value && is<SVGTextPositioningElement>(*this) && name.is_one_of(AttributeNames::x, AttributeNames::y, AttributeNames::dx, AttributeNames::dy))
+        set_needs_layout_update(DOM::SetNeedsLayoutReason::StyleChange);
 }
 
 }

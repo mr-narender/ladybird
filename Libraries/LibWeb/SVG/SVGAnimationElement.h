@@ -6,27 +6,18 @@
 
 #pragma once
 
-#include <LibJS/Forward.h>
-#include <LibWeb/Export.h>
 #include <LibWeb/SVG/SVGElement.h>
 
 namespace Web::SVG {
 
-class SVGAnimationElement final : public SVGElement {
+class SVGAnimationElement : public SVGElement {
     WEB_WRAPPABLE(SVGAnimationElement, SVGElement);
-    GC_DECLARE_ALLOCATOR(SVGAnimationElement);
 
-    void set_onbegin(GC::Ptr<WebIDL::CallbackType>);
-    GC::Ptr<WebIDL::CallbackType> onbegin();
-
-    void set_onend(GC::Ptr<WebIDL::CallbackType>);
-    GC::Ptr<WebIDL::CallbackType> onend();
-
-    void set_onrepeat(GC::Ptr<WebIDL::CallbackType>);
-    GC::Ptr<WebIDL::CallbackType> onrepeat();
-
-private:
-    SVGAnimationElement(DOM::Document&, DOM::QualifiedName);
+protected:
+    explicit SVGAnimationElement(DOM::RustMadePrefix prefix)
+        : SVGElement(prefix)
+    {
+    }
 };
 
 }

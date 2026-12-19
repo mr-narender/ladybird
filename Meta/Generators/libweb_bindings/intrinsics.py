@@ -9,12 +9,16 @@ from typing import Optional
 from typing import Set
 from typing import TextIO
 
+from Generators.libweb_bindings.context import GenerationContext
 from Generators.libweb_bindings.cpp_types import fully_qualified_name_for_interface
 from Generators.libweb_bindings.cpp_types import implementation_header_for_interface
-from Generators.libweb_bindings.named_and_indexed_properties import interface_supports_named_properties
+from Generators.libweb_bindings.overload_resolution import parameter_list_length
+from Generators.libweb_bindings.rust_bindings import interface_name_values
+from Generators.libweb_bindings.rust_bindings import is_implemented_in_rust
+from Generators.libweb_bindings.rust_types import legacy_factory_function
+from Generators.libweb_bindings.rust_types import rust_legacy_factory_function_entry_point
 from Generators.libweb_bindings.wrappers import interface_needs_wrapper as wrapper_interface_needs_wrapper
-from Generators.libweb_bindings.wrappers import wrapper_class_name
-from Utils.utils import title_case_to_snake_case
+from Generators.libweb_bindings.wrappers import wrapper_is_only_created_with_kept_shape
 from Utils.webidl_parser import Interface
 from Utils.webidl_parser import Module
 
@@ -37,6 +41,7 @@ class InterfaceSets:
     window_exposed: List[Interface] = field(default_factory=list)
     dedicated_worker_exposed: List[Interface] = field(default_factory=list)
     shared_worker_exposed: List[Interface] = field(default_factory=list)
+    service_worker_exposed: List[Interface] = field(default_factory=list)
     audio_worklet_exposed: List[Interface] = field(default_factory=list)
 
     def add_interface(self, interface: Interface) -> None:
@@ -57,6 +62,9 @@ class InterfaceSets:
         if "SharedWorker" in exposures:
             self.shared_worker_exposed.append(interface)
 
+        if "ServiceWorker" in exposures:
+            self.service_worker_exposed.append(interface)
+
         # "Worklet" is the union of all worklet global scope types; AudioWorklet is the only one we have.
         if "AudioWorklet" in exposures or "Worklet" in exposures:
             self.audio_worklet_exposed.append(interface)
@@ -65,7 +73,8 @@ class InterfaceSets:
 @dataclass
 class LegacyConstructor:
     name: str
-    constructor_class: str
+    entry_point: str
+    length: int
 
 
 def collect_interface_sets(modules: List[Module]) -> InterfaceSets:
@@ -155,24 +164,6 @@ def interface_needs_wrapper(interface: Interface) -> bool:
     return not interface.constants
 
 
-def can_use_shared_interface_constructor(interface: Interface) -> bool:
-    return not interface.is_namespace and not interface.is_callback_interface
-
-
-def can_use_shared_interface_prototype(interface: Interface) -> bool:
-    return (
-        not interface.is_namespace
-        and not interface.is_callback_interface
-        and "Global" not in interface.extended_attributes
-        and not interface.has_special_member
-        and interface.named_property_getter is None
-        and interface.indexed_property_getter is None
-        and interface.named_property_setter is None
-        and interface.named_property_deleter is None
-        and interface.indexed_property_setter is None
-    )
-
-
 def interface_prototype_has_immutable_prototype(interface: Interface) -> bool:
     # NB: This currently assumes only Workers and Window can be globals.
     return (
@@ -183,21 +174,15 @@ def interface_prototype_has_immutable_prototype(interface: Interface) -> bool:
 
 
 def lookup_legacy_constructor(interface: Interface) -> Optional[LegacyConstructor]:
-    legacy_factory_function = interface.extended_attributes.get("LegacyFactoryFunction")
-    if not legacy_factory_function:
+    legacy_factory = legacy_factory_function(interface)
+    if legacy_factory is None:
         return None
 
-    legacy_factory_function = legacy_factory_function.lstrip()
-    name = []
-    for character in legacy_factory_function:
-        if character.isspace() or character == "(":
-            break
-        name.append(character)
-
-    constructor_name = "".join(name)
+    name, parameters = legacy_factory
     return LegacyConstructor(
-        name=constructor_name,
-        constructor_class=f"{constructor_name}Constructor",
+        name=name,
+        entry_point=rust_legacy_factory_function_entry_point(name),
+        length=parameter_list_length(parameters),
     )
 
 
@@ -207,6 +192,12 @@ def write_intrinsic_definitions_header(out: TextIO, interface_sets: InterfaceSet
 
 #include <AK/Types.h>
 
+namespace Web::HTML {
+
+struct EnvironmentSettingsObject;
+
+}
+
 namespace Web::Bindings {
 
 enum class InterfaceName : u16 {
@@ -214,40 +205,33 @@ enum class InterfaceName : u16 {
 """
     )
 
-    for index, interface in enumerate(interface_sets.intrinsics, start=1):
-        out.write(f"    {interface.name} = {index},\n")
+    for name, value in interface_name_values(interface_sets.intrinsics).items():
+        out.write(f"    {name} = {value},\n")
 
     out.write(
         """};
 
-bool is_exposed(InterfaceName, JS::Realm&);
+bool is_exposed(InterfaceName, HTML::EnvironmentSettingsObject&);
 
 }
 """
     )
 
 
-def write_intrinsic_definitions_implementation(out: TextIO, interface_sets: InterfaceSets) -> None:
+def write_intrinsic_definitions_implementation(
+    out: TextIO, interface_sets: InterfaceSets, context: GenerationContext
+) -> None:
     out.write(
-        """#include <LibGC/DeferGC.h>
-#include <LibJS/Runtime/Object.h>
-#include <LibWeb/Bindings/InterfaceObject.h>
-#include <LibWeb/Bindings/Intrinsics.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
-#include <LibWeb/Export.h>
+        """#include <LibWeb/Bindings/IntrinsicDefinitions.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
 #include <LibWeb/HTML/SharedWorkerGlobalScope.h>
+#include <LibWeb/Loader/ResourceLoader.h>
+#include <LibWeb/ServiceWorker/ServiceWorkerGlobalScope.h>
 #include <LibWeb/WebAudio/AudioWorkletGlobalScope.h>
+#include <LibWebCommon/Loader/NavigatorCompatibilityMode.h>
 """
     )
-
-    for interface in interface_sets.intrinsics:
-        out.write(f"#include <LibWeb/Bindings/{interface.implemented_name}.h>\n")
-
-        legacy_constructor = lookup_legacy_constructor(interface)
-        if legacy_constructor is not None:
-            out.write(f"#include <LibWeb/Bindings/{legacy_constructor.constructor_class}.h>\n")
 
     out.write(
         """
@@ -258,42 +242,52 @@ namespace Web::Bindings {
     write_secure_context_switch(out, interface_sets.intrinsics)
     write_experimental_switch(out, interface_sets.intrinsics)
     write_experimental_name_switch(out, interface_sets.intrinsics)
+    write_navigator_compatibility_mode_switch(out, interface_sets.intrinsics)
     write_global_exposed_switch(out, "window", interface_sets.window_exposed)
     write_global_exposed_switch(out, "dedicated_worker", interface_sets.dedicated_worker_exposed)
     write_global_exposed_switch(out, "shared_worker", interface_sets.shared_worker_exposed)
+    write_global_exposed_switch(out, "service_worker", interface_sets.service_worker_exposed)
     write_global_exposed_switch(out, "audio_worklet", interface_sets.audio_worklet_exposed)
 
     out.write(
         """
 // An interface, callback interface, namespace, or member construct is exposed in a given realm realm if the following steps return true:
-bool is_exposed(InterfaceName name, JS::Realm& realm)
+// NB: The realm is the principal realm of the settings object: what these steps read is the same in every world.
+bool is_exposed(InterfaceName name, HTML::EnvironmentSettingsObject& settings)
 {
-    auto const& global_object = realm.global_object();
+    auto const& global_object = settings.global_object_impl();
 
     // 1. If construct’s exposure set is not *, and realm.[[GlobalObject]] does not implement an interface that is in construct’s exposure set, then return false.
-    if (HTML::window_from_global_object(global_object)) {
+    if (is<HTML::Window>(global_object)) {
        if (!is_window_exposed(name))
            return false;
-    } else if (impl_from<HTML::DedicatedWorkerGlobalScope>(&global_object)) {
+    } else if (is<HTML::DedicatedWorkerGlobalScope>(global_object)) {
        if (!is_dedicated_worker_exposed(name))
            return false;
-    } else if (impl_from<HTML::SharedWorkerGlobalScope>(&global_object)) {
+    } else if (is<HTML::SharedWorkerGlobalScope>(global_object)) {
         if (!is_shared_worker_exposed(name))
             return false;
-    } else if (impl_from<WebAudio::AudioWorkletGlobalScope>(&global_object)) {
+    } else if (is<ServiceWorker::ServiceWorkerGlobalScope>(global_object)) {
+        if (!is_service_worker_exposed(name))
+            return false;
+    } else if (is<WebAudio::AudioWorkletGlobalScope>(global_object)) {
         if (!is_audio_worklet_exposed(name))
             return false;
     } else {
-        TODO(); // FIXME: ServiceWorkerGlobalScope and non-audio WorkletGlobalScopes.
+        TODO(); // FIXME: Non-audio WorkletGlobalScopes.
     }
 
     // 2. If realm’s settings object is not a secure context, and construct is conditionally exposed on
     //    [SecureContext], then return false.
-    if (is_secure_context_interface(name) && HTML::is_non_secure_context(principal_host_defined_environment_settings_object(realm)))
+    if (is_secure_context_interface(name) && HTML::is_non_secure_context(settings))
         return false;
 
     // AD-HOC: Do not expose experimental interfaces unless the global switch or a site-compatibility rule says so.
-    if (is_experimental_interface(name) && !HTML::WindowOrWorkerGlobalScopeMixin::expose_experimental_interface(principal_host_defined_environment_settings_object(realm), experimental_interface_name(name)))
+    if (is_experimental_interface(name) && !HTML::WindowOrWorkerGlobalScopeMixin::expose_experimental_interface(settings, experimental_interface_name(name)))
+        return false;
+
+    // AD-HOC: An interface only one engine has exists only while the navigator claims to be that engine.
+    if (auto mode = navigator_compatibility_mode_of_interface(name); mode.has_value() && *mode != ResourceLoader::navigator_compatibility_mode())
         return false;
 
     // FIXME: 3. If realm’s settings object’s cross-origin isolated capability is false, and construct is
@@ -305,12 +299,6 @@ bool is_exposed(InterfaceName name, JS::Realm& realm)
 
 """
     )
-
-    for interface in interface_sets.intrinsics:
-        if interface.is_namespace:
-            write_namespace_creation(out, interface, interface_sets.intrinsics)
-        else:
-            write_interface_creation(out, interface)
 
     out.write(
         """}
@@ -352,6 +340,30 @@ def write_experimental_name_switch(out: TextIO, interfaces: List[Interface]) -> 
         if "Experimental" not in interface.extended_attributes:
             continue
         out.write(f'    case InterfaceName::{interface.name}:\n        return "{interface.name}"sv;\n')
+
+    out.write(
+        """    default:
+        return {};
+    }
+}
+
+"""
+    )
+
+
+def write_navigator_compatibility_mode_switch(out: TextIO, interfaces: List[Interface]) -> None:
+    # The engine an interface belongs to, for one that only exists while the navigator claims that engine.
+    out.write(
+        """static constexpr Optional<NavigatorCompatibilityMode> navigator_compatibility_mode_of_interface(InterfaceName name)
+{
+    switch (name) {
+"""
+    )
+    for interface in interfaces:
+        if "NavigatorCompatibilityMode" not in interface.extended_attributes:
+            continue
+        mode = interface.extended_attributes["NavigatorCompatibilityMode"]
+        out.write(f"    case InterfaceName::{interface.name}:\n        return NavigatorCompatibilityMode::{mode};\n")
 
     out.write(
         """    default:
@@ -406,381 +418,87 @@ def write_global_exposed_switch(out: TextIO, global_name: str, interfaces: List[
     )
 
 
-def write_namespace_creation(out: TextIO, interface: Interface, interfaces: List[Interface]) -> None:
+def write_wrapper_factory_implementation(
+    out: TextIO, interface_sets: InterfaceSets, context: GenerationContext
+) -> None:
+    """The tables by which the Rust bindings find the interface of a node from its class id, to create its wrapper with,
+    see create_wrapper() in Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs."""
+    # NB: The implementation of an interface implemented in Rust is not a Wrappable, so it never reaches the factory.
+    interfaces = [
+        interface
+        for interface in interface_sets.intrinsics
+        if wrapper_interface_needs_wrapper(interface) and not is_implemented_in_rust(interface)
+    ]
     out.write(
-        f"""template<>
-void Intrinsics::create_web_namespace<{interface.namespace_class}>(JS::Realm& realm)
-{{
-    auto namespace_object = realm.create<{interface.namespace_class}>(realm);
-    m_namespaces.set("{interface.name}"_utf16_fly_string, namespace_object);
-
-    [[maybe_unused]] static constexpr u8 attr = JS::Attribute::Writable | JS::Attribute::Configurable;
-"""
-    )
-
-    for owned_interface in interfaces:
-        if owned_interface.extended_attributes.get("LegacyNamespace") != interface.name:
-            continue
-
-        out.write(
-            f"""    namespace_object->define_intrinsic_accessor("{owned_interface.name}"_utf16_fly_string, attr, [](auto& realm) -> JS::Value {{ return &Bindings::ensure_web_constructor<{owned_interface.prototype_class}>(realm, "{interface.name}.{owned_interface.name}"_utf16_fly_string); }});
-"""
-        )
-
-    out.write(
-        """}
-"""
-    )
-
-
-def write_interface_creation(out: TextIO, interface: Interface) -> None:
-    if interface.is_callback_interface:
-        out.write(
-            f"""template<>
-WEB_API void Intrinsics::create_web_prototype_and_constructor<{interface.prototype_class}>(JS::Realm& realm)
-{{
-    static constexpr InterfaceObjectMetadata metadata {{
-        .name = "{interface.name}"sv,
-        .namespaced_name = "{interface.namespaced_name}"sv,
-        .utf16_name = "{interface.name}"sv,
-        .utf16_namespaced_name = "{interface.namespaced_name}"sv,
-        .initialize_constructor = &{interface.constructor_class}::initialize,
-        .initialize_prototype = &{interface.prototype_class}::initialize,
-    }};
-    create_web_prototype_and_constructor(realm, metadata);
-}}
-"""
-        )
-        return
-
-    if can_use_shared_interface_prototype(interface):
-        out.write(
-            f"""template<>
-WEB_API void Intrinsics::create_web_prototype_and_constructor<{interface.prototype_class}>(JS::Realm& realm)
-{{
-"""
-        )
-
-        ensure_parent_prototype = "nullptr"
-        ensure_parent_constructor = "nullptr"
-        if interface.parent_name:
-            ensure_parent_prototype = f"""[](JS::Realm& realm) -> JS::Object& {{ return Web::Bindings::ensure_web_prototype<{interface.parent_name}Prototype>(realm, "{interface.parent_name}"_utf16_fly_string); }}"""
-            ensure_parent_constructor = f"""[](JS::Realm& realm) -> JS::NativeFunction& {{ return Web::Bindings::ensure_web_constructor<{interface.parent_name}Prototype>(realm, "{interface.parent_name}"_utf16_fly_string); }}"""
-
-        out.write(
-            f"""    static constexpr InterfaceObjectMetadata metadata {{
-        .name = "{interface.name}"sv,
-        .namespaced_name = "{interface.namespaced_name}"sv,
-        .utf16_name = "{interface.name}"sv,
-        .utf16_namespaced_name = "{interface.namespaced_name}"sv,
-        .ensure_parent_prototype = {ensure_parent_prototype},
-        .ensure_parent_constructor = {ensure_parent_constructor},
-        .initialize_constructor = &{interface.constructor_class}::initialize,
-        .initialize_prototype = &{interface.prototype_class}::initialize,
-        .define_unforgeable_attributes = &{interface.prototype_class}::define_unforgeable_attributes,
-        .construct = &{interface.constructor_class}::construct,
-        .has_immutable_prototype = {str(interface_prototype_has_immutable_prototype(interface)).lower()},
-    }};
-    create_web_prototype_and_constructor(realm, metadata);
-"""
-        )
-
-        legacy_constructor = lookup_legacy_constructor(interface)
-        if legacy_constructor is not None:
-            out.write(
-                f"""    auto legacy_constructor = realm.create<{legacy_constructor.constructor_class}>(realm);
-    m_constructors.set("{legacy_constructor.name}"_utf16_fly_string, legacy_constructor.ptr());
-"""
-            )
-
-        out.write(
-            """}
-"""
-        )
-        return
-
-    if can_use_shared_interface_constructor(interface):
-        out.write(
-            f"""template<>
-WEB_API void Intrinsics::create_web_prototype_and_constructor<{interface.prototype_class}>(JS::Realm& realm)
-{{
-"""
-        )
-
-        ensure_parent_constructor = "nullptr"
-        if interface.parent_name:
-            ensure_parent_constructor = f"""[](JS::Realm& realm) -> JS::NativeFunction& {{ return Web::Bindings::ensure_web_constructor<{interface.parent_name}Prototype>(realm, "{interface.parent_name}"_utf16_fly_string); }}"""
-
-        out.write(
-            f"""    static constexpr InterfaceObjectMetadata metadata {{
-        .name = "{interface.name}"sv,
-        .namespaced_name = "{interface.namespaced_name}"sv,
-        .utf16_name = "{interface.name}"sv,
-        .utf16_namespaced_name = "{interface.namespaced_name}"sv,
-        .ensure_parent_constructor = {ensure_parent_constructor},
-        .initialize_constructor = &{interface.constructor_class}::initialize,
-        .construct = &{interface.constructor_class}::construct,
-    }};
-
-"""
-        )
-
-        if interface_supports_named_properties(interface):
-            out.write(
-                f"""    auto named_properties_object = realm.create<{interface.name}Properties>(realm);
-    m_prototypes.set("{interface.name}Properties"_utf16_fly_string, named_properties_object);
-
-"""
-            )
-
-        out.write(
-            f"""    auto prototype = realm.create<{interface.prototype_class}>(realm);
-    m_prototypes.set("{interface.namespaced_name}"_utf16_fly_string, prototype);
-
-    create_web_constructor(realm, metadata, prototype);
-"""
-        )
-
-        legacy_constructor = lookup_legacy_constructor(interface)
-        if legacy_constructor is not None:
-            out.write(
-                f"""    auto legacy_constructor = realm.create<{legacy_constructor.constructor_class}>(realm);
-    m_constructors.set("{legacy_constructor.name}"_utf16_fly_string, legacy_constructor.ptr());
-"""
-            )
-
-        out.write(
-            """}
-"""
-        )
-        return
-
-    out.write(
-        f"""template<>
-WEB_API void Intrinsics::create_web_prototype_and_constructor<{interface.prototype_class}>(JS::Realm& realm)
-{{
-    auto& vm = realm.vm();
-
-"""
-    )
-
-    if interface_supports_named_properties(interface):
-        out.write(
-            f"""    auto named_properties_object = realm.create<{interface.name}Properties>(realm);
-    m_prototypes.set("{interface.name}Properties"_utf16_fly_string, named_properties_object);
-
-"""
-        )
-
-    out.write(
-        f"""    auto prototype = realm.create<{interface.prototype_class}>(realm);
-    m_prototypes.set("{interface.namespaced_name}"_utf16_fly_string, prototype);
-
-    auto constructor = realm.create<{interface.constructor_class}>(realm);
-    m_constructors.set("{interface.namespaced_name}"_utf16_fly_string, constructor);
-
-    prototype->define_direct_property(vm.names.constructor, constructor.ptr(), JS::Attribute::Writable | JS::Attribute::Configurable);
-"""
-    )
-
-    legacy_constructor = lookup_legacy_constructor(interface)
-    if legacy_constructor is not None:
-        out.write(
-            f"""    auto legacy_constructor = realm.create<{legacy_constructor.constructor_class}>(realm);
-    m_constructors.set("{legacy_constructor.name}"_utf16_fly_string, legacy_constructor.ptr());
-"""
-        )
-
-    out.write(
-        """}
-"""
-    )
-
-
-def write_exposed_interface_header(out: TextIO, class_name: str) -> None:
-    snake_name = title_case_to_snake_case(class_name)
-    out.write(
-        f"""#pragma once
-
-#include <LibJS/Forward.h>
-
-namespace Web::Bindings {{
-
-void add_{snake_name}_exposed_interfaces(JS::Object&);
-
-}}
-"""
-    )
-
-
-def write_exposed_interface_implementation(out: TextIO, class_name: str, exposed_interfaces: List[Interface]) -> None:
-    snake_name = title_case_to_snake_case(class_name)
-    out.write(
-        f"""#include <LibJS/Runtime/Object.h>
-#include <LibWeb/Bindings/Intrinsics.h>
-#include <LibWeb/Bindings/{class_name}ExposedInterfaces.h>
-#include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
-"""
-    )
-
-    for interface in exposed_interfaces:
-        out.write(f"#include <LibWeb/Bindings/{interface.implemented_name}.h>\n")
-
-    out.write(
-        f"""
-namespace Web::Bindings {{
-
-void add_{snake_name}_exposed_interfaces(JS::Object& global)
-{{
-    static constexpr u8 attr = JS::Attribute::Writable | JS::Attribute::Configurable;
-
-    [[maybe_unused]] bool is_secure_context = HTML::is_secure_context(HTML::relevant_settings_object(global));
-    [[maybe_unused]] auto& global_settings = HTML::relevant_settings_object(global);
-"""
-    )
-
-    for interface in exposed_interfaces:
-        if interface.is_namespace:
-            write_namespace_global_accessor(out, interface)
-            continue
-
-        if "LegacyNamespace" in interface.extended_attributes:
-            continue
-
-        if "LegacyNoInterfaceObject" in interface.extended_attributes:
-            continue
-
-        if not should_have_interface_object(interface):
-            continue
-
-        write_interface_global_accessor(out, class_name, interface)
-
-    out.write(
-        """}
-
-}
-"""
-    )
-
-
-def write_interface_global_accessor(out: TextIO, class_name: str, interface: Interface) -> None:
-    indentation = "    "
-
-    def write_constructor_accessor(name: str, constructor_name: str) -> None:
-        out.write(
-            f'{indentation}global.define_intrinsic_accessor("{name}"_utf16_fly_string, attr, [](auto& realm) -> JS::Value {{ return &ensure_web_constructor<{interface.prototype_class}>(realm, "{constructor_name}"_utf16_fly_string); }});\n'
-        )
-
-    if "SecureContext" in interface.extended_attributes:
-        out.write(
-            """    if (is_secure_context) {
-"""
-        )
-        indentation += "    "
-
-    if "Experimental" in interface.extended_attributes:
-        out.write(
-            f"""{indentation}if (HTML::WindowOrWorkerGlobalScopeMixin::expose_experimental_interface(global_settings, "{interface.name}"sv)) {{
-"""
-        )
-        indentation += "    "
-
-    write_constructor_accessor(interface.namespaced_name, interface.namespaced_name)
-
-    if class_name == "Window":
-        legacy_window_alias = interface.extended_attributes.get("LegacyWindowAlias")
-        if legacy_window_alias:
-            if legacy_window_alias.startswith("(") and legacy_window_alias.endswith(")"):
-                aliases = [alias.strip() for alias in legacy_window_alias[1:-1].split(",")]
-            else:
-                aliases = [legacy_window_alias]
-
-            for alias in aliases:
-                write_constructor_accessor(alias, interface.namespaced_name)
-
-    legacy_constructor = lookup_legacy_constructor(interface)
-    if legacy_constructor is not None:
-        write_constructor_accessor(legacy_constructor.name, legacy_constructor.name)
-
-    if "Experimental" in interface.extended_attributes:
-        indentation = indentation[:-4]
-        out.write(
-            f"""{indentation}}}
-"""
-        )
-
-    if "SecureContext" in interface.extended_attributes:
-        indentation = indentation[:-4]
-        out.write(
-            f"""{indentation}}}
-"""
-        )
-
-
-def write_namespace_global_accessor(out: TextIO, interface: Interface) -> None:
-    out.write(
-        f"""    global.define_intrinsic_accessor("{interface.name}"_utf16_fly_string, attr, [](auto& realm) -> JS::Value {{ return &ensure_web_namespace<{interface.namespace_class}>(realm, "{interface.name}"_utf16_fly_string); }});
-"""
-    )
-
-
-def interface_inherits_from(
-    interface: Interface, inherited_interface_name: str, interfaces_by_name: dict[str, Interface]
-) -> bool:
-    parent_name = interface.parent_name
-    while parent_name:
-        if parent_name == inherited_interface_name:
-            return True
-        parent = interfaces_by_name.get(parent_name)
-        if parent is None:
-            return False
-        parent_name = parent.parent_name
-    return False
-
-
-def write_wrapper_factory_implementation(out: TextIO, interface_sets: InterfaceSets) -> None:
-    interfaces = [interface for interface in interface_sets.intrinsics if wrapper_interface_needs_wrapper(interface)]
-    out.write(
-        """#include <AK/Assertions.h>
-#include <LibJS/Runtime/Realm.h>
-#include <LibWeb/CookieStore/BindingsGlue.h>
+        """#include <AK/Array.h>
 #include <LibWeb/DOM/BindingsGlue.h>
-#include <LibWeb/Fetch/BindingsGlue.h>
-#include <LibWeb/HTML/BindingsGlue.h>
-#include <LibWeb/Streams/BindingsGlue.h>
-#include <LibWeb/WebAssembly/BindingsGlue.h>
-#include <LibWeb/WebGL/BindingsGlue.h>
-#include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/Wrappable.h>
 """
     )
 
     for interface in interfaces:
-        out.write(f"#include <LibWeb/Bindings/{interface.implemented_name}.h>\n")
         out.write(f"#include <{implementation_header_for_interface(interface)}>\n")
 
     out.write(
         """
 namespace Web::Bindings {
 
-GC::Ref<PlatformObject> create_wrapper_for_wrappable(JS::Realm& realm, GC::Ref<Wrappable> wrappable)
+// The Web::Bindings::InterfaceName of the nodes of each class, by class id, for a class whose nodes implement an
+// interface of their own, and the same for a class whose wrappers are created with nothing beyond the shape that the
+// realm keeps for the wrappers of the interface, once it keeps one. The entries of any other class are 0.
+// OPTIMIZATION: The Rust bindings find the interface of a node without a virtual call, and create the wrapper of a node
+//               of a class of the second table with nothing more.
+extern "C" WEB_API Array<u16, DOM::node_class_id_count> const web_bindings_node_interface_names;
+extern "C" WEB_API Array<u16, DOM::node_class_id_count> const web_bindings_node_wrapper_interface_names;
+
+using NodeInterfaceNames = Array<u16, DOM::node_class_id_count>;
+
+// Makes `interface_name` the entry for the class id of Implementation, if Implementation is a class of nodes whose
+// interface_name() is `interface_name`.
+template<typename Implementation, InterfaceName interface_name>
+static constexpr void add_node_interface_name(NodeInterfaceNames& interface_names)
 {
-    switch (wrappable->interface_name()) {
+    if constexpr (DOM::HasNodeClassId<Implementation> && requires { Implementation::s_interface_name; }) {
+        if constexpr (Implementation::s_interface_name == interface_name)
+            interface_names[to_underlying(DOM::NodeClassTraits<Implementation>::id)] = to_underlying(interface_name);
+    }
+}
+
+constinit NodeInterfaceNames const web_bindings_node_interface_names = [] {
+    NodeInterfaceNames interface_names {};
 """
     )
 
     for interface in interfaces:
         out.write(
-            f"""    case InterfaceName::{interface.name}:
-        return realm.create<{wrapper_class_name(interface)}>(realm, GC::Ref {{ static_cast<{fully_qualified_name_for_interface(interface)}&>(*wrappable) }});
-"""
+            f"    add_node_interface_name<{fully_qualified_name_for_interface(interface)}, InterfaceName::{interface.name}>(interface_names);\n"
         )
 
     out.write(
-        """    default:
-        VERIFY_NOT_REACHED();
-    }
+        """    return interface_names;
+}();
+
+constinit NodeInterfaceNames const web_bindings_node_wrapper_interface_names = [] {
+    NodeInterfaceNames interface_names {};
+"""
+    )
+
+    for interface in interfaces:
+        if not wrapper_is_only_created_with_kept_shape(context, interface):
+            continue
+        out.write(
+            f"    add_node_interface_name<{fully_qualified_name_for_interface(interface)}, InterfaceName::{interface.name}>(interface_names);\n"
+        )
+
+    out.write(
+        """    return interface_names;
+}();
+
+// The Web::Bindings::InterfaceName of the interface of the wrappable, for the Rust bindings, which create its wrapper.
+extern "C" u16 web_bindings_wrappable_interface_name(Wrappable*);
+u16 web_bindings_wrappable_interface_name(Wrappable* wrappable)
+{
+    return to_underlying(wrappable->interface_name());
 }
 
 }

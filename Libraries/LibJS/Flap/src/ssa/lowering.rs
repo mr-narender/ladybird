@@ -1397,6 +1397,11 @@ impl Lowerer<'_> {
                     vec![lhs, rhs],
                 )
             }
+            Condition::FloatComparison { lhs, rhs, comparison } => {
+                let lhs = self.lower_value(lhs)?;
+                let rhs = self.lower_value(rhs)?;
+                self.append_integer_comparison(IntegerComparisonOperation::Float(*comparison), vec![lhs, rhs])
+            }
             Condition::BitTest { value, mask, set } => {
                 let value = self.lower_value(value)?;
                 let mask = self.lower_value(mask)?;
@@ -1929,6 +1934,25 @@ handler Check(value: i32) {
                 .blocks
                 .iter()
                 .any(|block| block.name.as_deref() == Some("guard_success"))
+        );
+        function.validate().unwrap();
+    }
+
+    #[test]
+    fn nested_guards_have_distinct_failure_continuations() {
+        let function = lower_source(
+            r#"
+handler Check(value: i32) {
+    let slow = |kept: i32| { assert(kept != 0); dispatch_next; };
+    let check = || {
+        assert(value != 2);
+        guard value != 1 else slow(value);
+        dispatch_next;
+    };
+    guard value != 2 else slow(value);
+    goto check;
+}
+"#,
         );
         function.validate().unwrap();
     }

@@ -7,12 +7,11 @@
 
 #include <AK/LexicalPath.h>
 #include <AK/Platform.h>
-#include <LibCore/Environment.h>
 #include <LibCore/Process.h>
 #include <LibCore/Resource.h>
 #include <LibCore/ResourceImplementationFile.h>
 #include <LibCore/System.h>
-#include <LibFileSystem/FileSystem.h>
+#include <LibURL/URL.h>
 #include <LibWebCommon/WebView/Utilities.h>
 
 #define TOKENCAT(x, y) x##y
@@ -29,6 +28,7 @@ static constexpr auto libexec_path = "libexec"sv;
 
 ByteString& s_ladybird_resource_root = *new ByteString;
 static auto& s_ladybird_binary_path = *new Optional<ByteString>;
+static auto& s_helper_process_directory_for_testing = *new Optional<ByteString>;
 
 Optional<ByteString>& s_mach_server_name = *new Optional<ByteString>;
 
@@ -75,13 +75,6 @@ void platform_init(Optional<ByteString> ladybird_binary_path)
     s_ladybird_binary_path = move(ladybird_binary_path);
 
     s_ladybird_resource_root = [] {
-        auto home = Core::Environment::get("XDG_CONFIG_HOME"sv)
-                        .value_or_lazy_evaluated_optional([]() { return Core::Environment::get("HOME"sv); });
-        if (home.has_value()) {
-            auto home_lagom = ByteString::formatted("{}/.lagom", home);
-            if (FileSystem::is_directory(home_lagom))
-                return home_lagom;
-        }
         auto app_dir = MUST(application_directory());
 #ifdef AK_OS_MACOS
         return LexicalPath(app_dir).parent().append("Resources"sv).string();
@@ -93,8 +86,16 @@ void platform_init(Optional<ByteString> ladybird_binary_path)
     Core::ResourceImplementation::install(make<Core::ResourceImplementationFile>(MUST(String::from_byte_string(s_ladybird_resource_root))));
 }
 
+void set_helper_process_directory_for_testing(Optional<ByteString> directory)
+{
+    s_helper_process_directory_for_testing = move(directory);
+}
+
 ErrorOr<Vector<ByteString>> get_paths_for_helper_process(StringView process_name)
 {
+    if (s_helper_process_directory_for_testing.has_value())
+        return Vector<ByteString> { LexicalPath::join(*s_helper_process_directory_for_testing, process_name).string() };
+
     auto application_path = TRY(application_directory());
     Vector<ByteString> paths;
 
@@ -103,8 +104,12 @@ ErrorOr<Vector<ByteString>> get_paths_for_helper_process(StringView process_name
     TRY(paths.try_append(LexicalPath::join(prefix.string(), libexec_path, process_name).string()));
     TRY(paths.try_append(LexicalPath::join(prefix.string(), "bin"sv, process_name).string()));
 #endif
+#if defined(AK_OS_WINDOWS)
+    // An executable's file name on Windows ends in .exe, so a lookup by path without it finds nothing there.
+    TRY(paths.try_append(ByteString::formatted("{}/{}.exe", application_path, process_name)));
+#else
     TRY(paths.try_append(ByteString::formatted("{}/{}", application_path, process_name)));
-    TRY(paths.try_append(ByteString::formatted("./{}", process_name)));
+#endif
     // NOTE: Add platform-specific paths here
     return paths;
 }
@@ -120,6 +125,15 @@ ErrorOr<void> handle_attached_debugger()
     }
 #endif
 
+    return {};
+}
+
+String host_for_settings(URL::URL const& url)
+{
+    if (url.host().has_value())
+        return MUST(String::from_utf8(url.serialized_host()));
+    if (url.scheme() == "about"sv)
+        return MUST(String::from_utf8(url.serialize_path()));
     return {};
 }
 

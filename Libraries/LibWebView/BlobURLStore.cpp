@@ -25,7 +25,7 @@ static Optional<URL::BlobURLEntry::Token> token_of(Web::FileAPI::SerializedBlobU
 }
 
 // https://w3c.github.io/FileAPI/#add-an-entry
-URL::BlobURLEntry::Token BlobURLStore::add_entry(Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry, BlobURLEntryOwner added_by)
+URL::BlobURLEntry::Token BlobURLStore::add_entry(Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry, BlobURLEntryOwner added_by, AddedByLocalFileContent added_by_local_file_content, String content_script_precursor)
 {
     // NB: Blob URLs are random, so one that is already here came from a different process. Leave it alone.
     if (m_entries.contains(url))
@@ -39,7 +39,7 @@ URL::BlobURLEntry::Token BlobURLStore::add_entry(Utf16String url, Web::FileAPI::
         m_entry_urls_by_token.set(token, url);
     }
 
-    m_entries.set(move(url), Entry { move(entry), move(added_by), false, 0 });
+    m_entries.set(move(url), Entry { move(entry), move(added_by), added_by_local_file_content, move(content_script_precursor) });
     return token;
 }
 
@@ -105,6 +105,19 @@ void BlobURLStore::remove_entries_added_by(BlobURLEntryOwner const& owner)
     });
 }
 
+void BlobURLStore::remove_entries_added_by(Vector<Utf16String> const& urls, BlobURLEntryOwner const& owner)
+{
+    for (auto const& url : urls) {
+        auto entry = m_entries.get(url);
+        if (!entry.has_value() || entry->revoked || owner_pointer(entry->added_by) != owner_pointer(owner))
+            continue;
+
+        entry->revoked = true;
+        if (entry->handles == 0)
+            remove_entry(url);
+    }
+}
+
 void BlobURLStore::acquire(URL::BlobURLEntry::Token token)
 {
     auto url = m_entry_urls_by_token.get(token);
@@ -131,22 +144,28 @@ void BlobURLStore::release(URL::BlobURLEntry::Token token)
 }
 
 // https://w3c.github.io/FileAPI/#blob-url-resolve
-Optional<Web::FileAPI::SerializedBlobURLEntry> BlobURLStore::resolve(Utf16String const& url, Optional<URL::BlobURLEntry::Token> token) const
+Optional<Web::FileAPI::SerializedBlobURLEntry> BlobURLStore::resolve(Utf16String const& url, Optional<URL::BlobURLEntry::Token> token, String* content_script_precursor) const
 {
     // NB: A revoked entry still answers to its token, but no longer to its URL. See URL::BlobURLEntry::Token.
-    if (token.has_value()) {
-        auto entry_url = m_entry_urls_by_token.get(*token);
-        if (!entry_url.has_value())
-            return {};
-        if (auto entry = m_entries.get(*entry_url); entry.has_value())
-            return entry->entry;
+    auto entry_url = token.has_value() ? m_entry_urls_by_token.get(*token) : Optional<Utf16String const&> { url };
+    if (!entry_url.has_value())
         return {};
-    }
-
-    auto entry = m_entries.get(url);
-    if (!entry.has_value() || entry->revoked)
+    auto entry = m_entries.get(*entry_url);
+    if (!entry.has_value() || (entry->revoked && !token.has_value()))
         return {};
+    if (content_script_precursor)
+        *content_script_precursor = entry->content_script_precursor;
     return entry->entry;
+}
+
+bool BlobURLStore::is_entry_of_local_file_content(Utf16String const& url, URL::Origin const& origin) const
+{
+    auto entry = m_entries.get(url);
+    return entry.has_value()
+        && !entry->revoked
+        && entry->added_by_local_file_content == AddedByLocalFileContent::Yes
+        && entry->entry.origin.is_file_origin()
+        && entry->entry.origin.is_same_origin(origin);
 }
 
 BlobURLHandle::BlobURLHandle(BlobURLStore& store, URL::BlobURLEntry::Token token)

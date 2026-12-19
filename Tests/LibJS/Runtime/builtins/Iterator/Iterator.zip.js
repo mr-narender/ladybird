@@ -74,6 +74,46 @@ describe("errors", () => {
             Iterator.zip([[0], [2, 3]], { mode: "strict" }).toArray();
         }).toThrowWithMessage(TypeError, "Not enough iterator results in 'strict' mode");
     });
+
+    test("a throwing step closes the remaining open iterators in reverse order", () => {
+        const closed = [];
+        function source(name, next) {
+            return {
+                next,
+                return() {
+                    closed.push(name);
+                    return {};
+                },
+            };
+        }
+
+        const sources = [
+            source("first", () => ({ value: 1 })),
+            source("exhausted", () => ({ done: true })),
+            source("throwing", () => {
+                throw new Error("step");
+            }),
+            source("last", () => ({ value: 2 })),
+        ];
+        expect(() => Iterator.zip(sources, { mode: "longest" }).next()).toThrowWithMessage(Error, "step");
+        expect(closed).toEqual(["last", "first"]);
+    });
+
+    test("iterator completes when the underlying return method throws", () => {
+        function* source() {
+            try {
+                yield 1;
+            } finally {
+                throw new Error("close failed");
+            }
+        }
+
+        const iterator = Iterator.zip([source()]);
+        expect(iterator.next().done).toBeFalse();
+        expect(() => iterator.return()).toThrowWithMessage(Error, "close failed");
+        expect(iterator.next()).toEqual({ value: undefined, done: true });
+        expect(iterator.return()).toEqual({ value: undefined, done: true });
+    });
 });
 
 describe("normal behavior", () => {

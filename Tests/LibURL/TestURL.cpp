@@ -9,6 +9,7 @@
 #include <AK/HashMap.h>
 #include <LibTest/TestCase.h>
 
+#include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
 #include <LibURL/URL.h>
 
@@ -94,6 +95,19 @@ TEST_CASE(basic)
         EXPECT_EQ(url->query(), "foo=1&bar=2&baz=/?");
         EXPECT_EQ(url->fragment(), "frag/ment?test#");
     }
+}
+
+TEST_CASE(set_port_of_every_magnitude)
+{
+    auto url = URL::Parser::basic_parse("http://example.com/"sv);
+    VERIFY(url.has_value());
+    for (auto port : { 8080, 32767, 32768, 40000, 65535 }) {
+        url->set_port(port);
+        EXPECT_EQ(url->port_or_default(), port);
+        EXPECT_EQ(url->serialize(), MUST(String::formatted("http://example.com:{}/", port)));
+    }
+    url->set_port({});
+    EXPECT_EQ(url->serialize(), "http://example.com/"sv);
 }
 
 TEST_CASE(some_bad_urls)
@@ -208,6 +222,31 @@ TEST_CASE(about_url)
     EXPECT(!url->query().has_value());
     EXPECT(!url->fragment().has_value());
     EXPECT_EQ(url->serialize(), "about:blank");
+}
+
+TEST_CASE(webui_url)
+{
+    auto is_webui_url = [](StringView url) {
+        return URL::is_webui_url(URL::Parser::basic_parse(url).release_value());
+    };
+
+    EXPECT(is_webui_url("about:settings"sv));
+    EXPECT(is_webui_url("about:settings#"sv));
+    EXPECT(is_webui_url("about:settings#privacy"sv));
+    EXPECT(is_webui_url("about:settings?query"sv));
+    EXPECT(is_webui_url("about:settings?query#privacy"sv));
+
+    EXPECT(!is_webui_url("about:blank"sv));
+    EXPECT(!is_webui_url("about:blank#settings"sv));
+    EXPECT(!is_webui_url("about:srcdoc"sv));
+    EXPECT(!is_webui_url("about:error"sv));
+    EXPECT(!is_webui_url("about:settings/privacy"sv));
+    EXPECT(!is_webui_url("about:/settings"sv));
+    EXPECT(!is_webui_url("about://settings"sv));
+    EXPECT(!is_webui_url("about://example.com/settings"sv));
+    EXPECT(!is_webui_url("data:settings"sv));
+    EXPECT(!is_webui_url("https://settings/"sv));
+    EXPECT(!is_webui_url("https://example.com/#about:settings"sv));
 }
 
 TEST_CASE(mailto_url)

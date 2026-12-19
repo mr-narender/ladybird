@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<style>
+    #source {
+        width: 100px;
+        height: 100px;
+        background: green;
+    }
+</style>
+<script src="../include.js"></script>
+<script src="../work-test.js"></script>
+<div id="source" draggable="true"></div>
+<script>
+    displayListTest({
+        steps: [
+            {
+                name: "recording during a drag",
+                mutate: () => {
+                    internals.mouseDown(50, 50);
+                    internals.mouseMove(50, 60);
+                    internals.mouseMove(150, 150);
+                },
+                expect: {
+                    displayList: `
+                        @canvas RECORD (empty)
+                        @viewport COPY
+                    `,
+                },
+            },
+            {
+                name: "recording after the drop",
+                mutate: () => internals.mouseUp(150, 150),
+                expect: {
+                    displayList: `
+                        @canvas RECORD (empty)
+                        @viewport COPY
+                    `,
+                },
+            },
+        ],
+    });
+</script>

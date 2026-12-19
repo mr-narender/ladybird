@@ -30,6 +30,9 @@ pub(crate) mod identity;
 pub(crate) mod intrinsic;
 pub(crate) mod low_ir;
 pub mod metadata;
+pub(crate) mod profile;
+pub mod runtime_interface;
+pub mod rust_bytecode;
 pub(crate) mod ssa;
 pub(crate) mod target;
 pub(crate) mod types;
@@ -44,16 +47,11 @@ use std::fmt;
 use std::time::{Duration, Instant};
 use target::emitter::DISPATCH_TABLE_SIZE;
 
-pub fn validate_specializations(
-    ops: &[metadata::InstructionDefinition],
-    specializations: &[metadata::Specialization],
-) -> Result<(), String> {
-    bytecode::validate_specializations(ops, specializations)
-}
 use types::BlockTemperature;
 
 pub use frontend::diagnostic::{SourceLocation, SourceSpan};
 pub use low_ir::Program as LowProgram;
+pub use profile::Profile;
 pub use ssa::report::{
     FixedPointOptimizationReport, FunctionOptimizationReport, OptimizationRecord, OptimizationRemark,
     OptimizationRemarkKind, OptimizationReport, PassRunReport,
@@ -87,7 +85,22 @@ pub struct Target {
 pub struct CompileOptions {
     pub target: Target,
     pub has_jscvt: bool,
+    /// Whether the x86-64 target has LZCNT. Without it, `lzcnt` runs as `bsr`, which counts from the other end.
+    pub has_lzcnt: bool,
+    /// Whether the x86-64 target has BMI1, and with it TZCNT. Without it, `tzcnt` runs as `bsf`, which leaves the
+    /// destination undefined for zero.
+    pub has_bmi1: bool,
+    /// Whether the AArch64 target has LSE. Without it, atomic read-modify-writes are loops of exclusive loads and
+    /// stores.
+    pub has_lse: bool,
     pub enable_assertions: bool,
+    /// Compile the profiling variant of the interpreter: inline functions
+    /// annotated with `@profiling` keep their bodies, and the entry points get
+    /// a `_profiling` suffix so both variants can be linked together. The
+    /// plain variant compiles those functions to nothing.
+    pub profiling: bool,
+    /// The virtual machine the interpreter is compiled for.
+    pub profile: Profile,
 }
 
 /// Controls optional diagnostics collected while optimizing a program.
@@ -108,6 +121,43 @@ pub struct SourceInput<'a> {
 pub struct CompilationUnit<'a> {
     pub source: SourceInput<'a>,
     pub constants: Option<SourceInput<'a>>,
+}
+
+/// A parsed interpreter that can be compiled with and without profiling.
+pub struct ParsedCompilationUnit<'a> {
+    filename: &'a str,
+    ast: frontend::ast::Program,
+    layouts: Option<LayoutDatabase>,
+    pub instructions: rust_bytecode::InstructionSet,
+}
+
+impl<'a> CompilationUnit<'a> {
+    pub fn parse(self) -> Result<ParsedCompilationUnit<'a>, CompileError> {
+        let layouts = self
+            .constants
+            .map(|source| {
+                LayoutDatabase::parse(source.contents).map_err(|error| CompileError::from_layout_error(source, error))
+            })
+            .transpose()?;
+        let filename = self.source.name;
+        let mut program = frontend::parser::parse_program(filename, self.source.contents)
+            .map_err(|error| CompileError::from_diagnostic(CompileStage::Parse, error))?;
+        program
+            .expand_specializations()
+            .map_err(|message| CompileError::new(CompileStage::Semantic, None, message))?;
+        let frontend::parser::ParsedProgram {
+            ast,
+            ops,
+            specializations,
+        } = program;
+        let instructions = rust_bytecode::InstructionSet { ops, specializations };
+        Ok(ParsedCompilationUnit {
+            filename,
+            ast,
+            layouts,
+            instructions,
+        })
+    }
 }
 
 /// Timing and IR size measurements collected by an instrumented compilation.
@@ -159,6 +209,7 @@ pub struct PreparedProgram {
 struct BytecodeMetadata {
     handler_layouts: Vec<BytecodeHandlerLayout>,
     dispatch_handlers: Vec<Option<HandlerId>>,
+    dispatch: identity::DispatchLayout,
 }
 
 /// Textual assembly produced by a Flap backend.
@@ -247,29 +298,6 @@ impl CompileError {
                 end: location,
             }),
             message,
-        }
-    }
-
-    fn from_flap_metadata_error(source: SourceInput<'_>, error: metadata::ParseError) -> Self {
-        let line_offset = source
-            .contents
-            .split_inclusive('\n')
-            .take(error.line.saturating_sub(1))
-            .map(str::len)
-            .sum::<usize>();
-        let location = SourceLocation {
-            offset: line_offset + error.column.saturating_sub(1),
-            line: error.line,
-            column: error.column,
-        };
-        Self {
-            stage: CompileStage::Parse,
-            handler: None,
-            span: Some(SourceSpan {
-                start: location,
-                end: location,
-            }),
-            message: error.to_string(),
         }
     }
 }
@@ -392,6 +420,11 @@ impl Compiler {
 
     /// Parse, type-check, inline, and optimize all reusable handler templates.
     pub fn prepare(&self, unit: CompilationUnit<'_>) -> Result<PreparedProgram, CompileError> {
+        self.prepare_parsed(&unit.parse()?)
+    }
+
+    /// Prepare a variant of an already parsed interpreter.
+    pub fn prepare_parsed(&self, unit: &ParsedCompilationUnit<'_>) -> Result<PreparedProgram, CompileError> {
         self.prepare_internal(unit, None).map(|(prepared, _)| prepared)
     }
 
@@ -401,38 +434,30 @@ impl Compiler {
         unit: CompilationUnit<'_>,
         options: OptimizationReportOptions,
     ) -> Result<(PreparedProgram, OptimizationReport), CompileError> {
-        let (prepared, report) = self.prepare_internal(unit, Some(options))?;
+        let (prepared, report) = self.prepare_internal(&unit.parse()?, Some(options))?;
         Ok((prepared, report.expect("optimization reporting was requested")))
     }
 
     fn prepare_internal(
         &self,
-        unit: CompilationUnit<'_>,
+        unit: &ParsedCompilationUnit<'_>,
         report_options: Option<OptimizationReportOptions>,
     ) -> Result<(PreparedProgram, Option<OptimizationReport>), CompileError> {
-        let layouts = unit
-            .constants
-            .map(|source| {
-                LayoutDatabase::parse(source.contents).map_err(|error| CompileError::from_layout_error(source, error))
-            })
-            .transpose()?;
-
-        let mut ops = metadata::parse_flap_metadata(unit.source.name, unit.source.contents)
-            .map_err(|error| CompileError::from_flap_metadata_error(unit.source, error))?;
-        let specializations = metadata::parse_specializations(unit.source.name, unit.source.contents)
-            .map_err(|error| CompileError::from_flap_metadata_error(unit.source, error))?;
-        bytecode::validate_specializations(&ops, &specializations)
-            .map_err(|message| CompileError::new(CompileStage::Semantic, None, message))?;
-        let specialized_ops = metadata::derive_specialized_instructions(&ops, &specializations)
-            .map_err(|message| CompileError::new(CompileStage::Semantic, None, message))?;
-        ops.extend(
-            specialized_ops
-                .iter()
-                .map(|specialization| specialization.definition.clone()),
-        );
+        let ops = &unit.instructions.ops;
+        let encoding = self.options.profile.instruction_encoding();
+        if self.options.profile == Profile::WebAssembly
+            && self.options.target.architecture == Architecture::Aarch64
+            && self.options.target.object_format == ObjectFormat::Coff
+        {
+            return Err(CompileError::new(
+                CompileStage::Parse,
+                None,
+                "the WebAssembly profile is not implemented for AArch64 Windows",
+            ));
+        }
         // The interpreter dispatches on a single opcode byte, so a table beyond
         // 256 entries would have unreachable handlers.
-        if ops.len() > DISPATCH_TABLE_SIZE {
+        if encoding == profile::InstructionEncoding::FixedLayout && ops.len() > DISPATCH_TABLE_SIZE {
             return Err(CompileError::new(
                 CompileStage::Parse,
                 None,
@@ -444,18 +469,15 @@ impl Compiler {
             ));
         }
 
-        let mut ast = frontend::parser::parse(unit.source.name, unit.source.contents)
-            .map_err(|diagnostic| CompileError::from_diagnostic(CompileStage::Parse, diagnostic))?;
-        frontend::specialize::expand_declarative_specializations(unit.source.name, &mut ast, &specialized_ops)
+        let fields = unit.layouts.as_ref().map(LayoutDatabase::fields).unwrap_or_default();
+        let typed_program = hir::check_program(unit.filename, &unit.ast, fields, self.options.profiling)
             .map_err(|diagnostic| CompileError::from_diagnostic(CompileStage::Semantic, diagnostic))?;
-        let typed_program = if let Some(layouts) = &layouts {
-            hir::check_with_layouts(unit.source.name, &ast, layouts.fields())
-        } else {
-            hir::check(unit.source.name, &ast)
-        }
-        .map_err(|diagnostic| CompileError::from_diagnostic(CompileStage::Semantic, diagnostic))?;
-
-        let constants = layouts.map(LayoutDatabase::into_constants).unwrap_or_default();
+        let constants = unit
+            .layouts
+            .as_ref()
+            .map(LayoutDatabase::constants)
+            .cloned()
+            .unwrap_or_default();
 
         let ssa_inline_functions = typed_program
             .inline_functions
@@ -473,6 +495,7 @@ impl Compiler {
             .enumerate()
             .map(|(index, typed_handler)| {
                 let mut function = ssa::lowering::lower_handler(typed_handler)?;
+                function.exact_u32_arithmetic = self.options.profile == Profile::WebAssembly;
                 ssa::inline::inline_calls(&mut function, &ssa_inline_functions)?;
                 ssa::optimize::resolve_constants(&mut function, &constants);
                 Ok(HandlerTemplate {
@@ -506,27 +529,51 @@ impl Compiler {
 
         for handler in &mut handlers {
             ssa::optimize::resolve_layout_constants(&mut handler.function, &constants)?;
+            check_profile_registers(&handler.function, self.options.profile)?;
         }
 
         let handler_ids = handlers
             .iter()
             .map(|handler| (handler.name(), handler.id))
             .collect::<HashMap<_, _>>();
-        let dispatch_handlers = ops
-            .iter()
-            .map(|op| handler_ids.get(op.name.as_str()).copied())
-            .collect();
+        let (dispatch_handlers, dispatch) = match encoding {
+            profile::InstructionEncoding::FixedLayout => (
+                ops.iter()
+                    .map(|op| handler_ids.get(op.name.as_str()).copied())
+                    .collect(),
+                identity::DispatchLayout::default(),
+            ),
+            profile::InstructionEncoding::RawBytes => raw_bytes_dispatch(ops, &handler_ids)?,
+        };
         let ops_by_name = ops.iter().map(|op| (op.name.as_str(), op)).collect::<HashMap<_, _>>();
         let handler_layouts = handlers
             .iter()
             .map(|handler| {
-                BytecodeHandlerLayout::new(
+                let op = ops_by_name.get(handler.name()).copied();
+                let mut layout = BytecodeHandlerLayout::new(
                     handler.name(),
                     &handler.function.parameter_names,
                     &handler.function.parameter_types,
-                    ops_by_name.get(handler.name()).copied(),
+                    op,
                 )
-                .map_err(|message| CompileError::new(CompileStage::Semantic, Some(handler.name()), message))
+                .map_err(|message| CompileError::new(CompileStage::Semantic, Some(handler.name()), message))?;
+                if encoding == profile::InstructionEncoding::RawBytes {
+                    if !handler.function.parameter_names.is_empty() {
+                        return Err(CompileError::new(
+                            CompileStage::Semantic,
+                            Some(handler.name()),
+                            "a raw-bytes handler decodes its own immediates and cannot declare parameters",
+                        ));
+                    }
+                    // `dispatch_next` steps over a primary opcode byte. Prefixed handlers
+                    // decode the length of their sub-opcode themselves.
+                    layout.size = match op.and_then(|op| op.opcode) {
+                        Some(metadata::RawOpcode::Primary(_)) => Some(1),
+                        _ => None,
+                    };
+                    layout.slow_path = None;
+                }
+                Ok(layout)
             })
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -536,6 +583,7 @@ impl Compiler {
                 bytecode: BytecodeMetadata {
                     handler_layouts,
                     dispatch_handlers,
+                    dispatch,
                 },
                 handlers,
             },
@@ -556,8 +604,16 @@ impl Compiler {
             }
         }
         program.dispatch_handlers = prepared.bytecode.dispatch_handlers.clone();
+        program.dispatch = prepared.bytecode.dispatch.clone();
 
         for template in &prepared.handlers {
+            if self.options.profile == Profile::WebAssembly && uses_cage_offset_mask(&template.function) {
+                return Err(CompileError::new(
+                    CompileStage::Semantic,
+                    Some(template.name()),
+                    "and_cage_offset_mask is not available in the WebAssembly profile",
+                ));
+            }
             let mut handler = low_ir::lowering::lower_handler_with_constants(
                 &template.function,
                 template.temperature == BlockTemperature::Cold,
@@ -635,11 +691,140 @@ impl Compiler {
         self.emit_program(&machine)
     }
 
+    /// List the runtime functions the assembly compiled from `prepared` calls,
+    /// ordered by symbol and classified for this compiler's target. Fails if
+    /// one symbol is called in two ways that need different definitions.
+    pub fn runtime_functions(
+        &self,
+        prepared: &PreparedProgram,
+    ) -> Result<Vec<runtime_interface::RuntimeFunction>, CompileError> {
+        runtime_interface::runtime_functions(prepared, self.options.target)
+    }
+
     fn architecture(&self) -> Architecture {
         self.options.target.architecture
     }
 }
 
+/// The number of entries of each secondary dispatch table. Sub-opcodes are
+/// LEB128 values, so handlers bounds check them before dispatching.
+pub(crate) const SECONDARY_DISPATCH_TABLE_SIZE: usize = 512;
+
+/// Build the dispatch tables of a raw-bytes program from the `@opcode`
+/// annotations of its handlers.
+fn raw_bytes_dispatch(
+    ops: &[metadata::InstructionDefinition],
+    handler_ids: &HashMap<&str, HandlerId>,
+) -> Result<(Vec<Option<HandlerId>>, identity::DispatchLayout), CompileError> {
+    let mut primary = vec![None; DISPATCH_TABLE_SIZE];
+    let mut dispatch = identity::DispatchLayout::default();
+    let semantic_error = |op: &metadata::InstructionDefinition, message: String| {
+        CompileError::new(CompileStage::Semantic, Some(&op.name), message)
+    };
+    for op in ops {
+        let Some(&id) = handler_ids.get(op.name.as_str()) else {
+            continue;
+        };
+        if op.is_fallback {
+            if op.opcode.is_some() {
+                return Err(semantic_error(
+                    op,
+                    "a @fallback handler cannot have an opcode".to_string(),
+                ));
+            }
+            if dispatch.fallback.replace(id).is_some() {
+                return Err(semantic_error(
+                    op,
+                    "a program can only have one @fallback handler".to_string(),
+                ));
+            }
+            continue;
+        }
+        let slot = match op.opcode {
+            None => {
+                return Err(semantic_error(
+                    op,
+                    "a raw-bytes handler needs an @opcode or @fallback annotation".to_string(),
+                ));
+            }
+            Some(metadata::RawOpcode::Primary(opcode)) => &mut primary[usize::from(opcode)],
+            Some(metadata::RawOpcode::Prefixed { prefix, sub_opcode }) => {
+                if !(0xfb..=0xff).contains(&prefix) {
+                    return Err(semantic_error(
+                        op,
+                        format!("secondary dispatch tables exist for the prefixes 0xfb to 0xff, not {prefix:#x}"),
+                    ));
+                }
+                if sub_opcode as usize >= SECONDARY_DISPATCH_TABLE_SIZE {
+                    return Err(semantic_error(
+                        op,
+                        format!("sub-opcode {sub_opcode:#x} exceeds the {SECONDARY_DISPATCH_TABLE_SIZE}-entry table"),
+                    ));
+                }
+                let index = match dispatch.secondary.iter().position(|table| table.prefix == prefix) {
+                    Some(index) => index,
+                    None => {
+                        dispatch.secondary.push(identity::SecondaryDispatchTable {
+                            prefix,
+                            handlers: vec![None; SECONDARY_DISPATCH_TABLE_SIZE],
+                        });
+                        dispatch.secondary.len() - 1
+                    }
+                };
+                &mut dispatch.secondary[index].handlers[sub_opcode as usize]
+            }
+        };
+        if slot.replace(id).is_some() {
+            return Err(semantic_error(
+                op,
+                "another handler already has this opcode".to_string(),
+            ));
+        }
+    }
+    dispatch.secondary.sort_by_key(|table| table.prefix);
+    Ok((primary, dispatch))
+}
+
+/// Reject handlers that name interpreter registers their profile does not pin.
+fn check_profile_registers(function: &ssa::Function, profile: Profile) -> Result<(), CompileError> {
+    use types::{InterpreterRegister, RegisterReference};
+    let check = |register: InterpreterRegister| {
+        if profile.has_register(register) {
+            return Ok(());
+        }
+        Err(CompileError::new(
+            CompileStage::Semantic,
+            Some(&function.name),
+            format!(
+                "the {profile:?} profile has no interpreter register '{}'",
+                register.as_str()
+            ),
+        ))
+    };
+    for value in &function.values {
+        if let ssa::ValueDefinition::Constant(ssa::Constant::MachineRegister(RegisterReference::Interpreter(
+            register,
+        ))) = &value.definition
+        {
+            check(*register)?;
+        }
+    }
+    for instruction in &function.instructions {
+        if let ssa::Operation::MachineAssign { destination, .. } = &instruction.operation {
+            check(*destination)?;
+        }
+    }
+    Ok(())
+}
+
+fn uses_cage_offset_mask(function: &ssa::Function) -> bool {
+    function.instructions.iter().any(|instruction| {
+        instruction.operation
+            == ssa::Operation::Intrinsic(intrinsic::Intrinsic::LowLevel(
+                intrinsic::LowLevelOperation::AndCageOffsetMask,
+            ))
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -652,13 +837,16 @@ const VM_RUNNING_EXECUTION_CONTEXT = 15288
 const VM_BREAKPOINT_CONTROLLER = 16664
 const SLOW_PATH_CONTINUATION_BIT = 32
 const EXECUTABLE_BYTECODE_DATA = 104
+const EXECUTABLE_DISPATCH_TABLE_INDEX = 112
+const VM_DISPATCH_TABLES = 16672
+const DISPATCH_TABLE_INDEX_MASK = 7
 const INT32_TAG = 0x7FFA
 const BOOLEAN_TAG = 0x7FF9
 const INT32_TAG_SHIFTED = 0x7FFA000000000000
 const NAN_BASE_TAG = 0x7FF8
 const CANON_NAN_BITS = 0x7FF8000000000000
 const VM_HEAP_REGION_BASE = 16664
-const HEAP_REGION_OFFSET_MASK = 0x3FFFFFFFFFF
+const HEAP_REGION_OFFSET_MASK = 0x7FFFFFFFF
 "#;
 
     fn compiler(architecture: Architecture) -> Compiler {
@@ -668,7 +856,12 @@ const HEAP_REGION_OFFSET_MASK = 0x3FFFFFFFFFF
                 object_format: ObjectFormat::Elf,
             },
             has_jscvt: false,
+            has_lzcnt: false,
+            has_bmi1: false,
+            has_lse: false,
             enable_assertions: false,
+            profiling: false,
+            profile: Profile::JavaScript,
         })
     }
 
@@ -743,6 +936,61 @@ handler Widen(dst: out Operand, src: in Operand) {
     }
 
     #[test]
+    fn decodes_compressed_cell_pointer_fields_with_the_heap_region_base() {
+        const LAYOUT: &str = r#"
+const ENVIRONMENT_OUTER = 16
+field Environment.outer Environment ENVIRONMENT_OUTER nullable compressed
+const ECMASCRIPT_FUNCTION_OBJECT_SHARED_DATA = 76
+field ECMAScriptFunctionObject.shared_data SharedFunctionInstanceData ECMASCRIPT_FUNCTION_OBJECT_SHARED_DATA nonnull compressed
+const EXECUTION_CONTEXT_LEXICAL_ENVIRONMENT = 24
+field ExecutionContext.lexical_environment Environment EXECUTION_CONTEXT_LEXICAL_ENVIRONMENT nullable cell
+const EXECUTION_CONTEXT_VARIABLE_ENVIRONMENT = 32
+field ExecutionContext.variable_environment Environment EXECUTION_CONTEXT_VARIABLE_ENVIRONMENT nullable cell
+"#;
+        let source = r#"
+handler Outer() {
+    let environment = exec_ctx.lexical_environment;
+    let outer = environment.outer;
+    exec_ctx.lexical_environment = outer;
+    let function: ECMAScriptFunctionObject = alias(environment);
+    let shared_data = function.shared_data;
+    let shared_data_environment: Environment = alias(shared_data);
+    exec_ctx.variable_environment = shared_data_environment;
+    dispatch_next;
+}
+"#;
+        let layout = format!("{REQUIRED_LAYOUT}{LAYOUT}");
+        for architecture in [Architecture::X86_64, Architecture::Aarch64] {
+            let assembly = compiler(architecture)
+                .compile(CompilationUnit {
+                    source: SourceInput {
+                        name: "test.flap",
+                        contents: source,
+                    },
+                    constants: Some(SourceInput {
+                        name: "layout.conf",
+                        contents: &layout,
+                    }),
+                })
+                .unwrap();
+            let assembly = assembly.as_str();
+            match architecture {
+                Architecture::X86_64 => {
+                    assert!(assembly.contains("+ 16]"), "{assembly}");
+                    assert!(assembly.contains("lea r11, [r15 + "), "{assembly}");
+                    assert!(assembly.contains("cmovnz r"), "{assembly}");
+                    assert!(assembly.contains("+ 76]"), "{assembly}");
+                }
+                Architecture::Aarch64 => {
+                    assert!(assembly.contains("add x9, x24, w"), "{assembly}");
+                    assert!(assembly.contains("uxtw #3"), "{assembly}");
+                    assert!(assembly.contains(", x9, xzr, ne"), "{assembly}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn compiles_from_in_memory_sources_for_each_target() {
         for architecture in [Architecture::X86_64, Architecture::Aarch64] {
             let assembly = compiler(architecture)
@@ -755,20 +1003,13 @@ handler Widen(dst: out Operand, src: in Operand) {
     }
 
     #[test]
-    fn compiles_declarative_single_and_fused_specializations() {
+    fn compiles_declarative_specializations() {
         let source = r#"
 handler Copy(dst: out Operand, src: in Operand) {
     store(dst, load(src));
     dispatch_next;
 }
-handler Touch(src: in Operand) {
-    let value = load(src);
-    assert(extract_tag(value) != 0);
-    dispatch_next;
-}
 specialize Copy(src: Int32);
-specialize Copy() + Touch();
-specialize Copy() + Touch() + Touch();
 "#;
 
         for architecture in [Architecture::X86_64, Architecture::Aarch64] {
@@ -786,13 +1027,6 @@ specialize Copy() + Touch() + Touch();
                 })
                 .expect("declarative specializations should prepare");
             assert!(prepared.handlers.iter().any(|handler| handler.name() == "CopySrcInt32"));
-            assert!(prepared.handlers.iter().any(|handler| handler.name() == "CopyTouch"));
-            assert!(
-                prepared
-                    .handlers
-                    .iter()
-                    .any(|handler| { handler.name() == "CopyTouchTouch" })
-            );
 
             compiler
                 .lower(&prepared)
@@ -888,11 +1122,7 @@ handler Test(lhs: Mystery) { dispatch_next; }
             .expect("unknown encoded handler parameter type should fail");
 
         assert_eq!(error.stage, CompileStage::Parse);
-        assert!(
-            error
-                .message
-                .contains("unknown encoded handler parameter type 'Mystery'")
-        );
+        assert!(error.message.contains("unknown type 'Mystery'"));
     }
 
     #[test]
@@ -922,7 +1152,21 @@ handler Test(lhs: Mystery) { dispatch_next; }
     }
 
     #[test]
-    fn rejects_undefined_output_parameter_specializations() {
+    fn continues_after_terminal_profiling_functions_without_profiling() {
+        compiler(Architecture::X86_64)
+            .prepare(unit(
+                r#"
+inline fn restart() @profiling { goto_handler(pc); }
+inline fn restart_if_profiling() { restart(); }
+handler Direct() { restart(); dispatch_next; }
+handler Wrapped() { restart_if_profiling(); dispatch_next; }
+"#,
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn rejects_output_parameter_specializations() {
         let error = compiler(Architecture::X86_64)
             .prepare(unit(
                 r#"
@@ -930,16 +1174,16 @@ handler Clear(dst: inout Operand) {
     dst = dst;
     dispatch_next;
 }
-specialize Clear(dst: Undefined);
+specialize Clear(dst: Int32);
 "#,
             ))
             .err()
-            .expect("undefined output parameter specializations should fail");
+            .expect("output parameter specializations should fail");
 
         assert!(
             error
                 .message
-                .contains("cannot constrain output parameter 'Clear.dst' to Undefined"),
+                .contains("cannot constrain output parameter 'Clear.dst' to Int32"),
             "{}",
             error.message
         );
@@ -1027,11 +1271,11 @@ specialize Clear(dst: Undefined);
         assert_eq!(bytecode_error.stage, CompileStage::Parse);
         let span = bytecode_error.span.unwrap();
         assert_eq!(span.start.line, 1);
-        assert_eq!(span.start.column, 1);
+        assert_eq!(span.start.column, 20);
         assert!(
             bytecode_error
                 .message
-                .contains("Broken.flap:1:1: error: unknown encoded handler parameter type 'Mystery'")
+                .contains("Broken.flap:1:20: error: unknown type 'Mystery'")
         );
 
         let emission_error = compiler

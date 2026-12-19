@@ -1,0 +1,339 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+use core::hash::BuildHasher;
+use core::ops::Deref;
+
+use hashbrown::HashTable;
+use libgc_api::Trace;
+
+use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
+use crate::gc::defer_gc::DeferGc;
+use crate::gc::gc_ref_cell::GcRefCell;
+use crate::gc::sweep::Sweep;
+use crate::gc::visitor::Visitor;
+use crate::gc::weak_container::WeakContainer;
+use crate::interpreter::vm::Vm;
+use crate::layout::cell::{CellHeader, Gc};
+use crate::layout::object::Object;
+use crate::layout::value::Value;
+use crate::runtime::completion::ThrowCompletionOr;
+use crate::runtime::job_callback::JobCallback;
+use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, ObjectMethods};
+use crate::runtime::realm::Realm;
+
+struct FinalizationRecord {
+    /// Held weakly, and cleared once it died.
+    target: Option<Gc<CellHeader>>,
+    /// Empty only for a removed record.
+    held_value: Value,
+    unregister_token: Option<Gc<CellHeader>>,
+}
+
+impl FinalizationRecord {
+    fn awaits_cleanup(&self) -> bool {
+        self.target.is_none() && !self.held_value.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct TokenIndex {
+    latest: HashTable<usize>,
+    hasher: foldhash::fast::RandomState,
+    previous: Vec<usize>,
+    removed: usize,
+}
+
+impl TokenIndex {
+    fn insert(&mut self, records: &[FinalizationRecord], position: usize) {
+        let Some(token) = records[position].unregister_token else {
+            return;
+        };
+        let hasher = &self.hasher;
+        self.latest
+            .entry(
+                hasher.hash_one(token),
+                |&index| records[index].unregister_token == Some(token),
+                |&index| {
+                    hasher.hash_one(
+                        records[index]
+                            .unregister_token
+                            .expect("every indexed record has a token"),
+                    )
+                },
+            )
+            .and_modify(|latest| {
+                self.previous.resize(position + 1, usize::MAX);
+                self.previous[position] = *latest;
+                *latest = position;
+            })
+            .or_insert(position);
+    }
+
+    fn remove(&mut self, records: &mut [FinalizationRecord], token: Gc<CellHeader>) -> bool {
+        let Ok(entry) = self.latest.find_entry(self.hasher.hash_one(token), |&index| {
+            records[index].unregister_token == Some(token)
+        }) else {
+            return false;
+        };
+        let mut position = entry.remove().0;
+        while position != usize::MAX {
+            records[position] = FinalizationRecord {
+                target: None,
+                held_value: Value::EMPTY,
+                unregister_token: None,
+            };
+            self.removed += 1;
+            position = self.previous.get(position).copied().unwrap_or(usize::MAX);
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct FinalizationRecords {
+    entries: Vec<FinalizationRecord>,
+    index: Option<Box<TokenIndex>>,
+}
+
+impl FinalizationRecords {
+    fn external_memory_size(&self) -> usize {
+        let index_size = self.index.as_ref().map_or(0, |index| {
+            size_of::<TokenIndex>() + index.latest.allocation_size() + index.previous.capacity() * size_of::<usize>()
+        });
+        self.entries.capacity() * size_of::<FinalizationRecord>() + index_size
+    }
+
+    fn push(&mut self, record: FinalizationRecord) {
+        let position = self.entries.len();
+        self.entries.push(record);
+        if let Some(index) = &mut self.index {
+            index.insert(&self.entries, position);
+        }
+    }
+
+    fn compact(&mut self) {
+        if let Some(index) = self.index.take()
+            && index.removed != 0
+        {
+            self.entries.retain(|record| !record.held_value.is_empty());
+        }
+    }
+
+    fn remove_by_token(&mut self, token: Gc<CellHeader>) -> bool {
+        const MIN_INDEXED_RECORD_COUNT: usize = 32;
+        if self.entries.len() < MIN_INDEXED_RECORD_COUNT {
+            let old_count = self.entries.len();
+            self.entries.retain(|record| record.unregister_token != Some(token));
+            return self.entries.len() != old_count;
+        }
+        let index = self.index.get_or_insert_with(|| {
+            let mut index = Box::<TokenIndex>::default();
+            for position in 0..self.entries.len() {
+                index.insert(&self.entries, position);
+            }
+            index
+        });
+        let removed = index.remove(&mut self.entries, token);
+        if index.removed * 2 >= self.entries.len() {
+            self.compact();
+        }
+        removed
+    }
+}
+
+// SAFETY: Visits the held value and the unregister token of every record. The targets are held weakly, and cleared in
+// remove_dead_cells() once they die, which also hands the slots of those that survived to a collection that moves cells.
+unsafe impl Trace for FinalizationRecords {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        for record in &self.entries {
+            record.held_value.trace(visitor);
+            record.unregister_token.trace(visitor);
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Trace)]
+pub struct FinalizationRegistry {
+    base: Object,
+    realm: Gc<Realm>,
+    cleanup_callback: Gc<JobCallback>,
+    records: GcRefCell<FinalizationRecords>,
+}
+
+static FINALIZATION_REGISTRY_METHODS: ObjectMethods = ObjectMethods {
+    initialize: FinalizationRegistry::initialize,
+    ..ORDINARY_OBJECT_METHODS
+};
+
+define_cell!(
+    FinalizationRegistry,
+    Object,
+    extends: [Object],
+    methods: FINALIZATION_REGISTRY_METHODS,
+    finalize: finalize,
+    external_memory_size: external_memory_size
+);
+
+impl ExternalMemorySize for FinalizationRegistry {
+    fn external_memory_size(&self) -> usize {
+        self.records.borrow().external_memory_size()
+    }
+}
+
+impl Deref for FinalizationRegistry {
+    type Target = Object;
+
+    fn deref(&self) -> &Object {
+        &self.base
+    }
+}
+
+impl Finalize for FinalizationRegistry {
+    fn finalize(&self) {
+        drop(self.records.replace(FinalizationRecords::default()));
+    }
+}
+
+impl FinalizationRegistry {
+    pub fn new(
+        _: &DeferGc<'_>,
+        vm: &Vm,
+        realm: Gc<Realm>,
+        cleanup_callback: Gc<JobCallback>,
+        prototype: Gc<Object>,
+    ) -> FinalizationRegistry {
+        FinalizationRegistry {
+            base: Object::new_with_prototype(
+                vm,
+                Self::CLASS,
+                realm,
+                Some(prototype),
+                MayInterfereWithIndexedPropertyAccess::No,
+            ),
+            realm,
+            cleanup_callback,
+            records: GcRefCell::new(FinalizationRecords::default()),
+        }
+    }
+
+    /// Registers the new FinalizationRegistry as a weak container.
+    fn initialize(object: &Object, vm: &Vm, _: Gc<Realm>) {
+        vm.register_weak_container(WeakContainer::new(
+            object.as_gc(),
+            FinalizationRegistry::remove_dead_cells,
+        ));
+    }
+
+    pub fn realm(&self) -> Gc<Realm> {
+        self.realm
+    }
+
+    pub fn cleanup_callback(&self) -> Gc<JobCallback> {
+        self.cleanup_callback
+    }
+
+    fn modify_records<R>(&self, vm: &Vm, modify: impl FnOnce(&mut FinalizationRecords) -> R) -> R {
+        let mut records = self.records.borrow_mut(vm);
+        let old_size = records.external_memory_size();
+        let result = modify(&mut records);
+        let new_size = records.external_memory_size();
+        drop(records);
+        vm.heap().account_external_memory_change(old_size, new_size);
+        result
+    }
+
+    pub fn add_finalization_record(
+        &self,
+        vm: &Vm,
+        target: Gc<CellHeader>,
+        held_value: Value,
+        unregister_token: Option<Gc<CellHeader>>,
+    ) {
+        assert!(!held_value.is_empty());
+        self.modify_records(vm, |records| {
+            records.push(FinalizationRecord {
+                target: Some(target),
+                held_value,
+                unregister_token,
+            });
+        });
+    }
+
+    // Extracted from FinalizationRegistry.prototype.unregister ( unregisterToken )
+    pub fn remove_by_token(&self, vm: &Vm, unregister_token: Gc<CellHeader>) -> bool {
+        // 4. Let removed be false.
+        // 5. For each Record { [[WeakRefTarget]], [[HeldValue]], [[UnregisterToken]] } cell of finalizationRegistry.[[Cells]], do
+        //     a. If cell.[[UnregisterToken]] is not empty and SameValue(cell.[[UnregisterToken]], unregisterToken) is true, then
+        //         i. Remove cell from finalizationRegistry.[[Cells]].
+        //         ii. Set removed to true.
+        // 6. Return removed.
+        self.modify_records(vm, |records| records.remove_by_token(unregister_token))
+    }
+
+    pub fn has_empty_cells(&self) -> bool {
+        self.records
+            .borrow()
+            .entries
+            .iter()
+            .any(FinalizationRecord::awaits_cleanup)
+    }
+
+    fn remove_dead_cells(object: &Object, sweep: &Sweep<'_>) {
+        let finalization_registry = object
+            .as_gc()
+            .downcast::<FinalizationRegistry>()
+            .expect("the weak container is a FinalizationRegistry");
+        let mut any_cells_were_removed = false;
+        let moves_cells = sweep.moves_cells();
+        for record in &mut finalization_registry.records.borrow_mut_in_sweep(sweep).entries {
+            let Some(target) = &record.target else {
+                continue;
+            };
+            if !sweep.is_dead(*target) {
+                if moves_cells {
+                    // SAFETY: Only the registry's own methods change its records, and none runs until the collection
+                    //         is over.
+                    unsafe { sweep.record_slot(target) };
+                }
+                continue;
+            }
+            record.target = None;
+            any_cells_were_removed = true;
+        }
+        if any_cells_were_removed {
+            // NOTE: The VM keeps the FinalizationRegistry alive even if a subsequent GC is triggered before the
+            //       callback has a chance to run.
+            sweep.enqueue_finalization_registry_cleanup_job(finalization_registry);
+        }
+    }
+
+    // 9.13 CleanupFinalizationRegistry ( finalizationRegistry ), https://tc39.es/ecma262/#sec-cleanup-finalization-registry
+    pub fn cleanup(&self, vm: &Vm, callback: Option<Gc<JobCallback>>) -> ThrowCompletionOr<()> {
+        // 1. Assert: finalizationRegistry has [[Cells]] and [[CleanupCallback]] internal slots.
+        // Note: Ensured by type.
+
+        // 2. Let callback be finalizationRegistry.[[CleanupCallback]].
+        let cleanup_callback = callback.unwrap_or(self.cleanup_callback);
+
+        // 3. While finalizationRegistry.[[Cells]] contains a Record cell such that cell.[[WeakRefTarget]] is empty, an implementation may perform the following steps:
+        while let Some(held_value) = self.modify_records(vm, |records| {
+            // a. Choose any such cell.
+            // b. Remove cell from finalizationRegistry.[[Cells]].
+            // NB: Removing a record shifts the positions that the index holds.
+            records.compact();
+            let index = records.entries.iter().position(FinalizationRecord::awaits_cleanup)?;
+            Some(records.entries.remove(index).held_value)
+        }) {
+            // c. Perform ? HostCallJobCallback(callback, undefined, « cell.[[HeldValue]] »).
+            vm.host_call_job_callback()(vm, cleanup_callback, Value::UNDEFINED, &[held_value])?;
+        }
+
+        // 4. Return unused.
+        Ok(())
+    }
+}

@@ -10,11 +10,14 @@
 #include <AK/JsonValue.h>
 #include <LibDatabase/Database.h>
 #include <LibWebView/DownloadStore.h>
+#include <LibWebView/Utilities.h>
 
 namespace WebView {
 
 static constexpr u32 DOWNLOAD_SCHEMA_BASELINE_VERSION = 1u;
 static constexpr u32 DOWNLOAD_SCHEMA_RESTARTABILITY_VERSION = 2u;
+static constexpr u32 DOWNLOAD_SCHEMA_REPLACEMENT_VERSION = 3u;
+static constexpr u32 DOWNLOAD_SCHEMA_SAME_SITE_CONTEXT_VERSION = 4u;
 
 static String serialize_segments(Vector<DownloadSegmentRecord> const& segments)
 {
@@ -96,6 +99,20 @@ ErrorOr<Database::MigrationOutcome> DownloadStore::migrate_schema(Database::Data
                 ALTER TABLE Downloads ADD COLUMN can_restart_from_zero INTEGER NOT NULL DEFAULT 0;
             )#"sv,
         },
+        {
+            .version = DOWNLOAD_SCHEMA_REPLACEMENT_VERSION,
+            .sql = R"#(
+                ALTER TABLE Downloads ADD COLUMN may_replace_destination INTEGER NOT NULL DEFAULT 0;
+            )#"sv,
+        },
+        {
+            .version = DOWNLOAD_SCHEMA_SAME_SITE_CONTEXT_VERSION,
+            .sql = R"#(
+                ALTER TABLE Downloads ADD COLUMN same_site INTEGER NOT NULL DEFAULT 1;
+                ALTER TABLE Downloads ADD COLUMN top_level_navigation INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE Downloads ADD COLUMN safe_method INTEGER NOT NULL DEFAULT 0;
+            )#"sv,
+        },
     });
 
     return database.migrate("Downloads"sv, migrations, mode);
@@ -117,10 +134,14 @@ ErrorOr<NonnullOwnPtr<DownloadStore>> DownloadStore::create(Database::Database& 
             last_modified,
             segments,
             can_restart_from_zero,
+            may_replace_destination,
+            same_site,
+            top_level_navigation,
+            safe_method,
             created_time,
             updated_time
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             url = excluded.url,
             display_url = excluded.display_url,
@@ -131,6 +152,10 @@ ErrorOr<NonnullOwnPtr<DownloadStore>> DownloadStore::create(Database::Database& 
             last_modified = excluded.last_modified,
             segments = excluded.segments,
             can_restart_from_zero = excluded.can_restart_from_zero,
+            may_replace_destination = excluded.may_replace_destination,
+            same_site = excluded.same_site,
+            top_level_navigation = excluded.top_level_navigation,
+            safe_method = excluded.safe_method,
             updated_time = excluded.updated_time;
     )#"sv));
 
@@ -140,7 +165,7 @@ ErrorOr<NonnullOwnPtr<DownloadStore>> DownloadStore::create(Database::Database& 
     )#"sv));
 
     statements.list_downloads = TRY(database.prepare_statement(R"#(
-        SELECT id, url, display_url, destination, temporary_destination, total_size, etag, last_modified, segments, can_restart_from_zero, created_time
+        SELECT id, url, display_url, destination, temporary_destination, total_size, etag, last_modified, segments, can_restart_from_zero, created_time, may_replace_destination, same_site, top_level_navigation, safe_method
         FROM Downloads
         ORDER BY id ASC;
     )#"sv));
@@ -158,6 +183,8 @@ NonnullOwnPtr<DownloadStore> DownloadStore::create_disabled()
     return adopt_own(*new DownloadStore {});
 }
 
+static Atomic<bool> s_has_warned_of_write_failure { false };
+
 DownloadStore::DownloadStore(Database::Database& database, Statements&& statements)
     : m_database(&database)
     , m_statements(move(statements))
@@ -173,7 +200,7 @@ void DownloadStore::save_download(DownloadRecord const& download, UnixDateTime u
     if (download.id < 0 || download.total_size < 0)
         return;
 
-    m_database->execute_statement(
+    auto result = m_database->try_execute_statement(
         m_statements.upsert_download,
         {},
         download.id,
@@ -186,8 +213,13 @@ void DownloadStore::save_download(DownloadRecord const& download, UnixDateTime u
         download.last_modified.value_or(String {}),
         serialize_segments(download.segments),
         download.can_restart_from_zero,
+        download.may_replace_destination,
+        download.same_site_context.status == HTTP::Cookie::SameSiteStatus::SameSite,
+        download.same_site_context.is_top_level_navigation,
+        download.same_site_context.is_safe_method,
         download.created_time,
         updated_at);
+    warn_of_store_write_failure("download"sv, s_has_warned_of_write_failure, result);
 }
 
 void DownloadStore::remove_download(i64 id)
@@ -195,7 +227,7 @@ void DownloadStore::remove_download(i64 id)
     if (!m_database)
         return;
 
-    m_database->execute_statement(m_statements.delete_download, {}, id);
+    warn_of_store_delete_failure("download"sv, m_database->try_execute_statement(m_statements.delete_download, {}, id));
 }
 
 Vector<DownloadRecord> DownloadStore::resumable_downloads()
@@ -224,14 +256,20 @@ Vector<DownloadRecord> DownloadStore::resumable_downloads()
                 .id = id.value(),
                 .url = m_database->result_column<String>(statement_id, 1),
                 .display_url = m_database->result_column<String>(statement_id, 2),
-                .destination = m_database->result_column<String>(statement_id, 3),
-                .temporary_destination = m_database->result_column<String>(statement_id, 4),
+                .destination = m_database->result_column<ByteString>(statement_id, 3),
+                .temporary_destination = m_database->result_column<ByteString>(statement_id, 4),
                 .total_size = total_size.value(),
                 .etag = etag.is_empty() ? Optional<String> {} : Optional<String> { move(etag) },
                 .last_modified = last_modified.is_empty() ? Optional<String> {} : Optional<String> { move(last_modified) },
                 .segments = segments.release_value(),
                 .created_time = m_database->result_column<UnixDateTime>(statement_id, 10),
                 .can_restart_from_zero = m_database->result_column<bool>(statement_id, 9),
+                .may_replace_destination = m_database->result_column<bool>(statement_id, 11),
+                .same_site_context = {
+                    .status = m_database->result_column<bool>(statement_id, 12) ? HTTP::Cookie::SameSiteStatus::SameSite : HTTP::Cookie::SameSiteStatus::CrossSite,
+                    .is_top_level_navigation = m_database->result_column<bool>(statement_id, 13),
+                    .is_safe_method = m_database->result_column<bool>(statement_id, 14),
+                },
             });
 
             return {};

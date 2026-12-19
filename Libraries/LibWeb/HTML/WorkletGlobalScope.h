@@ -12,12 +12,6 @@
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/UniversalGlobalScope.h>
 
-namespace Web::Bindings {
-
-WEB_API JS::Realm& main_world_realm(HTML::WorkletGlobalScope const&);
-
-}
-
 namespace Web::HTML {
 
 // https://html.spec.whatwg.org/multipage/worklets.html#workletglobalscope
@@ -36,8 +30,6 @@ public:
     virtual DOM::EventTarget& this_impl() override { return *this; }
     virtual DOM::EventTarget const& this_impl() const override { return *this; }
 
-    JS::Realm& realm() const;
-
     EnvironmentSettingsObject& settings_object() const;
     void set_settings_object(Badge<WorkletEnvironmentSettingsObject>, GC::Ref<EnvironmentSettingsObject>);
 
@@ -54,10 +46,6 @@ protected:
     virtual void visit_edges(Cell::Visitor&) override;
 
 private:
-    friend JS::Realm& Bindings::main_world_realm(WorkletGlobalScope const&);
-
-    virtual bool is_universal_global_scope_mixin() const final { return true; }
-
     GC::Ptr<EnvironmentSettingsObject> m_settings_object;
     URL::URL m_url;
 };

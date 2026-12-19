@@ -18,11 +18,19 @@ enum class NetworkError {
     TooManyRedirects,
     SSLHandshakeFailed,
     SSLVerificationFailed,
+    SSLSelfSignedCertificate,
+    SSLCertificateUnknownIssuer,
+    SSLCertificateExpired,
+    SSLCertificateNotYetValid,
+    SSLCertificateNameMismatch,
+    SSLCertificateInvalid,
+    SSLRootCertificatesUnavailable,
     MalformedUrl,
     IncompleteContent,
     InvalidContentEncoding,
     RequestServerDied,
     CacheReadFailed,
+    CanceledByEmbedder,
     Unknown,
 };
 
@@ -43,6 +51,20 @@ constexpr StringView network_error_to_string(NetworkError network_error)
         return "SSL handshake failed"sv;
     case NetworkError::SSLVerificationFailed:
         return "SSL verification failed"sv;
+    case NetworkError::SSLSelfSignedCertificate:
+        return "The server's certificate is self-signed"sv;
+    case NetworkError::SSLCertificateUnknownIssuer:
+        return "The server's certificate comes from an issuer that isn't trusted"sv;
+    case NetworkError::SSLCertificateExpired:
+        return "The server's certificate has expired"sv;
+    case NetworkError::SSLCertificateNotYetValid:
+        return "The server's certificate isn't valid yet"sv;
+    case NetworkError::SSLCertificateNameMismatch:
+        return "The server's certificate was issued for another site"sv;
+    case NetworkError::SSLCertificateInvalid:
+        return "The server's certificate is invalid"sv;
+    case NetworkError::SSLRootCertificatesUnavailable:
+        return "Unable to load the trusted root certificates"sv;
     case NetworkError::MalformedUrl:
         return "The URL is not formatted properly"sv;
     case NetworkError::IncompleteContent:
@@ -53,6 +75,8 @@ constexpr StringView network_error_to_string(NetworkError network_error)
         return "RequestServer is currently unavailable"sv;
     case NetworkError::CacheReadFailed:
         return "RequestServer encountered an error reading a cached HTTP response"sv;
+    // NB: A canceled request looks to the page like any other failed one.
+    case NetworkError::CanceledByEmbedder:
     case NetworkError::Unknown:
         return "An unexpected network error occurred"sv;
     }

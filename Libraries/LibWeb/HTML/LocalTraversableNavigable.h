@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <AK/Badge.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <AK/Utf16String.h>
@@ -27,8 +28,9 @@ class WEB_API LocalTraversableNavigable final : public LocalNavigable {
     GC_DECLARE_ALLOCATOR(LocalTraversableNavigable);
 
 public:
-    static GC::Ref<LocalTraversableNavigable> create_a_new_top_level_traversable(GC::Ref<Page>, GC::Ptr<BrowsingContext> opener, Optional<SessionHistoryEntryDescriptor> initial_history_entry = {});
-    static GC::Ref<LocalTraversableNavigable> create_a_fresh_top_level_traversable(GC::Ref<Page>, SessionHistoryEntryDescriptor initial_history_entry);
+    static GC::Ref<LocalTraversableNavigable> create_a_new_top_level_traversable(GC::Ref<Page>, GC::Ptr<BrowsingContext> opener, Optional<SessionHistoryEntryDescriptor> initial_history_entry = {}, Optional<CrossProcessId> document_id = {}, Optional<EnvironmentId> environment_id = {}, SandboxingFlagSet popup_sandboxing_flags = {});
+    static GC::Ref<LocalTraversableNavigable> create_for_new_web_view(PageClient::NewWebViewResult&&, GC::Ptr<BrowsingContext> opener, SandboxingFlagSet popup_sandboxing_flags);
+    static GC::Ref<LocalTraversableNavigable> create_a_fresh_top_level_traversable(GC::Ref<Page>, SessionHistoryEntryDescriptor initial_history_entry, CrossProcessId document_id, EnvironmentId environment_id);
     static GC::Ref<LocalTraversableNavigable> create_stand_in(Badge<Page>, RemoteNavigable&, SessionHistoryEntryDescriptor const& current_history_entry);
 
     virtual ~LocalTraversableNavigable() override;
@@ -48,8 +50,9 @@ public:
         Yes,
     };
     void close_top_level_traversable(PromptToUnload = PromptToUnload::Yes);
-    void close_top_level_traversable_from_script(Navigable const& source);
+    void close_top_level_traversable_from_script();
     void definitely_close_top_level_traversable(PromptToUnload = PromptToUnload::Yes);
+    void did_cancel_close();
     void run_ui_traversable_close_unload_task();
     void destroy_top_level_traversable();
 
@@ -62,6 +65,7 @@ private:
     LocalTraversableNavigable(GC::Ref<Page>);
 
     virtual bool is_traversable() const override { return true; }
+    virtual void visit_edges(Visitor&) override;
 
     // WebContent needs the canonical top-level entry count synchronously for is_script_closable().
     u64 m_session_history_entry_count { 1 };
@@ -69,8 +73,7 @@ private:
     // https://html.spec.whatwg.org/multipage/document-sequences.html#is-created-by-web-content
     bool m_is_created_by_web_content { false };
 
-    // AD-HOC: A forced close may supersede a prompted close while its beforeunload check is still pending.
-    bool m_close_steps_have_been_appended { false };
+    bool m_close_without_prompting_requested { false };
 
     Utf16String m_window_handle;
 };

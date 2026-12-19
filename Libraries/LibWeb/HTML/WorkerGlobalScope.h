@@ -11,17 +11,14 @@
 #include <AK/RefCounted.h>
 #include <AK/Utf16String.h>
 #include <LibCore/Socket.h>
-#include <LibJS/Forward.h>
 #include <LibURL/URL.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/Directive.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/Scripting/Fetching.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
-#include <LibWeb/HTML/WorkerLocation.h>
-#include <LibWeb/HTML/WorkerNavigator.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/Directive.h>
 #include <LibWebCommon/HTML/Scripting/SerializedEnvironmentSettingsObject.h>
 #include <LibWebCommon/HTML/WorkerTypes.h>
 
@@ -33,32 +30,9 @@ class WorkerGlobalScope;
 
 namespace Web::Bindings {
 
-WEB_API HTML::WorkerGlobalScope* worker_global_scope_from_global_object(JS::Object&);
-WEB_API HTML::WorkerGlobalScope const* worker_global_scope_from_global_object(JS::Object const&);
-WEB_API JS::Realm& main_world_realm(HTML::WorkerGlobalScope const&);
 WEB_API void initialize_worker_web_interfaces(HTML::WorkerGlobalScope&);
 
 }
-
-namespace Web::ServiceWorker {
-
-class ServiceWorkerGlobalScope;
-
-}
-
-namespace Web::Bindings {
-
-WEB_API ServiceWorker::ServiceWorkerGlobalScope* service_worker_global_scope_from_global_object(JS::Object&);
-
-}
-
-#define ENUMERATE_WORKER_GLOBAL_SCOPE_EVENT_HANDLERS(E)       \
-    E(onerror, HTML::EventNames::error)                       \
-    E(onlanguagechange, HTML::EventNames::languagechange)     \
-    E(ononline, HTML::EventNames::online)                     \
-    E(onoffline, HTML::EventNames::offline)                   \
-    E(onrejectionhandled, HTML::EventNames::rejectionhandled) \
-    E(onunhandledrejection, HTML::EventNames::unhandledrejection)
 
 namespace Web::HTML {
 
@@ -71,15 +45,12 @@ class WEB_API WorkerGlobalScope
     WEB_WRAPPABLE(WorkerGlobalScope, DOM::EventTarget);
     GC_DECLARE_ALLOCATOR(WorkerGlobalScope);
 
-    friend JS::Realm& Bindings::main_world_realm(WorkerGlobalScope const&);
     friend void Bindings::initialize_worker_web_interfaces(WorkerGlobalScope&);
 
 public:
     using Owner = Variant<SerializedDocument, SerializedWorkerGlobalScope>;
 
     virtual ~WorkerGlobalScope() override;
-
-    JS::Realm& realm() const;
 
     // ^WindowOrWorkerGlobalScopeMixin
     virtual DOM::EventTarget& this_impl() override { return *this; }
@@ -93,18 +64,10 @@ public:
 
     virtual Optional<URL::Origin> extract_an_origin() const override { return window_or_worker_global_scope_extract_an_origin(); }
 
-    GC::Ref<WorkerLocation> location() const;
-    GC::Ref<WorkerNavigator> navigator() const;
-    WebIDL::ExceptionOr<void> import_scripts(Vector<Utf16String> const& urls, PerformTheFetchHook = nullptr);
-
-#undef __ENUMERATE
-#define __ENUMERATE(attribute_name, event_name)       \
-    void set_##attribute_name(WebIDL::CallbackType*); \
-    WebIDL::CallbackType* attribute_name();
-    ENUMERATE_WORKER_GLOBAL_SCOPE_EVENT_HANDLERS(__ENUMERATE)
-#undef __ENUMERATE
-
-    GC::Ref<CSS::FontFaceSet> fonts();
+    // NB: The Rust bindings run each classic script with rethrow errors set to true. run_classic_script returns false if
+    //     the script rethrew an exception, which aborts these steps and which the bindings then rethrow.
+    WebIDL::ExceptionOr<void> import_scripts(Vector<Utf16String> const& urls, Function<bool(ClassicScript&)> const& run_classic_script, PerformTheFetchHook = nullptr);
+    virtual PerformTheFetchHook import_scripts_perform_the_fetch_hook() { return nullptr; }
 
     // Non-IDL public methods
 
@@ -123,20 +86,22 @@ public:
     WorkerType type() const { return m_type; }
     void set_type(WorkerType type) { m_type = type; }
 
-    // Spec note: While the WorkerLocation object is created after the WorkerGlobalScope object,
-    //            this is not problematic as it cannot be observed from script.
-    void set_location(GC::Ref<WorkerLocation> loc) { m_location = move(loc); }
-
     void set_internal_port(GC::Ref<MessagePort> port);
 
     Web::Page* page() { return m_page.ptr(); }
 
-    GC::Ref<PolicyContainer> policy_container() const;
+    NonnullRefPtr<PolicyContainer> policy_container() const;
 
     bool is_closing() const { return m_closing; }
 
-    void initialize_policy_container(GC::Ref<Fetch::Infrastructure::Response const> response, GC::Ref<EnvironmentSettingsObject> environment);
+    void terminate_a_worker();
+
+    void initialize_policy_container(GC::Ref<Fetch::Infrastructure::ResponseView const> response, GC::Ref<EnvironmentSettingsObject> environment);
+    void set_policy_container(NonnullRefPtr<PolicyContainer>);
+    [[nodiscard]] bool check_embedder_policy(EmbedderPolicy const& owner_policy) const;
     [[nodiscard]] ContentSecurityPolicy::Directives::Directive::Result run_csp_initialization() const;
+
+    URL::Origin site_for_cookies() const;
 
     auto& owner_set() { return m_owner_set; }
     auto const& owner_set() const { return m_owner_set; }
@@ -146,18 +111,13 @@ protected:
 
     virtual void visit_edges(Cell::Visitor&) override;
 
-    virtual void initialize_web_interfaces_impl();
+    virtual void initialize_web_interfaces_impl() { }
 
     void close_a_worker();
-
-    virtual void finalize() override;
 
     GC::Ptr<MessagePort> m_internal_port;
 
 private:
-    GC::Ptr<WorkerLocation> m_location;
-    GC::Ptr<WorkerNavigator> m_navigator;
-
     GC::Ref<Web::Page> m_page;
 
     // https://html.spec.whatwg.org/multipage/workers.html#concept-WorkerGlobalScope-owner-set
@@ -182,7 +142,7 @@ private:
 
     // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-policy-container
     // A WorkerGlobalScope object has an associated policy container (a policy container). It is initially a new policy container.
-    mutable GC::Ptr<PolicyContainer> m_policy_container;
+    mutable RefPtr<PolicyContainer> m_policy_container;
 
     // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-embedder-policy
     // A WorkerGlobalScope object has an associated embedder policy (an embedder policy).
@@ -198,7 +158,6 @@ private:
     bool m_closing { false };
 
     // https://drafts.csswg.org/css-font-loading/#font-source
-    GC::Ptr<CSS::FontFaceSet> m_fonts;
 
     GC::Ptr<CSS::FontComputer> m_font_computer;
 

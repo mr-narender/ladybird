@@ -5,25 +5,23 @@
  */
 
 #include <LibWeb/DOM/AbstractRange.h>
-#include <LibWeb/DOM/Document.h>
+#include <LibWeb/DOM/Node.h>
 
 namespace Web::DOM {
 
-AbstractRange::AbstractRange(GC::Ref<Node> start_container, WebIDL::UnsignedLong start_offset, GC::Ref<Node> end_container, WebIDL::UnsignedLong end_offset)
-    : m_start_container(start_container)
-    , m_start_offset(start_offset)
-    , m_end_container(end_container)
-    , m_end_offset(end_offset)
-{
-}
+// NB: The Rust definition of the core asserts the same layout.
+static_assert(sizeof(RustFFI::RangeCore) == 20 && alignof(RustFFI::RangeCore) == 4);
+static_assert(offsetof(RustFFI::RangeCore, start_container) == 0);
+static_assert(offsetof(RustFFI::RangeCore, start_offset) == 4);
+static_assert(offsetof(RustFFI::RangeCore, end_container) == 8);
+static_assert(offsetof(RustFFI::RangeCore, end_offset) == 12);
+static_assert(offsetof(RustFFI::RangeCore, flags) == 16);
 
-AbstractRange::~AbstractRange() = default;
-
-void AbstractRange::visit_edges(GC::Cell::Visitor& visitor)
+// https://dom.spec.whatwg.org/#dom-range-commonancestorcontainer
+GC::Ref<Node> AbstractRange::common_ancestor_container() const
 {
-    Base::visit_edges(visitor);
-    visitor.visit(m_start_container);
-    visitor.visit(m_end_container);
+    // NB: libweb_rust runs the steps, see Rust/src/dom/range.rs.
+    return const_cast<Node&>(*RustFFI::rust_dom_range_common_ancestor(this));
 }
 
 }

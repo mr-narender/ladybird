@@ -8,12 +8,13 @@
 #include <AK/NonnullOwnPtr.h>
 #include <AK/StdLibExtras.h>
 #include <LibDatabase/Database.h>
+#include <LibWebView/StorageAreaRegistry.h>
 #include <LibWebView/StorageJar.h>
 
-namespace WebView {
+using Web::StorageAPI::quota_for;
+using Web::StorageAPI::storage_quota_size;
 
-// Quota size is specified in https://storage.spec.whatwg.org/#registered-storage-endpoints
-static constexpr size_t LOCAL_STORAGE_QUOTA = 5 * MiB;
+namespace WebView {
 
 static constexpr u32 WEB_STORAGE_SCHEMA_BASELINE_VERSION = 2u;
 
@@ -46,12 +47,17 @@ ErrorOr<NonnullOwnPtr<StorageJar>> StorageJar::create(Database::Database& databa
     statements.set_item = TRY(database.prepare_statement("INSERT OR REPLACE INTO WebStorage (storage_endpoint, storage_key, bottle_key, bottle_value, last_access_time) VALUES (?, ?, ?, ?, ?);"sv));
     statements.delete_item = TRY(database.prepare_statement("DELETE FROM WebStorage WHERE storage_endpoint = ? AND storage_key = ? AND bottle_key = ?;"sv));
     statements.delete_items_accessed_since = TRY(database.prepare_statement("DELETE FROM WebStorage WHERE last_access_time >= ?;"sv));
-    statements.update_last_access_time = TRY(database.prepare_statement("UPDATE WebStorage SET last_access_time = ? WHERE storage_endpoint = ? AND storage_key = ? AND bottle_key = ?;"sv));
+    statements.bottles_accessed_since = TRY(database.prepare_statement("SELECT DISTINCT storage_endpoint, storage_key FROM WebStorage WHERE last_access_time >= ?;"sv));
+    statements.mark_accessed = TRY(database.prepare_statement("UPDATE WebStorage SET last_access_time = ? WHERE storage_endpoint = ? AND storage_key = ?;"sv));
     statements.clear = TRY(database.prepare_statement("DELETE FROM WebStorage WHERE storage_endpoint = ? AND storage_key = ?;"sv));
     statements.get_keys = TRY(database.prepare_statement("SELECT bottle_key FROM WebStorage WHERE storage_endpoint = ? AND storage_key = ?;"sv));
+    statements.get_items = TRY(database.prepare_statement("SELECT bottle_key, bottle_value FROM WebStorage WHERE storage_endpoint = ? AND storage_key = ?;"sv));
     statements.calculate_size_excluding_bottle_key = TRY(database.prepare_statement("SELECT COALESCE(SUM(OCTET_LENGTH(bottle_key) + OCTET_LENGTH(bottle_value)), 0) FROM WebStorage WHERE storage_endpoint = ? AND storage_key = ? AND bottle_key != ?;"sv));
     statements.calculate_size = TRY(database.prepare_statement("SELECT COALESCE(SUM(COALESCE(OCTET_LENGTH(bottle_key), 0) + COALESCE(OCTET_LENGTH(bottle_value), 0)), 0) FROM WebStorage WHERE storage_key = ?;"sv));
+    statements.calculate_bottle_size = TRY(database.prepare_statement("SELECT COALESCE(SUM(COALESCE(OCTET_LENGTH(bottle_key), 0) + COALESCE(OCTET_LENGTH(bottle_value), 0)), 0) FROM WebStorage WHERE storage_endpoint = ? AND storage_key = ?;"sv));
     statements.estimate_storage_size_accessed_since = TRY(database.prepare_statement("SELECT COALESCE(SUM(COALESCE(OCTET_LENGTH(storage_key), 0) + COALESCE(OCTET_LENGTH(bottle_key), 0) + COALESCE(OCTET_LENGTH(bottle_value), 0)), 0) FROM WebStorage WHERE last_access_time >= ?;"sv));
+
+    statements.storage_keys_in_range = TRY(database.prepare_statement("SELECT DISTINCT storage_key FROM WebStorage WHERE storage_endpoint = ? AND storage_key >= ? AND storage_key < ?;"sv));
 
     return adopt_own(*new StorageJar { PersistedStorage { database, statements } });
 }
@@ -66,77 +72,169 @@ StorageJar::StorageJar(Optional<PersistedStorage> persisted_storage)
 {
 }
 
-StorageJar::~StorageJar() = default;
-
-static size_t storage_quota_size(Utf16String const& string)
+StorageJar::~StorageJar()
 {
-    auto utf8_string = string.to_utf8();
-    return utf8_string.bytes().size();
+    StorageAreaRegistry::the().remove_areas_of({}, *this);
+}
+
+void StorageJar::notify(StorageChange const& change)
+{
+    // The registry hears of every change to every jar, by construction: nothing installed and nothing to forget.
+    StorageAreaRegistry::the().did_change({}, *this, change);
+    if (on_change)
+        on_change(change);
 }
 
 Optional<Utf16String> StorageJar::get_item(StorageEndpointType storage_endpoint, String const& storage_key, Utf16String const& bottle_key)
 {
     StorageLocation storage_location { storage_endpoint, storage_key, bottle_key };
 
-    if (m_persisted_storage.has_value())
-        return m_persisted_storage->get_item(storage_location);
-    return m_transient_storage.get_item(storage_location);
+    if (!m_persisted_storage.has_value())
+        return m_transient_storage.get_item(storage_location);
+    auto item = m_persisted_storage->get_item(storage_location);
+    if (item.is_error()) {
+        m_persisted_storage->warn_of_failure("read"sv, item.error());
+        return {};
+    }
+    return item.release_value();
+}
+
+ErrorOr<Vector<StorageItem>> StorageJar::get_all_items(StorageEndpointType storage_endpoint, String const& storage_key)
+{
+    if (!m_persisted_storage.has_value())
+        return m_transient_storage.get_items(storage_endpoint, storage_key);
+    auto items = m_persisted_storage->get_items(storage_endpoint, storage_key);
+    if (items.is_error())
+        m_persisted_storage->warn_of_failure("read"sv, items.error());
+    return items;
 }
 
 StorageSetResult StorageJar::set_item(StorageEndpointType storage_endpoint, String const& storage_key, Utf16String const& bottle_key, Utf16String const& bottle_value)
 {
     StorageLocation storage_location { storage_endpoint, storage_key, bottle_key };
 
-    if (m_persisted_storage.has_value())
-        return m_persisted_storage->set_item(storage_location, bottle_value);
-    return m_transient_storage.set_item(storage_location, bottle_value);
+    auto result = m_persisted_storage.has_value()
+        ? m_persisted_storage->set_item(storage_location, bottle_value)
+        : m_transient_storage.set_item(storage_location, bottle_value);
+
+    // A refused write and a write of the value already there change nothing, so neither is reported.
+    if (auto const* old_value = result.get_pointer<Optional<Utf16String>>(); old_value && *old_value != bottle_value)
+        notify({ StorageChange::Type::Set, storage_endpoint, storage_key, bottle_key, *old_value, bottle_value });
+    return result;
 }
 
-void StorageJar::remove_item(StorageEndpointType storage_endpoint, String const& storage_key, Utf16String const& key)
+bool StorageJar::remove_item(StorageEndpointType storage_endpoint, String const& storage_key, Utf16String const& key)
 {
     StorageLocation storage_location { storage_endpoint, storage_key, key };
+    Optional<Utf16String> old_value;
+    if (m_persisted_storage.has_value()) {
+        auto removal = [&]() -> ErrorOr<void> {
+            old_value = TRY(m_persisted_storage->get_item(storage_location));
+            if (old_value.has_value())
+                TRY(m_persisted_storage->delete_item(storage_location));
+            return {};
+        }();
+        if (removal.is_error()) {
+            warnln("Unable to remove an item of the Web Storage of {}: {}", storage_key, removal.error());
+            return false;
+        }
+    } else {
+        old_value = m_transient_storage.get_item(storage_location);
+        if (old_value.has_value())
+            m_transient_storage.delete_item(storage_location);
+    }
 
-    if (m_persisted_storage.has_value())
-        m_persisted_storage->delete_item(storage_location);
-    else
-        m_transient_storage.delete_item(storage_location);
+    if (old_value.has_value())
+        notify({ StorageChange::Type::Removed, storage_endpoint, storage_key, key, move(old_value), {} });
+    return true;
 }
 
 void StorageJar::remove_items_accessed_since(UnixDateTime since)
 {
-    if (m_persisted_storage.has_value())
-        m_persisted_storage->delete_items_accessed_since(since);
-    else
-        m_transient_storage.delete_items_accessed_since(since);
+    Vector<StorageBottleLocation> affected_bottles;
+    if (m_persisted_storage.has_value()) {
+        auto result = m_persisted_storage->delete_items_accessed_since(since);
+        if (result.is_error())
+            warnln("Unable to remove the Web Storage items accessed of late: {}", result.error());
+        else
+            affected_bottles = result.release_value();
+    } else {
+        affected_bottles = m_transient_storage.delete_items_accessed_since(since);
+    }
+
+    for (auto const& bottle : affected_bottles)
+        notify({ StorageChange::Type::Reset, bottle.storage_endpoint, bottle.storage_key, {}, {}, {} });
 }
 
-void StorageJar::clear_storage_key(StorageEndpointType storage_endpoint, String const& storage_key)
+bool StorageJar::clear_storage_key(StorageEndpointType storage_endpoint, String const& storage_key)
 {
-    if (m_persisted_storage.has_value())
-        m_persisted_storage->clear(storage_endpoint, storage_key);
-    else
+    auto had_items = true;
+    if (m_persisted_storage.has_value()) {
+        // NB: A clear that failed keeps the items and says so, so that nobody takes them for gone. Like every removal
+        //     that failed, it is logged each time.
+        auto clear = [&]() -> ErrorOr<void> {
+            had_items = !TRY(m_persisted_storage->get_keys(storage_endpoint, storage_key)).is_empty();
+            if (had_items)
+                TRY(m_persisted_storage->clear(storage_endpoint, storage_key));
+            return {};
+        }();
+        if (clear.is_error()) {
+            warnln("Unable to clear the Web Storage of {}: {}", storage_key, clear.error());
+            return false;
+        }
+    } else {
+        had_items = !m_transient_storage.get_keys(storage_endpoint, storage_key).is_empty();
         m_transient_storage.clear(storage_endpoint, storage_key);
+    }
+
+    if (had_items)
+        notify({ StorageChange::Type::Cleared, storage_endpoint, storage_key, {}, {}, {} });
+    return true;
 }
 
-Vector<Utf16String> StorageJar::get_all_keys(StorageEndpointType storage_endpoint, String const& storage_key)
+void StorageJar::mark_accessed(StorageEndpointType storage_endpoint, String const& storage_key)
 {
-    if (m_persisted_storage.has_value())
-        return m_persisted_storage->get_keys(storage_endpoint, storage_key);
-    return m_transient_storage.get_keys(storage_endpoint, storage_key);
+    if (!m_persisted_storage.has_value()) {
+        m_transient_storage.mark_accessed(storage_endpoint, storage_key);
+        return;
+    }
+    // NB: The access time only decides what clearing recent data removes, so the items stay usable without it.
+    if (auto result = m_persisted_storage->mark_accessed(storage_endpoint, storage_key); result.is_error())
+        m_persisted_storage->warn_of_failure("mark as accessed"sv, result.error());
 }
 
 u64 StorageJar::usage(String const& storage_key)
 {
-    if (m_persisted_storage.has_value())
-        return m_persisted_storage->usage(storage_key);
-    return m_transient_storage.usage(storage_key);
+    if (!m_persisted_storage.has_value())
+        return m_transient_storage.usage(storage_key);
+    auto usage = m_persisted_storage->usage(storage_key);
+    if (usage.is_error()) {
+        m_persisted_storage->warn_of_failure("read"sv, usage.error());
+        return 0;
+    }
+    return usage.value();
+}
+
+ErrorOr<u64> StorageJar::bottle_usage(StorageEndpointType storage_endpoint, String const& storage_key)
+{
+    if (!m_persisted_storage.has_value())
+        return m_transient_storage.bottle_usage(storage_endpoint, storage_key);
+    auto usage = m_persisted_storage->bottle_usage(storage_endpoint, storage_key);
+    if (usage.is_error())
+        m_persisted_storage->warn_of_failure("read"sv, usage.error());
+    return usage;
 }
 
 Requests::CacheSizes StorageJar::estimate_storage_size_accessed_since(UnixDateTime since) const
 {
-    if (m_persisted_storage.has_value())
-        return m_persisted_storage->estimate_storage_size_accessed_since(since);
-    return m_transient_storage.estimate_storage_size_accessed_since(since);
+    if (!m_persisted_storage.has_value())
+        return m_transient_storage.estimate_storage_size_accessed_since(since);
+    auto sizes = m_persisted_storage->estimate_storage_size_accessed_since(since);
+    if (sizes.is_error()) {
+        m_persisted_storage->warn_of_failure("read"sv, sizes.error());
+        return {};
+    }
+    return sizes.value();
 }
 
 void StorageJar::clone_from(StorageJar const& other)
@@ -148,89 +246,143 @@ void StorageJar::clone_from(StorageJar const& other)
 
 Optional<Utf16String> StorageJar::TransientStorage::get_item(StorageLocation const& key)
 {
-    if (auto entry = m_storage_items.get(key); entry.has_value()) {
-        entry->last_access_time = UnixDateTime::now();
+    auto bottle = m_bottles.get({ key.storage_endpoint, key.storage_key });
+    if (!bottle.has_value())
+        return {};
+
+    if (auto entry = bottle->items.get(key.bottle_key); entry.has_value())
         return entry->value;
-    }
 
     return {};
 }
 
+Vector<StorageItem> StorageJar::TransientStorage::get_items(StorageEndpointType storage_endpoint, String const& storage_key)
+{
+    Vector<StorageItem> items;
+    auto bottle = m_bottles.get({ storage_endpoint, storage_key });
+    if (!bottle.has_value())
+        return items;
+
+    items.ensure_capacity(bottle->items.size());
+    for (auto const& [bottle_key, entry] : bottle->items)
+        items.unchecked_append({ bottle_key, entry.value });
+    return items;
+}
+
 StorageSetResult StorageJar::TransientStorage::set_item(StorageLocation const& key, Utf16String const& value)
 {
-    auto old_value = get_item(key);
+    auto& bottle = m_bottles.ensure({ key.storage_endpoint, key.storage_key });
 
-    u64 current_size = 0;
+    Optional<Utf16String> old_value;
+    auto current_size = bottle.usage;
 
-    for (auto const& [existing_key, existing_entry] : m_storage_items) {
-        if (existing_key.storage_endpoint == key.storage_endpoint && existing_key.storage_key == key.storage_key && existing_key.bottle_key != key.bottle_key)
-            current_size += existing_entry.quota_size;
+    if (auto entry = bottle.items.get(key.bottle_key); entry.has_value()) {
+        old_value = entry->value;
+        current_size -= entry->quota_size;
     }
 
     auto new_size = storage_quota_size(key.bottle_key) + storage_quota_size(value);
-    if (current_size + new_size > LOCAL_STORAGE_QUOTA)
+    if (auto quota = quota_for(key.storage_endpoint); quota.has_value() && current_size + new_size > *quota)
         return StorageOperationError::QuotaExceededError;
 
-    m_storage_items.set(key, { value, UnixDateTime::now(), new_size });
+    bottle.items.set(key.bottle_key, { value, UnixDateTime::now(), new_size });
+    bottle.usage = current_size + new_size;
     return old_value;
 }
 
 void StorageJar::TransientStorage::delete_item(StorageLocation const& key)
 {
-    m_storage_items.remove(key);
+    auto bottle = m_bottles.get({ key.storage_endpoint, key.storage_key });
+    if (!bottle.has_value())
+        return;
+
+    if (auto entry = bottle->items.take(key.bottle_key); entry.has_value())
+        bottle->usage -= entry->quota_size;
 }
 
-void StorageJar::TransientStorage::delete_items_accessed_since(UnixDateTime since)
+Vector<StorageBottleLocation> StorageJar::TransientStorage::delete_items_accessed_since(UnixDateTime since)
 {
-    m_storage_items.remove_all_matching([&](auto const&, auto const& entry) {
-        return entry.last_access_time >= since;
-    });
+    Vector<StorageBottleLocation> affected_bottles;
+    for (auto& [location, bottle] : m_bottles) {
+        auto removed = bottle.items.remove_all_matching([&](auto const&, auto const& entry) {
+            if (entry.last_access_time < since)
+                return false;
+            bottle.usage -= entry.quota_size;
+            return true;
+        });
+        if (removed)
+            affected_bottles.append(location);
+    }
+    return affected_bottles;
+}
+
+void StorageJar::TransientStorage::mark_accessed(StorageEndpointType storage_endpoint, String const& storage_key)
+{
+    auto bottle = m_bottles.get({ storage_endpoint, storage_key });
+    if (!bottle.has_value())
+        return;
+
+    auto now = UnixDateTime::now();
+    for (auto& entry : bottle->items)
+        entry.value.last_access_time = now;
+}
+
+u64 StorageJar::TransientStorage::bottle_usage(StorageEndpointType storage_endpoint, String const& storage_key)
+{
+    auto bottle = m_bottles.get({ storage_endpoint, storage_key });
+    return bottle.has_value() ? bottle->usage : 0;
 }
 
 void StorageJar::TransientStorage::clear(StorageEndpointType storage_endpoint, String const& storage_key)
 {
-    Vector<StorageLocation> keys_to_remove;
-    for (auto const& [key, value] : m_storage_items) {
-        if (key.storage_endpoint == storage_endpoint && key.storage_key == storage_key)
-            keys_to_remove.append(key);
-    }
-
-    for (auto const& key : keys_to_remove)
-        m_storage_items.remove(key);
+    m_bottles.remove({ storage_endpoint, storage_key });
 }
 
 Vector<Utf16String> StorageJar::TransientStorage::get_keys(StorageEndpointType storage_endpoint, String const& storage_key)
 {
-    Vector<Utf16String> keys;
+    auto bottle = m_bottles.get({ storage_endpoint, storage_key });
+    if (!bottle.has_value())
+        return {};
+    return bottle->items.keys();
+}
 
-    for (auto const& [key, value] : m_storage_items) {
-        if (key.storage_endpoint == storage_endpoint && key.storage_key == storage_key)
-            keys.append(key.bottle_key);
-    }
-
-    return keys;
+Vector<String> StorageJar::storage_keys_in_range(String const& first, String const& end) const
+{
+    if (m_persisted_storage.has_value())
+        return m_persisted_storage->storage_keys_in_range(first, end);
+    return {};
 }
 
 Requests::CacheSizes StorageJar::TransientStorage::estimate_storage_size_accessed_since(UnixDateTime since) const
 {
     Requests::CacheSizes sizes;
 
-    for (auto const& [key, entry] : m_storage_items) {
-        auto size = key.storage_key.byte_count() + entry.quota_size;
-        sizes.total += size;
+    for (auto const& [location, bottle] : m_bottles) {
+        for (auto const& [bottle_key, entry] : bottle.items) {
+            auto size = location.storage_key.byte_count() + entry.quota_size;
+            sizes.total += size;
 
-        if (entry.last_access_time >= since)
-            sizes.since_requested_time += size;
+            if (entry.last_access_time >= since)
+                sizes.since_requested_time += size;
+        }
     }
 
     return sizes;
 }
 
-Optional<Utf16String> StorageJar::PersistedStorage::get_item(StorageLocation const& key)
+void StorageJar::PersistedStorage::warn_of_failure(StringView operation, Error const& error) const
+{
+    if (has_warned_of_failure)
+        return;
+    has_warned_of_failure = true;
+    warnln("Web Storage was unable to {} in the profile's database, which may be read-only or full: {}", operation, error);
+}
+
+ErrorOr<Optional<Utf16String>> StorageJar::PersistedStorage::get_item(StorageLocation const& key)
 {
     Optional<Utf16String> result;
 
-    database->execute_statement(
+    TRY(database->try_execute_statement(
         statements.get_item,
         [&](auto statement_id) -> ErrorOr<void> {
             result = database->result_column<Utf16String>(statement_id, 0);
@@ -238,55 +390,70 @@ Optional<Utf16String> StorageJar::PersistedStorage::get_item(StorageLocation con
         },
         to_underlying(key.storage_endpoint),
         key.storage_key,
-        key.bottle_key);
-
-    if (result.has_value()) {
-        database->execute_statement(
-            statements.update_last_access_time,
-            {},
-            UnixDateTime::now(),
-            to_underlying(key.storage_endpoint),
-            key.storage_key,
-            key.bottle_key);
-    }
+        key.bottle_key));
 
     return result;
 }
 
-StorageSetResult StorageJar::PersistedStorage::set_item(StorageLocation const& key, Utf16String const& value)
+ErrorOr<Vector<StorageItem>> StorageJar::PersistedStorage::get_items(StorageEndpointType storage_endpoint, String const& storage_key)
 {
-    auto old_value = get_item(key);
+    Vector<StorageItem> items;
 
-    size_t current_size = 0;
-    database->execute_statement(
-        statements.calculate_size_excluding_bottle_key,
+    TRY(database->try_execute_statement(
+        statements.get_items,
         [&](auto statement_id) -> ErrorOr<void> {
-            current_size = database->result_column<i64>(statement_id, 0);
+            items.append({ database->result_column<Utf16String>(statement_id, 0), database->result_column<Utf16String>(statement_id, 1) });
             return {};
         },
-        to_underlying(key.storage_endpoint),
-        key.storage_key,
-        key.bottle_key);
+        to_underlying(storage_endpoint),
+        storage_key));
 
-    auto new_size = storage_quota_size(key.bottle_key) + storage_quota_size(value);
-    if (current_size + new_size > LOCAL_STORAGE_QUOTA)
-        return StorageOperationError::QuotaExceededError;
-
-    database->execute_statement(
-        statements.set_item,
-        {},
-        to_underlying(key.storage_endpoint),
-        key.storage_key,
-        key.bottle_key,
-        value,
-        UnixDateTime::now());
-
-    return old_value;
+    return items;
 }
 
-void StorageJar::PersistedStorage::delete_item(StorageLocation const& key)
+StorageSetResult StorageJar::PersistedStorage::set_item(StorageLocation const& key, Utf16String const& value)
 {
-    database->execute_statement(
+    auto result = [&]() -> ErrorOr<StorageSetResult> {
+        auto old_value = TRY(get_item(key));
+
+        size_t current_size = 0;
+        TRY(database->try_execute_statement(
+            statements.calculate_size_excluding_bottle_key,
+            [&](auto statement_id) -> ErrorOr<void> {
+                current_size = database->result_column<i64>(statement_id, 0);
+                return {};
+            },
+            to_underlying(key.storage_endpoint),
+            key.storage_key,
+            key.bottle_key));
+
+        auto new_size = storage_quota_size(key.bottle_key) + storage_quota_size(value);
+        if (auto quota = quota_for(key.storage_endpoint); quota.has_value() && current_size + new_size > *quota)
+            return StorageSetResult { StorageOperationError::QuotaExceededError };
+
+        TRY(database->try_execute_statement(
+            statements.set_item,
+            {},
+            to_underlying(key.storage_endpoint),
+            key.storage_key,
+            key.bottle_key,
+            value,
+            UnixDateTime::now()));
+
+        return StorageSetResult { move(old_value) };
+    }();
+
+    // NB: A value that cannot be stored is refused as one over the quota is, as other browsers do.
+    if (result.is_error()) {
+        warn_of_failure("store an item"sv, result.error());
+        return StorageOperationError::QuotaExceededError;
+    }
+    return result.release_value();
+}
+
+ErrorOr<void> StorageJar::PersistedStorage::delete_item(StorageLocation const& key)
+{
+    return database->try_execute_statement(
         statements.delete_item,
         {},
         to_underlying(key.storage_endpoint),
@@ -294,62 +461,97 @@ void StorageJar::PersistedStorage::delete_item(StorageLocation const& key)
         key.bottle_key);
 }
 
-void StorageJar::PersistedStorage::delete_items_accessed_since(UnixDateTime since)
+ErrorOr<Vector<StorageBottleLocation>> StorageJar::PersistedStorage::delete_items_accessed_since(UnixDateTime since)
 {
-    database->execute_statement(statements.delete_items_accessed_since, {}, since);
+    Vector<StorageBottleLocation> affected_bottles;
+
+    TRY(database->try_execute_statement(
+        statements.bottles_accessed_since,
+        [&](auto statement_id) -> ErrorOr<void> {
+            affected_bottles.append({ static_cast<StorageEndpointType>(database->result_column<i64>(statement_id, 0)), database->result_column<String>(statement_id, 1) });
+            return {};
+        },
+        since));
+
+    TRY(database->try_execute_statement(statements.delete_items_accessed_since, {}, since));
+    return affected_bottles;
 }
 
-void StorageJar::PersistedStorage::clear(StorageEndpointType storage_endpoint, String const& storage_key)
+ErrorOr<void> StorageJar::PersistedStorage::mark_accessed(StorageEndpointType storage_endpoint, String const& storage_key)
 {
-    database->execute_statement(
+    return database->try_execute_statement(
+        statements.mark_accessed,
+        {},
+        UnixDateTime::now(),
+        to_underlying(storage_endpoint),
+        storage_key);
+}
+
+ErrorOr<u64> StorageJar::PersistedStorage::bottle_usage(StorageEndpointType storage_endpoint, String const& storage_key)
+{
+    u64 current_size_in_bytes = 0;
+    TRY(database->try_execute_statement(
+        statements.calculate_bottle_size,
+        [&](auto statement_id) -> ErrorOr<void> {
+            current_size_in_bytes = static_cast<u64>(database->result_column<i64>(statement_id, 0));
+            return {};
+        },
+        to_underlying(storage_endpoint),
+        storage_key));
+    return current_size_in_bytes;
+}
+
+ErrorOr<void> StorageJar::PersistedStorage::clear(StorageEndpointType storage_endpoint, String const& storage_key)
+{
+    return database->try_execute_statement(
         statements.clear,
         {},
         to_underlying(storage_endpoint),
         storage_key);
 }
 
-Vector<Utf16String> StorageJar::PersistedStorage::get_keys(StorageEndpointType storage_endpoint, String const& storage_key)
+ErrorOr<Vector<Utf16String>> StorageJar::PersistedStorage::get_keys(StorageEndpointType storage_endpoint, String const& storage_key)
 {
     Vector<Utf16String> keys;
 
-    database->execute_statement(
+    TRY(database->try_execute_statement(
         statements.get_keys,
         [&](auto statement_id) -> ErrorOr<void> {
             keys.append(database->result_column<Utf16String>(statement_id, 0));
             return {};
         },
         to_underlying(storage_endpoint),
-        storage_key);
+        storage_key));
 
     return keys;
 }
 
-u64 StorageJar::PersistedStorage::usage(String const& storage_key)
+ErrorOr<u64> StorageJar::PersistedStorage::usage(String const& storage_key)
 {
     u64 current_size_in_bytes = 0;
-    database->execute_statement(
+    TRY(database->try_execute_statement(
         statements.calculate_size,
         [&](auto statement_id) -> ErrorOr<void> {
             current_size_in_bytes = static_cast<u64>(database->result_column<i64>(statement_id, 0));
             return {};
         },
-        storage_key);
+        storage_key));
     return current_size_in_bytes;
 }
 
-Requests::CacheSizes StorageJar::PersistedStorage::estimate_storage_size_accessed_since(UnixDateTime since) const
+ErrorOr<Requests::CacheSizes> StorageJar::PersistedStorage::estimate_storage_size_accessed_since(UnixDateTime since) const
 {
     Requests::CacheSizes sizes;
 
-    database->execute_statement(
+    TRY(database->try_execute_statement(
         statements.estimate_storage_size_accessed_since,
         [&](auto statement_id) -> ErrorOr<void> { sizes.since_requested_time = static_cast<u64>(database->result_column<i64>(statement_id, 0)); return {}; },
-        since);
+        since));
 
-    database->execute_statement(
+    TRY(database->try_execute_statement(
         statements.estimate_storage_size_accessed_since,
         [&](auto statement_id) -> ErrorOr<void> { sizes.total = static_cast<u64>(database->result_column<i64>(statement_id, 0)); return {}; },
-        UnixDateTime::earliest());
+        UnixDateTime::earliest()));
 
     return sizes;
 }
@@ -357,11 +559,26 @@ Requests::CacheSizes StorageJar::PersistedStorage::estimate_storage_size_accesse
 u64 StorageJar::TransientStorage::usage(String const& storage_key)
 {
     u64 current_size_in_bytes = 0;
-    for (auto const& [key, entry] : m_storage_items) {
-        if (key.storage_key == storage_key)
-            current_size_in_bytes += entry.quota_size;
+    for (auto const& [location, bottle] : m_bottles) {
+        if (location.storage_key == storage_key)
+            current_size_in_bytes += bottle.usage;
     }
     return current_size_in_bytes;
+}
+
+Vector<String> StorageJar::PersistedStorage::storage_keys_in_range(String const& first, String const& end) const
+{
+    Vector<String> storage_keys;
+    auto result = database->try_execute_statement(
+        statements.storage_keys_in_range,
+        [&](auto statement_id) -> ErrorOr<void> {
+            storage_keys.append(database->result_column<String>(statement_id, 0));
+            return {};
+        },
+        to_underlying(StorageEndpointType::LocalStorage), first, end);
+    if (result.is_error())
+        warnln("Unable to list the storage keys of Web Storage: {}", result.error());
+    return storage_keys;
 }
 
 }

@@ -1,4 +1,4 @@
-# Flags shared by Lagom (including Ladybird) and Serenity.
+# Flags shared by Lagom and Ladybird.
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -13,6 +13,15 @@ macro(add_cxx_compile_options)
         string(APPEND args ${arg}$<SEMICOLON>)
     endforeach()
     add_compile_options($<$<COMPILE_LANGUAGE:C,CXX,ASM>:${args}>)
+endmacro()
+
+# For options that only mean something to C++, some of which GCC rejects when it compiles C.
+macro(add_cxx_only_compile_options)
+    set(args "")
+    foreach(arg ${ARGN})
+        string(APPEND args ${arg}$<SEMICOLON>)
+    endforeach()
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:${args}>)
 endmacro()
 
 macro(add_cxx_compile_definitions)
@@ -47,14 +56,21 @@ function(add_cxx_link_option_if_supported option)
     cmake_pop_check_state()
 endfunction()
 
-if (ENABLE_CI_BASELINE_CPU)
-    # In CI, we want to target a common architecture so different runners can share ccache caches effectively.
+# RUSTC_TARGET_CPU_FLAGS names the same CPU for rustc, so that Rust code runs on the instruction set C++ code does.
+if (LADYBIRD_BASELINE_CPU_TARGET)
+    # Binaries that run on other machines, and ccache caches that different runners share, need a common architecture.
     if (APPLE AND CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
         add_cxx_compile_options(-mcpu=apple-m1)
+        set(RUSTC_TARGET_CPU_FLAGS -Ctarget-cpu=apple-m1)
     elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-        add_cxx_compile_options(-march=armv8.2-a)
+        # Keep distributed binaries usable on ARMv8.0 CPUs such as the Cortex-A53 and Cortex-A72. Atomic operations call
+        # small helpers that use the large system extensions (LSE) when the CPU has them, as rustc's target does too.
+        add_cxx_compile_options(-march=armv8-a -moutline-atomics)
+        set(RUSTC_TARGET_CPU_FLAGS -Ctarget-cpu=generic)
     elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
-        add_cxx_compile_options(-march=x86-64-v3)
+        # Keep distributed binaries usable on SSE4.2/POPCNT machines without AVX or BMI.
+        add_cxx_compile_options(-march=x86-64-v2)
+        set(RUSTC_TARGET_CPU_FLAGS -Ctarget-cpu=x86-64-v2)
     endif()
 elseif (CMAKE_SYSTEM_PROCESSOR STREQUAL "riscv64")
     # On RISC-V the generic -march=native is not yet supported and both gcc and clang require an explicit
@@ -64,6 +80,14 @@ elseif (CMAKE_SYSTEM_PROCESSOR STREQUAL "riscv64")
 elseif (NOT CMAKE_CROSSCOMPILING)
     # In all other cases, compile for the native architecture of the host system.
     add_cxx_compile_options(-march=native)
+    set(RUSTC_TARGET_CPU_FLAGS -Ctarget-cpu=native)
+endif()
+
+# Stack walks such as the crash handler's follow frame pointers. Apple platforms keep them by default, and Windows
+# unwinds through the unwind tables its ABI requires instead, so only other platforms need to ask for them.
+if (NOT APPLE AND NOT WIN32)
+    add_cxx_compile_options(-fno-omit-frame-pointer)
+    set(RUSTC_TARGET_FRAME_POINTER_FLAGS -Cforce-frame-pointers=yes)
 endif()
 
 add_cxx_compile_options(-Wcast-qual)
@@ -76,19 +100,18 @@ if (CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
     # Apple Clang does not include this diagnostic in -Wmissing-field-initializers as upstream Clang does.
     add_cxx_compile_options(-Wmissing-designated-field-initializers)
 endif()
-add_cxx_compile_options(-Wsuggest-override)
+add_cxx_only_compile_options(-Wsuggest-override)
 
-add_cxx_compile_options(-Wno-expansion-to-defined)
-add_cxx_compile_options(-Wno-invalid-offsetof)
+add_cxx_only_compile_options(-Wno-invalid-offsetof)
 add_cxx_compile_options(-Wno-maybe-uninitialized)
 add_cxx_compile_options(-Wno-shorten-64-to-32)
 add_cxx_compile_options(-Wno-unknown-warning-option)
 add_cxx_compile_options(-Wno-unused-command-line-argument)
-add_cxx_compile_options(-Wno-user-defined-literals)
+add_cxx_only_compile_options(-Wno-user-defined-literals)
 
 add_cxx_compile_options(-Werror)
 
-if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "18")
+if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     add_cxx_compile_options(-Wpadded-bitfield)
 endif()
 
@@ -104,28 +127,26 @@ if (NOT MSVC)
     add_cxx_link_options(-fstack-protector-strong)
     if (UNIX AND NOT APPLE AND NOT ENABLE_FUZZERS)
         add_cxx_compile_options(-fno-semantic-interposition)
-        add_cxx_compile_options(-fvisibility-inlines-hidden)
+        add_cxx_only_compile_options(-fvisibility-inlines-hidden)
     endif()
 endif()
 
-if (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT CMAKE_CXX_SIMULATE_ID  MATCHES "MSVC")
-    # Clang's default constexpr-steps limit is 1048576(2^20), GCC doesn't have one
-    add_cxx_compile_options(-fconstexpr-steps=16777216)
-
-    add_cxx_compile_options(-Wmissing-prototypes)
-
+if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     add_cxx_compile_options(-Wno-implicit-const-int-float-conversion)
-    add_cxx_compile_options(-Wno-user-defined-literals)
-    add_cxx_compile_options(-Wno-unqualified-std-cast-call)
+    add_cxx_only_compile_options(-Wno-unqualified-std-cast-call)
 
     # Used for the #embed directive.
     # FIXME: Remove this once #embed is no longer an extension.
     add_cxx_compile_options(-Wno-c23-extensions)
+endif()
+
+if (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
+    # Clang's default constexpr-steps limit is 1048576(2^20), GCC doesn't have one
+    add_cxx_only_compile_options(-fconstexpr-steps=16777216)
+
+    add_cxx_compile_options(-Wmissing-prototypes)
 elseif (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    # Only ignore expansion-to-defined for g++, clang's implementation doesn't complain about function-like macros
-    add_cxx_compile_options(-Wno-expansion-to-defined)
-    add_cxx_compile_options(-Wno-literal-suffix)
-    add_cxx_compile_options(-Wno-unqualified-std-cast-call)
+    add_cxx_only_compile_options(-Wno-literal-suffix)
     add_cxx_compile_options(-Wvla)
 
     # FIXME: These warnings trigger on Function and ByteBuffer in GCC (only when LTO is disabled...)
@@ -134,15 +155,11 @@ elseif (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     add_cxx_compile_options(-Wno-stringop-overflow)
 
     # FIXME: This warning seems useful but has too many false positives with GCC 13.
-    add_cxx_compile_options(-Wno-dangling-reference)
+    add_cxx_only_compile_options(-Wno-dangling-reference)
 elseif (MSVC)
     # Warning options and defines
     add_cxx_compile_options(/W4)
-    add_cxx_compile_options(-Wno-implicit-const-int-float-conversion)
     add_cxx_compile_options(-Wno-reserved-identifier)
-    add_cxx_compile_options(-Wno-user-defined-literals)
-    add_cxx_compile_options(-Wno-unqualified-std-cast-call)
-    add_cxx_compile_options(-Wno-c23-extensions)
     add_cxx_compile_options(-Wno-microsoft-unqualified-friend) # MSVC doesn't support unqualified friends
     add_cxx_compile_definitions(_CRT_SECURE_NO_WARNINGS) # _s replacements not desired (or implemented on any other platform other than VxWorks)
     add_cxx_compile_definitions(_CRT_NONSTDC_NO_WARNINGS) # POSIX names are just fine, thanks
@@ -163,8 +180,8 @@ elseif (MSVC)
     # Compiler options
     # disable exceptions
     add_cxx_compile_options(/EHs-)
-    # disable floating-point expression contraction
-    add_cxx_compile_options(/fp:precise)
+    # disable floating-point expression contraction, which the default /fp:precise allows
+    add_cxx_compile_options(/clang:-ffp-contract=off)
     # reduces object size
     add_cxx_compile_options(/Zc:inline)
     # equivalent of -fvisibility-inlines-hidden
@@ -187,7 +204,7 @@ elseif (MSVC)
     add_cxx_link_option_if_supported(-prefetch-inputs)
 
     # Use ghash compressed debug info for build time and pdb size reduction
-    if (CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo" OR "Debug")
+    if (CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo" OR CMAKE_BUILD_TYPE STREQUAL "Debug")
         add_cxx_compile_options(-gcodeview-ghash)
         add_cxx_link_options(/DEBUG:GHASH)
     endif()
@@ -201,17 +218,41 @@ if(CMAKE_CXX_LINK_PIE_SUPPORTED)
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
+include(CheckCXXSourceCompiles)
 if (LINUX)
-    add_cxx_compile_definitions(_FORTIFY_SOURCE=3)
+    # Some distributions' compilers define _FORTIFY_SOURCE themselves, and a different value than ours is an error.
+    add_cxx_compile_options(-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3)
     add_cxx_compile_definitions(_FILE_OFFSET_BITS=64)
     add_cxx_compile_options(-fstack-clash-protection)
     add_cxx_link_option_if_supported(LINKER:-z,relro)
     add_cxx_link_option_if_supported(LINKER:-z,now)
+
+    # glibc older than 2.36 cannot load binaries with packed relative relocations, but linkers can still produce them.
+    # The checks are nested because __GLIBC_PREREQ(2, 36) does not parse in an #if where the macro is not defined.
+    check_cxx_source_compiles("
+        #include <features.h>
+        #ifdef __GLIBC__
+        #    if !__GLIBC_PREREQ(2, 36)
+        #        error glibc is too old to load packed relative relocations
+        #    endif
+        #endif
+        int main() { }
+    " LAGOM_LIBC_SUPPORTS_PACKED_RELATIVE_RELOCS)
+    if (LAGOM_LIBC_SUPPORTS_PACKED_RELATIVE_RELOCS)
+        add_cxx_link_option_if_supported(LINKER:-z,pack-relative-relocs)
+    endif()
 endif()
 
 if (APPLE)
     list(APPEND CMAKE_PREFIX_PATH /opt/homebrew)
     add_cxx_link_options(LINKER:-dead_strip)
+
+    # The debug info of LTO code lives in the objects the linker generates, which it deletes after linking unless told
+    # where to keep them; dsymutil reads it from there.
+    if (LADYBIRD_GENERATE_SYMBOL_FILES)
+        file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/lto")
+        add_cxx_link_options("LINKER:-object_path_lto,${CMAKE_BINARY_DIR}/lto/$<TARGET_PROPERTY:NAME>")
+    endif()
 endif()
 
 if (HAIKU)
@@ -223,9 +264,18 @@ endif()
 
 if (NOT WIN32)
     add_cxx_link_option_if_supported(LINKER:--gdb-index)
+    add_cxx_link_option_if_supported(LINKER:--build-id)
+    add_cxx_link_option_if_supported(LINKER:--gc-sections)
 
     if (NOT ENABLE_FUZZERS)
         add_cxx_link_option_if_supported(LINKER:-Bsymbolic-non-weak-functions)
+    endif()
+
+    # A folded function appears under another function's name in stack traces.
+    if (CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT ENABLE_FUZZERS AND NOT ENABLE_FUZZERS_LIBFUZZER
+        AND NOT ENABLE_FUZZERS_OSSFUZZ AND NOT ENABLE_ADDRESS_SANITIZER AND NOT ENABLE_MEMORY_SANITIZER
+        AND NOT ENABLE_THREAD_SANITIZER AND NOT ENABLE_UNDEFINED_SANITIZER AND NOT LADYBIRD_PGO_GENERATE)
+        add_cxx_link_option_if_supported(LINKER:--icf=safe)
     endif()
 endif()
 
@@ -266,19 +316,126 @@ elseif (CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
 elseif (CMAKE_BUILD_TYPE STREQUAL "Release")
     if (NOT MSVC)
         add_cxx_compile_options(-O3)
+
+        # Line tables, inlined frames included, are what symbolicating a crash report needs.
+        if (LADYBIRD_GENERATE_SYMBOL_FILES)
+            add_cxx_compile_options(-g1)
+        endif()
     else()
         add_cxx_compile_options(/O2)
     endif()
+endif()
 
-    if (ENABLE_LTO_FOR_RELEASE)
-        include(CheckIPOSupported)
-        check_ipo_supported(RESULT IPO_AVAILABLE OUTPUT output)
-        if(IPO_AVAILABLE)
-            set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
-        else()
-            message(WARNING "Not enabling IPO as it is not supported: ${output}")
+if (MSVC AND LADYBIRD_GENERATE_SYMBOL_FILES)
+    add_cxx_link_options(/DEBUG /PDBALTPATH:%_PDB%)
+    if (NOT ENABLE_ADDRESS_SANITIZER)
+        add_cxx_link_options(/OPT:REF,ICF)
+    endif()
+endif()
+
+if (LADYBIRD_ENABLE_LTO)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT IPO_AVAILABLE OUTPUT output)
+    if(IPO_AVAILABLE)
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
+    else()
+        message(WARNING "Not enabling IPO as it is not supported: ${output}")
+    endif()
+
+    set(rust_linker_plugin_lto FALSE)
+    if (IPO_AVAILABLE AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND NOT MSVC)
+        include("${CMAKE_CURRENT_LIST_DIR}/vcpkg/base-triplets/vendorless-clang-target.cmake")
+        ladybird_vendorless_clang_target_option("${CMAKE_CXX_COMPILER}" vendorless_target_option)
+        if (vendorless_target_option AND NOT CMAKE_CXX_COMPILER_TARGET AND NOT CMAKE_CROSSCOMPILING)
+            add_cxx_compile_options(${vendorless_target_option})
+            add_cxx_link_options(${vendorless_target_option})
+        endif()
+
+        # The linker of Apple rejects the bitcode of rustc, so this leaves out its Clang.
+        if (NOT CMAKE_CROSSCOMPILING)
+            include(rust_toolchain)
+            rust_check_linker_plugin_lto(rust_linker_plugin_lto reason)
+            if (NOT rust_linker_plugin_lto)
+                message(WARNING "Not optimizing Rust code at link time: ${reason}")
+            endif()
+
+            # The answer changes with the Rust toolchain.
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/rust-toolchain.toml")
+        endif()
+        if (rust_linker_plugin_lto)
+            set(RUSTC_TARGET_LTO_FLAGS -Clinker-plugin-lto)
+
+            # DWARF 5 lists the name of a compile unit among its source files, and flatpak-builder fails on the names
+            # that rustc gives its compile units. rustc writes DWARF 4, which the linker only keeps to if Clang does.
+            add_cxx_compile_options(-fdebug-default-version=4)
         endif()
     endif()
+    message(STATUS "Link-time optimization of Rust code with the C++ code: ${rust_linker_plugin_lto}")
+endif()
+
+if (LADYBIRD_PGO_GENERATE OR LADYBIRD_PGO_PROFILE)
+    if (NOT CMAKE_CXX_COMPILER_ID MATCHES "^(Apple)?Clang$" OR MSVC)
+        message(FATAL_ERROR "Profile-guided optimization needs Clang")
+    endif()
+    if (LADYBIRD_PGO_GENERATE AND LADYBIRD_PGO_PROFILE)
+        message(FATAL_ERROR "LADYBIRD_PGO_GENERATE and LADYBIRD_PGO_PROFILE cannot be set together")
+    endif()
+    if (ENABLE_LAGOM_COVERAGE_COLLECTION)
+        message(FATAL_ERROR "Profile-guided optimization cannot be combined with ENABLE_LAGOM_COVERAGE_COLLECTION")
+    endif()
+    if (LADYBIRD_PGO_PROFILE MATCHES "[ \t]" OR CMAKE_BINARY_DIR MATCHES "[ \t]")
+        message(FATAL_ERROR "Profile-guided optimization needs paths without whitespace, which separates the flags of "
+            "rustc")
+    endif()
+    if (DEFINED ENV{RUSTFLAGS} OR DEFINED ENV{CARGO_ENCODED_RUSTFLAGS})
+        message(FATAL_ERROR "Profile-guided optimization needs the Rust flags of the build, which Cargo ignores when "
+            "RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS is set")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/rust-toolchain.toml")
+    include(rust_toolchain)
+    rust_llvm_major_version(rust_llvm_version)
+    string(REGEX MATCH "^[0-9]+" clang_major_version "${CMAKE_CXX_COMPILER_VERSION}")
+    # Apple Clang numbers its versions apart from LLVM.
+    if (NOT CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang" AND NOT rust_llvm_version STREQUAL clang_major_version)
+        message(FATAL_ERROR "Profile-guided optimization needs rustc to be built on the LLVM of Clang "
+            "${clang_major_version}, which writes and reads the same profiles, but rustc is built on LLVM "
+            "${rust_llvm_version}")
+    endif()
+    # rustc names Rust functions after its own release, so a profile only matches Rust code that the same release
+    # compiles.
+    file(READ "${CMAKE_SOURCE_DIR}/rust-toolchain.toml" rust_toolchain)
+    if (rust_toolchain MATCHES "channel = \"([0-9]+\\.[0-9]+\\.[0-9]+)\"")
+        set(pinned_rust_version "${CMAKE_MATCH_1}")
+        execute_process(
+            COMMAND "${RUST_RUSTC}" --version
+            OUTPUT_VARIABLE rustc_version
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
+        )
+        string(REGEX REPLACE "^rustc ([^ ]+).*" "\\1" rustc_version "${rustc_version}")
+        if (NOT rustc_version STREQUAL pinned_rust_version)
+            message(FATAL_ERROR "Profile-guided optimization needs rustc ${pinned_rust_version}, which "
+                "rust-toolchain.toml pins, but ${RUST_RUSTC} is rustc ${rustc_version}")
+        endif()
+    endif()
+endif()
+if (LADYBIRD_PGO_GENERATE)
+    if (BUILD_SHARED_LIBS)
+        message(FATAL_ERROR "LADYBIRD_PGO_GENERATE needs a static build, so that one profile runtime writes all the "
+            "counters of a process")
+    endif()
+    add_compile_definitions(LADYBIRD_PGO_GENERATE)
+    # Threads that run the same code at once lose counts without atomic updates.
+    # cc-rs passes the Rust flag on to the C code that crates compile, and refuses it without a directory.
+    add_cxx_compile_options(-fprofile-generate=${CMAKE_BINARY_DIR}/profiles -fprofile-update=atomic)
+    add_cxx_link_options(-fprofile-generate=${CMAKE_BINARY_DIR}/profiles)
+    set(RUSTC_TARGET_PGO_FLAGS -Cprofile-generate=${CMAKE_BINARY_DIR}/profiles
+        -Cllvm-args=-instrprof-atomic-counter-update-all --cfg ladybird_pgo_generate)
+elseif (LADYBIRD_PGO_PROFILE)
+    add_cxx_compile_options(-fprofile-use=${LADYBIRD_PGO_PROFILE} -Wno-profile-instr-unprofiled
+        -Wno-profile-instr-out-of-date -Wno-backend-plugin)
+    add_cxx_link_options(-fprofile-use=${LADYBIRD_PGO_PROFILE})
+    set(RUSTC_TARGET_PGO_FLAGS -Cprofile-use=${LADYBIRD_PGO_PROFILE})
 endif()
 
 if (ENABLE_LAGOM_COVERAGE_COLLECTION)
@@ -289,8 +446,4 @@ if (ENABLE_LAGOM_COVERAGE_COLLECTION)
         message(FATAL_ERROR
             "Collecting code coverage is unsupported in this configuration.")
     endif()
-endif()
-
-if (ENABLE_FUZZERS)
-    add_cxx_compile_options(-fno-omit-frame-pointer)
 endif()
