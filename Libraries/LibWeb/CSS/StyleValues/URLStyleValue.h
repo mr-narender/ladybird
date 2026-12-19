@@ -15,26 +15,9 @@ namespace Web::CSS {
 inline Utf16View url_text_from_rust_data(StyleValueFFI::RetainedString const& string)
 {
     auto view = StyleValueFFI::rust_css_url_text_view(&string);
-    if (view.ascii)
-        return Utf16View { StringView { reinterpret_cast<char const*>(view.ascii), view.length } };
+    if (view.latin1)
+        return Utf16View::from_latin1({ view.latin1, view.length }, false);
     return Utf16View { reinterpret_cast<char16_t const*>(view.utf16), view.length };
-}
-
-// Marshals a URL's request URL modifiers for a Rust-owned allocation, retaining one leaked
-// reference to each string-valued modifier.
-inline Vector<StyleValueFFI::FfiRequestUrlModifier> retain_url_modifiers_for_rust(URL const& url)
-{
-    Vector<StyleValueFFI::FfiRequestUrlModifier> modifiers;
-    modifiers.ensure_capacity(url.request_url_modifiers().size());
-    for (auto const& modifier : url.request_url_modifiers()) {
-        StyleValueFFI::FfiRequestUrlModifier ffi_modifier { to_underlying(modifier.type()), 0, 0 };
-        modifier.value().visit(
-            [&](CrossOriginModifierValue value) { ffi_modifier.enum_value = to_underlying(value); },
-            [&](ReferrerPolicyModifierValue value) { ffi_modifier.enum_value = to_underlying(value); },
-            [&](Utf16FlyString const& string) { ffi_modifier.string_value = string.to_raw_leaked(); });
-        modifiers.unchecked_append(ffi_modifier);
-    }
-    return modifiers;
 }
 
 // Rebuilds a URL from the Rust-owned payload fields.
@@ -58,24 +41,5 @@ inline URL url_from_rust_data(StyleValueFFI::RetainedString const& url_string, u
     }
     return URL(url_text_from_rust_data(url_string), static_cast<URL::Type>(url_type), move(modifiers));
 }
-
-class URLStyleValue final : public StyleValueWithDefaultOperators<URLStyleValue> {
-public:
-    virtual ~URLStyleValue() override = default;
-
-    URL url() const
-    {
-        auto const& data = m_value->url;
-        return url_from_rust_data(data.url, data.url_type, data.modifiers);
-    }
-
-private:
-    friend class StyleValue;
-
-    explicit URLStyleValue(StyleValueFFI::StyleValueData const* data)
-        : StyleValueWithDefaultOperators(Type::URL, data)
-    {
-    }
-};
 
 }

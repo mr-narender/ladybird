@@ -4,116 +4,52 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibWeb/Bindings/DOMException.h>
-#include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
-#include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/WebIDL/DOMException.h>
+#include <LibWeb/WebIDL/ExceptionOr.h>
 
 namespace Web::WebIDL {
 
-GC_DEFINE_ALLOCATOR(DOMException);
-
-GC::Ref<DOMException> DOMException::create(FlyString name, Utf16String const& message)
-{
-    return GC::Heap::the().allocate<DOMException>(move(name), message);
+// Defined in Bindings/Rust/src/webidl/dom_exception.rs.
+extern "C" {
+DOMException* web_dom_exception_create(FlatPtr name, FlatPtr message);
+FlatPtr web_dom_exception_name(DOMException const*);
+FlatPtr web_dom_exception_message(DOMException const*);
 }
 
 GC::Ref<DOMException> DOMException::create(Utf16FlyString name, Utf16String const& message)
 {
-    return GC::Heap::the().allocate<DOMException>(move(name), message);
+    return *web_dom_exception_create(name.to_utf16_string().into_raw(), Utf16String { message }.into_raw());
 }
 
-GC::Ref<DOMException> DOMException::create()
+Utf16String DOMException::name() const
 {
-    return GC::Heap::the().allocate<DOMException>();
+    return Utf16String::from_raw(web_dom_exception_name(this));
 }
 
-DOMException::DOMException(FlyString name, Utf16String const& message)
-    : ErrorData(JS::VM::the())
-    , m_name(Utf16FlyString::from_fly_string(name))
-    , m_message(message)
+Utf16String DOMException::message() const
 {
+    return Utf16String::from_raw(web_dom_exception_message(this));
 }
 
-DOMException::DOMException(Utf16FlyString name, Utf16String const& message)
-    : ErrorData(JS::VM::the())
-    , m_name(move(name))
-    , m_message(message)
+}
+
+// The pending JavaScript exception of the Rust bindings, see Bindings/Rust/src/bindings/pending_exception.rs.
+extern "C" {
+void web_bindings_discard_pending_exception();
+FlatPtr web_bindings_pending_exception_message();
+}
+
+namespace Web::WebIDL {
+
+void discard_exception(Exception const& exception)
 {
+    if (exception.has<PendingJavaScriptException>())
+        web_bindings_discard_pending_exception();
 }
 
-DOMException::DOMException()
-    : ErrorData(JS::VM::the())
+Utf16String pending_javascript_exception_message()
 {
-}
-
-DOMException::~DOMException() = default;
-
-void DOMException::visit_edges(GC::Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    ErrorData::visit_edges(visitor);
-}
-
-size_t DOMException::external_memory_size() const
-{
-    return Base::external_memory_size() + ErrorData::external_memory_size();
-}
-
-WebIDL::ExceptionOr<void> DOMException::serialization_steps(HTML::StructuredSerializeWriter& serialized, bool, HTML::SerializationMemory&)
-{
-    // 1. Set serialized.[[Name]] to value’s name.
-    serialized.encode(m_name.to_utf16_string());
-
-    // 2. Set serialized.[[Message]] to value’s message.
-    serialized.encode(m_message.to_utf16_string());
-
-    // FIXME: 3. User agents should attach a serialized representation of any interesting accompanying data which are not yet specified, notably the stack property, to serialized.
-
-    return {};
-}
-
-WebIDL::ExceptionOr<void> DOMException::deserialization_steps(JS::Realm& realm, HTML::StructuredSerializeReader& serialized, HTML::DeserializationMemory&)
-{
-    // 1. Set value’s name to serialized.[[Name]].
-    m_name = TRY(HTML::decode_or_throw_data_clone_error<Utf16String>(realm, serialized));
-
-    // 2. Set value’s message to serialized.[[Message]].
-    m_message = TRY(HTML::decode_or_throw_data_clone_error<Utf16String>(realm, serialized));
-
-    // FIXME: 3. If any other data is attached to serialized, then deserialize and attach it to value.
-
-    return {};
-}
-
-}
-
-namespace Web::Bindings {
-
-WebIDL::DOMException* dom_exception_from_object(JS::Object& object)
-{
-    return Bindings::impl_from<WebIDL::DOMException>(&object);
-}
-
-Optional<DOMExceptionReportDetails> dom_exception_report_details(JS::Object& object)
-{
-    auto const* exception = dom_exception_from_object(object);
-    if (!exception)
-        return {};
-    return DOMExceptionReportDetails {
-        .name = MUST(exception->name().view().to_utf8()),
-        .message = MUST(exception->message().view().to_utf8()),
-    };
-}
-
-}
-
-namespace Web {
-
-JS::Completion throw_completion(JS::Realm& realm, GC::Ref<WebIDL::DOMException> exception)
-{
-    return JS::throw_completion(Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, exception));
+    return Utf16String::adopt_raw(web_bindings_pending_exception_message());
 }
 
 }

@@ -4,6 +4,109 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::layout::executable::WIDE_NAME_INDEX_MARK;
+
+/// Why the length of the encoded instruction at some offset cannot be told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstructionLengthError {
+    UnknownOpcode,
+    TruncatedInstruction,
+}
+
+/// The last slot of a cache table, which all the sites past it share. It never remembers anything.
+pub const UNCACHED_SITE: u16 = u16::MAX - 1;
+
+/// What an optional cache index field holds if it holds none.
+pub const NO_CACHE_INDEX: u16 = u16::MAX;
+
+/// Every operand of a list can need a low temporary when spilling wide slots. Leave room for those and the other
+/// operands of the instruction.
+pub(crate) const MAX_OPERAND_LIST_LENGTH: usize = 200;
+
+/// The completion saved on entry to a finalizer, which is `finally_exit_kind()` for a break, continue or return.
+pub(crate) const FINALLY_NORMAL: i32 = 0;
+pub(crate) const FINALLY_THROW: i32 = 1;
+const FINALLY_FIRST_EXIT: i32 = 2;
+
+/// The completion of the exit whose dispatch arm is at `position`.
+pub(crate) fn finally_exit_kind(position: usize) -> i32 {
+    FINALLY_FIRST_EXIT + i32::try_from(position).expect("a function has few exits")
+}
+
+/// The kind of a disposable resource, as the hint operand of AddDisposableResource encodes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum DisposableResourceKind {
+    SyncDispose = 0,
+    AsyncDispose = 1,
+}
+
+/// A cache index as an instruction holds it. `u32::MAX` means none.
+#[inline]
+pub fn narrow_index(index: u32) -> u16 {
+    if index == u32::MAX {
+        return NO_CACHE_INDEX;
+    }
+    u16::try_from(index).expect("cache indices fit in 16 bits")
+}
+
+/// What an optional name table index field holds if it holds none.
+pub const NO_NAME_INDEX: u16 = u16::MAX;
+
+/// Whether a name table index is too large for its field, so that the instruction needs a WideNameIndices. `u32::MAX`
+/// means none.
+#[inline]
+pub fn is_wide_name_index(index: u32) -> bool {
+    index != u32::MAX && index >= u32::from(WIDE_NAME_INDEX_MARK)
+}
+
+/// The field of a name table index, whose slot of the WideNameIndices is `distance` bytes back from the field if the
+/// index is too large for it. `u32::MAX` means none.
+#[inline]
+pub fn name_index_field(index: u32, distance: usize) -> u16 {
+    if index == u32::MAX {
+        return NO_NAME_INDEX;
+    }
+    if !is_wide_name_index(index) {
+        return index as u16;
+    }
+    let distance = u16::try_from(distance)
+        .ok()
+        .filter(|&distance| distance < NO_NAME_INDEX - WIDE_NAME_INDEX_MARK)
+        .expect("a WideNameIndices is right before its instruction");
+    WIDE_NAME_INDEX_MARK + distance
+}
+
+/// The name table index of the field at `at`, if it holds one.
+#[inline]
+pub fn read_optional_name_index(bytes: &[u8], at: usize) -> Option<u32> {
+    match read_u16(bytes, at) {
+        NO_NAME_INDEX => None,
+        raw if raw >= WIDE_NAME_INDEX_MARK => Some(read_u32(bytes, at - usize::from(raw - WIDE_NAME_INDEX_MARK))),
+        raw => Some(u32::from(raw)),
+    }
+}
+
+#[inline]
+pub fn read_name_index(bytes: &[u8], at: usize) -> u32 {
+    read_optional_name_index(bytes, at).expect("the field holds a name table index")
+}
+
+#[inline]
+pub fn read_u16(bytes: &[u8], at: usize) -> u16 {
+    u16::from_ne_bytes(bytes[at..at + 2].try_into().unwrap())
+}
+
+#[inline]
+pub fn read_u32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap())
+}
+
+#[inline]
+pub fn read_u64(bytes: &[u8], at: usize) -> u64 {
+    u64::from_ne_bytes(bytes[at..at + 8].try_into().unwrap())
+}
+
 /// A bytecode register index.
 ///
 /// Reserved registers:
@@ -32,7 +135,7 @@ impl Register {
 ///
 ///   `raw = (type << 29) | index`
 ///
-/// This encoding is ABI-compatible with the VM's operand format.
+/// The bytecode does not hold this encoding, but the frame slot that the operand ends up in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Operand(u32);
 
@@ -41,7 +144,7 @@ impl Operand {
     const INDEX_MASK: u32 = 0x1FFF_FFFF;
     pub const INVALID: u32 = 0xFFFF_FFFF;
 
-    pub fn register(reg: Register) -> Self {
+    pub const fn register(reg: Register) -> Self {
         Self((0 << Self::TYPE_SHIFT) | reg.0)
     }
 
@@ -71,6 +174,10 @@ impl Operand {
 
     pub fn is_local(self) -> bool {
         !self.is_invalid() && self.operand_type() == OperandType::Local
+    }
+
+    pub fn is_argument(self) -> bool {
+        !self.is_invalid() && self.operand_type() == OperandType::Argument
     }
 
     pub fn is_constant(self) -> bool {
@@ -103,15 +210,6 @@ impl Operand {
     pub fn optional_from_raw(raw: u32) -> Option<Self> {
         if raw == Self::INVALID { None } else { Some(Self(raw)) }
     }
-
-    /// Offset the index by the given amount, stripping the type tag and
-    /// leaving a flat index into the combined
-    /// [registers | locals | constants | arguments] array.
-    /// Used during operand rewriting in the assembler.
-    pub fn offset_index_by(&mut self, offset: u32) {
-        self.0 &= Self::INDEX_MASK;
-        self.0 = self.0.checked_add(offset).expect("operand index overflow");
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,19 +220,9 @@ pub enum OperandType {
     Argument,
 }
 
-/// A bytecode label.
-///
-/// During compilation, holds a basic block index. After linking,
-/// holds the final byte offset in the flat bytecode stream.
-/// Stored as a single `u32`.
-#[derive(Debug, Clone, Copy)]
+/// The number of a label during compilation, and the byte offset that it is bound to after linking.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Label(pub u32);
-
-impl Label {
-    pub fn basic_block_index(self) -> usize {
-        self.0 as usize
-    }
-}
 
 /// Index into the string table.
 #[derive(Debug, Clone, Copy)]
@@ -164,12 +252,7 @@ impl IdentifierTableIndex {
 #[derive(Debug, Clone, Copy)]
 pub struct PropertyKeyTableIndex(pub u32);
 
-/// Index into the regex table.
-#[derive(Debug, Clone, Copy)]
-pub struct RegexTableIndex(pub u32);
-
-/// Environment coordinate used by environment lookup instructions.
-/// Layout: two `u32` fields (hops + index).
+/// Environment coordinate used by environment lookup instructions, which hold the hops in a byte and the index in two.
 #[derive(Debug, Clone, Copy)]
 pub struct EnvironmentCoordinate {
     pub hops: u32,
@@ -177,12 +260,8 @@ pub struct EnvironmentCoordinate {
 }
 
 impl EnvironmentCoordinate {
-    pub const INVALID: u32 = 0xFFFF_FFFE;
-
-    pub fn empty() -> Self {
-        Self {
-            hops: Self::INVALID,
-            index: Self::INVALID,
-        }
+    /// Whether an instruction can hold the coordinate. Bindings past it are looked up by name.
+    pub fn fits_in_instruction(&self) -> bool {
+        self.hops <= u32::from(u8::MAX) && self.index <= u32::from(u16::MAX)
     }
 }

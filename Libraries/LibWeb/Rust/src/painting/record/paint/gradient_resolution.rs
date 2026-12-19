@@ -4,23 +4,24 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::css::style_value::{ConicGradientPayload, LinearGradientPayload, RadialGradientPayload};
 use crate::painting::record::trace::Observer;
+use ak::math;
 
-use crate::css::color_resolution::{ColorResolutionInput, Rgba, to_color};
+use crate::css::color_resolution::{ColorResolutionInput, to_color};
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixelSize};
 use crate::css::style_value::{RetainedColorStop, RetainedStyleValueData, StyleValueData};
 use crate::painting::display_list::device_pixels::DevicePixelConverter;
 use crate::painting::display_list::recorder::{
-    ColorStops, ConicGradientData, DisplayListRecorder, LinearGradientData, RadialGradientData,
+    ColorStops, ConicGradientData, DisplayListRecorder, ImageBlend, LinearGradientData, RadialGradientData,
 };
 use crate::painting::force_dark::ForceDarkRole;
 use crate::painting::record::PaintRecorder;
-use crate::painting::style_queries;
 use crate::painting::visual_context::basic_shapes::{position_resolved, resolve_circle_size, resolve_ellipse_size};
 use libgfx_rust::{
-    Color, CompositingAndBlendingOperator, FloatRect, GradientInterpolationMethod, GradientInterpolationType,
-    HueInterpolationMethod, IntRect, PolarColorSpace, RectangularColorSpace,
+    Color, FloatRect, GradientInterpolationMethod, GradientInterpolationType, HueInterpolationMethod, PolarColorSpace,
+    RectangularColorSpace, enclosing_int_rect,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -115,11 +116,11 @@ fn ak_pow_f32(x: f32, y: f32) -> f32 {
         }
         return result;
     }
-    ((y * ak_log2_f32(x)) as f64).exp2() as f32
+    math::exp2((y * ak_log2_f32(x)) as f64) as f32
 }
 
 fn ak_log_f32(x: f32) -> f32 {
-    (x as f64).ln() as f32
+    math::log(x as f64) as f32
 }
 
 fn color_stop_step(previous_stop: &GradientStop, next_stop: &GradientStop, position: f32) -> f32 {
@@ -208,65 +209,6 @@ fn replace_transition_hints_with_normal_color_stops(color_stop_list: &[GradientS
     stops_with_replaced_transition_hints
 }
 
-fn expand_repeat_length(color_stop_list: &[GradientStop], repeat_length: f32) -> Vec<GradientStop> {
-    assert!(repeat_length.is_finite());
-    assert!(repeat_length > 0.0);
-
-    // https://drafts.csswg.org/css-images/#repeating-gradients
-    // When rendered, however, the color-stops are repeated infinitely in both directions, with their
-    // positions shifted by multiples of the difference between the last specified color-stop's position
-    // and the first specified color-stop's position. For example, repeating-linear-gradient(red 10px, blue 50px)
-    // is equivalent to linear-gradient(..., red -30px, blue 10px, red 10px, blue 50px, red 50px, blue 90px, ...).
-
-    let first_stop_position = color_stop_list[0].position;
-    let negative_repeat_count = (first_stop_position / repeat_length).ceil() as i32;
-    let positive_repeat_count = ((1.0 - first_stop_position) / repeat_length).ceil() as i32;
-
-    let mut color_stop_list_with_expanded_repeat: Vec<GradientStop> = color_stop_list.to_vec();
-
-    let get_color_between_stops = |position: f32, current_stop: &GradientStop, previous_stop: &GradientStop| {
-        let distance_between_stops = current_stop.position - previous_stop.position;
-        let percentage = (position - previous_stop.position) / distance_between_stops;
-        previous_stop.color.mixed_with(current_stop.color, percentage)
-    };
-
-    for repeat_count in 1..=negative_repeat_count {
-        for stop in color_stop_list.iter().rev() {
-            let mut stop = *stop;
-            stop.position -= repeat_length * repeat_count as f32;
-            if stop.position < 0.0 {
-                stop.color = get_color_between_stops(0.0, &stop, &color_stop_list_with_expanded_repeat[0]);
-                stop.position = 0.0;
-                color_stop_list_with_expanded_repeat.insert(0, stop);
-                break;
-            }
-            color_stop_list_with_expanded_repeat.insert(0, stop);
-        }
-    }
-
-    for repeat_count in 1..positive_repeat_count {
-        for stop in color_stop_list {
-            let mut stop = *stop;
-            stop.position += repeat_length * repeat_count as f32;
-            if stop.position > 1.0 {
-                stop.color = get_color_between_stops(
-                    1.0,
-                    &stop,
-                    color_stop_list_with_expanded_repeat
-                        .last()
-                        .expect("the expanded list starts from a non-empty stop list"),
-                );
-                stop.position = 1.0;
-                color_stop_list_with_expanded_repeat.push(stop);
-                break;
-            }
-            color_stop_list_with_expanded_repeat.push(stop);
-        }
-    }
-
-    color_stop_list_with_expanded_repeat
-}
-
 fn has_degenerate_repeat_length(resolved_color_stops: &ResolvedColorStopData) -> bool {
     resolved_color_stops
         .repeat_length
@@ -334,27 +276,26 @@ fn normalize_degenerate_repeating_gradient(resolved_color_stops: &mut ResolvedCo
     resolved_color_stops.repeating = false;
 }
 
-fn expand_color_stops_for_painting(
-    color_stop_list: Vec<GradientStop>,
-    repeat_length: Option<f32>,
-) -> Vec<GradientStop> {
-    let expanded = match repeat_length {
-        Some(repeat_length) => expand_repeat_length(&color_stop_list, repeat_length),
-        None => color_stop_list,
-    };
-    replace_transition_hints_with_normal_color_stops(&expanded)
+fn stop_range(resolved_color_stops: &ResolvedColorStopData) -> (f32, f32) {
+    if let Some(length) = resolved_color_stops.repeat_length {
+        return (resolved_color_stops.list[0].position, length);
+    }
+    let first = resolved_color_stops.list[0].position.min(0.0);
+    let last = resolved_color_stops
+        .list
+        .last()
+        .expect("a gradient has a stop")
+        .position
+        .max(1.0);
+    (first, last - first)
 }
 
-fn finalized_color_stops(mut resolved_color_stops: ResolvedColorStopData) -> ColorStops {
-    if has_degenerate_repeat_length(&resolved_color_stops) {
-        normalize_degenerate_repeating_gradient(&mut resolved_color_stops);
-    }
-    // Expand color stops for painting (replace transition hints and expand repeat length)
-    resolved_color_stops.list =
-        expand_color_stops_for_painting(resolved_color_stops.list, resolved_color_stops.repeat_length);
-    to_color_stops(&resolved_color_stops.list, resolved_color_stops.repeating, |position| {
-        position
-    })
+fn normalized_color_stops(resolved_color_stops: &ResolvedColorStopData) -> (ColorStops, f32, f32) {
+    let (first_stop_position, repeat_length) = stop_range(resolved_color_stops);
+    let color_stops = to_color_stops(&resolved_color_stops.list, resolved_color_stops.repeating, |position| {
+        (position - first_stop_position) / repeat_length
+    });
+    (color_stops, first_stop_position, repeat_length)
 }
 
 fn to_color_stops(
@@ -377,6 +318,102 @@ fn to_color_stops(
         positions,
         repeating,
     }
+}
+
+/// The color a gradient has at `position`, between its stops `previous` and `next`, interpolated in the gradient's
+/// interpolation space, from the same colors the painter interpolates.
+fn color_between_stops(
+    previous: &GradientStop,
+    next: &GradientStop,
+    position: f32,
+    interpolation: &GradientInterpolation<'_>,
+) -> Color {
+    let distance = next.position - previous.position;
+    let progress = if distance > 0.0 {
+        ((position - previous.position) / distance).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let resolved = |color: Color, percentage: f32| crate::css::color_interpolation::MixItem {
+        color: crate::css::color_interpolation::ResolvedColor {
+            color_type: crate::css::color_conversion::SRGB,
+            components: [
+                f32::from(color.red()) / 255.0,
+                f32::from(color.green()) / 255.0,
+                f32::from(color.blue()) / 255.0,
+                f32::from(color.alpha()) / 255.0,
+            ],
+            missing: [false; 4],
+            has_native_components: false,
+        },
+        percentage: f64::from(percentage * 100.0),
+    };
+    crate::css::color_interpolation::mix_colors(
+        vec![resolved(previous.color, 1.0 - progress), resolved(next.color, progress)],
+        &interpolation.method,
+        1.0,
+    )
+    .and_then(|mixed| to_color(&mixed, interpolation.color_input))
+    .map_or_else(
+        || previous.color.mixed_with(next.color, progress),
+        |rgba| Color::from_rgba(rgba.r, rgba.g, rgba.b, rgba.a),
+    )
+}
+
+/// How a gradient interpolates between its stops, for computing a color between two of them.
+struct GradientInterpolation<'a> {
+    method: StyleValueData,
+    color_input: &'a ColorResolutionInput<'a>,
+}
+
+impl<'a> GradientInterpolation<'a> {
+    fn new(
+        color_interpolation_method: &RetainedStyleValueData,
+        color_syntax: u8,
+        color_input: &'a ColorResolutionInput<'a>,
+    ) -> Self {
+        use crate::css::css_enums::rectangular_color_space;
+        // NB: An omitted method is the one gradient_interpolation_method() gives the painter: sRGB for a gradient
+        //     written with legacy colors only, and Oklab otherwise.
+        let method =
+            color_interpolation_method
+                .optional_data()
+                .cloned()
+                .unwrap_or(StyleValueData::ColorInterpolationMethod {
+                    is_polar: false,
+                    color_space: if color_syntax == 0 {
+                        rectangular_color_space::SRGB
+                    } else {
+                        rectangular_color_space::OKLAB
+                    },
+                    hue_interpolation_method: 0,
+                });
+        Self { method, color_input }
+    }
+}
+
+/// Drops the stops of a non-repeating gradient that are below 0, putting a stop at 0 in their place, with the color the
+/// gradient has there. A radial gradient paints nothing inside its center, but the painter would move such stops onto
+/// it, colors and all.
+fn clip_stops_below_zero(stops: Vec<GradientStop>, interpolation: &GradientInterpolation<'_>) -> Vec<GradientStop> {
+    let edge_stop = |color: Color, position: f32| GradientStop {
+        color,
+        position,
+        transition_hint: None,
+    };
+    let mut stops = stops;
+    if stops.first().is_some_and(|stop| stop.position < 0.0) {
+        stops = match stops.iter().position(|stop| stop.position >= 0.0) {
+            Some(first_in_range) => {
+                let edge = color_between_stops(&stops[first_in_range - 1], &stops[first_in_range], 0.0, interpolation);
+                std::iter::once(edge_stop(edge, 0.0))
+                    .chain(stops[first_in_range..].iter().copied())
+                    .collect()
+            }
+            None => vec![edge_stop(stops.last().expect("a gradient has a stop").color, 0.0)],
+        };
+    }
+    stops
 }
 
 fn resolve_color_stop_positions(
@@ -495,28 +532,16 @@ fn resolve_color_stop_positions(
     let repeat_length = repeating
         .then(|| resolved_color_stops[resolved_color_stops.len() - 1].position - resolved_color_stops[0].position);
 
-    ResolvedColorStopData {
+    let mut resolved_color_stops = ResolvedColorStopData {
         list: resolved_color_stops,
         repeat_length,
         repeating,
+    };
+    if has_degenerate_repeat_length(&resolved_color_stops) {
+        normalize_degenerate_repeating_gradient(&mut resolved_color_stops);
     }
-}
-
-fn stop_color_resolution_input(style: ComputedValuesView<'_>) -> ColorResolutionInput<'_> {
-    let inherited_text = style.inherited_text();
-    let current_color = inherited_text.color;
-    ColorResolutionInput {
-        scheme: Some(style.inherited_ui().color_scheme),
-        current_color: Some(Rgba {
-            r: (current_color >> 16) as u8,
-            g: (current_color >> 8) as u8,
-            b: current_color as u8,
-            a: (current_color >> 24) as u8,
-        }),
-        current_color_value: style_queries::handle_value(&inherited_text.color_style_value),
-        length: None,
-        channels: None,
-    }
+    resolved_color_stops.list = replace_transition_hints_with_normal_color_stops(&resolved_color_stops.list);
+    resolved_color_stops
 }
 
 fn stop_length_px(position: &StyleValueData, percentage_basis_px: f64) -> f64 {
@@ -683,8 +708,10 @@ fn linear_gradient_angle_degrees(
             angle as f32
         }
     } else {
-        let corner_angle_degrees =
-            || gradient_size.height.to_double().atan2(gradient_size.width.to_double()) * 180.0 / std::f64::consts::PI;
+        let corner_angle_degrees = || {
+            math::atan2(gradient_size.height.to_double(), gradient_size.width.to_double()) * 180.0
+                / std::f64::consts::PI
+        };
         let angle = match SideOrCorner::from_computed_value(side_or_corner) {
             SideOrCorner::Top => 0.0,
             SideOrCorner::Bottom => 180.0,
@@ -707,8 +734,8 @@ fn linear_gradient_angle_degrees(
 fn calculate_gradient_length(gradient_size: CssPixelSize, gradient_angle: f32) -> f32 {
     let real_angle = 90.0 - gradient_angle;
     let radians = real_angle * std::f32::consts::PI / 180.0;
-    let sin_angle = (radians as f64).sin() as f32;
-    let cos_angle = (radians as f64).cos() as f32;
+    let sin_angle = math::sin(radians as f64) as f32;
+    let cos_angle = math::cos(radians as f64) as f32;
     (gradient_size.height.to_float() * sin_angle).abs() + (gradient_size.width.to_float() * cos_angle).abs()
 }
 
@@ -727,29 +754,13 @@ fn resolve_linear_gradient_paint(
     let gradient_angle = linear_gradient_angle_degrees(direction_value, side_or_corner, gradient_type, gradient_size);
     let gradient_length_px = calculate_gradient_length(gradient_size, gradient_angle);
 
-    let mut resolved_color_stops = resolve_color_stop_positions(
+    let resolved_color_stops = resolve_color_stop_positions(
         color_stop_list,
         color_input,
         |position| (stop_length_px(position, gradient_length_px as f64) / gradient_length_px as f64) as f32,
         repeating,
     );
-
-    if has_degenerate_repeat_length(&resolved_color_stops) {
-        normalize_degenerate_repeating_gradient(&mut resolved_color_stops);
-    }
-
-    // Replace transition hints for painting; keep repeat_length for Skia's native tiling
-    resolved_color_stops.list = replace_transition_hints_with_normal_color_stops(&resolved_color_stops.list);
-
-    let repeat_length = resolved_color_stops.repeat_length.unwrap_or(1.0);
-    let first_stop_position = if resolved_color_stops.repeat_length.is_some() {
-        resolved_color_stops.list[0].position
-    } else {
-        0.0
-    };
-    let color_stops = to_color_stops(&resolved_color_stops.list, resolved_color_stops.repeating, |position| {
-        (position - first_stop_position) / repeat_length
-    });
+    let (color_stops, first_stop_position, repeat_length) = normalized_color_stops(&resolved_color_stops);
     LinearGradientData {
         gradient_angle,
         color_stops,
@@ -772,7 +783,7 @@ fn resolve_conic_gradient_paint(
 ) -> (ConicGradientData, CssPixelPoint) {
     let resolved_color_stops =
         resolve_color_stop_positions(color_stop_list, color_input, stop_angle_fraction_of_turn, repeating);
-    let color_stops = finalized_color_stops(resolved_color_stops);
+    let (color_stops, first_stop_position, repeat_length) = normalized_color_stops(&resolved_color_stops);
     let start_angle = match from_angle.optional_data() {
         Some(from_angle) => angle_to_degrees(from_angle) as f32,
         None => 0.0,
@@ -780,6 +791,8 @@ fn resolve_conic_gradient_paint(
     let data = ConicGradientData {
         start_angle,
         color_stops,
+        first_stop_position,
+        repeat_length,
         interpolation_method: gradient_interpolation_method(color_interpolation_method, color_syntax),
     };
     (data, position_resolved(position.optional_data(), gradient_box))
@@ -807,7 +820,7 @@ fn resolve_radial_gradient_paint(
     };
 
     // Start center, goes right to ending point, where the gradient line intersects the ending shape
-    let resolved_color_stops = resolve_color_stop_positions(
+    let mut resolved_color_stops = resolve_color_stop_positions(
         color_stop_list,
         color_input,
         |position| {
@@ -815,9 +828,17 @@ fn resolve_radial_gradient_paint(
         },
         repeating,
     );
-    let color_stops = finalized_color_stops(resolved_color_stops);
+    if !resolved_color_stops.repeating {
+        let interpolation = GradientInterpolation::new(color_interpolation_method, color_syntax, color_input);
+        resolved_color_stops.list = clip_stops_below_zero(resolved_color_stops.list, &interpolation);
+    }
+    let (color_stops, first_stop_position, repeat_length) = normalized_color_stops(&resolved_color_stops);
+    // Shift by whole periods so the inner radius is nonnegative without changing the color at the center.
+    let start = first_stop_position.rem_euclid(repeat_length);
     let data = RadialGradientData {
         color_stops,
+        start_radius: start,
+        end_radius: start + repeat_length,
         interpolation_method: gradient_interpolation_method(color_interpolation_method, color_syntax),
     };
     (data, center, gradient_size)
@@ -844,7 +865,7 @@ pub(crate) fn resolve_gradient_paint(
     gradient_value: &StyleValueData,
     tile_size: CssPixelSize,
 ) -> ResolvedGradientPaint {
-    resolve_gradient_paint_with_input(gradient_value, tile_size, &stop_color_resolution_input(style))
+    resolve_gradient_paint_with_input(gradient_value, tile_size, &ColorResolutionInput::for_style(style))
 }
 
 pub(crate) fn resolve_gradient_paint_with_input(
@@ -854,34 +875,38 @@ pub(crate) fn resolve_gradient_paint_with_input(
 ) -> ResolvedGradientPaint {
     let gradient_box = CssPixelRect::from_location_and_size(CssPixelPoint::default(), tile_size);
     match gradient_value {
-        StyleValueData::LinearGradient {
-            has_direction_value,
-            direction_value,
-            side_or_corner,
-            color_stop_list,
-            gradient_type,
-            repeating,
-            color_interpolation_method,
-            color_syntax,
-        } => ResolvedGradientPaint::Linear(resolve_linear_gradient_paint(
-            color_stop_list.as_slice(),
-            has_direction_value.then(|| direction_value.data()),
-            *side_or_corner,
-            *gradient_type,
-            *repeating,
-            color_interpolation_method,
-            *color_syntax,
-            tile_size,
-            color_input,
-        )),
-        StyleValueData::ConicGradient {
-            from_angle,
-            position,
-            color_stop_list,
-            repeating,
-            color_interpolation_method,
-            color_syntax,
-        } => {
+        StyleValueData::LinearGradient(linear_gradient_payload) => {
+            let LinearGradientPayload {
+                has_direction_value,
+                direction_value,
+                side_or_corner,
+                color_stop_list,
+                gradient_type,
+                repeating,
+                color_interpolation_method,
+                color_syntax,
+            } = &**linear_gradient_payload;
+            ResolvedGradientPaint::Linear(resolve_linear_gradient_paint(
+                color_stop_list.as_slice(),
+                has_direction_value.then(|| direction_value.data()),
+                *side_or_corner,
+                *gradient_type,
+                *repeating,
+                color_interpolation_method,
+                *color_syntax,
+                tile_size,
+                color_input,
+            ))
+        }
+        StyleValueData::ConicGradient(conic_gradient_payload) => {
+            let ConicGradientPayload {
+                from_angle,
+                position,
+                color_stop_list,
+                repeating,
+                color_interpolation_method,
+                color_syntax,
+            } = &**conic_gradient_payload;
             let (data, resolved_position) = resolve_conic_gradient_paint(
                 color_stop_list.as_slice(),
                 from_angle,
@@ -897,15 +922,17 @@ pub(crate) fn resolve_gradient_paint_with_input(
                 position: resolved_position,
             }
         }
-        StyleValueData::RadialGradient {
-            ending_shape,
-            size,
-            position,
-            color_stop_list,
-            repeating,
-            color_interpolation_method,
-            color_syntax,
-        } => {
+        StyleValueData::RadialGradient(radial_gradient_payload) => {
+            let RadialGradientPayload {
+                ending_shape,
+                size,
+                position,
+                color_stop_list,
+                repeating,
+                color_interpolation_method,
+                color_syntax,
+                ..
+            } = &**radial_gradient_payload;
             let (data, center, gradient_size) = resolve_radial_gradient_paint(
                 color_stop_list.as_slice(),
                 *ending_shape,
@@ -931,7 +958,7 @@ pub(crate) fn record_gradient_fill<O: Observer>(
     recorder: &mut PaintRecorder<'_, O>,
     paint: &ResolvedGradientPaint,
     dest_rect: FloatRect,
-    compositing_and_blending_operator: CompositingAndBlendingOperator,
+    blend: ImageBlend,
 ) {
     let converter = recorder.converter;
     record_resolved_gradient_fill(
@@ -939,7 +966,7 @@ pub(crate) fn record_gradient_fill<O: Observer>(
         converter,
         paint,
         dest_rect,
-        compositing_and_blending_operator,
+        blend,
         ForceDarkRole::Background,
     );
 }
@@ -949,43 +976,32 @@ pub(crate) fn record_resolved_gradient_fill(
     converter: DevicePixelConverter,
     paint: &ResolvedGradientPaint,
     dest_rect: FloatRect,
-    compositing_and_blending_operator: CompositingAndBlendingOperator,
+    blend: ImageBlend,
     force_dark_role: ForceDarkRole,
 ) {
-    let dest_int_rect = IntRect::new(
-        dest_rect.x as i32,
-        dest_rect.y as i32,
-        dest_rect.width as i32,
-        dest_rect.height as i32,
-    );
     match paint {
         ResolvedGradientPaint::Linear(data) => {
-            recorder.fill_rect_with_linear_gradient(
-                dest_int_rect,
-                data,
-                compositing_and_blending_operator,
-                force_dark_role,
-            );
+            recorder.fill_rect_with_linear_gradient(dest_rect, data, blend, force_dark_role);
         }
         ResolvedGradientPaint::Radial { data, center, size } => {
-            let center = converter.rounded_device_point(*center);
-            let size = converter.rounded_device_size(*size);
+            let center = converter.float_device_point(*center);
+            let size = converter.float_device_size(*size);
             recorder.fill_rect_with_radial_gradient(
-                dest_int_rect,
+                enclosing_int_rect(dest_rect),
                 data,
                 center,
                 size,
-                compositing_and_blending_operator,
+                blend,
                 force_dark_role,
             );
         }
         ResolvedGradientPaint::Conic { data, position } => {
-            let position = converter.rounded_device_point(*position);
+            let position = converter.float_device_point(*position);
             recorder.fill_rect_with_conic_gradient(
-                dest_int_rect,
+                enclosing_int_rect(dest_rect),
                 data,
                 position,
-                compositing_and_blending_operator,
+                blend,
                 force_dark_role,
             );
         }

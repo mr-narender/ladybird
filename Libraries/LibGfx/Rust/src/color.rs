@@ -4,7 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+use ak::math;
+use libipc_rust::wire::{Decode, Encode};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
 #[repr(transparent)]
 pub struct Color(pub u32);
 
@@ -59,6 +62,15 @@ impl Color {
     pub const fn inverted(self) -> Self {
         Self::from_rgba(!self.red(), !self.green(), !self.blue(), self.alpha())
     }
+    pub fn lightened(self, amount: f32) -> Self {
+        let lighten = |channel: u8| (channel as f32 * amount).min(255.0) as u8;
+        Self::from_rgba(
+            lighten(self.red()),
+            lighten(self.green()),
+            lighten(self.blue()),
+            self.alpha(),
+        )
+    }
     pub fn interpolate(self, other: Self, weight: f32) -> Self {
         let mix = |a: u8, b: u8| -> u8 {
             let a = a as f32;
@@ -97,7 +109,7 @@ impl Color {
             if srgb_component <= 0.04045 {
                 srgb_component / 12.92
             } else {
-                ((srgb_component + 0.055) / 1.055).powf(2.4)
+                math::pow((srgb_component + 0.055) / 1.055, 2.4)
             }
         }
         0.2126 * linearized(self.red()) + 0.7152 * linearized(self.green()) + 0.0722 * linearized(self.blue())
@@ -117,9 +129,7 @@ impl Color {
         );
         (hue as f64, saturation as f64, value as f64)
     }
-    /// Port of Gfx::Color::from_hsv(). The input ranges are the ones the C++ code VERIFYs.
-    /// Gfx::hsv_to_srgb() computes in f64 but stores through f32 components, and the result
-    /// rounds without clamping (the input ranges keep every product inside 0..=255).
+    /// Compute in f64 and round the resulting f32 components to the nearest byte.
     pub fn from_hsv(hue: f64, saturation: f64, value: f64) -> Self {
         debug_assert!((0.0..360.0).contains(&hue));
         debug_assert!((0.0..=1.0).contains(&saturation));
@@ -172,4 +182,17 @@ fn srgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     }
     let saturation = if max != 0.0 { chroma / max } else { 0.0 };
     (hue, saturation, max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Color;
+
+    #[test]
+    fn hsv_to_rgb() {
+        let green = Color::from_hsv(120.0, 0.714285714, 0.7);
+        assert_eq!(green, Color::from_rgb(51, 179, 51));
+        assert_eq!(green.with_opacity(0.5), Color::from_rgba(51, 179, 51, 128));
+        assert_eq!(Color::from_hsv(108.0, 0.4, 0.5), Color::from_rgb(87, 128, 77));
+    }
 }

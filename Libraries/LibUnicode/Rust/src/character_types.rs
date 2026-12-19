@@ -32,30 +32,6 @@ pub struct ResolvedProperty {
 }
 
 unsafe extern "C" {
-    fn unicode_property_matches(
-        code_point: u32,
-        name_ptr: *const u8,
-        name_len: usize,
-        value_ptr: *const u8,
-        value_len: usize,
-    ) -> bool;
-
-    fn unicode_property_matches_case_insensitive(
-        code_point: u32,
-        name_ptr: *const u8,
-        name_len: usize,
-        value_ptr: *const u8,
-        value_len: usize,
-    ) -> bool;
-
-    fn unicode_property_all_case_equivalents_match(
-        code_point: u32,
-        name_ptr: *const u8,
-        name_len: usize,
-        value_ptr: *const u8,
-        value_len: usize,
-    ) -> bool;
-
     fn unicode_resolve_property(
         name_ptr: *const u8,
         name_len: usize,
@@ -117,30 +93,6 @@ fn is_ascii_digit(code_point: u32) -> bool {
 #[inline(always)]
 fn is_ascii_alphanumeric(code_point: u32) -> bool {
     is_ascii_alpha(code_point) || is_ascii_digit(code_point)
-}
-
-pub fn property_matches(code_point: u32, name: &str, value: Option<&str>) -> bool {
-    let (value_ptr, value_len) = optional_value_parts(value);
-
-    // SAFETY: `name` and `value` remain valid for the duration of this call,
-    // and the C++ helper only reads through those pointers.
-    unsafe { unicode_property_matches(code_point, name.as_ptr(), name.len(), value_ptr, value_len) }
-}
-
-pub fn property_matches_case_insensitive(code_point: u32, name: &str, value: Option<&str>) -> bool {
-    let (value_ptr, value_len) = optional_value_parts(value);
-
-    // SAFETY: `name` and `value` remain valid for the duration of this call,
-    // and the C++ helper only reads through those pointers.
-    unsafe { unicode_property_matches_case_insensitive(code_point, name.as_ptr(), name.len(), value_ptr, value_len) }
-}
-
-pub fn property_all_case_equivalents_match(code_point: u32, name: &str, value: Option<&str>) -> bool {
-    let (value_ptr, value_len) = optional_value_parts(value);
-
-    // SAFETY: `name` and `value` remain valid for the duration of this call,
-    // and the C++ helper only reads through those pointers.
-    unsafe { unicode_property_all_case_equivalents_match(code_point, name.as_ptr(), name.len(), value_ptr, value_len) }
 }
 
 pub fn resolve_property(name: &str, value: Option<&str>) -> Option<ResolvedProperty> {
@@ -217,25 +169,16 @@ pub fn is_valid_ecma262_property(name: &str, value: Option<&str>) -> bool {
     unsafe { unicode_is_valid_ecma262_property(name.as_ptr(), name.len(), value_ptr, value_len) }
 }
 
-pub fn get_string_property_data(name: &str) -> Vec<u32> {
-    // SAFETY: Passing a null output buffer with zero capacity is the API's
-    // documented query mode, and `name` remains valid during the call.
-    let needed = unsafe { unicode_get_string_property_data(name.as_ptr(), name.len(), std::ptr::null_mut(), 0) };
-    if needed == 0 {
-        return Vec::new();
-    }
+/// The multi-code-point strings of the string property `name`, packed as [count, len1, cp1..., len2, cp2..., ...],
+/// or nothing if `name` is not a string property. Writes them to `out` if they fit, and returns how many values they
+/// are.
+pub fn get_string_property_data(name: &str, out: &mut [u32]) -> usize {
+    let capacity = out.len().min(u32::MAX as usize) as u32;
 
-    let mut buffer = vec![0u32; needed as usize];
-
-    // SAFETY: `buffer` has room for `needed` elements and the C++ helper
-    // writes at most that many u32 values.
-    let written = unsafe { unicode_get_string_property_data(name.as_ptr(), name.len(), buffer.as_mut_ptr(), needed) };
-    if written == 0 || written > needed {
-        return Vec::new();
-    }
-
-    buffer.truncate(written as usize);
-    buffer
+    // SAFETY: `name` remains valid for the duration of this call, `out` is
+    // writable for `capacity` elements, and the C++ helper writes at most that
+    // many (none if they do not all fit).
+    unsafe { unicode_get_string_property_data(name.as_ptr(), name.len(), out.as_mut_ptr(), capacity) as usize }
 }
 
 #[inline(always)]
@@ -250,7 +193,26 @@ pub fn code_point_matches_range_ignoring_case(code_point: u32, from: u32, to: u3
     unsafe { unicode_code_point_matches_range_ignoring_case(code_point, from, to, unicode_mode) }
 }
 
-pub fn get_case_closure(code_point: u32, out_buffer: &mut [u32]) -> usize {
+/// Writes `code_point` and those equal to it ignoring case to `out_buffer`, and returns how many they are.
+pub fn get_case_closure(code_point: u32, out_buffer: &mut [u32; 16]) -> usize {
+    // OPTIMIZATION: Building the closure with ICU is slow.
+    if is_ascii(code_point) {
+        const LATIN_SMALL_LETTER_LONG_S: u32 = 0x017F;
+        const KELVIN_SIGN: u32 = 0x212A;
+
+        out_buffer[0] = code_point;
+        if !is_ascii_alpha(code_point) {
+            return 1;
+        }
+        out_buffer[1] = code_point ^ 0x20;
+        out_buffer[2] = match code_point as u8 {
+            b'K' | b'k' => KELVIN_SIGN,
+            b'S' | b's' => LATIN_SMALL_LETTER_LONG_S,
+            _ => return 2,
+        };
+        return 3;
+    }
+
     let capacity = out_buffer.len().min(u32::MAX as usize) as u32;
 
     // SAFETY: `out_buffer` is writable for `capacity` elements and the C++

@@ -6,27 +6,15 @@
 
 #pragma once
 
-#include <AK/ByteBuffer.h>
-#include <AK/StringView.h>
 #include <AK/Utf16View.h>
 #include <LibGfx/Forward.h>
 
 namespace Web::HTML {
 
-enum class SerializedBitmapMimeType {
-    PNG,
-    JPEG,
-};
+bool serialization_of_the_bitmap_supports_coding_independent_code_points(Utf16View type);
 
-struct SerializeBitmapResult {
-    ByteBuffer buffer;
-    SerializedBitmapMimeType mime_type;
-};
-
-StringView serialized_bitmap_mime_type_to_byte_string(SerializedBitmapMimeType);
-Utf16View serialized_bitmap_mime_type_to_utf16_view(SerializedBitmapMimeType);
-
-// https://html.spec.whatwg.org/multipage/canvas.html#a-serialisation-of-the-bitmap-as-a-file
-ErrorOr<SerializeBitmapResult> serialize_bitmap(Gfx::Bitmap const& bitmap, Utf16View type, Optional<double> quality);
+// Whether a serialization of the bitmap as a file of the type can include a color profile that indicates the color
+// space. A bitmap in any other color space is converted to sRGB.
+bool serialization_of_the_bitmap_supports_color_space(Utf16View type, Gfx::ColorSpace const&);
 
 }

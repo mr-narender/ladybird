@@ -5,17 +5,24 @@
  */
 
 #include <LibCore/System.h>
+#include <LibGC/BlockDescriptor.h>
 #include <LibGC/Cell.h>
 #include <LibGC/WeakBlock.h>
 
 namespace GC {
 
-WeakImpl WeakImpl::the_null_weak_impl;
+constinit WeakImpl WeakImpl::the_null_weak_impl { WeakImpl::State::Null };
 
 WeakBlock* WeakBlock::create()
 {
     auto* block = MUST(Core::System::allocate_anonymous_memory(WeakBlock::BLOCK_SIZE, Core::System::MemoryTag::GarbageCollector));
     return new (block) WeakBlock;
+}
+
+void WeakBlock::destroy(WeakBlock* block)
+{
+    block->~WeakBlock();
+    MUST(Core::System::release_address_space(block, WeakBlock::BLOCK_SIZE));
 }
 
 WeakBlock::WeakBlock()
@@ -28,6 +35,15 @@ WeakBlock::WeakBlock()
 }
 
 WeakBlock::~WeakBlock() = default;
+
+bool WeakBlock::has_referenced_impls() const
+{
+    for (auto const& impl : m_impls) {
+        if (impl.ref_count() != 0)
+            return true;
+    }
+    return false;
+}
 
 WeakImpl* WeakBlock::allocate(Cell* cell)
 {
@@ -49,18 +65,22 @@ void WeakBlock::deallocate(WeakImpl* impl)
     m_freelist = impl;
 }
 
-void WeakBlock::sweep()
+bool WeakBlock::sweep()
 {
+    bool has_impls_in_use = false;
     for (size_t i = 0; i < IMPL_COUNT; ++i) {
         auto& impl = m_impls[i];
         if (impl.state() == WeakImpl::State::Freelist)
             continue;
         auto* cell = static_cast<Cell*>(impl.ptr());
-        if (!cell || !cell->is_marked())
+        if (!cell || !GC::is_marked(cell))
             impl.set_ptr({}, nullptr);
         if (impl.ref_count() == 0)
             deallocate(&impl);
+        else
+            has_impls_in_use = true;
     }
+    return has_impls_in_use;
 }
 
 }

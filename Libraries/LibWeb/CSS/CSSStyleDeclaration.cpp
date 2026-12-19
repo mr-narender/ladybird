@@ -6,6 +6,7 @@
  */
 
 #include <LibWeb/CSS/CSSStyleDeclaration.h>
+#include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/Document.h>
@@ -13,12 +14,36 @@
 
 namespace Web::CSS {
 
+#if ARCH(X86_64) && !defined(AK_OS_WINDOWS)
+static_assert(sizeof(CSSStyleDeclaration) == 48);
+#endif
+
 GC_DEFINE_ALLOCATOR(CSSStyleDeclaration);
 
-CSSStyleDeclaration::CSSStyleDeclaration(Computed computed, Readonly readonly)
+CSSStyleDeclaration::CSSStyleDeclaration(Computed computed)
     : m_computed(computed == Computed::Yes)
-    , m_readonly(readonly == Readonly::Yes)
 {
+}
+
+void CSSStyleDeclaration::set_owner(Bindings::InterfaceName interface_name, Bindings::RustInterfaceCell& owner)
+{
+    VERIFY(!m_rust_owner);
+    m_rust_owner_interface_name = interface_name;
+    m_rust_owner = owner;
+}
+
+Bindings::RustInterfaceCell& CSSStyleDeclaration::ensure_owner()
+{
+    if (!m_rust_owner)
+        create_owner();
+    return *m_rust_owner;
+}
+
+Bindings::RustInterfaceCell* CSSStyleDeclaration::rust_interface_owner(Bindings::InterfaceName& interface_name)
+{
+    auto& owner = ensure_owner();
+    interface_name = m_rust_owner_interface_name;
+    return &owner;
 }
 
 void CSSStyleDeclaration::prepare_to_update_style_attribute()
@@ -66,23 +91,99 @@ void CSSStyleDeclaration::update_style_attribute()
     set_is_updating(false);
 }
 
-// https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-csstext
-Utf16String CSSStyleDeclaration::css_text() const
-{
-    // 1. If the computed flag is set, then return the empty string.
-    if (is_computed())
-        return {};
-
-    // 2. Return the result of serializing the declarations.
-    return serialized();
-}
-
 void CSSStyleDeclaration::visit_edges(GC::Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_parent_rule);
-    if (m_owner_node.has_value())
-        m_owner_node->visit(visitor);
+    visitor.visit(m_owner_element);
+    visitor.visit(m_rust_owner);
+}
+
+void CSSStyleDeclaration::set_owner_node(Optional<DOM::AbstractElement> owner_node)
+{
+    if (!owner_node.has_value()) {
+        m_owner_element = nullptr;
+        m_owner_pseudo_element = {};
+        return;
+    }
+    m_owner_element = owner_node->element();
+    m_owner_pseudo_element = owner_node->pseudo_element();
+}
+
+// Declared on the Rust side in Libraries/LibWeb/Bindings/Rust/src/css/css_style_declaration.rs and css_rule.rs.
+extern "C" {
+void web_css_declaration_set_owner(void* declaration, u16 interface_name, void* owner);
+void* web_css_declaration_owner(void* declaration);
+FlatPtr web_css_style_properties_get_by_id(void* declaration, u16 property_id);
+bool web_css_declaration_in_quirks_mode(void* declaration);
+size_t web_css_declaration_length(void* declaration);
+FlatPtr web_css_declaration_item(void* declaration, size_t index);
+FlatPtr web_css_declaration_get_property_value(void* declaration, FlatPtr property);
+void* web_css_declaration_parent_rule(void* declaration);
+void web_css_declaration_prepare_change(void* declaration);
+void web_css_declaration_changed(void* declaration);
+void web_css_declaration_set_css_text(void* declaration, FlatPtr text);
+}
+
+static CSSStyleProperties& properties_from_cell(void* cell)
+{
+    return *static_cast<CSSStyleProperties*>(static_cast<GC::Cell*>(cell));
+}
+
+void web_css_declaration_set_owner(void* declaration, u16 interface_name, void* owner)
+{
+    properties_from_cell(declaration).set_owner(static_cast<Bindings::InterfaceName>(interface_name), *static_cast<Bindings::RustInterfaceCell*>(owner));
+}
+
+void* web_css_declaration_owner(void* declaration)
+{
+    return &properties_from_cell(declaration).ensure_owner();
+}
+
+FlatPtr web_css_style_properties_get_by_id(void* declaration, u16 property_id)
+{
+    return properties_from_cell(declaration).get_property_value(static_cast<PropertyID>(property_id)).into_raw();
+}
+
+bool web_css_declaration_in_quirks_mode(void* declaration)
+{
+    auto owner = properties_from_cell(declaration).owner_node();
+    return owner.has_value() && owner->element().document().in_quirks_mode();
+}
+
+size_t web_css_declaration_length(void* declaration)
+{
+    return properties_from_cell(declaration).length();
+}
+
+FlatPtr web_css_declaration_item(void* declaration, size_t index)
+{
+    return properties_from_cell(declaration).item(index).into_raw();
+}
+
+FlatPtr web_css_declaration_get_property_value(void* declaration, FlatPtr property)
+{
+    return properties_from_cell(declaration).get_property_value(Utf16FlyString { Utf16String::adopt_raw(property) }).into_raw();
+}
+
+void* web_css_declaration_parent_rule(void* declaration)
+{
+    return properties_from_cell(declaration).parent_rule().ptr();
+}
+
+void web_css_declaration_prepare_change(void* declaration)
+{
+    properties_from_cell(declaration).prepare_to_update_style_attribute();
+}
+
+void web_css_declaration_changed(void* declaration)
+{
+    properties_from_cell(declaration).declarations_changed();
+}
+
+void web_css_declaration_set_css_text(void* declaration, FlatPtr text)
+{
+    properties_from_cell(declaration).set_declarations_from_text(Utf16String::adopt_raw(text));
 }
 
 }

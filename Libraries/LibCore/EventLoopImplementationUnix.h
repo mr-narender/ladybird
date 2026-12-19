@@ -21,7 +21,7 @@ public:
 
     virtual NonnullOwnPtr<EventLoopImplementation> make_implementation() override;
 
-    virtual intptr_t register_timer(EventReceiver&, int milliseconds, bool should_reload) override;
+    virtual intptr_t register_timer(EventReceiver&, AK::Duration interval, bool should_reload) override;
     virtual void unregister_timer(intptr_t timer_id) override;
 
     virtual void register_notifier(Notifier&) override;
@@ -33,7 +33,11 @@ public:
     virtual void unregister_signal(int handler_id) override;
 
     void wait_for_events(EventLoopImplementation::PumpMode);
-    static Optional<MonotonicTime> get_next_timer_expiration();
+
+    // To be called in a process that fork() made and that carries on without an exec(), on its one thread. The thread
+    // may have an event loop, timers and notifiers from before the fork, and with them a wake pipe, which is still the
+    // one of the process that forked.
+    static void did_fork();
 
 private:
     void dispatch_signal(int signal_number);

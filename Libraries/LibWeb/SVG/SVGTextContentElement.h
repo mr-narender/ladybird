@@ -6,11 +6,7 @@
 
 #pragma once
 
-#include <LibWeb/Geometry/DOMPoint.h>
-#include <LibWeb/SVG/AttributeParsing.h>
 #include <LibWeb/SVG/SVGGraphicsElement.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
-#include <LibWebCommon/WebIDL/Types.h>
 
 namespace Web::SVG {
 
@@ -18,25 +14,10 @@ namespace Web::SVG {
 class SVGTextContentElement : public SVGGraphicsElement {
     WEB_WRAPPABLE(SVGTextContentElement, SVGGraphicsElement);
 
-public:
-    WebIDL::ExceptionOr<WebIDL::Long> get_number_of_chars() const;
-
-    // Resolved from the element's own layout row, which the caller already holds.
-    Optional<TextAnchor> text_anchor(Layout::NodeWithStyle const&) const;
-
-    Utf16String text_contents() const;
-
-    GC::Ref<Geometry::DOMPoint> get_start_position_of_char(WebIDL::UnsignedLong charnum);
-
 protected:
-    SVGTextContentElement(DOM::Document&, DOM::QualifiedName);
+    explicit SVGTextContentElement(DOM::RustMadePrefix);
+
+    virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<SVG::SVGTextContentElement>() const { return is_svg_text_content_element(); }
 
 }

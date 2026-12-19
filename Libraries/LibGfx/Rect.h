@@ -9,7 +9,7 @@
 #pragma once
 
 #include <AK/Format.h>
-#include <LibGfx/Orientation.h>
+#include <AK/Math.h>
 #include <LibGfx/Point.h>
 #include <LibGfx/Size.h>
 #include <math.h>
@@ -118,38 +118,6 @@ public:
         set_height(height() + top + bottom);
     }
 
-    void inflate(Size<T> const& size)
-    {
-        set_x(x() - size.width() / 2);
-        set_width(width() + size.width());
-        set_y(y() - size.height() / 2);
-        set_height(height() + size.height());
-    }
-
-    void shrink(T w, T h)
-    {
-        set_x(x() + w / 2);
-        set_width(width() - w);
-        set_y(y() + h / 2);
-        set_height(height() - h);
-    }
-
-    void shrink(T top, T right, T bottom, T left)
-    {
-        set_x(x() + left);
-        set_width(width() - (left + right));
-        set_y(y() + top);
-        set_height(height() - (top + bottom));
-    }
-
-    void shrink(Size<T> const& size)
-    {
-        set_x(x() + size.width() / 2);
-        set_width(width() - size.width());
-        set_y(y() + size.height() / 2);
-        set_height(height() - size.height());
-    }
-
     [[nodiscard]] Rect<T> translated(T dx, T dy) const
     {
         Rect<T> rect = *this;
@@ -189,92 +157,6 @@ public:
     {
         Rect<T> rect = *this;
         rect.scale_by(s);
-        return rect;
-    }
-
-    [[nodiscard]] Rect<T> shrunken(T w, T h) const
-    {
-        Rect<T> rect = *this;
-        rect.shrink(w, h);
-        return rect;
-    }
-
-    [[nodiscard]] Rect<T> shrunken(T top, T right, T bottom, T left) const
-    {
-        Rect<T> rect = *this;
-        rect.shrink(top, right, bottom, left);
-        return rect;
-    }
-
-    [[nodiscard]] Rect<T> shrunken(Size<T> const& size) const
-    {
-        Rect<T> rect = *this;
-        rect.shrink(size);
-        return rect;
-    }
-
-    [[nodiscard]] Rect<T> inflated(T w, T h) const
-    {
-        Rect<T> rect = *this;
-        rect.inflate(w, h);
-        return rect;
-    }
-
-    [[nodiscard]] Rect<T> inflated(T top, T right, T bottom, T left) const
-    {
-        Rect<T> rect = *this;
-        rect.inflate(top, right, bottom, left);
-        return rect;
-    }
-
-    [[nodiscard]] Rect<T> inflated(Size<T> const& size) const
-    {
-        Rect<T> rect = *this;
-        rect.inflate(size);
-        return rect;
-    }
-
-    Rect<T> take_from_right(T w)
-    {
-        if (w > width())
-            w = width();
-        Rect<T> rect = *this;
-        set_width(width() - w);
-        rect.set_x(x() + width());
-        rect.set_width(w);
-        return rect;
-    }
-
-    Rect<T> take_from_left(T w)
-    {
-        if (w > width())
-            w = width();
-        Rect<T> rect = *this;
-        set_x(x() + w);
-        set_width(width() - w);
-        rect.set_width(w);
-        return rect;
-    }
-
-    Rect<T> take_from_top(T h)
-    {
-        if (h > height())
-            h = height();
-        Rect<T> rect = *this;
-        set_y(y() + h);
-        set_height(height() - h);
-        rect.set_height(h);
-        return rect;
-    }
-
-    Rect<T> take_from_bottom(T h)
-    {
-        if (h > height())
-            h = height();
-        Rect<T> rect = *this;
-        set_height(height() - h);
-        rect.set_y(y() + height());
-        rect.set_height(h);
         return rect;
     }
 
@@ -318,48 +200,6 @@ public:
         return have_any;
     }
 
-    [[nodiscard]] ALWAYS_INLINE T primary_offset_for_orientation(Orientation orientation) const { return m_location.primary_offset_for_orientation(orientation); }
-    ALWAYS_INLINE void set_primary_offset_for_orientation(Orientation orientation, T value) { m_location.set_primary_offset_for_orientation(orientation, value); }
-    [[nodiscard]] ALWAYS_INLINE T secondary_offset_for_orientation(Orientation orientation) const { return m_location.secondary_offset_for_orientation(orientation); }
-    ALWAYS_INLINE void set_secondary_offset_for_orientation(Orientation orientation, T value) { m_location.set_secondary_offset_for_orientation(orientation, value); }
-    ALWAYS_INLINE void translate_primary_offset_for_orientation(Orientation orientation, T delta) { m_location.set_primary_offset_for_orientation(orientation, m_location.primary_offset_for_orientation(orientation) + delta); }
-    ALWAYS_INLINE void translate_secondary_offset_for_orientation(Orientation orientation, T delta) { m_location.set_secondary_offset_for_orientation(orientation, m_location.secondary_offset_for_orientation(orientation) + delta); }
-
-    [[nodiscard]] ALWAYS_INLINE T primary_size_for_orientation(Orientation orientation) const { return m_size.primary_size_for_orientation(orientation); }
-    [[nodiscard]] ALWAYS_INLINE T secondary_size_for_orientation(Orientation orientation) const { return m_size.secondary_size_for_orientation(orientation); }
-    ALWAYS_INLINE void set_primary_size_for_orientation(Orientation orientation, T value) { m_size.set_primary_size_for_orientation(orientation, value); }
-    ALWAYS_INLINE void set_secondary_size_for_orientation(Orientation orientation, T value) { m_size.set_secondary_size_for_orientation(orientation, value); }
-
-    void inflate_primary_for_orientation(Orientation orientation, T before, T after)
-    {
-        if (orientation == Orientation::Horizontal)
-            inflate(0, after, 0, before);
-        else
-            inflate(before, 0, after, 0);
-    }
-
-    void inflate_secondary_for_orientation(Orientation orientation, T before, T after)
-    {
-        if (orientation == Orientation::Horizontal)
-            inflate(before, 0, after, 0);
-        else
-            inflate(0, after, 0, before);
-    }
-
-    [[nodiscard]] T first_edge_for_orientation(Orientation orientation) const
-    {
-        if (orientation == Orientation::Vertical)
-            return top();
-        return left();
-    }
-
-    [[nodiscard]] T last_edge_for_orientation(Orientation orientation) const
-    {
-        if (orientation == Orientation::Vertical)
-            return bottom();
-        return right();
-    }
-
     [[nodiscard]] ALWAYS_INLINE T left() const { return x(); }
     [[nodiscard]] ALWAYS_INLINE T right() const { return x() + width(); }
     [[nodiscard]] ALWAYS_INLINE T top() const { return y(); }
@@ -369,28 +209,6 @@ public:
     ALWAYS_INLINE void set_top(T top) { set_y(top); }
     ALWAYS_INLINE void set_right(T right) { set_width(right - x()); }
     ALWAYS_INLINE void set_bottom(T bottom) { set_height(bottom - y()); }
-
-    void set_right_without_resize(T new_right)
-    {
-        auto delta = new_right - right();
-        translate_by(delta, 0);
-    }
-
-    void set_bottom_without_resize(T new_bottom)
-    {
-        auto delta = new_bottom - bottom();
-        translate_by(0, delta);
-    }
-
-    [[nodiscard]] bool intersects_vertically(Rect<T> const& other) const
-    {
-        return top() < other.bottom() && other.top() < bottom();
-    }
-
-    [[nodiscard]] bool intersects_horizontally(Rect<T> const& other) const
-    {
-        return left() < other.right() && other.left() < right();
-    }
 
     [[nodiscard]] bool intersects(Rect<T> const& other) const
     {
@@ -612,18 +430,4 @@ struct Formatter<Gfx::Rect<T>> : Formatter<FormatString> {
 
 }
 
-namespace IPC {
-
-template<>
-ErrorOr<void> encode(Encoder&, Gfx::IntRect const&);
-
-template<>
-ErrorOr<Gfx::IntRect> decode(Decoder&);
-
-template<>
-ErrorOr<void> encode(Encoder&, Gfx::FloatRect const&);
-
-template<>
-ErrorOr<Gfx::FloatRect> decode(Decoder&);
-
-}
+#include <LibGfx/RectCodecs.h>

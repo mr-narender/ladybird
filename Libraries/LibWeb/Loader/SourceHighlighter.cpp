@@ -6,8 +6,7 @@
  */
 
 #include <AK/StringBuilder.h>
-#include <LibJS/SyntaxHighlighter.h>
-#include <LibJS/Token.h>
+#include <AK/Utf16String.h>
 #include <LibURL/URL.h>
 #include <LibWeb/CSS/SyntaxHighlighter/SyntaxHighlighter.h>
 #include <LibWeb/DOMURL/DOMURL.h>
@@ -39,8 +38,8 @@ SourceDocument::SourceDocument(String const& source)
             case '\r':
                 previous_was_cr = true;
                 break;
-            case JS::LINE_SEPARATOR:
-            case JS::PARAGRAPH_SEPARATOR:
+            case 0x2028:
+            case 0x2029:
                 builder.append('\n');
                 break;
             default:
@@ -50,12 +49,11 @@ SourceDocument::SourceDocument(String const& source)
         m_source = builder.to_string_without_validation();
     }
 
-    m_source.code_points().for_each_split_view(
-        [](u32 it) { return it == '\n'; },
-        SplitBehavior::KeepEmpty,
-        [&](auto line) {
-            m_lines.append(Syntax::TextDocumentLine { *this, line.as_string() });
-        });
+    if (m_source.is_empty())
+        m_lines.empend(*this);
+    m_source.bytes_as_string_view().for_each_split_view('\n', SplitBehavior::KeepEmpty, [&](StringView line) {
+        m_lines.empend(*this, line);
+    });
 }
 
 Syntax::TextDocumentLine& SourceDocument::line(size_t line_index)
@@ -85,7 +83,7 @@ SourceHighlighterClient::SourceHighlighterClient(String const& source, Syntax::L
         m_highlighter = make<Web::HTML::SyntaxHighlighter>();
         break;
     case Syntax::Language::JavaScript:
-        m_highlighter = make<JS::SyntaxHighlighter>();
+        m_highlighter = make<Web::HTML::JavaScriptSyntaxHighlighter>();
         break;
     default:
         break;
@@ -117,7 +115,6 @@ StringView SourceHighlighterClient::class_for_token(u64 token_type) const
 {
     auto class_for_css_token = [](u64 token_type) {
         switch (static_cast<Web::CSS::Parser::FFI::CssTokenType>(token_type)) {
-        case Web::CSS::Parser::FFI::CssTokenType::Invalid:
         case Web::CSS::Parser::FFI::CssTokenType::BadString:
         case Web::CSS::Parser::FFI::CssTokenType::BadUrl:
             return "invalid"sv;
@@ -161,25 +158,24 @@ StringView SourceHighlighterClient::class_for_token(u64 token_type) const
     };
 
     auto class_for_js_token = [](u64 token_type) {
-        auto category = JS::token_category_from_packed(token_type);
-        switch (category) {
-        case JS::TokenCategory::Invalid:
+        switch (static_cast<Web::HTML::JavaScriptTokenCategory>(token_type)) {
+        case Web::HTML::JavaScriptTokenCategory::Invalid:
             return "invalid"sv;
-        case JS::TokenCategory::Trivia:
+        case Web::HTML::JavaScriptTokenCategory::Trivia:
             return "comment"sv;
-        case JS::TokenCategory::Number:
+        case Web::HTML::JavaScriptTokenCategory::Number:
             return "number"sv;
-        case JS::TokenCategory::String:
+        case Web::HTML::JavaScriptTokenCategory::String:
             return "string"sv;
-        case JS::TokenCategory::Punctuation:
+        case Web::HTML::JavaScriptTokenCategory::Punctuation:
             return "punctuation"sv;
-        case JS::TokenCategory::Operator:
+        case Web::HTML::JavaScriptTokenCategory::Operator:
             return "operator"sv;
-        case JS::TokenCategory::Keyword:
+        case Web::HTML::JavaScriptTokenCategory::Keyword:
             return "keyword"sv;
-        case JS::TokenCategory::ControlKeyword:
+        case Web::HTML::JavaScriptTokenCategory::ControlKeyword:
             return "control-keyword"sv;
-        case JS::TokenCategory::Identifier:
+        case Web::HTML::JavaScriptTokenCategory::Identifier:
             return "identifier"sv;
         default:
             break;
@@ -273,42 +269,89 @@ String SourceHighlighterClient::to_html_string(Optional<URL::URL> const& url, UR
 <body>
 <pre class=\"html\">)~~~"sv);
 
-    static constexpr auto href = "href"sv;
-    static constexpr auto src = "src"sv;
+    // NB: Which attribute holds a URL on the start tag whose attributes we are drawing. End tags have no attributes
+    //     that matter.
+    enum class URLAttribute : u8 {
+        None,
+        Href,
+        Src,
+    };
+    auto url_attribute_for_tag = [](StringView tag_name) {
+        if (tag_name.is_one_of_ignoring_ascii_case("a"sv, "area"sv, "base"sv, "link"sv))
+            return URLAttribute::Href;
+        if (tag_name.is_one_of_ignoring_ascii_case("audio"sv, "embed"sv, "frame"sv, "iframe"sv, "img"sv, "input"sv, "script"sv, "source"sv, "track"sv, "video"sv))
+            return URLAttribute::Src;
+        return URLAttribute::None;
+    };
+    URLAttribute current_tag_url_attribute = URLAttribute::None;
     bool linkify_attribute = false;
+
+    auto is_url_attribute = [&](StringView attribute_name) {
+        switch (current_tag_url_attribute) {
+        case URLAttribute::None:
+            return false;
+        case URLAttribute::Href:
+            return attribute_name.equals_ignoring_ascii_case("href"sv);
+        case URLAttribute::Src:
+            return attribute_name.equals_ignoring_ascii_case("src"sv);
+        }
+        VERIFY_NOT_REACHED();
+    };
 
     auto resolve_url_for_attribute = [&](Utf8View const& attribute_value) -> Optional<URL::URL> {
         if (!linkify_attribute)
             return {};
 
-        auto attribute_url_without_quotes = attribute_value.as_string().trim("\""sv);
+        // NB: Only a leading quote starts a quoted value. Quotes elsewhere in an unquoted value are part of the value.
+        auto attribute_url = attribute_value.as_string();
+        if (attribute_url.starts_with('"') || attribute_url.starts_with('\'')) {
+            // NB: A quoted value that spans several lines reaches us one line at a time, so do not link any part of it.
+            if (attribute_url.length() < 2 || attribute_url[attribute_url.length() - 1] != attribute_url[0]) {
+                linkify_attribute = false;
+                return {};
+            }
+            attribute_url = attribute_url.substring_view(1, attribute_url.length() - 2);
+        }
 
-        return Web::DOMURL::parse(attribute_url_without_quotes, base_url);
+        auto url = Web::DOMURL::parse(Utf16String::from_utf8(attribute_url), base_url);
+
+        // NB: Following a javascript:, data: or blob: link could run the page's script inside the view-source document,
+        //     so only link to schemes that load an ordinary resource.
+        if (url.has_value() && !url->scheme().is_one_of("http"sv, "https"sv, "file"sv))
+            return {};
+        return url;
     };
 
     size_t span_index = 0;
     for (size_t line_index = 0; line_index < document().line_count(); ++line_index) {
         auto& line = document().line(line_index);
-        auto line_view = line.view();
+        auto remaining = line.view();
         builder.append("<div class=\"line\">"sv);
 
         size_t next_column = 0;
 
-        auto draw_text_helper = [&](size_t start, size_t end, Optional<Syntax::TextDocumentSpan const&> span) {
-            size_t length = end - start;
-            if (length == 0)
+        auto draw_until = [&](size_t end, Optional<Syntax::TextDocumentSpan const&> span) {
+            if (end == next_column)
                 return;
 
-            auto text = line_view.unicode_substring_view(start, length);
+            auto text = remaining.unicode_substring_view(0, end - next_column);
+            remaining = remaining.substring_view(text.byte_length());
+            next_column = end;
 
             if (span.has_value()) {
                 bool append_anchor_close = false;
 
-                if (span->data == to_underlying(Web::HTML::AugmentedTokenKind::AttributeName)) {
-                    linkify_attribute = text.as_string() == href || text.as_string() == src;
+                if (span->data == to_underlying(Web::HTML::AugmentedTokenKind::OpenTag)) {
+                    current_tag_url_attribute = url_attribute_for_tag(text.as_string());
+                    linkify_attribute = false;
+                } else if (span->data == to_underlying(Web::HTML::AugmentedTokenKind::CloseTag)) {
+                    current_tag_url_attribute = URLAttribute::None;
+                    linkify_attribute = false;
+                } else if (span->data == to_underlying(Web::HTML::AugmentedTokenKind::AttributeName)) {
+                    linkify_attribute = is_url_attribute(text.as_string());
                 } else if (span->data == to_underlying(Web::HTML::AugmentedTokenKind::AttributeValue)) {
                     if (auto href = resolve_url_for_attribute(text); href.has_value()) {
-                        builder.appendff("<a href=\"{}\">", *href);
+                        builder.appendff("<a href=\"{}\">", escape_html_entities(href->serialize()));
                         append_anchor_close = true;
                     }
                 }
@@ -346,12 +389,8 @@ String SourceHighlighterClient::to_html_string(Optional<URL::URL> const& url, UR
                 span_consumed = true;
             }
 
-            if (span_start != next_column) {
-                // Draw unspanned text between spans
-                draw_text_helper(next_column, span_start, {});
-            }
-            draw_text_helper(span_start, span_end, span);
-            next_column = span_end;
+            draw_until(span_start, {});
+            draw_until(span_end, span);
             if (!span_consumed) {
                 // Continue with same span on next line
                 break;
@@ -359,10 +398,7 @@ String SourceHighlighterClient::to_html_string(Optional<URL::URL> const& url, UR
                 ++span_index;
             }
         }
-        // Draw unspanned text after last span
-        if (next_column < line.length()) {
-            draw_text_helper(next_column, line.length(), {});
-        }
+        append_escaped(remaining);
 
         builder.append("</div>"sv);
     }

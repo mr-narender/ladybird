@@ -8,21 +8,21 @@ use smallvec::SmallVec;
 
 #[derive(Clone, Copy)]
 pub(super) enum Input<'a> {
-    Ascii(&'a [u8]),
+    Latin1(&'a [u8]),
     Utf16(&'a [u16]),
 }
 
 impl Input<'_> {
     fn len(self) -> usize {
         match self {
-            Self::Ascii(input) => input.len(),
+            Self::Latin1(input) => input.len(),
             Self::Utf16(input) => input.len(),
         }
     }
 
     fn code_unit_at(self, index: usize) -> u16 {
         match self {
-            Self::Ascii(input) => u16::from(input[index]),
+            Self::Latin1(input) => u16::from(input[index]),
             Self::Utf16(input) => input[index],
         }
     }
@@ -99,7 +99,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    // https://www.w3.org/TR/SVG11/types.html#DataTypeNumber
     pub(super) fn parse_number(&mut self) -> Result<f32, ()> {
         let sign = match self.current_ascii() {
             Some(b'-') => {
@@ -113,6 +112,23 @@ impl<'a> Parser<'a> {
             _ => 1.0,
         };
         Ok(sign * self.parse_nonnegative_number()?)
+    }
+
+    // https://svgwg.org/svg2-draft/types.html#syntax
+    // A <number> as CSS defines it, which unlike a number in path data does not allow a dot that is not followed by a digit.
+    pub(super) fn parse_css_number(&mut self) -> Result<f32, ()> {
+        let start = self.position;
+        let number = self.parse_number()?;
+        let dot = u16::from(b'.');
+        let is_digit = |unit: u16| (u16::from(b'0')..=u16::from(b'9')).contains(&unit);
+        for index in start..self.position {
+            if self.input.code_unit_at(index) == dot
+                && (index + 1 == self.position || !is_digit(self.input.code_unit_at(index + 1)))
+            {
+                return Err(());
+            }
+        }
+        Ok(number)
     }
 
     // https://www.w3.org/TR/SVG11/paths.html#PathDataBNF
@@ -182,28 +198,6 @@ impl<'a> Parser<'a> {
             .map_err(|_| ())?
             .parse::<i32>()
             .map_err(|_| ())
-    }
-
-    pub(super) fn matches_coordinate(&self) -> bool {
-        let Some(mut unit) = self.current_ascii() else {
-            return false;
-        };
-        let mut offset = 0;
-        if matches!(unit, b'+' | b'-') {
-            offset += 1;
-            let Some(next) = self.ascii_at(offset) else {
-                return false;
-            };
-            unit = next;
-        }
-        if unit == b'.' {
-            offset += 1;
-            let Some(next) = self.ascii_at(offset) else {
-                return false;
-            };
-            unit = next;
-        }
-        unit.is_ascii_digit()
     }
 
     pub(super) fn matches_comma_whitespace(&self) -> bool {

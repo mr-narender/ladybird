@@ -4,16 +4,16 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::css::declaration_block::{DeclarationBlock, DeclarationBlockData};
-use std::sync::Arc;
+use crate::css::declaration_block::{DeclarationBlock, SharedDeclarationBlock};
+use crate::css::static_data::{StaticArc, StaticSlice};
 
 pub struct KeyframeData {
-    pub(crate) keys: Box<[f64]>,
-    pub(crate) declarations: Arc<DeclarationBlockData>,
+    pub keys: StaticSlice<f64>,
+    pub declarations: SharedDeclarationBlock,
 }
 
 pub struct FfiKeyframe {
-    data: Arc<KeyframeData>,
+    data: StaticArc<KeyframeData>,
     declarations: DeclarationBlock,
 }
 
@@ -26,33 +26,14 @@ impl FfiKeyframe {
         &self.data.keys
     }
 
-    pub(crate) fn declarations(&self) -> Arc<DeclarationBlockData> {
+    pub(crate) fn declarations(&self) -> SharedDeclarationBlock {
         self.declarations.data()
     }
 
-    pub(crate) fn new(data: Arc<KeyframeData>) -> Self {
+    pub(crate) fn new(data: StaticArc<KeyframeData>) -> Self {
         Self {
             declarations: DeclarationBlock::new(data.declarations.clone()),
             data,
         }
     }
-}
-
-#[repr(C)]
-pub struct FfiKeyframeKeys {
-    pub values: *const f64,
-    pub count: usize,
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_keyframe_keys(frame: &FfiKeyframe) -> FfiKeyframeKeys {
-    FfiKeyframeKeys {
-        values: frame.keys().as_ptr(),
-        count: frame.keys().len(),
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_keyframe_declarations(frame: &FfiKeyframe) -> *mut DeclarationBlock {
-    Box::into_raw(Box::new(frame.declaration_block().clone()))
 }

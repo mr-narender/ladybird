@@ -116,6 +116,22 @@ pub(super) fn percent_encode_input_into(
     }
 }
 
+/// The UTF-8 percent-encoding of `input` with the component percent-encode set, where `input` is UTF-16 code units, of
+/// which an unpaired surrogate encodes as U+FFFD.
+/// https://url.spec.whatwg.org/#string-utf-8-percent-encode
+pub fn utf8_percent_encode_utf16_with_component_set(input: &[u16]) -> String {
+    let mut output = String::with_capacity(input.len());
+    for code_point in char::decode_utf16(input.iter().copied()) {
+        let code_point = code_point.unwrap_or(char::REPLACEMENT_CHARACTER);
+        if code_point_is_in_percent_encode_set(code_point, PercentEncodeSet::Component) {
+            append_percent_encoded(&mut output, code_point);
+        } else {
+            output.push(code_point);
+        }
+    }
+    output
+}
+
 pub(super) fn percent_decode_input(input: super::UrlInput<'_>) -> Vec<u8> {
     let mut output = Vec::with_capacity(input.len());
     let mut characters = input.chars();
@@ -133,6 +149,45 @@ pub(super) fn percent_decode_input(input: super::UrlInput<'_>) -> Vec<u8> {
         }
         output.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
     }
+    output
+}
+
+// https://url.spec.whatwg.org/#percent-decode
+pub fn percent_decode_bytes(input: &[u8]) -> Vec<u8> {
+    // 1. Let output be an empty byte sequence.
+    let mut output = Vec::with_capacity(input.len());
+
+    // 2. For each byte byte in input:
+    let mut index = 0;
+    while index < input.len() {
+        let byte = input[index];
+        let hex_digits = input.get(index + 1..index + 3);
+
+        // 1. If byte is not 0x25 (%), then append byte to output.
+        // 2. Otherwise, if byte is 0x25 (%) and the next two bytes after byte in input are not in the ranges 0x30 (0)
+        //    to 0x39 (9), 0x41 (A) to 0x46 (F), and 0x61 (a) to 0x66 (f), all inclusive, append byte to output.
+        let Some(&[high, low]) = hex_digits.filter(|_| byte == b'%') else {
+            output.push(byte);
+            index += 1;
+            continue;
+        };
+        if !high.is_ascii_hexdigit() || !low.is_ascii_hexdigit() {
+            output.push(byte);
+            index += 1;
+            continue;
+        }
+
+        // 3. Otherwise:
+        //     1. Let bytePoint be the two bytes after byte in input, decoded, and then interpreted as a hexadecimal
+        //        number.
+        //     2. Append a byte whose value is bytePoint to output.
+        //     3. Skip the next two bytes in input.
+        let hex_value = |digit: u8| (digit as char).to_digit(16).expect("the digit is a hex digit") as u8;
+        output.push((hex_value(high) << 4) | hex_value(low));
+        index += 3;
+    }
+
+    // 3. Return output.
     output
 }
 
@@ -199,6 +254,11 @@ pub(super) fn percent_encode_after_encoding_into(
     };
     let did_succeed = match input {
         super::UrlInput::Utf8(input) => textcodec_encode_into(encoding, input, on_item),
+        super::UrlInput::Latin1(input) => crate::textcodec::encode_utf16_into(
+            encoding,
+            &input.iter().map(|&byte| u16::from(byte)).collect::<Vec<_>>(),
+            on_item,
+        ),
         super::UrlInput::Utf16(input) => crate::textcodec::encode_utf16_into(encoding, input, on_item),
     };
     assert!(did_succeed, "encoding_rs should encode into any output encoding");

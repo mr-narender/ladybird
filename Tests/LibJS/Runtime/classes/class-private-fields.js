@@ -108,6 +108,22 @@ test("private identifier not followed by 'in' throws", () => {
     expect(`class A { #field = 2; method() { return #field in 1; }}`).toEval();
 });
 
+test("a private brand check takes its operand from a conditional expression", () => {
+    class C {
+        #field;
+
+        static check(value, replace) {
+            return [value, #field in (replace ? (value = {}) : value)];
+        }
+    }
+    const instance = new C();
+    for (const replace of [false, true]) {
+        const [original, result] = C.check(instance, replace);
+        expect(original).toBe(instance);
+        expect(result).toBe(!replace);
+    }
+});
+
 test("private identifier followed by 'in' with invalid grammar throws", () => {
     expect(`
 class C {
@@ -148,6 +164,14 @@ class C {
   }
 }
     `).not.toEval();
+});
+
+test("private identifier as the right operand of a binary operator throws", () => {
+    for (const operator of ["**", "*", "+", "<<", "<", "in"]) {
+        expect(`class C { #field; f(o) { return 2 ${operator} #field in o; } }`).not.toEval();
+    }
+    expect(`class C { #field; f(o) { return 2 ** 3 ** #field in o; } }`).not.toEval();
+    expect(`class C { #field; f(o) { return 2 ** (#field in o); } }`).toEval();
 });
 
 test("private identifier followed by 'in' with parenthesized yield is valid", () => {
@@ -273,6 +297,102 @@ test("unknown private name gives SyntaxError", () => {
     expect(`if (#n) 1;`).not.toEval();
     expect(`1?.#n`).not.toEval();
     expect(`1?.n.#n`).not.toEval();
+});
+
+describe("private names refer to the outer class after an inner class definition ends abruptly", () => {
+    const thrower = () => {
+        throw new Error();
+    };
+
+    test("exception from a computed key", () => {
+        class Outer {
+            #x = 1;
+            static read(object) {
+                try {
+                    class Inner {
+                        #x = 2;
+                        [thrower()] = 1;
+                    }
+                } catch {}
+                return object.#x;
+            }
+        }
+        expect(Outer.read(new Outer())).toBe(1);
+    });
+
+    test("exception from a static initialization block", () => {
+        class Outer {
+            #x = 1;
+            static read(object) {
+                try {
+                    class Inner {
+                        #x = 2;
+                        static {
+                            thrower();
+                        }
+                    }
+                } catch {}
+                return object.#x;
+            }
+        }
+        expect(Outer.read(new Outer())).toBe(1);
+    });
+
+    test("exception from the heritage", () => {
+        class Outer {
+            #x = 1;
+            static read(object) {
+                try {
+                    class Inner extends thrower() {
+                        #x = 2;
+                    }
+                } catch {}
+                return object.#x;
+            }
+        }
+        expect(Outer.read(new Outer())).toBe(1);
+    });
+
+    test("exception from a computed key of a class in a computed key", () => {
+        class Outer {
+            #x = 1;
+            static read(object) {
+                try {
+                    class Middle {
+                        #x = 2;
+                        [(class {
+                            #x = 3;
+                            [thrower()] = 1;
+                        },
+                        "key")] = 1;
+                    }
+                } catch {}
+                return object.#x;
+            }
+        }
+        expect(Outer.read(new Outer())).toBe(1);
+    });
+
+    test("generator return from a computed key", () => {
+        const seen = [];
+        class Outer {
+            #x = 1;
+            static *read(object) {
+                try {
+                    class Inner {
+                        #x = 2;
+                        [yield] = 1;
+                    }
+                } finally {
+                    seen.push(object.#x);
+                }
+            }
+        }
+        const generator = Outer.read(new Outer());
+        generator.next();
+        expect(generator.return("r")).toEqual({ value: "r", done: true });
+        expect(seen).toEqual([1]);
+    });
 });
 
 // OSS-FUZZ Issue 53363: top level unknown private names seg faults

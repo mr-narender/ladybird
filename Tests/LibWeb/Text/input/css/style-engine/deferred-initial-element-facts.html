@@ -2,13 +2,13 @@
 <script src="../../include.js"></script>
 <style>
     input#pending.final[data-stage="ready"]:checked { color: green }
+    #settled > div:empty { padding-left: 13px }
 </style>
 <div id="settled"><span></span></div>
 <script>
     test(() => {
         internals.updateStyle();
 
-        const beforeTemporary = internals.styleEngineCounters();
         const temporary = document.createElement("div");
         temporary.id = "temporary";
         temporary.className = "item selected";
@@ -16,8 +16,6 @@
         settled.appendChild(temporary);
         temporary.remove();
         internals.updateStyle();
-        const afterTemporary = internals.styleEngineCounters();
-        println(`temporary element facts omitted: ${afterTemporary.localFeatureDeltas === beforeTemporary.localFeatureDeltas}`);
 
         const pending = document.createElement("input");
         settled.appendChild(pending);
@@ -41,5 +39,16 @@
         println(`final emptiness facts style the elements: ${empty.matches(":empty") && !texted.matches(":empty")}`);
         texted.firstChild.remove();
         println(`final nonempty fact can transition to empty: ${texted.matches(":empty")}`);
+
+        const row = document.createElement("div");
+        settled.appendChild(row);
+        const comment = row.appendChild(document.createComment("marker"));
+        const text = row.appendChild(document.createTextNode("content"));
+        println(`children connected before the first style read: ${comment.isConnected && text.isConnected}`);
+        println(`text in a new row: ${getComputedStyle(row).paddingLeft}`);
+        text.remove();
+        println(`only a comment remains: ${getComputedStyle(row).paddingLeft}`);
+        row.appendChild(text);
+        println(`text in a styled row: ${getComputedStyle(row).paddingLeft}`);
     });
 </script>

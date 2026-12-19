@@ -20,6 +20,8 @@
 #include <LibThreading/Thread.h>
 #include <LibWebView/Autocomplete.h>
 #include <LibWebView/Export.h>
+#include <LibWebView/ExtensionPlaces.h>
+#include <LibWebView/HistoryStore.h>
 
 namespace WebView {
 
@@ -41,10 +43,14 @@ public:
     ClientID register_client(OnQueryComplete);
     void unregister_client(ClientID);
 
-    void query(ClientID, AutocompleteQueryID, String, size_t max_suggestions);
+    void query(ClientID, AutocompleteQueryID, String, size_t max_suggestions, Vector<AutocompleteSuggestion> additional_suggestions = {});
     void cancel(ClientID);
-    void update_bookmarks(Vector<AutocompleteBookmark>);
     void record_engagement(OmniboxEngagement);
+
+    // Finds the pages of the history that extensions search for, see ExtensionPlaces.h, and calls on_complete with them
+    // on the main thread, or with no value when this service has no connection to the history database.
+    using OnHistorySearchComplete = Function<void(Optional<Vector<HistoryEntry>>)>;
+    void search_history(ExtensionHistorySearch, OnHistorySearchComplete on_complete);
 
 private:
     struct Client final : public RefCounted<Client> {
@@ -62,6 +68,7 @@ private:
         AutocompleteQueryID query_id { 0 };
         String input;
         size_t max_suggestions { 0 };
+        Vector<AutocompleteSuggestion> additional_suggestions;
     };
 
     intptr_t worker_main(Optional<ByteString> history_database_directory);
@@ -76,8 +83,15 @@ private:
     ConditionVariable m_worker_condition { m_worker_mutex };
     HashMap<ClientID, Query> m_active_queries;
     Vector<Query> m_pending_queries;
-    Optional<Vector<AutocompleteBookmark>> m_pending_bookmarks;
     Vector<OmniboxEngagement> m_pending_engagements;
+    struct HistorySearch {
+        ExtensionHistorySearch search;
+        OnHistorySearchComplete on_complete;
+        bool was_interrupted { false };
+    };
+    Vector<HistorySearch> m_pending_history_searches;
+    bool m_running_interruptible_history_search { false };
+    bool m_history_search_was_interrupted { false };
     Optional<ClientID> m_running_query_client_id;
     Database::Database* m_interruptible_database { nullptr };
     bool m_stopping { false };

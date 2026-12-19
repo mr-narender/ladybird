@@ -175,6 +175,39 @@ TEST_CASE(ascii_ignore_case_literal_alternation_respects_source_order)
     EXPECT_EQ(regex.capture_slot(1), 3);
 }
 
+TEST_CASE(ignore_case_alternative_prefixes_preserve_order_and_overlapping_starts)
+{
+    auto regex = compile_regex("a[ab]aa(x)|aa[ab]a(xy)|[bc]aab(z)|zxcv"sv, { .ignore_case = true });
+
+    auto subject = u"aaaAAXY aabaxy caabZ ZXCV"sv;
+    EXPECT_EQ(regex.exec(subject, 0), regex::MatchResult::Match);
+    expect_capture_eq(regex, subject, 0, "aaAAX"sv);
+    expect_capture_eq(regex, subject, 1, "X"sv);
+    expect_capture_unmatched(regex, 2);
+
+    EXPECT_EQ(regex.find_all("aaaAAXY aabaxy caabZ ZXCV"sv, 0), 4);
+    EXPECT_EQ(regex.find_all_match(0).start, 1);
+    EXPECT_EQ(regex.find_all_match(0).end, 6);
+    EXPECT_EQ(regex.find_all_match(1).start, 8);
+    EXPECT_EQ(regex.find_all_match(2).start, 15);
+    EXPECT_EQ(regex.find_all_match(3).start, 21);
+    EXPECT_EQ(regex.find_all(subject, 21), 1);
+    EXPECT_EQ(regex.find_all(subject, 22), 0);
+
+    // U+0141 has the low seven bits of an A.
+    EXPECT_EQ(regex.test(u"\u0141AAAX"sv, 0), regex::MatchResult::NoMatch);
+}
+
+TEST_CASE(ignore_case_alternative_prefixes_allow_other_kinds_of_alternatives)
+{
+    EXPECT(matches("a[bc]de|f?ghi"sv, "GHI"sv, { .ignore_case = true }));
+    EXPECT(matches("a[bc]de|[^a]xyz"sv, "BXYZ"sv, { .ignore_case = true }));
+    EXPECT(matches("a[bc]de|kxyz"sv, "KXYZ"sv, { .ignore_case = true, .unicode = true }));
+    auto sticky = compile_regex("a[bc]de|fghi"sv, { .ignore_case = true, .sticky = true });
+    EXPECT_EQ(sticky.test(" Fghi"sv, 0), regex::MatchResult::NoMatch);
+    EXPECT_EQ(sticky.test(" Fghi"sv, 1), regex::MatchResult::Match);
+}
+
 TEST_CASE(unicode_ignore_case_literal_alternation_preserves_behavior)
 {
     auto regex = MUST(compile_regex_result("s|k"sv, { .ignore_case = true, .unicode = true }));
@@ -239,6 +272,40 @@ TEST_CASE(find_all_returns_non_overlapping_matches)
     EXPECT_EQ(regex.find_all_match(0).end, 3);
     EXPECT_EQ(regex.find_all_match(1).start, 4);
     EXPECT_EQ(regex.find_all_match(1).end, 7);
+}
+
+TEST_CASE(find_all_returns_more_matches_than_its_initial_buffer_holds)
+{
+    auto regex = compile_regex("a"sv);
+    auto subject = Utf16String::repeated('a', 1000);
+
+    EXPECT_EQ(regex.find_all(subject.utf16_view(), 0), 1000);
+    EXPECT_EQ(regex.find_all_match(0).start, 0);
+    EXPECT_EQ(regex.find_all_match(0).end, 1);
+    EXPECT_EQ(regex.find_all_match(999).start, 999);
+    EXPECT_EQ(regex.find_all_match(999).end, 1000);
+}
+
+TEST_CASE(unicode_find_all_skips_surrogate_interiors_after_empty_matches)
+{
+    for (auto flags : { regex::ECMAScriptCompileFlags { .unicode = true }, regex::ECMAScriptCompileFlags { .unicode_sets = true } }) {
+        auto empty = compile_regex("(?<a>)\\k<a>"sv, flags);
+        EXPECT_EQ(empty.find_all(u"😀😀"sv, 0), 3);
+        for (size_t i = 0; i < 3; ++i) {
+            EXPECT_EQ(empty.find_all_match(i).start, static_cast<i32>(i * 2));
+            EXPECT_EQ(empty.find_all_match(i).end, static_cast<i32>(i * 2));
+        }
+
+        auto lookbehind = compile_regex("(?<!.)"sv, flags);
+        EXPECT_EQ(lookbehind.find_all(u"😀😀"sv, 0), 1);
+        EXPECT_EQ(lookbehind.find_all_match(0).start, 0);
+        EXPECT_EQ(lookbehind.find_all_match(0).end, 0);
+
+        auto lookahead = compile_regex("(?!\\W)"sv, flags);
+        EXPECT_EQ(lookahead.find_all(u"😀😀"sv, 0), 1);
+        EXPECT_EQ(lookahead.find_all_match(0).start, 4);
+        EXPECT_EQ(lookahead.find_all_match(0).end, 4);
+    }
 }
 
 TEST_CASE(unicode_property_matching_works)

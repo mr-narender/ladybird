@@ -12,36 +12,27 @@
 #include <AK/Types.h>
 #include <LibGC/Ptr.h>
 #include <LibWeb/DOM/AbstractRange.h>
+#include <LibWeb/DOM/NodeIdentity.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/Painting/BoxViews.h>
-#include <LibWeb/Painting/ChromeWidget.h>
 #include <LibWeb/TextAffinity.h>
 #include <LibWebCommon/PixelUnits.h>
 
 namespace Web::Painting {
 
 struct HitTestResult {
-    GC::Ptr<DOM::Node> node;
+    DOM::NodeIdentity node;
     Compositing::RustFFI::NodeSlotId hit_node;
     NonnullRefPtr<Layout::NodeArena> arena;
-    RefPtr<ChromeWidget> chrome_widget {};
+    // The box whose resizer was hit.
+    Optional<Compositing::RustFFI::NodeSlotId> resize_handle {};
+    // A scrollbar takes the pointer in the compositor, and the scroller is hit here.
+    bool is_scrollbar { false };
     size_t index_in_node { 0 };
     bool is_text_fragment { false };
 
-    DOM::Node* dom_node() { return node.ptr(); }
-    DOM::Node const* dom_node() const { return node.ptr(); }
-    Layout::Node* layout_node() const { return layout_node_for_committed_slot(*arena, hit_node); }
-};
-
-struct CaretPosition {
-    Compositing::RustFFI::NodeSlotId paintable;
-    NonnullRefPtr<Layout::NodeArena> arena;
-    DOM::BoundaryPoint boundary;
-    TextAffinity affinity { TextAffinity::Downstream };
-    Optional<DOM::BoundaryPoint> secondary_boundary {};
-    Optional<CSSPixelRect> debug_rect {};
-
-    Layout::Node* layout_node() const { return layout_node_for_committed_slot(*arena, paintable); }
+    DOM::Node* dom_node() const;
+    Layout::Node* layout_node(Layout::BegunRead const& read) const { return layout_node_for_committed_slot(read, *arena, hit_node); }
 };
 
 }

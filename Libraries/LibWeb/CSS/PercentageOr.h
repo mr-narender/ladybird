@@ -9,15 +9,11 @@
 #include <AK/String.h>
 #include <AK/StringBuilder.h>
 #include <AK/Variant.h>
-#include <LibWeb/CSS/Angle.h>
-#include <LibWeb/CSS/Frequency.h>
 #include <LibWeb/CSS/Length.h>
-#include <LibWeb/CSS/Number.h>
 #include <LibWeb/CSS/Percentage.h>
 #include <LibWeb/CSS/StyleValues/CalculatedStyleValue.h>
 #include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
-#include <LibWeb/CSS/Time.h>
 
 namespace Web::CSS {
 
@@ -39,15 +35,6 @@ public:
     LengthPercentage(NonnullRefPtr<CalculatedStyleValue const> calculated)
         : m_value(StyleValueFFI::rust_style_value_retain(calculated->rust_style_value_data()))
     {
-    }
-
-    bool contains_percentage() const
-    {
-        if (is_percentage())
-            return true;
-        if (is_calculated())
-            return calculated()->contains_percentage();
-        return false;
     }
 
     Percentage percentage() const
@@ -125,16 +112,6 @@ public:
         return false;
     }
 
-    template<typename Handle>
-    static LengthPercentage const& view(Handle const& value)
-    {
-        static_assert(sizeof(LengthPercentage) == sizeof(value));
-        static_assert(requires { value.pointer; });
-        return reinterpret_cast<LengthPercentage const&>(value);
-    }
-
-    StyleValueFFI::StyleValueData const* leak_data() { return m_value.leak_data(); }
-
 private:
     explicit LengthPercentage(StyleValueFFI::StyleValueData const* data)
         : m_value(data)
@@ -149,78 +126,6 @@ private:
     RustStyleValueHandle m_value;
 };
 
-class LengthPercentageOrAuto {
-public:
-    LengthPercentageOrAuto(LengthPercentage length_percentage)
-        : m_length_percentage(move(length_percentage))
-    {
-    }
-
-    LengthPercentageOrAuto(Length length)
-        : m_length_percentage(move(length))
-    {
-    }
-
-    LengthPercentageOrAuto(Percentage percentage)
-        : m_length_percentage(move(percentage))
-    {
-    }
-
-    static LengthPercentageOrAuto make_auto()
-    {
-        return LengthPercentageOrAuto();
-    }
-
-    static LengthPercentageOrAuto from_style_value(NonnullRefPtr<StyleValue const> const& style_value)
-    {
-        if (style_value->has_auto())
-            return LengthPercentageOrAuto::make_auto();
-
-        return LengthPercentage::from_style_value(style_value);
-    }
-
-    bool is_auto() const { return !m_length_percentage.has_value(); }
-    bool is_length() const { return m_length_percentage.has_value() && m_length_percentage->is_length(); }
-    bool is_percentage() const { return m_length_percentage.has_value() && m_length_percentage->is_percentage(); }
-    bool is_calculated() const { return m_length_percentage.has_value() && m_length_percentage->is_calculated(); }
-
-    bool contains_percentage() const { return m_length_percentage.has_value() && m_length_percentage->contains_percentage(); }
-
-    LengthPercentage const& length_percentage() const { return m_length_percentage.value(); }
-    Length length() const { return m_length_percentage->length(); }
-    Percentage percentage() const { return m_length_percentage->percentage(); }
-    ValueComparingNonnullRefPtr<CalculatedStyleValue const> calculated() const { return m_length_percentage->calculated(); }
-
-    CSSPixels to_px_or_zero(CSSPixels reference_value) const
-    {
-        if (is_auto())
-            return 0;
-        return length_percentage().to_px(reference_value);
-    }
-
-    void serialize(StringBuilder& builder, SerializationMode mode) const
-    {
-        if (is_auto())
-            builder.append("auto"sv);
-        else
-            m_length_percentage->serialize(builder, mode);
-    }
-
-    String to_string(SerializationMode mode) const
-    {
-        StringBuilder builder;
-        serialize(builder, mode);
-        return builder.to_string_without_validation();
-    }
-
-    bool operator==(LengthPercentageOrAuto const&) const = default;
-
-private:
-    LengthPercentageOrAuto() = default;
-
-    Optional<LengthPercentage> m_length_percentage;
-};
-
 }
 
 template<>
@@ -228,13 +133,5 @@ struct AK::Formatter<Web::CSS::LengthPercentage> : Formatter<StringView> {
     ErrorOr<void> format(FormatBuilder& builder, Web::CSS::LengthPercentage const& length_percentage)
     {
         return Formatter<StringView>::format(builder, length_percentage.to_string(Web::CSS::SerializationMode::Normal));
-    }
-};
-
-template<>
-struct AK::Formatter<Web::CSS::LengthPercentageOrAuto> : Formatter<StringView> {
-    ErrorOr<void> format(FormatBuilder& builder, Web::CSS::LengthPercentageOrAuto const& length_percentage_or_auto)
-    {
-        return Formatter<StringView>::format(builder, length_percentage_or_auto.to_string(Web::CSS::SerializationMode::Normal));
     }
 };

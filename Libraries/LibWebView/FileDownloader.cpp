@@ -9,11 +9,12 @@
 #include <AK/NumericLimits.h>
 #include <AK/QuickSort.h>
 #include <AK/Random.h>
+#include <AK/RefCounted.h>
+#include <AK/ScopeGuard.h>
 #include <LibCore/DirIterator.h>
 #include <LibCore/ElapsedTimer.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/File.h>
-#include <LibCore/StandardPaths.h>
 #include <LibCore/Timer.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibHTTP/HeaderList.h>
@@ -27,6 +28,14 @@
 #include <LibWebView/DownloadSegmentation.h>
 #include <LibWebView/DownloadStore.h>
 #include <LibWebView/FileDownloader.h>
+#include <LibWebView/RequestServerManager.h>
+
+#if defined(AK_OS_MACOS)
+#    include <LibWebView/QuarantineMacOS.h>
+#    include <sys/xattr.h>
+#elif defined(AK_OS_WINDOWS)
+#    include <LibWebView/ZoneIdentifierWindows.h>
+#endif
 
 namespace WebView {
 
@@ -44,7 +53,7 @@ struct FileDownloader::Segment {
     bool response_validated { false };
     u8 retry_count { 0 };
 
-    MonotonicTime last_activity { MonotonicTime::now() };
+    MonotonicTime last_activity;
     u8 stall_restart_count { 0 };
 
     bool is_complete() const { return next_offset > end_offset; }
@@ -60,6 +69,33 @@ struct FileDownloader::Segment {
 
         return end_offset - next_offset + 1;
     }
+};
+
+// NB: An adopted response follows the download across intentional request stops and restarts.
+class AdoptedResponseObserver : public RefCounted<AdoptedResponseObserver> {
+    AK_ALLOC_WITH_KMALLOC;
+
+public:
+    explicit AdoptedResponseObserver(FileDownloader::ResponseFinished on_finish)
+        : m_on_finish(move(on_finish))
+    {
+    }
+
+    void set_timing_info(Requests::RequestTimingInfo const& timing) { m_timing_info = timing; }
+    Requests::RequestTimingInfo const* timing_info() const { return m_timing_info.has_value() ? &*m_timing_info : nullptr; }
+
+    void finish(u64 decoded_size, Requests::RequestTimingInfo const* timing,
+        Optional<StringView> error)
+    {
+        NonnullRefPtr protect { *this };
+        auto on_finish = move(m_on_finish);
+        if (on_finish)
+            on_finish(decoded_size, timing, error);
+    }
+
+private:
+    FileDownloader::ResponseFinished m_on_finish;
+    Optional<Requests::RequestTimingInfo> m_timing_info;
 };
 
 struct FileDownloader::ActiveDownload {
@@ -78,7 +114,7 @@ struct FileDownloader::ActiveDownload {
     }
 
     Vector<Segment> segments;
-    Function<void()> on_cancel;
+    RefPtr<AdoptedResponseObserver> response_observer;
     OwnPtr<Core::File> file;
     RefPtr<Core::Timer> stall_timer;
 
@@ -96,9 +132,14 @@ struct FileDownloader::ActiveDownload {
     u32 redirect_count { 0 };
     bool can_issue_own_requests { false };
     bool can_restart_from_zero { false };
+    // The context of the request that started the download, so later requests send the same cookies.
+    HTTP::Cookie::SameSiteContext same_site_context { HTTP::Cookie::SameSiteContext::same_site() };
+    RequestCredentials credentials { RequestCredentials::Include };
     DownloadRangeSupport range_support;
     bool segmentation_abandoned { false };
     bool restored_from_disk { false };
+    // Whether the user chose to replace a file at the destination.
+    bool may_replace_destination { false };
 
     u8 restart_count { 0 };
     u64 last_request_generation { 0 };
@@ -128,6 +169,27 @@ Optional<double> FileDownloader::Download::progress() const
 FileDownloader::FileDownloader() = default;
 FileDownloader::~FileDownloader() = default;
 
+// The operating system checks a downloaded file before it is first opened, as long as the file carries the mark that
+// browsers give their downloads.
+static void mark_as_downloaded([[maybe_unused]] Core::File& file, [[maybe_unused]] LexicalPath const& path, [[maybe_unused]] IsPrivate is_private)
+{
+#if defined(AK_OS_MACOS)
+    // The quarantine event of a web download stays in a system log after the file is gone, which a private download must
+    // not leave behind.
+    if (is_private == IsPrivate::No && mark_as_web_download(path.string()))
+        return;
+
+    // Without a quarantine event the system tells the user that we created the file, but it does check the file. These
+    // are the quarantine flags of a download, and the time of the download in hexadecimal seconds.
+    auto quarantine = ByteString::formatted("0083;{:08x};Ladybird;", UnixDateTime::now().seconds_since_epoch());
+    if (::fsetxattr(file.fd(), "com.apple.quarantine", quarantine.characters(), quarantine.length(), 0, 0) < 0)
+        dbgln("Unable to quarantine a download: {}", Error::from_errno(errno));
+#elif defined(AK_OS_WINDOWS)
+    if (auto result = mark_as_from_internet_zone(file); result.is_error())
+        dbgln("Unable to mark a download as coming from the internet zone: {}", result.error());
+#endif
+}
+
 static LexicalPath temporary_destination_for(LexicalPath const& destination, u64 download_id)
 {
     auto suffix = ByteString::formatted(".{}.{}.download", download_id, generate_random_uuid());
@@ -141,7 +203,7 @@ static constexpr u32 most_connections_we_are_willing_to_open = 16;
 static u32 maximum_allowed_download_connections()
 {
     return min(
-        Application::settings().config_variable_as_u32(ConfigVariableID::MaximumConnectionsPerDownload),
+        Application::settings().config_variable_as_integer<u32>(ConfigVariableID::MaximumConnectionsPerDownload),
         most_connections_we_are_willing_to_open);
 }
 
@@ -156,15 +218,17 @@ static String status_to_error_string(Optional<Requests::NetworkError> const& net
     return MUST(String::formatted("Received error response code {} while downloading file", *response_code));
 }
 
-u64 FileDownloader::download_file(IsPrivate is_private, URL::URL const& url, LexicalPath destination)
+u64 FileDownloader::download_file(IsPrivate is_private, URL::URL const& url, LexicalPath destination, MayReplaceDestination may_replace_destination)
 {
-    auto download_id = start_download(is_private, url, move(destination));
+    HTTP::Cookie::SameSiteContext same_site_context { .status = HTTP::Cookie::SameSiteStatus::SameSite, .is_safe_method = true };
+    auto download_id = start_download(is_private, url, move(destination), {}, may_replace_destination, RetryRequest { .same_site_context = same_site_context, .may_replace_destination = may_replace_destination });
     auto* active = active_download(download_id);
     if (!active)
         return download_id;
 
     active->can_issue_own_requests = true;
     active->can_restart_from_zero = true;
+    active->same_site_context = same_site_context;
     start_download_request(download_id, url);
 
     return download_id;
@@ -185,7 +249,13 @@ void FileDownloader::start_download_request(u64 download_id, URL::URL const& url
     auto request_headers = HTTP::HeaderList::create();
     request_headers->set({ "User-Agent"sv, Web::default_user_agent });
 
-    auto request = Application::request_server_client(download->is_private).start_request("GET"sv, url, *request_headers, {}, HTTP::CacheMode::Default, HTTP::Cookie::IncludeCredentials::Yes, Requests::RequestClient::TransferLease::No, 0u);
+    auto client = Application::request_server_client(download->is_private);
+    if (client.is_error()) {
+        fail_download(download_id, MUST(String::formatted("Unable to launch RequestServer: {}", client.error())));
+        return;
+    }
+    auto include_credentials = active->credentials == RequestCredentials::Omit ? HTTP::Cookie::IncludeCredentials::No : HTTP::Cookie::IncludeCredentials::Yes;
+    auto request = client.value()->start_request("GET"sv, url, active->same_site_context, *request_headers, {}, HTTP::CacheMode::Default, include_credentials, Requests::RequestClient::TransferLease::No, 0u);
     if (!request) {
         fail_download(download_id, "Unable to start request to download file"_string);
         return;
@@ -219,43 +289,62 @@ void FileDownloader::follow_download_redirect(u64 download_id, HTTP::HeaderList 
         return;
     }
 
+    if (active->credentials == RequestCredentials::SameOrigin && !redirect_url->origin().is_same_origin(active->effective_url.origin()))
+        active->credentials = RequestCredentials::Omit;
+
     stop_segment_request(*active, 0);
 
     start_download_request(download_id, redirect_url.release_value());
 }
 
-u64 FileDownloader::adopt_download(IsPrivate is_private, URL::URL const& url, LexicalPath destination, Optional<u64> total_size, int request_server_client_id, u64 request_server_request_id, ReadonlyBytes initial_data)
+u64 FileDownloader::adopt_download(IsPrivate is_private, URL::URL const& url, LexicalPath destination, Optional<u64> total_size, HTTP::Cookie::SameSiteContext same_site_context, int request_server_client_id, u64 request_server_request_id, int owner_client_id, MayIssueOwnRequests may_issue_own_requests, Optional<RequestCredentials> retry_credentials, ResponseFinished on_response_finished)
 {
-    auto download_id = start_download(is_private, url, move(destination), total_size);
+    ScopeGuard report_failure = [&] {
+        if (on_response_finished)
+            on_response_finished(0, nullptr,
+                "Unable to adopt the download response"sv);
+    };
+    auto retry_request = retry_credentials.map([&](auto credentials) {
+        return RetryRequest { .same_site_context = same_site_context, .credentials = credentials };
+    });
+    auto download_id = start_download(is_private, url, move(destination), total_size, MayReplaceDestination::No, move(retry_request));
     auto* active = active_download(download_id);
     if (!active)
         return download_id;
 
     active->effective_url = url;
-    active->can_issue_own_requests = true;
+    active->can_issue_own_requests = may_issue_own_requests == MayIssueOwnRequests::Yes;
+    active->same_site_context = same_site_context;
 
-    if (!initial_data.is_empty()) {
-        append_download_data(download_id, initial_data);
-        auto download = this->download(download_id);
-        if (!download.has_value() || download->status != DownloadStatus::InProgress)
-            return download_id;
-    }
-
-    auto request = Application::request_server_client(is_private).adopt_request(request_server_client_id, request_server_request_id);
+    // The response lives in the RequestServer of its owner.
+    RefPtr<Requests::Request> request;
+    if (auto request_server = RequestServerManager::the().instance_for_client(owner_client_id))
+        request = request_server->ui_client().adopt_request(request_server_client_id, request_server_request_id, Requests::RequestClient::TransferLease::No, owner_client_id);
     if (!request) {
         fail_download(download_id, "Unable to adopt request to download file"_string);
         return download_id;
     }
 
-    attach_request_to_download(download_id, 0, request.release_nonnull());
+    attach_request_to_download(download_id, 0, request.release_nonnull(),
+        move(on_response_finished));
     return download_id;
 }
 
-void FileDownloader::attach_request_to_download(u64 download_id, size_t segment_index, NonnullRefPtr<Requests::Request> request)
+void FileDownloader::attach_request_to_download(u64 download_id, size_t segment_index, NonnullRefPtr<Requests::Request> request,
+    ResponseFinished on_response_finished)
 {
     auto* active = active_download(download_id);
-    if (!active || segment_index >= active->segments.size())
+    if (!active || segment_index >= active->segments.size()) {
+        if (on_response_finished)
+            on_response_finished(
+                0, nullptr, "Download was stopped before adopting its response"sv);
         return;
+    }
+    RefPtr<AdoptedResponseObserver> observer;
+    if (on_response_finished) {
+        observer = adopt_ref(*new AdoptedResponseObserver(move(on_response_finished)));
+        active->response_observer = observer;
+    }
 
     auto& segment = active->segments[segment_index];
     auto request_generation = ++active->last_request_generation;
@@ -270,20 +359,28 @@ void FileDownloader::attach_request_to_download(u64 download_id, size_t segment_
     request->set_body_delivery_paused(true);
 
     request->set_unbuffered_request_callbacks(
-        [this, download_id, segment_index, request_generation](NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, Optional<Core::ImmutableBytes>, Optional<u64>, Requests::CameFromCache came_from_cache) {
-            handle_segment_headers(download_id, segment_index, request_generation, *response_headers, response_code, reason_phrase, came_from_cache);
+        [this, download_id, segment_index, request_generation](NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, Requests::CacheState cache_state) {
+            handle_segment_headers(download_id, segment_index, request_generation, *response_headers, response_code, reason_phrase, cache_state);
         },
         [this, download_id, segment_index, request_generation](Requests::ResponseData data) {
             append_segment_data(download_id, segment_index, data.bytes(), request_generation);
         },
         [](Core::ImmutableBytes) {
         },
-        [this, download_id, segment_index, request_generation](u64 delivered_size, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> network_error) {
+        [this, download_id, segment_index, request_generation, observer](u64 delivered_size, Requests::RequestTimingInfo const& timing_info, Optional<Requests::NetworkError> network_error) {
+            if (observer) {
+                auto* active = active_download(download_id);
+                // NB: Offsets from a replacement or split request do not share the original fetch's start time.
+                if (active && active->segments.size() == 1 && segment_index == 0
+                    && active->segments[0].request_generation == request_generation
+                    && !active->segments[0].request_is_ranged)
+                    observer->set_timing_info(timing_info);
+            }
             handle_segment_finished(download_id, segment_index, request_generation, delivered_size, network_error);
         });
 }
 
-void FileDownloader::handle_segment_headers(u64 download_id, size_t segment_index, u64 request_generation, HTTP::HeaderList const& response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, Requests::CameFromCache came_from_cache)
+void FileDownloader::handle_segment_headers(u64 download_id, size_t segment_index, u64 request_generation, HTTP::HeaderList const& response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, Requests::CacheState cache_state)
 {
     auto* download = mutable_download_or_null(download_id);
     if (!download || download->status != DownloadStatus::InProgress)
@@ -312,7 +409,7 @@ void FileDownloader::handle_segment_headers(u64 download_id, size_t segment_inde
             return;
         }
 
-        if (response_is_rate_limited(response_code)) {
+        if (active->can_issue_own_requests && response_is_rate_limited(response_code)) {
             handle_rate_limited_segment(download_id, segment_index, response_headers);
             return;
         }
@@ -344,14 +441,15 @@ void FileDownloader::handle_segment_headers(u64 download_id, size_t segment_inde
     if (auto extracted_length = response_headers.extract_length(); extracted_length.has<u64>())
         download->total_size = extracted_length.get<u64>();
 
-    if (!active->can_issue_own_requests) {
+    // The requests that follow the first one, such as those of a later session, always include credentials.
+    if (!active->can_issue_own_requests || active->credentials != RequestCredentials::Include) {
         segment.response_validated = true;
         segment.request->resume_body_delivery();
         notify_download_updated(*download);
         return;
     }
 
-    auto range_support = evaluate_range_support(response_headers, response_code, came_from_cache);
+    auto range_support = evaluate_range_support(response_headers, response_code, cache_state);
 
     // Splitting without validators is opt-in; resumption still needs an If-Range validator.
     auto may_use_range_support = range_support.validator.is_usable()
@@ -408,7 +506,7 @@ bool FileDownloader::validate_range_response(u64 download_id, size_t segment_ind
         return false;
     }
 
-    auto validator = evaluate_range_support(response_headers, response_code, Requests::CameFromCache::No).validator;
+    auto validator = evaluate_range_support(response_headers, response_code, Requests::CacheState::NotCached).validator;
     if (!active->range_support.validator.matches(validator)) {
         abandon_segmentation(download_id);
         return false;
@@ -540,7 +638,12 @@ void FileDownloader::start_segment_request(u64 download_id, size_t segment_index
 
     segment.request_is_ranged = true;
 
-    auto request = Application::request_server_client(download->is_private).start_request("GET"sv, active->effective_url, *request_headers, {}, HTTP::CacheMode::NoStore, HTTP::Cookie::IncludeCredentials::Yes, Requests::RequestClient::TransferLease::No, static_cast<u32>(segment_index));
+    auto client = Application::request_server_client(download->is_private);
+    if (client.is_error()) {
+        fail_download(download_id, MUST(String::formatted("Unable to launch RequestServer: {}", client.error())));
+        return;
+    }
+    auto request = client.value()->start_request("GET"sv, active->effective_url, active->same_site_context, *request_headers, {}, HTTP::CacheMode::NoStore, HTTP::Cookie::IncludeCredentials::Yes, Requests::RequestClient::TransferLease::No, static_cast<u32>(segment_index));
     if (!request) {
         fail_download(download_id, "Unable to start request to download file"_string);
         return;
@@ -616,7 +719,7 @@ void FileDownloader::start_stall_watchdog(u64 download_id)
         return;
 
     if (!active->stall_timer) {
-        active->stall_timer = Core::Timer::create_repeating(stall_check_interval_ms, [this, download_id] {
+        active->stall_timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(stall_check_interval_ms), [this, download_id] {
             check_for_stalled_segments(download_id);
         });
     }
@@ -686,7 +789,7 @@ void FileDownloader::restart_stalled_segment(u64 download_id, size_t segment_ind
         return;
     }
 
-    segment.retry_timer = Core::Timer::create_single_shot(delay_seconds * 1000, [this, download_id, segment_index] {
+    segment.retry_timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(delay_seconds), [this, download_id, segment_index] {
         auto* active = active_download(download_id);
         if (!active || active->stopped || segment_index >= active->segments.size())
             return;
@@ -724,7 +827,7 @@ bool FileDownloader::retry_segment_request(u64 download_id, size_t segment_index
         return true;
     }
 
-    segment.retry_timer = Core::Timer::create_single_shot(static_cast<int>(delay.to_milliseconds()), [this, download_id, segment_index, is_initial_request] {
+    segment.retry_timer = Core::Timer::create_single_shot(delay, [this, download_id, segment_index, is_initial_request] {
         auto* active = active_download(download_id);
         if (!active || active->stopped || segment_index >= active->segments.size())
             return;
@@ -852,7 +955,7 @@ void FileDownloader::restart_download_from_zero(u64 download_id, String reason_i
     start_download_request(download_id, active->effective_url);
 }
 
-u64 FileDownloader::start_download(IsPrivate is_private, URL::URL const& url, LexicalPath destination, Optional<u64> total_size)
+u64 FileDownloader::start_download(IsPrivate is_private, URL::URL const& url, LexicalPath destination, Optional<u64> total_size, MayReplaceDestination may_replace_destination, Optional<RetryRequest> retry_request)
 {
     auto download_id = m_next_download_id++;
 
@@ -866,20 +969,39 @@ u64 FileDownloader::start_download(IsPrivate is_private, URL::URL const& url, Le
         .bytes_per_second = {},
         .created_time = UnixDateTime::now(),
     });
+    if (retry_request.has_value() && url.scheme().is_one_of("http"sv, "https"sv))
+        m_retry_requests.set(download_id, retry_request.release_value());
+
     auto& download = m_downloads.last();
     notify_download_added(download);
 
+    (void)create_active_download(download, may_replace_destination);
+    return download_id;
+}
+
+FileDownloader::ActiveDownload* FileDownloader::create_active_download(Download const& download, MayReplaceDestination may_replace_destination)
+{
+    auto download_id = download.id;
     auto temporary_destination = temporary_destination_for(download.destination, download_id);
     auto file_or_error = Core::File::open(temporary_destination.string(), Core::File::OpenMode::ReadWrite | Core::File::OpenMode::MustBeNew);
     if (file_or_error.is_error()) {
         fail_download(download_id, MUST(String::formatted("Unable to save downloaded file: {}", file_or_error.error())));
-        return download_id;
+        return nullptr;
     }
     auto file = file_or_error.release_value();
+    mark_as_downloaded(*file, temporary_destination, download.is_private);
 
-    m_active_downloads.set(download_id, make<ActiveDownload>(move(file), temporary_destination));
+    auto active = make<ActiveDownload>(move(file), temporary_destination);
+    active->may_replace_destination = may_replace_destination == MayReplaceDestination::Yes;
+    m_active_downloads.set(download_id, move(active));
 
-    return download_id;
+    // NB: Reading a folder such as the user's downloads folder can make the system ask the user for permission. The
+    //     user has just saved a file to this folder, so this is when to look for what earlier downloads left in it,
+    //     rather than when the browser starts.
+    if (m_download_store)
+        remove_orphaned_temporary_files_once(temporary_destination.dirname());
+
+    return active_download(download_id);
 }
 
 bool FileDownloader::has_active_downloads() const
@@ -1018,16 +1140,10 @@ void FileDownloader::sample_download_rate(Download& download, ActiveDownload& ac
 void FileDownloader::refresh_download_progress(Download& download, ActiveDownload const& active)
 {
     u64 downloaded_size = 0;
-    u32 connection_count = 0;
-
-    for (auto const& segment : active.segments) {
+    for (auto const& segment : active.segments)
         downloaded_size += segment.downloaded_size();
-        if (segment.request)
-            ++connection_count;
-    }
 
     download.downloaded_size = downloaded_size;
-    download.connection_count = connection_count;
 }
 
 void FileDownloader::stop_segment_request(ActiveDownload& active, size_t segment_index)
@@ -1046,6 +1162,27 @@ void FileDownloader::stop_segment_request(ActiveDownload& active, size_t segment
     ++segment.request_generation;
 }
 
+// A file that appeared at the destination while the download ran is not the download's to replace, so the download
+// takes the first free numbered name beside it instead.
+static ErrorOr<void> move_to_destination(FileDownloader::Download& download, LexicalPath const& temporary_destination, bool may_replace_destination)
+{
+    if (may_replace_destination)
+        return FileSystem::move_file(download.destination.string(), temporary_destination.string());
+
+    auto destination = download.destination;
+    for (u64 index = 1;; ++index) {
+        auto result = FileSystem::rename_without_replacing(destination.string(), temporary_destination.string());
+        if (!result.is_error()) {
+            download.destination = move(destination);
+            return {};
+        }
+        if (!result.error().is_errno() || result.error().code() != EEXIST)
+            return result.release_error();
+        auto numbered_filename = Web::numbered_download_filename(download.destination.basename(), index);
+        destination = LexicalPath::join(download.destination.dirname(), numbered_filename.view());
+    }
+}
+
 void FileDownloader::finish_download(u64 id)
 {
     auto* download = mutable_download_or_null(id);
@@ -1060,7 +1197,7 @@ void FileDownloader::finish_download(u64 id)
 
     active->file = nullptr;
 
-    if (auto result = FileSystem::move_file(download->destination.string(), active->temporary_destination.string()); result.is_error()) {
+    if (auto result = move_to_destination(*download, active->temporary_destination, active->may_replace_destination); result.is_error()) {
         fail_download(id, MUST(String::formatted("Unable to save downloaded file: {}", result.error())));
         return;
     }
@@ -1127,6 +1264,8 @@ void FileDownloader::resume_download(u64 id)
         }
 
         active->file = file_or_error.release_value();
+        // NB: The file may come from a build that did not mark downloads, or have been created anew by opening it.
+        mark_as_downloaded(*active->file, active->temporary_destination, download->is_private);
         active->file_offset = {};
     }
 
@@ -1174,6 +1313,41 @@ void FileDownloader::resume_download(u64 id)
     notify_download_updated(*download);
 
     maybe_finish_download(id);
+}
+
+void FileDownloader::retry_download(u64 id)
+{
+    auto* download = mutable_download_or_null(id);
+    if (!download || !download->can_retry)
+        return;
+
+    // The attempt that ended is removed from the event loop.
+    if (active_download(id))
+        return;
+
+    auto const retry_request = m_retry_requests.get(id).release_value();
+
+    *download = Download {
+        .id = id,
+        .is_private = download->is_private,
+        .url = download->url,
+        .destination = download->destination,
+        .total_size = {},
+        .error = {},
+        .bytes_per_second = {},
+        .created_time = UnixDateTime::now(),
+    };
+    notify_download_updated(*download);
+
+    auto* active = create_active_download(*download, retry_request.may_replace_destination);
+    if (!active)
+        return;
+
+    active->can_issue_own_requests = true;
+    active->can_restart_from_zero = true;
+    active->same_site_context = retry_request.same_site_context;
+    active->credentials = retry_request.credentials;
+    start_download_request(id, download->url);
 }
 
 void FileDownloader::pause_active_downloads()
@@ -1243,14 +1417,16 @@ void FileDownloader::persist_download_snapshot(u64 id, PersistUrgency urgency)
         .id = static_cast<i64>(download->id),
         .url = active->effective_url.serialize(),
         .display_url = download->url.serialize(),
-        .destination = String::from_byte_string(download->destination.string()).release_value_but_fixme_should_propagate_errors(),
-        .temporary_destination = String::from_byte_string(active->temporary_destination.string()).release_value_but_fixme_should_propagate_errors(),
+        .destination = download->destination.string(),
+        .temporary_destination = active->temporary_destination.string(),
         .total_size = static_cast<i64>(*download->total_size),
         .etag = active->range_support.validator.etag,
         .last_modified = active->range_support.validator.last_modified,
         .segments = {},
         .created_time = active->created_time,
         .can_restart_from_zero = active->can_restart_from_zero,
+        .may_replace_destination = active->may_replace_destination,
+        .same_site_context = active->same_site_context,
     };
 
     record.segments.ensure_capacity(active->segments.size());
@@ -1276,10 +1452,8 @@ void FileDownloader::restore_persisted_downloads()
     HashTable<ByteString> directories;
     HashTable<ByteString> temporary_paths_in_use;
 
-    directories.set(Core::StandardPaths::downloads_directory());
-
     for (auto& record : m_download_store->resumable_downloads()) {
-        LexicalPath temporary_destination { record.temporary_destination.to_byte_string() };
+        LexicalPath temporary_destination { record.temporary_destination };
         directories.set(temporary_destination.dirname());
 
         if (restore_persisted_download(record)) {
@@ -1291,6 +1465,23 @@ void FileDownloader::restore_persisted_downloads()
         (void)FileSystem::remove(temporary_destination.string(), FileSystem::RecursionMode::Disallowed);
     }
 
+    // NB: These folders hold downloads that we just looked at. Other folders wait for their next download.
+    remove_orphaned_temporary_files(directories, temporary_paths_in_use);
+    for (auto const& directory : directories)
+        m_directories_cleared_of_orphaned_temporary_files.set(directory);
+}
+
+void FileDownloader::remove_orphaned_temporary_files_once(ByteString const& directory)
+{
+    if (m_directories_cleared_of_orphaned_temporary_files.set(directory) != HashSetResult::InsertedNewEntry)
+        return;
+
+    HashTable<ByteString> temporary_paths_in_use;
+    for (auto const& [id, active] : m_active_downloads)
+        temporary_paths_in_use.set(active->temporary_destination.string());
+
+    HashTable<ByteString> directories;
+    directories.set(directory);
     remove_orphaned_temporary_files(directories, temporary_paths_in_use);
 }
 
@@ -1325,17 +1516,17 @@ bool FileDownloader::restore_persisted_download(DownloadRecord& record)
     if (!url.has_value() || !effective_url.has_value())
         return false;
 
-    LexicalPath temporary_destination { record.temporary_destination.to_byte_string() };
+    LexicalPath temporary_destination { record.temporary_destination };
 
     auto size = FileSystem::size_from_stat(temporary_destination.string());
-    if (size.is_error() || static_cast<u64>(size.value()) < highest_next_offset)
+    if (size.is_error() || size.value() < highest_next_offset)
         return false;
 
     m_downloads.append(Download {
         .id = id,
         .is_private = IsPrivate::No,
         .url = url.release_value(),
-        .destination = LexicalPath { record.destination.to_byte_string() },
+        .destination = LexicalPath { record.destination },
         .status = DownloadStatus::Paused,
         .total_size = total_size,
         .error = {},
@@ -1348,6 +1539,8 @@ bool FileDownloader::restore_persisted_download(DownloadRecord& record)
     active->effective_url = effective_url.release_value();
     active->can_issue_own_requests = true;
     active->can_restart_from_zero = record.can_restart_from_zero;
+    active->may_replace_destination = record.may_replace_destination;
+    active->same_site_context = record.same_site_context;
     active->created_time = record.created_time;
     active->restored_from_disk = true;
     active->range_support.supports_ranges = true;
@@ -1367,6 +1560,10 @@ bool FileDownloader::restore_persisted_download(DownloadRecord& record)
 
     auto& download = m_downloads.last();
     refresh_download_progress(download, *active);
+
+    // Only downloads whose requests include credentials are persisted.
+    if (record.same_site_context.is_safe_method)
+        m_retry_requests.set(id, { .same_site_context = record.same_site_context, .may_replace_destination = active->may_replace_destination ? MayReplaceDestination::Yes : MayReplaceDestination::No });
 
     m_active_downloads.set(id, move(active));
     notify_download_added(download);
@@ -1458,12 +1655,6 @@ FileDownloader::ActiveDownload* FileDownloader::active_download(u64 id)
     return nullptr;
 }
 
-void FileDownloader::set_cancel_callback(u64 id, Function<void()> on_cancel)
-{
-    if (auto* active = active_download(id))
-        active->on_cancel = move(on_cancel);
-}
-
 void FileDownloader::discard_active_download(u64 id)
 {
     auto* active = active_download(id);
@@ -1473,8 +1664,6 @@ void FileDownloader::discard_active_download(u64 id)
     active->stopped = true;
     for (size_t segment_index = 0; segment_index < active->segments.size(); ++segment_index)
         stop_segment_request(*active, segment_index);
-    if (active->on_cancel)
-        active->on_cancel();
 
     active->file = nullptr;
     (void)FileSystem::remove(active->temporary_destination.string(), FileSystem::RecursionMode::Disallowed);
@@ -1496,21 +1685,22 @@ void FileDownloader::cancel_unresumable_downloads()
         cancel_download(id);
 }
 
-void FileDownloader::cancel_private_downloads()
+// A private session leaves no record of its downloads behind for the next one.
+void FileDownloader::discard_private_downloads()
 {
     for (size_t i = m_downloads.size(); i > 0; --i) {
         auto const& download = m_downloads[i - 1];
 
-        if (!status_is_active(download.status))
-            continue;
         if (download.is_private == IsPrivate::No)
             continue;
 
         auto id = download.id;
-        cancel_download(id);
+        if (status_is_active(download.status))
+            cancel_download(id);
 
+        m_retry_requests.remove(id);
         m_downloads.remove(i - 1);
-        notify_download_removed(id);
+        notify_download_removed(id, IsPrivate::Yes);
     }
 }
 
@@ -1522,6 +1712,7 @@ void FileDownloader::cancel_download(u64 id)
 
     download->status = DownloadStatus::Canceled;
     download->error = {};
+    download->can_retry = m_retry_requests.contains(id);
     forget_persisted_download(id);
 
     discard_active_download(id);
@@ -1537,6 +1728,7 @@ void FileDownloader::fail_download(u64 id, String error)
 
     download->status = DownloadStatus::Failed;
     download->error = move(error);
+    download->can_retry = m_retry_requests.contains(id);
     forget_persisted_download(id);
 
     discard_active_download(id);
@@ -1544,33 +1736,46 @@ void FileDownloader::fail_download(u64 id, String error)
     notify_download_updated(*download);
 }
 
-Vector<u64> FileDownloader::prune_inactive_downloads()
+Vector<FileDownloader::Download> FileDownloader::downloads_of_session(IsPrivate is_private) const
 {
-    return remove_inactive_downloads_created_since(UnixDateTime::earliest());
+    Vector<Download> downloads;
+    for (auto const& download : m_downloads) {
+        if (download.is_private == is_private)
+            downloads.append(download);
+    }
+    return downloads;
 }
 
-Vector<u64> FileDownloader::remove_inactive_downloads_created_since(UnixDateTime since)
+void FileDownloader::remove_inactive_download(u64 id)
 {
-    Vector<u64> removed_download_ids;
+    auto index = m_downloads.find_first_index_if([&](auto const& download) { return download.id == id; });
+    if (!index.has_value() || status_is_active(m_downloads[*index].status))
+        return;
 
-    for (size_t i = m_downloads.size(); i > 0; --i) {
-        auto const index = i - 1;
-        auto const id = m_downloads[index].id;
-        if (status_is_active(m_downloads[index].status))
-            continue;
-        if (m_downloads[index].created_time < since)
-            continue;
+    auto is_private = m_downloads[*index].is_private;
+    forget_persisted_download(id);
+    m_active_downloads.remove(id);
+    m_retry_requests.remove(id);
+    m_downloads.remove(*index);
 
-        forget_persisted_download(id);
-        m_active_downloads.remove(id);
-        m_downloads.remove(index);
-        removed_download_ids.append(id);
+    notify_download_removed(id, is_private);
+}
+
+void FileDownloader::prune_inactive_downloads(IsPrivate is_private)
+{
+    remove_inactive_downloads_created_since(UnixDateTime::earliest(), is_private);
+}
+
+void FileDownloader::remove_inactive_downloads_created_since(UnixDateTime since, Optional<IsPrivate> only_of_session)
+{
+    Vector<u64> ids;
+    for (auto const& download : m_downloads.in_reverse()) {
+        if (download.created_time >= since && (!only_of_session.has_value() || download.is_private == *only_of_session))
+            ids.append(download.id);
     }
 
-    for (auto id : removed_download_ids)
-        notify_download_removed(id);
-
-    return removed_download_ids;
+    for (auto id : ids)
+        remove_inactive_download(id);
 }
 
 void FileDownloader::notify_download_added(Download const& download)
@@ -1581,37 +1786,54 @@ void FileDownloader::notify_download_added(Download const& download)
 
 void FileDownloader::notify_download_updated(Download const& download)
 {
+    RefPtr<AdoptedResponseObserver> response_observer;
+    Optional<Download> finished_download;
+    if (!status_is_active(download.status)) {
+        if (auto* active = active_download(download.id); active && active->response_observer) {
+            // NB: Take the terminal owner before notifying observers, which may reenter or remove the download.
+            response_observer = move(active->response_observer);
+            finished_download = download;
+        }
+    }
     for (auto& observer : m_observers)
         observer.download_updated(download);
+    if (response_observer) {
+        Optional<StringView> error;
+        if (finished_download->status != DownloadStatus::Completed)
+            error = finished_download->error.has_value() ? finished_download->error->bytes_as_string_view() : "Download was canceled"sv;
+        response_observer->finish(finished_download->downloaded_size, response_observer->timing_info(), error);
+    }
 }
 
-void FileDownloader::notify_download_removed(u64 id)
+void FileDownloader::notify_download_removed(u64 id, IsPrivate is_private)
 {
     for (auto& observer : m_observers)
-        observer.download_removed(id);
+        observer.download_removed(id, is_private);
 }
 
 void FileDownloader::add_observer(Badge<FileDownloaderObserver>, FileDownloaderObserver& observer)
 {
-    Application::the().file_downloader().m_observers.append(observer);
+    m_observers.append(observer);
 }
 
 void FileDownloader::remove_observer(Badge<FileDownloaderObserver>, FileDownloaderObserver& observer)
 {
-    auto was_removed = Application::the().file_downloader().m_observers.remove_first_matching([&](auto const& candidate) {
+    auto was_removed = m_observers.remove_first_matching([&](auto const& candidate) {
         return &candidate == &observer;
     });
     VERIFY(was_removed);
 }
 
 FileDownloaderObserver::FileDownloaderObserver()
+    : m_file_downloader(Application::the().file_downloader())
 {
-    FileDownloader::add_observer({}, *this);
+    m_file_downloader->add_observer({}, *this);
 }
 
 FileDownloaderObserver::~FileDownloaderObserver()
 {
-    FileDownloader::remove_observer({}, *this);
+    if (m_file_downloader)
+        m_file_downloader->remove_observer({}, *this);
 }
 
 }

@@ -18,26 +18,20 @@ class BMPImageDecoderPlugin final : public ImageDecoderPlugin {
 public:
     static bool sniff(ReadonlyBytes);
     static ErrorOr<NonnullOwnPtr<ImageDecoderPlugin>> create(ReadonlyBytes);
-    static ErrorOr<NonnullOwnPtr<BMPImageDecoderPlugin>> create_as_included_in_ico(Badge<ICOImageDecoderPlugin>, ReadonlyBytes);
-
-    enum class IncludedInICO {
-        Yes,
-        No,
-    };
+    static ErrorOr<NonnullOwnPtr<BMPImageDecoderPlugin>> create_as_included_in_ico(Badge<ICOImageDecoderPlugin>, ReadonlyBytes, u32 ico_height);
 
     virtual ~BMPImageDecoderPlugin() override;
 
     virtual IntSize size() override;
 
-    bool sniff_dib();
     virtual ErrorOr<ImageFrameDescriptor> frame(size_t index, Optional<IntSize> ideal_size = {}) override;
     virtual ErrorOr<Optional<ReadonlyBytes>> icc_data() override;
 
 private:
-    BMPImageDecoderPlugin(u8 const*, size_t, IncludedInICO included_in_ico = IncludedInICO::No);
-    static ErrorOr<NonnullOwnPtr<BMPImageDecoderPlugin>> create_impl(ReadonlyBytes, IncludedInICO);
+    explicit BMPImageDecoderPlugin(NonnullOwnPtr<BMPLoadingContext>);
+    static ErrorOr<NonnullOwnPtr<BMPImageDecoderPlugin>> create_impl(ReadonlyBytes, u32 ico_height);
 
-    OwnPtr<BMPLoadingContext> m_context;
+    NonnullOwnPtr<BMPLoadingContext> m_context;
 };
 
 }

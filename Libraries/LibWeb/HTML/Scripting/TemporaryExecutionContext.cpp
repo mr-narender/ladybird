@@ -9,11 +9,6 @@
 
 namespace Web::HTML {
 
-TemporaryExecutionContext::TemporaryExecutionContext(JS::Realm& realm, CallbacksEnabled callbacks_enabled)
-    : TemporaryExecutionContext(principal_realm_settings_object(realm), callbacks_enabled)
-{
-}
-
 TemporaryExecutionContext::TemporaryExecutionContext(EnvironmentSettingsObject& settings, CallbacksEnabled callbacks_enabled)
     : m_settings(settings)
     , m_callbacks_enabled(callbacks_enabled)
@@ -25,9 +20,11 @@ TemporaryExecutionContext::TemporaryExecutionContext(EnvironmentSettingsObject& 
 
 TemporaryExecutionContext::~TemporaryExecutionContext()
 {
-    clean_up_after_running_script(m_settings);
+    // NB: In the reverse order of the constructor, so that the callback cleanup finds the topmost script-having
+    //     execution context that its preparation found.
     if (m_callbacks_enabled == CallbacksEnabled::Yes)
         clean_up_after_running_callback(m_settings);
+    clean_up_after_running_script(m_settings);
 }
 
 }

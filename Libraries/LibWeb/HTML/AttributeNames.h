@@ -6,7 +6,7 @@
 
 #pragma once
 
-#include <AK/Utf16FlyString.h>
+#include <AK/Utf16StaticFlyString.h>
 #include <LibWeb/Export.h>
 
 namespace Web::HTML {
@@ -22,6 +22,7 @@ namespace AttributeNames {
     __ENUMERATE_HTML_ATTRIBUTE(alink, "alink")                                                     \
     __ENUMERATE_HTML_ATTRIBUTE(allow, "allow")                                                     \
     __ENUMERATE_HTML_ATTRIBUTE(allowfullscreen, "allowfullscreen")                                 \
+    __ENUMERATE_HTML_ATTRIBUTE(alpha, "alpha")                                                     \
     __ENUMERATE_HTML_ATTRIBUTE(alt, "alt")                                                         \
     __ENUMERATE_HTML_ATTRIBUTE(archive, "archive")                                                 \
     __ENUMERATE_HTML_ATTRIBUTE(as, "as")                                                           \
@@ -35,6 +36,7 @@ namespace AttributeNames {
     __ENUMERATE_HTML_ATTRIBUTE(background, "background")                                           \
     __ENUMERATE_HTML_ATTRIBUTE(behavior, "behavior")                                               \
     __ENUMERATE_HTML_ATTRIBUTE(bgcolor, "bgcolor")                                                 \
+    __ENUMERATE_HTML_ATTRIBUTE(blocking, "blocking")                                               \
     __ENUMERATE_HTML_ATTRIBUTE(border, "border")                                                   \
     __ENUMERATE_HTML_ATTRIBUTE(bordercolor, "bordercolor")                                         \
     __ENUMERATE_HTML_ATTRIBUTE(bottommargin, "bottommargin")                                       \
@@ -53,6 +55,7 @@ namespace AttributeNames {
     __ENUMERATE_HTML_ATTRIBUTE(codebase, "codebase")                                               \
     __ENUMERATE_HTML_ATTRIBUTE(codetype, "codetype")                                               \
     __ENUMERATE_HTML_ATTRIBUTE(color, "color")                                                     \
+    __ENUMERATE_HTML_ATTRIBUTE(colorspace, "colorspace")                                           \
     __ENUMERATE_HTML_ATTRIBUTE(cols, "cols")                                                       \
     __ENUMERATE_HTML_ATTRIBUTE(colspan, "colspan")                                                 \
     __ENUMERATE_HTML_ATTRIBUTE(command, "command")                                                 \
@@ -63,6 +66,7 @@ namespace AttributeNames {
     __ENUMERATE_HTML_ATTRIBUTE(controls, "controls")                                               \
     __ENUMERATE_HTML_ATTRIBUTE(coords, "coords")                                                   \
     __ENUMERATE_HTML_ATTRIBUTE(crossorigin, "crossorigin")                                         \
+    __ENUMERATE_HTML_ATTRIBUTE(customelementregistry, "customelementregistry")                     \
     __ENUMERATE_HTML_ATTRIBUTE(data, "data")                                                       \
     __ENUMERATE_HTML_ATTRIBUTE(datetime, "datetime")                                               \
     __ENUMERATE_HTML_ATTRIBUTE(declare, "declare")                                                 \
@@ -75,6 +79,7 @@ namespace AttributeNames {
     __ENUMERATE_HTML_ATTRIBUTE(direction, "direction")                                             \
     __ENUMERATE_HTML_ATTRIBUTE(dirname, "dirname")                                                 \
     __ENUMERATE_HTML_ATTRIBUTE(disabled, "disabled")                                               \
+    __ENUMERATE_HTML_ATTRIBUTE(disablepictureinpicture, "disablepictureinpicture")                 \
     __ENUMERATE_HTML_ATTRIBUTE(download, "download")                                               \
     __ENUMERATE_HTML_ATTRIBUTE(draggable, "draggable")                                             \
     __ENUMERATE_HTML_ATTRIBUTE(enctype, "enctype")                                                 \
@@ -210,6 +215,7 @@ namespace AttributeNames {
     __ENUMERATE_HTML_ATTRIBUTE(onmouseout, "onmouseout")                                           \
     __ENUMERATE_HTML_ATTRIBUTE(onmouseover, "onmouseover")                                         \
     __ENUMERATE_HTML_ATTRIBUTE(onmouseup, "onmouseup")                                             \
+    __ENUMERATE_HTML_ATTRIBUTE(onmousewheel, "onmousewheel")                                       \
     __ENUMERATE_HTML_ATTRIBUTE(onoffline, "onoffline")                                             \
     __ENUMERATE_HTML_ATTRIBUTE(ononline, "ononline")                                               \
     __ENUMERATE_HTML_ATTRIBUTE(onpagehide, "onpagehide")                                           \
@@ -242,6 +248,7 @@ namespace AttributeNames {
     __ENUMERATE_HTML_ATTRIBUTE(onseeking, "onseeking")                                             \
     __ENUMERATE_HTML_ATTRIBUTE(onselect, "onselect")                                               \
     __ENUMERATE_HTML_ATTRIBUTE(onselectionchange, "onselectionchange")                             \
+    __ENUMERATE_HTML_ATTRIBUTE(onselectstart, "onselectstart")                                     \
     __ENUMERATE_HTML_ATTRIBUTE(onslotchange, "onslotchange")                                       \
     __ENUMERATE_HTML_ATTRIBUTE(onstalled, "onstalled")                                             \
     __ENUMERATE_HTML_ATTRIBUTE(onstorage, "onstorage")                                             \
@@ -335,7 +342,7 @@ namespace AttributeNames {
     __ENUMERATE_HTML_ATTRIBUTE(wrap, "wrap")                                                       \
     __ENUMERATE_HTML_ATTRIBUTE(writingsuggestions, "writingsuggestions")
 
-#define __ENUMERATE_HTML_ATTRIBUTE(name, attribute) extern WEB_API Utf16FlyString const& name;
+#define __ENUMERATE_HTML_ATTRIBUTE(name, attribute) inline constexpr Utf16FlyString name = attribute##_static_utf16_fly_string;
 ENUMERATE_HTML_ATTRIBUTES
 #undef __ENUMERATE_HTML_ATTRIBUTE
 

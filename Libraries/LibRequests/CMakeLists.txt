@@ -5,9 +5,14 @@ set(SOURCES
     Request.cpp
     RequestClient.cpp
     RequestControlClient.cpp
+    ExportedRequest.cpp
     RequestTimingInfo.cpp
     WebSocket.cpp
 )
+
+if (WIN32)
+    list(APPEND SOURCES ReadStreamWindows.cpp)
+endif()
 
 set(GENERATED_SOURCES
     ../../Services/RequestServer/RequestClientEndpoint.h
@@ -22,4 +27,4 @@ compile_ipc(${LADYBIRD_SOURCE_DIR}/Services/RequestServer/RequestServerControlCl
 compile_ipc(${LADYBIRD_SOURCE_DIR}/Services/RequestServer/RequestServerControl.ipc ${CMAKE_BINARY_DIR}/Services/RequestServer/RequestServerControlEndpoint.h)
 
 ladybird_lib(LibRequests requests)
-target_link_libraries(LibRequests PRIVATE LibCore LibHTTP LibIPC LibURL)
+target_link_libraries(LibRequests PRIVATE LibCore LibHTTP LibIPC LibThreading LibURL)

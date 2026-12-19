@@ -4,112 +4,86 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibWeb/ContentSecurityPolicy/Directives/Names.h>
-#include <LibWeb/ContentSecurityPolicy/PolicyList.h>
+#include <LibFetch/Fetch/Engine/NetworkTransportHandle.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/Fetch/Infrastructure/FetchController.h>
+#include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
+#include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigationParams.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Window.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
+#include <LibWebCommon/ContentSecurityPolicy/PolicyList.h>
 
 namespace Web::HTML {
 
+extern "C" {
+// Called by Bindings/Rust/src/html/navigation_params.rs.
+LocalNavigable* web_html_navigation_params_navigable(NavigationParams const&);
+Fetch::Infrastructure::ResponseView* web_html_navigation_params_response(NavigationParams const&);
+
+// Called by Bindings/Rust/src/html/navigable.rs.
+DOM::Document* web_html_navigable_container_document(LocalNavigable const&);
+bool web_html_navigable_is_top_level_traversable(LocalNavigable const&);
+bool web_html_navigable_is_in_a_destroyed_subtree(LocalNavigable const&);
+void web_html_navigable_reload(LocalNavigable&);
+}
+
 GC_DEFINE_ALLOCATOR(NavigationParams);
-GC_DEFINE_ALLOCATOR(NonFetchSchemeNavigationParams);
 
 void NavigationParams::visit_edges(Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(navigable);
-    visitor.visit(request);
     visitor.visit(response);
-    visitor.visit(fetch_controller);
     visitor.visit(commit_early_hints);
-    visitor.visit(reserved_environment);
-    visitor.visit(policy_container);
+    visitor.visit(window_to_reuse);
+    visitor.visit(reserved_environment_target_browsing_context);
+    visitor.visit(browsing_context);
 }
 
-void NonFetchSchemeNavigationParams::visit_edges(Visitor& visitor)
+RefPtr<Fetch::Engine::NetworkTransportHandle> NavigationParams::body_delivery() const
 {
-    Base::visit_edges(visitor);
-    visitor.visit(navigable);
+    if (auto const& network_transport = response->network_transport(); network_transport.has_value())
+        return network_transport->handle;
+    return nullptr;
 }
 
-// https://html.spec.whatwg.org/multipage/document-lifecycle.html#check-a-navigation-response's-adherence-to-x-frame-options
-bool check_a_navigation_responses_adherence_to_x_frame_options(GC::Ptr<Fetch::Infrastructure::Response> response, LocalNavigable* navigable, GC::Ref<ContentSecurityPolicy::PolicyList const> csp_list, URL::Origin destination_origin)
+LocalNavigable* web_html_navigation_params_navigable(NavigationParams const& navigation_params)
 {
-    // 1. If navigable is not a child navigable, then return true.
-    if (!navigable->parent()) {
-        return true;
-    }
+    return navigation_params.navigable.ptr();
+}
 
-    // 2. For each policy of cspList:
-    for (auto const policy : csp_list->policies()) {
-        // 1. If policy's disposition is not "enforce", then continue.
-        if (policy->disposition() != ContentSecurityPolicy::Policy::Disposition::Enforce)
-            continue;
+Fetch::Infrastructure::ResponseView* web_html_navigation_params_response(NavigationParams const& navigation_params)
+{
+    return navigation_params.response.ptr();
+}
 
-        // 2. If policy's directive set contains a frame-ancestors directive, then return true.
-        auto maybe_frame_ancestors = policy->directives().find_if([](auto const& directive) {
-            return directive->name() == ContentSecurityPolicy::Directives::Names::FrameAncestors;
-        });
+DOM::Document* web_html_navigable_container_document(LocalNavigable const& navigable)
+{
+    return navigable.container_document().ptr();
+}
 
-        if (!maybe_frame_ancestors.is_end())
-            return true;
-    }
+bool web_html_navigable_is_top_level_traversable(LocalNavigable const& navigable)
+{
+    return navigable.is_top_level_traversable();
+}
 
-    // 3. Let rawXFrameOptions be the result of getting, decoding, and splitting `X-Frame-Options` from response's header list.
-    auto raw_x_frame_options = response->header_list()->get_decode_and_split("X-Frame-Options"sv.bytes());
+bool web_html_navigable_is_in_a_destroyed_subtree(LocalNavigable const& navigable)
+{
+    return navigable.is_in_a_destroyed_subtree();
+}
 
-    // 4. Let xFrameOptions be a new set.
-    Vector<StringView> x_frame_options;
+void web_html_navigable_reload(LocalNavigable& navigable)
+{
+    navigable.reload();
+}
 
-    // 5. For each value of rawXFrameOptions, append value, converted to ASCII lowercase, to xFrameOptions.
-    if (raw_x_frame_options.has_value()) {
-        for (auto const& value : raw_x_frame_options.value()) {
-            auto value_view = value.bytes_as_string_view();
-            if (!x_frame_options.contains([&](auto const& option) { return option.equals_ignoring_ascii_case(value_view); }))
-                x_frame_options.append(value_view);
-        }
-    }
-
-    auto is_recognized_x_frame_option = [](StringView option) {
-        return option.equals_ignoring_ascii_case("deny"sv)
-            || option.equals_ignoring_ascii_case("allowall"sv)
-            || option.equals_ignoring_ascii_case("sameorigin"sv);
-    };
-
-    // 6. If xFrameOptions's size is greater than 1, and xFrameOptions contains any of "deny", "allowall", or "sameorigin", then return false.
-    if (x_frame_options.size() > 1 && x_frame_options.contains(is_recognized_x_frame_option)) {
+bool stop_body_delivery(RefPtr<Fetch::Engine::NetworkTransportHandle> const& network_transport)
+{
+    if (!network_transport)
         return false;
-    }
-
-    // 7. If xFrameOptions's size is greater than 1, then return true.
-    if (x_frame_options.size() > 1) {
-        return true;
-    }
-
-    // 8. If xFrameOptions[0] is "deny", then return false.
-    auto first_x_frame_option = x_frame_options.begin();
-    if (!x_frame_options.is_empty() && first_x_frame_option->equals_ignoring_ascii_case("deny"sv)) {
-        return false;
-    }
-
-    // 9. If xFrameOptions[0] is "sameorigin", then:
-    if (!x_frame_options.is_empty() && first_x_frame_option->equals_ignoring_ascii_case("sameorigin"sv)) {
-        // 1. Let containerDocument be navigable's container document.
-        // 2. While containerDocument is not null:
-        //     1. If containerDocument's origin is not same origin with destinationOrigin, then return false.
-        //     2. Set containerDocument to containerDocument's container document.
-        // NB: Each container document is the next parent navigable's active document, and a parent navigable
-        //     answers for a document hosted in another process.
-        for (auto ancestor = navigable->parent(); ancestor; ancestor = ancestor->parent()) {
-            if (!ancestor->active_document_origin()->is_same_origin(destination_origin))
-                return false;
-        }
-    }
-
-    // 10. Return true.
+    network_transport->post_stop();
     return true;
 }
 
