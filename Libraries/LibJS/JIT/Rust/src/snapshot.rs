@@ -27,6 +27,7 @@ use crate::ir::Locations;
 use crate::bytecode::EnvironmentCoordinate;
 use crate::bytecode::ExceptionHandler;
 use crate::bytecode::FrameLayout;
+use crate::bytecode::OpCode;
 use crate::code::ExitKind;
 
 /// The address of the slot that holds the sample of a closure template (see `ClosureTemplateSnapshot::sample_slot`).
@@ -1075,6 +1076,17 @@ impl Default for HelperCallAddresses {
     }
 }
 
+/// `u64 (OpCode)`: the address of the runtime's `u64 (VM*, u64 lhs, u64 rhs)`
+/// function that applies the operator of an opcode to two BigInts, or 0.
+#[derive(Debug, Clone, Copy)]
+pub struct BigIntOperationAddresses(pub fn(OpCode) -> u64);
+
+impl Default for BigIntOperationAddresses {
+    fn default() -> Self {
+        Self(|_| 0)
+    }
+}
+
 /// `u64 (Float64Function)`: the address of the runtime's `double
 /// (double...)` function that computes a `Float64Function`, or 0.
 #[derive(Debug, Clone, Copy)]
@@ -1244,6 +1256,10 @@ pub struct RuntimeInfo {
     /// The runtime helpers of the intrinsics JIT code calls through them
     /// (see `Intrinsic::helper_call()`).
     pub helper_calls: HelperCallAddresses,
+    /// The runtime's operators on two BigInts, which run no code and return
+    /// the empty value, having done nothing observable, for other operands
+    /// and where the operator throws.
+    pub big_int_operations: BigIntOperationAddresses,
     /// The runtime's functions of doubles that `Op::CallFloat64Function`
     /// calls.
     pub float64_functions: Float64FunctionAddresses,
@@ -1284,6 +1300,12 @@ pub struct RuntimeInfo {
     /// interpreter as needed, and returns a slow path control word for the
     /// call, whose result is in its destination slot.
     pub finish_direct_call: u64,
+    /// `i64 libjs_jit_finish_async_call(VM*, ExecutionContext* frame, ExecutionContext* callee_frame, u64 value)`:
+    /// finishes a call of an async function from `frame`, whose JIT code returned `value` from `callee_frame`, the
+    /// frame the call stub pushed for it: the function returned the value or awaits it. Pops the callee's frame, and
+    /// returns a slow path control word for the call, whose result, the function's promise, is in its destination
+    /// slot.
+    pub finish_async_call: u64,
     /// `PreparedConstruct libjs_jit_prepare_construct(VM*, ExecutionContext*
     /// frame, u32 pc)`: starts the `CallConstruct`, `SuperCall` or
     /// `SuperCallWithForwardedArguments` instruction at `pc` of `frame`. In
@@ -1404,6 +1426,10 @@ pub struct RuntimeInfo {
     pub heap_region_base: u64,
     /// `GC::HEAP_REGION_OFFSET_MASK`.
     pub heap_region_offset_mask: u64,
+    /// LibGC's card table, one byte for each 1 << card_shift bytes of the heap region. Both are fixed
+    /// for the lifetime of the code. Zero in tests that use fake cells outside LibGC.
+    pub card_table: u64,
+    pub card_shift: u8,
     /// `js_primitive_storage_cage_base`: the base of the primitive storage cage, which LibGC reserves once per
     /// process, and which the cached data offsets of typed arrays are relative to.
     pub primitive_storage_cage_base: u64,
@@ -1458,6 +1484,12 @@ pub struct DynamicCallLayout {
     /// byte offset from its entries.
     pub jit_entry_table_owners: u32,
     pub metadata_can_inline_call: u64,
+    /// The flag of async functions whose calls run in an inline frame that returns the function's promise (see
+    /// `RuntimeOffsets::execution_context_returns_promise_to_caller`). The call stub leaves the calls of async
+    /// functions to the runtime if it is 0 (the default).
+    pub metadata_can_inline_async_call: u64,
+    /// `ExecutionContext::NO_YIELD_CONTINUATION`: the `yield_continuation` of a frame that is not suspended.
+    pub no_yield_continuation: u32,
     pub metadata_needs_environment_or_this_value_resolution: u64,
     pub metadata_uses_this: u64,
     pub metadata_strict: u64,
@@ -1553,19 +1585,14 @@ pub struct DynamicCallLayout {
 /// 2. Let `allocated` = the u64 at `heap + heap_allocated_bytes_offset`. If
 ///    `allocated + cell_size` > the u64 at `heap + heap_threshold_offset`,
 ///    take the slow path (the heap collects garbage there).
-/// 3. Let `cell` = the pointer at `allocator + local_free_list_offset`. If
-///    `cell & freelist_link_mask` is 0, the list is empty: go to step 4.
-///    Otherwise let `link` = the u64 at `cell + freelist_next_offset`, store
-///    `(cell & !freelist_link_mask) | (link & freelist_link_mask)`, the next
-///    cell, which is in the block of `cell` whatever `link` is (cells are in
-///    the heap region, where anything may have been corrupted), to
-///    `allocator + local_free_list_offset`, and go to step 5.
-/// 4. Let `cell` = the pointer at `allocator + local_cursor_offset`. If it is
-///    not below the pointer at `allocator + local_end_offset`, take the slow
-///    path (it refills the list and the cursor). Otherwise store `cell` plus
-///    the u64 at `allocator + local_cell_size_offset` to
-///    `allocator + local_cursor_offset`. These words are outside the heap
-///    region.
+/// 3. Let `cursor` = the pointer at `allocator + local_cursor_offset`. If it
+///    is not below the pointer at `allocator + local_end_offset`, take the
+///    slow path to refill the allocator.
+/// 4. Let `stride` = the u64 at `allocator + local_stride_offset`. Store
+///    `cursor + stride` at `allocator + local_cursor_offset`. If `stride`
+///    is 8, `cell` is the pointer at `cursor` in the allocator's array of
+///    free cell addresses outside the heap region. Otherwise `cell` is
+///    `cursor` itself, in a contiguous run of free cells.
 /// 5. Store `allocated + cell_size` to `heap + heap_allocated_bytes_offset`,
 ///    and add `cell_size` to the u64 at
 ///    `heap + heap_total_allocated_bytes_offset`.
@@ -1580,7 +1607,7 @@ pub struct DynamicCallLayout {
 ///    `inline_capacity` values.
 ///
 /// No garbage can be collected between steps 2 and 6, and the cell needs no
-/// marking: local free lists and never-allocated cells only ever come from
+/// marking: local free cells only ever come from
 /// blocks that the incremental sweep is done with.
 ///
 /// Slow path: `Object* libjs_jit_allocate_object(VM*, Shape*, u32 reserve)`
@@ -1597,14 +1624,10 @@ pub struct ObjectAllocationInfo {
     pub heap_allocated_bytes_offset: u32,
     pub heap_threshold_offset: u32,
     pub heap_total_allocated_bytes_offset: u32,
-    pub local_free_list_offset: u32,
-    pub freelist_next_offset: u32,
-    pub freelist_link_mask: u32,
-    /// Where the cursor, the end and the cell size of an allocator's
-    /// never-allocated cells are, relative to its `allocator` address.
+    /// Offsets in an allocator's local free cells, relative to its `allocator` address.
     pub local_cursor_offset: u32,
     pub local_end_offset: u32,
-    pub local_cell_size_offset: u32,
+    pub local_stride_offset: u32,
     /// The bytes every new plain object starts with, as u64 words, and the slots in them.
     pub template: List<u64>,
     pub template_slots: List<CellSlot>,
@@ -1840,6 +1863,8 @@ pub struct RuntimeOffsets {
     pub execution_context_runs_jit_code: u32,
     /// `ExecutionContext::caller_is_derived_construct` (bool).
     pub execution_context_caller_is_derived_construct: u32,
+    /// `ExecutionContext::returns_promise_to_caller` (bool).
+    pub execution_context_returns_promise_to_caller: u32,
     /// `ExecutionContext::new_target` (a value).
     pub execution_context_new_target: u32,
     /// `EcmascriptFunctionObject::environment` (cell pointer).

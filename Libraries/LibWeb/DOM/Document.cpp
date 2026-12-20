@@ -18,6 +18,7 @@
 #include <AK/NeverDestroyed.h>
 #include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
+#include <AK/TemporaryChange.h>
 #include <AK/Time.h>
 #include <AK/Utf16StringBuilder.h>
 #include <AK/Utf16View.h>
@@ -124,7 +125,6 @@
 #include <LibWeb/HTML/HTMLCanvasElement.h>
 #include <LibWeb/HTML/HTMLDocument.h>
 #include <LibWeb/HTML/HTMLElement.h>
-#include <LibWeb/HTML/HTMLEmbedElement.h>
 #include <LibWeb/HTML/HTMLFieldSetElement.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
 #include <LibWeb/HTML/HTMLHeadElement.h>
@@ -137,7 +137,6 @@
 #include <LibWeb/HTML/HTMLLinkElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/HTMLMetaElement.h>
-#include <LibWeb/HTML/HTMLObjectElement.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
 #include <LibWeb/HTML/HTMLTableCaptionElement.h>
 #include <LibWeb/HTML/HTMLTableCellElement.h>
@@ -151,13 +150,11 @@
 #include <LibWeb/HTML/HashChangeEvent.h>
 #include <LibWeb/HTML/History.h>
 #include <LibWeb/HTML/LocalNavigable.h>
-#include <LibWeb/HTML/Location.h>
 #include <LibWeb/HTML/MessageEvent.h>
 #include <LibWeb/HTML/MessagePort.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Navigation.h>
 #include <LibWeb/HTML/NavigationParams.h>
-#include <LibWeb/HTML/Navigator.h>
 #include <LibWeb/HTML/Numbers.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/PopStateEvent.h>
@@ -185,6 +182,7 @@
 #include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Layout/RenderDocument.h>
 #include <LibWeb/Layout/TreeBuilderRustFFI.h>
+#include <LibWeb/MediaCapture/MediaDevices.h>
 #include <LibWeb/MediaSession/ActiveMediaSessionTracker.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/NavigationTiming/PerformanceNavigationTiming.h>
@@ -638,7 +636,7 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
     //         when it is created, as Chromium and WebKit do, instead of through its browsing context.
     if (navigation_params.navigable->parent()) {
         auto container_state = navigation_params.navigable->container_state();
-        document->policy_container()->inherit_insecure_requests_policy(container_state.document_policy_container.insecure_requests_policy, container_state.document_policy_container.upgrade_insecure_navigations_set);
+        document->policy_container()->inherit_insecure_requests_policy(container_state.document.policy_container.insecure_requests_policy, container_state.document.policy_container.upgrade_insecure_navigations_set);
     }
 
     // 17. Set document's internal ancestor origin objects list to the result of running the internal ancestor origin
@@ -673,7 +671,7 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
         document->m_navigation_cache_mode = *initialization.navigation_cache_mode;
     } else if (navigation_params.navigable->parent()) {
         // AD-HOC: A document with no navigation request inherits its container's cache mode while loading.
-        document->m_navigation_cache_mode = navigation_params.navigable->container_state().document_cache_mode_while_loading;
+        document->m_navigation_cache_mode = navigation_params.navigable->container_state().document.cache_mode_while_loading;
     }
     document->m_created_for_a_history_traversal = navigation_params.navigation_timing_type == Bindings::NavigationTimingType::BackForward;
 
@@ -874,11 +872,9 @@ Document::~Document()
     Animations::RustFFI::animations_document_animations_destroy(m_animations);
 }
 
-// OPTIMIZATION: Markup gives many elements the same attributes, so the elements a parser makes share their attribute
-//               lists. The lists that new elements can join are kept while a parser uses them, and for a while after
-//               that, as a page that renders from markup does so again and again. A document no parser works for
-//               keeps none.
-void* Document::shared_element_data_cache_for_parser()
+// Keep the initial attribute lists that repeat in markup or on elements created by script.
+// Drop the cache after a period of disuse. The elements themselves keep their lists.
+void* Document::shared_element_data_cache()
 {
     static constexpr auto time_to_keep_unused_shared_element_data = AK::Duration::from_seconds(10);
 
@@ -2290,6 +2286,7 @@ GeometryReadConcern Document::pending_work_concerns(Layout::BegunRead const& rea
             break;
         case KnownLayoutStaleness::LayoutOutOfDate:
         case KnownLayoutStaleness::LayoutTreeNeedsBuild:
+        case KnownLayoutStaleness::TopLayerChangePending:
         case KnownLayoutStaleness::NoneKnown:
             // NB: With none known, the host learned of the work by reading the render state.
             concerns |= GeometryReadConcern::LayoutWork;
@@ -2736,6 +2733,8 @@ bool Document::layout_is_up_to_date() const
     // Without an arena there is no layout root either, so there is a tree to build.
     if (!m_layout_node_arena)
         return false;
+    if (!m_elements_with_pending_top_layer_membership_change.is_empty())
+        return false;
     return Layout::RustFFI::render_state_layout_is_up_to_date(m_layout_node_arena->host());
 }
 
@@ -2758,6 +2757,10 @@ KnownLayoutStaleness Document::known_layout_staleness() const
         return KnownLayoutStaleness::NoLayoutNodeArena;
     if (m_layout_node_arena->render_document().waits_for_frame())
         return KnownLayoutStaleness::FrameInFlight;
+    // NB: Joining or leaving the top layer rebuilds the element's box. The layout tree gets its marks after
+    //     style update, but we already know that the layout will change.
+    if (!m_elements_with_pending_top_layer_membership_change.is_empty())
+        return KnownLayoutStaleness::TopLayerChangePending;
     switch (Layout::RustFFI::render_state_known_layout_staleness(m_layout_node_arena->host())) {
     case Layout::RustFFI::FfiKnownLayoutStaleness::NoneKnown:
         return KnownLayoutStaleness::NoneKnown;
@@ -2808,15 +2811,14 @@ void Document::set_quirks_mode(QuirksMode mode)
     record_style_environment_change(StyleEnvironmentChange::Everything);
 }
 
-void Document::set_needs_mathml_and_svg_user_agent_style_sheets()
+void Document::require_namespace_style_sheet(CSS::NamespaceStyleSheets sheet)
 {
-    if (m_needs_mathml_and_svg_user_agent_style_sheets)
+    if (has_flag(m_namespace_style_sheets, sheet))
         return;
-    m_needs_mathml_and_svg_user_agent_style_sheets = true;
+    m_namespace_style_sheets |= sheet;
 
-    // Two sheets join the user-agent origin, so no scope's rule cache survives. The elements they
-    // decide for are all in one of the two namespaces, and the element that brought them is
-    // arriving, so nothing already styled needs marking.
+    // The first element that can match these rules is still arriving, so nothing
+    // already styled needs marking.
     style_scope().invalidate_style_cache();
     for_each_shadow_root([](auto& shadow_root) {
         shadow_root.style_scope().invalidate_style_cache();
@@ -3719,6 +3721,11 @@ HTML::EnvironmentSettingsObject& Document::relevant_settings_object() const
 bool RustFFI::web_dom_document_content_type_is_xhtml(Node* document)
 {
     return as<Document>(*document).content_type() == u"application/xhtml+xml"sv;
+}
+
+void* RustFFI::web_dom_document_shared_element_data_cache(Node* document)
+{
+    return as<Document>(*document).shared_element_data_cache();
 }
 
 bool RustFFI::web_dom_document_is_temporary_for_fragment_parsing(Node* document)
@@ -4799,18 +4806,6 @@ bool Document::is_active() const
     return navigable && navigable->active_document().ptr() == this;
 }
 
-// https://html.spec.whatwg.org/multipage/history.html#dom-document-location
-GC::Ptr<HTML::Location> Document::location()
-{
-    // The Document object's location attribute's getter must return this Document object's relevant global object's Location object,
-    // if this Document object is fully active, and null otherwise.
-
-    if (!is_fully_active())
-        return nullptr;
-
-    return window()->location();
-}
-
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-document-hidden
 bool Document::hidden() const
 {
@@ -5039,6 +5034,15 @@ void Document::note_matching_dark_color_scheme_query()
 
 void Document::add_media_query_list(GC::Ref<CSS::MediaQueryList> media_query_list)
 {
+    // NB: A list that was collected leaves an entry that only the next evaluation of the lists removes, which a document
+    //     that gets no rendering updates never runs. Remove them before the vector grows, and leave it at least half
+    //     empty, so that this takes constant time per list on average. A change listener that runs while the lists are
+    //     evaluated only appends, as the evaluation walks the vector by index.
+    if (!m_evaluating_media_query_lists && m_media_query_lists.size() == m_media_query_lists.capacity()) {
+        m_media_query_lists.remove_all_matching([](auto& it) { return !it; });
+        if (m_media_query_lists.size() > m_media_query_lists.capacity() / 2)
+            m_media_query_lists.ensure_capacity(m_media_query_lists.capacity() * 2);
+    }
     m_media_query_lists.append(media_query_list);
     m_needs_media_query_list_evaluation = true;
 }
@@ -5070,6 +5074,7 @@ void Document::evaluate_media_queries_and_report_changes()
 
         // 1. For each MediaQueryList object target that has doc as its document,
         //    in the order they were created, oldest first, run these substeps:
+        TemporaryChange evaluating_media_query_lists { m_evaluating_media_query_lists, true };
         for (auto& media_query_list_ptr : m_media_query_lists) {
             if (GC::Ptr<CSS::MediaQueryList> media_query_list = media_query_list_ptr.ptr())
                 media_query_list->evaluate_and_report_change();
@@ -5329,7 +5334,7 @@ bool Document::anything_is_delaying_the_load_event() const
         return true;
 
     // NB: The containers of a remote navigable's descendants live in its process.
-    for (auto* container : HTML::NavigableContainer::all_instances()) {
+    for (auto container : HTML::NavigableContainer::all_instances()) {
         if (&container->document() != this || !container->is_connected() || !container->content_navigable())
             continue;
         if (container->currently_delays_the_load_event())
@@ -5472,11 +5477,28 @@ WebIDL::ExceptionOr<void> Document::set_domain(Utf16View domain)
     if (!is_a_registrable_domain_suffix_of_or_is_equal_to(domain, effective_domain.value()))
         return WebIDL::SecurityError::create("Document.domain setter called for an invalid domain"_utf16);
 
-    // FIXME: 6. If the surrounding agent's agent cluster's is origin-keyed is true, then return.
+    // 6. If the surrounding agent's agent cluster's is origin-keyed is true, then return.
+    if (as<HTML::WindowEnvironmentSettingsObject>(relevant_settings_object()).agent_cluster_is_origin_keyed())
+        return {};
 
-    // FIXME: 7. Set this's origin's domain to the result of parsing the given value.
-
-    dbgln("(STUBBED) Document::set_domain(domain='{}')", domain);
+    // 7. Set this's origin's domain to the result of parsing the given value.
+    auto parsed_domain = URL::Parser::parse_host(domain);
+    VERIFY(parsed_domain.has_value());
+    // NB: The spec shares an origin between the documents that inherit it, and each copy of it here keeps its identity.
+    //     Every active document of this process whose origin is this one's gets the domain. A document that is no
+    //     longer active, such as that of a removed iframe, keeps the domain it had.
+    auto const identity = m_origin.identity();
+    GC::RootVector<GC::Ref<Document>> documents_sharing_origin { *this };
+    for (auto& navigable : HTML::all_local_navigables()) {
+        auto document = navigable.active_document();
+        if (document && document.ptr() != this && !document->origin().is_opaque() && document->origin().identity() == identity)
+            documents_sharing_origin.append(*document);
+    }
+    for (auto& document : documents_sharing_origin)
+        document->set_origin(document->origin().with_domain(parsed_domain.value()));
+    // NB: The UI process compares origins by their domain in steps of navigation it runs. It gives the domain to the
+    //     documents there that share the origin.
+    page().client().page_did_set_document_domain(id(), parsed_domain.value());
     return {};
 }
 
@@ -5625,7 +5647,7 @@ Vector<GC::Root<HTML::Navigable>> Document::document_tree_child_navigables()
     //     1. If navigableContainer's content navigable is null, then continue.
     //     2. Append navigableContainer's content navigable to navigables.
     // OPTIMIZATION: Iterate all navigable containers to avoid a full tree traversal.
-    for (auto* container : HTML::NavigableContainer::all_instances()) {
+    for (auto container : HTML::NavigableContainer::all_instances()) {
         auto content_navigable = container->content_navigable();
         if (!content_navigable || !is_ancestor_of(*container))
             continue;
@@ -5685,10 +5707,8 @@ void Document::run_unloading_cleanup_steps()
     // The User Agent MUST stop all sources of a globalObject in the following conditions:
     // 1. If globalObject is a Window object and the unloading document cleanup steps are executed for its associated
     //    document.
-    if (auto navigator = this->window() ? this->window()->navigator_if_created() : nullptr) {
-        if (auto media_devices = navigator->media_devices_if_created())
-            media_devices->stop_all_sources();
-    }
+    if (auto media_devices = this->window() ? this->window()->media_devices_if_created() : nullptr)
+        media_devices->stop_all_sources();
 
     // https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
     if (WebDriver::BiDi::is_active())
@@ -5755,6 +5775,10 @@ void Document::destroy()
     // AD-HOC: Destruction does not go through did_stop_being_active_document_in_navigable().
     //         Tear the layout tree down now instead of holding it until finalization.
     tear_down_layout_tree();
+    // AD-HOC: A destroyed document presents no frame again, so it lets go of the frames it presented and published,
+    //         which would otherwise keep its whole layout and paint state alive until it is collected.
+    if (m_layout_node_arena)
+        Layout::RustFFI::document_host_release_frames_of_destroyed_document(m_layout_node_arena->host());
 
     // 5. Remove any tasks whose document is document from any task queue (without running those tasks).
     // AD-HOC: Except for a task that's kept while unrunnable, since its element can still be adopted into a document
@@ -5779,7 +5803,7 @@ void Document::destroy()
     m_document_core.editing_flags &= ~RustFFI::DOCUMENT_EDITING_HAS_BROWSING_CONTEXT;
 
     // Not in the spec:
-    for (auto& navigable_container : HTML::NavigableContainer::all_instances()) {
+    for (auto navigable_container : HTML::NavigableContainer::all_instances()) {
         if (&navigable_container->document() == this && navigable_container->content_navigable()) {
             auto& child_navigable = *navigable_container->content_navigable();
             // The document's nested histories are kept for a later traversal back to it.
@@ -6996,6 +7020,13 @@ bool Document::video_intersects_viewport(HTML::HTMLVideoElement const& video) co
 //     IntersectionObserver/IntersectionObserver.cpp iterates over.
 void Document::process_lazy_load_intersection_observer_entry(Element& target, bool is_intersecting)
 {
+    // NB: libweb_rust keeps the lazy load resumption steps of an iframe element, and runs the steps below for it.
+    if (target.is_html_iframe_element()) {
+        if (is_intersecting)
+            RustFFI::rust_html_iframe_element_resume_lazy_loading(&target);
+        return;
+    }
+
     // 1. Let resumptionSteps be null.
     GC::Ptr<GC::Function<void()>> resumption_steps;
 
@@ -7081,6 +7112,15 @@ void Document::shared_declarative_refresh_steps(Utf16View input, GC::Ptr<HTML::H
             auto navigable = document->navigable();
             if (!navigable || navigable->has_been_destroyed())
                 return;
+
+            // INTEROP: Other engines reload the document where the refresh is to its own URL. A reload of a document that a
+            //          POST request fetched would send that request again, so such a document navigates instead.
+            auto active_entry = navigable->active_session_history_entry();
+            auto fetched_by_post = active_entry && active_entry->document_state()->resource().template has<HTML::POSTResource>();
+            if (url_record == document->url() && !fetched_by_post) {
+                navigable->reload();
+                return;
+            }
 
             MUST(navigable->navigate({ .url = url_record, .source_document = document, .history_handling = HTML::NavigationHistoryBehavior::Replace }));
         }));

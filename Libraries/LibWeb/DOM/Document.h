@@ -147,6 +147,8 @@ enum class KnownLayoutStaleness : u8 {
     LayoutOutOfDate,
     // The layout tree's update marks ask for a build.
     LayoutTreeNeedsBuild,
+    // An element joins or leaves the top layer, which rebuilds its box once the rendering update gets to it.
+    TopLayerChangePending,
 };
 
 // The parts of the document's environment a style change moves, as the style engine's StyleEnvironment bits. Each
@@ -696,9 +698,8 @@ public:
 
     CSS::RustInlineStyleBlocks& inline_style_blocks() { return m_inline_style_blocks; }
 
-    // The attribute lists that the elements a parser makes for the document share, which the document keeps while a
-    // parser uses them, see Rust/src/dom/attributes.rs.
-    void* shared_element_data_cache_for_parser();
+    void* shared_element_data_cache();
+
     bool in_limited_quirks_mode() const { return m_quirks_mode == QuirksMode::Limited; }
     void set_quirks_mode(QuirksMode);
 
@@ -714,8 +715,8 @@ public:
     bool decoded_svg_holds_foreign_content() const { return m_decoded_svg_holds_foreign_content; }
     void set_decoded_svg_holds_foreign_content(bool holds_foreign_content) { m_decoded_svg_holds_foreign_content = holds_foreign_content; }
 
-    bool needs_mathml_and_svg_user_agent_style_sheets() const { return m_needs_mathml_and_svg_user_agent_style_sheets; }
-    void set_needs_mathml_and_svg_user_agent_style_sheets();
+    CSS::NamespaceStyleSheets namespace_style_sheets() const { return m_namespace_style_sheets; }
+    void require_namespace_style_sheet(CSS::NamespaceStyleSheets);
 
     // Whether an element of the kind has ever connected. Neither is cleared, so a document that never
     // held one can skip the removal-time bookkeeping that only such an element makes necessary.
@@ -915,8 +916,6 @@ public:
     GC::Ref<HTML::History> history();
     GC::Ref<HTML::History> history() const;
 
-    [[nodiscard]] GC::Ptr<HTML::Location> location();
-
     bool anything_is_delaying_the_load_event() const;
     void increment_number_of_things_delaying_the_load_event(Badge<DocumentLoadEventDelayer>);
     void decrement_number_of_things_delaying_the_load_event(Badge<DocumentLoadEventDelayer>);
@@ -1085,13 +1084,6 @@ public:
     Optional<Utf16String> const& during_loading_navigation_id_for_webdriver_bidi() const { return m_navigation_id; }
     void set_during_loading_navigation_id_for_webdriver_bidi(Optional<Utf16String> navigation_id) { m_navigation_id = move(navigation_id); }
     void set_is_initial_about_blank(bool b) { set_loading_flag(RustFFI::DocumentLoadingFlag::IsInitialAboutBlank, b); }
-
-    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-in-progress
-    bool iframe_load_in_progress() const { return has_open_flag(RustFFI::DOCUMENT_OPEN_IFRAME_LOAD_IN_PROGRESS); }
-    void set_iframe_load_in_progress(bool value) { set_open_flag(RustFFI::DOCUMENT_OPEN_IFRAME_LOAD_IN_PROGRESS, value); }
-
-    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#mute-iframe-load
-    bool mute_iframe_load() const { return has_open_flag(RustFFI::DOCUMENT_OPEN_MUTE_IFRAME_LOAD); }
 
     HTML::CrossProcessId id() const { return m_id.value(); }
     // The ID, which a Document that is no navigable's, such as that of a decoded SVG image, does not have.
@@ -1926,13 +1918,12 @@ private:
     bool m_shared_element_data_cache_was_used { false };
     RefPtr<Core::Timer> m_shared_element_data_cache_timer;
 
-    // The MathML and SVG user-agent sheets decide nothing until the document holds an element in one
-    // of those namespaces, so they are attached the first time one arrives. Once attached they stay:
-    // a document that held one is likely to again, and every element pays for the flip.
     Optional<CSS::PreferredColorScheme> m_svg_image_color_scheme;
     bool m_decoded_svg_holds_foreign_content { false };
 
-    bool m_needs_mathml_and_svg_user_agent_style_sheets { false };
+    // Attach each namespace's user-agent sheet when its first element connects. Keep it
+    // even if the element leaves, as changing the set invalidates every scope's rule cache.
+    CSS::NamespaceStyleSheets m_namespace_style_sheets { CSS::NamespaceStyleSheets::None };
     SubtreeInsertionScope* m_subtree_insertion_scope { nullptr };
 
     bool m_parser_cannot_change_the_mode { false };
@@ -2015,6 +2006,8 @@ private:
 
     // Used by evaluate_media_queries_and_report_changes().
     bool m_needs_media_query_list_evaluation { false };
+    // Whether the media query lists are being evaluated, which a change listener can add to but must not compact.
+    bool m_evaluating_media_query_lists { false };
     bool m_needs_media_rule_evaluation { false };
 
     // The viewport sizes over which what was evaluated last answers the same. Evaluating in the environments lent to

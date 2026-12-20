@@ -46,7 +46,6 @@
 #include <LibWeb/HTML/HistoryExecutor.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
-#include <LibWeb/HTML/Navigator.h>
 #include <LibWeb/HTML/OffscreenCanvas.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -259,10 +258,8 @@ void Page::system_focus_changed()
         auto window = document->window();
         if (!window)
             continue;
-        if (auto navigator = window->navigator_if_created(); navigator) {
-            if (auto media_devices = navigator->media_devices_if_created())
-                media_devices->system_focus_changed();
-        }
+        if (auto media_devices = window->media_devices_if_created())
+            media_devices->system_focus_changed();
     }
 
     if (auto focused_navigable = hosted_focused_navigable()) {
@@ -1317,7 +1314,7 @@ GC::Ptr<HTML::LocalNavigable> Page::fullscreen_element_and_its_containers(GC::Re
         // 3. If element is this and this is an iframe element, then set element's iframe fullscreen flag.
         if (fullscreen_element == element && element_is_requested_element == ElementIsRequestedElement::Yes) {
             if (auto* iframe = as_if<HTML::HTMLIFrameElement>(*fullscreen_element))
-                iframe->set_iframe_fullscreen_flag(true);
+                DOM::RustFFI::rust_html_iframe_element_set_fullscreen_flag(iframe);
         }
 
         // 4. Fullscreen element within doc.
@@ -3166,8 +3163,16 @@ void Page::set_find_in_page_active_match(GC::Ptr<DOM::Range> active_match)
 void Page::enqueue_fullscreen_enter(GC::Ref<DOM::Element> element, GC::Ref<DOM::Document> pending_doc, DOM::RequestFullscreenError error, GC::Ptr<WebIDL::Promise> promise, Fullscreen::RequestType request_type)
 {
     m_pending_fullscreen_operations.enqueue(PendingFullscreenEnter { element, pending_doc, error, promise, request_type });
-    // NOTE: Processing is deferred because the spec says "run the remaining steps in parallel",
-    //       meaning the caller's synchronous JS should complete before we process the operation.
+    // NB: If this request is first in line and must wait for the UI process, we can send it while the caller's
+    //     script is still running. Processing stops at step 8 until the UI process answers.
+    if (m_pending_fullscreen_operations.size() == 1
+        && error == DOM::RequestFullscreenError::False
+        && m_viewport_is_fullscreen == ViewportIsFullscreen::No) {
+        process_pending_fullscreen_operations();
+        return;
+    }
+
+    // NB: Otherwise defer processing so we don't settle the promise synchronously.
     Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(*this), [](Page& self) {
         self.process_pending_fullscreen_operations();
     }));
@@ -3351,6 +3356,11 @@ void Page::set_viewport_is_fullscreen(ViewportIsFullscreen is_fullscreen)
 {
     if (m_viewport_is_fullscreen == is_fullscreen)
         return;
+
+    // NB: Resolving a fullscreen promise can run script that reads the new viewport dimensions immediately.
+    if (has_local_traversable())
+        local_traversable()->take_viewport_size_held_for_rendering_update_in_flight();
+
     m_viewport_is_fullscreen = is_fullscreen;
     m_fullscreen_ipc_sent_to_ui = false;
     process_pending_fullscreen_operations();
@@ -3402,7 +3412,7 @@ void PageClient::request_navigation_start(HTML::LocalNavigable&, URL::URL const&
     VERIFY_NOT_REACHED();
 }
 
-void PageClient::changing_navigable_history_job_reached_population(HTML::CrossProcessId, HTML::CrossProcessId, HTML::NavigationSourceSnapshot)
+void PageClient::changing_navigable_history_job_reached_population(HTML::CrossProcessId, HTML::CrossProcessId, Optional<HTML::NavigationSourceSnapshot>)
 {
     VERIFY_NOT_REACHED();
 }

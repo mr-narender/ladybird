@@ -410,7 +410,7 @@ void PageClient::report_navigation_response_violation(Web::HTML::CrossProcessId 
     Web::ContentSecurityPolicy::report_a_navigation_response_violation(navigable->active_window()->relevant_settings_object(), policy, directive, move(resource));
 }
 
-void PageClient::changing_navigable_history_job_reached_population(Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::NavigationSourceSnapshot active_document_source_snapshot_params)
+void PageClient::changing_navigable_history_job_reached_population(Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Optional<Web::HTML::NavigationSourceSnapshot> active_document_source_snapshot_params)
 {
     client().async_changing_navigable_history_job_reached_population(m_id, operation_id, navigable_id, move(active_document_source_snapshot_params));
 }
@@ -454,9 +454,8 @@ void PageClient::clear_pending_resource_timing_start_time_of_container(Web::HTML
     auto navigable = page().navigable_with_id(navigable_id);
     if (!navigable)
         return;
-    auto* iframe_element = as_if<Web::HTML::HTMLIFrameElement>(navigable->container().ptr());
-    if (iframe_element && iframe_element->pending_resource_timing_navigation_id() == navigation_id)
-        iframe_element->set_pending_resource_start_time({});
+    if (auto* iframe = as_if<Web::HTML::HTMLIFrameElement>(navigable->container().ptr()))
+        Web::HTML::clear_pending_resource_timing_start_time(*iframe, navigation_id);
 }
 
 void PageClient::set_ongoing_navigation(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id)
@@ -514,9 +513,9 @@ void PageClient::page_did_change_navigable_container_state(Web::HTML::CrossProce
     client().async_did_change_navigable_container_state(m_id, navigable_id, state);
 }
 
-void PageClient::page_did_create_child_frame(Web::HTML::CrossProcessId parent_frame_id, Web::DOM::Document const& container_document, Web::HTML::CrossProcessId frame_id, Web::HTML::HostedNavigableState const& replicated_state, Web::HTML::PendingSessionHistoryEntryDescriptor const& initial_history_entry, URL::Origin const& origin, Web::HTML::EnvironmentId const& environment_id, Web::HTML::CrossProcessId document_id, Web::HTML::CrossProcessId operation_id)
+void PageClient::page_did_create_child_frame(Web::HTML::CrossProcessId parent_frame_id, Web::DOM::Document const& container_document, Web::HTML::CrossProcessId frame_id, Web::HTML::ReplicatedContainerState const& container, Web::HTML::HostedNavigableState const& hosted_state, Web::HTML::PendingSessionHistoryEntryDescriptor const& initial_history_entry, URL::Origin const& origin, Web::HTML::EnvironmentId const& environment_id, Web::HTML::CrossProcessId document_id, Web::HTML::CrossProcessId operation_id)
 {
-    client().async_did_create_child_frame(m_id, parent_frame_id, container_document.id(), frame_id, replicated_state, initial_history_entry, origin, environment_id, document_id, operation_id);
+    client().async_did_create_child_frame(m_id, parent_frame_id, container_document.id(), frame_id, container, hosted_state, initial_history_entry, origin, environment_id, document_id, operation_id);
 }
 
 void PageClient::page_did_update_frame_stats_displayed(Web::HTML::CrossProcessId frame_id, bool displayed)
@@ -2164,6 +2163,11 @@ void PageClient::page_did_notify_about_user_activation(Web::HTML::CrossProcessId
     client().async_did_notify_about_user_activation(m_id, document_id);
 }
 
+void PageClient::page_did_set_document_domain(Web::HTML::CrossProcessId document_id, URL::Host const& domain)
+{
+    client().async_did_set_document_domain(m_id, document_id, domain);
+}
+
 void PageClient::send_current_needs_beforeunload_check()
 {
     client().async_did_change_needs_beforeunload_check(m_id, page().needs_beforeunload_check());
@@ -2179,9 +2183,9 @@ void PageClient::page_did_update_session_history_entry_scroll_restoration_mode(W
     client().async_did_update_session_history_entry_scroll_restoration_mode(m_id, navigable_id, entry_identity, scroll_restoration_mode);
 }
 
-void PageClient::page_did_update_session_history_entry_document_state_navigable_target_name(Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity const& entry_identity, Utf16String const& navigable_target_name)
+void PageClient::page_did_set_navigable_target_name(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id, Utf16String const& navigable_target_name)
 {
-    client().async_did_update_session_history_entry_document_state_navigable_target_name(m_id, navigable_id, entry_identity, navigable_target_name);
+    client().async_did_set_navigable_target_name(m_id, navigable_id, document_id, navigable_target_name);
 }
 
 void PageClient::page_did_change_focused_navigable(Web::HTML::CrossProcessId navigable_id)
@@ -3004,7 +3008,7 @@ Vector<Web::CSS::StyleSheetIdentifier> PageClient::list_style_sheets() const
         });
     }
 
-    Web::CSS::StyleScope::for_each_user_agent_stylesheet(document && document->in_quirks_mode(), true, [&](auto&, auto const& identifier) {
+    Web::CSS::StyleScope::for_each_user_agent_stylesheet(document && document->in_quirks_mode(), Web::CSS::NamespaceStyleSheets::All, [&](auto&, auto const& identifier) {
         results.append(identifier);
     });
 

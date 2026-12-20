@@ -223,11 +223,26 @@ public:
 
     void owe_reply(OwedReply);
     bool take_owed_reply(OwedReply);
+    bool owes_reply() const { return !m_owed_replies.is_empty(); }
 
     // The user activation the UI process gives a page when it delivers input the user produced. Unlike the activation
     // a renderer reports, a compromised renderer cannot claim it.
     void give_user_activation();
-    void note_extension_click(Web::HTML::CrossProcessId, u64 token, MonotonicTime = MonotonicTime::now());
+    struct ExtensionClick final : public RefCounted<ExtensionClick> {
+        explicit ExtensionClick(u64 token, MonotonicTime now = MonotonicTime::now())
+            : token(token)
+            , expires(now + AK::Duration::from_seconds(30))
+        {
+        }
+
+        bool is_active() const { return !consumed && MonotonicTime::now() < expires; }
+
+        u64 const token;
+        MonotonicTime const expires;
+        bool consumed { false };
+    };
+    void note_extension_click(Web::HTML::CrossProcessId document_id, NonnullRefPtr<ExtensionClick> click) { m_extension_clicks.set(document_id, move(click)); }
+    bool consume_extension_user_activation(Web::HTML::CrossProcessId document_id);
     void forget_extension_click(Web::HTML::CrossProcessId document_id) { m_extension_clicks.remove(document_id); }
     bool has_extension_user_activation(Web::HTML::CrossProcessId document_id) const;
     void give_sticky_activation_to_window_of(Web::HTML::CrossProcessId document_id);
@@ -303,7 +318,7 @@ private:
     virtual void did_request_set_opener_of_navigable(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId opener_navigable_id) override;
     virtual void did_completely_finish_loading(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id) override;
     virtual void did_dispatch_dom_content_loaded(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id) override;
-    virtual void did_create_child_frame(Web::HTML::CrossProcessId parent_frame_id, Web::HTML::CrossProcessId container_document_id, Web::HTML::CrossProcessId frame_id, Web::HTML::HostedNavigableState replicated_state, Web::HTML::PendingSessionHistoryEntryDescriptor initial_history_entry, URL::Origin origin, Web::HTML::EnvironmentId environment_id, Web::HTML::CrossProcessId document_id, Web::HTML::CrossProcessId operation_id) override;
+    virtual void did_create_child_frame(Web::HTML::CrossProcessId parent_frame_id, Web::HTML::CrossProcessId container_document_id, Web::HTML::CrossProcessId frame_id, Web::HTML::ReplicatedContainerState container, Web::HTML::HostedNavigableState hosted_state, Web::HTML::PendingSessionHistoryEntryDescriptor initial_history_entry, URL::Origin origin, Web::HTML::EnvironmentId environment_id, Web::HTML::CrossProcessId document_id, Web::HTML::CrossProcessId operation_id) override;
     virtual void did_set_browser_zoom(double factor) override;
     virtual void did_set_device_pixel_ratio_for_testing(double device_pixel_ratio) override;
     virtual void did_find_in_page(size_t current_match_index, Optional<size_t> total_match_count) override;
@@ -360,6 +375,7 @@ private:
     virtual void did_save_session_history_entry_states() override;
     virtual void did_consume_user_activation(Web::HTML::UserActivationConsumption consumption) override;
     virtual void did_notify_about_user_activation(Web::HTML::CrossProcessId document_id) override;
+    virtual void did_set_document_domain(Web::HTML::CrossProcessId document_id, URL::Host domain) override;
     virtual void webdriver_user_prompt_handling_complete(u64 request_id, Web::WebDriver::Response response) override;
     virtual void webdriver_did_set_current_browsing_context(u64 command_id, Web::HTML::CrossProcessId navigable_id) override;
     virtual void webdriver_command_complete(u64 command_id, Web::WebDriver::Response response) override;
@@ -420,7 +436,7 @@ private:
     virtual void did_change_screen_wake_lock_state(Web::ScreenWakeLockState wake_lock_state) override;
     virtual void did_start_using_gamepads() override;
     virtual void did_update_session_history_entry_navigation_api_state(Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity entry_identity, Web::HTML::StorageSerializationRecord navigation_api_state) override;
-    virtual void did_update_session_history_entry_document_state_navigable_target_name(Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity entry_identity, Utf16String navigable_target_name) override;
+    virtual void did_set_navigable_target_name(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id, Utf16String navigable_target_name) override;
     virtual void did_change_focused_navigable(Web::HTML::CrossProcessId navigable_id) override;
     virtual void did_request_key_event_for_testing(Web::KeyEvent event) override;
     virtual void did_request_spelling_menu_action_for_testing(Web::SpellingMenuActionForTesting action, u32 guess_index) override;
@@ -428,7 +444,7 @@ private:
     virtual void request_history_operation(Web::HTML::CrossProcessId operation_id, Web::HistoryOperationParameters parameters) override;
     virtual void revoke_history_operation(Web::HTML::CrossProcessId operation_id) override;
     virtual void beforeunload_check_result(Web::HTML::CrossProcessId operation_id, Web::HTML::CheckIfUnloadingIsCanceledResult result, Web::HTML::UnloadPromptShown unload_prompt_shown) override;
-    virtual void changing_navigable_history_job_reached_population(Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::NavigationSourceSnapshot active_document_source_snapshot_params) override;
+    virtual void changing_navigable_history_job_reached_population(Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Optional<Web::HTML::NavigationSourceSnapshot> active_document_source_snapshot_params) override;
     virtual void changing_navigable_history_job_ready(Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ChangingNavigableHistoryStepJobDisposition disposition, bool update_only) override;
     virtual void descendant_unload_task_complete(Web::HTML::CrossProcessId unload_id, Web::HTML::CrossProcessId navigable_id) override;
     virtual void request_navigable_document_abort(Web::HTML::CrossProcessId navigable_id) override;
@@ -613,11 +629,7 @@ private:
     HashTable<OwedReply> m_owed_replies;
     ResourceRequesterID m_resource_requester_id { next_resource_requester_id() };
     Optional<MonotonicTime> m_last_user_activation;
-    struct ExtensionClick {
-        u64 token;
-        MonotonicTime expires;
-    };
-    HashMap<Web::HTML::CrossProcessId, ExtensionClick> m_extension_clicks;
+    HashMap<Web::HTML::CrossProcessId, NonnullRefPtr<ExtensionClick>> m_extension_clicks;
 
     // The grants a file: page's documents got, which have no origin to be kept for.
     struct FilePermissionGrant {

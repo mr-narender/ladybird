@@ -1435,7 +1435,7 @@ pub(crate) fn compute(
             let inline_box_anchor = || {
                 let line_data = context.line_data();
                 let line_box = &line_data.line_boxes[line.line_index];
-                line_box.inline_box_baseline(node).map_or(
+                line_box.inline_box_baselines.get(&node).map_or(
                     (line_box.block_start + line_box.baseline, CssPixels::default()),
                     |entry| (entry.baseline, entry.accumulated_vertical_shift),
                 )
@@ -2312,7 +2312,8 @@ impl<'context> InlineFormattingContext<'context> {
             width: self.inline_size_of_block_container_holding_lines(),
             height: self.block_container.cells.content_block_size,
         };
-        self.parent.intrusion_by_floats_into_rect(rect, block_start, block_end)
+        self.parent
+            .line_intrusion_by_floats_into_rect(rect, block_start, block_end)
     }
 
     /// How far floats reach into the start side of a line between these block offsets. A line laid out in an
@@ -2351,6 +2352,27 @@ impl<'context> InlineFormattingContext<'context> {
             .space_left_in(width)
     }
 
+    /// How far the margin boxes of the floats, which floats are placed beside, reach into a line between these block
+    /// offsets, rather than the float areas that line boxes wrap around.
+    pub(crate) fn intrusion_by_float_margin_boxes_into_containing_block(
+        &self,
+        block_start: CssPixels,
+        block_end: CssPixels,
+    ) -> SpaceUsedByFloats {
+        let content_box_position_in_bfc_root = self.content_box_position_in_bfc_root();
+        let rect = FfiCssPixelRect {
+            x: content_box_position_in_bfc_root.x,
+            y: content_box_position_in_bfc_root.y,
+            width: self.inline_size_of_block_container_holding_lines(),
+            height: self.block_container.cells.content_block_size,
+        };
+        self.parent.intrusion_by_floats_into_rect(rect, block_start, block_end)
+    }
+
+    pub(crate) fn has_shaped_floats(&self) -> bool {
+        self.parent.has_shaped_floats()
+    }
+
     pub(crate) fn any_floats_intrude_in_block_range(&self, block_start: CssPixels, block_end: CssPixels) -> bool {
         self.intrusion_by_floats_into_containing_block(block_start, block_end)
             .intrudes()
@@ -2360,7 +2382,7 @@ impl<'context> InlineFormattingContext<'context> {
         let containing_block_offset_in_root = self.content_box_position_in_bfc_root().y;
         let next = self
             .parent
-            .next_float_band_block_start_after(containing_block_offset_in_root + block_offset);
+            .next_line_block_start_after(containing_block_offset_in_root + block_offset);
         next.map(|next| next - containing_block_offset_in_root)
     }
 
@@ -2623,7 +2645,7 @@ impl<'context> InlineFormattingContext<'context> {
                     .map(|fragment| line_box_fragment::LineBoxFragmentData::with_record(fragment.clone(), None))
                     .collect(),
                 static_position_markers: Vec::new(),
-                inline_box_baselines: Vec::new(),
+                inline_box_baselines: HashMap::default(),
                 inline_box_struts: Vec::new(),
                 text_overflow_elision: None,
                 block_level_box: None,
@@ -2649,7 +2671,7 @@ impl<'context> InlineFormattingContext<'context> {
                     || fragment.inline_offset != expected_inline_offset
                     || fragment.inline_length != item.inline_size
                     || fragment.block_length != atomic_inline.content_block_size
-                    || fragment.content_baselines.as_deref() != Some(&item.content_baselines())
+                    || fragment.content_baselines() != item.content_baselines()
                     || fragment.border_box_block_start != atomic_inline.border_box_top(false)
                 {
                     matched = false;
@@ -5032,12 +5054,6 @@ impl<'context> InlineFormattingContext<'context> {
             self.finish_inline_boxes();
         }
         self.leave_atomic_inlines_without_a_line_unplaced();
-        let last_line = self
-            .line_data
-            .get_mut()
-            .line_boxes
-            .last()
-            .map(line_box::LineBoxData::retained_metrics);
         let containing_style = self.style(self.containing_block);
         let lines_are_flipped = containing_style.writing_mode() == writing_mode::VERTICAL_LR;
         let baselines = formatting_context::derive_baselines_from_lines(
@@ -5062,7 +5078,6 @@ impl<'context> InlineFormattingContext<'context> {
             lines: Some(std::mem::take(self.line_data.get_mut())),
             fragmentainer_stop_token: self.fragmentainer_stop_token.take(),
             lines_are_unbreakable: self.lines_are_unbreakable.get(),
-            last_line,
             has_child_whose_margins_do_not_collapse_through: has_line_with_text
                 || !self.children_let_margins_collapse_through(self.containing_block),
             ..Default::default()
@@ -5246,25 +5261,31 @@ impl<'context> InlineFormattingContext<'context> {
             if is_empty {
                 continue;
             }
-            let exceeds = fragmentation
-                .block_size
-                .is_some_and(|block_size| block_end > block_size);
-            if exceeds && index > 0 {
-                self.parent
-                    .note_line_for_fragmentation(block_end - block_start, block_end, false);
-                stop = index;
-                break;
-            }
-            if exceeds {
-                if is_first_fragment && fragmentation.fragmentainer_had_content {
-                    self.parent.request_early_break_before(self.containing_block);
+            if let Some(block_size) = fragmentation.block_size
+                && block_end > block_size
+            {
+                let line_size = block_end - block_start;
+                let fits_alone = self.parent.can_break_before_first_child(line_size);
+                let moving_container = index == 0
+                    && is_first_fragment
+                    && fragmentation.fragmentainer_had_content
+                    && self.parent.request_break_before_container(
+                        &self.block_container,
+                        root_block_offset,
+                        fits_alone.then_some(block_end - block_size),
+                    );
+                let can_move_first_line = is_first_fragment && !moving_container && fits_alone;
+                if index > 0 || can_move_first_line {
+                    self.parent.note_line_for_fragmentation(line_size, block_end, false);
+                    stop = index;
+                    break;
                 }
                 self.parent.note_overflowing_content();
             }
             self.parent
                 .note_line_for_fragmentation(block_end - block_start, block_end, true);
         }
-        if stop < line_count {
+        if stop > 0 && stop < line_count {
             let content_lines: Vec<_> = self
                 .line_data()
                 .line_boxes

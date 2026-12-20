@@ -51,12 +51,13 @@ use smallvec::SmallVec;
 use crate::dom::adopt::adopt;
 use crate::dom::attributes::ParserAttribute;
 use crate::dom::attributes::append_an_attribute_with_interned_name;
-use crate::dom::attributes::append_attributes_to_new_element;
+use crate::dom::attributes::append_initial_attributes;
 use crate::dom::attributes::can_batch_parser_attributes;
 use crate::dom::attributes::release_qualified_name;
 use crate::dom::attributes::reserve_attributes;
 use crate::dom::attributes::synchronize_attribute;
 use crate::dom::character_data::replace_data;
+use crate::dom::element_core::ELEMENT_STATE_OPEN_IN_PARSER;
 use crate::dom::element_factory::ElementRegistry;
 use crate::dom::element_factory::create_an_element;
 use crate::dom::element_factory::with_qualified_name;
@@ -154,8 +155,6 @@ pub enum EncodingConfidence {
 }
 
 unsafe extern "C" {
-    /// The lists of attributes that the elements of `document` with the same attributes share.
-    pub(super) fn web_html_parser_shared_element_data_cache(document: &NodeCell) -> *mut c_void;
     /// Lets `document` know that its parser made progress.
     fn web_html_parser_did_run(document: &NodeCell);
     fn web_html_parser_perform_a_microtask_checkpoint_if_the_javascript_execution_context_stack_is_empty();
@@ -465,6 +464,18 @@ unsafe extern "C" fn create_an_element_for_the_token(
         }
     }
 
+    // NB: An element that a URL's fragment may indicate notes that it is on the stack of open elements of its
+    //     document's parser, until tree construction pops it, see handle_element_popped(). Tree construction tells of
+    //     exactly these elements as it pops them.
+    if !parser.parsing_fragment
+        && (token_attribute_value(token_attributes, "id").is_some()
+            || (class_id == NodeClassId::HTMLAnchorElement
+                && token_attribute_value(token_attributes, "name").is_some()))
+        && let Some(core) = element.element_core()
+    {
+        core.set_state_flag(ELEMENT_STATE_OPEN_IN_PARSER, true);
+    }
+
     // 17. If sanitizerAction is "Replace with children", then set element's custom element registry to registry.
     if sanitizer_action == SanitizerAction::ReplaceWithChildren {
         set_custom_element_registry(&mut main_thread, element, registry.registry(document));
@@ -543,8 +554,8 @@ unsafe extern "C" fn create_an_element_for_the_token(
         // SAFETY: The element is new, detached and unobserved. Its steps cannot run
         // script here. We hold the names across them. Only this call borrows the cache.
         unsafe {
-            let shared_lists = web_html_parser_shared_element_data_cache(document.cell());
-            append_attributes_to_new_element(&mut main_thread, element, &attributes, shared_lists, None);
+            let shared_lists = crate::dom::document::shared_element_data_cache(document);
+            append_initial_attributes(&mut main_thread, element, &attributes, shared_lists, None);
         }
         for attribute in attributes {
             release_qualified_name(&mut main_thread, attribute.name);
@@ -576,7 +587,8 @@ unsafe extern "C" fn create_an_element_for_the_token(
     // AD-HOC: The parser sets up SVG script elements like HTML script elements, matching other engines.
     if script::is_script_element_class(element.class_id()) {
         if !parser.parsing_fragment && parser.scripting_mode != ParserScriptingMode::Fragment {
-            script::set_parser_document(&mut main_thread, element, parser_document);
+            let from_source = !parser.with_tokenizer(|tokenizer| tokenizer.is_reading_inserted_input());
+            script::set_parser_document(&mut main_thread, element, parser_document, from_source);
         }
         if parser.scripting_mode != ParserScriptingMode::Fragment {
             script::set_force_async(&mut main_thread, element, false);
@@ -1147,6 +1159,17 @@ unsafe extern "C" fn handle_element_popped(element: usize) {
     // the user agent must run the update a style block algorithm.
     if style_element::is_style_element_class(node.class_id()) {
         style_element::did_pop_off_parser_stack_of_open_elements(&mut main_thread, node);
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#finish-parsing-the-children
+    // To finish parsing the children of an element element:
+    // 1. Process internal resource links given element's node document.
+    // NB: Only popping an element that a URL's fragment may indicate can change what the links do.
+    if let Some(core) = node.element_core()
+        && core.has_state_flag(ELEMENT_STATE_OPEN_IN_PARSER)
+    {
+        core.set_state_flag(ELEMENT_STATE_OPEN_IN_PARSER, false);
+        crate::html::link::process_internal_resource_links_for_element(&mut main_thread, node.document(), node);
     }
 
     // SAFETY: As above.

@@ -852,6 +852,8 @@ impl Vm {
                 execution_generation: Cell::new(0),
                 primitive_storage_cage_base: Cell::new(primitive_storage_cage_base),
                 heap_region_base: Cell::new(heap_region_base),
+                // SAFETY: LibGC sets up the card table before any heap and never moves it.
+                card_table: Cell::new(unsafe { libgc_api::capi::gc_card_table }),
                 native_function_table_data: Cell::new(native_function_table.as_ptr()),
                 debugger: Cell::new(core::ptr::null_mut()),
                 execution_context_stack_entries: Cell::new(Vec::<ExecutionContextStackEntry>::as_mut_ptr(
@@ -2556,7 +2558,7 @@ impl Vm {
     }
 
     /// push_execution_context_checking_stack_space() of a suspended context that resumes, such as that of a generator.
-    #[inline]
+    #[inline(always)]
     pub fn push_resumed_execution_context_checking_stack_space(
         &self,
         context: NonNull<ExecutionContext>,

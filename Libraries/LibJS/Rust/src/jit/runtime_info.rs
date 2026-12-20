@@ -15,8 +15,8 @@ use libjs_abi::value as nan_box;
 use libjs_jit::bytecode::OpCode;
 use libjs_jit::codegen::{SlowPathCall, slow_path_call};
 use libjs_jit::snapshot::{
-    CellId, DynamicCallLayout, Float64FunctionAddresses, HelperCallAddresses, IntrinsicHelpers, RawNativeResult,
-    RuntimeInfo, RuntimeLayout, RuntimeOffsets, SlowPath, TypeofStrings,
+    BigIntOperationAddresses, CellId, DynamicCallLayout, Float64FunctionAddresses, HelperCallAddresses,
+    IntrinsicHelpers, RawNativeResult, RuntimeInfo, RuntimeLayout, RuntimeOffsets, SlowPath, TypeofStrings,
 };
 use libjs_runtime_macros::jit_function_address;
 
@@ -177,6 +177,7 @@ fn runtime_offsets() -> RuntimeOffsets {
             ExecutionContext,
             caller_is_derived_construct
         )),
+        execution_context_returns_promise_to_caller: offset(offset_of!(ExecutionContext, returns_promise_to_caller)),
         execution_context_new_target: offset(offset_of!(ExecutionContext, new_target)),
         ecmascript_function_environment: offset(ECMASCRIPT_FUNCTION_OBJECT_ENVIRONMENT_OFFSET),
         ecmascript_function_private_environment: offset(offset_of!(
@@ -523,6 +524,7 @@ pub fn runtime_info(
         jit_call: jit_function_address!(super::calls::libjs_jit_call),
         call_forwarding_arguments: jit_function_address!(super::calls::libjs_jit_call_forwarding_arguments),
         finish_direct_call: jit_function_address!(super::calls::libjs_jit_finish_direct_call),
+        finish_async_call: jit_function_address!(super::calls::libjs_jit_finish_async_call),
         prepare_construct: jit_function_address!(super::calls::libjs_jit_prepare_construct),
         construct_result_error: jit_function_address!(super::calls::libjs_jit_construct_result_error),
         finish_direct_construct: jit_function_address!(super::calls::libjs_jit_finish_direct_construct),
@@ -550,6 +552,7 @@ pub fn runtime_info(
         strictly_equals: addresses.strictly_equals,
         primitive_to_string: jit_function_address!(super::calls::libjs_jit_primitive_to_string),
         helper_calls: HelperCallAddresses(super::helper_calls::address),
+        big_int_operations: BigIntOperationAddresses(super::big_int_operations::address),
         float64_functions: Float64FunctionAddresses(super::calls::float64_function_address),
         to_object: jit_function_address!(super::calls::libjs_jit_to_object),
         remember_vm_cache_get: jit_function_address!(super::calls::libjs_jit_remember_vm_cache_get),
@@ -570,6 +573,8 @@ pub fn runtime_info(
         array_constructor: CellId::from_address(realm.intrinsics().array_constructor(vm).as_ptr() as u64),
         heap_region_base: vm.head.heap_region_base.get() as u64,
         heap_region_offset_mask: HEAP_REGION_OFFSET_MASK,
+        card_table: vm.head.card_table.get() as u64,
+        card_shift: libgc_api::layout::CARD_SHIFT as u8,
         primitive_storage_cage_base: vm.head.primitive_storage_cage_base.get() as u64,
         shifted_is_cell_pattern: nan_box::SHIFTED_IS_CELL_PATTERN,
         object_flag_is_function: object_flag::IS_FUNCTION,
@@ -609,6 +614,8 @@ fn dynamic_call_layout(vm: &Vm) -> DynamicCallLayout {
         jit_entry_slot_mask: JIT_ENTRY_SLOT_MASK,
         jit_entry_table_owners: offset(JIT_ENTRY_TABLE_OWNERS_OFFSET),
         metadata_can_inline_call: asm_call_metadata::CAN_INLINE_CALL,
+        metadata_can_inline_async_call: asm_call_metadata::CAN_INLINE_ASYNC_CALL,
+        no_yield_continuation: ExecutionContext::NO_YIELD_CONTINUATION,
         metadata_needs_environment_or_this_value_resolution:
             asm_call_metadata::NEEDS_ENVIRONMENT_OR_THIS_VALUE_RESOLUTION,
         metadata_uses_this: asm_call_metadata::USES_THIS,

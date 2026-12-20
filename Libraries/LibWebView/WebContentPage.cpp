@@ -19,10 +19,12 @@
 #include <LibHTTP/ContentDisposition.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
 #include <LibHTTP/Method.h>
+#include <LibURL/Parser.h>
 #include <LibWakeLock/SystemSleepInhibitor.h>
 #include <LibWebCommon/Geolocation/GeolocationPositionErrorCode.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
+#include <LibWebCommon/HTML/RegistrableDomainSuffix.h>
 #include <LibWebCommon/HTML/URLRewriting.h>
 #include <LibWebCommon/Loader/DownloadFilename.h>
 #include <LibWebCommon/Page/InputEvent.h>
@@ -1057,7 +1059,7 @@ void WebContentPage::did_dispatch_dom_content_loaded(Web::HTML::CrossProcessId n
     navigable->document_did_dispatch_dom_content_loaded(*document);
 }
 
-void WebContentPage::did_create_child_frame(Web::HTML::CrossProcessId parent_frame_id, Web::HTML::CrossProcessId container_document_id, Web::HTML::CrossProcessId frame_id, Web::HTML::HostedNavigableState hosted_state, Web::HTML::PendingSessionHistoryEntryDescriptor initial_history_entry, URL::Origin origin, Web::HTML::EnvironmentId environment_id, Web::HTML::CrossProcessId document_id, Web::HTML::CrossProcessId operation_id)
+void WebContentPage::did_create_child_frame(Web::HTML::CrossProcessId parent_frame_id, Web::HTML::CrossProcessId container_document_id, Web::HTML::CrossProcessId frame_id, Web::HTML::ReplicatedContainerState container_state, Web::HTML::HostedNavigableState hosted_state, Web::HTML::PendingSessionHistoryEntryDescriptor initial_history_entry, URL::Origin origin, Web::HTML::EnvironmentId environment_id, Web::HTML::CrossProcessId document_id, Web::HTML::CrossProcessId operation_id)
 {
     auto& traversable = this->traversable();
 
@@ -1105,13 +1107,11 @@ void WebContentPage::did_create_child_frame(Web::HTML::CrossProcessId parent_fra
         return;
     }
 
-    hosted_state.container.document_active_sandboxing_flag_set = container_document->active_sandboxing_flag_set();
-    hosted_state.container.document_policy_container.embedder_policy = container_document->embedder_policy();
-    hosted_state.container.document_permissions_policy = container_document->permissions_policy();
+    auto container = CanonicalNavigableContainer::create(*container_document, move(container_state));
     traversable.adopt_nested_history_for_created_child(*parent_navigable, *container_document, frame_id);
 
     // 3. Let browsingContext and document be the result of creating a new browsing context and document given element's node document, element, and group.
-    auto document = CanonicalBrowsingContext::create_a_new_browsing_context_and_document(container_document.ptr(), hosted_state.container, *group, document_id, move(environment_id), move(origin)).document;
+    auto document = CanonicalBrowsingContext::create_a_new_browsing_context_and_document(container_document.ptr(), container, *group, document_id, move(environment_id), move(origin)).document;
 
     // 6. Let documentState be a new document state, with
     //    document: document
@@ -1125,7 +1125,7 @@ void WebContentPage::did_create_child_frame(Web::HTML::CrossProcessId parent_fra
     document_state.initiator_origin = document->origin();
     document_state.origin = document->origin();
 
-    traversable.insert(*this, *parent_navigable, *container_document, frame_id, move(hosted_state), initial_entry.release_value(), move(document), operation_id);
+    traversable.insert(*this, *parent_navigable, frame_id, move(container), move(hosted_state), initial_entry.release_value(), move(document), operation_id);
 }
 
 void WebContentPage::did_set_browser_zoom(double factor)
@@ -1625,15 +1625,20 @@ static bool may_synthesize_input(WebContentPage const& page)
     return view.has_value() && view->is_running_webdriver_input_command_in(page);
 }
 
-void WebContentPage::note_extension_click(Web::HTML::CrossProcessId document_id, u64 token, MonotonicTime now)
+bool WebContentPage::consume_extension_user_activation(Web::HTML::CrossProcessId document_id)
 {
-    m_extension_clicks.set(document_id, ExtensionClick { token, now + AK::Duration::from_seconds(30) });
+    auto had_transient_activation = consume_transient_user_activation();
+    auto click = m_extension_clicks.find(document_id);
+    if (click == m_extension_clicks.end() || !click->value->is_active())
+        return had_transient_activation;
+    click->value->consumed = true;
+    return true;
 }
 
 bool WebContentPage::has_extension_user_activation(Web::HTML::CrossProcessId document_id) const
 {
-    auto click = m_extension_clicks.get(document_id);
-    return (click.has_value() && MonotonicTime::now() < click->expires) || has_transient_user_activation();
+    auto click = m_extension_clicks.find(document_id);
+    return (click != m_extension_clicks.end() && click->value->is_active()) || has_transient_user_activation();
 }
 
 bool WebContentPage::has_transient_user_activation() const
@@ -1685,6 +1690,45 @@ void WebContentPage::did_consume_user_activation(Web::HTML::UserActivationConsum
 // https://html.spec.whatwg.org/multipage/interaction.html#activation-notification
 // NB: The renderer ran the steps for input in the document with the given ID, and notified the windows this page hosts.
 //     The windows of the steps that other pages host are notified here.
+// https://html.spec.whatwg.org/multipage/browsers.html#dom-document-domain
+void WebContentPage::did_set_document_domain(Web::HTML::CrossProcessId document_id, URL::Host domain)
+{
+    CanonicalDocument* document = nullptr;
+    for_each_navigable_with_a_hosted_active_document([&](CanonicalNavigable const& navigable) {
+        if (navigable.active_document().id() != document_id)
+            return IterationDecision::Continue;
+        document = const_cast<CanonicalDocument*>(&navigable.active_document());
+        return IterationDecision::Break;
+    });
+    if (!document)
+        return;
+
+    // NB: The steps a navigation takes here compare origins by their domain, so the setter is checked again here. A
+    //     domain that the document could not have set leaves the origins as they are.
+    auto const origin = document->origin();
+    if (origin.is_opaque() || has_flag(document->active_sandboxing_flag_set(), Web::HTML::SandboxingFlagSet::SandboxedDocumentDomain))
+        return;
+    // NB: Only a host as parsing would give it can be one the document set.
+    auto serialized_domain = domain.serialize();
+    auto parsed_domain = URL::Parser::parse_host(serialized_domain);
+    if (!parsed_domain.has_value() || parsed_domain->serialize() != serialized_domain)
+        return;
+    if (!Web::DOM::is_a_registrable_domain_suffix_of_or_is_equal_to(*parsed_domain, origin.host()))
+        return;
+
+    // NB: Every document that shares the origin gets the domain, including sandboxed ones that inherited it.
+    client().for_each_page([&](WebContentPage& page) {
+        page.for_each_navigable_with_a_hosted_active_document([&](CanonicalNavigable const& navigable) {
+            auto& sharing_document = const_cast<CanonicalDocument&>(navigable.active_document());
+            auto const& sharing_origin = sharing_document.origin();
+            if (!sharing_origin.is_opaque() && sharing_origin.identity() == origin.identity())
+                sharing_document.set_origin_domain(*parsed_domain);
+            return IterationDecision::Continue;
+        });
+        return IterationDecision::Continue;
+    });
+}
+
 void WebContentPage::did_notify_about_user_activation(Web::HTML::CrossProcessId document_id)
 {
     // NB: The renderer runs the steps for input the view is delivering to it, and it sends this before it reports that
@@ -2069,6 +2113,21 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
         return;
     }
 
+    if (namespace_name == "commands"sv) {
+        auto answer = Application::extension_registry().command_request(extension->id(), function_name, arguments_json);
+        if (answer.is_error()) {
+            async_deliver_extension_api_response(document_id, {}, request_id, answer.release_error(), {});
+            return;
+        }
+        if (function_name != "getAll"sv)
+            Application::the().extensions_did_change();
+        if (!answer.value().change.is_empty()) {
+            for_each_extension_document(*extension, [&](WebContentPage& page, Web::HTML::CrossProcessId id) { page.async_deliver_extension_event(id, {}, 0, "commands.onChanged"_string, answer.value().change); }, IncludeDocumentsToCommit::Yes);
+        }
+        async_deliver_extension_api_response(document_id, {}, request_id, {}, move(answer.value().result));
+        return;
+    }
+
     if (namespace_name == "cookies"sv) {
         ExtensionCookies::handle_request(*this, *extension, document_id, request_id, function_name, arguments_json);
         return;
@@ -2178,7 +2237,7 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
     // NB: The Hub goes by the activation of the input that it delivered to the page, whatever the process claims. Each
     //     request takes the activation, as the renderer does, so that a page cannot ask again without the user acting
     //     again, and the two agree on what is left of it.
-    if (namespace_name == "permissions"sv && function_name == "request"sv && !consume_transient_user_activation()) {
+    if (namespace_name == "permissions"sv && function_name == "request"sv && !consume_extension_user_activation(document_id)) {
         async_deliver_extension_api_response(document_id, {}, request_id, "permissions.request may only be called from a user input handler"_string, {});
         return;
     }
@@ -2597,7 +2656,7 @@ void WebContentPage::did_reply_to_extension_event(Web::HTML::CrossProcessId docu
         return;
     if (!content_script_extension_uuid.has_value()) {
         auto click = m_extension_clicks.find(document_id);
-        if (click != m_extension_clicks.end() && click->value.token == token)
+        if (click != m_extension_clicks.end() && click->value->token == token)
             m_extension_clicks.remove(click);
     }
     if (!content_script_extension_uuid.has_value() && ExtensionActions::did_reply_to_click(*this, document_id, token, has_listeners))
@@ -3694,12 +3753,12 @@ void WebContentPage::did_update_session_history_entry_navigation_api_state(Web::
     navigable->top_level_traversable().update_session_history_entry_navigation_api_state(*navigable, entry_identity, move(navigation_api_state));
 }
 
-void WebContentPage::did_update_session_history_entry_document_state_navigable_target_name(Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity entry_identity, Utf16String navigable_target_name)
+void WebContentPage::did_set_navigable_target_name(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id, Utf16String navigable_target_name)
 {
     auto navigable = hosted_navigable(navigable_id);
-    if (!navigable.has_value())
+    if (!navigable.has_value() || !hosts_active_document_of(*navigable))
         return;
-    navigable->top_level_traversable().update_session_history_entry_document_state_navigable_target_name(*navigable, entry_identity, move(navigable_target_name));
+    traversable().set_navigable_target_name(*navigable, document_id, move(navigable_target_name));
 }
 
 void WebContentPage::did_change_focused_navigable(Web::HTML::CrossProcessId navigable_id)
@@ -3789,7 +3848,7 @@ void WebContentPage::beforeunload_check_result(Web::HTML::CrossProcessId operati
     traversable().did_receive_beforeunload_check_result(*this, operation_id, result, unload_prompt_shown);
 }
 
-void WebContentPage::changing_navigable_history_job_reached_population(Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::NavigationSourceSnapshot active_document_source_snapshot_params)
+void WebContentPage::changing_navigable_history_job_reached_population(Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Optional<Web::HTML::NavigationSourceSnapshot> active_document_source_snapshot_params)
 {
     traversable().did_receive_changing_navigable_history_job_reached_population(*this, operation_id, navigable_id, move(active_document_source_snapshot_params));
 }
@@ -4269,6 +4328,13 @@ void WebContentPage::begin_navigation_unload_check(CanonicalNavigable& target_na
     auto on_complete = [page = NonnullRefPtr<WebContentPage>(*this), navigable_id = target_navigable.id(), navigation_id](Web::HTML::CheckIfUnloadingIsCanceledResult result) {
         page->did_complete_navigation_unload_check(navigable_id, navigation_id, result);
     };
+    // NB: The navigating process checks this itself where no document could show an unload prompt.
+    if (auto navigation = target_navigable.navigation_with_id(navigation_id)) {
+        if (auto const* checking = navigation->state.get_pointer<CanonicalNavigation::CheckingIfUnloadingIsCanceled>(); checking && checking->start_request.checked_if_unloading_is_canceled) {
+            on_complete(Web::HTML::CheckIfUnloadingIsCanceledResult::Continue);
+            return;
+        }
+    }
     target_navigable.top_level_traversable().check_if_unloading_is_canceled(target_navigable, move(on_complete), navigation_id);
 }
 

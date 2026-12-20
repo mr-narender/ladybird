@@ -243,7 +243,6 @@ set(SOURCES
     HTML/HTMLDocument.cpp
     HTML/HTMLElement.cpp
     HTML/HTMLEmbedElement.cpp
-    HTML/HTMLFrameElement.cpp
     HTML/HTMLHtmlElement.cpp
     HTML/HTMLIFrameElement.cpp
     HTML/HTMLImageElement.cpp
@@ -362,9 +361,11 @@ set(SOURCES
     MathML/MathMLElement.cpp
     MediaClient/AudioDecoder.cpp
     MediaClient/Client.cpp
+    MediaClient/HeldVideoPicture.cpp
     MediaClient/RemoteLiveSource.cpp
     MediaClient/RemoteMediaStream.cpp
     MediaClient/RemotePlaybackManager.cpp
+    MediaClient/RemoteVideoEncoder.cpp
     MediaClient/StreamFormatTracker.cpp
     MediaCapture/CameraVideoSource.cpp
     MediaCapture/CanvasCaptureMediaStreamTrack.cpp
@@ -508,7 +509,6 @@ set(GENERATED_SOURCES
     CSS/Enums.cpp
     CSS/GeneratedCSSNumericFactoryMethods.idl
     CSS/Keyword.cpp
-    CSS/MediaFeatureID.h
     CSS/PropertyID.cpp
     CSS/PseudoClass.h
     CSS/PseudoElement.cpp
@@ -627,13 +627,16 @@ generate_rust_ffi_headers(
         HTML/HTMLDialogElement.h
         HTML/HTMLDirectoryElement.h
         HTML/HTMLDivElement.h
+        HTML/HTMLEmbedElement.h
         HTML/HTMLFieldSetElement.h
         HTML/HTMLFontElement.h
         HTML/HTMLFormElement.h
+        HTML/HTMLFrameElement.h
         HTML/HTMLFrameSetElement.h
         HTML/HTMLHRElement.h
         HTML/HTMLHeadElement.h
         HTML/HTMLHeadingElement.h
+        HTML/HTMLIFrameElement.h
         HTML/HTMLLIElement.h
         HTML/HTMLLabelElement.h
         HTML/HTMLLegendElement.h
@@ -644,6 +647,7 @@ generate_rust_ffi_headers(
         HTML/HTMLMeterElement.h
         HTML/HTMLModElement.h
         HTML/HTMLOListElement.h
+        HTML/HTMLObjectElement.h
         HTML/HTMLOptGroupElement.h
         HTML/HTMLOptionElement.h
         HTML/HTMLOutputElement.h

@@ -86,7 +86,6 @@
 #include <LibWeb/HTML/HTMLFieldSetElement.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
 #include <LibWeb/HTML/HTMLHtmlElement.h>
-#include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLLegendElement.h>
@@ -2036,6 +2035,7 @@ Layout::Node const* Node::layout_node(Layout::BegunRead const& read) const
         VERIFY(staleness != KnownLayoutStaleness::FrameInFlight);
         VERIFY(staleness != KnownLayoutStaleness::LayoutOutOfDate);
         VERIFY(staleness != KnownLayoutStaleness::LayoutTreeNeedsBuild);
+        VERIFY(staleness != KnownLayoutStaleness::TopLayerChangePending);
     }
     return layout_node;
 }
@@ -2330,19 +2330,12 @@ public:
         as<Element>(*element).schedule_list_item_renumber_for_list_owner();
     }
 
-    // NB: The parser's insertions leave the list numbering alone, see RustFFI::InsertionKind::Parser.
-    static void schedule_list_item_renumbering(ReadonlySpan<GC::Ref<Node>> nodes)
+    static void schedule_list_item_renumbering(Node* inserted_list_item)
     {
-        // AD-HOC: An inserted list item can renumber the list-item counter for its list owner's whole list.
-        //         Appending to a forward counter does not change any existing counter value.
-        for (auto& inserted_node : nodes) {
-            if (inserted_node->is_html_li_element()) {
-                auto& list_item = static_cast<Element&>(*inserted_node);
-                if (!final_direct_list_item_does_not_renumber_existing_content(list_item))
-                    list_item.schedule_list_item_renumber_for_list_owner();
-                break;
-            }
-        }
+        // Appending to a forward counter does not change any existing counter value.
+        auto& list_item = as<Element>(*inserted_list_item);
+        if (!final_direct_list_item_does_not_renumber_existing_content(list_item))
+            list_item.schedule_list_item_renumber_for_list_owner();
     }
 
     // https://dom.spec.whatwg.org/#concept-node-remove
@@ -3515,14 +3508,6 @@ public:
                 document.page().picture_in_picture_controller().enqueue_exit(document, nullptr);
             }
             return false;
-        }
-        case RustFFI::FullscreenStep::UnsetIframeFullscreenFlag:
-            if (auto* iframe_element = as_if<HTML::HTMLIFrameElement>(*node))
-                iframe_element->set_iframe_fullscreen_flag(false);
-            return false;
-        case RustFFI::FullscreenStep::IframeFullscreenFlagIsSet: {
-            auto* iframe_element = as_if<HTML::HTMLIFrameElement>(*node);
-            return iframe_element && iframe_element->iframe_fullscreen_flag();
         }
         case RustFFI::FullscreenStep::RequestRenderingUpdate: {
             auto& document = as<Document>(*node);

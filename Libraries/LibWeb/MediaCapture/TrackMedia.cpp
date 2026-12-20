@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AllOf.h>
 #include <AK/ByteString.h>
 #include <LibAudio/RecordStream.h>
 #include <LibAudio/SampleSpecification.h>
@@ -107,6 +108,8 @@ void TrackMedia::notify_video_sinks_of_output_change()
         if (sink->on_output_change)
             sink->on_output_change();
     }
+    // NB: A sink hears that the track is enabled before it is given the pictures that this lets through.
+    give_latest_video_picture_to_sinks();
 }
 
 // Whenever a MediaStreamTrack is muted or disabled (or both) the consumer gets zero-information-content, which means
@@ -116,11 +119,13 @@ void TrackMedia::notify_video_sinks_of_output_change()
 void TrackMedia::video_enabled_state_changed()
 {
     // NB: While the track is disabled, its sinks make their own black frames. A source of pictures isn't encoded until
-    //     the track is enabled again, which starts its sinks over from a key frame. A source of encoded frames goes on
-    //     giving them, which tells the sinks the size of its pictures.
+    //     the track is enabled again, which starts its sinks over from a key frame, and the sinks that take pictures
+    //     are given the latest once they hear of the change. A source of encoded frames goes on giving them, which
+    //     tells the sinks the size of its pictures.
     if (m_video_picture_source) {
         stop_video_encoders();
         encode_last_video_picture();
+        want_latest_video_picture_in_sinks();
     }
 }
 
@@ -129,7 +134,6 @@ void TrackMedia::leave_source()
     // NB: Every track of a device holds a stream of it, and the process keeps the device's capture open while any does.
     stop_audio_capture();
     stop_video_encoders();
-    m_last_video_picture = nullptr;
     if (auto source = move(m_video_picture_source))
         source->remove_track(*m_track);
     if (auto source = move(m_encoded_video_source))
@@ -168,11 +172,9 @@ void TrackMedia::share_source_with_clone(TrackMedia& clone)
     }
     if (clone_is_live && m_track->is_audio() && m_platform_device_id.has_value())
         clone.start_audio_capture();
-    if (clone_is_live && m_video_picture_source) {
+    // NB: The clone shows the source's latest picture without waiting for a new one.
+    if (clone_is_live && m_video_picture_source)
         clone.set_video_picture_source(*m_video_picture_source);
-        // The clone shows what this track is showing, without waiting for the source to have something new.
-        clone.m_last_video_picture = m_last_video_picture;
-    }
     // NB: The clone of a track whose source gives encoded frames starts from that source's next key frame, which its
     //     sinks ask for as they are added.
     if (clone_is_live && m_encoded_video_source)
@@ -203,7 +205,13 @@ void TrackMedia::deliver_audio_frames(float const* samples, size_t frame_count, 
 void TrackMedia::add_video_sink(NonnullRefPtr<VideoFrameSink> sink)
 {
     sink->needs_key_frame = true;
-    m_video_sinks.append(move(sink));
+    m_video_sinks.append(sink);
+    if (lends_pictures_to(*sink)) {
+        // NB: The source may not have another picture for a while: a canvas has one when it is next drawn to.
+        sink->wants_picture = true;
+        give_latest_video_picture_to_sinks();
+        return;
+    }
     request_video_key_frame();
 }
 
@@ -225,6 +233,20 @@ static Media::CodecID codec_for(VideoFrameSink const& sink)
     return sink.codec.value_or(VideoTrackEncoder::supported_codecs().first());
 }
 
+// A sink that takes pictures is given the source's latest as it is, unless the sink says that it can't take that one.
+bool TrackMedia::lends_pictures_to(VideoFrameSink const& sink) const
+{
+    if (!m_video_picture_source || !sink.takes_picture)
+        return false;
+    auto const& picture = m_video_picture_source->latest_frame();
+    return !picture.has_value() || sink.takes_picture(*picture);
+}
+
+bool TrackMedia::encodes_for(VideoFrameSink const& sink, Media::CodecID codec) const
+{
+    return !lends_pictures_to(sink) && codec_for(sink) == codec;
+}
+
 void TrackMedia::deliver_video_frame(EncodedVideoFrame const& frame)
 {
     remove_detached_video_sinks();
@@ -239,7 +261,7 @@ bool TrackMedia::give_video_frame_to_sinks(EncodedVideoFrame const& frame, bool 
     // A sink may remove itself, or add another, while it is given the frame.
     auto sinks = m_video_sinks;
     for (auto const& sink : sinks) {
-        if (codec_of_sinks.has_value() && codec_for(sink) != codec_of_sinks.value())
+        if (codec_of_sinks.has_value() && !encodes_for(sink, codec_of_sinks.value()))
             continue;
         if (!is_rendering) {
             sink->needs_key_frame = true;
@@ -258,11 +280,13 @@ bool TrackMedia::give_video_frame_to_sinks(EncodedVideoFrame const& frame, bool 
 
 void TrackMedia::request_video_key_frame()
 {
-    if (m_video_picture_source || m_last_video_picture) {
+    if (m_video_picture_source) {
         for (auto& [_, encoder] : m_video_encoders)
             encoder->request_key_frame();
         // The source may not have another picture for a while: a canvas has one when it is next drawn to.
         encode_last_video_picture();
+        want_latest_video_picture_in_sinks();
+        give_latest_video_picture_to_sinks();
         return;
     }
     if (m_encoded_video_source)
@@ -289,56 +313,123 @@ void TrackMedia::set_video_picture_source(NonnullRefPtr<VideoPictureSource> sour
     source->add_track(*m_track);
 }
 
-void TrackMedia::deliver_video_picture(NonnullRefPtr<Media::I420Picture> picture, MonotonicTime captured_at)
+Optional<Gfx::IntSize> TrackMedia::video_picture_size() const
+{
+    if (!m_video_picture_source)
+        return {};
+    auto const& frame = m_video_picture_source->latest_frame();
+    if (!frame.has_value())
+        return {};
+    return frame->size();
+}
+
+void TrackMedia::source_delivered_video_picture(MonotonicTime captured_at, bool size_changed)
 {
     if (m_track->track_ready_state() != MediaStreamTrackState::Live)
         return;
-    auto size_changed = !m_last_video_picture || m_last_video_picture->width() != picture->width() || m_last_video_picture->height() != picture->height();
-    m_last_video_picture = move(picture);
     // The sinks of a disabled track are given no pictures, so they hear of their size this way.
     if (!m_track->enabled() && size_changed)
         notify_video_sinks_of_output_change();
+    m_last_video_picture_time = MonotonicTime::now();
+    // NB: A sink can take this picture as it is and the one before it encoded.
+    stop_unwanted_video_encoders();
+    want_latest_video_picture_in_sinks();
+    give_latest_video_picture_to_sinks(captured_at);
     encode_last_video_picture(captured_at);
 }
 
-// Everything that takes a track's video takes it encoded: an element plays it through a pipeline in another process,
-// which decodes what it is sent, and a sender sends it. A sender says which codec it sends.
+void TrackMedia::want_latest_video_picture_in_sinks()
+{
+    for (auto const& sink : m_video_sinks) {
+        if (sink->takes_picture)
+            sink->wants_picture = true;
+    }
+}
+
+// An element plays a track's pictures through a pipeline in another process, which copies each picture out of the
+// memory that it is in. Until then, the sink holds the frame, and the source lends no other frame to the sinks of its
+// tracks, so that they hold one frame between them.
+void TrackMedia::give_latest_video_picture_to_sinks(Optional<MonotonicTime> captured_at)
+{
+    if (!m_video_picture_source || m_track->track_ready_state() != MediaStreamTrackState::Live || m_track->output_is_disabled())
+        return;
+    auto source = NonnullRefPtr { *m_video_picture_source };
+    auto const& picture = source->latest_frame();
+    if (!picture.has_value())
+        return;
+    auto stamp = captured_at.value_or(MonotonicTime::now());
+    // A sink may remove itself, or add another, while it is given the picture.
+    auto sinks = m_video_sinks;
+    for (auto const& sink : sinks) {
+        if (!lends_pictures_to(sink) || !sink->on_picture || !sink->wants_picture || sink->holds_picture)
+            continue;
+        if (!source->may_lend_latest_frame())
+            break;
+        sink->wants_picture = false;
+        sink->holds_picture = true;
+        // NB: A picture that the sink takes encoded later starts it over from a key frame.
+        sink->needs_key_frame = true;
+        source->did_lend_latest_frame();
+        sink->on_picture(*picture, stamp, [sink, source] {
+            sink->holds_picture = false;
+            source->lent_frame_returned();
+        });
+        start_video_refresh();
+    }
+}
+
+// A sender takes a track's video encoded, and says which codec it sends.
 // FIXME: A sender should encode for itself, at the bitrate that was negotiated for it and that the network allows.
 void TrackMedia::encode_last_video_picture(Optional<MonotonicTime> captured_at)
 {
     remove_detached_video_sinks();
-    if (!m_last_video_picture || m_video_sinks.is_empty())
+    if (!m_video_picture_source || all_of(m_video_sinks, [&](auto const& sink) { return lends_pictures_to(sink); }))
+        return;
+    auto const& picture = m_video_picture_source->latest_frame();
+    if (!picture.has_value())
         return;
     // The sinks of a disabled track make their own black frames. A muted track has nothing new to give, so its sinks
     // keep the last picture they were given.
-    if (m_track->output_is_disabled())
+    if (m_track->output_is_disabled()) {
+        // NB: Only the source keeps a picture that its tracks don't encode.
+        discard_pending_video_frames();
         return;
-    auto picture = NonnullRefPtr { *m_last_video_picture };
+    }
 
     auto now = MonotonicTime::now();
-    m_last_video_encode_time = now;
-
     for (auto const& sink : m_video_sinks) {
         auto codec = codec_for(sink);
-        if (m_video_encoders.contains(codec))
+        if (lends_pictures_to(sink) || m_video_encoders.contains(codec))
             continue;
-        m_video_encoders.set(codec, VideoTrackEncoder::create(codec, [weak_self = GC::Weak { *this }](Media::CodecID codec_id, bool is_key_frame, MonotonicTime captured_at, ByteBuffer data) {
+        m_video_encoders.set(codec, VideoTrackEncoder::create(codec, m_video_picture_source->frame_lending_queue(), [weak_self = GC::Weak { *this }](Media::CodecID codec_id, bool is_key_frame, MonotonicTime captured_at, ByteBuffer data) {
             if (auto self = weak_self.ptr())
                 self->deliver_encoded_video_picture({ .codec_id = codec_id, .is_key_frame = is_key_frame, .captured_at = captured_at, .data = data.bytes() });
         }));
     }
     for (auto& [_, encoder] : m_video_encoders)
-        encoder->encode(picture, captured_at.value_or(now));
+        encoder->encode(*picture, captured_at.value_or(now));
+    start_video_refresh();
+}
 
-    // Repeat the last picture of an idle source so receivers can distinguish it from a lost stream and detect gaps.
-    if (!m_video_refresh_timer) {
-        m_video_refresh_timer = Core::Timer::create_repeating(VIDEO_REFRESH_INTERVAL, [weak_self = GC::Weak { *this }] {
-            auto self = weak_self.ptr();
-            if (self && MonotonicTime::now() - self->m_last_video_encode_time >= VIDEO_REFRESH_INTERVAL)
-                self->encode_last_video_picture();
-        });
-        m_video_refresh_timer->start();
-    }
+// Repeats the last picture of an idle source. The receivers of a sender can then distinguish it from a lost stream and
+// detect gaps, and an element shows the picture, which its playback holds back as late until it learns what follows.
+// NB: A source is idle when it gives no picture. A picture that only some of the sinks are given, such as a new sink,
+//     does not put off the next one for the others.
+void TrackMedia::start_video_refresh()
+{
+    if (m_video_refresh_timer)
+        return;
+    m_video_refresh_timer = Core::Timer::create_repeating(VIDEO_REFRESH_INTERVAL, [weak_self = GC::Weak { *this }] {
+        auto self = weak_self.ptr();
+        auto now = MonotonicTime::now();
+        if (!self || now - self->m_last_video_picture_time < VIDEO_REFRESH_INTERVAL)
+            return;
+        self->m_last_video_picture_time = now;
+        self->want_latest_video_picture_in_sinks();
+        self->give_latest_video_picture_to_sinks();
+        self->encode_last_video_picture();
+    });
+    m_video_refresh_timer->start();
 }
 
 void TrackMedia::deliver_encoded_video_picture(EncodedVideoFrame const& frame)
@@ -356,14 +447,14 @@ void TrackMedia::stop_unwanted_video_encoders()
 {
     Vector<Media::CodecID> unwanted;
     for (auto& [codec, _] : m_video_encoders) {
-        if (!m_video_sinks.contains([&](auto const& sink) { return codec_for(sink) == codec; }))
+        if (!m_video_sinks.contains([&](auto const& sink) { return encodes_for(sink, codec); }))
             unwanted.append(codec);
     }
     for (auto codec : unwanted) {
         if (auto encoder = m_video_encoders.take(codec); encoder.has_value())
             (*encoder)->stop();
     }
-    if (m_video_encoders.is_empty())
+    if (m_video_encoders.is_empty() && !m_video_sinks.contains([&](auto const& sink) { return lends_pictures_to(sink); }))
         m_video_refresh_timer = nullptr;
 }
 
@@ -373,6 +464,12 @@ void TrackMedia::stop_video_encoders()
     for (auto& [_, encoder] : m_video_encoders)
         encoder->stop();
     m_video_encoders.clear();
+}
+
+void TrackMedia::discard_pending_video_frames()
+{
+    for (auto& [_, encoder] : m_video_encoders)
+        encoder->discard_pending_frame();
 }
 
 void TrackMedia::start_audio_capture(GC::Ptr<GC::Function<void(ErrorOr<void>)>> on_started)
@@ -466,6 +563,7 @@ void TrackMedia::audio_source_ended()
 
 void TrackMedia::video_source_ended()
 {
+    discard_pending_video_frames();
     // A track that some MediaDevices made ends in a task, with its ended event; any other has nobody to tell.
     if (auto media_devices = m_media_devices.ptr())
         media_devices->track_source_ended({}, *m_track);

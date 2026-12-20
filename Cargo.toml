@@ -50,6 +50,7 @@ members = [
     "Meta/Fuzzers/WasmParser",
     "Meta/RustBuildSupport",
     "Services/Compositor/Rust",
+    "Services/Hub/Rust",
     "Services/MediaServer/Rust",
     "Services/RequestServer/Rust",
     "Services/VideoDecoderServer/Rust",
@@ -82,7 +83,7 @@ opt-level = 3
 debug = "line-tables-only"
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "deny", check-cfg = ["cfg(ladybird_gc_lints)", "cfg(ladybird_pgo_generate)"] }
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(ladybird_gc_lints)", "cfg(ladybird_pgo_generate)", "cfg(ladybird_shared_libs)"] }
 
 [workspace.lints.clippy]
 all = "deny" # includes lintgroups: correctness, suspicious, style, complexity, perf

@@ -339,15 +339,10 @@ impl Clone for PaintableRowsRef<'_> {
 pub(crate) trait PaintableRowsRead: PaintRead + Deref<Target = LayoutNodeArena> {}
 
 /// A row's paintable data, for writing. See [`RowMut`].
-pub(crate) type PaintableDataMut<'a> =
-    RowMut<&'a mut CowColumn<PaintableData, PAINTABLE_SLOTS_PER_CHUNK>, PaintableData, PAINTABLE_SLOTS_PER_CHUNK>;
+pub(crate) type PaintableDataMut<'a> = RowMut<'a, PaintableData, PAINTABLE_SLOTS_PER_CHUNK>;
 
 /// A row's committed side data, for writing. See [`RowMut`].
-pub(crate) type CommittedSideDataMut<'a> = RowMut<
-    &'a mut CowColumn<CommittedSideData, PAINTABLE_SLOTS_PER_CHUNK>,
-    CommittedSideData,
-    PAINTABLE_SLOTS_PER_CHUNK,
->;
+pub(crate) type CommittedSideDataMut<'a> = RowMut<'a, CommittedSideData, PAINTABLE_SLOTS_PER_CHUNK>;
 
 /// A view of the live rows that writes them, and the rest of the arena.
 pub(crate) trait PaintableRowsWrite: PaintableRowsRead + DerefMut<Target = LayoutNodeArena> {
@@ -546,10 +541,12 @@ impl PaintableRowStore {
     pub(crate) fn report_memory(&self, report: &mut crate::layout::memory_report::LayoutMemoryReport) {
         use crate::layout::memory_report::LayoutMemoryOwner;
         let mut links = Vec::new();
-        let committed_links = self.committed_fragment_links.heap_size(&mut report.sizer, |slot, _| {
-            links.extend(slot.link.as_ref().map(|link| link.fragment.clone()));
-            slot.link.as_ref().map_or(0, |link| link.placement.heap_bytes())
-        });
+        let committed_links = self
+            .committed_fragment_links
+            .heap_size(&mut report.sizer, |slot, sizer| {
+                links.extend(slot.link.as_ref().map(|link| link.fragment.clone()));
+                slot.link.as_ref().map_or(0, |link| link.placement.heap_bytes(sizer))
+            });
         report.add(LayoutMemoryOwner::CommittedLinks, committed_links);
         for fragment in &links {
             report.add_fragment_tree(fragment);
@@ -779,8 +776,6 @@ impl LayoutNodeArena {
             nodes,
             paint_facts,
             rows: store.rows.publish(),
-            // Borrowed rather than reached through `&mut`, so a publication that a host read makes while
-            // a writer of the columns is still on the stack panics instead of racing it.
             fragment_links: store.committed_fragment_links.publish(),
             side_data: store.committed_side_data.publish(),
             stacking_context_entries: store.stacking_context_entries.publish(),

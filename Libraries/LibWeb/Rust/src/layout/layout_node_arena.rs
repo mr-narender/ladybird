@@ -21,6 +21,7 @@ use crate::css::style::{
     engine_sample::NeedsHost,
     layout_style::{AnonymousStyleKind, AnonymousStyleOverrides, DerivedStyleRecord, LayoutStyle},
 };
+use crate::dom::node_class::NodeClassId;
 use crate::fork_vec::ForkVec;
 use crate::layout::ComputedValuesView;
 use crate::layout::CssPixels;
@@ -47,7 +48,7 @@ pub(crate) mod main_thread_entries;
 mod planned_rows;
 mod text_box_trim;
 
-pub(crate) use installed_styles::{ElementInstall, StyledRows};
+pub(crate) use installed_styles::StyledRows;
 pub(crate) use planned_rows::{
     PlannedLinks, PlannedPreOrderLabels, planned_element_row_notes_its_style, planned_record_style_facts,
     planned_style_facts_for_kind, planned_style_flags, planned_style_may_have_facts,
@@ -690,9 +691,8 @@ pub(super) enum AncestorIntrinsicSizes {
 
 pub(crate) type ShellFactory = (*mut c_void, unsafe extern "C" fn(*mut c_void, NodeSlotId, NodeKind));
 
-/// How the host learns what boxes a DOM node has. The identity is 0 for the document, which has
-/// none of its own. The callback must not reenter the arena: it runs while the arena is changing
-/// the bindings it would read.
+/// The callback records box presence for the document (identity 0), embed elements and
+/// hosts without a DOM node table. It must not reenter the arena.
 #[derive(Clone, Copy)]
 pub(crate) struct BoxPresenceHost(*mut c_void, unsafe extern "C" fn(*mut c_void, u32, u8));
 
@@ -718,11 +718,29 @@ impl DueBoxPresence {
     }
 
     /// Tells the host, if it listens.
-    pub(crate) fn tell(self, _: &MainThread) {
+    pub(crate) fn tell(self, main_thread: &MainThread) {
         let Some(BoxPresenceHost(context, callback)) = self.host else {
             return;
         };
         for (style_node, bits) in self.nodes {
+            // The document has no style identity. An embed element needs its rendering
+            // change steps, which the callback runs. For the rest the callback would just look
+            // up the node in this same table and set these two flags.
+            if let Some(host) = main_thread.host()
+                && let Some(id) = StyleNodeID::from_raw(style_node)
+            {
+                let Some(node) = host.engine_memo().style_nodes.node(id) else {
+                    continue;
+                };
+                if node.class_id() != NodeClassId::HTMLEmbedElement {
+                    node.cpp_flags().set_box_presence(
+                        bits & BOX_PRESENCE_HAS_LAYOUT_BOX != 0,
+                        bits & BOX_PRESENCE_HAS_COMMITTED_BOX != 0,
+                    );
+                    continue;
+                }
+            }
+
             // SAFETY: Registration and unregistration keep the host context live, and the host does not reenter the
             // arena.
             unsafe { callback(context, style_node, bits) };
@@ -2472,6 +2490,11 @@ impl LayoutNodeArena {
             }
             BoundNode::Document => bound_rows.set_viewport_row(replacement),
         };
+        if replacement.is_invalid()
+            && let BoundNode::Identity(style_node) = node
+        {
+            self.gather_layout_style_snapshot_box_loss(style_node);
+        }
         if replacement != id {
             self.notify_box_presence(node);
         }
@@ -3061,15 +3084,11 @@ impl LayoutNodeArena {
         crate::css::computed_values::style_payloads_layout_inputs_equal(previous, new, is_svg_box)
     }
 
-    /// Applies `rows`, the rows of a style update a frame applies ahead of the host, to the boxes of their elements,
-    /// as the host's install of each row does: the row's record, the styles the box's anonymous descendants inherit, and
-    /// the relayout the move asks for. Answers the rows it applied, by element, or why it applied none: a row's box is
-    /// one the host styles in a way of its own. The host installs the rows on the elements once the frame has landed.
     /// Whether the box `slot` is one only the host styles. Replaced content, form controls, list items, tables and SVG
     /// take facts from their element the host publishes as it styles them, and a box that holds a style of the arena's
     /// or one the host pins is styled in a way of its own. So is a table box, whose wrapper may take properties of it
     /// and so give it a style of the arena's, which its layout node hears of only as the host installs its record.
-    pub(crate) fn box_is_styled_by_host(&self, slot: NodeSlotId) -> bool {
+    fn box_is_styled_by_host(&self, slot: NodeSlotId) -> bool {
         let parent = self.data(slot).parent.get();
         !matches!(
             self.data(slot).kind.get(),
@@ -5128,9 +5147,6 @@ impl LayoutNodeArena {
     /// Queues what the host is to hear of the boxes `node` has now, once the change under way is over. No row list may
     /// be borrowed here. A pseudo-element's boxes stay unmirrored, since nothing on the DOM side reads them as a bit.
     fn notify_box_presence(&mut self, node: BoundNode) {
-        if let BoundNode::Identity(style_node) = node {
-            self.gather_layout_style_snapshot_box_loss(style_node);
-        }
         if self.box_presence_host.is_none() {
             return;
         }
@@ -7202,18 +7218,20 @@ impl LayoutNodeArena {
         taken
     }
 
-    pub(crate) fn dom_offset_for_rendered_text_offset(
-        &self,
-        id: NodeSlotId,
-        offset: usize,
-        boundary: RenderedTextBoundary,
-    ) -> usize {
-        if !self.node_kind_if_live(id).is_some_and(super::node_facts::kind_is_text) {
-            return offset;
+    /// The rendered range of a fragment has several boundaries in the same text.
+    pub(super) fn dom_offset_mapper(&self, id: NodeSlotId) -> impl Fn(usize, RenderedTextBoundary) -> usize + '_ {
+        let text = self
+            .node_kind_if_live(id)
+            .is_some_and(super::node_facts::kind_is_text)
+            .then(|| {
+                self.text_content(id)
+                    .expect("text must be published before mapping rendered offsets")
+            });
+        move |offset, boundary| {
+            text.map_or(offset, |content| {
+                content.dom_offset_for_rendered_text_offset(offset, boundary)
+            })
         }
-        self.text_content(id)
-            .expect("text must be published before mapping rendered offsets")
-            .dom_offset_for_rendered_text_offset(offset, boundary)
     }
 
     fn data_mut(&mut self, index: u32) -> &mut NodeData {

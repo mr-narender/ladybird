@@ -1391,11 +1391,16 @@ impl RetainedState {
         node: StyleNodeID,
         record: Option<std::sync::Arc<super::pipeline::Record>>,
     ) {
-        let style_record = record.as_deref().map_or(0, bridge::host_record_identity);
-        let available = style_record != 0
-            && record
-                .as_deref()
-                .is_some_and(|record| self.record_supports_size_queries(node, record));
+        let available = record.as_deref().is_some_and(|record| {
+            self.record_supports_size_queries(node, record) && bridge::host_record_identity(record) != 0
+        });
+        // The host resolves rem units using the root font, which can change
+        // during a style update.
+        if self.projection.adjustment_facts(node) & bridge::element_adjustment_fact::IS_DOCUMENT_ELEMENT != 0 {
+            let style_record = record.as_deref().map_or(0, bridge::host_record_identity);
+            self.held_root_font_inputs = computed::FinalStyleRecordID::from_raw(style_record)
+                .and_then(|record| self.root_font_inputs_from_record(record));
+        }
         let previous = self.held_style_records.set(node, record);
         if let Some(previous) = previous
             && let Some(current) = self.held_style_records.get(node)
@@ -1404,12 +1409,6 @@ impl RetainedState {
                 .note_held_record_change(node, previous, current);
         }
         self.size_container_queries.set_availability(node, available);
-        // A `rem` the host resolves reads the font of the record it holds for the document element,
-        // which it can install in the middle of a style update.
-        if self.projection.adjustment_facts(node) & bridge::element_adjustment_fact::IS_DOCUMENT_ELEMENT != 0 {
-            self.held_root_font_inputs = computed::FinalStyleRecordID::from_raw(style_record)
-                .and_then(|record| self.root_font_inputs_from_record(record));
-        }
     }
 
     /// Record the style record the pseudo-element `target` of an element holds; zero is
@@ -2015,10 +2014,12 @@ impl StyleEngine {
     /// transaction, and the engine settles it where it can.
     #[cfg(test)]
     pub fn set_shadow_root(&mut self, host: StyleNodeID, shadow_root: StyleNodeID) {
-        let attached = self
+        if let Some(attached) = self
             .retained
-            .write_projection_for_test(|writes| writes.set_shadow_root(host, shadow_root));
-        self.note_shadow_root(host, attached);
+            .write_projection_for_test(|writes| writes.set_shadow_root(host, shadow_root))
+        {
+            self.note_shadow_root(host, attached);
+        }
     }
 
     /// Write the element facts the style computation's adjustments read, as the host does, and publish them.
@@ -2164,27 +2165,6 @@ impl StyleEngine {
         }
         self.defer_element_style_input(node, reaction, inherited_style_groups);
         self.host.deferred_element_style_inputs_are_pending = true;
-    }
-
-    pub fn absorb_element_style_input(&mut self, node: StyleNodeID, reaction: u8, inherited_style_groups: u8) -> u32 {
-        let Some(&DeferredElementStyleInput {
-            reaction: pending_reaction,
-            inherited_style_groups: pending_inherited_style_groups,
-        }) = self.host.deferred_element_style_inputs.get(&node)
-        else {
-            return 0;
-        };
-        // A descendant recompute asks nothing of the element its own reaction does not answer, and
-        // the applied reaction carries what it asks of the descendants to the element's children.
-        if pending_reaction & !reaction & !input_types::STYLE_REACTION_RECOMPUTE_DESCENDANT_STYLES != 0
-            || pending_inherited_style_groups & !inherited_style_groups != 0
-        {
-            return 0;
-        }
-        self.host.deferred_element_style_inputs.remove(&node);
-        self.host.deferred_element_style_inputs_moved = true;
-        u32::from(reaction | pending_reaction)
-            | (u32::from(inherited_style_groups | pending_inherited_style_groups) << 8)
     }
 
     /// The element style inputs the engine defers, by element, where they moved since the last time they were taken.
@@ -2454,20 +2434,15 @@ impl StyleEngine {
         self.replace_rule_version(rule, version);
     }
 
-    /// Make the identities the host minted live, ahead of anything the host records about their
-    /// nodes. Mints are batched because a call per node is exactly the boundary shape this design
-    /// rules out.
-    pub fn mint_style_nodes(&mut self, nodes: &[u32]) {
-        for node in nodes.iter().filter_map(|&raw| StyleNodeID::from_raw(raw)) {
-            if node.text_index().is_some() {
-                self.retained.tree.mint_text(node);
-            } else {
-                self.retained.tree.mint_element(node);
-                #[cfg(test)]
-                self.retained.write_projection_for_test(|writes| writes.mint([node]));
-                self.retained.counters.bump(Counter::StyleNodesAllocated);
-            }
-        }
+    /// Make a batch of element identities live before applying its inputs.
+    pub(super) fn mint_style_elements(&mut self, nodes: &super::identities::MintedElements) {
+        self.retained.tree.mint_elements(nodes);
+        #[cfg(test)]
+        self.retained
+            .write_projection_for_test(|writes| writes.mint(nodes.iter()));
+        self.retained
+            .counters
+            .add(Counter::StyleNodesAllocated, nodes.len() as u64);
     }
 
     #[cfg(test)]
