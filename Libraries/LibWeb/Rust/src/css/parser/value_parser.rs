@@ -301,6 +301,7 @@ fn property_uses_special_keyword_parser(property: u16) -> bool {
             | property_id::TRANSITION_PROPERTY
             | property_id::TRANSLATE
             | property_id::VIEW_TRANSITION_CLASS
+            | property_id::TEXT_AUTOSPACE
             | property_id::WHITE_SPACE
             | property_id::WHITE_SPACE_TRIM
             | property_id::WILL_CHANGE
@@ -1583,6 +1584,43 @@ fn parse_keyword_combination_property(property: u16, values: &[ComponentValue]) 
                     }
                 });
                 keyword_value_list(keywords)
+            }
+        }
+        // https://drafts.csswg.org/css-text-4/#text-autospace-property
+        // normal | <autospace> | auto
+        // <autospace> = no-autospace | [ ideograph-alpha || ideograph-numeric || punctuation ] || [ insert | replace ]
+        property_id::TEXT_AUTOSPACE => {
+            if keywords.len() == 1 && matches!(keywords[0], keyword::NORMAL | keyword::AUTO | keyword::NO_AUTOSPACE) {
+                StyleValueData::Keyword { keyword: keywords[0] }
+            } else {
+                let order = [
+                    keyword::IDEOGRAPH_ALPHA,
+                    keyword::IDEOGRAPH_NUMERIC,
+                    keyword::PUNCTUATION,
+                    keyword::INSERT,
+                    keyword::REPLACE,
+                ];
+                let is_mode = |value: &u16| matches!(*value, keyword::INSERT | keyword::REPLACE);
+                // NB: The spacing classes form one operand of the outer ||, so a mode can only come before or after
+                //     all of them.
+                let mode_splits_classes = keywords.len() > 2 && keywords[1..keywords.len() - 1].iter().any(is_mode);
+                if keywords.iter().any(|value| !order.contains(value))
+                    || keywords.iter().filter(|value| is_mode(value)).count() > 1
+                    || mode_splits_classes
+                {
+                    return ParseOutcome::Invalid;
+                }
+                let original_length = keywords.len();
+                keywords.sort_by_key(|value| order.iter().position(|candidate| candidate == value));
+                keywords.dedup();
+                if keywords.len() != original_length {
+                    return ParseOutcome::Invalid;
+                }
+                if keywords.len() == 1 {
+                    StyleValueData::Keyword { keyword: keywords[0] }
+                } else {
+                    keyword_value_list(keywords)
+                }
             }
         }
         property_id::WHITE_SPACE_TRIM => {
@@ -6496,6 +6534,21 @@ fn parse_css_value_after_substitution_scan(
         }
         return ParseOutcome::NotHandled;
     }
+    // These longhands take only keywords. Use the keyword already found
+    // above before trying the parsers that cover groups of properties.
+    if property_id == property_id::DISPLAY {
+        return parse_display_keyword(values, single_keyword);
+    }
+    if property_id == property_id::POSITION {
+        let Some(keyword) = single_keyword else {
+            return ParseOutcome::Invalid;
+        };
+        return if property_accepted_keywords(property_id).binary_search(&keyword).is_ok() {
+            ParseOutcome::Parsed(shared_style_value(StyleValueData::Keyword { keyword }))
+        } else {
+            ParseOutcome::Invalid
+        };
+    }
     let font_outcome = parse_font_property(context, property_id, values);
     if !matches!(font_outcome, ParseOutcome::NotHandled) {
         return font_outcome;
@@ -6517,6 +6570,7 @@ fn parse_css_value_after_substitution_scan(
         property_id::CONTAIN
             | property_id::CONTAINER_TYPE
             | property_id::POSITION_VISIBILITY
+            | property_id::TEXT_AUTOSPACE
             | property_id::TEXT_DECORATION_LINE
             | property_id::TOUCH_ACTION
             | property_id::WHITE_SPACE_TRIM
@@ -6595,16 +6649,6 @@ fn parse_css_value_after_substitution_scan(
     if matches!(property_id, property_id::FILL | property_id::STROKE) {
         return parse_paint_property(context, property_id, values);
     }
-    if property_id == property_id::POSITION {
-        let Some(keyword) = single_keyword else {
-            return ParseOutcome::Invalid;
-        };
-        return if property_accepted_keywords(property_id).binary_search(&keyword).is_ok() {
-            ParseOutcome::Parsed(shared_style_value(StyleValueData::Keyword { keyword }))
-        } else {
-            ParseOutcome::Invalid
-        };
-    }
     if matches!(property_id, property_id::BACKGROUND_REPEAT | property_id::MASK_REPEAT) {
         return parse_repeat_property(values);
     }
@@ -6657,9 +6701,6 @@ fn parse_css_value_after_substitution_scan(
     let anchor_fit_outcome = parse_anchor_fit_property(context, property_id, values);
     if !matches!(anchor_fit_outcome, ParseOutcome::NotHandled) {
         return anchor_fit_outcome;
-    }
-    if property_id == property_id::DISPLAY {
-        return parse_display_keyword(values, single_keyword);
     }
     let color_outcome = parse_color_property(context, property_id, values);
     if !matches!(color_outcome, ParseOutcome::NotHandled) {
@@ -6792,9 +6833,9 @@ pub(crate) fn parse_css_value_from_source(
     property_id: u16,
     source: TokenizerInput<'_>,
 ) -> ParseOutcome {
-    match component_values_from_source(source) {
+    match &component_values_from_source(source) {
         Ok(values) => {
-            if property_id == property_id::CUSTOM || contains_arbitrary_substitution_function(&values) {
+            if property_id == property_id::CUSTOM || contains_arbitrary_substitution_function(values) {
                 // NB: Only such a value keeps its text, so only it is tokenized with it.
                 let mut source_utf16 = Vec::with_capacity(source.len());
                 source.append_to(&mut source_utf16);
@@ -6803,7 +6844,7 @@ pub(crate) fn parse_css_value_from_source(
                     Err(()) => ParseOutcome::NotHandled,
                 }
             } else {
-                parse_css_value_after_substitution_scan(context, property_id, &values, &[], Default::default())
+                parse_css_value_after_substitution_scan(context, property_id, values, &[], Default::default())
             }
         }
         Err(()) => ParseOutcome::NotHandled,
@@ -6857,8 +6898,8 @@ pub(crate) fn parse_standalone_property_value(
     }
 }
 
-/// Parses an attribute value as one value of the primitive CSS value type `value_type`, as C++'s parse_css_type() does
-/// with the parsing params of a document, which is in quirks mode or not.
+/// Parses an attribute value as one value of the primitive CSS value type `value_type`, in a document that is in quirks
+/// mode or not.
 pub(crate) fn parse_attribute_as_css_type(
     in_quirks_mode: bool,
     value_type: u8,
@@ -6873,7 +6914,7 @@ pub(crate) fn parse_attribute_as_css_type(
         random_function_index: Some(&random_function_index),
         ..ParseContext::default()
     };
-    // NB: C++ accepts any value of the type that a float can hold.
+    // NB: This is the range of a single precision float.
     parse_entire_css_primitive_from_source(
         &context,
         value_type,
@@ -6883,8 +6924,8 @@ pub(crate) fn parse_attribute_as_css_type(
     )
 }
 
-/// Parses an attribute value as one value of the primitive CSS value type `value_type`, as C++'s parse_css_type() does
-/// with the parsing params of an SVG presentation attribute, which name no document.
+/// Parses an attribute value as one value of the primitive CSS value type `value_type`, as an SVG presentation attribute
+/// is parsed.
 pub(crate) fn parse_svg_presentation_attribute_as_css_type(value_type: u8, source: &[u16]) -> Option<StyleValueArc> {
     if source.is_empty() {
         return None;
@@ -6895,7 +6936,7 @@ pub(crate) fn parse_svg_presentation_attribute_as_css_type(value_type: u8, sourc
         random_function_index: Some(&random_function_index),
         ..ParseContext::default()
     };
-    // NB: C++ accepts any value of the type that a float can hold.
+    // NB: This is the range of a single precision float.
     parse_entire_css_primitive_from_source(
         &context,
         value_type,
@@ -7116,28 +7157,6 @@ fn parse_css_primitive_values(
         _ => None,
     }?;
     Some((parsed, stream.current_index()))
-}
-
-/// Parses an entire CSS source as one value of a primitive CSS value type.
-///
-/// # Safety
-/// All pointers must be valid for their accompanying lengths.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_parse_entire_css_primitive_from_source(
-    context: Option<&ParseContext>,
-    value_type: u8,
-    source: FfiUtf16View,
-    range_min: f64,
-    range_max: f64,
-) -> *const c_void {
-    let Some(context) = context else {
-        return std::ptr::null();
-    };
-    let Some(source) = source.units() else {
-        return std::ptr::null();
-    };
-    parse_entire_css_primitive_from_source(context, value_type, source, range_min, range_max)
-        .map_or(std::ptr::null(), |parsed| StyleValueArc::into_raw(parsed).cast())
 }
 
 /// Parses all of `source`, but for whitespace around it, as one value of the primitive CSS value type `value_type`.
@@ -8052,6 +8071,7 @@ mod tests {
             "inline bogus",
             "inline var",
             "inline 1",
+            "sibling-index()",
         ] {
             assert!(matches!(parse(property_id::DISPLAY, text), ParseOutcome::Invalid));
         }

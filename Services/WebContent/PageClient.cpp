@@ -1659,6 +1659,8 @@ String PageClient::page_did_make_request_for_testing(StringView action, Readonly
         test_connection->async_did_request_reload_for_testing(m_id, arguments[0] == "true"sv);
     } else if (action == "traverse-history-by-delta"sv) {
         test_connection->async_did_request_traverse_history_by_delta_for_testing(m_id, arguments[0].to_number<i32>().value());
+    } else if (action == "echo-server-hostname"sv) {
+        return test_connection->did_request_echo_server_hostname(m_id);
     } else if (action == "site-isolation-process-tree"sv) {
         return test_connection->did_request_site_isolation_process_tree_for_testing(m_id);
     } else if (action == "ui-process-session-history"sv) {
@@ -2163,11 +2165,6 @@ void PageClient::page_did_notify_about_user_activation(Web::HTML::CrossProcessId
     client().async_did_notify_about_user_activation(m_id, document_id);
 }
 
-void PageClient::page_did_set_document_domain(Web::HTML::CrossProcessId document_id, URL::Host const& domain)
-{
-    client().async_did_set_document_domain(m_id, document_id, domain);
-}
-
 void PageClient::send_current_needs_beforeunload_check()
 {
     client().async_did_change_needs_beforeunload_check(m_id, page().needs_beforeunload_check());
@@ -2521,9 +2518,9 @@ void PageClient::rebind_media_playback_manager(MediaClient::RemotePlaybackManage
 }
 
 // The UI process takes the label of a camera stream for the ID of the page it captures for.
-NonnullRefPtr<Camera::CaptureStream::CreatePromise> PageClient::create_camera_capture_stream(StringView device_id, Camera::StreamRequest request, Camera::CaptureStream::FrameCallback callback)
+NonnullRefPtr<Camera::CaptureStream::CreatePromise> PageClient::create_camera_capture_stream(StringView device_id, Camera::StreamRequest request)
 {
-    return Camera::CaptureStream::create(device_id, m_id.value(), request, move(callback));
+    return Camera::CaptureStream::create(device_id, m_id.value(), request);
 }
 
 NonnullRefPtr<Audio::RecordStream::CreatePromise> PageClient::create_audio_record_stream(StringView device_id, Audio::RecordStream::RecordCallback callback)

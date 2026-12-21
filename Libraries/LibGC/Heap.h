@@ -43,6 +43,7 @@ enum class CollectionTrigger : u8 {
     IdlePolicy,
     SteadyBudget,
     AbandonedObjectGraph,
+    EventLoopGap,
     Compaction,
     DeferralEnded,
 };
@@ -256,6 +257,10 @@ public:
     // the caller's stack.
     void did_abandon_object_graph();
 
+    // A subgraph such as a removed frame may be too small to warrant a collection of its own.
+    // If its root survived a collection, let the next allocation-triggered collection reclaim it.
+    void did_abandon_subgraph(Cell const& root);
+
 private:
     friend struct CAPI;
     friend class CellAllocator;
@@ -318,14 +323,9 @@ private:
         return cell_allocator_for(descriptor).allocate_cell(*this);
     }
 
-    Cell* allocate_large_cell(CellAllocatorDescriptorBase& descriptor, size_t size, TriggersCollection triggers_collection = TriggersCollection::Yes)
-    {
-        VERIFY(!m_collecting_garbage);
-        VERIFY(descriptor.is_large());
-        will_allocate(size, triggers_collection);
-        return cell_allocator_for(descriptor).allocate_large_cell(*this, size);
-    }
+    Cell* allocate_large_cell(CellAllocatorDescriptorBase&, size_t, TriggersCollection triggers_collection = TriggersCollection::Yes);
 
+    bool try_resize_large_storage_cell(Cell&, size_t);
     void prepare_for_marking(CollectionType);
     bool is_minor_collection() const { return m_current_collection_type == CollectionType::CollectYoungGarbage; }
 
@@ -339,6 +339,7 @@ private:
 
     void will_allocate(size_t, TriggersCollection = TriggersCollection::Yes);
     void update_allocation_rate();
+    void did_start_collection();
     CollectionType collection_type_for_allocation() const;
     size_t old_generation_growth() const;
     double next_growth_factor(size_t live_cell_bytes);
@@ -396,6 +397,8 @@ private:
 
     void start_idle_gc_timer();
     void idle_gc_on_timer();
+    void start_gap_collection_timer();
+    void gap_collection_on_timer();
     void on_abandoned_object_graph_timer();
     void schedule_release_of_abandoned_object_graph_memory();
     void schedule_release_of_allocator_memory();
@@ -404,6 +407,7 @@ private:
         AK_ALLOC_WITH_KMALLOC;
 
         u64 collections { 0 };
+        CollectionTrigger last_trigger { CollectionTrigger::Explicit };
         u64 minor_collections { 0 };
         u64 completed_collections { 0 };
         u64 total_duration_ns { 0 };
@@ -476,6 +480,11 @@ private:
     RefPtr<Core::Timer> m_incremental_sweep_timer;
 
     RefPtr<Core::Timer> m_idle_gc_timer;
+    // Looks for a gap of the event loop to collect in once a share of the allocation budget is used, see
+    // gap_collection_on_timer().
+    RefPtr<Core::Timer> m_gap_collection_timer;
+    u64 m_total_allocated_bytes_at_last_gap_check { 0 };
+    bool m_last_gap_check_was_quiet { false };
     RefPtr<Core::Timer> m_moving_collection_timer;
     // Whether the moving collection timer already let queued events go, see schedule_collection_that_moves_cells().
     bool m_moving_collection_postponed { false };
@@ -498,7 +507,9 @@ private:
     NonnullOwnPtr<CompactionStats> m_compaction_stats;
     // Whether the idle timer already let queued events go before a collection it decided on, see idle_gc_on_timer().
     bool m_idle_collection_postponed { false };
-    void collect_garbage_from_timer(CollectionTrigger);
+    bool m_did_abandon_old_subgraph { false };
+    void collect_garbage_from_timer(CollectionTrigger, CollectionType = CollectionType::CollectGarbage);
+    bool can_collect_only_young_garbage() const;
     enum class AbandonedObjectGraphState : u8 {
         None,
         WaitingToCollect,
@@ -520,12 +531,22 @@ private:
     size_t m_external_bytes_at_last_full_collection { 0 };
     size_t m_promoted_bytes { 0 };
     size_t m_minor_collections_since_full { 0 };
+    // Whether the last minor collection promoted most of what was allocated before it, so that the next collection on
+    // allocation is a full one, and whether the cycle before the last full collection ended that way.
+    bool m_minor_collections_are_unproductive { false };
+    bool m_should_probe_minor_collections { false };
+    // What a cycle may allocate before its full collection when minor collections do not pay.
+    size_t m_full_collection_budget { 0 };
+    u64 m_total_allocated_bytes_at_last_full_collection { 0 };
     i64 m_last_full_mark_duration_ns { 0 };
+    i64 m_last_minor_mark_duration_ns { 0 };
 
     // What decides the next collection budget. See next_growth_factor().
     double m_allocation_bytes_per_second { 0 };
     Optional<double> m_wanted_growth_factor;
     u64 m_total_allocated_bytes_at_last_collection { 0 };
+    u64 m_allocated_bytes_before_last_collection { 0 };
+    u64 m_total_allocated_bytes_at_start_of_last_collection { 0 };
     i64 m_last_collection_end_ns { 0 };
     i64 m_mark_duration_ns { 0 };
     i64 m_sweep_duration_ns { 0 };

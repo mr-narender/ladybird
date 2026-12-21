@@ -1,6 +1,8 @@
 [workspace]
 members = [
     "AK/Rust",
+    "Libraries/LibAllocator",
+    "Libraries/LibAllocator/Derive",
     "Libraries/LibAudio/Rust",
     "Libraries/LibCompositing/Rust",
     "Libraries/LibCompress/Rust",
@@ -46,9 +48,11 @@ members = [
     "Libraries/LibWebSocket/Rust",
     "Libraries/LibXML/Rust",
     "Libraries/RustAllocator",
+    "Meta/AllocationReplay",
     "Meta/Fuzzers/MatroskaReader",
     "Meta/Fuzzers/WasmParser",
     "Meta/RustBuildSupport",
+    "Services/CameraServer/Rust",
     "Services/Compositor/Rust",
     "Services/Hub/Rust",
     "Services/MediaServer/Rust",

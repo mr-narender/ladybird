@@ -29,6 +29,7 @@ mod arguments;
 mod array_iterators;
 mod caches;
 mod checks;
+mod data_views;
 mod elements;
 mod environments;
 mod globals;
@@ -1815,7 +1816,19 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 }
             }
             Instruction::CallConstruct { .. } => {
+                if let Some(flow) = self.try_build_object_construct(instruction)? {
+                    return Ok(Some(flow));
+                }
                 if let Some(flow) = self.try_build_array_construct(instruction)? {
+                    return Ok(Some(flow));
+                }
+                if let Some(flow) = self.try_build_string_construct(instruction)? {
+                    return Ok(Some(flow));
+                }
+                if let Some(flow) = self.try_build_collection_construct(instruction)? {
+                    return Ok(Some(flow));
+                }
+                if let Some(flow) = self.try_build_typed_array_construct(instruction)? {
                     return Ok(Some(flow));
                 }
                 return self.try_inline_construct(instruction);
@@ -1824,7 +1837,16 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 if let Some(flow) = self.try_build_builtin_call(instruction)? {
                     return Ok(Some(flow));
                 }
+                if let Some(flow) = self.try_build_this_value_call(instruction)? {
+                    return Ok(Some(flow));
+                }
                 if let Some(flow) = self.try_build_array_push(instruction)? {
+                    return Ok(Some(flow));
+                }
+                if let Some(flow) = self.try_build_array_pop(instruction)? {
+                    return Ok(Some(flow));
+                }
+                if let Some(flow) = self.try_build_is_prototype_of(instruction)? {
                     return Ok(Some(flow));
                 }
                 if let Some(flow) = self.try_build_array_splice(instruction)? {
@@ -1836,7 +1858,13 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 if let Some(flow) = self.try_build_math_imul(instruction)? {
                     return Ok(Some(flow));
                 }
-                if let Some(flow) = self.try_build_is_nan(instruction)? {
+                if let Some(flow) = self.try_build_number_predicate(instruction)? {
+                    return Ok(Some(flow));
+                }
+                if let Some(flow) = self.try_build_parse_int(instruction)? {
+                    return Ok(Some(flow));
+                }
+                if let Some(flow) = self.try_build_date_call(instruction)? {
                     return Ok(Some(flow));
                 }
                 if let Some(flow) = self.try_build_array_is_array(instruction)? {
@@ -1943,6 +1971,14 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 }
                 if let Some(flow) = self.try_inline_polymorphic_accessor(instruction, dst, base, None, cache)? {
                     return Ok(Some(flow));
+                }
+                if let Some(entries) = self.cache_entries(cache)
+                    && self.try_build_this_value_getter(dst, base, entries, None)?
+                {
+                    return Ok(Some(Flow::Continue));
+                }
+                if self.try_build_helper_getter(dst, base, cache)? {
+                    return Ok(Some(Flow::Continue));
                 }
                 if self.try_build_native_getter(dst, base, cache)? {
                     return Ok(Some(Flow::Continue));

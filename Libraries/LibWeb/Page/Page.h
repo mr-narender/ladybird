@@ -1142,7 +1142,6 @@ public:
     virtual void page_did_change_had_user_edits([[maybe_unused]] bool had_user_edits) { }
     virtual void page_did_consume_user_activation([[maybe_unused]] HTML::UserActivationConsumption consumption) { }
     virtual void page_did_notify_about_user_activation([[maybe_unused]] HTML::CrossProcessId document_id) { }
-    virtual void page_did_set_document_domain([[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] URL::Host const& domain) { }
 
     virtual void request_file(FileRequest) = 0;
     // Asks the Hub process for the file of a WebExtension that the URL names. Gives no data if there is no such file,
@@ -1223,7 +1222,7 @@ public:
     virtual void rebind_media_playback_manager(MediaClient::RemotePlaybackManager const&);
     // Every microphone track captures through its own, for this page.
     // Every camera track captures through a stream of its source's, for this page.
-    virtual NonnullRefPtr<Core::Promise<NonnullRefPtr<Camera::CaptureStream>>> create_camera_capture_stream(StringView device_id, Camera::StreamRequest, Function<void(Camera::Frame const&)>);
+    virtual NonnullRefPtr<Core::Promise<NonnullRefPtr<Camera::CaptureStream>>> create_camera_capture_stream(StringView device_id, Camera::StreamRequest);
     virtual NonnullRefPtr<Core::Promise<NonnullRefPtr<Audio::RecordStream>>> create_audio_record_stream(StringView device_id, Function<void(ReadonlyBytes, Audio::SampleSpecification const&, MonotonicTime captured_at)>);
     virtual void page_did_change_screen_wake_lock_state(ScreenWakeLockState) { }
 

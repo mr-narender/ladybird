@@ -3086,6 +3086,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "DocumentTypeCore".to_string(),
         "DocumentFragmentCore".to_string(),
         "DocumentCore".to_string(),
+        "DocumentLifecycleFlag".to_string(),
         "DocumentLoadingFlag".to_string(),
         "ElementCore".to_string(),
         "AttrCore".to_string(),
@@ -3170,6 +3171,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             "GC::Member<Web::HTML::CustomElementRegistry>",
         ),
         ("HtmlParserMember", "GC::Member<Web::HTML::HTMLParser>"),
+        ("NavigableMember", "GC::Member<Web::HTML::Navigable>"),
         ("EventCell", "Web::DOM::Event"),
         ("EventRef", "GC::Ref<Web::DOM::Event>"),
         ("EventTargetCell", "Web::DOM::EventTarget"),
@@ -3331,10 +3333,14 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/html/accessibility_tree.rs"),
             manifest_dir.join("src/html/accessible_name.rs"),
             manifest_dir.join("src/html/named_properties.rs"),
+            manifest_dir.join("src/dom/document_load_event_delayer.rs"),
+            manifest_dir.join("src/html/navigable.rs"),
             manifest_dir.join("src/html/navigable_container.rs"),
             manifest_dir.join("src/html/embed.rs"),
+            manifest_dir.join("src/html/event_loop/task.rs"),
             manifest_dir.join("src/html/object.rs"),
             manifest_dir.join("src/html/iframe.rs"),
+            manifest_dir.join("src/html/lazy_loading_element.rs"),
             manifest_dir.join("src/html/aria_role.rs"),
             manifest_dir.join("src/html/directionality.rs"),
             manifest_dir.join("src/html/tokenized_features.rs"),
@@ -3385,6 +3391,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/html/option.rs"),
             manifest_dir.join("src/html/options_collection.rs"),
             manifest_dir.join("src/html/popover.rs"),
+            manifest_dir.join("src/html/canvas.rs"),
             manifest_dir.join("src/html/image.rs"),
             manifest_dir.join("src/html/image_provider.rs"),
             manifest_dir.join("src/html/link.rs"),
@@ -4351,6 +4358,11 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         .export
         .rename
         .insert("NodeRef".to_string(), "GC::Ref<Web::DOM::Node>".to_string());
+    layout_config.export.exclude.push("RawNodeRef".to_string());
+    layout_config
+        .export
+        .rename
+        .insert("RawNodeRef".to_string(), "Web::DOM::Node*".to_string());
     layout_config.export.exclude.push("NullableNodeRef".to_string());
     layout_config
         .export
@@ -4417,6 +4429,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/svg/filter.rs"),
             manifest_dir.join("src/svg/geometry.rs"),
             manifest_dir.join("src/svg/animation.rs"),
+            manifest_dir.join("src/dom/svg_geometry_element.rs"),
             manifest_dir.join("src/dom/svg_graphics_element.rs"),
             manifest_dir.join("src/svg/paint_servers.rs"),
             manifest_dir.join("src/svg/resources.rs"),

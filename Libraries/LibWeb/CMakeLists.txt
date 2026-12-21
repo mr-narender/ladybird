@@ -361,12 +361,16 @@ set(SOURCES
     MathML/MathMLElement.cpp
     MediaClient/AudioDecoder.cpp
     MediaClient/Client.cpp
-    MediaClient/HeldVideoPicture.cpp
+    MediaClient/RemoteAudioEncoder.cpp
+    MediaClient/RemoteLiveAudioSource.cpp
+    MediaClient/RemoteLivePictureSource.cpp
     MediaClient/RemoteLiveSource.cpp
     MediaClient/RemoteMediaStream.cpp
     MediaClient/RemotePlaybackManager.cpp
     MediaClient/RemoteVideoEncoder.cpp
     MediaClient/StreamFormatTracker.cpp
+    MediaCapture/AudioTrackSource.cpp
+    MediaCapture/BlackVideoSource.cpp
     MediaCapture/CameraVideoSource.cpp
     MediaCapture/CanvasCaptureMediaStreamTrack.cpp
     MediaCapture/EncodedVideoSource.cpp
@@ -426,7 +430,6 @@ set(SOURCES
     SVG/SVGGeometryElement.cpp
     SVG/SVGGraphicsElement.cpp
     SVG/SVGLength.cpp
-    SVG/SVGLengthValue.cpp
     SVG/SVGResourceDocument.cpp
     SVG/SVGTextContentElement.cpp
     SVG/SVGTextPositioningElement.cpp

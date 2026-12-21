@@ -21,6 +21,8 @@ use core::ops::{Deref, DerefMut, Index, IndexMut};
 
 use ak::{Column, RowBlock};
 
+use crate::ir::Builtin;
+use crate::ir::DateGetter;
 use crate::ir::Float64Function;
 use crate::ir::Locations;
 
@@ -429,6 +431,22 @@ pub mod keyed_feedback_bits {
     /// GetLength receivers with the array's magical length property.
     pub const MAGICAL_LENGTH: u32 = 1 << 24;
     pub const DIRECT_INDEXED_GETTER: u32 = 1 << 25;
+    /// The kinds of iterators that `GetIterator` got, in the keyed
+    /// feedback slot it shares with the `IteratorStep` and
+    /// `IteratorNextUnpack` instructions that step them, and arrays it
+    /// iterates in fast array mode without an iterator.
+    pub const ARRAY_ITERATOR: u32 = 1 << 26;
+    pub const MAP_ITERATOR: u32 = 1 << 27;
+    pub const SET_ITERATOR: u32 = 1 << 28;
+    pub const STRING_ITERATOR: u32 = 1 << 29;
+    pub const OTHER_ITERATOR: u32 = 1 << 30;
+    pub const FAST_ARRAY_MODE: u32 = 1 << 31;
+    pub const ITERATOR_KINDS_MASK: u32 =
+        ARRAY_ITERATOR | MAP_ITERATOR | SET_ITERATOR | STRING_ITERATOR | OTHER_ITERATOR | FAST_ARRAY_MODE;
+    /// `GetIterator` got an iterator that was the iterable itself, like an
+    /// array iterator that a for-of loop iterates. `GetIterator` records no
+    /// keys, so this shares its bit with `INT32_INDEX`.
+    pub const ITERATED_ITERATOR: u32 = 1 << 0;
 }
 
 impl CallFeedbackSnapshot {
@@ -441,7 +459,7 @@ impl CallFeedbackSnapshot {
     }
 
     /// The site's single callee, if it is the builtin function `builtin`.
-    pub fn monomorphic_builtin(&self, builtin: u8) -> Option<CellId> {
+    pub fn monomorphic_builtin(&self, builtin: Builtin) -> Option<CellId> {
         if self.flags & call_feedback_flags::POLYMORPHIC != 0 || self.target_builtin != Some(builtin) {
             return None;
         }
@@ -523,9 +541,8 @@ pub struct CallFeedbackSnapshot {
     pub forwarded: Option<ForwardedCallSnapshot>,
     /// Which intrinsic `target` is, if it is one the compiler knows.
     pub target_intrinsic: Option<Intrinsic>,
-    /// The `Builtin` id of `target` (see `RuntimeLayout::builtin_math_abs`), if
-    /// it is a builtin function.
-    pub target_builtin: Option<u8>,
+    /// Which builtin function `target` is, if it is one.
+    pub target_builtin: Option<Builtin>,
     /// `target`, if JIT code can inline its constructs.
     pub construct: Option<ConstructTarget>,
 }
@@ -927,10 +944,16 @@ pub enum Intrinsic {
     FunctionPrototypeApply,
     /// `Function.prototype.call`.
     FunctionPrototypeCall,
+    /// `Function.prototype.bind`.
+    FunctionPrototypeBind,
     /// `Array.isArray`.
     ArrayIsArray,
+    /// `Array.prototype.concat` with one argument.
+    ArrayPrototypeConcat,
     /// `Array.prototype.push`.
     ArrayPrototypePush,
+    /// `Array.prototype.pop`.
+    ArrayPrototypePop,
     /// `Array.prototype.shift`.
     ArrayPrototypeShift,
     /// `Array.prototype.slice`.
@@ -943,22 +966,69 @@ pub enum Intrinsic {
     ObjectKeys,
     /// `Object.keys` when only the length of the result is needed.
     ObjectKeysLength,
+    /// `Object.getPrototypeOf` and `Reflect.getPrototypeOf`, which agree
+    /// for objects.
+    GetPrototypeOf,
+    /// `Object.create`.
+    ObjectCreate,
     /// `Object.prototype.hasOwnProperty`.
     ObjectPrototypeHasOwnProperty,
+    /// `Object.prototype.isPrototypeOf`.
+    ObjectPrototypeIsPrototypeOf,
     /// `String.fromCharCode`.
     StringFromCharCode,
+    /// `String.fromCodePoint`.
+    StringFromCodePoint,
     /// `String`, the constructor, called as a function.
     StringConstructor,
+    /// `new String(string)` of a string: the String object of the string,
+    /// as the String constructor (the `this` value) makes it in its realm,
+    /// being its own NewTarget. No call site names it.
+    NewStringObject,
+    /// `Map`, the constructor, which JIT code only constructs.
+    MapConstructor,
+    /// `Set`, the constructor, which JIT code only constructs.
+    SetConstructor,
+    /// `WeakMap`, the constructor, which JIT code only constructs.
+    WeakMapConstructor,
+    /// `WeakSet`, the constructor, which JIT code only constructs.
+    WeakSetConstructor,
+    /// `new Map()`: a new empty Map, as the Map constructor (the `this`
+    /// value) makes it in its realm, being its own NewTarget. No call site
+    /// names it, nor the three like it.
+    NewMap,
+    /// `new Set()`, like `NewMap`.
+    NewSet,
+    /// `new WeakMap()`, like `NewMap`.
+    NewWeakMap,
+    /// `new WeakSet()`, like `NewMap`.
+    NewWeakSet,
     /// `Array`, the constructor, called as a function.
     ArrayConstructor,
     /// `Object`, the constructor, called as a function.
     ObjectConstructor,
     /// `Number`, the constructor, called as a function.
     NumberConstructor,
+    /// `Number.prototype.toString`.
+    NumberPrototypeToString,
     /// `isNaN`.
     GlobalIsNaN,
     /// `Number.isNaN`.
     NumberIsNaN,
+    /// `isFinite`.
+    GlobalIsFinite,
+    /// `Number.isFinite`.
+    NumberIsFinite,
+    /// `Number.isInteger`.
+    NumberIsInteger,
+    /// `Number.isSafeInteger`.
+    NumberIsSafeInteger,
+    /// `parseInt`, which is also `Number.parseInt`.
+    GlobalParseInt,
+    /// Steps 2 to 16 of `parseInt(string, radix)`, of a string (the `this`
+    /// value) and an int32 radix, which parse the string. No call site
+    /// names it.
+    ParseIntOfString,
     /// `Boolean`, the constructor, called as a function.
     BooleanConstructor,
     /// The getter of `%TypedArray%.prototype.length`.
@@ -987,6 +1057,8 @@ pub enum Intrinsic {
     StringPrototypeSlice,
     /// `String.prototype.substring`.
     StringPrototypeSubstring,
+    /// `String.prototype.substr`.
+    StringPrototypeSubstr,
     /// `String.prototype.trim`.
     StringPrototypeTrim,
     /// `String.prototype.trimStart`.
@@ -1001,6 +1073,132 @@ pub enum Intrinsic {
     MapPrototypeGet,
     /// `Map.prototype.has`.
     MapPrototypeHas,
+    /// `Map.prototype.set`.
+    MapPrototypeSet,
+    /// `Map.prototype.delete`.
+    MapPrototypeDelete,
+    /// `Set.prototype.has`.
+    SetPrototypeHas,
+    /// `Set.prototype.add`.
+    SetPrototypeAdd,
+    /// `Set.prototype.delete`.
+    SetPrototypeDelete,
+    /// `WeakMap.prototype.get`.
+    WeakMapPrototypeGet,
+    /// `WeakMap.prototype.has`.
+    WeakMapPrototypeHas,
+    /// `WeakMap.prototype.set`.
+    WeakMapPrototypeSet,
+    /// `WeakSet.prototype.has`.
+    WeakSetPrototypeHas,
+    /// `WeakSet.prototype.add`.
+    WeakSetPrototypeAdd,
+    /// The getter of `Map.prototype.size`.
+    MapPrototypeSize,
+    /// The getter of `Set.prototype.size`.
+    SetPrototypeSize,
+    /// The getter of `%TypedArray%.prototype.byteLength`.
+    TypedArrayPrototypeByteLength,
+    /// The getter of `%TypedArray%.prototype.byteOffset`.
+    TypedArrayPrototypeByteOffset,
+    /// The getter of `DataView.prototype.buffer`.
+    DataViewPrototypeBuffer,
+    /// The getter of `DataView.prototype.byteLength`.
+    DataViewPrototypeByteLength,
+    /// The getter of `DataView.prototype.byteOffset`.
+    DataViewPrototypeByteOffset,
+    /// The getter of `ArrayBuffer.prototype.byteLength`.
+    ArrayBufferPrototypeByteLength,
+    /// The constructor of a typed array class, like `Uint8Array`.
+    TypedArrayConstructor,
+    /// `new T(length)` of a typed array constructor `T` (the `this` value)
+    /// and an int32 length: the typed array that `T` constructs in its
+    /// realm, being its own NewTarget. No call site names it.
+    NewTypedArray,
+    /// `DataView.prototype.getFloat16`, of a byte index and a byte order
+    /// (see `GraphBuilder::build_data_view_access()`).
+    DataViewPrototypeGetFloat16,
+    /// `DataView.prototype.getBigInt64`, like `DataViewPrototypeGetFloat16`.
+    DataViewPrototypeGetBigInt64,
+    /// `DataView.prototype.getBigUint64`, like `DataViewPrototypeGetFloat16`.
+    DataViewPrototypeGetBigUint64,
+    /// `DataView.prototype.setFloat16`, of a byte index, a value and a
+    /// byte order (see `GraphBuilder::build_data_view_access()`).
+    DataViewPrototypeSetFloat16,
+    /// `DataView.prototype.setBigInt64`, like `DataViewPrototypeSetFloat16`.
+    DataViewPrototypeSetBigInt64,
+    /// `DataView.prototype.setBigUint64`, like `DataViewPrototypeSetFloat16`.
+    DataViewPrototypeSetBigUint64,
+    /// `%MapIteratorPrototype%.next`.
+    MapIteratorPrototypeNext,
+    /// `%SetIteratorPrototype%.next`.
+    SetIteratorPrototypeNext,
+    /// `%StringIteratorPrototype%.next`.
+    StringIteratorPrototypeNext,
+    /// The step of `IteratorStep` and `IteratorNextUnpack` of a Map iterator
+    /// (the `this` value) whose next method is the builtin one, which the
+    /// runtime takes without calling the method: the value of the step,
+    /// without an iterator result object. No call site names it, nor those
+    /// of Set and String iterators below.
+    MapIteratorStep,
+    /// The step of a Set iterator, like `MapIteratorStep`.
+    SetIteratorStep,
+    /// The step of a String iterator, like `MapIteratorStep`.
+    StringIteratorStep,
+    /// `GetIterator` of a string (the `this` value) whose iterator is the
+    /// String iterator that the builtin `%String.prototype%[@@iterator]`
+    /// of the realm makes, with the builtin next method of the realm, which
+    /// the runtime makes without calling any method. No call site names it.
+    GetStringIterator,
+    /// `GetIterator` of a value (the `this` value) whose iterator is a Map
+    /// iterator of the realm with the builtin next method of the realm, which
+    /// the runtime gets without calling any method: a new one of a Map, or a
+    /// Map iterator itself. No call site names it, nor those of Set and array
+    /// iterators below.
+    GetMapIterator,
+    /// `GetIterator` of a value whose iterator is a Set iterator, like
+    /// `GetMapIterator`.
+    GetSetIterator,
+    /// `GetIterator` of an array iterator, which gets itself, like
+    /// `GetMapIterator`.
+    GetArrayIterator,
+    /// `Map.prototype.entries`, which is also `Map.prototype[@@iterator]`.
+    MapPrototypeEntries,
+    /// `Map.prototype.keys`.
+    MapPrototypeKeys,
+    /// `Map.prototype.values`.
+    MapPrototypeValues,
+    /// `Set.prototype.values`, which is also `Set.prototype.keys` and
+    /// `Set.prototype[@@iterator]`.
+    SetPrototypeValues,
+    /// `Set.prototype.entries`.
+    SetPrototypeEntries,
+    /// `Array.prototype.entries`.
+    ArrayPrototypeEntries,
+    /// `Array.prototype.keys`.
+    ArrayPrototypeKeys,
+    /// `Array.prototype.values`, which is also `Array.prototype[@@iterator]`.
+    ArrayPrototypeValues,
+    /// `%TypedArray%.prototype.entries`.
+    TypedArrayPrototypeEntries,
+    /// `%TypedArray%.prototype.keys`.
+    TypedArrayPrototypeKeys,
+    /// `%TypedArray%.prototype.values`, which is also
+    /// `%TypedArray%.prototype[@@iterator]`.
+    TypedArrayPrototypeValues,
+    /// A builtin that returns its `this` value and does nothing else:
+    /// `%IteratorPrototype%[@@iterator]`,
+    /// `%AsyncIteratorPrototype%[@@asyncIterator]`, and the `@@species`
+    /// getter of `Array`, `ArrayBuffer`, `SharedArrayBuffer`,
+    /// `%TypedArray%`, `Map`, `Set`, `Promise` and `RegExp`, which is one
+    /// function.
+    ReturnsThisValue,
+    /// `Date.now`.
+    DateNow,
+    /// `Date.prototype.getTime`, which is `Date.prototype.valueOf` too.
+    DatePrototypeGetTime,
+    /// A getter of `Date.prototype` (but `getTime`).
+    DatePrototypeGetter(DateGetter),
 }
 
 /// A `this` value or argument of a builtin whose runtime helper JIT code
@@ -1009,6 +1207,9 @@ pub enum Intrinsic {
 pub enum HelperOperand {
     /// Any value, which the helper checks itself.
     Value,
+    /// Any value like `Value`, or the empty value where the call passes no
+    /// such argument.
+    OptionalValue,
     /// A string, as a tagged value.
     String,
     /// An int32, as a `Repr::Int32`. Calls that pass no such argument pass
@@ -1029,14 +1230,26 @@ pub enum HelperResult {
     /// A tagged value, or the empty value where the helper declined,
     /// having done nothing observable: the slow path makes the call then.
     Value,
+    /// A tagged value that the helper looked up without making a cell or
+    /// writing anything, like `Map.prototype.get`, or the empty value where
+    /// it declined, which it only does for calls the builtin throws for,
+    /// and for rare ones whose steps it does not take, like
+    /// `Object.getPrototypeOf` of a primitive or a proxy.
+    /// The code exits there instead of running the slow path, unless such
+    /// an exit happened before, so that no call of other code keeps the
+    /// lookup in its loop.
+    Lookup,
 }
 
 /// How JIT code calls a builtin through its runtime helper, without a
 /// native frame, for operands of the kinds it checks: `u64 helper(VM*,
 /// receiver, arguments...)`, which runs no code, reads and writes only the
 /// locations listed, may allocate, and runs in the realm of the calling
-/// code, so only calls of the builtin of that realm use it. Arguments past
-/// those listed are ignored, like the builtin ignores them.
+/// code, so only calls of the builtin of that realm use it. A helper that
+/// writes `SHAPES` moves objects off their shapes, which may invalidate the
+/// calling code (see `Dependency::StableShape`). Arguments past those
+/// listed are ignored. For a variadic builtin the builder must check the
+/// argument count before using the helper.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HelperCall {
     pub receiver: HelperOperand,
@@ -1049,7 +1262,7 @@ pub struct HelperCall {
 impl HelperOperand {
     pub fn repr(self) -> crate::code::Repr {
         match self {
-            HelperOperand::Value | HelperOperand::String => crate::code::Repr::Tagged,
+            HelperOperand::Value | HelperOperand::OptionalValue | HelperOperand::String => crate::code::Repr::Tagged,
             HelperOperand::Int32 { .. } => crate::code::Repr::Int32,
         }
     }
@@ -1060,7 +1273,7 @@ impl HelperResult {
         match self {
             HelperResult::Int32 => crate::code::Repr::Int32,
             HelperResult::Bool => crate::code::Repr::Bool,
-            HelperResult::String | HelperResult::Value => crate::code::Repr::Tagged,
+            HelperResult::String | HelperResult::Value | HelperResult::Lookup => crate::code::Repr::Tagged,
         }
     }
 }
@@ -1129,10 +1342,76 @@ impl Intrinsic {
                 reads: Locations::SHAPES.union(Locations::ELEMENTS_AND_COUNTS),
                 writes: Locations::NONE,
             }),
+            // NB: The helper declines for values that are no objects, for
+            //     which one builtin throws and the other converts them, and
+            //     for objects without the ordinary [[GetPrototypeOf]], whose
+            //     builtins run other code.
+            Intrinsic::GetPrototypeOf => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[HelperOperand::Value],
+                result: HelperResult::Lookup,
+                reads: Locations::SHAPES,
+                writes: Locations::NONE,
+            }),
+            // NB: The first object that inherits from an object makes the
+            //     shape of that object a prototype shape, and the transition
+            //     to the shape of objects with that prototype leaves the
+            //     realm's empty object shape unstable.
+            Intrinsic::ObjectCreate => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[HelperOperand::Value, HelperOperand::OptionalValue],
+                result: HelperResult::Value,
+                reads: Locations::SHAPES,
+                writes: Locations::SHAPES,
+            }),
+            // NB: The helper declines where binding may run other code. The
+            //     first bound function of a realm makes the shape of bound
+            //     functions, and one of a target with another prototype than
+            //     %Function.prototype% the shape of functions with it (see
+            //     `ObjectCreate`).
+            Intrinsic::FunctionPrototypeBind => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[HelperOperand::OptionalValue; 4],
+                result: HelperResult::Value,
+                reads: Locations::NAMED,
+                writes: Locations::SHAPES,
+            }),
             Intrinsic::NumberConstructor => Some(HelperCall {
                 receiver: HelperOperand::Value,
                 arguments: &[HelperOperand::Value],
                 result: HelperResult::Value,
+                reads: Locations::NONE,
+                writes: Locations::NONE,
+            }),
+            Intrinsic::NumberPrototypeToString => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[Int32 { absent: Some(10) }],
+                result: HelperResult::Value,
+                reads: Locations::NONE,
+                writes: Locations::NONE,
+            }),
+            // NB: The helper never declines.
+            Intrinsic::NewStringObject => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[String],
+                result: HelperResult::Value,
+                reads: Locations::NONE,
+                writes: Locations::NONE,
+            }),
+            // NB: The helpers never decline. The first object of a kind with
+            //     a prototype makes the shape of the prototype a prototype shape.
+            Intrinsic::NewMap | Intrinsic::NewSet | Intrinsic::NewWeakMap | Intrinsic::NewWeakSet => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[],
+                result: HelperResult::Value,
+                reads: Locations::NONE,
+                writes: Locations::SHAPES,
+            }),
+            // NB: Parsing makes a number, without a cell, and never declines.
+            Intrinsic::ParseIntOfString => Some(HelperCall {
+                receiver: String,
+                arguments: &[Int32 { absent: Some(0) }],
+                result: HelperResult::Lookup,
                 reads: Locations::NONE,
                 writes: Locations::NONE,
             }),
@@ -1149,9 +1428,11 @@ impl Intrinsic {
                 call(&[String, START], HelperResult::Bool)
             }
             Intrinsic::StringPrototypeEndsWith => call(&[String, END], HelperResult::Bool),
-            Intrinsic::StringPrototypeSlice | Intrinsic::StringPrototypeSubstring => {
-                call(&[START, END], HelperResult::String)
-            }
+            // NB: A length past the end of the string clamps to the rest of
+            //     it, like the undefined length that an absent one is.
+            Intrinsic::StringPrototypeSlice
+            | Intrinsic::StringPrototypeSubstring
+            | Intrinsic::StringPrototypeSubstr => call(&[START, END], HelperResult::String),
             Intrinsic::StringPrototypeToLowerCase
             | Intrinsic::StringPrototypeToUpperCase
             | Intrinsic::StringPrototypeTrim
@@ -1165,6 +1446,13 @@ impl Intrinsic {
                 reads: Locations::NAMED,
                 writes: Locations::NAMED_SLOTS,
             }),
+            Intrinsic::ArrayPrototypeConcat => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[HelperOperand::Value],
+                result: HelperResult::Value,
+                reads: Locations::NAMED.union(Locations::ELEMENTS_AND_COUNTS),
+                writes: Locations::NONE,
+            }),
             Intrinsic::ArrayPrototypeShift => Some(HelperCall {
                 receiver: HelperOperand::Value,
                 arguments: &[],
@@ -1172,14 +1460,201 @@ impl Intrinsic {
                 reads: Locations::ELEMENTS_AND_COUNTS.union(Locations::SHAPES),
                 writes: Locations::ELEMENTS_AND_COUNTS,
             }),
-            // NB: The helpers decline for receivers that are no Map, which
-            //     the slow path throws for.
-            Intrinsic::MapPrototypeGet | Intrinsic::MapPrototypeHas => Some(HelperCall {
+            // NB: The helpers decline for receivers that are no collection of
+            //     their kind, which the builtins throw for. They hash and
+            //     compare keys without making cells. A collection of garbage
+            //     drops only the entries of weak collections whose keys died,
+            //     which no code can look up anymore, so a lookup stays right
+            //     across allocations.
+            Intrinsic::MapPrototypeGet
+            | Intrinsic::MapPrototypeHas
+            | Intrinsic::SetPrototypeHas
+            | Intrinsic::WeakMapPrototypeGet
+            | Intrinsic::WeakMapPrototypeHas
+            | Intrinsic::WeakSetPrototypeHas => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[HelperOperand::Value],
+                result: HelperResult::Lookup,
+                reads: Locations::COLLECTIONS,
+                writes: Locations::NONE,
+            }),
+            // NB: The helpers decline for receivers that are no collection of
+            //     their kind, which the getters throw for, and count the
+            //     entries without making cells.
+            Intrinsic::MapPrototypeSize | Intrinsic::SetPrototypeSize => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[],
+                result: HelperResult::Lookup,
+                reads: Locations::COLLECTIONS,
+                writes: Locations::NONE,
+            }),
+            // NB: The helpers decline for receivers that are no view or
+            //     buffer of their kind, which the getters throw for, and
+            //     ArrayBuffer.prototype.byteLength also for shared buffers.
+            //     The views of growable shared buffers, whose length
+            //     another thread may change, take the slow path. Lengths
+            //     and offsets of views and buffers change only in calls,
+            //     which write everything, and the buffer of a DataView
+            //     never changes.
+            Intrinsic::TypedArrayPrototypeByteLength
+            | Intrinsic::TypedArrayPrototypeByteOffset
+            | Intrinsic::DataViewPrototypeByteLength
+            | Intrinsic::DataViewPrototypeByteOffset
+            | Intrinsic::ArrayBufferPrototypeByteLength => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[],
+                result: HelperResult::Lookup,
+                reads: Locations::TYPED_ARRAY_STORAGE,
+                writes: Locations::NONE,
+            }),
+            // NB: The constructor is the receiver. Its helper constructs
+            //     in the constructor's realm, and declines for negative
+            //     lengths and lengths too long for a buffer, which the
+            //     construct throws for.
+            Intrinsic::NewTypedArray => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[Int32 { absent: Some(0) }],
+                result: HelperResult::Value,
+                reads: Locations::NONE,
+                writes: Locations::NONE,
+            }),
+            // NB: The calls pass the byte index and the byte order (not
+            //     zero for little-endian) as int32 values. The helpers
+            //     decline for receivers that are no DataView, negative
+            //     indices and accesses out of bounds, which the builtins
+            //     throw for.
+            Intrinsic::DataViewPrototypeGetFloat16
+            | Intrinsic::DataViewPrototypeGetBigInt64
+            | Intrinsic::DataViewPrototypeGetBigUint64 => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[Int32 { absent: Some(0) }, Int32 { absent: Some(0) }],
+                result: HelperResult::Value,
+                reads: Locations::ELEMENTS.union(Locations::TYPED_ARRAY_STORAGE),
+                writes: Locations::NONE,
+            }),
+            // NB: Like the getters, and the setters also decline for
+            //     values of other types than their elements, which the
+            //     builtins convert.
+            Intrinsic::DataViewPrototypeSetFloat16
+            | Intrinsic::DataViewPrototypeSetBigInt64
+            | Intrinsic::DataViewPrototypeSetBigUint64 => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[
+                    Int32 { absent: Some(0) },
+                    HelperOperand::Value,
+                    Int32 { absent: Some(0) },
+                ],
+                result: HelperResult::Value,
+                reads: Locations::TYPED_ARRAY_STORAGE,
+                writes: Locations::ELEMENTS,
+            }),
+            Intrinsic::DataViewPrototypeBuffer => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[],
+                result: HelperResult::Lookup,
+                reads: Locations::NONE,
+                writes: Locations::NONE,
+            }),
+            // NB: Like the lookups, these decline for receivers of other
+            //     kinds, and the setters of weak collections also for keys
+            //     that cannot be held weakly, which the builtins throw for.
+            Intrinsic::MapPrototypeDelete
+            | Intrinsic::SetPrototypeAdd
+            | Intrinsic::SetPrototypeDelete
+            | Intrinsic::WeakSetPrototypeAdd => Some(HelperCall {
                 receiver: HelperOperand::Value,
                 arguments: &[HelperOperand::Value],
                 result: HelperResult::Value,
                 reads: Locations::COLLECTIONS,
+                writes: Locations::COLLECTIONS,
+            }),
+            // NB: The helpers decline for receivers that are no iterator of
+            //     their kind. Map and Set iterators read the entries of
+            //     their collection.
+            Intrinsic::MapIteratorPrototypeNext
+            | Intrinsic::SetIteratorPrototypeNext
+            | Intrinsic::StringIteratorPrototypeNext => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[],
+                result: HelperResult::Value,
+                reads: Locations::ITERATORS.union(Locations::COLLECTIONS),
+                writes: Locations::ITERATORS,
+            }),
+            // NB: The helpers decline for receivers that are no iterator of
+            //     their kind, and at the end of the iteration, which the
+            //     step makes done, for the slow path to finish it.
+            Intrinsic::MapIteratorStep | Intrinsic::SetIteratorStep | Intrinsic::StringIteratorStep => {
+                Some(HelperCall {
+                    receiver: HelperOperand::Value,
+                    arguments: &[],
+                    result: HelperResult::Value,
+                    reads: Locations::ITERATORS.union(Locations::COLLECTIONS),
+                    writes: Locations::ITERATORS,
+                })
+            }
+            // NB: The helper declines where %String.prototype%[@@iterator]
+            //     or the next method of String iterators is another
+            //     function, which the runtime watches.
+            Intrinsic::GetStringIterator => Some(HelperCall {
+                receiver: String,
+                arguments: &[],
+                result: HelperResult::Value,
+                reads: Locations::NAMED,
                 writes: Locations::NONE,
+            }),
+            // NB: The helpers decline for receivers the builtins throw for,
+            //     and the array iterators also for primitives, which they
+            //     convert to objects. The first iterator of a kind makes the
+            //     shape of such iterators (see `ObjectCreate`).
+            Intrinsic::MapPrototypeEntries
+            | Intrinsic::MapPrototypeKeys
+            | Intrinsic::MapPrototypeValues
+            | Intrinsic::SetPrototypeValues
+            | Intrinsic::SetPrototypeEntries
+            | Intrinsic::ArrayPrototypeEntries
+            | Intrinsic::ArrayPrototypeKeys
+            | Intrinsic::ArrayPrototypeValues => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[],
+                result: HelperResult::Value,
+                reads: Locations::SHAPES,
+                writes: Locations::SHAPES,
+            }),
+            // NB: Typed arrays that are out of bounds, like those of detached
+            //     buffers, are left to the builtins, which throw for them.
+            Intrinsic::TypedArrayPrototypeEntries
+            | Intrinsic::TypedArrayPrototypeKeys
+            | Intrinsic::TypedArrayPrototypeValues => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[],
+                result: HelperResult::Value,
+                reads: Locations::SHAPES.union(Locations::TYPED_ARRAY_STORAGE),
+                writes: Locations::SHAPES,
+            }),
+            // NB: The helpers decline for other values, and where the
+            //     iteration methods of their kind are other functions, which
+            //     the runtime watches. Iterating a Map or Set makes a new
+            //     iterator (see `MapPrototypeEntries`).
+            Intrinsic::GetMapIterator | Intrinsic::GetSetIterator => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[],
+                result: HelperResult::Value,
+                reads: Locations::NAMED,
+                writes: Locations::SHAPES,
+            }),
+            Intrinsic::GetArrayIterator => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[],
+                result: HelperResult::Value,
+                reads: Locations::NAMED,
+                writes: Locations::NONE,
+            }),
+            Intrinsic::MapPrototypeSet | Intrinsic::WeakMapPrototypeSet => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[HelperOperand::Value, HelperOperand::Value],
+                result: HelperResult::Value,
+                reads: Locations::COLLECTIONS,
+                writes: Locations::COLLECTIONS,
             }),
             _ => None,
         }
@@ -1397,11 +1872,30 @@ pub struct RuntimeInfo {
     /// compiled code, if `%ArrayIteratorPrototype%` holds it. Code that
     /// embeds it must list it in `CompiledCode::embedded_cells`.
     pub array_iterator_next: Option<CellId>,
+    /// Likewise the builtin `%MapIteratorPrototype%.next`,
+    /// `%SetIteratorPrototype%.next` and `%StringIteratorPrototype%.next`
+    /// of the realm, if their prototypes hold them.
+    pub map_iterator_next: Option<CellId>,
+    pub set_iterator_next: Option<CellId>,
+    pub string_iterator_next: Option<CellId>,
     /// The watchpoint set of the realm of the compiled code that stays valid
     /// while its array iterators have no `return` method, if it was valid.
     /// Code that depends on it must list it in
     /// `CompiledCode::embedded_cells`.
     pub array_iterator_return_watchpoint_set: Option<CellId>,
+    /// The watchpoint set of the realm of the compiled code that stays valid
+    /// while strings are iterated with its builtin iterators, if they were
+    /// (see `strings_are_iterated_with_builtin_iterators()` in the
+    /// runtime). Code that depends on it must list it in
+    /// `CompiledCode::embedded_cells`.
+    pub string_iteration_watchpoint_set: Option<CellId>,
+    /// Likewise while Maps, Sets and their iterators are iterated with its
+    /// builtin iterators, and array iterators as themselves (see
+    /// `maps_are_iterated_with_builtin_iterators()` and the like in the
+    /// runtime).
+    pub map_iteration_watchpoint_set: Option<CellId>,
+    pub set_iteration_watchpoint_set: Option<CellId>,
+    pub array_iterator_iteration_watchpoint_set: Option<CellId>,
     /// The address of the cell of the realm of the compiled code that holds
     /// the watchpoint set that stays valid while `%ArrayIteratorPrototype%`
     /// has its builtin `next` method, if it held a valid one. Once the set
@@ -1490,7 +1984,7 @@ pub struct DynamicCallLayout {
     pub metadata_can_inline_async_call: u64,
     /// `ExecutionContext::NO_YIELD_CONTINUATION`: the `yield_continuation` of a frame that is not suspended.
     pub no_yield_continuation: u32,
-    pub metadata_needs_environment_or_this_value_resolution: u64,
+    pub metadata_function_environment_needed: u64,
     pub metadata_uses_this: u64,
     pub metadata_strict: u64,
     /// `Executable::registers_and_locals_and_constants_count` (u32).
@@ -2274,6 +2768,11 @@ pub struct RuntimeLayout {
     pub indexed_storage_kind_none: u8,
     pub indexed_storage_kind_packed: u8,
     pub indexed_storage_kind_holey: u8,
+    /// `value_storage::MAX_CELL_CAPACITY`: packed and holey indexed storage
+    /// with a larger capacity gives memory back where a truncation leaves a
+    /// third of it or less in use (see `Object::truncate_indexed_elements()`
+    /// in the runtime).
+    pub indexed_elements_max_cell_capacity: u32,
     /// `Object::Flag::IsExtensible`.
     pub object_flag_is_extensible: u16,
     /// `Object::Flag::HasMagicalLengthProperty`, which only arrays have.
@@ -2376,25 +2875,6 @@ pub struct RuntimeLayout {
     /// `Object::class_bits` (u8): the builtin a function is plus one, if
     /// it is one.
     pub function_object_builtin: u32,
-    /// `Builtin` values.
-    pub builtin_string_prototype_char_code_at: u8,
-    pub builtin_string_prototype_char_at: u8,
-    pub builtin_string_prototype_code_point_at: u8,
-    /// `JS::Builtin::MathAbs`, `MathFloor`, `MathCeil`, `MathRound`,
-    /// `MathSqrt`, `MathExp`, `MathLog`, `MathSin`, `MathCos`, `MathTan` and
-    /// `MathPow`.
-    pub builtin_math_abs: u8,
-    pub builtin_math_floor: u8,
-    pub builtin_math_ceil: u8,
-    pub builtin_math_round: u8,
-    pub builtin_math_sqrt: u8,
-    pub builtin_math_exp: u8,
-    pub builtin_math_log: u8,
-    pub builtin_math_sin: u8,
-    pub builtin_math_cos: u8,
-    pub builtin_math_tan: u8,
-    pub builtin_math_pow: u8,
-    pub builtin_math_random: u8,
     /// The VM's empty string as a tagged value, or 0 for code without one.
     pub empty_string: u64,
     /// The strings `typeof` results in, as values, or all 0 for code
@@ -2457,6 +2937,12 @@ pub struct RuntimeLayout {
     pub array_iterator_kind_value: u8,
     /// The class (pointer) of `ProxyObject`s, which has no subclasses.
     pub proxy_object_class: u64,
+    /// The class (pointer) of `Date`s, which has no subclasses.
+    pub date_class: u64,
+    /// `Date::date_value` (f64): `[[DateValue]]`.
+    pub date_value: u32,
+    /// The class (pointer) of `DataView`s, which has no subclasses.
+    pub data_view_class: u64,
     /// `DeclarativeEnvironment::binding_values`, the pointer to the first `Value`.
     pub declarative_environment_binding_values: u32,
     /// `DeclarativeEnvironment::serial_number` (u64).

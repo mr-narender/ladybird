@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use super::pipeline::rule_store::ScopeSheets;
 use super::*;
 use crate::css::selector::SelectorListRef;
 #[cfg(test)]
@@ -110,6 +111,16 @@ pub struct TextStyleParentFacts {
 pub struct PublishedBoxFacts {
     pub display: crate::css::display::FfiDisplay,
     pub content_visibility: u8,
+}
+
+/// Which pseudo-element styles the layout tree builder can use on one element.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LayoutPseudoElements {
+    pub(crate) before: bool,
+    pub(crate) after: bool,
+    pub(crate) marker: bool,
+    pub(crate) first_letter: bool,
+    pub(crate) highlight: bool,
 }
 
 /// See [`RetainedState::element_layout_inputs`].
@@ -592,11 +603,7 @@ impl RetainedState {
     #[must_use]
     pub fn element_construction_facts(&self, node: StyleNodeID) -> u32 {
         if node.text_index().is_some() {
-            return if self.tree.text_is_in_user_agent_shadow_tree(node) {
-                super::bridge::element_construction_fact::IS_IN_USER_AGENT_SHADOW_TREE
-            } else {
-                0
-            };
+            return self.text_flags(node).construction_facts();
         }
         self.projection.construction_facts(node)
     }
@@ -741,10 +748,21 @@ impl RetainedState {
             .map(computed::FinalStyleRecordID::raw)
     }
 
-    /// Whether the element published a record for no pseudo-element at all, which spares asking for each kind.
+    /// A clock frame can temporarily show or hide a built-in pseudo-element's record.
     #[must_use]
-    pub(crate) fn publishes_no_pseudo_element_records(&self, node: StyleNodeID) -> bool {
-        !self.tick_shown.shows_any(node) && self.computed_group_sets.has_no_pseudo_rows(node)
+    pub(crate) fn layout_pseudo_elements(&self, node: StyleNodeID) -> LayoutPseudoElements {
+        use super::publication::pseudo_kind;
+        if !self.tick_shown.shows_any(node) {
+            return self.computed_group_sets.layout_pseudo_elements(node);
+        }
+        let has = |kind| self.published_pseudo_record(node, kind).is_some();
+        LayoutPseudoElements {
+            before: has(pseudo_kind::BEFORE),
+            after: has(pseudo_kind::AFTER),
+            marker: has(pseudo_kind::MARKER),
+            first_letter: has(pseudo_kind::FIRST_LETTER),
+            highlight: self.publishes_highlight_style(node),
+        }
     }
 
     /// Whether a highlight style is published, including one inherited from an ancestor.
@@ -845,11 +863,15 @@ impl RetainedState {
     /// What the text node's flat-tree parent publishes, for the anonymous inline wrapper a text
     /// under a `display: contents` element needs.
     #[must_use]
-    pub fn text_style_parent_facts(&self, node: StyleNodeID) -> TextStyleParentFacts {
+    pub(crate) fn text_style_parent_facts(
+        &self,
+        node: StyleNodeID,
+        dom_parent: Option<StyleNodeID>,
+    ) -> TextStyleParentFacts {
         let parent = self
             .projection
             .assigned_slot_of(node)
-            .or_else(|| self.tree.text_parent(node))
+            .or(dom_parent)
             .filter(|parent| self.projection.host_of(*parent).is_none() && !self.tree.is_relation_only(*parent));
         let Some(parent) = parent else {
             return TextStyleParentFacts::default();
@@ -870,9 +892,13 @@ impl RetainedState {
     /// Whether the text node collapses its white space, as the element it inherits from publishes: its slot, its
     /// parent, or the host of the shadow root it is a child of. `None` where no element publishes a style for it.
     #[must_use]
-    pub fn text_collapses_white_space(&self, node: StyleNodeID) -> Option<bool> {
+    pub(crate) fn text_collapses_white_space(
+        &self,
+        node: StyleNodeID,
+        dom_parent: Option<StyleNodeID>,
+    ) -> Option<bool> {
         let parent = self
-            .inheritance_parent(node)
+            .text_inheritance_parent(node, dom_parent)
             .filter(|parent| !self.tree.is_relation_only(*parent))?;
         let view = self.published_style_record_view(self.published_element_record(parent))?;
         Some(view.white_space_collapse() == crate::css::css_enums::white_space_collapse::COLLAPSE)
@@ -881,7 +907,7 @@ impl RetainedState {
     /// Whether the text node's data is nothing but ASCII whitespace.
     #[must_use]
     pub fn text_is_ascii_whitespace(&self, node: StyleNodeID) -> bool {
-        self.tree.text_is_ascii_whitespace(node)
+        self.text_flags(node).is_ascii_whitespace()
     }
 
     /// Everything a text node's box renders from, taken in one borrow of the mirror.
@@ -896,7 +922,7 @@ impl RetainedState {
                 .then(|| self.text_language_tag(node))
                 .filter(|tag| !tag.is_empty())
                 .map(<[u16]>::to_vec),
-            is_password_input: self.tree.text_is_password_input(node),
+            is_password_input: self.text_flags(node).is_password_input(),
         }
     }
 
@@ -2480,8 +2506,8 @@ impl StyleEngine {
 
     /// Attach a compiled program at the end of a scope's sheet order.
     pub(super) fn attach_sheet(&mut self, sheet: SheetID, tree_scope: TreeScopeID) {
-        let mut sheets = self.current_sheets_in_scope(tree_scope).to_vec();
-        sheets.retain(|&candidate| candidate != sheet);
+        let mut sheets = ScopeSheets::from_slice(self.current_sheets_in_scope(tree_scope));
+        sheets.retain(|candidate| *candidate != sheet);
         sheets.push(sheet);
         self.stage_sheets_in_scope(tree_scope, sheets);
     }
@@ -2489,8 +2515,8 @@ impl StyleEngine {
     /// Attach at a position established before the sheet finished loading. Network completion order
     /// does not determine cascade order.
     pub(super) fn attach_sheet_before(&mut self, sheet: SheetID, before: SheetID, tree_scope: TreeScopeID) {
-        let mut sheets = self.current_sheets_in_scope(tree_scope).to_vec();
-        sheets.retain(|&candidate| candidate != sheet);
+        let mut sheets = ScopeSheets::from_slice(self.current_sheets_in_scope(tree_scope));
+        sheets.retain(|candidate| *candidate != sheet);
         let position = sheets
             .iter()
             .position(|&candidate| candidate == before)
@@ -2518,7 +2544,7 @@ impl StyleEngine {
         let Some(position) = sheets.iter().position(|&candidate| candidate == sheet) else {
             return;
         };
-        let mut sheets = sheets.to_vec();
+        let mut sheets = ScopeSheets::from_slice(sheets);
         sheets.remove(position);
         self.stage_sheets_in_scope(tree_scope, sheets);
     }

@@ -197,6 +197,7 @@ if (NOT WIN32)
         TestCrashReportSubmission.cpp
         TestExtensionCommands.cpp
         TestExtensionIdentity.cpp
+        TestExternalURLNavigation.cpp
         TestFavicon.cpp
         TestFileDownloader.cpp
         TestFindInPageResults.cpp
@@ -206,6 +207,7 @@ if (NOT WIN32)
         TestFullPageScreenshot.cpp
         TestGamepadExposure.cpp
         TestHTTPAuthentication.cpp
+        TestHeadlessTestEnvironment.cpp
         TestImageDecoderIsolation.cpp
         TestInputMethodState.cpp
         TestInspectDOMTree.cpp

@@ -3754,14 +3754,17 @@ void RustFFI::web_dom_document_schedule_html_parser_end_check(Node* document)
     as<Document>(*document).schedule_html_parser_end_check();
 }
 
-void* RustFFI::web_dom_document_delay_the_load_event(Node* document)
+void RustFFI::web_dom_document_did_change_number_of_things_delaying_the_load_event(Node* node, size_t number)
 {
-    return new DocumentLoadEventDelayer(as<Document>(*document));
+    auto& document = as<Document>(*node);
+    set_rendering_pending(document, RenderingPendingReason::LoadEventDelayers, number);
+    document.page().client().page_did_update_resource_count(number);
 }
 
-void RustFFI::web_dom_document_stop_delaying_the_load_event(void* delayer)
+void RustFFI::web_dom_document_report_navigable_state_to_remote_container(Node* document)
 {
-    delete static_cast<DocumentLoadEventDelayer*>(delayer);
+    if (auto navigable = document->navigable())
+        navigable->report_state_to_remote_container();
 }
 
 DocumentType const* Document::doctype() const
@@ -4596,12 +4599,6 @@ Page const& Document::page() const
     return m_page;
 }
 
-// https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-loaded
-bool Document::is_completely_loaded() const
-{
-    return m_completely_loaded_time.has_value();
-}
-
 // https://w3c.github.io/navigation-timing/#queue-the-navigation-timing-entry
 void Document::queue_navigation_timing_entry()
 {
@@ -4627,8 +4624,8 @@ void Document::completely_finish_loading()
     //         loading before they are activated. The timestamp must still be recorded so
     //         that activate_history_entry can detect this and re-trigger the container
     //         notification steps.
-    if (!m_completely_loaded_time.has_value()) {
-        m_completely_loaded_time = AK::UnixDateTime::now();
+    if (!is_completely_loaded()) {
+        set_lifecycle_flag(RustFFI::DocumentLifecycleFlag::IsCompletelyLoaded);
 
         // NB: The requests of this document no longer use the cache mode of its navigation, and neither do the
         //     navigations of its child navigables, which a process that hosts one reads from its container's state.
@@ -5210,29 +5207,6 @@ void Document::unregister_document_observer(Badge<DocumentObserver>, DocumentObs
     VERIFY(was_removed);
 }
 
-void Document::increment_number_of_things_delaying_the_load_event(Badge<DocumentLoadEventDelayer>)
-{
-    ++m_number_of_things_delaying_the_load_event;
-    set_rendering_pending(*this, RenderingPendingReason::LoadEventDelayers, m_number_of_things_delaying_the_load_event);
-    page().client().page_did_update_resource_count(m_number_of_things_delaying_the_load_event);
-
-    // A newly added load-event delayer can make this document's container wait again, including when that container
-    // lives in another process. Publish the new state immediately, and wake any same-process ancestor parser checks.
-    if (auto navigable = this->navigable())
-        navigable->report_state_to_remote_container();
-    schedule_html_parser_end_check();
-}
-
-void Document::decrement_number_of_things_delaying_the_load_event(Badge<DocumentLoadEventDelayer>)
-{
-    VERIFY(m_number_of_things_delaying_the_load_event);
-    --m_number_of_things_delaying_the_load_event;
-    set_rendering_pending(*this, RenderingPendingReason::LoadEventDelayers, m_number_of_things_delaying_the_load_event);
-    page().client().page_did_update_resource_count(m_number_of_things_delaying_the_load_event);
-
-    schedule_html_parser_end_check();
-}
-
 void Document::increment_number_of_pending_style_sheet_requests(Badge<DocumentLoadEventDelayer>)
 {
     ++m_number_of_pending_style_sheet_requests;
@@ -5258,8 +5232,8 @@ void Document::schedule_html_parser_end_check()
         parser->schedule_resume_check();
 
     // NB: Whatever unblocked this document's load event may also have been the last thing delaying the load event of
-    //     an ancestor document, since NavigableContainer::currently_delays_the_load_event() considers everything that
-    //     delays the load event of a container's active document. Wake ancestor parser end states so they notice.
+    //     an ancestor document, since a container delays it while anything delays the load event of its active
+    //     document. Wake ancestor parser end states so they notice.
     //     This implements the re-evaluation implied by "the end" step 8, which spins the event loop until there is
     //     nothing that delays the load event in the ancestor's document. Repeated wake-ups within one event loop
     //     turn coalesce into a single deferred progress check in Rust/src/html/the_end.rs.
@@ -5330,20 +5304,7 @@ void Document::did_change_whether_it_delays_its_container()
 
 bool Document::anything_is_delaying_the_load_event() const
 {
-    if (m_number_of_things_delaying_the_load_event > 0)
-        return true;
-
-    // NB: The containers of a remote navigable's descendants live in its process.
-    for (auto container : HTML::NavigableContainer::all_instances()) {
-        if (&container->document() != this || !container->is_connected() || !container->content_navigable())
-            continue;
-        if (container->currently_delays_the_load_event())
-            return true;
-    }
-
-    // FIXME: Track down anything else that is supposed to delay the load event.
-
-    return false;
+    return RustFFI::rust_dom_document_anything_is_delaying_the_load_event(this);
 }
 
 void Document::set_page_showing(bool page_showing)
@@ -5477,28 +5438,11 @@ WebIDL::ExceptionOr<void> Document::set_domain(Utf16View domain)
     if (!is_a_registrable_domain_suffix_of_or_is_equal_to(domain, effective_domain.value()))
         return WebIDL::SecurityError::create("Document.domain setter called for an invalid domain"_utf16);
 
-    // 6. If the surrounding agent's agent cluster's is origin-keyed is true, then return.
-    if (as<HTML::WindowEnvironmentSettingsObject>(relevant_settings_object()).agent_cluster_is_origin_keyed())
-        return {};
+    // FIXME: 6. If the surrounding agent's agent cluster's is origin-keyed is true, then return.
 
-    // 7. Set this's origin's domain to the result of parsing the given value.
-    auto parsed_domain = URL::Parser::parse_host(domain);
-    VERIFY(parsed_domain.has_value());
-    // NB: The spec shares an origin between the documents that inherit it, and each copy of it here keeps its identity.
-    //     Every active document of this process whose origin is this one's gets the domain. A document that is no
-    //     longer active, such as that of a removed iframe, keeps the domain it had.
-    auto const identity = m_origin.identity();
-    GC::RootVector<GC::Ref<Document>> documents_sharing_origin { *this };
-    for (auto& navigable : HTML::all_local_navigables()) {
-        auto document = navigable.active_document();
-        if (document && document.ptr() != this && !document->origin().is_opaque() && document->origin().identity() == identity)
-            documents_sharing_origin.append(*document);
-    }
-    for (auto& document : documents_sharing_origin)
-        document->set_origin(document->origin().with_domain(parsed_domain.value()));
-    // NB: The UI process compares origins by their domain in steps of navigation it runs. It gives the domain to the
-    //     documents there that share the origin.
-    page().client().page_did_set_document_domain(id(), parsed_domain.value());
+    // FIXME: 7. Set this's origin's domain to the result of parsing the given value.
+
+    dbgln("(STUBBED) Document::set_domain(domain='{}')", domain);
     return {};
 }
 
@@ -5733,9 +5677,10 @@ void Document::destroy()
     // FIXME: 1. Assert: this is running as part of a task queued on document's relevant agent's event loop.
 
     // NB: Every way a page goes away ends up here: navigating, closing its tab, and discarding it. When the process
-    //     lives on, nothing else would tell the heap that the page has just become garbage. Frames are left out, since
-    //     they can come and go far more often than the cost of a collection is worth.
-    auto page_becomes_garbage = navigable() && navigable()->is_top_level_traversable() && !is_initial_about_blank();
+    //     lives on, nothing else would tell the heap that the page has just become garbage. Frames can come and go
+    //     frequently, so let the heap reclaim their old cells at the next collection without scheduling one.
+    auto document_becomes_garbage = navigable() && !is_initial_about_blank();
+    auto page_becomes_garbage = document_becomes_garbage && navigable()->is_top_level_traversable();
 
     // 2. Abort document.
     abort();
@@ -5792,7 +5737,7 @@ void Document::destroy()
     HTML::Parser::rust_html_the_end_cancel(*this);
 
     // AD-HOC: Mark this document as destroyed so we can remove tasks from the queue that will never be able to run.
-    m_has_been_destroyed = true;
+    set_lifecycle_flag(RustFFI::DocumentLifecycleFlag::HasBeenDestroyed);
     rendering_pending_document_changed(*this);
     rendering_pending_document_changed(*this);
     if (m_resize_observers)
@@ -5834,6 +5779,8 @@ void Document::destroy()
 
     if (page_becomes_garbage)
         heap().did_abandon_object_graph();
+    else if (document_becomes_garbage)
+        heap().did_abandon_subgraph(*this);
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#make-document-unsalvageable
@@ -6960,7 +6907,7 @@ void Document::run_the_update_intersection_observations_steps(HighResolutionTime
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#start-intersection-observing-a-lazy-loading-element
 void Document::start_intersection_observing_a_lazy_loading_element(Element& element)
 {
-    VERIFY(element.is_lazy_loading());
+    VERIFY(is<HTML::HTMLImageElement>(element) || element.is_html_iframe_element());
 
     // 1. Let doc be element's node document.
     VERIFY(&element.document() == this);
@@ -6991,6 +6938,16 @@ void Document::stop_intersection_observing_a_lazy_loading_element(Element& eleme
     m_lazy_load_intersection_observer->unobserve(element);
 }
 
+void RustFFI::web_dom_document_start_intersection_observing_a_lazy_loading_element(Node* document, Node* element)
+{
+    as<Document>(*document).start_intersection_observing_a_lazy_loading_element(as<Element>(*element));
+}
+
+void RustFFI::web_dom_document_stop_intersection_observing_a_lazy_loading_element(Node* document, Node* element)
+{
+    as<Document>(*document).stop_intersection_observing_a_lazy_loading_element(as<Element>(*element));
+}
+
 void Document::start_observing_video_viewport_intersection(HTML::HTMLVideoElement& video)
 {
     VERIFY(&video.document() == this);
@@ -7016,42 +6973,6 @@ bool Document::video_intersects_viewport(HTML::HTMLVideoElement const& video) co
     return m_video_viewport_intersection_observer->target_is_intersecting(const_cast<HTML::HTMLVideoElement&>(video));
 }
 
-// NB: The steps for each entry of the callback of the lazy load intersection observer, which
-//     IntersectionObserver/IntersectionObserver.cpp iterates over.
-void Document::process_lazy_load_intersection_observer_entry(Element& target, bool is_intersecting)
-{
-    // NB: libweb_rust keeps the lazy load resumption steps of an iframe element, and runs the steps below for it.
-    if (target.is_html_iframe_element()) {
-        if (is_intersecting)
-            RustFFI::rust_html_iframe_element_resume_lazy_loading(&target);
-        return;
-    }
-
-    // 1. Let resumptionSteps be null.
-    GC::Ptr<GC::Function<void()>> resumption_steps;
-
-    // 2. If entry.isIntersecting is true, then set resumptionSteps to
-    // entry.target's lazy load resumption steps.
-    if (is_intersecting) {
-        // 5. Set entry.target's lazy load resumption steps to null.
-        VERIFY(target.is_lazy_loading());
-        resumption_steps = target.take_lazy_load_resumption_steps({});
-    }
-
-    // 3. If resumptionSteps is null, then continue.
-    if (!resumption_steps)
-        return;
-
-    // 4. Stop intersection-observing a lazy loading element for entry.target.
-    stop_intersection_observing_a_lazy_loading_element(target);
-
-    // 5. Set entry.target's lazy load resumption steps to null.
-    target.take_lazy_load_resumption_steps({});
-
-    // 6. Invoke resumptionSteps.
-    resumption_steps->function()();
-}
-
 // https://html.spec.whatwg.org/multipage/semantics.html#shared-declarative-refresh-steps
 void Document::shared_declarative_refresh_steps(Utf16View input, GC::Ptr<HTML::HTMLMetaElement const> meta_element)
 {
@@ -7061,7 +6982,7 @@ void Document::shared_declarative_refresh_steps(Utf16View input, GC::Ptr<HTML::H
 
     // AD-HOC: A destroyed document never refreshes. A script that holds on to it can still insert a meta element into
     //         it, and nothing would stop a timer started now until the document is collected.
-    if (m_has_been_destroyed)
+    if (has_been_destroyed())
         return;
 
     // NB: Steps 2 to 11.1, up to the parsing of urlString, run in Rust/src/html/microsyntaxes.rs.
@@ -7138,7 +7059,7 @@ void Document::shared_declarative_refresh_steps(Utf16View input, GC::Ptr<HTML::H
     // NOTE: This is only done if completely loaded time has a value because shared_declarative_refresh_steps is called
     // by HTMLMetaElement::inserted and if the document hasn't finished loading when the meta element was inserted,
     // then the document completely finishing loading will _always_ come after inserting the meta element.
-    if (meta_element && m_completely_loaded_time.has_value()) {
+    if (meta_element && is_completely_loaded()) {
         m_active_refresh_timer->start();
     }
 }

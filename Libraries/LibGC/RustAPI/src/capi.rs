@@ -26,13 +26,24 @@ pub struct CellTypeInfo {
     pub traced_on_owner_thread: Option<unsafe extern "C" fn(cell: *const c_void) -> bool>,
 }
 
-/// LibGC's heap, which Rust only ever refers to. It has no size and is not Unpin, so a reference to it claims nothing
-/// about the memory LibGC changes behind it.
+/// LibGC's heap, which Rust only ever refers to. It has no size, holds an UnsafeCell and is not Unpin, so a reference
+/// to it claims nothing about the memory LibGC changes behind it.
 #[repr(C)]
 pub struct GCHeap {
-    _private: [u8; 0],
+    _private: core::cell::UnsafeCell<[u8; 0]>,
     _marker: core::marker::PhantomData<(*mut u8, core::marker::PhantomPinned)>,
 }
+
+// A struct that holds an UnsafeCell does not implement RefUnwindSafe, so this stops compiling if the heap loses it.
+const _: fn() = || {
+    trait AmbiguousIfRefUnwindSafe<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfRefUnwindSafe<()> for T {}
+    struct RefUnwindSafe;
+    impl<T: ?Sized + core::panic::RefUnwindSafe> AmbiguousIfRefUnwindSafe<RefUnwindSafe> for T {}
+    let _ = <GCHeap as AmbiguousIfRefUnwindSafe<_>>::check;
+};
 
 #[repr(C)]
 pub struct GCVisitor {
@@ -159,6 +170,7 @@ unsafe extern "C" {
         allocator: *mut GCAllocator,
         size: usize,
     ) -> *mut c_void;
+    pub fn gc_heap_try_resize_large_storage_cell(heap: *mut GCHeap, cell: *mut c_void, new_size: usize) -> bool;
     pub fn gc_heap_allocate_cell(heap: *mut GCHeap, allocator: *mut GCAllocator) -> *mut c_void;
     pub fn gc_heap_allocate_storage_cell(heap: *mut GCHeap, allocator: *mut GCAllocator) -> *mut c_void;
     pub fn gc_heap_allocator_local_free_list(heap: *mut GCHeap, allocator: *mut GCAllocator) -> *mut c_void;

@@ -233,8 +233,7 @@ void LocalNavigable::set_has_been_destroyed()
         web_navigable_scrolling_tear_down(*m_scrolling, ScrollingTeardown::HoverUpdate);
     m_event_handler.drop_drag_image({});
     destroy_compositor_context();
-    m_has_been_destroyed = true;
-    DOM::Document::invalidate_full_activity();
+    Base::set_has_been_destroyed();
     if (m_scrolling)
         web_navigable_scrolling_tear_down(*m_scrolling, ScrollingTeardown::Destroyed);
 }
@@ -1840,7 +1839,7 @@ ErrorOr<GC::Ptr<PendingDocument>> LocalNavigable::prepare_navigation_population(
         });
 }
 
-WebIDL::ExceptionOr<void> LocalNavigable::continue_navigation_in_active_document_agent(PreparedNavigation navigation)
+void LocalNavigable::continue_navigation_in_active_document_agent(PreparedNavigation navigation)
 {
     // NB: A WebContent process has one main-thread similar-origin window agent, so a local navigable's active
     //     document always shares the surrounding agent and step 9 continues here. A navigation the UI process
@@ -1848,10 +1847,9 @@ WebIDL::ExceptionOr<void> LocalNavigable::continue_navigation_in_active_document
 
     // AD-HOC: Not in the spec but subsequent steps will fail if the navigable doesn't have an active window.
     if (!active_window())
-        return {};
+        return;
 
     begin_navigation(move(navigation));
-    return {};
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
@@ -2950,8 +2948,8 @@ GC::Ref<LocalNavigable> LocalNavigable::create_stand_in(Badge<Page> badge, Remot
     VERIFY(!local_parent == !container);
 
     // 3. Let browsingContext and document be the result of creating a new browsing context and document given element's node document, element, and group.
-    // NB: group is not resolved, as in NavigableContainer::create_new_child_navigable(). An element in another process
-    //     is covered above.
+    // NB: group is not resolved, as in create_new_child_navigable() in Rust/src/html/navigable_container.rs. An element
+    //     in another process is covered above.
     auto [browsing_context, document] = BrowsingContext::create_a_new_browsing_context_and_document(page, container ? GC::Ptr<DOM::Document> { container->document() } : nullptr, container, remote_navigable.window_proxy(), current_history_entry.document_state.origin);
 
     if (!local_parent) {

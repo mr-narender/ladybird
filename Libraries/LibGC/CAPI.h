@@ -192,7 +192,8 @@ GC_API void gc_allocator_set_has_write_barriers(GCAllocator*, uint32_t values_of
 // go back to the pool of the allocator's type once it dies, and never moves. It must be called before the allocator
 // allocates a cell, and never together with gc_allocator_set_movable().
 GC_API void gc_allocator_set_large(GCAllocator*);
-// How many bytes a large cell of at least `size` bytes has room for, as it takes whole blocks.
+// The size to allocate and initialize for a large storage cell. Only round up to the end of the last block
+// when the size is too large to record in its descriptor.
 GC_API size_t gc_large_cell_capacity(size_t size);
 
 // Returns uninitialized storage for one cell.
@@ -202,8 +203,13 @@ GC_API GCCell* gc_heap_allocate_cell(GCHeap*, GCAllocator*);
 // to anything across the growth. It still counts towards the next collection, which the next allocation that may
 // collect starts.
 GC_API GCCell* gc_heap_allocate_storage_cell(GCHeap*, GCAllocator*);
-// Like gc_heap_allocate_storage_cell(), for a large cell of `size` bytes from an allocator of large cells.
+// Like gc_heap_allocate_storage_cell(), for a large cell of the size returned by gc_large_cell_capacity().
 GC_API GCCell* gc_heap_allocate_large_storage_cell(GCHeap*, GCAllocator*, size_t size);
+// Tries to resize a large storage cell without moving it or collecting garbage. Both sizes must come from
+// gc_large_cell_capacity(), except that a new size of zero releases the cell. Shrinking always succeeds.
+// The cell must not need destruction, finalization or external memory accounting. The owner must initialize
+// any new space before a collection and never use the released portion again, even through interior pointers.
+GC_API bool gc_heap_try_resize_large_storage_cell(GCHeap*, GCCell*, size_t new_size);
 // Each allocator reserves a batch of cells from one block so code like LibJS's JIT can allocate inline.
 // - The cursor, end and stride are pointer-sized words at local_cursor_offset, local_end_offset and
 //   local_stride_offset relative to the returned address. While the cursor is below the end, taking a cell

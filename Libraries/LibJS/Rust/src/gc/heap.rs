@@ -11,8 +11,9 @@ use core::ptr::NonNull;
 use std::collections::HashMap;
 
 use libgc_api::capi::{self, GCAllocator, GCGatherRootsCallback, GCHeap, GCLayout};
+use libgc_api::layout::MIN_CELL_SIZE;
 
-use super::class::{BLOCK_CLASS_OFFSET, BLOCK_CLASS_TAIL_TAG, BLOCK_SIZE, CellTypeInfo, Class, GcCell, MIN_CELL_SIZE};
+use super::class::{BLOCK_CLASS_OFFSET, BLOCK_CLASS_TAIL_TAG, BLOCK_SIZE, CellTypeInfo, Class, GcCell};
 use super::class_id::{CLASS_COUNT, ClassId};
 use super::defer_gc::DeferGc;
 use crate::build_configuration::HEAP_REGION_OFFSET_MASK;
@@ -722,8 +723,8 @@ impl Heap {
         }
     }
 
-    /// Allocates a large cell of `T`'s class, with `size` bytes, a size that gc_large_cell_capacity() gave, so that the
-    /// cell takes all of its blocks. Fills the space after `cell` with copies of `tail`. It never collects
+    /// Allocates a large cell of `T`'s class, with `size` bytes as returned by gc_large_cell_capacity().
+    /// Fills the space after `cell` with copies of `tail`. It never collects
     /// garbage, as gc_heap_allocate_large_storage_cell() says, and never moves.
     pub fn allocate_large_storage<T: GcCell, E: Copy>(&self, size: usize, cell: T, tail: E) -> Gc<T> {
         const {
@@ -733,10 +734,7 @@ impl Heap {
             );
         }
         let class = T::CLASS;
-        assert!(
-            capi::gc_large_cell_capacity(size) == size,
-            "a large cell takes all of its blocks"
-        );
+        assert_eq!(capi::gc_large_cell_capacity(size), size);
         let tail_size = size - size_of::<T>();
         assert!(
             size_of::<T>().is_multiple_of(8) && tail_size.is_multiple_of(size_of::<E>()),
@@ -761,6 +759,18 @@ impl Heap {
         unsafe { Self::write_cell(storage, cell, initialize_tail) }
     }
 
+    /// Tries to grow or shrink a large storage cell in place. A size of zero releases it.
+    ///
+    /// # Safety
+    ///
+    /// The cell must belong to this heap and need no destruction, finalization or external memory accounting.
+    /// The size must be zero or a result of gc_large_cell_capacity(). The caller must initialize any new space
+    /// before a collection and never use the released portion again, even through interior pointers.
+    pub(crate) unsafe fn try_resize_large_storage<T: GcCell>(&self, storage: Gc<T>, new_size: usize) -> bool {
+        // SAFETY: Forwarded from the caller.
+        unsafe { capi::gc_heap_try_resize_large_storage_cell(self.raw.as_ptr(), storage.as_ptr().cast(), new_size) }
+    }
+
     #[cold]
     fn create_large_allocator(&self, class: &'static Class) -> LargeAllocator {
         assert!(
@@ -768,8 +778,7 @@ impl Heap {
             "{} has large cells of its own",
             class.name
         );
-        // NB: The cell size of an allocator of large cells is the smallest size of its cells, which LibGC keeps at
-        //     least MIN_CELL_SIZE, the size of a free cell.
+        // NB: A large cell allocator's cell size is a minimum. Its fixed part can be smaller than MIN_CELL_SIZE.
         let type_info = Box::new(CellTypeInfo {
             cell_size: class.type_info.cell_size.max(MIN_CELL_SIZE as u32),
             ..class.type_info

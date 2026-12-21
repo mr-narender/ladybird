@@ -2588,12 +2588,36 @@ fn slow_paths_share_initialization_of_large_frames() {
 }
 
 #[test]
+fn slow_paths_save_live_registers_inputs_and_exit_values() {
+    fn check<M: PortableMacroAssembler>() {
+        let clobbered: Vec<_> = slow_path_calls::slow_path_saved_registers::<M>().iter().collect();
+        let allocation = crate::regalloc::NodeAllocation {
+            live_gprs: crate::asm::GprSet::of(&[clobbered[0]]),
+            live_fprs: crate::asm::FprSet::EMPTY,
+            moves_before: &[],
+            inputs: &[Location::Register(clobbered[1].0), Location::Register(clobbered[1].0)],
+            temps: &[],
+            output: Some(Location::Register(clobbered[1].0)),
+            spill_slot: None,
+            exit_values: &[(0, Location::Register(clobbered[2].0))],
+        };
+        assert_eq!(
+            &*slow_path_calls::slow_path_saved_registers_of::<M>(allocation),
+            &clobbered[..3]
+        );
+    }
+    check::<crate::asm::x86_64::MacroAssembler>();
+    check::<crate::asm::aarch64::MacroAssembler>();
+}
+
+#[test]
 fn slow_paths_save_no_more_registers_than_the_saves_area_holds() {
     fn check<M: PortableMacroAssembler>() {
         let words = slow_path_calls::slow_path_saved_registers::<M>().len();
         for register in target_registers::<M>().0.allocatable_gprs.iter() {
             let allocation = crate::regalloc::NodeAllocation {
                 live_gprs: crate::asm::GprSet::EMPTY,
+                live_fprs: crate::asm::FprSet::EMPTY,
                 moves_before: &[],
                 inputs: &[Location::Register(register)],
                 temps: &[],
@@ -3153,17 +3177,23 @@ fn aarch64_property_access_disassembles() {
     });
     let mut snapshot = crate::builder::tests::snapshot_for(&program, test_layout());
     snapshot.runtime = runtime();
-    let mut prototype_entry = own(GetPropertyInPrototypeChain, 0x1_2345_6780, 3);
-    prototype_entry.prototype = Some(CellId::from_address(0x2_0000_1000));
-    prototype_entry.prototype_chain_validity = Some(CellId::from_address(0x2_0000_2000));
+    const BASE: u64 = 1 << 39;
+    snapshot.runtime.heap_region_base = BASE;
+    snapshot.runtime.heap_region_offset_mask = (1 << 35) - 1;
+    let mut prototype_entry = own(GetPropertyInPrototypeChain, BASE + 0x1_2345_6780, 3);
+    prototype_entry.prototype = Some(CellId::from_address(BASE + 0x2_0000_1000));
+    prototype_entry.prototype_chain_validity = Some(CellId::from_address(BASE + 0x2_0000_2000));
     prototype_entry.shape_dictionary_generation = 9;
     prototype_entry.shape_is_dictionary = true;
     snapshot.executables[0].property_caches = add_caches(
         &mut snapshot,
         &[
-            cache(vec![own(GetOwnProperty, 0x1000, 1), own(GetOwnProperty, 0x2000, 4)]),
+            cache(vec![
+                own(GetOwnProperty, BASE + 0x1000, 1),
+                own(GetOwnProperty, BASE + 0x2000, 4),
+            ]),
             cache(vec![prototype_entry]),
-            cache(vec![own(ChangeOwnProperty, 0x3000, 2)]),
+            cache(vec![own(ChangeOwnProperty, BASE + 0x3000, 2)]),
         ],
     );
     let compiled =
@@ -3171,6 +3201,11 @@ fn aarch64_property_access_disassembles() {
             .unwrap();
     let text = crate::asm::disassembler::aarch64(&compiled.code[..compiled.data_offset as usize]).join("\n");
     assert!(text.contains("ldrb"), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line.contains("orr ") && line.contains("#0x8000000000")),
+        "{text}"
+    );
     // Object check, shape switch and two loads; object, shape, chain and
     // holder load checks; object, shape and store checks.
     assert_eq!(compiled.artifact().site_count(), 11, "{text}");
@@ -4231,7 +4266,7 @@ mod direct_calls {
                 shared_data_executable: 0,
                 shared_data_asm_call_metadata: 8,
                 metadata_can_inline_call: CAN_INLINE_CALL,
-                metadata_needs_environment_or_this_value_resolution: NEEDS_ENVIRONMENT,
+                metadata_function_environment_needed: NEEDS_ENVIRONMENT,
                 metadata_uses_this: USES_THIS,
                 metadata_strict: STRICT,
                 executable_registers_and_locals_and_constants_count: (8 * EXECUTABLE_ARGUMENTS_BASE_WORD) as u32,
@@ -4264,6 +4299,15 @@ mod direct_calls {
                     ..CallFeedbackSnapshot::default()
                 }]);
             });
+            run_dynamic_code(callee, arguments, &snapshot, &compiled)
+        }
+
+        fn run_dynamic_code(
+            callee: &mut DynamicCallee,
+            arguments: &[u64],
+            snapshot: &Snapshot,
+            compiled: &CompiledCode,
+        ) -> (JitResult, Machine) {
             let mut machine = Machine::new(caller_layout(), arguments);
             let stack = callee.callee.interpreter_stack.as_mut_ptr() as u64;
             machine.vm[3] = stack;
@@ -4273,7 +4317,7 @@ mod direct_calls {
                 std::ptr::from_ref::<RefCell<TestState>>(&machine.state) as u64;
             machine.state.borrow_mut().direct.callee_result = Some((value::int32(99), RETURNED));
             machine.state.borrow_mut().direct.finish_result = value::int32(6);
-            let result = machine.run(&snapshot, &compiled);
+            let result = machine.run(snapshot, compiled);
             (result, machine)
         }
 
@@ -4623,6 +4667,53 @@ mod direct_calls {
                 assert_eq!((frame[1], frame[120 / 8]), (0xe9e9_0000, value::int32(5)));
                 assert_eq!(heap[0], 100);
             }
+        }
+
+        #[test]
+        fn apply_copies_packed_arguments_within_capacity() {
+            let caller = assemble(|_| {
+                vec![
+                    Instruction::Enter,
+                    call(r(5), argument(0), argument(2), vec![c(1), argument(1)]),
+                    Instruction::Return { value: r(5) },
+                ]
+            });
+            let mut callee = DynamicCallee::new(1, CAN_INLINE_CALL | STRICT | USES_THIS);
+            let apply = fake_heap::cell(&[0]).as_ptr() as u64;
+            let (snapshot, compiled) = compile_program_with(&caller, caller_layout(), &[], |snapshot| {
+                dynamic_runtime(&mut snapshot.runtime, &callee);
+                let layout = &mut snapshot.runtime.layout;
+                layout.object_indexed_elements = 16;
+                layout.object_indexed_storage_kind = 24;
+                layout.object_indexed_array_like_size = 28;
+                layout.indexed_elements_capacity = -8;
+                layout.indexed_storage_kind_packed = 1;
+                layout.object_flag_has_magical_length = 2;
+                snapshot.executables[0].feedback.call = snapshot.add(&[CallFeedbackSnapshot {
+                    target: Some(CellId::from_address(apply)),
+                    target_intrinsic: Some(crate::snapshot::Intrinsic::FunctionPrototypeApply),
+                    ..CallFeedbackSnapshot::default()
+                }]);
+            });
+            let elements = [2, value::int32(11), value::int32(12)];
+            let array = fake_heap::cell(&[0, 2, elements[1..].as_ptr() as u64, 1 | (2 << 32)]);
+            let arguments = [
+                fake_heap::object_value(apply),
+                fake_heap::object_value(array.as_ptr() as u64),
+                callee.value(),
+            ];
+            let (result, machine) = run_dynamic_code(&mut callee, &arguments, &snapshot, &compiled);
+            assert_eq!(result, returned(value::int32(99)));
+            let state = machine.state.borrow();
+            let frame = &state.direct.callee_frames[0];
+            assert_eq!(frame[120 / 8], value::int32(10));
+            assert_eq!(frame[136 / 8] as u32, 2);
+            assert_eq!(frame[FRAME_HEADER_WORDS + 9..FRAME_HEADER_WORDS + 11], elements[1..]);
+
+            // A length beyond the buffer must take the generic path before copying.
+            array[3] = 1 | (3 << 32);
+            let (_, machine) = run_dynamic_code(&mut callee, &arguments, &snapshot, &compiled);
+            assert_eq!(machine.state.borrow().generic_calls, 1);
         }
 
         #[test]

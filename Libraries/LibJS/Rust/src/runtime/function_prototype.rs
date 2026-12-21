@@ -65,7 +65,7 @@ use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::value::ordinary_has_instance;
-use crate::utf16::{Utf16StringBuilder, Utf16View, concatenate};
+use crate::utf16::{Utf16View, concatenate};
 
 fn this_function_with_legacy_caller_and_arguments(vm: &Vm) -> ThrowCompletionOr<Gc<EcmascriptFunctionObject>> {
     match value_as_ecmascript_function_object(vm.this_value()) {
@@ -92,6 +92,9 @@ define_object_class!(FunctionPrototype, extends: [FunctionObject, Object], metho
 /// feedback records where to, and JIT code calls their targets directly.
 pub(crate) static APPLY_FUNCTION: RawNativeFunctionPointer = raw_native!(FunctionPrototype::apply);
 pub(crate) static CALL_FUNCTION: RawNativeFunctionPointer = raw_native!(FunctionPrototype::call);
+
+/// The native function of Function.prototype.bind, whose steps JIT code takes through a runtime helper.
+pub(crate) static BIND_FUNCTION: RawNativeFunctionPointer = raw_native!(FunctionPrototype::bind);
 
 pub(crate) fn is_native_function(
     vm: &Vm,
@@ -133,15 +136,7 @@ impl FunctionPrototype {
         let names = &NAMES;
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
         object.define_native_function(vm, realm, &names.apply, APPLY_FUNCTION, 2, attr, None);
-        object.define_native_function(
-            vm,
-            realm,
-            &names.bind,
-            raw_native!(FunctionPrototype::bind),
-            1,
-            attr,
-            None,
-        );
+        object.define_native_function(vm, realm, &names.bind, BIND_FUNCTION, 1, attr, None);
         object.define_native_function(vm, realm, &names.call, CALL_FUNCTION, 1, attr, None);
         object.define_native_function(
             vm,
@@ -301,8 +296,6 @@ impl FunctionPrototype {
 
     // 20.2.3.2 Function.prototype.bind ( thisArg, ...args ), https://tc39.es/ecma262/#sec-function.prototype.bind
     fn bind(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let realm = vm.current_realm().expect("a native function runs in a realm");
-
         let this_argument = vm.argument(0);
 
         // 1. Let Target be the this value.
@@ -315,10 +308,29 @@ impl FunctionPrototype {
 
         let target = target_value.as_function();
 
+        with_arguments_after_the_first(vm, |arguments| {
+            let function = Self::bind_function(vm, target, this_argument, arguments, true)?;
+            Ok(Value::from_object(function.expect("binding that may run code binds")))
+        })
+    }
+
+    /// Steps 3 to 11 of Function.prototype.bind ( thisArg, ...args ), of a callable Target in the current realm. Where a step may
+    /// run other code (a proxy trap or a getter of Target) and `may_run_code` is false, returns `None` instead, having
+    /// done nothing observable. JIT code calls it that way.
+    pub(crate) fn bind_function(
+        vm: &Vm,
+        target: Gc<FunctionObject>,
+        this_argument: Value,
+        arguments: &[Value],
+        may_run_code: bool,
+    ) -> ThrowCompletionOr<Option<Gc<BoundFunction>>> {
+        let realm = vm.current_realm().expect("a native function runs in a realm");
         // 3. Let F be ? BoundFunctionCreate(Target, thisArg, args).
-        let (function, length_and_name_slots) = with_arguments_after_the_first(vm, |arguments| {
-            BoundFunction::create(vm, realm, target, this_argument, arguments)
-        })?;
+        let Some((function, length_and_name_slots)) =
+            BoundFunction::create(vm, realm, target, this_argument, arguments, may_run_code)?
+        else {
+            return Ok(None);
+        };
 
         // 4. Let L be 0.
         let mut length = 0.0;
@@ -327,6 +339,9 @@ impl FunctionPrototype {
         // OPTIMIZATION: When Target has an own "length" data property, which functions usually do, HasOwnProperty is
         //               true and Get returns its value.
         let own_length = own_data_property_value(vm, &target, &NAMES.length);
+        if own_length.is_none() && !may_run_code {
+            return Ok(None);
+        }
         let target_has_length = own_length.is_some() || target.has_own_property(vm, &NAMES.length)?;
 
         // 6. If targetHasLength is true, then
@@ -358,7 +373,7 @@ impl FunctionPrototype {
                     assert!(!target_length_as_int.is_infinite());
 
                     // 3. Let argCount be the number of elements in args.
-                    let arg_count = vm.argument_count().saturating_sub(1);
+                    let arg_count = arguments.len();
 
                     // 4. Set L to max(targetLenAsInt - argCount, 0).
                     length = (target_length_as_int - arg_count as f64).max(0.0);
@@ -377,7 +392,8 @@ impl FunctionPrototype {
         // 8. Let targetName be ? Get(Target, "name").
         let target_name = match own_data_property_value(vm, &target, &NAMES.name) {
             Some(name) => name,
-            None => target.get(vm, &NAMES.name)?,
+            None if may_run_code => target.get(vm, &NAMES.name)?,
+            None => return Ok(None),
         };
 
         // 9. If targetName is not a String, set targetName to the empty String.
@@ -387,15 +403,15 @@ impl FunctionPrototype {
                 // OPTIMIZATION: F is not a native function, and targetName is a String by now, so SetFunctionName sets its
                 //               "name" to the string-concatenation of "bound", a space and targetName.
                 let target_name = target_name.is_string().then(|| target_name.as_string());
-                let target_name_length = target_name.map_or(0, |name| name.length_in_utf16_code_units());
-                let mut builder = Utf16StringBuilder::with_capacity("bound ".len() + target_name_length);
-                builder.append_ascii("bound ");
-                if let Some(target_name) = target_name {
-                    builder.append(target_name.utf16_string_view());
-                }
+                let target_name = target_name
+                    .as_ref()
+                    .map_or(Utf16View::EMPTY, |name| name.utf16_string_view());
                 function.initialize_direct(
                     BOUND_FUNCTION_NAME_OFFSET,
-                    Value::from_string(PrimitiveString::create(vm, builder.to_utf16_string())),
+                    Value::from_string(PrimitiveString::create_from_views(
+                        vm,
+                        &[Utf16View::Ascii(b"bound "), target_name],
+                    )),
                 );
             }
             LengthAndNameSlots::Absent => {
@@ -413,7 +429,7 @@ impl FunctionPrototype {
         }
 
         // 11. Return F.
-        Ok(Value::from_object(function))
+        Ok(Some(function))
     }
 
     // 20.2.3.3 Function.prototype.call ( thisArg, ...args ), https://tc39.es/ecma262/#sec-function.prototype.call
@@ -502,9 +518,14 @@ impl FunctionPrototype {
 pub(crate) const STACK_ARGUMENT_CAPACITY: usize = 16;
 
 /// The value of an own data property of `object` named `property_key`, if [[GetOwnProperty]] of the object is the
-/// ordinary one for that key and finds such a property. Then HasOwnProperty is true and Get returns that value, and
-/// reading it runs no code.
+/// ordinary one for that key and finds such a property, or the object is an ECMAScript function that has not made its
+/// "length" or "name" yet. Then HasOwnProperty is true and Get returns that value, and reading it runs no code.
 fn own_data_property_value(vm: &Vm, object: &Object, property_key: &PropertyKey) -> Option<Value> {
+    if let Some(value) = as_ecmascript_function_object(object.as_gc())
+        .and_then(|function| function.lazy_length_or_name(vm, property_key))
+    {
+        return Some(value);
+    }
     if !object.has_ordinary_get_own_property_for(property_key) {
         return None;
     }
