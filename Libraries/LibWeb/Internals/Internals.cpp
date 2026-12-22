@@ -399,6 +399,11 @@ void Internals::gc()
     heap().collect_garbage();
 }
 
+void Internals::release_memory()
+{
+    heap().collect_garbage_and_return_memory_to_system();
+}
+
 u32 Internals::worker_agent_count() const
 {
     return Bindings::worker_agent_count();
@@ -2681,6 +2686,51 @@ GC::Ref<WebIDL::Promise> Internals::set_permission(Utf16String const& name, Utf1
 {
     auto snapshot = page().client().page_did_set_permission_for_testing(window().associated_document().id(), name.to_utf8(), state.to_utf8());
     return apply_snapshot_then_resolve(window(), move(snapshot));
+}
+
+static StringView display_capture_outcome_description(Page::DisplayCaptureOutcome const& outcome)
+{
+    return outcome.visit(
+        [](ScreenCapture::DisplayCaptureGrant const& grant) {
+            switch (grant.kind) {
+            case ScreenCapture::SurfaceKind::Monitor:
+                return "granted monitor"sv;
+            case ScreenCapture::SurfaceKind::Window:
+                return "granted window"sv;
+            }
+            VERIFY_NOT_REACHED();
+        },
+        [](ScreenCapture::DisplayCaptureDenial denial) {
+            switch (denial) {
+            case ScreenCapture::DisplayCaptureDenial::CancelledByUser:
+                return "denied cancelled-by-user"sv;
+            case ScreenCapture::DisplayCaptureDenial::NotAllowed:
+                return "denied not-allowed"sv;
+            case ScreenCapture::DisplayCaptureDenial::NotAvailable:
+                return "denied not-available"sv;
+            case ScreenCapture::DisplayCaptureDenial::AnotherRequestPending:
+                return "denied another-request-pending"sv;
+            case ScreenCapture::DisplayCaptureDenial::Failed:
+                return "denied failed"sv;
+            }
+            VERIFY_NOT_REACHED();
+        });
+}
+
+WebIDL::ExceptionOr<GC::Ref<WebIDL::Promise>> Internals::request_display_capture(bool monitors, bool windows)
+{
+    if (!monitors && !windows)
+        return WebIDL::SimpleException { .type = WebIDL::SimpleExceptionType::TypeError, .message = "A display capture request offers monitors, windows, or both"_utf16 };
+
+    auto promise = WebIDL::create_promise_for(window());
+    auto& document = window().associated_document();
+    auto& settings = document.relevant_settings_object();
+    auto show_cursor = true;
+    page().request_display_capture(document.id(), { .offer_monitors = monitors, .offer_windows = windows }, show_cursor, GC::create_function(heap(), GC::captures(settings, promise), [](auto& settings, auto& promise, Page::DisplayCaptureOutcome outcome) {
+        HTML::TemporaryExecutionContext execution_context { settings };
+        WebIDL::resolve_promise(promise, Utf16String::from_utf8_without_validation(display_capture_outcome_description(outcome)));
+    }));
+    return promise;
 }
 
 bool Internals::audio_capture_is_pending()

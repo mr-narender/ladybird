@@ -9,26 +9,39 @@
 //! values as `i32`), runs no code, and returns what its `HelperResult` says, in 64 bits: the empty value where it
 //! declines, having done nothing observable.
 
+use ak::Utf16String;
 use libjs_jit::snapshot::Intrinsic;
+use libjs_jit::snapshot::RegExpFlag;
 use libjs_runtime_macros::{jit_abi, jit_function_address};
 
+use crate::bytecode::property_access::{keyed_cache_applies, keyed_cache_property_value};
 use crate::gc::class::{Extends, GcCell};
+use crate::interpreter::slow_paths::property_access::try_get_indexed_element_without_lookup;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::{Object, TypedArrayBase};
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{can_be_held_weakly, preserve_identity_of_value_held_weakly};
+use crate::runtime::array::Array;
 use crate::runtime::array_buffer::Order;
 use crate::runtime::array_buffer::{ArrayBuffer, ElementType};
 use crate::runtime::array_buffer_prototype::array_buffer_byte_length_value;
 use crate::runtime::array_iterator::ArrayIterator;
+use crate::runtime::big_int::{BigInt, SignedBigInteger, number_to_bigint};
+use crate::runtime::big_int_algorithms;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::Must;
 use crate::runtime::data_view::DataView;
 use crate::runtime::data_view_prototype::{
     data_view_byte_length_value, data_view_byte_offset_value, get_view_value_at, set_view_value_at,
 };
+use crate::runtime::date::Date;
+use crate::runtime::date_constructor::{DateConstructor, parse_recognized_date_string};
+use crate::runtime::date_prototype::set_time_of_date;
+use crate::runtime::error_constructor::is_error;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::function_prototype::FunctionPrototype;
+use crate::runtime::function_prototype::source_text_of_function;
 use crate::runtime::global_object::GlobalObject;
 use crate::runtime::iterator::create_iterator_result_object;
 use crate::runtime::keyed_collections::canonicalize_keyed_collection_key;
@@ -36,21 +49,32 @@ use crate::runtime::map::Map;
 use crate::runtime::map_constructor::MapConstructor;
 use crate::runtime::map_iterator::MapIterator;
 use crate::runtime::number_prototype::NumberPrototype;
+use crate::runtime::object::IntegrityLevel;
 use crate::runtime::object::PropertyKind;
+use crate::runtime::object_prototype::ObjectPrototype;
+use crate::runtime::proxy_constructor::proxy_create;
 use crate::runtime::realm::Realm;
 use crate::runtime::realm_watchpoints;
+use crate::runtime::regexp_object::{RegExpFlags, RegExpObject, regexp_alloc};
 use crate::runtime::regexp_prototype::{RegExpPrototype, regexp_builtin_exec_running_no_code};
+use crate::runtime::regexp_string_iterator::RegExpStringIterator;
+use crate::runtime::regexp_string_iterator_prototype::RegExpStringIteratorPrototype;
 use crate::runtime::set::Set;
 use crate::runtime::set_constructor::SetConstructor;
 use crate::runtime::set_iterator::SetIterator;
 use crate::runtime::string_constructor::StringConstructor;
 use crate::runtime::string_iterator::StringIterator;
-use crate::runtime::string_prototype::{StringPrototype, trim_primitive_string};
+use crate::runtime::string_prototype::{
+    PadPlacement, StringPrototype, TargetCase, pad_string, transform_case_string, trim_primitive_string,
+};
+use crate::runtime::symbol_constructor::SymbolConstructor;
+use crate::runtime::symbol_prototype::SymbolPrototype;
 use crate::runtime::typed_array::typed_array_record_if_valid;
 use crate::runtime::typed_array::{
     construct_typed_array_of_length, typed_array_constructor_kind, typed_array_length_fits,
 };
 use crate::runtime::typed_array_prototype::{typed_array_byte_length_value, typed_array_byte_offset_value};
+use crate::runtime::value_conversions::NumericOperationError;
 use crate::runtime::weak_map::WeakMap;
 use crate::runtime::weak_map_constructor::WeakMapConstructor;
 use crate::runtime::weak_set::WeakSet;
@@ -74,10 +98,46 @@ pub fn address(intrinsic: Intrinsic) -> u64 {
         Intrinsic::StringPrototypeTrim => jit_function_address!(string_trim),
         Intrinsic::StringPrototypeTrimStart => jit_function_address!(string_trim_start),
         Intrinsic::StringPrototypeTrimEnd => jit_function_address!(string_trim_end),
+        Intrinsic::StringPrototypePadStart => jit_function_address!(string_pad_start),
+        Intrinsic::StringPrototypeLocaleCompare => jit_function_address!(string_locale_compare),
+        Intrinsic::StringPrototypeReplace => jit_function_address!(string_replace),
+        Intrinsic::StringPrototypeReplaceAll => jit_function_address!(string_replace_all),
+        Intrinsic::StringPrototypeSplit => jit_function_address!(string_split),
+        Intrinsic::StringPrototypeMatch => jit_function_address!(string_match),
+        Intrinsic::StringPrototypeSearch => jit_function_address!(string_search),
+        Intrinsic::StringPrototypeMatchAll => jit_function_address!(string_match_all),
+        Intrinsic::StringPrototypeToLocaleLowerCase => jit_function_address!(string_to_locale_lowercase),
+        Intrinsic::StringPrototypeToLocaleUpperCase => jit_function_address!(string_to_locale_uppercase),
+        Intrinsic::StringPrototypePadEnd => jit_function_address!(string_pad_end),
         Intrinsic::RegExpPrototypeTest => jit_function_address!(regexp_test),
         Intrinsic::RegExpPrototypeExec => jit_function_address!(regexp_exec),
+        Intrinsic::RegExpPrototypeSymbolMatch => jit_function_address!(regexp_symbol_match),
+        Intrinsic::RegExpPrototypeSymbolSearch => jit_function_address!(regexp_symbol_search),
+        Intrinsic::RegExpPrototypeSymbolReplace => jit_function_address!(regexp_symbol_replace),
+        Intrinsic::RegExpPrototypeSymbolSplit => jit_function_address!(regexp_symbol_split),
+        Intrinsic::RegExpPrototypeSymbolMatchAll => jit_function_address!(regexp_symbol_match_all),
+        Intrinsic::SymbolConstructor => jit_function_address!(symbol),
+        Intrinsic::SymbolPrototypeToString => jit_function_address!(symbol_to_string),
+        Intrinsic::RegExpPrototypeFlag(flag) => match flag {
+            RegExpFlag::HasIndices => jit_function_address!(regexp_has_indices),
+            RegExpFlag::Global => jit_function_address!(regexp_global),
+            RegExpFlag::IgnoreCase => jit_function_address!(regexp_ignore_case),
+            RegExpFlag::Multiline => jit_function_address!(regexp_multiline),
+            RegExpFlag::DotAll => jit_function_address!(regexp_dot_all),
+            RegExpFlag::Unicode => jit_function_address!(regexp_unicode),
+            RegExpFlag::UnicodeSets => jit_function_address!(regexp_unicode_sets),
+            RegExpFlag::Sticky => jit_function_address!(regexp_sticky),
+        },
         Intrinsic::ArrayPrototypeConcat => jit_function_address!(array_concat),
+        Intrinsic::ArrayPrototypeIncludes => jit_function_address!(array_includes),
+        Intrinsic::ArrayPrototypeIndexOf => jit_function_address!(array_index_of),
+        Intrinsic::ArrayPrototypeJoin => jit_function_address!(array_join),
+        Intrinsic::ArrayPrototypeUnshift => jit_function_address!(array_unshift),
+        Intrinsic::BigIntConstructor => jit_function_address!(bigint_of_value),
+        Intrinsic::BigIntAsIntN => jit_function_address!(bigint_as_int_n),
+        Intrinsic::BigIntAsUintN => jit_function_address!(bigint_as_uint_n),
         Intrinsic::ArrayPrototypeShift => jit_function_address!(array_shift),
+        Intrinsic::ArrayPrototypeReverse => jit_function_address!(array_reverse),
         Intrinsic::MapPrototypeGet => jit_function_address!(map_get),
         Intrinsic::NumberConstructor => jit_function_address!(number_constructor),
         Intrinsic::NumberPrototypeToString => jit_function_address!(number_to_string),
@@ -88,12 +148,25 @@ pub fn address(intrinsic: Intrinsic) -> u64 {
         Intrinsic::NewSet => jit_function_address!(new_set),
         Intrinsic::NewWeakMap => jit_function_address!(new_weak_map),
         Intrinsic::NewWeakSet => jit_function_address!(new_weak_set),
+        Intrinsic::NewProxy => jit_function_address!(new_proxy),
+        Intrinsic::NewDateObject => jit_function_address!(new_date_object),
+        Intrinsic::DatePrototypeSetTime => jit_function_address!(date_set_time),
+        Intrinsic::DateParse => jit_function_address!(date_parse),
+        Intrinsic::NewRegExpObject => jit_function_address!(new_regexp_object),
+        Intrinsic::RegExpConstructor => jit_function_address!(regexp_call),
         Intrinsic::GetStringIterator => jit_function_address!(get_string_iterator),
         Intrinsic::GetMapIterator => jit_function_address!(get_map_iterator),
         Intrinsic::GetSetIterator => jit_function_address!(get_set_iterator),
         Intrinsic::GetArrayIterator => jit_function_address!(get_array_iterator),
         Intrinsic::ObjectKeys => jit_function_address!(object_keys),
         Intrinsic::GetPrototypeOf => jit_function_address!(get_prototype_of),
+        Intrinsic::ObjectPrototypeProtoGetter => jit_function_address!(proto_getter),
+        Intrinsic::ObjectPrototypeToString => jit_function_address!(object_prototype_to_string),
+        Intrinsic::FunctionPrototypeToString => jit_function_address!(function_prototype_to_string),
+        Intrinsic::ReflectGet => jit_function_address!(reflect_get),
+        Intrinsic::ErrorIsError => jit_function_address!(error_is_error),
+        Intrinsic::ObjectIsFrozen => jit_function_address!(object_is_frozen),
+        Intrinsic::ObjectIsSealed => jit_function_address!(object_is_sealed),
         Intrinsic::ObjectKeysLength => jit_function_address!(object_keys_length),
         Intrinsic::ObjectCreate => jit_function_address!(object_create),
         Intrinsic::FunctionPrototypeBind => jit_function_address!(function_bind),
@@ -126,6 +199,7 @@ pub fn address(intrinsic: Intrinsic) -> u64 {
         Intrinsic::MapIteratorPrototypeNext => jit_function_address!(map_iterator_next),
         Intrinsic::SetIteratorPrototypeNext => jit_function_address!(set_iterator_next),
         Intrinsic::StringIteratorPrototypeNext => jit_function_address!(string_iterator_next),
+        Intrinsic::RegExpStringIteratorPrototypeNext => jit_function_address!(regexp_string_iterator_next),
         Intrinsic::MapIteratorStep => jit_function_address!(map_iterator_step),
         Intrinsic::SetIteratorStep => jit_function_address!(set_iterator_step),
         Intrinsic::StringIteratorStep => jit_function_address!(string_iterator_step),
@@ -142,13 +216,18 @@ pub fn address(intrinsic: Intrinsic) -> u64 {
         Intrinsic::TypedArrayPrototypeValues => jit_function_address!(typed_array_values),
         Intrinsic::FunctionPrototypeApply
         | Intrinsic::FunctionPrototypeCall
+        | Intrinsic::ReflectApply
+        | Intrinsic::ReflectConstruct
         | Intrinsic::ArrayIsArray
+        | Intrinsic::ArrayOf
         | Intrinsic::ArrayPrototypePush
         | Intrinsic::ArrayPrototypePop
         | Intrinsic::ArrayPrototypeSlice
         | Intrinsic::ArrayPrototypeSplice
         | Intrinsic::ObjectPrototypeHasOwnProperty
         | Intrinsic::ObjectPrototypeIsPrototypeOf
+        | Intrinsic::ObjectHasOwn
+        | Intrinsic::ReflectHas
         | Intrinsic::StringFromCharCode
         | Intrinsic::StringFromCodePoint
         | Intrinsic::StringConstructor
@@ -157,6 +236,9 @@ pub fn address(intrinsic: Intrinsic) -> u64 {
         | Intrinsic::WeakMapConstructor
         | Intrinsic::WeakSetConstructor
         | Intrinsic::TypedArrayConstructor
+        | Intrinsic::ProxyConstructor
+        | Intrinsic::StringPrototypeValueOf
+        | Intrinsic::StringPrototypeConcat
         | Intrinsic::ArrayConstructor
         | Intrinsic::ObjectConstructor
         | Intrinsic::BooleanConstructor
@@ -172,9 +254,14 @@ pub fn address(intrinsic: Intrinsic) -> u64 {
         | Intrinsic::GlobalParseInt
         | Intrinsic::MathImul
         | Intrinsic::ReturnsThisValue
+        | Intrinsic::ConsoleAssert
+        | Intrinsic::ObjectIsExtensible
+        | Intrinsic::ReflectIsExtensible
+        | Intrinsic::ObjectPrototypeValueOf
         | Intrinsic::DateNow
         | Intrinsic::DatePrototypeGetTime
-        | Intrinsic::DatePrototypeGetter(_) => 0,
+        | Intrinsic::DatePrototypeGetter(_)
+        | Intrinsic::DateConstructor => 0,
     }
 }
 
@@ -252,6 +339,102 @@ extern "C" fn function_bind(vm: &Vm, target: u64, this_argument: u64, first: u64
     function.map_or(Value::EMPTY, Value::from_object).0
 }
 
+/// get Object.prototype.__proto__ of an object with the ordinary [[GetPrototypeOf]], or the empty value.
+#[jit_abi]
+extern "C" fn proto_getter(vm: &Vm, receiver: u64) -> u64 {
+    get_prototype_of(vm, Value::UNDEFINED.0, receiver)
+}
+
+/// Object.prototype.toString of a value where it is known without running code or making a cell (the builtin's own
+/// shortcut), or the empty value.
+#[jit_abi]
+extern "C" fn object_prototype_to_string(vm: &Vm, receiver: u64) -> u64 {
+    let receiver = Value::from_bits(receiver);
+    // NB: The tests of the receiver come first, so that the call does nothing else before the code for objects, and
+    //     declines for symbols and big ints, the primitives the builtin's own steps take, right away.
+    if !receiver.is_object() {
+        if ObjectPrototype::is_symbol_or_big_int(receiver) {
+            return Value::EMPTY.0;
+        }
+        return primitive_object_prototype_to_string(vm, receiver);
+    }
+    ObjectPrototype::object_to_string_without_running_code(receiver.as_object())
+        .map_or(Value::EMPTY, Value::from_string)
+        .0
+}
+
+/// `object_prototype_to_string()` of a primitive.
+#[inline(never)]
+fn primitive_object_prototype_to_string(vm: &Vm, receiver: Value) -> u64 {
+    ObjectPrototype::primitive_to_string_without_running_code(vm, receiver)
+        .map_or(Value::EMPTY, Value::from_string)
+        .0
+}
+
+/// Function.prototype.toString of a function, or the empty value.
+#[jit_abi]
+extern "C" fn function_prototype_to_string(vm: &Vm, receiver: u64) -> u64 {
+    let receiver = Value::from_bits(receiver);
+    if !receiver.is_function() {
+        return Value::EMPTY.0;
+    }
+    Value::from_string(source_text_of_function(vm, receiver.as_function())).0
+}
+
+/// Reflect.get(target, key) and Reflect.get(target, key, receiver) of a data property (or a missing one) that the VM's
+/// keyed property lookup cache knows for an object and a string key, or of an element that indexed storage alone
+/// decides for an index, as keyed gets read them, or the empty value.
+#[jit_abi]
+extern "C" fn reflect_get(vm: &Vm, _receiver: u64, target: u64, key: u64) -> u64 {
+    let (target, key) = (Value::from_bits(target), Value::from_bits(key));
+    // NB: The calls the helper declines return before the frame of the lookup. The VM's caches know nothing of
+    //     proxies, whose [[Get]] runs their handlers.
+    if !target.is_object() || !(key.is_string() || key.is_int32()) || target.as_object().is_proxy_object() {
+        return Value::EMPTY.0;
+    }
+    reflect_get_of_object(vm, target.as_object(), key)
+}
+
+#[inline(never)]
+fn reflect_get_of_object(vm: &Vm, target: Gc<Object>, key: Value) -> u64 {
+    // NB: A data property has its value whatever the receiver is.
+    if key.is_int32() {
+        if key.as_i32() < 0 {
+            return Value::EMPTY.0;
+        }
+        return try_get_indexed_element_without_lookup(target, key.as_i32() as u32)
+            .unwrap_or(Value::EMPTY)
+            .0;
+    }
+    // NB: ToPropertyKey of a string makes no cell and runs no code.
+    let key = key.to_property_key(vm).must();
+    // NB: A string that is an array index names an element, like the int32 of the index.
+    if key.is_number() {
+        return try_get_indexed_element_without_lookup(target, key.as_number())
+            .unwrap_or(Value::EMPTY)
+            .0;
+    }
+    // NB: The "length" of an array is its own data property, which no shape holds.
+    if key == NAMES.length
+        && let Some(array) = target.downcast::<Array>()
+    {
+        return Value::from_f64(f64::from(array.indexed_array_like_size())).0;
+    }
+    if !keyed_cache_applies(&target, &key) {
+        return Value::EMPTY.0;
+    }
+    match keyed_cache_property_value(vm, target, &key) {
+        Some((value, _)) if !value.is_accessor() => value.0,
+        _ => Value::EMPTY.0,
+    }
+}
+
+/// Error.isError(argument).
+#[jit_abi]
+extern "C" fn error_is_error(_vm: &Vm, _receiver: u64, argument: u64) -> u64 {
+    Value::from_bool(is_error(Value::from_bits(argument))).0
+}
+
 /// Object.keys(argument).length, or -1 to resume at the call without running any user code.
 #[jit_abi]
 extern "C" fn object_keys_length(_vm: &Vm, _receiver: u64, argument: u64) -> u64 {
@@ -265,6 +448,32 @@ extern "C" fn object_keys_length(_vm: &Vm, _receiver: u64, argument: u64) -> u64
         }
     }
     u64::from(u32::MAX)
+}
+
+/// `Object.isFrozen(value)`, or the empty value where testing the object may run code.
+#[jit_abi]
+extern "C" fn object_is_frozen(_vm: &Vm, _receiver: u64, value: u64) -> u64 {
+    test_integrity_level(value, IntegrityLevel::Frozen)
+}
+
+/// `Object.isSealed(value)`, or the empty value where testing the object may run code.
+#[jit_abi]
+extern "C" fn object_is_sealed(_vm: &Vm, _receiver: u64, value: u64) -> u64 {
+    test_integrity_level(value, IntegrityLevel::Sealed)
+}
+
+/// What `Object.isFrozen` or `Object.isSealed` of `value` returns, for primitives and for objects whose test runs no
+/// code, or the empty value.
+fn test_integrity_level(value: u64, level: IntegrityLevel) -> u64 {
+    let value = Value::from_bits(value);
+    if !value.is_object() {
+        return Value::TRUE.0;
+    }
+    value
+        .as_object()
+        .test_integrity_level_without_running_code(level)
+        .map_or(Value::EMPTY, Value::from_bool)
+        .0
 }
 
 /// Object.is compares even NaN to itself. Identical bits always suffice, including for signed zero.
@@ -379,6 +588,91 @@ extern "C" fn new_weak_set(vm: &Vm, constructor: u64) -> u64 {
             .upcast::<Object>(),
     )
     .0
+}
+
+/// `new Proxy(target, handler)` of an object target and handler, or the empty value.
+#[jit_abi]
+extern "C" fn new_proxy(vm: &Vm, _constructor: u64, target: u64, handler: u64) -> u64 {
+    let (target, handler) = (Value::from_bits(target), Value::from_bits(handler));
+    if !target.is_object() || !handler.is_object() {
+        return Value::EMPTY.0;
+    }
+    Value::from_object(proxy_create(vm, target, handler).must().upcast::<Object>()).0
+}
+
+/// `new Date()` and `new Date(number)` of the Date constructor `constructor`, which runs in its realm and is its own
+/// NewTarget, for the time value `date_value` the code computed.
+#[jit_abi]
+extern "C" fn new_date_object(vm: &Vm, constructor: u64, date_value: u64) -> u64 {
+    let constructor = Value::from_bits(constructor).as_function();
+    let realm = constructor.realm().expect("the Date constructor has a realm");
+    // NB: The "prototype" property of the Date constructor is a data property that cannot change.
+    let object =
+        DateConstructor::create_date_object(vm, realm, constructor, Value::from_bits(date_value).as_f64()).must();
+    Value::from_object(object).0
+}
+
+/// `date.setTime(time)` of a Date object and a number, or the empty value.
+#[jit_abi]
+extern "C" fn date_set_time(_vm: &Vm, date: u64, time: u64) -> u64 {
+    let (date, time) = (Value::from_bits(date), Value::from_bits(time));
+    if !date.is_object() || !time.is_number() {
+        return Value::EMPTY.0;
+    }
+    let Some(date) = date.as_object().downcast::<Date>() else {
+        return Value::EMPTY.0;
+    };
+    Value::from_f64(set_time_of_date(&date, time.as_f64())).0
+}
+
+/// `Date.parse(string)` of a string that parses, or the empty value.
+#[jit_abi]
+extern "C" fn date_parse(_vm: &Vm, _receiver: u64, string_value: u64) -> u64 {
+    parse_recognized_date_string(string(string_value).as_string().utf16_string_view())
+        .map_or(Value::EMPTY, Value::from_f64)
+        .0
+}
+
+/// The RegExp object the RegExp constructor `constructor` makes as its own NewTarget, for a string pattern and flags
+/// that are a string or absent (the empty value) or undefined. The empty value for other flags, for patterns and flags
+/// it throws for, and for a constructor of another realm than the current one: the steps run in the realm of the
+/// constructor, where RegExpAlloc compares NewTarget with %RegExp% for the legacy features.
+fn regexp_of_strings(vm: &Vm, constructor: Gc<FunctionObject>, pattern: u64, flags: u64) -> u64 {
+    let realm = constructor.realm().expect("the RegExp constructor has a realm");
+    if vm.current_realm() != Some(realm) {
+        return declined(vm);
+    }
+    let flags = match Value::from_bits(flags) {
+        absent if absent == Value::EMPTY => Value::UNDEFINED,
+        flags if flags.is_undefined() || flags.is_string() => flags,
+        _ => return declined(vm),
+    };
+    let pattern = string(pattern).as_string().utf16_string();
+    let flags = if flags.is_undefined() {
+        Utf16String::default()
+    } else {
+        flags.as_string().utf16_string()
+    };
+    // NB: The "prototype" property of the RegExp constructor is a data property that cannot change.
+    let regexp_object = regexp_alloc(vm, realm, constructor).must();
+    regexp_object
+        .initialize_new_object(vm, pattern, flags)
+        .map_or_else(|| declined(vm), |regexp_object| Value::from_object(regexp_object).0)
+}
+
+/// `new RegExp(pattern, flags)` of the RegExp constructor `constructor`, which is its own NewTarget (see
+/// `regexp_of_strings()`).
+#[jit_abi]
+extern "C" fn new_regexp_object(vm: &Vm, constructor: u64, pattern: u64, flags: u64) -> u64 {
+    regexp_of_strings(vm, Value::from_bits(constructor).as_function(), pattern, flags)
+}
+
+/// `RegExp(pattern, flags)` of the RegExp constructor of the realm of the code, called with a string pattern, which is
+/// no RegExp object, so NewTarget becomes the constructor itself (see `regexp_of_strings()`).
+#[jit_abi]
+extern "C" fn regexp_call(vm: &Vm, _this_value: u64, pattern: u64, flags: u64) -> u64 {
+    let realm = vm.current_realm().expect("JIT code runs in a realm");
+    regexp_of_strings(vm, realm.intrinsics().regexp_constructor(vm).upcast(), pattern, flags)
 }
 
 /// The String iterator that GetIterator gets for `string`: what %String.prototype%[@@iterator] of the realm returns for
@@ -519,6 +813,198 @@ extern "C" fn string_trim_end(vm: &Vm, string_value: u64) -> u64 {
     trim_primitive_string(vm, string(string_value).as_string(), TrimMode::Right).0
 }
 
+/// The empty value, for a helper that takes the steps of a String or RegExp builtin where they run no code and that
+/// declines, which JIT code then calls the builtin for. Counted for tests (see `jit.helperDeclineCount()`).
+fn declined(vm: &Vm) -> u64 {
+    vm.jit.count_helper_decline();
+    Value::EMPTY.0
+}
+
+/// The result of a function of the runtime that takes the steps of a builtin where they run no code and throw nothing,
+/// or the empty value where it does not take them (see `declined()`).
+fn running_no_code(vm: &Vm, result: Option<Value>) -> u64 {
+    match result {
+        Some(value) => value.0,
+        None => declined(vm),
+    }
+}
+
+/// `string.replace(search_value, replace_string)` of a string replacement, where it runs no code (see
+/// `StringPrototype::replace_running_no_code()`). The empty value otherwise.
+#[jit_abi]
+extern "C" fn string_replace(vm: &Vm, string_value: u64, search_value: u64, replace_string: u64) -> u64 {
+    running_no_code(
+        vm,
+        StringPrototype::replace_running_no_code(
+            vm,
+            string(string_value).as_string(),
+            Value::from_bits(search_value),
+            string(replace_string),
+        ),
+    )
+}
+
+/// `string.replaceAll(search_value, replace_string)` of a string replacement, where it runs no code (see
+/// `StringPrototype::replace_all_running_no_code()`). The empty value otherwise.
+#[jit_abi]
+extern "C" fn string_replace_all(vm: &Vm, string_value: u64, search_value: u64, replace_string: u64) -> u64 {
+    running_no_code(
+        vm,
+        StringPrototype::replace_all_running_no_code(
+            vm,
+            string(string_value).as_string(),
+            Value::from_bits(search_value),
+            string(replace_string),
+        ),
+    )
+}
+
+/// `string.match(regexp)` where it runs no code (see `StringPrototype::match_running_no_code()`). The empty value
+/// otherwise.
+#[jit_abi]
+extern "C" fn string_match(vm: &Vm, string_value: u64, regexp: u64) -> u64 {
+    running_no_code(
+        vm,
+        StringPrototype::match_running_no_code(vm, string(string_value).as_string(), Value::from_bits(regexp)),
+    )
+}
+
+/// `string.search(regexp)` where it runs no code (see `StringPrototype::search_running_no_code()`). The empty value
+/// otherwise.
+#[jit_abi]
+extern "C" fn string_search(vm: &Vm, string_value: u64, regexp: u64) -> u64 {
+    running_no_code(
+        vm,
+        StringPrototype::search_running_no_code(vm, string(string_value).as_string(), Value::from_bits(regexp)),
+    )
+}
+
+/// `string.matchAll(regexp)` where it runs no code (see `StringPrototype::match_all_running_no_code()`). The empty
+/// value otherwise.
+#[jit_abi]
+extern "C" fn string_match_all(vm: &Vm, string_value: u64, regexp: u64) -> u64 {
+    running_no_code(
+        vm,
+        StringPrototype::match_all_running_no_code(vm, string(string_value).as_string(), Value::from_bits(regexp)),
+    )
+}
+
+/// `string.split(separator, limit)` for a limit that is absent (the empty value) or anything else, where it runs no
+/// code (see `StringPrototype::split_running_no_code()`). The empty value otherwise.
+#[jit_abi]
+extern "C" fn string_split(vm: &Vm, string_value: u64, separator: u64, limit: u64) -> u64 {
+    let limit = match Value::from_bits(limit) {
+        absent if absent == Value::EMPTY => Value::UNDEFINED,
+        limit => limit,
+    };
+    running_no_code(
+        vm,
+        StringPrototype::split_running_no_code(
+            vm,
+            string(string_value).as_string(),
+            Value::from_bits(separator),
+            limit,
+        ),
+    )
+}
+
+/// `string.localeCompare(that_value)`, or the empty value where the comparison needs the default collator of the realm
+/// and the realm has not made it yet.
+#[jit_abi]
+extern "C" fn string_locale_compare(vm: &Vm, string_value: u64, that_value: u64) -> u64 {
+    StringPrototype::locale_compare_strings(
+        vm,
+        string(string_value).as_string(),
+        string(that_value).as_string(),
+        false,
+    )
+    .must()
+    .unwrap_or(Value::EMPTY)
+    .0
+}
+
+/// `string.toLocaleLowerCase()`, which maps the case for the default locale.
+#[jit_abi]
+extern "C" fn string_to_locale_lowercase(vm: &Vm, string_value: u64) -> u64 {
+    transform_case_string(
+        vm,
+        string(string_value).as_string(),
+        Value::UNDEFINED,
+        TargetCase::Lower,
+    )
+    .must()
+    .0
+}
+
+/// `string.toLocaleUpperCase()`, which maps the case for the default locale.
+#[jit_abi]
+extern "C" fn string_to_locale_uppercase(vm: &Vm, string_value: u64) -> u64 {
+    transform_case_string(
+        vm,
+        string(string_value).as_string(),
+        Value::UNDEFINED,
+        TargetCase::Upper,
+    )
+    .must()
+    .0
+}
+
+/// StringPad(string, max_length, fill_string, placement), for a fill string that is absent (the empty value) or no
+/// object, or the empty value for objects, whose conversion may run code, and where the builtin throws: for symbols,
+/// and where the result is too long for a string.
+fn pad(vm: &Vm, string_value: u64, max_length: i32, fill_string: u64, placement: PadPlacement) -> u64 {
+    let fill_string = match Value::from_bits(fill_string) {
+        absent if absent == Value::EMPTY => Value::UNDEFINED,
+        object if object.is_object() => return Value::EMPTY.0,
+        fill_string => fill_string,
+    };
+    pad_string(
+        vm,
+        string(string_value).as_string(),
+        Value::from_i32(max_length),
+        fill_string,
+        placement,
+    )
+    .unwrap_or(Value::EMPTY)
+    .0
+}
+
+/// `string.padStart(max_length, fill_string)`, or the empty value (see `pad()`).
+#[jit_abi]
+extern "C" fn string_pad_start(vm: &Vm, string_value: u64, max_length: i32, fill_string: u64) -> u64 {
+    pad(vm, string_value, max_length, fill_string, PadPlacement::Start)
+}
+
+/// `string.padEnd(max_length, fill_string)`, or the empty value (see `pad()`).
+#[jit_abi]
+extern "C" fn string_pad_end(vm: &Vm, string_value: u64, max_length: i32, fill_string: u64) -> u64 {
+    pad(vm, string_value, max_length, fill_string, PadPlacement::End)
+}
+
+/// `Symbol(description)`, for a description that is a string or absent (the empty value) or undefined, or the empty
+/// value for other descriptions, whose conversion may run code.
+#[jit_abi]
+extern "C" fn symbol(vm: &Vm, _receiver: u64, description: u64) -> u64 {
+    let description = Value::from_bits(description);
+    if description == Value::EMPTY || description.is_undefined() {
+        return SymbolConstructor::create_symbol(vm, None).0;
+    }
+    if !description.is_string() {
+        return Value::EMPTY.0;
+    }
+    SymbolConstructor::create_symbol(vm, Some(description.as_string().utf16_string())).0
+}
+
+/// `symbol.toString()` of a symbol, or the empty value for other `this` values.
+#[jit_abi]
+extern "C" fn symbol_to_string(vm: &Vm, symbol: u64) -> u64 {
+    let symbol = Value::from_bits(symbol);
+    if !symbol.is_symbol() {
+        return Value::EMPTY.0;
+    }
+    SymbolPrototype::descriptive_string(vm, symbol.as_symbol()).0
+}
+
 /// `regexp.test(string)`, or the empty value when the call needs the ordinary path.
 #[jit_abi]
 extern "C" fn regexp_test(vm: &Vm, regexp: u64, string_value: u64) -> u64 {
@@ -541,12 +1027,269 @@ extern "C" fn regexp_exec(vm: &Vm, regexp: u64, string_value: u64) -> u64 {
         .map_or(Value::EMPTY.0, |result| result.0)
 }
 
+/// `regexp[Symbol.match](string)`, or the empty value where it would run code or throw.
+#[jit_abi]
+extern "C" fn regexp_symbol_match(vm: &Vm, regexp: u64, string_value: u64) -> u64 {
+    let realm = vm.current_realm().expect("JIT code runs in a realm");
+    let Some(regexp) = RegExpPrototype::known_unmodified_regexp(realm, Value::from_bits(regexp)) else {
+        return declined(vm);
+    };
+    running_no_code(
+        vm,
+        RegExpPrototype::symbol_match_fast_path(vm, realm, regexp, string(string_value).as_string()).ok(),
+    )
+}
+
+/// `regexp[Symbol.search](string)`, or the empty value where it would run code or throw.
+#[jit_abi]
+extern "C" fn regexp_symbol_search(vm: &Vm, regexp: u64, string_value: u64) -> u64 {
+    let realm = vm.current_realm().expect("JIT code runs in a realm");
+    let Some(regexp) = RegExpPrototype::known_unmodified_regexp(realm, Value::from_bits(regexp)) else {
+        return declined(vm);
+    };
+    running_no_code(
+        vm,
+        RegExpPrototype::symbol_search_fast_path(vm, regexp, string(string_value).as_string()).ok(),
+    )
+}
+
+/// `regexp[Symbol.replace](string, replace_string)` of a string replacement, or the empty value where it would run
+/// code or throw.
+#[jit_abi]
+extern "C" fn regexp_symbol_replace(vm: &Vm, regexp: u64, string_value: u64, replace_string: u64) -> u64 {
+    let realm = vm.current_realm().expect("JIT code runs in a realm");
+    let Some(regexp) = RegExpPrototype::known_unmodified_regexp(realm, Value::from_bits(regexp)) else {
+        return declined(vm);
+    };
+    let string_value = string(string_value).as_string();
+    let replace_string = string(replace_string).as_string();
+    let Some(replacement) = StringPrototype::literal_replacement_that_fits(string_value, &replace_string) else {
+        return declined(vm);
+    };
+    running_no_code(
+        vm,
+        RegExpPrototype::symbol_replace_running_no_code(vm, realm, regexp, string_value, replacement)
+            .ok()
+            .flatten(),
+    )
+}
+
+/// `regexp[Symbol.split](string, limit)`, for a limit that is a number or absent (the empty value) or undefined, or the
+/// empty value where it would run code or throw.
+#[jit_abi]
+extern "C" fn regexp_symbol_split(vm: &Vm, regexp: u64, string_value: u64, limit: u64) -> u64 {
+    let realm = vm.current_realm().expect("JIT code runs in a realm");
+    let Some(regexp) = RegExpPrototype::known_unmodified_regexp(realm, Value::from_bits(regexp)) else {
+        return declined(vm);
+    };
+    let limit = match Value::from_bits(limit) {
+        absent if absent == Value::EMPTY => Value::UNDEFINED,
+        limit => limit,
+    };
+    running_no_code(
+        vm,
+        RegExpPrototype::symbol_split_running_no_code(vm, realm, regexp, string(string_value).as_string(), limit)
+            .ok()
+            .flatten(),
+    )
+}
+
+/// `regexp[Symbol.matchAll](string)`, or the empty value where it would run code or throw.
+#[jit_abi]
+extern "C" fn regexp_symbol_match_all(vm: &Vm, regexp: u64, string_value: u64) -> u64 {
+    let realm = vm.current_realm().expect("JIT code runs in a realm");
+    let Some(regexp) = RegExpPrototype::known_unmodified_regexp(realm, Value::from_bits(regexp)) else {
+        return declined(vm);
+    };
+    running_no_code(
+        vm,
+        RegExpPrototype::symbol_match_all_fast_path(vm, realm, regexp, string(string_value).as_string()).ok(),
+    )
+}
+
+/// `iterator.next()` of a RegExp String iterator, or the empty value for other receivers, and where it would run code,
+/// or throw (see `RegExpStringIteratorPrototype::step()`).
+#[jit_abi]
+extern "C" fn regexp_string_iterator_next(vm: &Vm, iterator: u64) -> u64 {
+    let Some(iterator) = this_object::<RegExpStringIterator>(iterator) else {
+        return declined(vm);
+    };
+    let realm = vm.current_realm().expect("JIT code runs in a realm");
+    running_no_code(
+        vm,
+        RegExpStringIteratorPrototype::step(vm, realm, iterator, true)
+            .ok()
+            .flatten(),
+    )
+}
+
+/// Whether the RegExp object a `this` value is has `flag`, as the getter of the flag returns it, or the empty value if
+/// it is no RegExp object.
+fn regexp_flag(regexp: u64, flag: RegExpFlags) -> u64 {
+    this_object::<RegExpObject>(regexp)
+        .map_or(Value::EMPTY, |regexp| Value::from_bool(regexp.flag_bits().has(flag)))
+        .0
+}
+
+/// `regexp.hasIndices`.
+#[jit_abi]
+extern "C" fn regexp_has_indices(_vm: &Vm, regexp: u64) -> u64 {
+    regexp_flag(regexp, RegExpFlags::HAS_INDICES)
+}
+
+/// `regexp.global`.
+#[jit_abi]
+extern "C" fn regexp_global(_vm: &Vm, regexp: u64) -> u64 {
+    regexp_flag(regexp, RegExpFlags::GLOBAL)
+}
+
+/// `regexp.ignoreCase`.
+#[jit_abi]
+extern "C" fn regexp_ignore_case(_vm: &Vm, regexp: u64) -> u64 {
+    regexp_flag(regexp, RegExpFlags::IGNORE_CASE)
+}
+
+/// `regexp.multiline`.
+#[jit_abi]
+extern "C" fn regexp_multiline(_vm: &Vm, regexp: u64) -> u64 {
+    regexp_flag(regexp, RegExpFlags::MULTILINE)
+}
+
+/// `regexp.dotAll`.
+#[jit_abi]
+extern "C" fn regexp_dot_all(_vm: &Vm, regexp: u64) -> u64 {
+    regexp_flag(regexp, RegExpFlags::DOT_ALL)
+}
+
+/// `regexp.unicode`.
+#[jit_abi]
+extern "C" fn regexp_unicode(_vm: &Vm, regexp: u64) -> u64 {
+    regexp_flag(regexp, RegExpFlags::UNICODE)
+}
+
+/// `regexp.unicodeSets`.
+#[jit_abi]
+extern "C" fn regexp_unicode_sets(_vm: &Vm, regexp: u64) -> u64 {
+    regexp_flag(regexp, RegExpFlags::UNICODE_SETS)
+}
+
+/// `regexp.sticky`.
+#[jit_abi]
+extern "C" fn regexp_sticky(_vm: &Vm, regexp: u64) -> u64 {
+    regexp_flag(regexp, RegExpFlags::STICKY)
+}
+
 /// `array.concat(argument)`, or the empty value where the call needs the ordinary path.
 #[jit_abi]
 extern "C" fn array_concat(vm: &Vm, receiver: u64, argument: u64) -> u64 {
     crate::runtime::array_prototype::try_concat_arrays(vm, Value::from_bits(receiver), Value::from_bits(argument))
         .unwrap_or(Value::EMPTY)
         .0
+}
+
+/// `array.includes(search_element, from_index)` of a simple packed array, or the empty value.
+#[jit_abi]
+extern "C" fn array_includes(_vm: &Vm, receiver: u64, search_element: u64, from_index: i32) -> u64 {
+    search_array(receiver, search_element, from_index, true)
+}
+
+/// `array.indexOf(search_element, from_index)` of a simple packed array, or the empty value.
+#[jit_abi]
+extern "C" fn array_index_of(_vm: &Vm, receiver: u64, search_element: u64, from_index: i32) -> u64 {
+    search_array(receiver, search_element, from_index, false)
+}
+
+fn search_array(receiver: u64, search_element: u64, from_index: i32, includes: bool) -> u64 {
+    let receiver = Value::from_bits(receiver);
+    if !receiver.is_object() {
+        return Value::EMPTY.0;
+    }
+    crate::runtime::array_prototype::try_search_array(
+        receiver.as_object(),
+        Value::from_bits(search_element),
+        from_index,
+        includes,
+    )
+    .unwrap_or(Value::EMPTY)
+    .0
+}
+
+/// `array.join(separator)` of a simple packed array of primitives that convert without running code, for an
+/// undefined or string separator, or the empty value.
+#[jit_abi]
+extern "C" fn array_join(vm: &Vm, receiver: u64, separator: u64) -> u64 {
+    let receiver = Value::from_bits(receiver);
+    if !receiver.is_object() {
+        return Value::EMPTY.0;
+    }
+    // NB: Calls that pass no separator pass the empty value, which stands for undefined here.
+    let separator = Value::from_bits(separator);
+    let separator = if separator.is_empty() {
+        Value::UNDEFINED
+    } else {
+        separator
+    };
+    crate::runtime::array_prototype::try_join_array(vm, receiver.as_object(), separator)
+        .unwrap_or(Value::EMPTY)
+        .0
+}
+
+/// `array.unshift(item)`, or the empty value where the call needs the ordinary path.
+#[jit_abi]
+extern "C" fn array_unshift(_vm: &Vm, receiver: u64, item: u64) -> u64 {
+    let receiver = Value::from_bits(receiver);
+    if !receiver.is_object() {
+        return Value::EMPTY.0;
+    }
+    crate::runtime::array_prototype::try_unshift_array(receiver.as_object(), [Value::from_bits(item)].into_iter())
+        .unwrap_or(Value::EMPTY)
+        .0
+}
+
+/// `BigInt(value)` of an integral number or a BigInt, which converts without running code or throwing, or the
+/// empty value.
+#[jit_abi]
+extern "C" fn bigint_of_value(vm: &Vm, _receiver: u64, value: u64) -> u64 {
+    let value = Value::from_bits(value);
+    if value.is_bigint() {
+        return value.0;
+    }
+    if !value.is_number() || !value.is_integral_number() {
+        return Value::EMPTY.0;
+    }
+    Value::from_bigint(number_to_bigint(vm, value).must()).0
+}
+
+/// `BigInt.asIntN(bits, bigint)` of a BigInt and a non-negative number of bits, or the empty value.
+#[jit_abi]
+extern "C" fn bigint_as_int_n(vm: &Vm, _receiver: u64, bits: i32, bigint: u64) -> u64 {
+    bigint_modulo(vm, bits, bigint, big_int_algorithms::as_int_n)
+}
+
+/// `BigInt.asUintN(bits, bigint)` of a BigInt and a non-negative number of bits, or the empty value.
+#[jit_abi]
+extern "C" fn bigint_as_uint_n(vm: &Vm, _receiver: u64, bits: i32, bigint: u64) -> u64 {
+    bigint_modulo(vm, bits, bigint, big_int_algorithms::as_uint_n)
+}
+
+/// The BigInt `bigint` modulo 2^`bits` by `modulo`, for steps where ToIndex and ToBigInt convert nothing.
+fn bigint_modulo(
+    vm: &Vm,
+    bits: i32,
+    bigint: u64,
+    modulo: fn(u64, &SignedBigInteger) -> Result<SignedBigInteger, NumericOperationError>,
+) -> u64 {
+    let bigint = Value::from_bits(bigint);
+    let Ok(bits) = u64::try_from(bits) else {
+        return Value::EMPTY.0;
+    };
+    if !bigint.is_bigint() {
+        return Value::EMPTY.0;
+    }
+    match modulo(bits, bigint.as_bigint().big_integer()) {
+        Ok(result) => Value::from_bigint(BigInt::create(vm, result)).0,
+        Err(_) => Value::EMPTY.0,
+    }
 }
 
 /// `array.shift()`, or the empty value where the call needs the ordinary path.
@@ -557,6 +1300,18 @@ extern "C" fn array_shift(_vm: &Vm, receiver: u64) -> u64 {
         return Value::EMPTY.0;
     }
     crate::runtime::array_prototype::try_shift_array(receiver.as_object())
+        .unwrap_or(Value::EMPTY)
+        .0
+}
+
+/// `array.reverse()`, or the empty value where the call needs the ordinary path.
+#[jit_abi]
+extern "C" fn array_reverse(_vm: &Vm, receiver: u64) -> u64 {
+    let receiver = Value::from_bits(receiver);
+    if !receiver.is_object() {
+        return Value::EMPTY.0;
+    }
+    crate::runtime::array_prototype::try_reverse_array(receiver.as_object())
         .unwrap_or(Value::EMPTY)
         .0
 }

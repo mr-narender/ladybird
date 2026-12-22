@@ -129,6 +129,8 @@ impl Inputs {
     const INT32_2: Self = Self::Exactly(&[Repr::Int32, Repr::Int32]);
     const FLOAT64: Self = Self::Exactly(&[Repr::Float64]);
     const FLOAT64_2: Self = Self::Exactly(&[Repr::Float64, Repr::Float64]);
+    const FLOAT64_3: Self = Self::Exactly(&[Repr::Float64, Repr::Float64, Repr::Float64]);
+    const FLOAT64_4: Self = Self::Exactly(&[Repr::Float64, Repr::Float64, Repr::Float64, Repr::Float64]);
     const BOOL: Self = Self::Exactly(&[Repr::Bool]);
     const POINTER: Self = Self::Exactly(&[Repr::Pointer]);
     const POINTER_2: Self = Self::Exactly(&[Repr::Pointer, Repr::Pointer]);
@@ -325,12 +327,16 @@ impl Op<'_> {
             Op::ToBoolean => OpInfo::pure(I::TAGGED).with_properties(P::CALL),
             Op::PrimitiveToString => OpInfo::pure(I::TAGGED).with_properties(P::ALLOCATING_CALL),
             Op::CallIntrinsic { intrinsic } => OpInfo::helper_call(*intrinsic),
+            // NB: The helper asks whether @@species is unchanged. The first
+            //     time a realm finds out, it makes the shape of %Array% a
+            //     prototype shape to watch it, which may invalidate code.
             Op::CallArraySplice => OpInfo::pure(I::AtLeast(&[Repr::Tagged, Repr::Int32, Repr::Int32], Repr::Tagged))
                 .with_properties(P {
                     is_call: true,
                     allocates: true,
                     reads: Locations::NAMED.union(Locations::ELEMENTS_AND_COUNTS),
-                    writes: Locations::ELEMENTS_AND_COUNTS,
+                    writes: Locations::ELEMENTS_AND_COUNTS.union(Locations::SHAPES),
+                    runs_code: true,
                     ..P::PURE
                 }),
             Op::ToObject => OpInfo::pure(I::TAGGED_2).with_properties(P::ALLOCATING_CALL),
@@ -579,7 +585,9 @@ impl Op<'_> {
                 let inputs = match function {
                     Float64Function::Random => I::POINTER,
                     Float64Function::DateNow => I::NONE,
-                    Float64Function::Pow | Float64Function::Atan2 => I::FLOAT64_2,
+                    Float64Function::Pow | Float64Function::Atan2 | Float64Function::Hypot2 => I::FLOAT64_2,
+                    Float64Function::Hypot3 => I::FLOAT64_3,
+                    Float64Function::Hypot4 => I::FLOAT64_4,
                     _ => I::FLOAT64,
                 };
                 let properties = match function {
@@ -766,6 +774,7 @@ impl BranchCondition {
             BranchCondition::IndexInBounds | BranchCondition::Int32(_) => &[Repr::Int32, Repr::Int32],
             BranchCondition::MagicalLength
             | BranchCondition::Extensible
+            | BranchCondition::OrdinaryIsExtensible
             | BranchCondition::HtmlDdaObject
             | BranchCondition::HoleFillableArray
             | BranchCondition::ArrayIterator

@@ -210,20 +210,12 @@ public:
     InputMethodState const& input_method_state() const { return m_state.input_method_state; }
     Web::HTML::MuteState page_mute_state() const { return m_state.page_mute_state; }
     void toggle_page_mute_state() { HubConnection::the().async_view_toggle_page_mute_state(view_id()); }
-    bool tab_indicator_visible(WebView::TabIndicator indicator) const
-    {
-        switch (indicator) {
-        case WebView::TabIndicator::PlayingAudio:
-            return m_state.plays_audio_indicator_visible;
-        case WebView::TabIndicator::UsingLocation:
-            return m_state.uses_location_indicator_visible;
-        case WebView::TabIndicator::UsingMicrophone:
-            return m_state.uses_microphone_indicator_visible;
-        case WebView::TabIndicator::UsingCamera:
-            return m_state.uses_camera_indicator_visible;
-        }
-        VERIFY_NOT_REACHED();
-    }
+    bool tab_indicator_visible(WebView::TabIndicator indicator) const { return m_state.visible_tab_indicators.contains_slow(indicator); }
+    Vector<ScreenCapture::SourceDescription> const& shared_display_sources() const { return m_state.shared_display_sources; }
+    // What the indicator of the tab's sharing says, and its tool tip, which names each source by its label.
+    QString display_sharing_text() const;
+    QString display_sharing_tool_tip() const;
+    void stop_sharing_display() { HubConnection::the().async_view_stop_sharing_display(view_id()); }
     Gfx::Color page_background_color() const { return m_state.page_background_color; }
     WebView::PageBackingStores const& backing_stores() const { return m_backing_stores; }
     void take_and_save_screenshot(ScreenshotType screenshot_type) { HubConnection::the().async_view_take_and_save_screenshot(view_id(), move(screenshot_type)); }
@@ -466,6 +458,11 @@ public:
     Function<void(WebView::PermissionPromptRequest const&)> on_cancel_permission_prompt;
     decltype(Hub::View::on_request_paste_confirmation) on_request_paste_confirmation;
     decltype(Hub::View::on_cancel_paste_confirmation) on_cancel_paste_confirmation;
+    // Has the user choose a monitor or a window to share with the document of the origin in the browser's own picker,
+    // and calls back with what the user chose, or with nothing once the user cancels. A choice that is withdrawn gets no
+    // answer.
+    Function<void(u64 choice_id, ScreenCapture::SelectionOptions, URL::Origin const& origin_of_asking_document, Function<void(Optional<WebView::DisplayCaptureChoice>)> on_answer)> on_request_display_capture_choice;
+    decltype(Hub::View::on_withdraw_display_capture_choice) on_withdraw_display_capture_choice;
     decltype(Hub::View::on_request_passkey_choice) on_request_passkey_choice;
     decltype(Hub::View::on_request_security_key_prompt) on_request_security_key_prompt;
     decltype(Hub::View::on_update_phone_prompt) on_update_phone_prompt;

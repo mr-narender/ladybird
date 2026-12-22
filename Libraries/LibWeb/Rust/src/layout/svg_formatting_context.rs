@@ -5,6 +5,7 @@
  */
 
 use super::*;
+use crate::css::computed_value_types::text_decoration_thickness_kind;
 use crate::dom::node_ref::NodeRef;
 use crate::layout::used_transform;
 use crate::svg::marker::{MarkerVertex, SegmentDirection, line_direction, orient_subpath};
@@ -2591,8 +2592,8 @@ impl<'pass> SvgFormattingContext<'pass> {
             // NB: The glyphs of one run sit side by side on one baseline, so the union of their cells is a single rect.
             // FIXME: Take writing mode into account.
             let facts = font.facts();
-            let cell_top = baseline_start.y - facts.ascent;
-            let cell_height = facts.ascent + facts.descent;
+            let cell_top = baseline_start.y - facts.metrics.ascent;
+            let cell_height = facts.metrics.ascent + facts.metrics.descent;
             shaped_text.glyph_cells.unite(float_rect_to_css_pixels(FloatRect::new(
                 run_start_x,
                 cell_top,
@@ -2889,7 +2890,12 @@ impl<'pass> SvgFormattingContext<'pass> {
                         .filter(|placed| placed.glyph.should_paint())
                         .map(|placed| {
                             let x = placed.x * glyph_scale;
-                            let cell = FloatRect::new(x, placed.y, placed.glyph.advance, facts.ascent + facts.descent);
+                            let cell = FloatRect::new(
+                                x,
+                                placed.y,
+                                placed.glyph.advance,
+                                facts.metrics.ascent + facts.metrics.descent,
+                            );
                             bounds = Some(united_even_if_empty(bounds, cell));
                             fragment_tree::SvgColorGlyph {
                                 x,
@@ -3015,8 +3021,7 @@ impl<'pass> SvgFormattingContext<'pass> {
         }
         lines.style = text_reset.text_decoration_style;
         // https://drafts.csswg.org/css-text-decor-4/#valdef-text-decoration-thickness-length-percentage
-        const TEXT_DECORATION_THICKNESS_KIND_LENGTH_PERCENTAGE: u8 = 2;
-        if text_reset.text_decoration_thickness_kind == TEXT_DECORATION_THICKNESS_KIND_LENGTH_PERCENTAGE {
+        if text_reset.text_decoration_thickness_kind == text_decoration_thickness_kind::LENGTH_PERCENTAGE {
             lines.thickness = text_reset
                 .text_decoration_thickness
                 .length_percentage()

@@ -120,6 +120,21 @@ pub unsafe extern "C" fn web_extensions_registry_allow_unsigned(registry: &mut E
 }
 
 /// # Safety
+/// `registry` must be live, and `on_id` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_registry_disable_blocked_unsigned(
+    registry: &mut ExtensionRegistry,
+    ctx: *mut c_void,
+    on_id: OnString,
+) {
+    abort_on_panic(|| {
+        for id in registry.disable_blocked_unsigned() {
+            report(ctx, on_id, &id);
+        }
+    });
+}
+
+/// # Safety
 /// `registry` must come from `web_extensions_registry_create()`, and not have been destroyed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_extensions_registry_destroy(registry: *mut ExtensionRegistry) {
@@ -805,16 +820,49 @@ pub unsafe extern "C" fn web_extensions_registry_installed(
                     "loaded": state.is_loaded,
                     "loadError": registry.installed_load_error(&extension.id),
                     "canReview": registry.can_review(&extension.id),
+                    "blocked": registry.is_blocked(extension),
+                    "folderCopyLoaded": registry.is_folder_copy_loaded(&extension.id),
                     "updatePending": state.is_update_pending,
                     "removalPending": state.is_removal_pending,
                     "installTime": extension.install_time,
                     "updateTime": extension.update_time,
                     "privateBrowsingAllowed": extension.private_browsing_allowed,
-                    "privateBrowsingRefused": registry.is_private_browsing_refused(&extension.id),
+                    "privateBrowsingRefused": registry.is_installed_private_browsing_refused(&extension.id),
                 })
             })
             .collect();
         report(ctx, on_list, &serde_json::Value::Array(list).to_string());
+    });
+}
+
+/// Calls `on_details` with a JSON object that describes the loaded extension, if it was loaded from a folder.
+///
+/// # Safety
+/// `registry` and `extension` must be live, and `on_details` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_registry_folder_extension(
+    registry: &ExtensionRegistry,
+    extension: &FfiExtension,
+    ctx: *mut c_void,
+    on_details: OnString,
+) {
+    abort_on_panic(|| {
+        let extension = &extension.extension;
+        if !registry.is_folder_copy_loaded(&extension.id) {
+            return;
+        }
+        let details = json!({
+            "id": extension.id,
+            "name": extension.display_name(),
+            "version": sanitize_ui_text(&extension.manifest.version, MAX_NAME_LENGTH),
+            "fromFolder": true,
+            "enabled": true,
+            "loaded": true,
+            "privateBrowsingAllowed": extension.private_browsing_allowed,
+            "privateBrowsingRefused": registry.is_private_browsing_refused(&extension.id),
+            "permissions": permission_text::groups_json(&permission_text::describe_permissions(&extension.manifest)),
+        });
+        report(ctx, on_details, &details.to_string());
     });
 }
 
@@ -874,7 +922,7 @@ pub unsafe extern "C" fn web_extensions_registry_management_request(
 }
 
 /// # Safety
-/// `registry` must be live, `id` must lend its bytes for the call, and `on_error` must be safe to call with `ctx`.
+/// `registry` must be live, `id` must lend its bytes for the call, and the callbacks must be safe to call with `ctx`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_extensions_registry_set_installed_enabled(
     registry: &mut ExtensionRegistry,
@@ -882,11 +930,18 @@ pub unsafe extern "C" fn web_extensions_registry_set_installed_enabled(
     enabled: bool,
     ctx: *mut c_void,
     on_error: OnString,
+    on_detail: OnString,
 ) -> FfiInstalledChange {
     abort_on_panic(|| {
         // SAFETY: The caller lends the bytes.
         let id = unsafe { id.to_string_lossy() };
-        change_or_report(registry.set_installed_enabled(&id, enabled), ctx, on_error)
+        match registry.set_installed_enabled(&id, enabled) {
+            Ok(change) => change.into(),
+            Err(error) => {
+                report_install_error(ctx, on_error, on_detail, &error);
+                FfiInstalledChange::Failed
+            }
+        }
     })
 }
 
@@ -904,6 +959,27 @@ pub unsafe extern "C" fn web_extensions_registry_set_private_browsing_allowed(
         // SAFETY: The caller lends the bytes.
         let id = unsafe { id.to_string_lossy() };
         change_or_report(registry.set_private_browsing_allowed(&id, allowed), ctx, on_error)
+    })
+}
+
+/// # Safety
+/// `registry` must be live, `id` must lend its bytes for the call, and `on_error` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_registry_set_installed_private_browsing_allowed(
+    registry: &mut ExtensionRegistry,
+    id: FfiBytes,
+    allowed: bool,
+    ctx: *mut c_void,
+    on_error: OnString,
+) -> FfiInstalledChange {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let id = unsafe { id.to_string_lossy() };
+        change_or_report(
+            registry.set_installed_private_browsing_allowed(&id, allowed),
+            ctx,
+            on_error,
+        )
     })
 }
 
@@ -3042,6 +3118,25 @@ fn report_bytes(ctx: *mut c_void, on_bytes: OnString, bytes: &[u8]) {
     unsafe { on_bytes(ctx, FfiBytes::from_slice(bytes)) };
 }
 
+/// What a tab shares of the user's screen, see tabs::SharedScreen.
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub enum FfiSharedScreen {
+    None,
+    Screen,
+    Window,
+}
+
+impl FfiSharedScreen {
+    fn shared_screen(self) -> Option<tabs::SharedScreen> {
+        match self {
+            Self::None => None,
+            Self::Screen => Some(tabs::SharedScreen::Screen),
+            Self::Window => Some(tabs::SharedScreen::Window),
+        }
+    }
+}
+
 /// A tab, as the Hub describes it to the tabs API, see tabs::Tab.
 #[repr(C)]
 pub struct FfiTab {
@@ -3055,6 +3150,7 @@ pub struct FfiTab {
     pub muted: bool,
     pub camera: bool,
     pub microphone: bool,
+    pub screen: FfiSharedScreen,
     pub loading: bool,
     pub zoom: f64,
     pub default_zoom: f64,
@@ -3098,6 +3194,7 @@ impl FfiTab {
             muted: self.muted,
             camera: self.camera,
             microphone: self.microphone,
+            screen: self.screen.shared_screen(),
             loading: self.loading,
             zoom: self.zoom,
             default_zoom: self.default_zoom,

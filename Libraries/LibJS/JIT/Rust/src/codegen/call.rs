@@ -281,9 +281,92 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         Ok(())
     }
 
-    /// A generic `Call`: through the dynamic call path, calling the `this` value
-    /// directly for `Function.prototype.call` and `Function.prototype.apply`.
+    /// A generic `Call`, with its operands in their frame slots: of the site's
+    /// single native callee (or the native function `Function.prototype.call`
+    /// forwarded every call to) in a native frame like `CallNative` makes it,
+    /// where the callee is that function, else through the dynamic call path
+    /// (see `CallFeedbackSnapshot::native_call_of_generic_call()`).
     pub(super) fn emit_generic_js_call(&mut self, executable: u32, pc: u32) -> Result<(), CompileFailure> {
+        let snapshot = &self.snapshot.executables[executable as usize];
+        let decoded = self.decoded(executable, pc)?;
+        let Instruction::Call {
+            call_feedback,
+            dst,
+            callee,
+            this_value,
+            arguments,
+            ..
+        } = decoded.instruction
+        else {
+            return self.emit_dynamic_js_call(executable, pc);
+        };
+        let Some((target, call_function)) = self.snapshot[snapshot.feedback.call]
+            .get(usize::from(call_feedback))
+            .and_then(|feedback| feedback.native_call_of_generic_call())
+        else {
+            return self.emit_dynamic_js_call(executable, pc);
+        };
+        let next_pc = decoded.next_pc();
+        let registers = M::ARGUMENT_GPRS;
+        let temps = [registers[1], registers[2], registers[3]];
+        let (dynamic, check, done) = (self.masm.new_label(), self.masm.new_label(), self.masm.new_label());
+        let program_counter = self.frame_field(self.runtime.offsets.execution_context_program_counter);
+        self.masm.store_imm32(&program_counter, pc);
+        let mut argument_operands = self.spare_call_operands.take();
+        argument_operands.clear();
+        self.load_call_operand(temps[1], CallOperand::Slot(callee))?;
+        let this_operand = match call_function {
+            // NB: `call` calls its `this` value with its first argument as the `this` value and the other arguments.
+            Some(call_function) => {
+                self.branch64_value(Condition::NotEqual, temps[1], self.boxed_object(call_function), dynamic);
+                self.load_call_operand(temps[1], CallOperand::Slot(this_value))?;
+                self.branch64_value(
+                    Condition::NotEqual,
+                    temps[1],
+                    self.boxed_object(target.function),
+                    dynamic,
+                );
+                argument_operands.extend(arguments.iter().skip(1).map(|operand| CallOperand::Slot(*operand)));
+                arguments
+                    .first()
+                    .map_or(CallOperand::Undefined, |operand| CallOperand::Slot(*operand))
+            }
+            None => {
+                self.branch64_value(
+                    Condition::NotEqual,
+                    temps[1],
+                    self.boxed_object(target.function),
+                    dynamic,
+                );
+                argument_operands.extend(arguments.iter().map(|operand| CallOperand::Slot(*operand)));
+                CallOperand::Slot(this_value)
+            }
+        };
+        self.emit_native_frame_call(
+            target,
+            this_operand,
+            &argument_operands,
+            next_pc,
+            Some(dst),
+            None,
+            temps,
+            Some(dynamic),
+            [check, done],
+        )?;
+        self.spare_call_operands = argument_operands;
+        self.masm.bind(check);
+        self.emit_continuation_check(next_pc, &[]);
+        self.masm.jump(done);
+        self.masm.bind(dynamic);
+        self.emit_dynamic_js_call(executable, pc)?;
+        self.masm.bind(done);
+        Ok(())
+    }
+
+    /// A generic `Call` through the dynamic call path, calling the `this`
+    /// value directly for `Function.prototype.call` and
+    /// `Function.prototype.apply`, and the target for `Reflect.apply`.
+    fn emit_dynamic_js_call(&mut self, executable: u32, pc: u32) -> Result<(), CompileFailure> {
         let snapshot = &self.snapshot.executables[executable as usize];
         let decoded = self.decoded(executable, pc)?;
         if let Instruction::Call {
@@ -301,9 +384,23 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             if intrinsic == Intrinsic::FunctionPrototypeCall {
                 return self.emit_js_call(executable, pc, None, Some(function));
             }
-            if intrinsic == Intrinsic::FunctionPrototypeApply
-                && let [receiver, list] = arguments
-            {
+            // NB: The runtime constructs the constructor that `Reflect.construct` forwards to directly, which the
+            //     call stub would leave to the builtin.
+            if intrinsic == Intrinsic::ReflectConstruct {
+                let program_counter = self.frame_field(self.runtime.offsets.execution_context_program_counter);
+                self.masm.store_imm32(&program_counter, pc);
+                self.emit_frame_runtime_call(self.runtime.jit_call, pc);
+                self.emit_continuation_check(decoded.next_pc(), &[]);
+                return Ok(());
+            }
+            // NB: `Reflect.apply(target, receiver, list)` calls what `target.apply(receiver, list)` calls where the
+            //     list is an object and the target is callable, which the code checks for it first.
+            let applied = match (intrinsic, arguments) {
+                (Intrinsic::FunctionPrototypeApply, &[receiver, list]) => Some((this_value, receiver, list, false)),
+                (Intrinsic::ReflectApply, &[target, receiver, list]) => Some((target, receiver, list, true)),
+                _ => None,
+            };
+            if let Some((target, receiver, list, check_target)) = applied {
                 let layout = self.runtime.layout;
                 let scratch = self.pinned.scratch;
                 let registers = M::ARGUMENT_GPRS;
@@ -313,10 +410,25 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 self.masm.store_imm32(&program_counter, pc);
                 self.load_call_operand(value, CallOperand::Slot(callee))?;
                 self.branch64_value(Condition::NotEqual, value, self.boxed_object(function), slow);
+                if check_target {
+                    self.load_call_operand(value, CallOperand::Slot(target))?;
+                    self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, scratch, slow);
+                    self.emit_unbox_cell(scratch, value);
+                    self.masm.load16(
+                        scratch,
+                        &Address::new(scratch, self.runtime.offsets.object_flags as i32),
+                    );
+                    self.masm.branch_test32(
+                        Condition::Zero,
+                        scratch,
+                        u32::from(self.runtime.object_flag_is_function),
+                        slow,
+                    );
+                }
 
                 // Reading the length and elements of a packed array cannot run JS.
                 // Until the stub calls the target we can still fall back to the original call.
-                self.load_call_operand(value, CallOperand::Slot(*list))?;
+                self.load_call_operand(value, CallOperand::Slot(list))?;
                 self.branch_unless_elements_kind(value, array, ElementsKind::Packed, slow);
                 self.masm
                     .load16(scratch, &Address::new(array, self.runtime.offsets.object_flags as i32));
@@ -339,7 +451,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                     count,
                     slow,
                 );
-                return self.emit_argument_list_call(decoded, dst, this_value, *receiver, Address::new(array, 0), slow);
+                return self.emit_argument_list_call(decoded, dst, target, receiver, Address::new(array, 0), slow);
             }
         }
         self.emit_js_call(executable, pc, None, None)

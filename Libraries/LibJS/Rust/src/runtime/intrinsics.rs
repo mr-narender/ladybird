@@ -1005,6 +1005,11 @@ impl Intrinsics {
         self.console_object.get().expect("the console object was just created")
     }
 
+    /// The default collator, if the realm has made it (see `default_collator()`).
+    pub fn made_default_collator(&self) -> Option<Gc<Collator>> {
+        self.default_collator.get()
+    }
+
     pub fn default_collator(&self, vm: &Vm) -> ThrowCompletionOr<Gc<Collator>> {
         if self.default_collator.get().is_none() {
             let collator = construct(
@@ -1543,6 +1548,8 @@ impl Intrinsics {
     /// The shape of a RegExp object with %RegExp.prototype% and its "lastIndex" property, which is looked up the first
     /// time a regular expression literal is evaluated. It is the shape the transitions of a RegExp object that the
     /// RegExp constructor creates end up at, so the objects of both share it.
+    // NB: Inlined into RegExpBuiltinExec, which asks on every call.
+    #[inline]
     pub fn new_regexp_object_shape(&self, vm: &Vm) -> Gc<Shape> {
         if let Some(shape) = self.new_regexp_object_shape.get() {
             return shape;
@@ -1553,6 +1560,12 @@ impl Intrinsics {
             .create_put_transition(vm, &NAMES.lastIndex, PropertyAttributes::new(Attribute::WRITABLE));
         self.new_regexp_object_shape.set(Some(shape));
         shape
+    }
+
+    /// The shape of new_regexp_object_shape(), if it has been made.
+    #[inline(always)]
+    pub fn new_regexp_object_shape_if_made(&self) -> Option<Gc<Shape>> {
+        self.new_regexp_object_shape.get()
     }
 
     pub fn new_promise_shape(&self, vm: &Vm) -> Gc<Shape> {
@@ -1569,6 +1582,11 @@ impl Intrinsics {
     /// The shape of a new array with %Array.prototype%, once CreateIntrinsics has created it.
     pub fn new_array_shape_if_created(&self) -> Option<Gc<Shape>> {
         self.new_array_shape.get()
+    }
+
+    /// %Boolean.prototype%, once something has asked for it (see `boolean_prototype()`).
+    pub fn boolean_prototype_if_created(&self) -> Option<Gc<Object>> {
+        self.boolean_prototype.get()
     }
 
     /// The shape of a bound function that Function.prototype.bind creates for a target with %Function.prototype% as

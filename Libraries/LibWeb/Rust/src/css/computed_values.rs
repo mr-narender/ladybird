@@ -20,6 +20,7 @@
 //! payload stays properly aligned; the reference count lives in the first
 //! usize of the header.
 
+use crate::css::computed_value_types::text_decoration_thickness_kind;
 use crate::css::style_value::{ContentPayload, CounterDefinitionsPayload, FunctionPayload};
 use crate::css::style_value_arc::StyleValueArc;
 use std::alloc::{Layout, alloc, dealloc};
@@ -80,7 +81,7 @@ impl ComputedStyleValueHandle {
         }
     }
 
-    fn keyword(value: u16) -> Self {
+    pub(crate) fn keyword(value: u16) -> Self {
         Self {
             pointer: crate::css::style_value::rust_style_value_create_keyword(value).cast(),
         }
@@ -255,6 +256,9 @@ impl_computed_payload_clone_and_eq!(InheritedTextValues {
     text_wrap_style,
     text_decoration_skip_ink,
     text_underline_position,
+    text_emphasis_style,
+    text_emphasis_position,
+    text_emphasis_color => paint_only,
     text_box_edge,
     text_underline_offset,
     overflow_wrap,
@@ -2724,6 +2728,9 @@ fn group_field_descriptors(group: usize) -> &'static [GroupFieldDescriptor] {
             TEXT_AUTOSPACE => RequireKeyword(k::NO_AUTOSPACE),
             TEXT_DECORATION_SKIP_INK @ text_decoration_skip_ink => EnumKeyword(enums::keyword_to_text_decoration_skip_ink),
             TEXT_UNDERLINE_POSITION => RequireKeyword(k::AUTO),
+            TEXT_EMPHASIS_STYLE @ text_emphasis_style => RetainedData,
+            TEXT_EMPHASIS_POSITION @ text_emphasis_position => RetainedData,
+            TEXT_EMPHASIS_COLOR @ text_emphasis_color => HeldColor,
             TEXT_BOX_EDGE => RequireKeyword(k::AUTO),
             TEXT_UNDERLINE_OFFSET => RequireKeyword(k::AUTO),
             TEXT_INDENT => RequireInitialValue,
@@ -3422,6 +3429,8 @@ style_bit_fields! {
         INHERITED_BITS_TEXT_ALIGN_LAST_SHIFT, INHERITED_BITS_TEXT_ALIGN_LAST_WIDTH;
     Inherited Hyphens: HYPHENS, hyphens::MANUAL, keyword_to_hyphens,
         INHERITED_BITS_HYPHENS_SHIFT, INHERITED_BITS_HYPHENS_WIDTH;
+    Inherited TextCombineUpright: TEXT_COMBINE_UPRIGHT, text_combine_upright::NONE, keyword_to_text_combine_upright,
+        INHERITED_BITS_TEXT_COMBINE_UPRIGHT_SHIFT, INHERITED_BITS_TEXT_COMBINE_UPRIGHT_WIDTH;
     Reset Position: POSITION, positioning::STATIC, keyword_to_positioning,
         RESET_BITS_POSITION_SHIFT, RESET_BITS_POSITION_WIDTH;
     Reset Float: FLOAT, float::NONE, keyword_to_float,
@@ -3780,7 +3789,7 @@ const PAYLOAD_TYPED_LONGHANDS: [(u16, usize, usize, u8); 18] = {
 
 /// The longhands whose computed value a handle of their group's payload holds as it is, by the
 /// handle's offset: the group's values keep no second copy of them.
-const PAYLOAD_HANDLE_LONGHANDS: [(u16, usize, usize); 64] = {
+const PAYLOAD_HANDLE_LONGHANDS: [(u16, usize, usize); 68] = {
     use crate::css::computed_value_types::{BackgroundValues, EffectsValues, FontValues, MaskValues, SVGResetValues};
     use crate::css::property_metadata::property_id as p;
     use std::mem::offset_of;
@@ -3795,6 +3804,26 @@ const PAYLOAD_HANDLE_LONGHANDS: [(u16, usize, usize); 64] = {
             p::BLOCK_ELLIPSIS,
             group_index::INHERITED_TEXT,
             offset_of!(InheritedTextValues, block_ellipsis),
+        ),
+        (
+            p::WORD_SPACING,
+            group_index::INHERITED_TEXT,
+            offset_of!(InheritedTextValues, word_spacing_style_value),
+        ),
+        (
+            p::LETTER_SPACING,
+            group_index::INHERITED_TEXT,
+            offset_of!(InheritedTextValues, letter_spacing_style_value),
+        ),
+        (
+            p::TEXT_EMPHASIS_STYLE,
+            group_index::INHERITED_TEXT,
+            offset_of!(InheritedTextValues, text_emphasis_style),
+        ),
+        (
+            p::TEXT_EMPHASIS_POSITION,
+            group_index::INHERITED_TEXT,
+            offset_of!(InheritedTextValues, text_emphasis_position),
         ),
         (
             p::BACKGROUND_IMAGE,
@@ -6291,7 +6320,7 @@ impl TextResetValues {
 
         Self {
             text_decoration_lines: RetainedTextDecorationLineList::from_vec(Vec::new()),
-            text_decoration_thickness_kind: 0,
+            text_decoration_thickness_kind: text_decoration_thickness_kind::AUTO,
             text_decoration_thickness: ComputedStyleValueHandle::empty(),
             text_decoration_style: keyword_to_text_decoration_style(keyword::SOLID)
                 .expect("solid maps to TextDecorationStyle"),
@@ -6518,6 +6547,9 @@ impl InheritedTextValues {
                 horizontal: 0,
                 vertical: 0,
             },
+            text_emphasis_style: ComputedStyleValueHandle::keyword(css_enums::keyword::NONE),
+            text_emphasis_position: ComputedStyleValueHandle::keyword(css_enums::keyword::OVER),
+            text_emphasis_color: crate::css::computed_value_types::StyleColor::CURRENT_COLOR,
             text_box_edge: ComputedTextBoxEdge {
                 over: css_enums::text_box_edge_over::AUTO,
                 under: css_enums::text_box_edge_under::AUTO,
@@ -6529,8 +6561,8 @@ impl InheritedTextValues {
             },
             overflow_wrap: enum_value(css_enums::keyword_to_overflow_wrap(css_enums::keyword::NORMAL)),
             block_ellipsis: ComputedStyleValueHandle::keyword(css_enums::keyword::NO_ELLIPSIS),
-            word_spacing_style_value: ComputedStyleValueHandle::empty(),
-            letter_spacing_style_value: ComputedStyleValueHandle::empty(),
+            word_spacing_style_value: ComputedStyleValueHandle::keyword(css_enums::keyword::NORMAL),
+            letter_spacing_style_value: ComputedStyleValueHandle::keyword(css_enums::keyword::NORMAL),
             orphans: 2,
             widows: 2,
             text_autospace: 0,
@@ -7085,7 +7117,9 @@ pub(crate) fn rust_build_text_reset_group(
     let built = TextResetValues {
         text_decoration_lines: RetainedTextDecorationLineList::from_vec(lines.to_vec()),
         text_decoration_thickness_kind,
-        text_decoration_thickness: if text_decoration_thickness_kind == 2 {
+        text_decoration_thickness: if text_decoration_thickness_kind
+            == text_decoration_thickness_kind::LENGTH_PERCENTAGE
+        {
             ComputedStyleValueHandle::from_retained(text_decoration_thickness)
         } else {
             ComputedStyleValueHandle::empty()

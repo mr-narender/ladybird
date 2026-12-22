@@ -58,7 +58,7 @@ use crate::runtime::realm_watchpoints;
 use crate::runtime::shape::Shape;
 use crate::runtime::special_property_cache::{self, SpecialPropertyKey};
 use crate::runtime::symbol::Symbol;
-use crate::runtime::value::{PreferredType, is_strictly_equal, same_value};
+use crate::runtime::value::{PreferredType, same_value};
 use crate::runtime::value_storage;
 use crate::utf16::to_utf16_fly_string;
 
@@ -263,7 +263,8 @@ pub struct ObjectMethods {
     /// code walks prototype chains as long as their objects have none.
     pub internal_get_prototype_of: Option<InternalGetPrototypeOf>,
     pub internal_set_prototype_of: fn(&Object, &Vm, Option<Gc<Object>>) -> ThrowCompletionOr<bool>,
-    pub internal_is_extensible: fn(&Object, &Vm) -> ThrowCompletionOr<bool>,
+    /// [[IsExtensible]], unless it is OrdinaryIsExtensible, which reads whether the object is extensible.
+    pub internal_is_extensible: Option<fn(&Object, &Vm) -> ThrowCompletionOr<bool>>,
     pub internal_prevent_extensions: fn(&Object, &Vm) -> ThrowCompletionOr<bool>,
     pub internal_get_own_property: InternalGetOwnPropertyMethod,
     /// For an exotic [[GetOwnProperty]] that can answer whether a numeric key is present without
@@ -324,7 +325,7 @@ pub static ORDINARY_OBJECT_METHODS: ObjectMethods = ObjectMethods {
     initialize: |_, _, _| {},
     internal_get_prototype_of: None,
     internal_set_prototype_of: Object::ordinary_set_prototype_of,
-    internal_is_extensible: Object::ordinary_is_extensible,
+    internal_is_extensible: None,
     internal_prevent_extensions: Object::ordinary_prevent_extensions,
     internal_get_own_property: Object::ordinary_get_own_property,
     has_own_index: None,
@@ -1032,7 +1033,19 @@ impl Object {
 
         // 2. If success is false and Throw is true, throw a TypeError exception.
         if !success && throw_exceptions == ShouldThrowExceptions::Yes {
-            // FIXME: Improve/contextualize error message
+            // NB: Reporting the error must not invoke a proxy's getOwnPropertyDescriptor trap.
+            if property_key.is_string()
+                && self.has_ordinary_named_property_lookup_and_set()
+                && let Some(metadata) = self.shape().lookup(property_key)
+                && !metadata.attributes.is_writable()
+                && !self.get_direct(metadata.offset).is_accessor()
+            {
+                return vm.throw_completion(
+                    ErrorKind::TypeError,
+                    ErrorType::DescWriteNonWritable,
+                    &[property_key.as_string()],
+                );
+            }
             return vm.throw_completion(ErrorKind::TypeError, ErrorType::ObjectSetReturnedFalse, &[]);
         }
 
@@ -1250,11 +1263,15 @@ impl Object {
     /// Whether [[IsExtensible]] of this object is the ordinary one and the object is currently extensible.
     #[inline]
     pub fn is_ordinary_extensible(&self) -> bool {
-        !self.shape().is_non_extensible()
-            && core::ptr::fn_addr_eq(
-                self.methods().internal_is_extensible,
-                ORDINARY_OBJECT_METHODS.internal_is_extensible,
-            )
+        !self.shape().is_non_extensible() && self.methods().internal_is_extensible.is_none()
+    }
+
+    /// What [[IsExtensible]] of this object returns where it is the ordinary one, which runs no code, or `None`.
+    pub fn ordinary_extensibility(&self) -> Option<bool> {
+        self.methods()
+            .internal_is_extensible
+            .is_none()
+            .then(|| self.extensible())
     }
 
     /// What this object's storage says `self.[[GetOwnProperty]](property_key)` gives, for the objects whose storage
@@ -1497,6 +1514,10 @@ impl Object {
 
     // 7.3.17 TestIntegrityLevel ( O, level ), https://tc39.es/ecma262/#sec-testintegritylevel
     pub fn test_integrity_level(&self, vm: &Vm, level: IntegrityLevel) -> ThrowCompletionOr<bool> {
+        if let Some(result) = self.test_integrity_level_without_running_code(level) {
+            return Ok(result);
+        }
+
         // 1. Let extensible be ? IsExtensible(O).
         let extensible = self.is_extensible(vm)?;
 
@@ -1543,6 +1564,43 @@ impl Object {
 
         // 6. Return true.
         Ok(true)
+    }
+
+    /// TestIntegrityLevel(O, level) of an object whose [[IsExtensible]] is the ordinary one, if it is extensible or
+    /// its own properties are those of its shape, or `None`.
+    // OPTIMIZATION: The steps then run no code: they read the extensibility of the object, and the attributes of the
+    //               properties of its shape and whether their values are accessors.
+    pub fn test_integrity_level_without_running_code(&self, level: IntegrityLevel) -> Option<bool> {
+        // NB: The elements of a non-extensible object are no properties of its shape. They are cheaper to test for
+        //     than its internal methods.
+        if !self.extensible() && self.indexed_storage_kind() != IndexedStorageKind::None {
+            return None;
+        }
+        if self.ordinary_extensibility()? {
+            return Some(false);
+        }
+        if !self.own_property_keys_are_those_of_its_shape() || self.has_intrinsic_accessors() {
+            return None;
+        }
+        let mut result = true;
+        self.shape()
+            .for_each_property_in_insertion_order(|property_key, metadata| {
+                // NB: Private elements are not properties.
+                if property_key.is_private() {
+                    return ControlFlow::Continue(());
+                }
+                let attributes = metadata.attributes;
+                if attributes.is_configurable()
+                    || (level == IntegrityLevel::Frozen
+                        && attributes.is_writable()
+                        && !self.get_direct(metadata.offset).is_accessor())
+                {
+                    result = false;
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            });
+        Some(result)
     }
 
     // 7.3.24 EnumerableOwnPropertyNames ( O, kind ), https://tc39.es/ecma262/#sec-enumerableownpropertynames
@@ -1679,10 +1737,7 @@ impl Object {
                 ORDINARY_OBJECT_METHODS.internal_define_own_property,
             )
             && core::ptr::fn_addr_eq(methods.internal_set, ORDINARY_OBJECT_METHODS.internal_set)
-            && core::ptr::fn_addr_eq(
-                methods.internal_is_extensible,
-                ORDINARY_OBJECT_METHODS.internal_is_extensible,
-            )
+            && methods.internal_is_extensible.is_none()
     }
 
     /// Whether the own properties of this object that are not array indices are the properties of its shape, with the
@@ -2294,7 +2349,10 @@ impl Object {
     }
 
     pub fn internal_is_extensible(&self, vm: &Vm) -> ThrowCompletionOr<bool> {
-        (self.methods().internal_is_extensible)(self, vm)
+        match self.methods().internal_is_extensible {
+            Some(internal_is_extensible) => internal_is_extensible(self, vm),
+            None => self.ordinary_is_extensible(vm),
+        }
     }
 
     pub fn internal_prevent_extensions(&self, vm: &Vm) -> ThrowCompletionOr<bool> {
@@ -3340,6 +3398,7 @@ impl Object {
         })
     }
 
+    #[inline]
     pub fn storage_has(&self, property_key: &PropertyKey) -> bool {
         if property_key.is_number() && self.indexed_has(property_key.as_number()) {
             return true;
@@ -5197,9 +5256,14 @@ impl Object {
         }
     }
 
-    // For FunctionPrototype.apply fast path
+    /// The elements of the packed storage, in a rooted list.
     pub fn indexed_packed_elements<'vm>(&self, vm: &'vm Vm) -> MarkedVec<'vm, Value> {
-        let count = self.indexed_packed_elements_span_size();
+        self.indexed_packed_elements_prefix(vm, self.indexed_packed_elements_span_size())
+    }
+
+    /// The first `count` elements of the packed storage, at most as many as its span has, in a rooted list.
+    pub fn indexed_packed_elements_prefix<'vm>(&self, vm: &'vm Vm, count: u32) -> MarkedVec<'vm, Value> {
+        let count = count.min(self.indexed_packed_elements_span_size());
         let elements = MarkedVec::with_capacity(vm, count as usize);
         for index in 0..count {
             elements.push(self.indexed_element(index));
@@ -5228,17 +5292,40 @@ impl Object {
         visit(&elements[start.min(count) as usize..])
     }
 
-    pub fn indexed_packed_index_of(&self, value: Value, start: u32) -> Option<u32> {
+    /// Calls `change` with the elements of the packed storage to change in place, and remembers them all for the
+    /// next collection afterwards, as `change` writes them without barriers.
+    ///
+    /// # Safety
+    /// `change` must not run code that could read or write the indexed storage of the object, and must not collect
+    /// garbage.
+    pub(crate) unsafe fn change_indexed_packed_elements<R>(&self, change: impl FnOnce(&mut [Value]) -> R) -> R {
+        let count = self.indexed_packed_elements_span_size();
+        let elements = self.indexed_elements.get();
+        // SAFETY: The count is within the elements buffer, which nothing else reads or writes while `change` runs.
+        let result = change(unsafe { ak::slice_from_raw_parts_mut(elements, count as usize) });
+        // SAFETY: The elements are in the storage of this live object.
+        unsafe { value_storage::remember_range(elements, count as usize) };
+        result
+    }
+
+    pub fn indexed_packed_index_of(
+        &self,
+        value: Value,
+        start: u32,
+        equal: impl Fn(Value, Value) -> bool,
+    ) -> Option<u32> {
         let count = self.indexed_packed_elements_span_size();
         if start >= count {
             return None;
         }
-        // SAFETY: The count is within the elements buffer, and IsStrictlyEqual runs no code that could write it.
+        // SAFETY: The count is within the elements buffer, and the comparisons (IsStrictlyEqual, SameValueZero) run no
+        //         code that could write it.
         let elements = unsafe { ak::slice_from_raw_parts(self.indexed_elements.get(), count as usize) };
         let elements = &elements[start as usize..];
-        // OPTIMIZATION: IsStrictlyEqual compares undefined, null, Booleans, Symbols and Objects by their bits.
+        // OPTIMIZATION: IsStrictlyEqual and SameValueZero compare undefined, null, Booleans, Symbols and Objects by
+        //               their bits.
         let offset = if value.is_number() || value.is_string() || value.is_bigint() {
-            elements.iter().position(|element| is_strictly_equal(value, *element))
+            elements.iter().position(|element| equal(value, *element))
         } else {
             elements.iter().position(|element| element.0 == value.0)
         };
@@ -5260,15 +5347,30 @@ impl Object {
         self.set_indexed_element(index, value);
     }
 
-    /// Splices packed storage whose ordinary property operations the caller
-    /// has established have no observable effects. Storage growth never
-    /// collects, and `items` must come from outside this object's storage.
-    #[cfg(feature = "jit")]
-    pub(crate) fn splice_packed_indexed_elements(&self, start: u32, delete_count: u32, items: &[Value]) {
+    /// Splices packed storage, or that of an empty object without storage
+    /// yet, which starts packed like a first append makes it, whose ordinary
+    /// property operations the caller has established have no observable
+    /// effects. Storage growth never collects, and `items` must come from
+    /// outside this object's storage.
+    pub(crate) fn splice_packed_indexed_elements(
+        &self,
+        start: u32,
+        delete_count: u32,
+        items: impl ExactSizeIterator<Item = Value>,
+    ) {
+        if self.indexed_storage_kind() == IndexedStorageKind::None {
+            assert!(self.indexed_array_like_size() == 0 && !self.is_ecmascript_function_object());
+            if items.len() == 0 {
+                return;
+            }
+            self.make_room_for_indexed_storage();
+            self.indexed_storage_kind.set(IndexedStorageKind::Packed);
+        }
         assert_eq!(self.indexed_storage_kind(), IndexedStorageKind::Packed);
         let old_size = self.indexed_array_like_size();
         assert!(start <= old_size && delete_count <= old_size - start);
-        let new_size = u32::try_from(u64::from(old_size - delete_count) + items.len() as u64)
+        let item_count = items.len();
+        let new_size = u32::try_from(u64::from(old_size - delete_count) + item_count as u64)
             .expect("the caller checked the new array length");
         self.ensure_indexed_elements(new_size);
         let elements = self.indexed_elements.get();
@@ -5278,10 +5380,12 @@ impl Object {
         unsafe {
             core::ptr::copy(
                 elements.add((start + delete_count) as usize),
-                elements.add(start as usize + items.len()),
+                elements.add(start as usize + item_count),
                 (old_size - start - delete_count) as usize,
             );
-            core::ptr::copy_nonoverlapping(items.as_ptr(), elements.add(start as usize), items.len());
+            for (index, item) in items.take(item_count).enumerate() {
+                elements.add(start as usize + index).write(item);
+            }
             value_storage::remember_range(elements.add(start as usize), (new_size - start) as usize);
         }
         if new_size < old_size {

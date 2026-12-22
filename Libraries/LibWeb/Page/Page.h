@@ -42,6 +42,7 @@
 #include <LibRequests/CacheState.h>
 #include <LibRequests/NetworkError.h>
 #include <LibRequests/RequestTimingInfo.h>
+#include <LibScreenCapture/DisplayCaptureRequest.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWeb/Bindings/AgentType.h>
@@ -72,6 +73,7 @@
 #include <LibWebCommon/CSS/PreferredContrast.h>
 #include <LibWebCommon/CSS/PreferredMotion.h>
 #include <LibWebCommon/ContentSecurityPolicy/RemoteViolationDirective.h>
+#include <LibWebCommon/FileAPI/BlobURLStore.h>
 #include <LibWebCommon/FileAPI/SerializedBlobURLEntry.h>
 #include <LibWebCommon/FileSystem/FileSystemRequest.h>
 #include <LibWebCommon/Fullscreen/FullscreenRequestType.h>
@@ -495,6 +497,14 @@ public:
     void request_permission(HTML::CrossProcessId requesting_document_id, Utf16String const& name, bool names_device, PermissionPromptCallback);
     void permission_request_completed(u64 request_id, Web::Permissions::EffectiveState);
 
+    // Asks the UI process to have the user select a display to capture for the document, of the kinds of surface given,
+    // of which there is at least one, and says whether the page wants the cursor in the frames. A grant names the
+    // session that the process may open streams of on its connection to its ScreenCaptureServer, and never the source.
+    using DisplayCaptureOutcome = Variant<ScreenCapture::DisplayCaptureGrant, ScreenCapture::DisplayCaptureDenial>;
+    using DisplayCaptureCallback = GC::Ref<GC::Function<void(DisplayCaptureOutcome)>>;
+    void request_display_capture(HTML::CrossProcessId requesting_document_id, ScreenCapture::SelectionOptions, bool show_cursor, DisplayCaptureCallback);
+    void display_capture_request_completed(u64 request_id, DisplayCaptureOutcome);
+
     // The list of notifications (https://notifications.spec.whatwg.org/#list-of-notifications) this page has asked
     // the UI process to show, by the id that names each one across the bridge.
     u64 allocate_notification_id() { return m_next_notification_id++; }
@@ -853,6 +863,9 @@ private:
     HashMap<u64, PermissionPromptCallback> m_pending_permission_requests;
     u64 m_next_permission_request_id { 0 };
 
+    HashMap<u64, DisplayCaptureCallback> m_pending_display_capture_requests;
+    u64 m_next_display_capture_request_id { 0 };
+
     HashMap<u64, GC::Ref<NotificationsAPI::Notification>> m_notifications_list;
     u64 m_next_notification_id { 0 };
 
@@ -1041,7 +1054,7 @@ public:
     virtual void page_did_change_title(Utf16String const&) { }
     virtual void page_did_update_editing_history_state(bool, bool) { }
     virtual void page_did_set_text_fragment_indication_visibility(bool) { }
-    virtual void page_did_request_certificate_warning(URL::URL const&, HTML::CrossProcessId) { }
+    virtual void page_did_request_certificate_warning(HTML::CrossProcessId) { }
     virtual void page_did_request_resize_window(Gfx::IntSize, u64) { }
     virtual void page_did_request_reposition_window(Gfx::IntPoint, u64) { }
     virtual void page_did_request_restore_window() { }
@@ -1099,7 +1112,7 @@ public:
 
     virtual FileSystem::Response page_did_request_file_system_operation(HTML::EnvironmentSettingsObject const&, FileSystem::Request const&) { return FileSystem::Response::failure(FileSystem::Error::Failed); }
 
-    virtual URL::BlobURLEntry::Token page_did_add_blob_url_entry(HTML::EnvironmentSettingsObject const&, [[maybe_unused]] Utf16String const& url, [[maybe_unused]] FileAPI::SerializedBlobURLEntry const& entry) { return 0; }
+    virtual Optional<FileAPI::AddedBlobURLEntry> page_did_add_blob_url_entry(HTML::EnvironmentSettingsObject const&, [[maybe_unused]] FileAPI::SerializedBlobURLEntry const& entry) { return {}; }
     virtual void page_did_remove_blob_url_entries(HTML::EnvironmentSettingsObject const&, [[maybe_unused]] Vector<Utf16String> const& urls) { }
     virtual void page_did_retain_blob_url_token([[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] URL::BlobURLEntry::Token token) { }
     virtual Optional<FileAPI::SerializedBlobURLEntry> page_did_request_blob_url_entry([[maybe_unused]] Utf16String const& url, [[maybe_unused]] Optional<URL::BlobURLEntry::Token> token) { return {}; }
@@ -1172,6 +1185,9 @@ public:
     virtual void page_did_start_geolocation_position_watch([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId requesting_document_id) { }
     virtual void page_did_stop_geolocation_position_watch([[maybe_unused]] u64 request_id) { }
     virtual void page_did_request_permission([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId requesting_document_id, [[maybe_unused]] Utf16String const& name, [[maybe_unused]] bool names_device) { }
+    virtual void page_did_request_display_capture([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId requesting_document_id, [[maybe_unused]] ScreenCapture::SelectionOptions options, [[maybe_unused]] bool show_cursor) { }
+    // The page did not start capturing a session that a request of it was granted, and is done with it.
+    virtual void page_did_fail_to_start_display_capture([[maybe_unused]] u64 session_id) { }
     virtual Optional<Web::Permissions::PermissionSnapshot> page_did_request_permission_snapshot([[maybe_unused]] URL::Origin const& top_level_origin) { return {}; }
     virtual Optional<Web::Permissions::PermissionSnapshot> page_did_set_permission_for_testing([[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] String const& name, [[maybe_unused]] String const& state) { return {}; }
     // Has the browser carry out the request of a test, named by the action, with the arguments, and gives its answer:

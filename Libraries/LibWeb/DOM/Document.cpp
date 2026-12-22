@@ -3840,13 +3840,6 @@ void Document::note_keyboard_interaction()
     publish_focus_visibility_change(indicated_focus);
 }
 
-void Document::request_focus_visibility_for_focused_element(bool focus_visible)
-{
-    auto indicated_focus = focused_element_indicates_focus();
-    set_requested_focus_visibility(focused_area(), focus_visible);
-    publish_focus_visibility_change(indicated_focus);
-}
-
 bool Document::focused_element_indicates_focus() const
 {
     auto const* focused_element = as_if<Element>(focused_area().ptr());
@@ -9256,7 +9249,7 @@ Optional<Painting::ElementSnapshot> Document::snapshot_element(Element& element,
     (void)Layout::RustFFI::render_state_visual_context_tree_structural_epoch(layout_node_arena().host(), read);
 
     element.for_each_shadow_including_inclusive_descendant([](Node& node) {
-        if (auto* canvas = as_if<HTML::HTMLCanvasElement>(node); canvas && canvas->canvas_rendering_context_2d())
+        if (auto* canvas = as_if<HTML::HTMLCanvasElement>(node); canvas && canvas->context_mode() == HTML::HTMLCanvasElement::ContextMode::TwoD)
             canvas->prepare_for_compositing();
         return TraversalDecision::Continue;
     });

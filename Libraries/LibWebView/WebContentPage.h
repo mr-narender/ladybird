@@ -28,6 +28,7 @@
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
 #include <LibWebCommon/StorageAPI/StorageEndpoint.h>
 #include <LibWebView/AuthenticatorManager.h>
+#include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/OngoingNavigation.h>
@@ -38,6 +39,11 @@
 namespace WebView {
 
 class SharedSystemSleepInhibitor;
+
+enum class WebContentProcessLost : bool {
+    No,
+    Yes,
+};
 
 // A reply a page owes its traversable for a message the traversable sent it.
 struct OwedReply {
@@ -161,12 +167,10 @@ public:
     // Whether the AudioServer has recently heard the page, muted or not.
     Audio::Audibility audibility() const { return m_audibility; }
     void set_audibility(Audio::Audibility);
-    // Whether the AudioServer holds a capture stream for the page.
-    bool is_capturing_audio() const { return m_capturing_audio; }
-    void set_capturing_audio(bool);
-    // Whether the CameraServer holds a capture stream for the page.
-    bool is_capturing_video() const { return m_capturing_video; }
-    void set_capturing_video(bool);
+    // Whether the helper that serves the device, such as the AudioServer for the microphone, holds a capture stream for
+    // the page.
+    bool is_capturing(CaptureDevice device) const { return m_capturing_devices.contains(device); }
+    void set_capturing(CaptureDevice, bool);
 
     // The channel to the WebUI this page shows, if it shows one. Each page has its own, so two WebUI pages in one
     // process each keep theirs.
@@ -218,7 +222,7 @@ public:
     String camera_state_for_testing() const;
     void release_held_permission_prompt_for_testing(u32 waiters);
     Web::Permissions::PermissionSnapshot advance_permission_clock_for_testing(u64 milliseconds);
-    void close();
+    void close(WebContentProcessLost = WebContentProcessLost::No);
     void did_close_browsing_context();
 
     void owe_reply(OwedReply);
@@ -267,7 +271,7 @@ public:
 
     Web::CompositorContextId compositor_context_id();
     // Returns whether the event was posted; a page without a compositor sends it to WebContent itself.
-    bool handle_and_dispatch_key_event_in_compositor(Web::KeyEvent const&, bool allow_keyboard_scroll);
+    bool handle_and_dispatch_key_event_in_compositor(u64 dispatch_id, Web::KeyEvent const&, bool allow_keyboard_scroll);
     bool handle_and_dispatch_pinch_event_in_compositor(Web::PinchEvent const&);
     // Returns whether the event was posted; a page without a compositor sends it to WebContent itself.
     bool handle_and_dispatch_mouse_event_in_compositor(Web::MouseEvent const&);
@@ -322,7 +326,7 @@ private:
     virtual void did_set_browser_zoom(double factor) override;
     virtual void did_set_device_pixel_ratio_for_testing(double device_pixel_ratio) override;
     virtual void did_find_in_page(size_t current_match_index, Optional<size_t> total_match_count) override;
-    virtual void did_request_certificate_warning(URL::URL url, Web::HTML::CrossProcessId document_state_id) override;
+    virtual void did_request_certificate_warning(Web::HTML::CrossProcessId document_state_id) override;
     virtual void did_request_cursor_change(Gfx::Cursor cursor) override;
     virtual void did_update_editing_history_state(bool can_undo, bool can_redo) override;
     virtual void did_set_text_fragment_indication_visibility(bool visible) override;
@@ -412,6 +416,8 @@ private:
     virtual void did_start_geolocation_position_watch(u64 request_id, Web::HTML::CrossProcessId document_id) override;
     virtual void did_stop_geolocation_position_watch(u64 request_id) override;
     virtual void did_request_permission(u64 request_id, Web::HTML::CrossProcessId document_id, Utf16String name, bool names_device) override;
+    virtual void did_request_display_capture(u64 request_id, Web::HTML::CrossProcessId document_id, ScreenCapture::SelectionOptions options, bool show_cursor) override;
+    virtual void did_fail_to_start_display_capture(u64 session_id) override;
     virtual void did_request_show_notification(u64 notification_id, Web::HTML::CrossProcessId document_id, Web::NotificationsAPI::NotificationData data, Optional<Gfx::ShareableBitmap> icon) override;
     virtual void did_request_close_notification(u64 notification_id) override;
     virtual void did_abandon_notification(u64 notification_id) override;
@@ -498,7 +504,7 @@ private:
     virtual void did_request_hyperlink_download(Web::HTML::SerializedEnvironmentSettingsObject fetch_client, URL::URL url, Optional<ByteString> proposed_filename, Web::ReferrerPolicy::ReferrerPolicy referrer_policy) override;
     virtual void did_finish_loading(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id) override;
     virtual void did_change_title(Utf16String title) override;
-    virtual void did_change_preferred_size(Gfx::IntSize size) override;
+    virtual void did_change_preferred_size(Gfx::IntSize size, Web::DevicePixelSize viewport_size) override;
     virtual void did_first_paint(Web::HTML::CrossProcessId document_id, bool is_contentful) override;
     virtual void did_request_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::ContextMenuForInputEventsTarget for_input_events_target, Optional<Utf16String> misspelled_word, Optional<u64> text_fragment_generation_id) override;
     virtual void did_request_link_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, ByteString, unsigned, Optional<u64> text_fragment_generation_id) override;
@@ -546,7 +552,7 @@ private:
     Messages::WebContentClient::DidRequestCookieResponse did_request_cookie(Optional<Web::HTML::EnvironmentId> const&, URL::URL, HTTP::Cookie::Source);
     Messages::WebContentClient::DidRequestAllCookiesCookiestoreResponse did_request_all_cookies_cookiestore(Web::HTML::EnvironmentId const&, URL::URL);
     Messages::WebContentClient::DidRequestFileSystemOperationResponse did_request_file_system_operation(Web::HTML::EnvironmentId environment_id, Web::FileSystem::Request);
-    Messages::WebContentClient::DidAddBlobUrlEntryResponse did_add_blob_url_entry(Web::HTML::EnvironmentId environment_id, Utf16String url, Web::FileAPI::SerializedBlobURLEntry);
+    Messages::WebContentClient::DidAddBlobUrlEntryResponse did_add_blob_url_entry(Web::HTML::EnvironmentId environment_id, Web::FileAPI::SerializedBlobURLEntry);
 
     // Test-only handlers, reached over the separate test transport (see WebContentTestClient).
     virtual void did_finish_test(String text) override;
@@ -617,8 +623,7 @@ private:
     RefPtr<WebUI> m_web_ui;
     Audio::Audibility m_audibility { Audio::Audibility::Inaudible };
     RefPtr<SharedSystemSleepInhibitor> m_system_sleep_inhibitor;
-    bool m_capturing_audio { false };
-    bool m_capturing_video { false };
+    HashTable<CaptureDevice> m_capturing_devices;
     Optional<PresentedBackingStores> m_presented_backing_stores;
     bool m_needs_beforeunload_check { true };
     bool m_has_reported_needs_beforeunload_check { false };

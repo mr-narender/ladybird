@@ -8,6 +8,7 @@
 
 mod extended;
 mod macro_assembler;
+mod stack_probes;
 #[cfg(test)]
 mod tests;
 
@@ -1412,6 +1413,16 @@ impl<'a> Assembler<'a> {
     /// `fcvt sd, dn`: rounds a double to a float.
     pub fn fcvt_single_from_double(&mut self, rd_: Fpr, rn_: Fpr) {
         self.emit(0x1e62_4000 | vn(rn_) | vd(rd_));
+    }
+
+    /// `fcvt hd, dn`: rounds a double to a half.
+    pub fn fcvt_half_from_double(&mut self, rd_: Fpr, rn_: Fpr) {
+        self.emit(0x1e63_c000 | vn(rn_) | vd(rd_));
+    }
+
+    /// `fcvt dd, hn`: widens a half to a double.
+    pub fn fcvt_double_from_half(&mut self, rd_: Fpr, rn_: Fpr) {
+        self.emit(0x1ee2_c000 | vn(rn_) | vd(rd_));
     }
 
     /// `fcvtzs wd/xd, dn`: truncates toward zero, saturating; NaN gives 0.

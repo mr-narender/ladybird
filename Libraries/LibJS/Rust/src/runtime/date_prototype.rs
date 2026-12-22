@@ -47,6 +47,10 @@ pub(crate) static GET_DATE_FUNCTION: RawNativeFunctionPointer = raw_native!(Date
 pub(crate) static GET_DAY_FUNCTION: RawNativeFunctionPointer = raw_native!(DatePrototype::get_day);
 /// %Date.prototype.getFullYear%, which JIT code computes without calling it.
 pub(crate) static GET_FULL_YEAR_FUNCTION: RawNativeFunctionPointer = raw_native!(DatePrototype::get_full_year);
+/// %Date.prototype.setTime%, which JIT code calls without a native frame.
+pub(crate) static SET_TIME_FUNCTION: RawNativeFunctionPointer = raw_native!(DatePrototype::set_time);
+/// %Date.prototype.getYear%, which JIT code computes without calling it.
+pub(crate) static GET_YEAR_FUNCTION: RawNativeFunctionPointer = raw_native!(DatePrototype::get_year);
 /// %Date.prototype.getHours%, which JIT code computes without calling it.
 pub(crate) static GET_HOURS_FUNCTION: RawNativeFunctionPointer = raw_native!(DatePrototype::get_hours);
 /// %Date.prototype.getMilliseconds%, which JIT code computes without calling it.
@@ -174,6 +178,30 @@ pub fn get_full_year_of_time_value(time: f64) -> f64 {
 
     // 3. Return YearFromTime(LocalTime(t)).
     f64::from(year_from_time(local_time(time)))
+}
+
+/// The steps of Date.prototype.setTime after ToNumber, which JIT code also calls.
+pub fn set_time_of_date(date: &Date, time: f64) -> f64 {
+    // 3. Let v be TimeClip(t).
+    let time = time_clip(time);
+
+    // 4. Set the [[DateValue]] internal slot of this Date object to v.
+    date.set_date_value(time);
+
+    // 5. Return v.
+    time
+}
+
+/// The steps of Date.prototype.getYear after thisTimeValue, which JIT code also calls. Gives None for NaN.
+#[inline]
+pub fn get_year_of_time_value(time: f64) -> Option<i32> {
+    // 2. If t is NaN, return NaN.
+    if time.is_nan() {
+        return None;
+    }
+
+    // 3. Return YearFromTime(LocalTime(t)) - 1900𝔽.
+    Some(year_from_time(local_time(time)).wrapping_sub(1900))
 }
 
 /// The steps of Date.prototype.getHours after thisTimeValue, which JIT code also calls.
@@ -375,7 +403,7 @@ impl DatePrototype {
         define_native_function(&names.setMinutes, raw_native!(DatePrototype::set_minutes), 3);
         define_native_function(&names.setMonth, raw_native!(DatePrototype::set_month), 2);
         define_native_function(&names.setSeconds, raw_native!(DatePrototype::set_seconds), 2);
-        define_native_function(&names.setTime, raw_native!(DatePrototype::set_time), 1);
+        define_native_function(&names.setTime, SET_TIME_FUNCTION, 1);
         define_native_function(&names.setUTCDate, raw_native!(DatePrototype::set_utc_date), 1);
         define_native_function(&names.setUTCFullYear, raw_native!(DatePrototype::set_utc_full_year), 3);
         define_native_function(&names.setUTCHours, raw_native!(DatePrototype::set_utc_hours), 4);
@@ -411,7 +439,7 @@ impl DatePrototype {
             0,
         );
 
-        define_native_function(&names.getYear, raw_native!(DatePrototype::get_year), 0);
+        define_native_function(&names.getYear, GET_YEAR_FUNCTION, 0);
         define_native_function(&names.setYear, raw_native!(DatePrototype::set_year), 1);
 
         // 21.4.4.45 Date.prototype [ @@toPrimitive ] ( hint ), https://tc39.es/ecma262/#sec-date.prototype-@@toprimitive
@@ -853,16 +881,9 @@ impl DatePrototype {
         this_time_value(vm, vm.this_value())?;
 
         // 2. Let t be ? ToNumber(time).
-        let mut time = vm.argument(0).to_number(vm)?.as_f64();
+        let time = vm.argument(0).to_number(vm)?.as_f64();
 
-        // 3. Let v be TimeClip(t).
-        time = time_clip(time);
-
-        // 4. Set the [[DateValue]] internal slot of this Date object to v.
-        this_date(vm).set_date_value(time);
-
-        // 5. Return v.
-        Ok(Value::from_f64(time))
+        Ok(Value::from_f64(set_time_of_date(&this_date(vm), time)))
     }
 
     // 21.4.4.28 Date.prototype.setUTCDate ( date ), https://tc39.es/ecma262/#sec-date.prototype.setutcdate
@@ -1369,13 +1390,7 @@ impl DatePrototype {
         // 1. Let t be ? thisTimeValue(this value).
         let time = this_time_value(vm, vm.this_value())?;
 
-        // 2. If t is NaN, return NaN.
-        if time.is_nan() {
-            return Ok(nan());
-        }
-
-        // 3. Return YearFromTime(LocalTime(t)) - 1900𝔽.
-        Ok(Value::from_i32(year_from_time(local_time(time)).wrapping_sub(1900)))
+        Ok(get_year_of_time_value(time).map_or_else(nan, Value::from_i32))
     }
 
     // B.2.4.2 Date.prototype.setYear ( year ), https://tc39.es/ecma262/#sec-date.prototype.setyear

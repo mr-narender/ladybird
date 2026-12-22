@@ -810,6 +810,7 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
     set_profile_application_icon(state.profile_identifier, state.profile_identity, state.profile_is_temporary);
 #endif
 
+    RemoteDownloads::the().set_has_detached_downloads(state.has_detached_downloads);
     RemoteDownloads::the().set_downloads(state.downloads);
 
     initialize_platform_actions({
@@ -1011,6 +1012,9 @@ Application::~Application()
         m_application_menu_owner = nullptr;
         // NB: The loader's timers need the QApplication too.
         m_background_tab_loader = nullptr;
+        // A signal can end the event loop while a save dialog is still open.
+        if (m_hub_connection)
+            m_hub_connection->release_download_path_quit_lock();
         m_application = nullptr;
 
         // Messages that arrived while quitting hold on to the connection until an event loop handles them, which none
@@ -3219,6 +3223,14 @@ void Application::show_bookmark_context_menu(Gfx::IntPoint content_position, Opt
     if (auto* active_tab = this->active_tab(); active_tab && m_active_window) {
         auto position = active_tab->view().mapToGlobal(QPoint { content_position.x(), content_position.y() });
         m_active_window->bookmarks_bar().show_context_menu(position, item, target_folder_id, parent_folder_id);
+    }
+}
+
+void Application::show_bookmark_context_menu_for_items(Gfx::IntPoint content_position, ReadonlySpan<String> item_ids, Function<void()> on_move, Function<void()> on_delete)
+{
+    if (auto* active_tab = this->active_tab(); active_tab && m_active_window) {
+        auto position = active_tab->view().mapToGlobal(QPoint { content_position.x(), content_position.y() });
+        m_active_window->bookmarks_bar().show_context_menu_for_items(position, item_ids, move(on_move), move(on_delete));
     }
 }
 

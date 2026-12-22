@@ -20,6 +20,7 @@
 #include <AK/Vector.h>
 #include <LibCore/Forward.h>
 #include <LibHTTP/Header.h>
+#include <LibScreenCapture/ScreenCaptureTypes.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/WebExtensions/ContentScripts.h>
@@ -254,6 +255,16 @@ struct ExtensionBlockingResponse {
     Optional<ByteString> password;
 };
 
+// What a tab captures, as its sharingState tells extensions.
+struct ExtensionTabSharingState {
+    bool camera { false };
+    bool microphone { false };
+    // What kind of display the tab shares, if any.
+    Optional<ScreenCapture::SurfaceKind> screen;
+
+    bool operator==(ExtensionTabSharingState const&) const = default;
+};
+
 // A tab, as the Hub describes it to the tabs API of extensions.
 struct ExtensionTab {
     u64 id { 0 };
@@ -267,8 +278,7 @@ struct ExtensionTab {
     bool pinned { false };
     bool audible { false };
     bool muted { false };
-    bool camera { false };
-    bool microphone { false };
+    ExtensionTabSharingState sharing_state;
     bool loading { false };
     double zoom { 1 };
     double default_zoom { 1 };

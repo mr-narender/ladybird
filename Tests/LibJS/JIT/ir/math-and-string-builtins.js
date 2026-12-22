@@ -162,6 +162,24 @@ jit.compile(floats);
 
 console.log(floats(16777217, 0.1), floats(-1, 1e300));
 
+// Math.f16round rounds a double to a half and back, and an int32 as its double.
+
+function halves(n, x) {
+    return Math.f16round(n | 0) + Math.f16round(x * 0.1);
+}
+jit.prepare(halves);
+for (let i = 0; i < 10; ++i) halves(i - 5, i + 0.5);
+jit.compile(halves);
+
+// CHECK-FUNCTION: halves
+// CHECK-PASS: dead code elimination
+// CHECK: [[N:v[0-9]+]]:float64 = Int32ToFloat64
+// CHECK-NEXT: Float64F16round ([[N]])
+// CHECK: [[PRODUCT:v[0-9]+]]:float64 = Float64Mul
+// CHECK-NEXT: Float64F16round ([[PRODUCT]])
+
+console.log(halves(2049, 0.1), halves(-1, 1e300));
+
 // Math.exp, log, sin, cos, tan and pow of numbers call the runtime's functions
 // of doubles, which only compute: the code after them keeps what it knew, and
 // a call of loop invariant numbers moves out of the loop.
@@ -248,6 +266,28 @@ jit.compile(others);
 // CHECK-NOT: CallSlowPath
 
 console.log(others(0.5, 2));
+
+// Math.hypot of two, three and four numbers calls the runtime's function of
+// that many doubles; a call of loop invariant numbers moves out of the loop.
+
+function lengths(x, y, n) {
+    let sum = 0;
+    for (let i = 0; i < n; ++i) sum += Math.hypot(x, y) + Math.hypot(x, y, i) + Math.hypot(x, y, x, i);
+    return sum;
+}
+jit.prepare(lengths);
+for (let i = 0; i < 10; ++i) lengths(i * 0.5, 3, 2);
+jit.compile(lengths);
+
+// CHECK-FUNCTION: lengths
+// CHECK-PASS: loop invariant code motion
+// CHECK: CallFloat64Hypot2
+// CHECK: Jump
+// CHECK: CallFloat64Hypot3
+// CHECK: CallFloat64Hypot4
+// CHECK-NOT: CallSlowPath
+
+console.log(lengths(3, 4, 3));
 
 // Calls that name the builtins otherwise are built from the callee that their
 // feedback saw.

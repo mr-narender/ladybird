@@ -118,6 +118,8 @@ define_builtins! {
     MathSign,
     MathClz32,
     MathFround,
+    MathF16round,
+    MathHypot,
     RegExpPrototypeExec,
     RegExpPrototypeReplace,
     RegExpPrototypeSplit,
@@ -155,6 +157,7 @@ define_builtins! {
     DataViewPrototypeSetUint8,
     DataViewPrototypeSetUint16,
     DataViewPrototypeSetUint32,
+    ArrayPrototypeAt,
 }
 
 /// How a property is being set.

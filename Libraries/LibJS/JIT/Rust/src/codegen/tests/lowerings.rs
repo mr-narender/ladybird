@@ -1442,6 +1442,7 @@ fn fake_object_layout() -> RuntimeLayout {
         class_cell_size: 0,
         class_object_methods: 8,
         object_methods_get_prototype_of: 0,
+        object_methods_is_extensible: 0,
         object_methods_is_cacheable_for_property_absence: 0,
         // NB: Tests that look in the VM's keyed lookup cache set its entries.
         keyed_lookup_cache_entries: 0,
@@ -4241,10 +4242,25 @@ fn js_clz32(number: f64) -> f64 {
     f64::from(bits.leading_zeros())
 }
 
+/// `Math.f16round`: the magnitude rounded to a multiple of its binary16
+/// quantum, ties to even, and infinity above the largest finite half.
+fn js_f16round(number: f64) -> f64 {
+    if number.is_nan() || number.is_infinite() || number == 0.0 {
+        return number;
+    }
+    let exponent = ((((number.to_bits() >> 52) & 0x7ff) as i32) - 1023).max(-14) - 10;
+    let rounded = (number.abs() / 2f64.powi(exponent)).round_ties_even() * 2f64.powi(exponent);
+    if rounded > 65504.0 {
+        f64::INFINITY.copysign(number)
+    } else {
+        rounded.copysign(number)
+    }
+}
+
 #[test]
 fn math_builtin_calls() {
     type Reference = fn(f64) -> f64;
-    let functions: [(Builtin, Reference); 9] = [
+    let functions: [(Builtin, Reference); 10] = [
         (Builtin::MathAbs, f64::abs),
         (Builtin::MathFloor, f64::floor),
         (Builtin::MathCeil, f64::ceil),
@@ -4253,6 +4269,7 @@ fn math_builtin_calls() {
         (Builtin::MathSign, js_sign),
         (Builtin::MathClz32, js_clz32),
         (Builtin::MathFround, |number| f64::from(number as f32)),
+        (Builtin::MathF16round, js_f16round),
         (Builtin::MathSqrt, f64::sqrt),
     ];
     // NB: Where the code exited before, it calls the slow path instead.
@@ -4425,6 +4442,22 @@ extern "C" fn fake_atan2(y: f64, x: f64) -> f64 {
     math::atan2(y, x)
 }
 
+// NB: The fake hypot functions weigh each argument differently, so that a result tells which argument went where.
+#[jit_abi]
+extern "C" fn fake_hypot2(a: f64, b: f64) -> f64 {
+    a + 10.0 * b
+}
+
+#[jit_abi]
+extern "C" fn fake_hypot3(a: f64, b: f64, c: f64) -> f64 {
+    a + 10.0 * b + 100.0 * c
+}
+
+#[jit_abi]
+extern "C" fn fake_hypot4(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    a + 10.0 * b + 100.0 * c + 1000.0 * d
+}
+
 #[jit_abi]
 extern "C" fn fake_cbrt(number: f64) -> f64 {
     math::cbrt(number)
@@ -4499,6 +4532,9 @@ fn fake_float64_function(function: Float64Function) -> u64 {
         Float64Function::Atan => fake_atan as *const (),
         Float64Function::Atanh => fake_atanh as *const (),
         Float64Function::Atan2 => fake_atan2 as *const (),
+        Float64Function::Hypot2 => fake_hypot2 as *const (),
+        Float64Function::Hypot3 => fake_hypot3 as *const (),
+        Float64Function::Hypot4 => fake_hypot4 as *const (),
         Float64Function::Cbrt => fake_cbrt as *const (),
         Float64Function::Cosh => fake_cosh as *const (),
         Float64Function::Expm1 => fake_expm1 as *const (),
@@ -4510,6 +4546,7 @@ fn fake_float64_function(function: Float64Function) -> u64 {
         Float64Function::Random => fake_random as *const (),
         Float64Function::DateNow => fake_date_now as *const (),
         Float64Function::DateGetter(_) => fake_date_getter as *const (),
+        Float64Function::TimeClip => fake_date_getter as *const (),
     };
     function as u64
 }
@@ -4730,6 +4767,44 @@ fn math_random_calls() {
             assert_eq!(realm[1..], [low, high], "after {seed:x?}");
         }
     }
+}
+
+/// `Math.hypot` of two to four numbers calls the runtime's function of that
+/// many doubles, with each number in its argument register, and arguments
+/// that are no numbers take the slow path (which exits before it was taken).
+#[test]
+fn math_hypot_calls() {
+    let callee = fake_function(Some(Builtin::MathHypot));
+    // NB: The frame of the tests has three arguments: the callee and two
+    //     values, which the calls pass in the order `order` says.
+    let call_with = |order: &[u32], first: u64, second: u64| {
+        let arguments = order.iter().map(|&index| argument(index)).collect();
+        let instruction = builtin_call(argument(0), arguments);
+        let program = assemble(|_| {
+            vec![
+                Instruction::Enter,
+                instruction.clone(),
+                Instruction::Return { value: r(5) },
+            ]
+        });
+        let (result, _) = run_program_with_snapshot(
+            &program,
+            &[callee, first, second],
+            |snapshot| saw_builtin(snapshot, Builtin::MathHypot),
+            |_| {},
+        );
+        if result.status == crate::code::JitStatus::Resume as u64 {
+            return EXITED;
+        }
+        assert_eq!(result.status, RETURNED);
+        result.value
+    };
+    let (a, b) = (0.5f64.to_bits(), 2.0f64.to_bits());
+    assert_eq!(call_with(&[1, 2], a, b), box_number(20.5));
+    assert_eq!(call_with(&[2, 1, 2], a, b), box_number(207.0));
+    assert_eq!(call_with(&[1, 2, 2, 1], a, b), box_number(720.5));
+    assert_eq!(call_with(&[2, 1, 1, 2], value::int32(-3), b), box_number(1672.0));
+    assert_eq!(call_with(&[1, 2], a, value::UNDEFINED), EXITED);
 }
 
 #[test]

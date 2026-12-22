@@ -613,6 +613,8 @@ impl Handler for Rc<Service> {
         view_deny_fullscreen_window => ViewDenyFullscreenWindow,
         view_exit_pointer_lock => ViewExitPointerLock,
         view_did_capture_pointer => ViewDidCapturePointer,
+        view_stop_sharing_display => ViewStopSharingDisplay,
+        view_answer_display_capture_choice => ViewAnswerDisplayCaptureChoice,
     }}
 
     view_commands! { find, push_state {

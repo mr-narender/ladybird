@@ -29,6 +29,7 @@
 #include <LibDevTools/DevToolsDelegate.h>
 #include <LibDevTools/Forward.h>
 #include <LibGfx/DrmRenderNode.h>
+#include <LibGfx/Forward.h>
 #include <LibGfx/GpuDeviceIdentity.h>
 #include <LibGfx/Point.h>
 #include <LibGfx/ShareableBitmap.h>
@@ -85,6 +86,7 @@ struct PinchEvent;
 namespace WebView {
 
 struct ApplicationSettingsObserver;
+enum class InstalledExtensionChange : u8;
 struct ApplicationPermissionManagerObserver;
 
 class WEBVIEW_API Application : public DevTools::DevToolsDelegate {
@@ -131,8 +133,7 @@ public:
     void set_translator(OwnPtr<Translator>);
     CaptureAuthorizer& capture_authorizer();
     DefaultBrowser& default_browser();
-    static FontService& font_service() { return *the().m_font_service; }
-    static FontServiceHost& font_service_host() { return *the().m_font_service_host; }
+    static Gfx::FontService& font_service() { return *the().m_font_service; }
     static ExtensionRegistry& extension_registry() { return *the().m_extension_registry; }
     // NB: The registry is gone while the browser exits.
     static bool has_extension_registry() { return the().m_extension_registry; }
@@ -173,9 +174,12 @@ public:
     // Enables, disables or removes an extension that the user installed, which loads or unloads it at once. What cannot
     // take effect at once, as in a browser that does not own the profile, does at the next start, which the UI tells.
     void set_installed_extension_enabled(StringView id, bool enabled);
+    void allow_unsigned_extensions_setting_changed(Badge<ApplicationSettingsObserver>);
     // Lets the extension run in private windows or not, which takes effect as it loads again. The user is shown why it
     // could not be changed, which this returns too.
     ErrorOr<void, String> set_extension_private_browsing_allowed(StringView id, bool allowed);
+    // The same for the installed extension, even while one that is loaded from a folder runs with its ID.
+    ErrorOr<void, String> set_installed_extension_private_browsing_allowed(StringView id, bool allowed);
     void remove_installed_extension(StringView id);
 
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/permissions/request
@@ -238,7 +242,7 @@ public:
     static RequestServerManager& request_server_manager() { return *the().m_request_server_manager; }
     static ImageDecoderManager& image_decoder_manager() { return *the().m_image_decoder_manager; }
     // The UI process's own client of the session's RequestServer with no site.
-    static ErrorOr<NonnullRefPtr<Requests::RequestClient>> request_server_client(IsPrivate = IsPrivate::No);
+    static ErrorOr<NonnullRefPtr<Requests::RequestClient>> request_server_client(BrowsingSession& = default_session());
     // The control connection of the default session's RequestServer with no site.
     static Requests::RequestControlClient& request_server_control_client();
 
@@ -381,6 +385,7 @@ public:
     TabProcesses tab_processes() const;
     bool tabs_may_share_processes() const;
     ErrorOr<NonnullRefPtr<WebContentPage>> open_page_for_new_tab(IsPrivate);
+    Optional<CanonicalTraversable&> create_traversable_for_extension_popup(ViewImplementation const& owner_view, StringView extension_id);
     struct ChildFrameWebContentProcess {
         NonnullRefPtr<WebContentClient> client;
         Web::PageId page_id { 0 };
@@ -398,7 +403,7 @@ public:
     Web::HTML::CrossProcessId allocate_ui_process_cross_process_id();
 
     void reset_private_browsing_session();
-    bool another_private_session_is_current(BrowsingSession const&) const;
+    void private_browsing_did_end(BrowsingSession&);
 
     virtual void notify_webdriver_window_created(String const& handle);
     virtual void notify_webdriver_window_closed(String const& handle);
@@ -454,7 +459,7 @@ public:
     Compositing::ScreenshotRequestId request_screenshot(WebContentPage&, Function<void(Optional<Gfx::ShareableBitmap>)>);
     void cancel_screenshot(Compositing::ScreenshotRequestId);
     void web_content_did_cancel_screenshot(WebContentClient&, Compositing::ScreenshotRequestId);
-    bool handle_and_dispatch_key_event_in_compositor(Web::CompositorContextId, Web::KeyEvent const&, bool allow_keyboard_scroll);
+    bool handle_and_dispatch_key_event_in_compositor(WebContentClient&, Web::CompositorContextId, u64 dispatch_id, Web::KeyEvent const&, bool allow_keyboard_scroll);
     bool handle_and_dispatch_pinch_event_in_compositor(Web::CompositorContextId, Web::PinchEvent const&);
     bool handle_and_dispatch_mouse_event_in_compositor(Web::CompositorContextId, Web::MouseEvent const&);
     void notify_compositor_presented_bitmap_ready_to_paint(Web::CompositorContextId, i32 bitmap_id);
@@ -688,6 +693,7 @@ private:
     void initialize_extensions(ProfileOwnership);
     void did_load_extension(NonnullRefPtr<Extension> const&);
     void load_installed_extension(StringView id, String const& error_title);
+    ErrorOr<void, String> did_change_private_browsing_allowed(StringView id, ErrorOr<InstalledExtensionChange, String>);
     void clear_site_data_of_forgotten_extensions();
 
     void update_ui_process_loader_config();
@@ -787,6 +793,14 @@ private:
 
     static Application* s_the;
 
+#if defined(LADYBIRD_PGO_GENERATE)
+    struct ExitingHelpers {
+        ~ExitingHelpers();
+        Vector<Core::Process> processes;
+    };
+    ExitingHelpers m_exiting_helpers;
+#endif
+
     Optional<Profile> m_profile;
     OwnPtr<Settings> m_settings;
     OwnPtr<BrowserProcess> m_browser_process;
@@ -816,8 +830,7 @@ private:
     bool m_persists_sessions { false };
     RequestServerOptions m_request_server_options;
     WebContentOptions m_web_content_options;
-    RefPtr<FontService> m_font_service;
-    OwnPtr<FontServiceHost> m_font_service_host;
+    OwnPtr<Gfx::FontService> m_font_service;
     JsonValue m_site_compatibility_data;
     Optional<Core::AnonymousBuffer> m_content_blocker_list_buffer;
     RefPtr<Core::Timer> m_content_blocker_list_update_timer;

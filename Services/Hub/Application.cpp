@@ -458,6 +458,10 @@ NonnullRefPtr<Core::Promise<ByteString>> Application::ask_user_for_download_path
             promise->resolve(path.release_value());
         else
             promise->reject(Error::from_errno(ECANCELED));
+
+        // Any dialog requested by the promise's handlers must reach the UI before it can quit.
+        if (auto* ui = ConnectionFromUI::the())
+            ui->send<Messages::HubClient::AppDidHandleDownloadPath>();
     });
     ui->send<Messages::HubClient::AppAskUserForDownloadPath>(request_id, file);
     return promise;
@@ -734,7 +738,7 @@ OwnPtr<WebView::ExtensionPopup> Application::create_extension_popup(WebView::Vie
     initial_state.is_tab = false;
     initial_state.is_extension_popup = true;
     auto device_pixel_ratio = initial_state.device_pixel_ratio;
-    auto* view = create_view_for_new_tab(move(initial_state));
+    auto* view = create_view(move(initial_state), create_traversable_for_extension_popup(owner_view, extension_id).ptr());
     if (!view)
         return {};
     // NB: The page is laid out at the popup's size until the UI shows it.

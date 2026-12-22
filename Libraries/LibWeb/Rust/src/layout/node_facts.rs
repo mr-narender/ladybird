@@ -127,10 +127,10 @@ impl ReplacedContentStyle {
         let (average_advance, maximum_advance) = match input {
             ReplacedContentInput::Input {
                 is_text_entry: true, ..
-            } => style
-                .font()
-                .first_available_font()
-                .map_or((0.0, 0.0), |font| font.facts().character_advances),
+            } => style.font().first_available_font().map_or((0.0, 0.0), |font| {
+                let metrics = &font.facts().metrics;
+                (metrics.average_character_advance, metrics.maximum_character_advance)
+            }),
             _ => (0.0, 0.0),
         };
         Self {
@@ -837,6 +837,17 @@ pub(crate) fn construction_element_facts(construction_facts: u32) -> u8 {
 
 pub(crate) fn has_element_fact(data: &NodeData, fact: ElementFact) -> bool {
     data.element_facts.get() & fact as u8 != 0
+}
+
+/// Whether an anonymous box in `style`, whose parent has `parent_style`, is that of a horizontal-in-vertical composition.
+/// Every other anonymous box has the writing mode of its parent.
+// NB: The parent's text-combine-upright doesn't tell: the composition can be of the text of an element without a box.
+pub(crate) fn anonymous_box_holds_composition(
+    style: crate::layout::ComputedValuesView<'_>,
+    parent_style: crate::layout::ComputedValuesView<'_>,
+) -> bool {
+    use crate::css::css_enums::writing_mode;
+    style.writing_mode() == writing_mode::HORIZONTAL_TB && parent_style.writing_mode() != writing_mode::HORIZONTAL_TB
 }
 
 /// The flags a row of `kind` is built with, from its node's published construction facts.
@@ -1554,6 +1565,10 @@ impl<'pass> NodeFacts<'pass> {
 
     pub(crate) fn is_anonymous(&self) -> bool {
         has_flag(self.data(), NodeFlag::Anonymous)
+    }
+
+    pub(crate) fn is_anonymous_box(&self) -> bool {
+        self.is_anonymous() && !self.is_generated_for_pseudo_element()
     }
 
     pub(crate) fn is_anchor_candidate(&self) -> bool {

@@ -6,7 +6,8 @@
 
 use crate::host::WebContentClientId;
 use crate::raster_host::{RasterHost, SharedMemory};
-use ak::time::MonotonicTime;
+use ak::time::{Duration, MonotonicTime};
+use libcompositing_rust::display_list::commands::{CanvasId, ImageFrameResourceId};
 use libcore_rust::anonymous_buffer::{AnonymousBuffer, duplicate_anonymous_buffer};
 use libcore_rust::core_event_loop::CoreEventLoop;
 use libcore_rust::event_loop_handle::LoopBoundWeak;
@@ -19,6 +20,7 @@ use libmedia_rust::ipc_types::picture_feed_client::{
 };
 use libmedia_rust::ipc_types::picture_feed_server::{self, messages::ReleaseFrame};
 use libmedia_rust::limits::video_frame_exceeds_limits;
+use libmedia_rust::picture_feed::frame_pacing::FramePacer;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -77,7 +79,92 @@ impl CanvasCaptures {
             sent_latest: false,
         });
         capture.start_reader();
-        capture.send_latest();
+    }
+
+    pub(crate) fn send_latest(&mut self, client: WebContentClientId, id: u64) {
+        if let Some(capture) = self.clients.get(&client).and_then(|captures| captures.get(&id)) {
+            capture.borrow_mut().send_latest();
+        }
+    }
+
+    /// Takes in the frame that a canvas shows, and each that is committed to it later if it is a placeholder, to be
+    /// captured at the rate once a reader is attached. A frame that the page requested is captured either way.
+    pub(crate) fn add_frame(
+        &mut self,
+        client: WebContentClientId,
+        id: u64,
+        frame: CanvasFrame,
+        maximum_frame_rate: f64,
+        now: MonotonicTime,
+    ) {
+        let Some(capture) = self.ensure(client, id) else {
+            return;
+        };
+        let mut capture = capture.borrow_mut();
+        // NB: A maximum of 0 leaves every capture to requestFrame().
+        capture.followed_content = (maximum_frame_rate > 0.0).then_some(frame.content);
+        capture.frame_interval = Duration::from_seconds_f64(maximum_frame_rate.max(0.0).recip());
+        capture.add_frame(frame, now);
+    }
+
+    pub(crate) fn placeholder_was_committed(
+        &mut self,
+        client: WebContentClientId,
+        canvas_id: CanvasId,
+        now: MonotonicTime,
+    ) {
+        let content = CapturedContent::Canvas(canvas_id);
+        let frame = CanvasFrame {
+            content,
+            drawing_count: None,
+            is_requested: false,
+        };
+        for capture in self.clients.get(&client).into_iter().flat_map(HashMap::values) {
+            let mut capture = capture.borrow_mut();
+            if capture.followed_content == Some(content) {
+                capture.add_frame(frame, now);
+            }
+        }
+    }
+
+    /// A frame that its canvas no longer shows is not taken. It keeps its place for the next one of the canvas.
+    pub(crate) fn take_due_frames(
+        &mut self,
+        now: MonotonicTime,
+        drawing_count_of: impl Fn(WebContentClientId, CapturedContent) -> Option<u64>,
+    ) -> Vec<DueFrame> {
+        let mut due_frames = Vec::new();
+        for (&client, captures) in &self.clients {
+            for (&capture_id, capture) in captures {
+                let mut capture = capture.borrow_mut();
+                let has_reader = capture.reader.is_some();
+                let due_frame = capture.waiting_frame.take_if(|WaitingFrame { frame, due_at }| {
+                    (frame.is_requested || (has_reader && *due_at <= now))
+                        && frame.drawing_count == drawing_count_of(client, frame.content)
+                });
+                due_frames.extend(due_frame.map(|waiting| DueFrame {
+                    client,
+                    capture_id,
+                    content: waiting.frame.content,
+                }));
+            }
+        }
+        due_frames
+    }
+
+    pub(crate) fn next_frame_is_due_after(&self, now: MonotonicTime) -> Option<MonotonicTime> {
+        let captures = self.clients.values().flat_map(HashMap::values);
+        captures
+            .filter_map(|capture| {
+                let capture = capture.borrow();
+                capture
+                    .reader
+                    .as_ref()
+                    .and(capture.waiting_frame.as_ref())
+                    .map(|waiting| waiting.due_at)
+            })
+            .filter(|&due_at| due_at > now)
+            .min()
     }
 
     pub(crate) fn capture(
@@ -112,9 +199,8 @@ impl CanvasCaptures {
         if buffers.latest.is_some_and(|(latest, _)| index == latest) {
             buffers.latest = None;
         }
-        // Only read while handling capture_canvas. The renderer checked origin-clean for the drawing before this
-        // message, and the Compositor for a placeholder's frame. Later drawing may taint the canvas or need another
-        // requestFrame().
+        // The renderer checked origin-clean for the frame of a 2D or WebGL canvas, which has not been drawn to since, and
+        // the Compositor does for that of a placeholder.
         if read_back(&buffers.pixels[index].mapping) != Some(size) {
             return;
         }
@@ -178,14 +264,51 @@ struct Reader {
     sent_latest: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CapturedContent {
+    Canvas(CanvasId),
+    ImageFrame(ImageFrameResourceId),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CanvasFrame {
+    pub(crate) content: CapturedContent,
+    /// The canvas shows the frame until its count is another. What is drawn after that may be incomplete, or taint the
+    /// canvas, which the Compositor does not hear of.
+    pub(crate) drawing_count: Option<u64>,
+    pub(crate) is_requested: bool,
+}
+
+pub(crate) struct DueFrame {
+    pub(crate) client: WebContentClientId,
+    pub(crate) capture_id: u64,
+    pub(crate) content: CapturedContent,
+}
+
+struct WaitingFrame {
+    frame: CanvasFrame,
+    due_at: MonotonicTime,
+}
+
 #[derive(Default)]
 struct Capture {
     buffers: Option<Buffers>,
     reader: Option<Reader>,
     last_frame_id: u64,
+    followed_content: Option<CapturedContent>,
+    frame_interval: Duration,
+    pacer: FramePacer,
+    waiting_frame: Option<WaitingFrame>,
 }
 
 impl Capture {
+    fn add_frame(&mut self, frame: CanvasFrame, now: MonotonicTime) {
+        let due_at = self.pacer.send_time_of_frame_arriving_at(now, self.frame_interval);
+        // A frame that takes the place of one that waits is captured no later than that one would have been.
+        let due_at = (self.waiting_frame.as_ref()).map_or(due_at, |replaced_frame| replaced_frame.due_at.min(due_at));
+        self.waiting_frame = Some(WaitingFrame { frame, due_at });
+    }
+
     fn start_reader(&mut self) {
         let (Some(reader), Some(buffers)) = (&mut self.reader, &self.buffers) else {
             return;

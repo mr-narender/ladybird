@@ -122,6 +122,17 @@ impl InlineCall<'_> {
     }
 }
 
+/// The builtin a call site that saw several callees saw first, as
+/// `try_inline_callee_cases()` calls it, and whether the code knows the
+/// callee as that builtin.
+#[derive(Clone, Copy)]
+struct FeedbackBuiltin {
+    target: CellId,
+    bits: u64,
+    intrinsic: Intrinsic,
+    known: bool,
+}
+
 /// The callbacks a call site passed to the builtin it called, which it calls
 /// back: the function at index `index` of the snapshot, the first callback,
 /// or with `closures`, any closure of it.
@@ -639,6 +650,41 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         self.graph.materialized_frame_bytes = self.graph.materialized_frame_bytes.max(frame_bytes);
     }
 
+    /// Embeds the native function that a generic call of the `Call`
+    /// instruction calls directly, and reserves the frame it calls it in
+    /// (see `CallFeedbackSnapshot::native_call_of_generic_call()`).
+    pub(super) fn prepare_native_call_of_generic_call(&mut self, instruction: &Instruction) {
+        let Instruction::Call {
+            call_feedback,
+            argument_count,
+            ..
+        } = instruction
+        else {
+            return;
+        };
+        let Some((native, call_function)) = self
+            .call_feedback(*call_feedback)
+            .and_then(|feedback| feedback.native_call_of_generic_call())
+        else {
+            return;
+        };
+        // NB: Through `call`, the native function gets the arguments but the first.
+        let count = if call_function.is_some() {
+            argument_count.saturating_sub(1)
+        } else {
+            *argument_count
+        };
+        let slots_offset = u64::from(self.runtime.offsets.execution_context_slots);
+        self.reserve_call_frame(slots_offset + 8 * u64::from(count));
+        self.embed(native.function);
+        self.embed(native.realm);
+        // NB: A call of a function of another realm makes this code's realm current again when it returns.
+        self.embed(self.runtime.realm);
+        if let Some(call_function) = call_function {
+            self.embed(call_function);
+        }
+    }
+
     /// Whether a call can take the values of its operands `inputs` as inputs
     /// at all: not if one is the arguments object the code never created,
     /// which only exists once read from the frame.
@@ -736,8 +782,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 .build_generic_node_with_inputs(instruction, info, op, &inputs, None)
                 .map(Some);
         }
-        if arguments.len() == 2
-            && let Some((function, Intrinsic::FunctionPrototypeApply)) = feedback.monomorphic_intrinsic()
+        if let Some((function, Intrinsic::FunctionPrototypeApply | Intrinsic::ReflectApply)) =
+            feedback.monomorphic_intrinsic()
         {
             // NB: The generic call checks for this function before copying packed elements.
             self.embed(function);
@@ -1067,6 +1113,68 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         Ok(Flow::Continue)
     }
 
+    /// The slow path of a `Call` in an inlined callee, built in the current
+    /// block as a `CallNative` node that runs without the frames of the
+    /// inlined calls it is in, like `try_direct_call()` builds the call:
+    /// where the site saw a single native callee that a generic call calls
+    /// directly (see `prepare_native_call_of_generic_call()`), checked like
+    /// it checks it, and the call can run without those frames (see
+    /// `inlined_frame_bytes_of_call()`). Returns `None`, having built
+    /// nothing, otherwise. A `CallSlowPath` node would publish the frames.
+    pub(super) fn try_native_call_in_slow_path(&mut self) -> Result<Option<NodeId>, CompileFailure> {
+        let Instruction::Call {
+            call_feedback,
+            dst,
+            callee,
+            this_value,
+            arguments,
+            ..
+        } = self.function.instructions[self.function.instruction_index].instruction
+        else {
+            return Ok(None);
+        };
+        let Some(feedback) = self.call_feedback(call_feedback) else {
+            return Ok(None);
+        };
+        let Some((native, call_function)) = feedback.native_call_of_generic_call() else {
+            return Ok(None);
+        };
+        let mut inputs = ZoneVec::with_capacity_in(arguments.len() + 2, self.work);
+        inputs.extend([callee, this_value]);
+        inputs.extend(arguments.iter().copied());
+        let Some(inlined_frame_bytes) = self.inlined_frame_bytes_of_call(&inputs) else {
+            return Ok(None);
+        };
+        if !self.may_speculate(ExitKind::BadCallTarget) {
+            return Ok(None);
+        }
+        match call_function {
+            Some(call_function) => {
+                self.check_callee(callee, call_function)?;
+                self.check_callee(this_value, native.function)?;
+            }
+            None => self.check_callee(callee, native.function)?,
+        }
+        let mut input_nodes = ZoneVec::with_capacity_in(inputs.len(), self.work);
+        for operand in &inputs {
+            let node = self.read(*operand)?;
+            input_nodes.push(node);
+        }
+        let op = Op::CallNative {
+            executable: self.function.index,
+            pc: self.function.pc,
+            inlined_frame_bytes,
+            stores_operands: false,
+            through_call: call_function.is_some(),
+        };
+        let node = self.emit(op, &input_nodes, Some(Repr::Tagged));
+        // NB: Resuming after the call, the frame's destination holds the
+        //     result already.
+        let frame_state = self.resume_after_frame_state(dst.raw());
+        self.graph.nodes[node.index()].frame_state = Some(frame_state);
+        Ok(Some(node))
+    }
+
     /// The arguments for `f.apply(receiver, args)` when they come from an inlined
     /// caller or a packed array literal immediately before the call.
     fn known_apply_arguments(&self, operand: Operand) -> Option<(ZoneVec<'a, InlineValue>, u32)> {
@@ -1191,16 +1299,19 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 self.checked_call_target(call, *this_value, forwarded_closures)?
             }
             Forwarding::Apply => {
-                let [this, forwarded_arguments] = *arguments else {
-                    return Ok(None);
+                // NB: `Reflect.apply(f, this, list)` calls what `f.apply(this, list)` calls where the list is an
+                //     object, which a known list is.
+                let (function, this, forwarded_arguments) = match arguments[..] {
+                    [this, list] if self.constant_intrinsic(*callee) == Some(Intrinsic::FunctionPrototypeApply) => {
+                        (*this_value, this, list)
+                    }
+                    [function, this, list] => (function, this, list),
+                    _ => return Ok(None),
                 };
-                if self.constant_intrinsic(*callee) != Some(Intrinsic::FunctionPrototypeApply) {
-                    return Ok(None);
-                }
-                let this = InlineValue::Operand(*this);
-                let call = if let Some((arguments, count)) = self.known_apply_arguments(*forwarded_arguments) {
+                let this = InlineValue::Operand(this);
+                let call = if let Some((arguments, count)) = self.known_apply_arguments(forwarded_arguments) {
                     InlinedCallSite::forwarded(index, this, arguments, count, *dst)
-                } else if self.holds_virtual_arguments(*forwarded_arguments)
+                } else if self.holds_virtual_arguments(forwarded_arguments)
                     && self.may_speculate(ExitKind::UnexpectedValue)
                 {
                     InlinedCallSite {
@@ -1210,7 +1321,10 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 } else {
                     return Ok(None);
                 };
-                self.checked_call_target(call, *this_value, forwarded_closures)?
+                if arguments.len() == 3 && !self.callee_is_intrinsic(*callee, &feedback, Intrinsic::ReflectApply)? {
+                    return Ok(None);
+                }
+                self.checked_call_target(call, function, forwarded_closures)?
             }
             Forwarding::Bound => {
                 let Some(bound_function) = feedback.target else {
@@ -1258,6 +1372,27 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             }
         };
         self.inline_call(call)
+    }
+
+    /// Whether the callee of a `Call` is the builtin `intrinsic`: the constant
+    /// the code holds, or the single callee the site's feedback saw, which the
+    /// code then checks the callee is.
+    fn callee_is_intrinsic(
+        &mut self,
+        callee: Operand,
+        feedback: &CallFeedbackSnapshot,
+        intrinsic: Intrinsic,
+    ) -> Result<bool, CompileFailure> {
+        if self.constant_intrinsic(callee) == Some(intrinsic) {
+            return Ok(true);
+        }
+        match feedback.monomorphic_intrinsic() {
+            Some((target, seen)) if seen == intrinsic && self.may_speculate(ExitKind::BadCallTarget) => {
+                self.check_callee(callee, target)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// Check the callee against the observed target, or for multiple closures
@@ -1333,6 +1468,32 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         ))
     }
 
+    /// The builtin the function `bits` is, if the code knows it as one of its
+    /// realm whose calls `build_known_builtin_call()` builds.
+    fn known_builtin(&self, bits: u64) -> Option<Intrinsic> {
+        self.intrinsics
+            .get(&bits)
+            .copied()
+            .filter(|intrinsic| intrinsic.returns_this_value() || intrinsic.helper_call().is_some())
+    }
+
+    /// The builtin a call site that saw several callees saw first, with the
+    /// bits of its function, if it is a builtin of the realm of the code
+    /// whose calls `build_known_builtin_call()` builds.
+    fn feedback_builtin(&self, call_feedback: u16) -> Option<(CellId, u64, Intrinsic)> {
+        let feedback = self.call_feedback(call_feedback)?;
+        if feedback.flags & call_feedback_flags::POLYMORPHIC == 0 {
+            return None;
+        }
+        let target = feedback.target?;
+        // NB: The snapshot knows no builtin of another realm as an intrinsic.
+        let intrinsic = feedback.target_intrinsic?;
+        if !(intrinsic.returns_this_value() || intrinsic.helper_call().is_some()) {
+            return None;
+        }
+        Some((target, self.boxed_object(target), intrinsic))
+    }
+
     /// The functions the callee of a call may be, with the snapshot
     /// executables of those whose calls may be inlined, if the callee is a
     /// phi of a few function constants in the current block, like the
@@ -1349,12 +1510,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 cases.push((bits, self.inlinable_functions.get(&bits).copied()));
             }
         }
-        if cases.len() < 2
-            || cases.len() > MAX_CALLEE_CASES
-            || cases
-                .iter()
-                .all(|(bits, index)| index.is_none() && !self.direct_call_functions.contains_key(bits))
-        {
+        if cases.len() < 2 || cases.len() > MAX_CALLEE_CASES {
             return None;
         }
         Some(cases)
@@ -1442,10 +1598,15 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     /// `callee_cases()`): an inlined call of each, or the call's slow path
     /// for those that cannot be inlined, on the edges that bring it where
     /// it can (see `callee_case_edges()`), and branching on the callee
-    /// otherwise. Returns `None`, having built nothing, if the callee is no
-    /// such phi.
+    /// otherwise. A call site that saw several callees, the first of them a
+    /// builtin (see `feedback_builtin()`), branches on whether the callee
+    /// is that builtin, and takes the call's slow path for any other callee.
+    /// A callee the code knows as a constant needs no branch: it builds the
+    /// builtin if it is that builtin, and nothing otherwise. Returns `None`,
+    /// having built nothing, if it builds no such call.
     fn try_inline_callee_cases(&mut self, instruction: &Instruction) -> Result<Option<Flow>, CompileFailure> {
         let Instruction::Call {
+            call_feedback,
             dst,
             callee,
             this_value,
@@ -1456,17 +1617,50 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         else {
             return Ok(None);
         };
-        let Some(cases) = self.callee_cases(*callee) else {
-            return Ok(None);
+        // NB: The cases of a phi are all the callee can be. The builtin of
+        //     the feedback is only the one callee the site saw first.
+        let (cases, feedback_builtin) = match self.callee_cases(*callee) {
+            Some(cases) => {
+                // NB: Without a case to inline, call directly or call through
+                //     a runtime helper, one generic call does better than a
+                //     slow path call for each case.
+                if !cases.iter().any(|(bits, index)| {
+                    index.is_some_and(|index| self.may_inline_callee_case(index))
+                        || self.direct_call_functions.contains_key(bits)
+                        || self.known_builtin(*bits).is_some()
+                }) {
+                    return Ok(None);
+                }
+                (cases, None)
+            }
+            None => {
+                let Some((target, bits, intrinsic)) = self.feedback_builtin(*call_feedback) else {
+                    return Ok(None);
+                };
+                let Some(callee_state) = self.peek(*callee) else {
+                    return Ok(None);
+                };
+                // NB: A callee the code knows is what the call calls: the
+                //     builtin, without a branch, or another function, which
+                //     the paths for known callees call.
+                let known = self.graph.constant_value(callee_state.node);
+                if known.is_some_and(|known| known != bits) {
+                    return Ok(None);
+                }
+                let mut cases = ZoneVec::new_in(self.work);
+                cases.push((bits, None));
+                (
+                    cases,
+                    Some(FeedbackBuiltin {
+                        target,
+                        bits,
+                        intrinsic,
+                        known: known.is_some(),
+                    }),
+                )
+            }
         };
-        // NB: Without a case to inline or call directly, one generic call does
-        //     better than a slow path call for each case.
-        if !cases.iter().any(|(bits, index)| {
-            index.is_some_and(|index| self.may_inline_callee_case(index))
-                || self.direct_call_functions.contains_key(bits)
-        }) {
-            return Ok(None);
-        }
+        let exhaustive = feedback_builtin.is_none();
         let Handling::Generic(info) = handling(OpCode::Call) else {
             unreachable!("calls are generic instructions");
         };
@@ -1487,16 +1681,30 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         {
             return Ok(None);
         }
-        let SlotState {
+        let Some(SlotState {
             node: callee_phi,
             in_sync: callee_in_sync,
-        } = self.peek(*callee).expect("the callee is a phi");
-        let callee_slot = self
-            .function
-            .layout
-            .tracked_index(*callee)
-            .expect("the callee is in a slot");
-        let edges = self.callee_case_edges(callee_phi, &cases);
+        }) = self.peek(*callee)
+        else {
+            return Ok(None);
+        };
+        let Some(callee_slot) = self.function.layout.tracked_index(*callee) else {
+            return Ok(None);
+        };
+        // NB: The builder knows the builtin of the feedback from here on, as
+        //     the case calls it.
+        if let Some(builtin) = feedback_builtin {
+            self.embed(builtin.target);
+            self.intrinsics.insert(builtin.bits, builtin.intrinsic);
+            if builtin.known {
+                return self.build_known_builtin_call(instruction, builtin.intrinsic);
+            }
+        }
+        let edges = if exhaustive {
+            self.callee_case_edges(callee_phi, &cases)
+        } else {
+            None
+        };
         let callee_value = match edges {
             Some(_) => None,
             None => Some(self.read(*callee)?),
@@ -1520,8 +1728,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     self.function.eager_frame_state = None;
                 }
                 // NB: The callee is one of the cases, so the last one needs
-                //     no branch.
-                (None, Some(callee_value)) if case + 1 < cases.len() => {
+                //     no branch, unless there are other callees.
+                (None, Some(callee_value)) if case + 1 < cases.len() || !exhaustive => {
                     let expected = self.constant(*bits);
                     let (if_true, if_false) =
                         self.branch_both_ways(BranchCondition::TaggedEquals { equal: true }, &[callee_value, expected]);
@@ -1539,6 +1747,11 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     *dst,
                 ))?,
                 _ => None,
+            };
+            let inlined = match (inlined, self.known_builtin(*bits)) {
+                (Some(flow), _) => Some(flow),
+                (None, Some(intrinsic)) => self.build_known_builtin_call(instruction, intrinsic)?,
+                (None, None) => None,
             };
             let inlined = match inlined {
                 Some(flow) => Some(flow),
@@ -1565,6 +1778,18 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             if let Some(next_case) = next_case {
                 self.block = next_case;
             }
+        }
+        if !exhaustive {
+            // NB: Any other callee takes the call's slow path.
+            if let Flow::Continue = self
+                .try_build_slow_path_call(instruction, info)?
+                .expect("calls have a slow path on values")
+            {
+                let node = self.frame.slots[dst_slot].node;
+                results.push((self.block, node, 0));
+                case_shapes.push(self.frame.fresh_shapes.take());
+            }
+            self.frame.clone_from(&frame);
         }
         self.function.eager_frame_state = None;
         if results.is_empty() {

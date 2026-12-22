@@ -358,6 +358,9 @@ pub trait PortableMacroAssembler: Sized {
     fn trunc_double(&mut self, dst: Fpr, src: Fpr);
     /// `src` rounded to the nearest float, ties to even, as a double.
     fn round_double_to_float(&mut self, dst: Fpr, src: Fpr);
+    /// `src` rounded to the nearest half (IEEE 754 binary16), ties to even,
+    /// as a double: infinity above the largest finite half.
+    fn round_double_to_half(&mut self, dst: Fpr, src: Fpr);
     fn neg_double(&mut self, dst: Fpr, src: Fpr);
     fn abs_double(&mut self, dst: Fpr, src: Fpr);
     fn convert_int32_to_double(&mut self, dst: Fpr, src: Gpr);
@@ -380,9 +383,7 @@ pub trait PortableMacroAssembler: Sized {
     fn emit_prologue(&mut self, frame: &MachineFrame);
     /// Tears down `frame` and restores saved registers. Does not return.
     fn emit_epilogue(&mut self, frame: &MachineFrame);
-    /// Moves the stack pointer down by `bytes`, for code that writes to the new stack from its lowest address up. On
-    /// Windows, which commits a thread's stack as code touches its guard pages, this touches the pages on the way.
-    fn allocate_stack(&mut self, bytes: i64) {
-        self.sub64_imm(Self::STACK_POINTER, Self::STACK_POINTER, bytes);
-    }
+    /// Moves the stack pointer down by `bytes`, for code that writes to the new stack from its lowest address up. It
+    /// touches the pages on the way (see `crate::asm::stack_probes`).
+    fn allocate_stack(&mut self, bytes: i64);
 }
