@@ -21,8 +21,6 @@
 #include <LibCore/StatsLog.h>
 #include <LibGC/RootVector.h>
 #include <LibGC/WeakHashSet.h>
-#include <LibWeb/Bindings/CSS.h>
-#include <LibWeb/Bindings/Navigation.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/Compositor/NavigablePresenter.h>
 #include <LibWeb/DOM/DocumentLoadEventDelayer.h>
@@ -47,6 +45,8 @@
 #include <LibWeb/Painting/ScrollSnap.h>
 #include <LibWeb/Painting/Scrolling.h>
 #include <LibWeb/XHR/FormDataEntry.h>
+#include <LibWebCommon/Bindings/CSS.h>
+#include <LibWebCommon/Bindings/Navigation.h>
 #include <LibWebCommon/HTML/ActivateTab.h>
 #include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
@@ -104,7 +104,7 @@ class WEB_API LocalNavigable : public Navigable {
 public:
     virtual ~LocalNavigable() override;
 
-    void initialize_navigable(NonnullRefPtr<DocumentState> document_state, GC::Ptr<Navigable> parent, GC::Ref<DOM::Document> document, VisibilityState system_visibility_state, bool is_stand_in = false);
+    void initialize_navigable(NonnullRefPtr<DocumentState> document_state, CrossProcessId directive_state_id, GC::Ptr<Navigable> parent, GC::Ref<DOM::Document> document, VisibilityState system_visibility_state, bool is_stand_in = false);
     void inherit_page_state_from(LocalNavigable const& parent);
     void set_id_for_session_history_reconstruction(CrossProcessId id) { set_id(id); }
 
@@ -593,8 +593,8 @@ private:
 extern "C" {
 
 // Defined in Bindings/Rust/src/html/navigable_scrolling/exports.rs.
-GC::ForeignCell* web_navigable_scrolling_create(LocalNavigable&, DOM::Document* active_document, GC::ForeignCell* visual_viewport, ScrollingWork const** work);
-void web_navigable_scrolling_set_active_document(GC::ForeignCell&, DOM::Document*, GC::ForeignCell* visual_viewport);
+GC::ForeignCell* web_navigable_scrolling_create(LocalNavigable&, DOM::Document* active_document, ScrollingWork const** work);
+void web_navigable_scrolling_set_active_document(GC::ForeignCell&, DOM::Document*);
 bool web_navigable_scrolling_store_scroll_offset(GC::ForeignCell&, Web::AsyncScrollNodeStableID, CSSPixelPoint, Painting::CompositorScrollRequest);
 void web_navigable_scrolling_did_store_viewport_scroll_offset(GC::ForeignCell&, Web::AsyncScrollNodeStableID, Painting::CompositorScrollRequest, bool moved);
 bool web_navigable_scrolling_re_snap(GC::ForeignCell&, DOM::Document&, u32 slot, DOM::Node const* focused_node, DOM::Element const* targeted_element);

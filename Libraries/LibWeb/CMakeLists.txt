@@ -34,30 +34,15 @@ set(SOURCES
     CSS/ComputedStyleWorkingSet.cpp
     CSS/ComputedValues.cpp
     CSS/RustDeclarationBlock.cpp
-    CSS/RustDescriptorBlock.cpp
     CSS/CountersSet.cpp
     CSS/CustomPropertyRegistration.cpp
     CSS/CSS.cpp
-    CSS/CSSFontFaceRule.cpp
-    CSS/CSSFontFeatureValuesRule.cpp
-    CSS/CSSGroupingRule.cpp
-    CSS/CSSImportRule.cpp
-    CSS/CSSNestedDeclarations.cpp
-    CSS/CSSRule.cpp
-    CSS/CSSRuleList.cpp
-    CSS/CSSStyleDeclaration.cpp
     CSS/CSSStyleProperties.cpp
-    CSS/CSSStyleRule.cpp
-    CSS/CSSStyleSheet.cpp
     CSS/CustomPropertyData.cpp
     CSS/Display.cpp
     CSS/EasingFunction.cpp
     CSS/Fetch.cpp
-    CSS/FontComputer.cpp
-    CSS/FontFace.cpp
     CSS/FontLoading.cpp
-    CSS/FontFaceSet.cpp
-    CSS/HighlightRegistry.cpp
     CSS/Invalidation/AttributeInvalidator.cpp
     CSS/Invalidation/EmbeddedContentInvalidator.cpp
     CSS/Invalidation/ElementStateInvalidator.cpp
@@ -67,41 +52,33 @@ set(SOURCES
     CSS/Invalidation/PseudoClassInvalidator.cpp
     CSS/Length.cpp
     CSS/MediaList.cpp
-    CSS/MediaQueryList.cpp
-    CSS/NumericType.cpp
     CSS/Parser/ErrorReporter.cpp
     CSS/Parser/Helpers.cpp
     CSS/Parser/Parser.cpp
     CSS/Parser/RustValueParsing.cpp
     CSS/Parser/RustSyntaxParsing.cpp
-    CSS/Parser/SelectorParsing.cpp
     CSS/Screen.cpp
     CSS/Selector.cpp
     CSS/Serialize.cpp
     CSS/Sizing.cpp
-    CSS/DevToolsAppliedStyleRules.cpp
     CSS/StyleComputer.cpp
     CSS/StyleEngineBridge.cpp
     CSS/StyleEngineInput.cpp
     CSS/StyleInvalidation.cpp
     CSS/StyleProperty.cpp
-    CSS/StylePropertyMapReadOnly.cpp
     CSS/Zoom.cpp
     CSS/StyleScope.cpp
     CSS/StyleSheetIdentifier.cpp
     CSS/StyleSheetImport.cpp
     CSS/StyleSheetState.cpp
-    CSS/StyleValues/CalculatedStyleValue.cpp
     CSS/StyleValues/ColorStyleValue.cpp
     CSS/StyleValues/CursorStyleValue.cpp
     CSS/StyleValues/LengthStyleValue.cpp
     CSS/StyleValues/StyleValue.cpp
-    CSS/StyleValues/StyleValueList.cpp
     CSS/Supports.cpp
     CSS/SyntaxHighlighter/SyntaxHighlighter.cpp
     CSS/URL.cpp
     CSS/UpdateStyle.cpp
-    CSS/VisualViewport.cpp
     DOM/AbortController.cpp
     DOM/AbortSignal.cpp
     DOM/AbstractElement.cpp
@@ -112,20 +89,16 @@ set(SOURCES
     DOM/AnchorNameMap.cpp
     DOM/Attr.cpp
     DOM/ElementData.cpp
-    DOM/CDATASection.cpp
     DOM/CharacterData.cpp
     DOM/ClassNames.cpp
-    DOM/Comment.cpp
     DOM/CommitMessages.cpp
     DOM/CustomEvent.cpp
     DOM/Document.cpp
-    DOM/DocumentHighlightStyles.cpp
     DOM/DocumentBindingsExports.cpp
     DOM/DocumentFragment.cpp
     DOM/DocumentLoadEventDelayer.cpp
     DOM/DocumentLoading.cpp
     DOM/DocumentObserver.cpp
-    DOM/DocumentType.cpp
     DOM/DOMEventListener.cpp
     DOM/DOMImplementation.cpp
     DOM/DOMTokenList.cpp
@@ -147,12 +120,10 @@ set(SOURCES
     DOM/NodeObjects.cpp
     DOM/ParentNode.cpp
     DOM/Position.cpp
-    DOM/ProcessingInstruction.cpp
     DOM/PseudoElement.cpp
     DOM/QualifiedName.cpp
     DOM/Range.cpp
     DOM/RootedNodeList.cpp
-    DOM/SelectorQuery.cpp
     DOM/ShadowRoot.cpp
     DOM/Slottable.cpp
     DOM/StaticRange.cpp
@@ -164,8 +135,6 @@ set(SOURCES
     Dump.cpp
     Editing/EditingHistory.cpp
     Editing/LegacyFontStyle.cpp
-    Editing/Internal/Algorithms.cpp
-    Editing/ReplacementStyleCleanup.cpp
     Editing/TextReplacement.cpp
     EventTiming/EventTiming.cpp
     Fetch/Fetching/AgentFetching.cpp
@@ -285,7 +254,6 @@ set(SOURCES
     HTML/PolicyContainerFromFetchResponse.cpp
     HTML/PreparedNavigationDescriptor.cpp
     HTML/PopStateEvent.cpp
-    HTML/PotentialCORSRequest.cpp
     HTML/RemoteNavigable.cpp
     HTML/RemoteWindow.cpp
     HTML/SanitizerConfiguration.cpp
@@ -342,9 +310,7 @@ set(SOURCES
     IndexedDB/Inspection.cpp
     IndexedDB/RustIntegration.cpp
     Infra/JSON.cpp
-    Internals/InternalGamepad.cpp
     Internals/Internals.cpp
-    Internals/InternalsBase.cpp
     Internals/WebUI.cpp
     IntersectionObserver/IntersectionObserver.cpp
     Layout/LayoutRustBridge.cpp
@@ -427,11 +393,8 @@ set(SOURCES
     SVG/SVGDecodedImageData.cpp
     SVG/SVGElement.cpp
     SVG/SVGGeometryElement.cpp
-    SVG/SVGGraphicsElement.cpp
     SVG/SVGLength.cpp
     SVG/SVGResourceDocument.cpp
-    SVG/SVGTextContentElement.cpp
-    SVG/SVGTextPositioningElement.cpp
     TrustedTypes/InjectionSink.cpp
     TrustedTypes/RequireTrustedTypesForDirective.cpp
     TrustedTypes/TrustedHTML.cpp
@@ -479,6 +442,10 @@ set(SOURCES
     WebIDL/CallbackType.cpp
     WebIDL/DOMException.cpp
     WebIDL/Promise.cpp
+    WebRTC/FrameSourceLog.cpp
+    WebRTC/IncomingAudioReceiver.cpp
+    WebRTC/IncomingAudioThread.cpp
+    WebRTC/OutgoingAudioSender.cpp
     WebRTC/RTCDataChannel.cpp
     WebRTC/RTCEncodedAudioFrame.cpp
     WebRTC/RTCEncodedVideoFrame.cpp
@@ -490,6 +457,8 @@ set(SOURCES
     WebRTC/RTCRtpTransceiver.cpp
     WebRTC/RTCSessionDescription.cpp
     WebRTC/RTCTransformEvent.cpp
+    WebRTC/ReceivedMediaTiming.cpp
+    WebRTC/TransformedAudioSink.cpp
     WebRTC/WebRTCAgent.cpp
     WebSockets/WebSocket.cpp
     XHR/FormData.cpp
@@ -573,8 +542,7 @@ add_custom_command(
 add_custom_target(generate_preparsed_ua_stylesheets DEPENDS "${PREPARSED_UA_STYLESHEETS_RS}")
 add_dependencies(ladybird_codegen_accumulator generate_preparsed_ua_stylesheets)
 
-# The library's Rust code: the bindings crate, which depends on the LibJS runtime and on libweb_rust, so that one archive
-# holds all three and the runtime is in the process once. The runtime's features are LibJS's.
+# The bindings archive includes the LibJS runtime once, with LibJS's features.
 import_rust_crate(
     MANIFEST_PATH Bindings/Rust/Cargo.toml
     CRATE_NAME libweb_bindings_rust
@@ -604,7 +572,6 @@ generate_rust_ffi_headers(
         RustFFI.h
         WebAudio/RustFFI.h
         SVG/ParserRustFFI.h
-        SelectorRustFFI.h
         StyleValueRustFFI.h
         ValueParserRustFFI.h
         ComputedValuesRustFFI.h
@@ -614,8 +581,12 @@ generate_rust_ffi_headers(
         Compositor/RenderClockRustFFI.h
         Animations/RustFFI.h
         DOM/RustFFI.h
+        DOM/CDATASection.h
+        DOM/Comment.h
+        DOM/DocumentType.h
         DOM/NodeClassHeadersGenerated.h
         DOM/NodeClassesGenerated.h
+        DOM/ProcessingInstruction.h
         HTML/HTMLAnchorElement.h
         HTML/HTMLAreaElement.h
         HTML/HTMLAudioElement.h
@@ -686,6 +657,8 @@ generate_rust_ffi_headers(
         SVG/SVGAnimateElement.h
         SVG/SVGAnimateMotionElement.h
         SVG/SVGAnimateTransformElement.h
+        SVG/SVGAnimationElement.h
+        SVG/SVGComponentTransferFunctionElement.h
         SVG/SVGDefsElement.h
         SVG/SVGCircleElement.h
         SVG/SVGClipPathElement.h
@@ -718,6 +691,9 @@ generate_rust_ffi_headers(
         SVG/SVGFilterElement.h
         SVG/SVGForeignObjectElement.h
         SVG/SVGGElement.h
+        SVG/SVGGeometryElement.h
+        SVG/SVGGradientElement.h
+        SVG/SVGGraphicsElement.h
         SVG/SVGImageElement.h
         SVG/SVGLinearGradientElement.h
         SVG/SVGLineElement.h
@@ -738,6 +714,8 @@ generate_rust_ffi_headers(
         SVG/SVGStyleElement.h
         SVG/SVGSwitchElement.h
         SVG/SVGSymbolElement.h
+        SVG/SVGTextContentElement.h
+        SVG/SVGTextPositioningElement.h
         SVG/SVGTSpanElement.h
         SVG/SVGTextElement.h
         SVG/SVGTextPathElement.h
@@ -751,6 +729,7 @@ target_link_libraries(libweb_bindings_rust INTERFACE LibGfx LibGC LibUnicode)
 target_link_libraries(libweb_bindings_rust INTERFACE $<LINK_ONLY:harfbuzz>)
 test_rust_crate(MANIFEST_PATH Bindings/Rust/Cargo.toml CRATE_NAME libweb_bindings_rust)
 test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libweb_rust)
+test_rust_crate(MANIFEST_PATH WebAudio/Rust/Cargo.toml CRATE_NAME libweb_webaudio)
 
 target_link_libraries(LibWeb PRIVATE libweb_bindings_rust)
 get_target_property(_libweb_rust_lib libweb_bindings_rust IMPORTED_LOCATION)

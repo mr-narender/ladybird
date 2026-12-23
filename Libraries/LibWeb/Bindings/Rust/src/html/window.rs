@@ -18,6 +18,8 @@ use libjs_rust::api::{
 };
 use liburl_rust::FfiOrigin;
 use liburl_rust::origin::Origin;
+use libweb_rust::NativeMediaList;
+use libweb_rust::computed_style_read::computed_style_declarations;
 use libweb_rust::dom::bindings::HookException;
 
 use crate::bindings::callback::CallbackFunction;
@@ -30,7 +32,9 @@ use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::cell_from_abi;
-use crate::bindings::interface::{Interface, Ref, implementation_of, with_temporary_execution_context_and_callbacks};
+use crate::bindings::interface::{
+    Interface, Ref, implementation_of, with_temporary_execution_context_and_callbacks, wrap,
+};
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::realm_data::{realm_data, wrapper_world_of};
 use crate::bindings::world::with_call_context;
@@ -41,6 +45,7 @@ use crate::css::css::ScrollToOptions;
 use crate::css::css_style_properties::CSSStyleProperties;
 use crate::css::media_query_list::MediaQueryList;
 use crate::css::screen::Screen;
+use crate::css::visual_viewport::VisualViewport;
 use crate::html::bar_prop::BarProp;
 use crate::html::custom_element_registry::CustomElementRegistry;
 use crate::html::external::External;
@@ -78,7 +83,6 @@ unsafe extern "C" {
         settings: *mut c_void,
         record: *mut c_void,
         target_origin: *const FfiOrigin,
-        source_origin: *const FfiOrigin,
         source: *mut c_void,
     );
 }
@@ -175,9 +179,6 @@ pub(crate) fn window_post_message_steps(
     let serialize_with_transfer_result = structured_serialize_with_transfer(cx, message, transfer)?;
 
     // NB: The task queued by step 8 reads incumbentSettings in its steps 2 and 3. Snapshot those values here.
-    // 8.2. Let origin be incumbentSettings's origin.
-    let origin = origin_of(&incumbent_settings, web_window_post_message_settings_origin);
-
     // 8.3. Let source be the WindowProxy object corresponding to incumbentSettings's global object (a Window object).
     // SAFETY: The settings object is live, and C++ returns its live WindowProxy.
     let source = unsafe { CppCell::from_raw(web_window_post_message_source(incumbent_settings.as_ptr())) };
@@ -188,27 +189,29 @@ pub(crate) fn window_post_message_steps(
         //     process, which forwards it there. That process represents the source's navigable, which names the source.
         //     A source whose [[Window]] has no navigable is null there.
         let serialize_with_transfer_result = TransferRecord::into_cpp(serialize_with_transfer_result, cx.vm());
-        FfiOrigin::with_origin(&origin, |origin| {
-            let send = |target_origin| {
-                // SAFETY: Every cell and origin is live, and the call takes over the record's contents.
-                unsafe {
-                    web_window_post_message_send_remote(
-                        target_window.as_ptr(),
-                        incumbent_settings.as_ptr(),
-                        serialize_with_transfer_result.record().as_raw(),
-                        target_origin,
-                        origin,
-                        source.as_ptr(),
-                    );
-                }
-            };
-            match &target_origin {
-                Some(target_origin) => FfiOrigin::with_origin(target_origin, |target_origin| send(target_origin)),
-                None => send(core::ptr::null()),
+        let send = |target_origin| {
+            // SAFETY: Every cell and origin is live, and the call takes over the record's contents.
+            unsafe {
+                web_window_post_message_send_remote(
+                    target_window.as_ptr(),
+                    incumbent_settings.as_ptr(),
+                    serialize_with_transfer_result.record().as_raw(),
+                    target_origin,
+                    source.as_ptr(),
+                );
             }
-        });
+        };
+        match &target_origin {
+            Some(target_origin) => FfiOrigin::with_origin(target_origin, |target_origin| send(target_origin)),
+            None => send(core::ptr::null()),
+        }
         return Ok(());
     }
+
+    // 8.2. Let origin be incumbentSettings's origin.
+    // NB: The Hub determines the origin of a message to a remote window.
+    let origin = origin_of(&incumbent_settings, web_window_post_message_settings_origin);
+
     queue_posted_message(
         cx.vm(),
         PostedMessage {
@@ -556,7 +559,6 @@ unsafe extern "C" {
         features: usize,
         result: *mut *mut c_void,
     ) -> bool;
-    fn web_html_window_match_media(window: *mut c_void, query: usize) -> *mut c_void;
     fn web_html_window_get_selection(window: *mut c_void) -> *mut c_void;
     fn web_html_window_custom_elements(window: *mut c_void) -> *mut c_void;
 }
@@ -584,14 +586,26 @@ object_attributes! {
     navigation => Navigation,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-frameelement
     frame_element => FrameElement,
-    /// https://drafts.csswg.org/cssom-view/#dom-window-visualviewport
-    visual_viewport => VisualViewport,
     /// https://dom.spec.whatwg.org/#dom-window-event
     event => Event,
     /// https://html.spec.whatwg.org/multipage/webstorage.html#dom-localstorage
     local_storage => LocalStorage,
     /// https://html.spec.whatwg.org/multipage/webstorage.html#dom-sessionstorage
     session_storage => SessionStorage,
+}
+
+/// https://drafts.csswg.org/cssom-view/#dom-window-visualviewport
+pub(crate) fn visual_viewport(this: &DomEventTarget, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
+    // If the associated document is fully active, the visualViewport attribute must return
+    // the VisualViewport object associated with the Window object’s associated document.
+    // Otherwise, it must return null.
+    // SAFETY: The Window is live.
+    let document = unsafe { CppWindow::from_raw(window_cell(this)) }.associated_document();
+    if !document.is_fully_active() {
+        return Ok(Value::NULL);
+    }
+    let visual_viewport = VisualViewport::of_document(cx.vm(), cx, &document);
+    Ok(Value::from_object(wrap(cx, visual_viewport)))
 }
 
 /// https://cookiestore.spec.whatwg.org/#dom-window-cookiestore
@@ -833,11 +847,16 @@ pub(crate) fn print(this: &DomEventTarget, _: &BrandedCallContext<'_>) -> WebIdl
 /// https://drafts.csswg.org/cssom-view/#dom-window-matchmedia
 pub(crate) fn match_media(
     this: &DomEventTarget,
-    _: &BrandedCallContext<'_>,
+    cx: &BrandedCallContext<'_>,
     query: Utf16String,
 ) -> WebIdlResult<Ref<MediaQueryList>> {
-    // SAFETY: The Window is live, the query is lent for the call, and LibWeb returns the cell of a live MediaQueryList.
-    Ok(unsafe { cell_from_abi(web_html_window_match_media(window_cell(this), query.raw_identity())) })
+    // 1. Let parsed media query list be the result of parsing query.
+    let parsed_media_query_list = NativeMediaList::parse(query.as_units()).queries();
+
+    // 2. Return a new MediaQueryList object, with this's associated Document as the document, with parsed media query list as its associated media query list.
+    // SAFETY: The Window is live.
+    let document = unsafe { CppWindow::from_raw(window_cell(this)) }.associated_document();
+    Ok(MediaQueryList::create(cx.vm(), document, parsed_media_query_list))
 }
 
 /// https://w3c.github.io/selection-api/#dom-window-getselection
@@ -1006,12 +1025,6 @@ unsafe extern "C" {
     );
     fn web_html_remote_window_navigable(remote_window: *mut c_void) -> *mut c_void;
     fn web_html_window_set_opener_browsing_context_to_null(window: *mut c_void);
-    fn web_html_window_get_computed_style(
-        window: *mut c_void,
-        element: *mut c_void,
-        has_pseudo_element: bool,
-        pseudo_element: usize,
-    ) -> *mut c_void;
 }
 
 /// The value of the Window or the RemoteWindow, in the realm of the call context.
@@ -1237,20 +1250,25 @@ pub(crate) fn post_message_with_options<'w>(
 
 /// https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle
 pub(crate) fn get_computed_style(
-    this: &DomEventTarget,
-    _: &BrandedCallContext<'_>,
+    _: &DomEventTarget,
+    cx: &BrandedCallContext<'_>,
     elt: DomNode,
     pseudo_elt: Option<Option<Utf16String>>,
 ) -> WebIdlResult<Ref<CSSStyleProperties>> {
-    let pseudo_elt = pseudo_elt.flatten();
-    // SAFETY: The Window and the element are live, the string is lent for the call, and LibWeb returns the live cell of
-    //         a CSSStyleProperties.
-    Ok(unsafe {
-        cell_from_abi(web_html_window_get_computed_style(
-            window_cell(this),
-            elt.as_ptr(),
-            pseudo_elt.is_some(),
-            pseudo_elt.as_ref().map_or(0, Utf16String::raw_identity),
-        ))
-    })
+    let declarations = computed_style_declarations(cx, elt.cell(), pseudo_elt.flatten().as_ref());
+
+    // 6. Return a live CSSStyleProperties object with the following properties:
+    //    computed flag
+    //        Set.
+    //    readonly flag
+    //        Set.
+    //    declarations
+    //        decls.
+    //    parent CSS rule
+    //        Null.
+    //    owner node
+    //        obj.
+    // SAFETY: The node is a live element.
+    let element = unsafe { CppCell::from_raw(elt.as_ptr()) };
+    Ok(CSSStyleProperties::create_computed(cx.vm(), element, declarations))
 }

@@ -25,25 +25,16 @@
 #include <AK/ScopeGuard.h>
 #include <AK/Utf8View.h>
 #include <LibGC/Heap.h>
-#include <LibGfx/Font/FontDatabase.h>
-#include <LibGfx/Font/FontStyleMapping.h>
 #include <LibWeb/Animations/AnimationEffect.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
-#include <LibWeb/CSS/CSSImportRule.h>
-#include <LibWeb/CSS/CSSNestedDeclarations.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
-#include <LibWeb/CSS/CSSStyleRule.h>
 #include <LibWeb/CSS/ComputedStyleWorkingSet.h>
 #include <LibWeb/CSS/CustomPropertyData.h>
 #include <LibWeb/CSS/CustomPropertyRegistration.h>
-#include <LibWeb/CSS/FontComputer.h>
-#include <LibWeb/CSS/FontFace.h>
-#include <LibWeb/CSS/FontFaceState.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/Parser/SyntaxParsing.h>
 #include <LibWeb/CSS/PropertyNameAndID.h>
-#include <LibWeb/CSS/StyleComputeFFI.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleProperty.h>
@@ -57,10 +48,10 @@
 #include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
 #include <LibWeb/CSS/StyleValues/StyleValueList.h>
 #include <LibWeb/CSS/Zoom.h>
+#include <LibWeb/ComputedValuesRustFFI.h>
 #include <LibWeb/DOM/Attr.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
-#include <LibWeb/DOM/SelectorQuery.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/HTML/AttributeNames.h>
@@ -80,13 +71,16 @@
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/RenderingStats.h>
-#include <LibWeb/Platform/FontPlugin.h>
 #include <LibWeb/SVG/SVGElement.h>
 #include <LibWeb/StyleValueRustFFI.h>
 #include <LibWeb/ValueParserRustFFI.h>
+#include <LibWeb/WebDriver/JSON.h>
 #include <math.h>
 
 namespace Web::CSS {
+
+// NB: Implemented in Libraries/LibWeb/Bindings/Rust/src/css/devtools_applied_rules.rs.
+extern "C" void web_css_collect_devtools_applied_style_rules(DOM::Node const* element, bool is_pseudo_element, Parser::ValueParserFFI::DeclarationBlock const* inline_declarations, bool include_inherited, bool include_user_agent_styles, WebDriver::JSONBuilder& builder);
 
 void StyleComputer::AnimationRefreshRequest::visit_edges(GC::Cell::Visitor& visitor) const
 {
@@ -104,7 +98,6 @@ GC_DEFINE_ALLOCATOR(StyleComputer);
 
 StyleComputer::StyleComputer(DOM::Document& document)
     : m_document(document)
-    , m_root_element_font_metrics(16, Platform::FontPlugin::default_font(16)->pixel_metrics(), normal_line_height(Platform::FontPlugin::default_font(16)->pixel_metrics()))
     , m_style_engine(this)
 {
     m_style_change_generation = next_style_change_generation();
@@ -198,7 +191,7 @@ void StyleEngineFFI::web_css_publish_attribute_facts_of_registered_element(DOM::
 {
     auto& element = const_cast<DOM::Element&>(as<DOM::Element>(*node));
     if (auto* svg_element = as_if<SVG::SVGElement>(element))
-        Layout::publish_svg_attribute_facts(*svg_element);
+        Layout::RustFFI::rust_svg_publish_attribute_facts(svg_element->document().layout_node_arena().host(), svg_element);
     else if (auto* mathml_element = as_if<MathML::MathMLElement>(element))
         DOM::RustFFI::rust_mathml_publish_attribute_facts(mathml_element->document().layout_node_arena().host(), mathml_element);
 }
@@ -478,7 +471,7 @@ NonnullOwnPtr<StyleComputer::AnimationSample> StyleComputer::begin_animation_sam
         .device_pixels_per_css_pixel = m_document->page().client().device_pixels_per_css_pixel(),
         .initial_font_size_raw = InitialValues::font_size().raw_value(),
         .default_font_size_raw = default_user_font_size().raw_value(),
-        .root_effective_zoom = root_element_effective_zoom(),
+        .root_effective_zoom = 0,
     };
 
     sample->input = {
@@ -631,7 +624,7 @@ static void apply_css_animation_definitions(DOM::AbstractElement owner, Readonly
     };
     Optional<Utf16FlyString> pseudo_element_serialization;
     if (pseudo_element.has_value())
-        pseudo_element_serialization = Utf16FlyString { Selector::PseudoElementSelector { *pseudo_element }.serialize() };
+        pseudo_element_serialization = Utf16FlyString { serialize_pseudo_element(*pseudo_element) };
     Animations::RustFFI::animations_element_animations_apply_css_animation_definitions(
         &element.ensure_animations(), *slot,
         {
@@ -894,7 +887,7 @@ AnimationWorkingSet StyleComputer::start_needed_transitions(Layout::BegunRead co
 
     Optional<Utf16FlyString> pseudo_element_serialization;
     if (pseudo_element.has_value())
-        pseudo_element_serialization = Utf16FlyString { Selector::PseudoElementSelector { *pseudo_element }.serialize() };
+        pseudo_element_serialization = Utf16FlyString { serialize_pseudo_element(*pseudo_element) };
     auto slot = Animations::Animatable::owner_slot(pseudo_element);
     auto overlay = abstract_element.custom_property_data();
     if (!abstract_element.custom_property_data_is_animation_overlay())
@@ -987,35 +980,16 @@ bool StyleComputer::has_animations_to_compose(DOM::AbstractElement abstract_elem
     return element.has_associated_animations() || has_provisional_transition_states(abstract_element);
 }
 
-Optional<StyleEngineRuleTarget> StyleComputer::style_engine_rule_target(Layout::BegunRead const& read, StyleEngineRuleID rule_id) const
+JsonValue StyleComputer::collect_devtools_applied_style_rules(Layout::BegunRead const& read, DOM::AbstractElement abstract_element, bool include_inherited, bool include_user_agent_styles)
 {
-    StyleEngineFFI::FfiNativeRuleTarget target {};
-    if (!StyleEngineFFI::style_engine_native_rule_target(m_style_engine.host(), &read, rule_id.value(), &target))
-        return {};
-    RustDeclarationBlockSnapshot declaration { static_cast<Parser::ValueParserFFI::DeclarationBlockHeader const*>(target.declarations) };
-    RefPtr<StyleSheetState const> source_sheet;
-    // NB: The contents of a shared compiled sheet are no sheet of the document, so only one of these names the source.
-    if (target.shared_rules)
-        source_sheet = StyleSheetState::create(RustRuleList { static_cast<Parser::ValueParserFFI::NativeRuleList const*>(target.shared_rules) }, m_document, RustMediaList {}, {});
-    else
-        source_sheet = static_cast<StyleSheetState const*>(StyleEngineFFI::style_engine_sheet_source(m_style_engine.host(), target.source_identity));
-    if (!source_sheet)
-        return {};
-    auto layer_name = Utf16FlyString::from_utf16({ reinterpret_cast<char16_t const*>(target.layer_name), target.layer_name_length });
-    return StyleEngineRuleTarget {
-        .rule_identity = target.identity,
-        .declaration_version = target.declaration_version,
-        .declaration = move(declaration),
-        .source_style_sheet = move(source_sheet),
-        .has_container_conditions = target.has_container_conditions,
-        .qualified_layer_name = move(layer_name),
-        .cascade_origin = static_cast<CascadeOrigin>(target.origin),
-    };
-}
-
-StyleEngineRuleID StyleComputer::style_engine_rule_id_for(Layout::BegunRead const& read, RustRule const& rule) const
-{
-    return StyleEngineRuleID { StyleEngineFFI::style_engine_native_rule_id(m_style_engine.render_document().host(), &read, rule.identity()) };
+    // Asking for the rules that match is an observation boundary. A read of the style of a detached document can arrive
+    // while mutation facts are still staged, which the committed arrangement does not know.
+    if (style_engine().has_pending_transaction(read))
+        style_engine().flush();
+    return WebDriver::build_json_value([&](WebDriver::JSONBuilder& builder) {
+        web_css_collect_devtools_applied_style_rules(&abstract_element.element(), abstract_element.pseudo_element().has_value(),
+            abstract_element.inline_style_declarations(), include_inherited, include_user_agent_styles, builder);
+    });
 }
 
 Vector<PresentationalHint> StyleComputer::collect_presentational_hint_properties(DOM::AbstractElement abstract_element)
@@ -1061,9 +1035,8 @@ Vector<PresentationalHint> StyleComputer::collect_presentational_hint_properties
     // Which properties a hint decides is a fact about the element, and this is the one place that
     // knows it: mapping the attributes needs the element fully built, and for a table cell it needs
     // the table's computed style, so it cannot be done when the element arrives.
-    if (element.presentational_hint_properties_need_publication(properties)
-        && record_element_presentational_hint_properties(element, properties))
-        element.did_publish_presentational_hint_properties(properties);
+    // NB: The style engine ignores hints that are the ones it has.
+    record_element_presentational_hint_properties(element, properties);
     return properties;
 }
 
@@ -1156,13 +1129,6 @@ void StyleComputer::sweep_custom_property_environments() const
     m_inheritable_custom_property_environments.remove_all_matching([](auto&, InheritableCustomPropertyEnvironment const& entry) { return entry.environment->ref_count() == 1; });
 }
 
-void StyleComputer::update_root_element_font_metrics(ComputedValues const& values)
-{
-    m_root_element_font_metrics = Length::FontMetrics { values.font_size_for_lengths(), values.font_list().first_available_font().pixel_metrics(), values.line_height() };
-    m_root_element_font_metrics_depend_on_viewport_metrics = values.font_metrics_depend_on_viewport_metrics();
-    m_root_element_effective_zoom = values.effective_zoom();
-}
-
 CSSPixels StyleComputer::default_user_font_size()
 {
     // FIXME: This value should be configurable by the user.
@@ -1178,8 +1144,6 @@ StyleRecordID StyleComputer::intern_document_style(Layout::BegunRead const& read
         for (auto const& scheme : *document_supported_color_schemes)
             document_supported_color_scheme_codes.unchecked_append(to_underlying(preferred_color_scheme_from_string(scheme)));
     }
-    auto length_resolution_context = CSS::Length::ResolutionContext::for_document(document());
-    auto viewport_rect = m_viewport_rect;
     ComputedValuesFFI::FfiDocumentLonghandInput const input {
         .color_scheme_input = {
             .preferred_color_scheme = static_cast<u8>(to_underlying(document().page().preferred_color_scheme())),
@@ -1187,17 +1151,16 @@ StyleRecordID StyleComputer::intern_document_style(Layout::BegunRead const& read
             .document_supported_scheme_codes = document_supported_color_scheme_codes.data(),
             .document_supported_scheme_count = document_supported_color_scheme_codes.size(),
         },
-        .length_resolution_context = to_ffi_length_resolution_context(length_resolution_context),
         .device_pixels_per_css_pixel = m_document->page().client().device_pixels_per_css_pixel(),
         .initial_font_size_raw = InitialValues::font_size().raw_value(),
         .default_font_size_raw = default_user_font_size().raw_value(),
-        .viewport_width = viewport_rect.width().to_double(),
-        .viewport_height = viewport_rect.height().to_double(),
+        .viewport_width = m_viewport_rect.width().to_double(),
+        .viewport_height = m_viewport_rect.height().to_double(),
     };
     if (auto record = ComputedValuesFFI::rust_intern_document_style(m_style_engine.host(), &read, &input, document().style_node_id().value()))
         return StyleRecordID { record };
     // The engine resolves the document style's font, so a document never styled gives it its fonts first.
-    m_style_engine.publish_font_faces(document().font_computer());
+    m_style_engine.publish_font_faces(document());
     return StyleRecordID { ComputedValuesFFI::rust_intern_document_style(m_style_engine.host(), &read, &input, document().style_node_id().value()) };
 }
 
@@ -1269,17 +1232,6 @@ StyleRecordID StyleComputer::install_computed_style_inputs(Layout::BegunRead con
     return const_cast<StyleComputer&>(*this).style_engine().install_host_style_record(read, payloads, payload_source.inherited_set_values(), payload_source.reset_bits(), custom_property_environment ? custom_property_environment->identity() : 0, counter_style_environment_identity, base.record().get(), custom_property_environment ? custom_property_environment->rust_store() : nullptr);
 }
 
-RefPtr<ComputedValues const> StyleComputer::engine_transient_pseudo_element_style(Layout::BegunRead const& read, DOM::Element const& element, StyleEngine::DemandedPseudoElement pseudo_element, StyleAtomID name_argument)
-{
-    auto answer = StyleEngineFFI::style_engine_answer_pseudo_element_record_demand(m_style_engine.host(), &read, element.style_node_id().value(), to_underlying(StyleEngine::PseudoElementRecordDemand::ReadOnly), to_underlying(pseudo_element), name_argument.value());
-    InstalledStyle const style { answer.record.host_record };
-    if (!style)
-        return {};
-    auto view = computed_style_record_view(style);
-    // The engine holds the record only until the element's styles are next read or settled.
-    return view->clone();
-}
-
 AnimationWorkingSet StyleComputer::create_animation_working_set(InstalledStyle const& installed_style) const
 {
     auto record = installed_style.view();
@@ -1298,70 +1250,5 @@ static_assert(to_underlying(FontStyleKeyword::Italic) == 1);
 static_assert(to_underlying(FontStyleKeyword::Left) == 2);
 static_assert(to_underlying(FontStyleKeyword::Right) == 3);
 static_assert(to_underlying(FontStyleKeyword::Oblique) == 4);
-
-NonnullRefPtr<StyleValue const> StyleComputer::compute_font_style(NonnullRefPtr<StyleValue const> const& absolutized_value)
-{
-    // https://drafts.csswg.org/css-fonts-4/#font-style-prop
-    // the keyword specified, plus angle in degrees if specified
-
-    // The keyword-to-font-style-keyword mapping lives in the Rust style computation core.
-    // NB: We always parse as a font-style value, but StylePropertyMap is able to set a keyword value directly.
-    auto computation = ComputedValuesFFI::rust_compute_font_style(absolutized_value->rust_style_value_data());
-    if (computation.is_keyword)
-        return StyleValue::adopt_rust_style_value_data(StyleValueFFI::rust_style_value_create_font_style(computation.font_style_keyword, nullptr));
-
-    return absolutized_value;
-}
-
-int StyleComputer::font_slope(StyleValue const& computed_font_style)
-{
-    // FIXME: Implement `left`, `right`, and `oblique <angle>`
-    switch (static_cast<FontStyleKeyword>(computed_font_style.rust_style_value_data()->font_style.font_style)) {
-    case FontStyleKeyword::Italic:
-        static int italic_slope = Gfx::name_to_slope("Italic"sv);
-        return italic_slope;
-    case FontStyleKeyword::Oblique:
-        static int oblique_slope = Gfx::name_to_slope("Oblique"sv);
-        return oblique_slope;
-    case FontStyleKeyword::Normal:
-    default:
-        static int normal_slope = Gfx::name_to_slope("Normal"sv);
-        return normal_slope;
-    }
-}
-
-NonnullRefPtr<StyleValue const> StyleComputer::compute_font_weight(NonnullRefPtr<StyleValue const> const& absolutized_value, Optional<DOM::AbstractElement> const& inheritance_parent)
-{
-    auto inherited_font_weight = inheritance_parent.has_value() && inheritance_parent->has_style()
-        ? inheritance_parent->computed_style()->font_weight()
-        : InitialValues::font_weight();
-
-    // The weight chart lives in the Rust style computation core.
-    auto result = ComputedValuesFFI::rust_compute_font_weight(absolutized_value->rust_style_value_data(), inherited_font_weight);
-    if (result.handled) {
-        if (result.unchanged)
-            return absolutized_value;
-        return NumberStyleValue::create(result.value);
-    }
-
-    // AD-HOC: Anywhere we support a numbers we should also support calcs
-    VERIFY(absolutized_value->is_calculated());
-    return NumberStyleValue::create(absolutized_value->as_calculated().resolve_number({}).value());
-}
-
-NonnullRefPtr<StyleValue const> StyleComputer::compute_font_width(NonnullRefPtr<StyleValue const> const& absolutized_value)
-{
-    // The width keyword percentage table lives in the Rust style computation core.
-    auto result = ComputedValuesFFI::rust_compute_font_width(absolutized_value->rust_style_value_data());
-    if (result.handled) {
-        if (result.unchanged)
-            return absolutized_value;
-        return PercentageStyleValue::create(Percentage(result.value));
-    }
-
-    // AD-HOC: We support calculated percentages as well
-    VERIFY(absolutized_value->is_calculated());
-    return PercentageStyleValue::create(absolutized_value->as_calculated().resolve_percentage({}).value());
-}
 
 }

@@ -1,0 +1,139 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+use core::ffi::c_void;
+
+use ak::{Span, Utf16String};
+use libjs_rust::api::{Root, Trace, Value, Vm};
+
+use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::webdriver::json::{ErrorSlot, JsonBuilder, JsonCloneSteps, Session, json_clone_steps};
+
+/// Gamepad::ReceivedDualRumbleEffect.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct ReceivedDualRumbleEffect {
+    pub(crate) low_frequency_rumble: u16,
+    pub(crate) high_frequency_rumble: u16,
+}
+
+/// Gamepad::ReceivedTriggerRumbleEffect.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct ReceivedTriggerRumbleEffect {
+    pub(crate) left_rumble: u16,
+    pub(crate) right_rumble: u16,
+}
+
+#[derive(Default)]
+pub(crate) struct ReceivedRumbleEffects {
+    pub(crate) dual_rumble_effects: Vec<ReceivedDualRumbleEffect>,
+    pub(crate) trigger_rumble_effects: Vec<ReceivedTriggerRumbleEffect>,
+}
+
+type ReceiveRumbleEffects =
+    unsafe extern "C" fn(*mut c_void, Span<'_, ReceivedDualRumbleEffect>, Span<'_, ReceivedTriggerRumbleEffect>);
+
+unsafe extern "C" {
+    fn web_page_client_id(page_client: *mut c_void) -> u64;
+    fn web_page_client_set_virtual_gamepad_button(page_client: *mut c_void, handle: u32, button: i32, down: bool);
+    fn web_page_client_set_virtual_gamepad_axis(page_client: *mut c_void, handle: u32, axis: i32, value: i16);
+    fn web_page_client_disconnect_virtual_gamepad(page_client: *mut c_void, handle: u32);
+    fn web_page_client_virtual_gamepad_received_rumble_effects(
+        page_client: *mut c_void,
+        handle: u32,
+        context: *mut c_void,
+        receive: ReceiveRumbleEffects,
+    );
+    fn web_page_client_received_message_from_web_ui(
+        page_client: *mut c_void,
+        name: usize,
+        context: *mut c_void,
+        steps: JsonCloneSteps,
+    );
+}
+
+#[derive(Clone, Trace)]
+pub(crate) struct CppPageClient(CppCell);
+
+impl CppPageClient {
+    pub(crate) fn from_lent(page_client: &LentCppCell<cpp_class::PageClient>) -> Self {
+        Self(CppCell::from_lent(page_client))
+    }
+
+    /// # Safety
+    ///
+    /// `page_client` must be a live PageClient.
+    pub(crate) unsafe fn from_raw(page_client: *mut c_void) -> Self {
+        // SAFETY: The caller passes a live PageClient.
+        Self(unsafe { CppCell::from_raw(page_client) })
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        // SAFETY: The page client is live.
+        unsafe { web_page_client_id(self.0.as_ptr()) }
+    }
+
+    pub(crate) fn set_virtual_gamepad_button(&self, handle: u32, button: i32, down: bool) {
+        // SAFETY: The page client is live.
+        unsafe { web_page_client_set_virtual_gamepad_button(self.0.as_ptr(), handle, button, down) };
+    }
+
+    pub(crate) fn set_virtual_gamepad_axis(&self, handle: u32, axis: i32, value: i16) {
+        // SAFETY: The page client is live.
+        unsafe { web_page_client_set_virtual_gamepad_axis(self.0.as_ptr(), handle, axis, value) };
+    }
+
+    pub(crate) fn disconnect_virtual_gamepad(&self, handle: u32) {
+        // SAFETY: The page client is live.
+        unsafe { web_page_client_disconnect_virtual_gamepad(self.0.as_ptr(), handle) };
+    }
+
+    pub(crate) fn virtual_gamepad_received_rumble_effects(&self, handle: u32) -> ReceivedRumbleEffects {
+        unsafe extern "C" fn receive(
+            context: *mut c_void,
+            dual_rumble_effects: Span<'_, ReceivedDualRumbleEffect>,
+            trigger_rumble_effects: Span<'_, ReceivedTriggerRumbleEffect>,
+        ) {
+            // SAFETY: The context is the effects below, which nothing else refers to during the call.
+            let effects = unsafe { &mut *context.cast::<ReceivedRumbleEffects>() };
+            effects.dual_rumble_effects = dual_rumble_effects.as_slice().to_vec();
+            effects.trigger_rumble_effects = trigger_rumble_effects.as_slice().to_vec();
+        }
+
+        let mut effects = ReceivedRumbleEffects::default();
+        // SAFETY: The page client is live, and the effects outlive the call.
+        unsafe {
+            web_page_client_virtual_gamepad_received_rumble_effects(
+                self.0.as_ptr(),
+                handle,
+                (&raw mut effects).cast(),
+                receive,
+            );
+        }
+        effects
+    }
+
+    pub(crate) fn received_message_from_web_ui(
+        &self,
+        vm: &Vm,
+        browsing_context: &CppCell,
+        name: &Utf16String,
+        data: Value,
+    ) {
+        let data = Root::new(vm, data);
+        let mut steps = |builder: &JsonBuilder, error: &ErrorSlot| {
+            // SAFETY: The browsing context is live, and outlives the session.
+            let mut session = unsafe { Session::new(vm, browsing_context.as_ptr(), error) };
+            session.json_clone(builder, data.value()).is_ok()
+        };
+        let (context, steps) = json_clone_steps(&mut steps);
+        // SAFETY: The page client and the name are live, and the context outlives the call.
+        unsafe {
+            web_page_client_received_message_from_web_ui(self.0.as_ptr(), name.raw_identity(), context, steps);
+        }
+    }
+}

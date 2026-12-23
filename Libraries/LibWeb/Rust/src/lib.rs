@@ -39,6 +39,7 @@ pub(crate) mod animations;
 pub mod crypto;
 pub(crate) mod css;
 pub mod dom;
+pub mod domurl;
 pub mod editing;
 pub mod html;
 pub(crate) mod layout;
@@ -54,12 +55,11 @@ pub(crate) mod stage_thread;
 pub(crate) mod style_layout_pool;
 pub(crate) mod svg;
 pub(crate) mod translation;
-pub mod web_audio;
 
 // What libweb_bindings_rust, whose interfaces are implemented in Rust, uses of this crate.
 pub use animations::animation::AnimationRecordRef;
 pub use animations::bindings_api as web_animations;
-pub use css::declaration_block::DeclarationBlock as NativeDeclarationBlock;
+pub use css::declaration_block::{CssomDeclarationContext, DeclarationBlock as NativeDeclarationBlock};
 pub use css::font_feature_values::FontFeatureValuesRuleKind;
 pub use css::media_list::{MediaList as NativeMediaList, MediaListDeleteResult, MediaQueries as NativeMediaQueries};
 pub use css::parser::syntax_parser::is_accepted_position_try_property;
@@ -68,6 +68,24 @@ pub use css::parser::value_parser::{
 };
 pub use css::rule::cssom;
 pub use css::rule::{NativeRule, NativeRuleList, NativeRuleType, RuleInsertionResult, RuleRemovalResult};
+pub use css::style::sheet_input::media_queries_match_document;
+/// The state and the steps of font faces and font computers that are not objects.
+pub mod fonts {
+    pub use crate::css::media_features::FfiViewportSize;
+    pub use crate::css::style::font_computer::{AddFontFaces, FontComputerState};
+    pub use crate::css::style::font_face_descriptors::{FontDisplay, FontFaceDescriptor, FontFaceKey, FontFaceValues};
+    pub use crate::css::style::font_face_snapshot::{FontFaceGroup, FontFaceTable, PublishedFontFace};
+    pub use crate::css::style::font_face_sources::{FontLoadKey, LoadableFontSource, loadable_font_sources};
+    pub use crate::css::style::sheet_fonts::{
+        FontFaceRuleDescriptors, FontFaceRuleId, FontRule, effective_font_face_rules, families_with_font_values,
+        font_face_rules_of_document, font_rules, font_rules_of_rule, length_resolution_context_of_document,
+        set_font_face_rule_descriptor,
+    };
+    pub use crate::css::style::{PublishedFontFaces, scope_sheets::ScopeSheet};
+    pub use crate::css::style_compute::FfiLengthResolutionContext;
+}
+pub use css::style::applied_rules;
+pub use css::style::computed_style_read;
 pub use css::style::scope_sheets;
 pub use css::style::sheet_input;
 pub use css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag};

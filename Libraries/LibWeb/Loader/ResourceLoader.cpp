@@ -108,6 +108,10 @@ void ResourceLoader::stop_all_requests()
     auto active_requests = m_active_requests;
     for (auto const& request : active_requests)
         request->stop();
+
+    // Releasing a client queues its unanswered lookups. Drain those callbacks while the agent's heap is alive.
+    m_site_request_clients.clear();
+    m_request_client = nullptr;
 }
 
 bool ResourceLoader::is_initialized()
@@ -479,7 +483,7 @@ void ResourceLoader::handle_file_load_request(Fetch::Engine::NetworkLoadRequest&
 
         FileLoadResult load_result {
             .data = maybe_data.value().bytes(),
-            .response_headers = response_headers_for_file(request.url()->file_path(), maybe_data.value().size(), st_or_error.value().st_mtime),
+            .response_headers = response_headers_for_file(request.url()->file_path(), maybe_data.value().bytes(), st_or_error.value().st_mtime),
         };
         on_file(load_result);
     });

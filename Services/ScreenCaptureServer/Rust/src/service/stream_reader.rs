@@ -5,9 +5,9 @@
  */
 
 use super::{HeldFrame, Service, State};
-use crate::ipc_types::IPC_TransportHandle;
-use libipc_rust::transport::Transport;
-use libmedia_rust::picture_feed::feed_writer::{I420Format, PictureFeedWriter};
+use libipc_rust::ChannelEnd;
+use libmedia_rust::ipc_types::picture_feed_server;
+use libmedia_rust::picture_feed::feed_writer::PictureFeedWriter;
 use std::sync::Arc;
 
 pub(super) struct StreamReader {
@@ -34,8 +34,12 @@ impl StreamReader {
 
 impl Service {
     // The stream's latest frame goes to the reader at once, and the reader it replaces is let go of with its loans.
-    pub(super) fn attach_stream_reader(&self, stream_id: u64, reader: IPC_TransportHandle) {
-        let transport = match Transport::from_handle(reader.0) {
+    pub(super) fn attach_stream_reader(
+        &self,
+        stream_id: u64,
+        reader: ChannelEnd<{ picture_feed_server::ENDPOINT_MAGIC }>,
+    ) {
+        let transport = match reader.into_transport() {
             Ok(transport) => transport,
             Err(error) => {
                 ak::warnln!("ScreenCaptureServer: Could not connect the reader of a stream: {error}");
@@ -54,7 +58,7 @@ impl Service {
         let reader_id = *next_stream_reader_id;
         *next_stream_reader_id = reader_id.wrapping_add(1);
         let dispatching_service = self.weak_self.clone();
-        let writer = PictureFeedWriter::connect(transport, I420Format::Srgb, move || {
+        let writer = PictureFeedWriter::connect(transport, move || {
             dispatching_service.post(move |service| service.dispatch_stream_reader(stream_id, reader_id));
         });
         let mut reader = StreamReader { id: reader_id, writer };

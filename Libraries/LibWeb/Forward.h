@@ -154,6 +154,7 @@ enum class XMLHttpRequestResponseType : u8;
 
 namespace Web::MediaCapture {
 
+class AudioFrameFanout;
 class CanvasCaptureMediaStreamTrack;
 class CanvasCaptureSource;
 class MediaStream;
@@ -164,6 +165,8 @@ class TrackMedia;
 
 namespace Web::WebRTC {
 
+class IncomingAudioReceiver;
+class OutgoingAudioSender;
 class RTCDataChannel;
 class RTCEncodedAudioFrame;
 class RTCEncodedVideoFrame;
@@ -177,6 +180,7 @@ class RTCSctpTransport;
 class RTCSessionDescription;
 class RTCSFrameReceiverTransform;
 class RTCSFrameSenderTransform;
+class TransformedAudioSink;
 
 }
 
@@ -205,45 +209,24 @@ namespace Web::CSS {
 
 enum class ElementBoxKind : u8;
 
-class CalculatedStyleValue;
 class CustomPropertyData;
 enum class IsAnimationOverlay : bool;
 class ColorStyleValue;
 class ComputedValues;
 class ComputedStyleRecordView;
-class CSSFontFaceRule;
-class CSSFontFeatureValuesRule;
-class CSSFunctionRule;
-class CSSGroupingRule;
-class CSSImportRule;
-class CSSKeyframesRule;
-class CSSNestedDeclarations;
-class CSSRule;
-class CSSRuleList;
-class CSSStyleDeclaration;
 class CSSStyleProperties;
-class CSSStyleRule;
-class CSSStyleSheet;
+class RustDeclarationBlock;
 class StyleSheetState;
 class CursorStyleValue;
 class Display;
-class FontComputer;
 class FontFace;
-class FontFaceState;
-class FontFaceSet;
-class HighlightRegistry;
 class KeywordStyleValue;
 class Length;
-class LengthPercentage;
 class LengthStyleValue;
-class MediaList;
-class MediaQueryList;
 class NumberStyleValue;
-class NumericType;
 class Percentage;
 class PercentageStyleValue;
 class PropertyNameAndID;
-class Selector;
 class StyleComputer;
 class StylePropertyMap;
 class StyleScope;
@@ -251,7 +234,6 @@ class StyleSheetImport;
 class StyleValue;
 class StyleValueList;
 class URL;
-class VisualViewport;
 
 enum class FontFeatureValueType : u8;
 enum class Keyword : u16;
@@ -312,10 +294,7 @@ enum class TextUnderlinePositionVertical : u8;
 enum class TransitionBehavior : u8;
 enum class WritingMode : u8;
 
-struct CalculationContext;
-struct CalculationResolutionContext;
 struct ColorResolutionStyle;
-struct ComputationContext;
 struct CustomPropertyRegistration;
 struct LogicalAliasMappingContext;
 struct RequiredInvalidationAfterStyleChange;
@@ -384,9 +363,7 @@ class ParentNode;
 class Position;
 class ProcessingInstruction;
 class PseudoElement;
-class QuerySelectorResultCache;
 class Range;
-class SelectorQuery;
 class ShadowRoot;
 class SlottableMixin;
 class StaticRange;
@@ -659,8 +636,6 @@ class Performance;
 namespace Web::Internals {
 
 class Internals;
-class InternalGamepad;
-class WebUI;
 
 }
 

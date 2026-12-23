@@ -38,14 +38,6 @@ pub(crate) mod cpp_class {
     pub(crate) enum BytesSteps {}
     /// A WebIDL::CallbackType, a cell of the bindings that C++ names as a GC::ForeignCell, see bindings::callback.
     pub(crate) enum CallbackType {}
-    /// A CSS::CSSRule.
-    pub(crate) enum CSSRule {}
-    /// A CSS::CSSStyleDeclaration.
-    pub(crate) enum CSSStyleDeclaration {}
-    /// A CSS::CSSStyleProperties.
-    pub(crate) enum CSSStyleProperties {}
-    /// A CSS::CSSStyleSheet.
-    pub(crate) enum CSSStyleSheet {}
     /// An HTML::EnvironmentSettingsObject.
     pub(crate) enum EnvironmentSettingsObject {}
     /// A DOM::Event.
@@ -62,6 +54,8 @@ pub(crate) mod cpp_class {
     pub(crate) enum NativeCallbackSteps {}
     /// An HTML::NavigationParams.
     pub(crate) enum NavigationParams {}
+    /// A PageClient.
+    pub(crate) enum PageClient {}
     /// A GC::Function<GC::Ref<WebIDL::Promise>()>, a Streams::PullAlgorithm.
     pub(crate) enum PromiseAlgorithm {}
     /// A WebRTC::RTCPeerConnection.

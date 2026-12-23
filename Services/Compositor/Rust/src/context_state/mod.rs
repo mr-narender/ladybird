@@ -824,6 +824,7 @@ impl ContextState {
             | ContextTimer::SurplusStoreRetirement
             | ContextTimer::HiddenStoreRetirement
             | ContextTimer::HiddenLastStoreRetirement
+            | ContextTimer::HiddenTilePurge
             | ContextTimer::HiddenTileDrop
             | ContextTimer::SpareTileEviction
             | ContextTimer::TileRasterScratchSurfaceRelease => {}
@@ -849,24 +850,6 @@ impl ContextState {
                 frame_time_nanoseconds: frame_time.nanoseconds(),
                 frame_interval_milliseconds,
                 scroll_offsets: self.scroll_offsets(),
-            },
-        );
-    }
-
-    pub fn post_worker_display_tick(&self) {
-        self.host.post_to_render_clock_of_web_content(
-            self.web_content_client_id,
-            render_clock_client::messages::WorkerDisplayTick {
-                context_id: self.context_id,
-            },
-        );
-    }
-
-    pub fn post_worker_display_tick_refused(&self) {
-        self.host.post_to_render_clock_of_web_content(
-            self.web_content_client_id,
-            render_clock_client::messages::WorkerDisplayTickRefused {
-                context_id: self.context_id,
             },
         );
     }

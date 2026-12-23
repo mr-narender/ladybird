@@ -20,7 +20,6 @@ use crate::css::parser::arbitrary_substitution::{SubstitutionFunctionsPresence, 
 use crate::css::parser::component_value::{
     ComponentKind, ComponentSerializationMode, ComponentValue, ComponentValueList,
 };
-use crate::css::serialize::{original_component_values_source, serialize_component_values_to_utf16};
 
 pub(crate) use crate::css::css_string::{CssString, CssStringList};
 
@@ -317,19 +316,15 @@ mod unresolved_component_tests {
         let source =
             crate::css::serialize::serialize_component_values_to_utf16(&values, ComponentSerializationMode::Retokenize);
         assert_eq!(String::from_utf16_lossy(&source), "12/**/1.0");
-        let made_of = |components| {
-            UnresolvedBox::new(
-                TokenizerInput::Utf16(&source),
-                components,
-                SubstitutionFunctionsPresence::default(),
-                false,
-                RetainedStyleValueData::none(),
-            )
-        };
-        let serialized = made_of(UnresolvedValueComponents::OfSerialization(&values));
-        assert!(components_equal(&serialized.components(), &values));
-        let written = made_of(UnresolvedValueComponents::OfText(&values));
-        assert_eq!(written.components().len(), 3);
+        let value = UnresolvedBox::new(
+            TokenizerInput::Utf16(&source),
+            &values,
+            SubstitutionFunctionsPresence::default(),
+            false,
+            RetainedStyleValueData::none(),
+        );
+        assert!(value.source_text() == TokenizerInput::Utf16(&source));
+        assert!(components_equal(&value.components(), &values));
     }
 }
 
@@ -839,16 +834,6 @@ macro_rules! retained_list {
     };
 }
 pub(crate) use retained_list;
-
-/// Moves `length` elements out of `elements`, taking over the retained references they hold.
-///
-/// # Safety
-/// `elements` must point to `length` valid elements whose references the caller may take over.
-unsafe fn read_elements<T>(elements: *const T, length: usize) -> Vec<T> {
-    (0..length)
-        .map(|i| unsafe { std::ptr::read(elements.add(i)) })
-        .collect()
-}
 
 /// A Rust-owned array of C++ PropertyID values (`enum class PropertyID : u16`, opaque to Rust).
 #[repr(C)]
@@ -2472,7 +2457,6 @@ impl UnresolvedFacts {
     const CALLS_TREE_COUNTING_FUNCTION: u16 = 1 << 9;
     const NAMES_CUSTOM_PROPERTIES: u16 = 1 << 10;
     const HIDES_A_REFERENCE: u16 = 1 << 11;
-    const SERIALIZED_BY_THE_ENGINE: u16 = 1 << 12;
     const SUBSTITUTES_AN_ATTRIBUTE_VALUE: u16 = 1 << 13;
 
     /// The facts of a value whose text tokenizes to `values` and uses the substitution functions
@@ -2547,14 +2531,6 @@ impl UnresolvedFacts {
 
     fn names_custom_properties(self) -> bool {
         self.0 & Self::NAMES_CUSTOM_PROPERTIES != 0
-    }
-
-    /// What a comment in the text tokenizes as.
-    fn comments(self) -> crate::css::css_tokenizer::Comments {
-        match self.0 & Self::SERIALIZED_BY_THE_ENGINE != 0 {
-            true => crate::css::css_tokenizer::Comments::Separating,
-            false => crate::css::css_tokenizer::Comments::AsWhitespace,
-        }
     }
 }
 
@@ -2650,7 +2626,10 @@ impl UnresolvedPayload {
 
     /// The components of the value, tokenized from its text for this read.
     pub(crate) fn components(&self) -> ComponentValueList {
-        components_of_text(self.source_text(), self.facts.comments()).unwrap_or_default()
+        crate::css::parser::component_value::consume_a_counted_list_of_component_values(
+            crate::css::css_tokenizer::tokenize_for_parser(self.source_text()),
+        )
+        .unwrap_or_default()
     }
 
     /// What the text holds.
@@ -2741,18 +2720,6 @@ impl UnresolvedPayload {
     }
 }
 
-/// The components `text` tokenizes to, whose comments tokenize as `comments` says: as whitespace
-/// in text an author wrote, as nothing in text the engine serialized from components with
-/// [`ComponentSerializationMode::Retokenize`], which tokenizes back to them.
-pub(crate) fn components_of_text(
-    text: TokenizerInput<'_>,
-    comments: crate::css::css_tokenizer::Comments,
-) -> Result<ComponentValueList, ()> {
-    crate::css::parser::component_value::consume_a_counted_list_of_component_values(
-        crate::css::css_tokenizer::tokenize_for_parser_with_comments(text, comments),
-    )
-}
-
 /// The box of an unresolved value's payload and text, laid out as one pointer C++ reads the
 /// payload through.
 #[repr(C)]
@@ -2763,15 +2730,6 @@ pub struct UnresolvedBox {
 // SAFETY: The box owns its payload, whose fields are `Send + Sync`, and its immutable text.
 unsafe impl Send for UnresolvedBox {}
 unsafe impl Sync for UnresolvedBox {}
-
-/// What an unresolved value is made of, which it does not keep: the components its text, as an
-/// author wrote it, tokenizes to, or the components the engine serialized its text from with
-/// [`ComponentSerializationMode::Retokenize`], which the text tokenizes back to with its comments
-/// keeping tokens apart.
-pub(crate) enum UnresolvedValueComponents<'a> {
-    OfText(&'a [ComponentValue]),
-    OfSerialization(&'a [ComponentValue]),
-}
 
 /// The fields of a payload its text and names, written first, say.
 struct UnresolvedTextShape {
@@ -2797,20 +2755,13 @@ impl UnresolvedBox {
     /// made of `components`, which uses the substitution functions `presence` says.
     pub(crate) fn new(
         source_text: TokenizerInput<'_>,
-        components: UnresolvedValueComponents<'_>,
+        components: &[ComponentValue],
         presence: SubstitutionFunctionsPresence,
         contains_attr_tainted_values: bool,
         parsed_value: RetainedStyleValueData,
     ) -> Self {
-        let (values, serialized) = match components {
-            UnresolvedValueComponents::OfText(values) => (values, false),
-            UnresolvedValueComponents::OfSerialization(values) => (values, true),
-        };
-        let mut facts = UnresolvedFacts::of(values, presence);
-        if serialized {
-            facts.0 |= UnresolvedFacts::SERIALIZED_BY_THE_ENGINE;
-        }
-        let (base, shape) = Self::allocate(source_text, facts, &CustomPropertyReferences::scan(values));
+        let facts = UnresolvedFacts::of(components, presence);
+        let (base, shape) = Self::allocate(source_text, facts, &CustomPropertyReferences::scan(components));
         Self::finish(base, shape, contains_attr_tainted_values, parsed_value)
     }
 
@@ -4168,18 +4119,6 @@ pub extern "C" fn rust_style_value_create_guaranteed_invalid() -> *const StyleVa
     StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::GuaranteedInvalid))
 }
 
-/// Takes ownership of one strong reference to the angle value data if it is non-null.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_create_font_style(
-    font_style: u8,
-    angle_value: OwnedStyleValue,
-) -> *const StyleValueData {
-    StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::FontStyle {
-        font_style,
-        angle_value: RetainedStyleValueData::from_optional_arc(angle_value.into_option()),
-    }))
-}
-
 /// Takes ownership of one strong reference to each of the `length` values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_style_value_create_value_list(
@@ -4213,26 +4152,6 @@ pub unsafe extern "C" fn rust_style_value_create_transformation(
     ))))
 }
 
-/// Takes ownership of one strong reference to each value; the property ids are copied.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_value_create_shorthand(
-    shorthand_property: u16,
-    sub_properties: *const u16,
-    sub_property_count: usize,
-    values: *const *const StyleValueData,
-    value_count: usize,
-) -> *const StyleValueData {
-    StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::Shorthand(StyleValueBox::new(
-        ShorthandPayload {
-            shorthand_property,
-            sub_properties: RetainedPropertyIdList::from_vec(unsafe {
-                read_elements(sub_properties, sub_property_count)
-            }),
-            values: unsafe { RetainedStyleValueDataList::from_retained_pointers(values, value_count) },
-        },
-    ))))
-}
-
 /// An unresolved value of the borrowed token source, which keeps its text as it is written.
 pub(crate) fn unresolved_style_value_from_source(
     token_source: TokenizerInput<'_>,
@@ -4242,11 +4161,9 @@ pub(crate) fn unresolved_style_value_from_source(
         crate::css::css_tokenizer::tokenize_for_parser(token_source),
     )
     .unwrap_or_default();
-    let source_text = original_component_values_source(&components)
-        .unwrap_or_else(|| serialize_component_values_to_utf16(&components, ComponentSerializationMode::Normalized));
     StyleValueData::Unresolved(UnresolvedBox::new(
-        TokenizerInput::Utf16(&source_text),
-        UnresolvedValueComponents::OfText(&components),
+        token_source,
+        &components,
         presence,
         false,
         RetainedStyleValueData::none(),
@@ -4490,17 +4407,17 @@ mod substitution_clone_tests {
     #[test]
     fn shorthand_clone_preserves_repeated_child_aliases() {
         let child = StyleValueArc::new(StyleValueData::Keyword { keyword: 1 });
-        let properties = [1, 2];
-        let children = [StyleValueArc::into_raw(child.clone()), StyleValueArc::into_raw(child)];
-        let shorthand = unsafe {
-            rust_style_value_create_shorthand(
-                3,
-                properties.as_ptr(),
-                properties.len(),
-                children.as_ptr(),
-                children.len(),
-            )
-        };
+        let children = vec![
+            RetainedStyleValueData::from_arc(child.clone()),
+            RetainedStyleValueData::from_arc(child),
+        ];
+        let shorthand = StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::Shorthand(StyleValueBox::new(
+            ShorthandPayload {
+                shorthand_property: 3,
+                sub_properties: RetainedPropertyIdList::from_vec(vec![1, 2]),
+                values: RetainedStyleValueDataList::from_retained_values(children),
+            },
+        ))));
         let cloned_shorthand = StyleValueArc::into_raw(StyleValueArc::new(unsafe { (*shorthand).clone() }));
 
         let StyleValueData::Shorthand(shorthand_payload) = (unsafe { &*shorthand }) else {
@@ -4536,7 +4453,8 @@ mod equality_tests {
 
     fn unresolved(source: &str) -> StyleValueData {
         let values = consume_a_list_of_component_values(tokenize_for_parser(source.as_bytes())).unwrap();
-        let serialized = serialize_component_values_to_utf16(&values, ComponentSerializationMode::Retokenize);
+        let serialized =
+            crate::css::serialize::serialize_component_values_to_utf16(&values, ComponentSerializationMode::Retokenize);
         unresolved_value(&serialized, &values, Default::default())
     }
 

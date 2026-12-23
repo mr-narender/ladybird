@@ -10,14 +10,15 @@ use super::commands::{
     Canvas2DClearCanvas, Canvas2DClearRect, Canvas2DClipPath, Canvas2DColorSpace, Canvas2DCompositing,
     Canvas2DDrawCanvas, Canvas2DDrawGlyphRuns, Canvas2DDrawImageFrame, Canvas2DDrawVideoFrame, Canvas2DFillPath,
     Canvas2DGlyphRun, Canvas2DPaint, Canvas2DPaintKind, Canvas2DPatternRepetition, Canvas2DPutImageFrame,
-    Canvas2DPutPixels, Canvas2DSetTransform, Canvas2DStrokePath, ClipMode, DisplayListCommandType, DisplayListDataSpan,
-    DisplayListGlyph, ImageFrameResourceId, OptionalColor, OptionalFloatRect, Repeat, ReplayClip, ReplayLayer,
-    VideoSinkHandle,
+    Canvas2DPutPixels, Canvas2DSetTransform, Canvas2DStrokePath, CanvasId, ClipMode, DisplayListCommandType,
+    DisplayListDataSpan, DisplayListGlyph, ImageFrameResourceId, OptionalColor, OptionalFloatRect, Repeat, ReplayClip,
+    ReplayLayer, VideoSinkHandle,
 };
 use super::nested_records::span_bytes;
 use super::placement::is_finite_rect;
 use super::replay::{
-    ImageSource, OpaqueVideoFrame, Paint, PaintSource, ReplayPainter, Shape, ValueOfAnyBits, rotation_about,
+    ImageSource, OpaqueSurface, OpaqueVideoFrame, Paint, PaintSource, ReplayPainter, Shape, ValueOfAnyBits,
+    rotation_about,
 };
 use crate::host::{GlyphRunDraw, Gradient, GradientKind, ImageDraw, ImageFrameSource, ImagePattern, Stroke};
 use ak::Span;
@@ -31,17 +32,31 @@ use std::borrow::Cow;
 
 const LARGEST_SIGMA_OF_BLURRED_GEOMETRY: f32 = 128.0;
 
-/// The matrix and the saved states of a 2D canvas, which outlive a tape. The first saved state is the one the canvas
-/// was created with.
+/// The matrix, the clips and the saved states of a 2D canvas, which outlive a tape.
 #[derive(Default)]
 pub struct Canvas2DState {
     matrix: AffineTransform,
-    saved_matrices: Vec<AffineTransform>,
+    clips: Vec<ClipOfState>,
+    saved_states: Vec<SavedState>,
+    /// Whether the painter holds a push for each saved state and one for the current state. It is to be given the state
+    /// before it draws otherwise.
+    is_on_painter: bool,
+}
+
+#[derive(PartialEq)]
+struct ClipOfState {
+    matrix: AffineTransform,
+    path_bytes: Box<[u8]>,
+    winding_rule: WindingRule,
+}
+
+struct SavedState {
+    matrix: AffineTransform,
+    clip_count: usize,
 }
 
 /// What a canvas writes to its pixels directly, whatever its matrix, clip and compositing.
 pub enum Canvas2DPixelWrite<'a> {
-    Clear(Color),
     PutImageFrame(ImageFrameResourceId, IntPoint),
     PutPixels {
         pixels: &'a [u32],
@@ -101,29 +116,54 @@ fn draw_of_path<'a, P: ?Sized>(
 }
 
 impl Canvas2DState {
-    /// Plays a tape that passed `validate_canvas_2d_tape`. Answers whether it drew, rather than only changed the state
-    /// that later commands draw with. `held_video_frame` answers the frame that WebContent holds of a sink under a
-    /// generation.
+    fn give_to_painter<P: ReplayPainter + ?Sized>(&mut self, painter: &mut P) {
+        let mut matrix_of_painter = AffineTransform::identity();
+        let mut give_clips_and_matrix = |painter: &mut P, clips: &[ClipOfState], matrix: AffineTransform| {
+            let mut give_matrix = |painter: &mut P, matrix: AffineTransform| {
+                if std::mem::replace(&mut matrix_of_painter, matrix) != matrix {
+                    set_matrix(painter, matrix);
+                }
+            };
+            for clip in clips {
+                give_matrix(painter, clip.matrix);
+                painter.clip_path_bytes(&clip.path_bytes, clip.winding_rule, ClipMode::Intersect);
+            }
+            give_matrix(painter, matrix);
+        };
+        painter.push();
+        let mut given_clip_count = 0;
+        for saved_state in &self.saved_states {
+            let clips = &self.clips[given_clip_count..saved_state.clip_count];
+            give_clips_and_matrix(painter, clips, saved_state.matrix);
+            given_clip_count = saved_state.clip_count;
+            painter.push();
+        }
+        give_clips_and_matrix(painter, &self.clips[given_clip_count..], self.matrix);
+        self.is_on_painter = true;
+    }
+
+    fn take_from_painter<P: ReplayPainter + ?Sized>(&mut self, painter: &mut P) {
+        if std::mem::take(&mut self.is_on_painter) {
+            for _ in 0..=self.saved_states.len() {
+                painter.pop();
+            }
+        }
+    }
+
+    /// Plays a tape that passed `validate_canvas_2d_tape`. `held_video_frame` answers the frame that WebContent holds of
+    /// a sink under a generation, and `canvas_surface` the surface that holds the content of another canvas, or of this
+    /// one, as of the commands played so far.
     pub fn play_tape<P: ReplayPainter + ?Sized>(
         &mut self,
         tape: &[u8],
         painter: &mut P,
         held_video_frame: impl Fn(VideoSinkHandle, u64) -> Option<OpaqueVideoFrame>,
+        canvas_surface: impl Fn(CanvasId) -> Option<OpaqueSurface>,
         mut write_pixels: impl FnMut(Canvas2DPixelWrite<'_>),
-    ) -> bool {
-        let mut drew = false;
+    ) {
         for_each_canvas_2d_command(tape, |command_type, payload| {
-            drew |= !matches!(
-                command_type,
-                DisplayListCommandType::Canvas2DSetTransform
-                    | DisplayListCommandType::Canvas2DSave
-                    | DisplayListCommandType::Canvas2DRestore
-                    | DisplayListCommandType::Canvas2DClipPath
-                    | DisplayListCommandType::Canvas2DReset
-            );
-            if self.saved_matrices.is_empty() {
-                painter.push();
-                self.saved_matrices.push(self.matrix);
+            if !self.is_on_painter {
+                self.give_to_painter(painter);
             }
             match command_type {
                 DisplayListCommandType::Canvas2DFillPath => self.fill_path(painter, read_command(payload), payload),
@@ -141,23 +181,35 @@ impl Canvas2DState {
                 }
                 DisplayListCommandType::Canvas2DSave => {
                     painter.push();
-                    self.saved_matrices.push(self.matrix);
+                    self.saved_states.push(SavedState {
+                        matrix: self.matrix,
+                        clip_count: self.clips.len(),
+                    });
                 }
                 DisplayListCommandType::Canvas2DRestore => {
-                    if self.saved_matrices.len() > 1 {
+                    if let Some(saved_state) = self.saved_states.pop() {
                         painter.pop();
-                        self.matrix = self.saved_matrices.pop().unwrap_or_default();
+                        self.matrix = saved_state.matrix;
+                        self.clips.truncate(saved_state.clip_count);
                     }
                 }
                 DisplayListCommandType::Canvas2DClipPath => {
                     let command: Canvas2DClipPath = read_command(payload);
                     let path_bytes = span_bytes(payload, command.path_data);
-                    painter.clip_path_bytes(path_bytes, command.winding_rule, ClipMode::Intersect);
+                    let clip = ClipOfState {
+                        matrix: self.matrix,
+                        path_bytes: path_bytes.into(),
+                        winding_rule: command.winding_rule,
+                    };
+                    // NB: A script that sets the same clips for each of its frames, without a restore, would otherwise
+                    //     have the clips grow without end.
+                    if !self.clips.contains(&clip) {
+                        painter.clip_path_bytes(path_bytes, command.winding_rule, ClipMode::Intersect);
+                        self.clips.push(clip);
+                    }
                 }
                 DisplayListCommandType::Canvas2DReset => {
-                    for _ in 0..self.saved_matrices.len() {
-                        painter.pop();
-                    }
+                    self.take_from_painter(painter);
                     *self = Self::default();
                 }
                 DisplayListCommandType::Canvas2DDrawImageFrame => {
@@ -171,9 +223,11 @@ impl Canvas2DState {
                 }
                 DisplayListCommandType::Canvas2DDrawCanvas => {
                     let command: Canvas2DDrawCanvas = read_command(payload);
-                    let source = ImageSource::Canvas(command.source_canvas_id);
-                    let draw = canvas_image_draw(command.dst_rect, command.src_rect, command.scaling_mode);
-                    self.draw_image(painter, payload, &source, draw, &command.compositing);
+                    if let Some(surface) = canvas_surface(command.source_canvas_id) {
+                        let source = ImageSource::Canvas(surface);
+                        let draw = canvas_image_draw(command.dst_rect, command.src_rect, command.scaling_mode);
+                        self.draw_image(painter, payload, &source, draw, &command.compositing);
+                    }
                 }
                 DisplayListCommandType::Canvas2DDrawVideoFrame => {
                     let command: Canvas2DDrawVideoFrame = read_command(payload);
@@ -184,9 +238,12 @@ impl Canvas2DState {
                         self.draw_image(painter, payload, &source, draw, &command.compositing);
                     }
                 }
-                DisplayListCommandType::Canvas2DClearCanvas => write_pixels(Canvas2DPixelWrite::Clear(
-                    read_command::<Canvas2DClearCanvas>(payload).color,
-                )),
+                DisplayListCommandType::Canvas2DClearCanvas => {
+                    if !self.clips.is_empty() {
+                        self.take_from_painter(painter);
+                    }
+                    replace_everything_inside_clip(painter, read_command::<Canvas2DClearCanvas>(payload).color);
+                }
                 DisplayListCommandType::Canvas2DPutImageFrame => {
                     let command: Canvas2DPutImageFrame = read_command(payload);
                     write_pixels(Canvas2DPixelWrite::PutImageFrame(command.frame_id, command.position));
@@ -203,7 +260,6 @@ impl Canvas2DState {
                 _ => {}
             }
         });
-        drew
     }
 
     fn fill_path<P: ReplayPainter + ?Sized>(&self, painter: &mut P, command: Canvas2DFillPath, payload: &[u8]) {
@@ -494,13 +550,17 @@ fn clear_rect<P: ReplayPainter + ?Sized>(painter: &mut P, rect: FloatRect, color
         mode: ClipMode::Intersect,
         anti_aliased: false,
     });
+    replace_everything_inside_clip(painter, color);
+    painter.pop();
+}
+
+fn replace_everything_inside_clip<P: ReplayPainter + ?Sized>(painter: &mut P, color: Color) {
     let paint = Paint {
         compositing_and_blending_operator: Operator::Copy,
         anti_aliased: false,
         ..Paint::new(PaintSource::Color(color))
     };
     painter.fill(&Shape::EverythingInsideClip, &paint);
-    painter.pop();
 }
 
 // NB: These operators change the destination even where the source is fully transparent, which makes them affect
@@ -603,7 +663,7 @@ impl ValueOfAnyBits for Canvas2DGlyphRun {}
 impl ValueOfAnyBits for u32 {}
 
 /// The values of an array span, which a tape may hold unaligned.
-fn values_of_span<T: ValueOfAnyBits + Copy>(payload: &[u8], span: DisplayListDataSpan) -> Cow<'_, [T]> {
+pub(super) fn values_of_span<T: ValueOfAnyBits + Copy>(payload: &[u8], span: DisplayListDataSpan) -> Cow<'_, [T]> {
     let bytes = span_bytes(payload, span);
     // SAFETY: Any bits are a valid `T`, and `align_to` leaves out the bytes that are not aligned for one.
     let (unaligned_start, values, unaligned_end) = unsafe { bytes.align_to::<T>() };

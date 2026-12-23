@@ -23,7 +23,6 @@
 #include <LibJS/Runtime/ExternalMemory.h>
 #include <LibUnicode/CharacterTypes.h>
 #include <LibWeb/Animations/RecordHandles.h>
-#include <LibWeb/Bindings/Node.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/CountersSet.h>
@@ -39,9 +38,7 @@
 #include <LibWeb/DOM/AccessibilityTree.h>
 #include <LibWeb/DOM/Attr.h>
 #include <LibWeb/DOM/BindingsGlue.h>
-#include <LibWeb/DOM/CDATASection.h>
 #include <LibWeb/DOM/CharacterData.h>
-#include <LibWeb/DOM/Comment.h>
 #include <LibWeb/DOM/CommitMessages.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentFragment.h>
@@ -58,7 +55,6 @@
 #include <LibWeb/DOM/NodeIdentity.h>
 #include <LibWeb/DOM/NodeList.h>
 #include <LibWeb/DOM/ParentNode.h>
-#include <LibWeb/DOM/ProcessingInstruction.h>
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/RootedNodeList.h>
 #include <LibWeb/DOM/ShadowRoot.h>
@@ -66,9 +62,7 @@
 #include <LibWeb/DOM/SubtreeInsertionScope.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/DOM/XMLDocument.h>
-#include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Editing/EditingHistory.h>
-#include <LibWeb/Editing/Internal/Algorithms.h>
 #include <LibWeb/Editing/TextReplacement.h>
 #include <LibWeb/FileAPI/FileList.h>
 #include <LibWeb/HTML/CommandEvent.h>
@@ -349,6 +343,25 @@ Element const* Node::enclosing_link_element() const
 Optional<Utf16String> Node::alternative_text() const
 {
     return {};
+}
+
+// https://dom.spec.whatwg.org/#dom-node-nodename
+Utf16String Node::node_name() const
+{
+    // NB: libweb_rust runs the getter steps, see Rust/src/dom/node_interface.rs.
+    return Utf16String::adopt_raw(RustFFI::rust_dom_node_name(this));
+}
+
+// https://dom.spec.whatwg.org/#concept-doctype-publicid
+Utf16String document_type_public_id(DocumentType const& doctype)
+{
+    return Utf16String::adopt_raw(RustFFI::rust_dom_document_type_public_id(&doctype));
+}
+
+// https://dom.spec.whatwg.org/#concept-doctype-systemid
+Utf16String document_type_system_id(DocumentType const& doctype)
+{
+    return Utf16String::adopt_raw(RustFFI::rust_dom_document_type_system_id(&doctype));
 }
 
 // https://dom.spec.whatwg.org/#concept-descendant-text-content
@@ -1785,7 +1798,8 @@ void Node::serialize_tree_as_json(JsonObjectSerializer<Utf16StringBuilder>& obje
     // NB: Whether layout is known to be stale isn't enough here: Writes the host has yet to apply leave it unknown, and
     //     the read of a layout node applies them, after which it can be known.
     auto const* box = document().layout_is_up_to_date() ? this->layout_node(read) : nullptr;
-    MUST(object.add("name"sv, node_name().view()));
+    auto const name = node_name();
+    MUST(object.add("name"sv, name.utf16_view()));
     MUST(object.add("id"sv, unique_id().value()));
     bool serialized_content_document = false;
     if (is_document()) {
@@ -1839,7 +1853,7 @@ void Node::serialize_tree_as_json(JsonObjectSerializer<Utf16StringBuilder>& obje
         MUST(object.add("text"sv, text_node->data().utf16_view()));
     } else if (is_comment()) {
         MUST(object.add("type"sv, "comment"sv));
-        MUST(object.add("data"sv, static_cast<DOM::Comment const&>(*this).data().utf16_view()));
+        MUST(object.add("data"sv, static_cast<CharacterData const&>(*this).data().utf16_view()));
     } else if (is_shadow_root()) {
         MUST(object.add("type"sv, "shadow-root"));
         MUST(object.add("mode"sv, static_cast<DOM::ShadowRoot const&>(*this).mode() == ShadowRootMode::Open ? "open"sv : "closed"sv));
@@ -2140,28 +2154,6 @@ ErrorOr<Utf16String> Node::accessible_name(Document const& document, ShouldCompu
     Layout::ForcedReadScope read { document };
     AccessibleNameContext context { read, document };
     return Utf16String::adopt_raw(RustFFI::rust_html_accessible_name(this, &context, should_compute_role == ShouldComputeRole::Yes));
-}
-
-bool Node::has_inclusive_ancestor_with_display_none_ignoring_animations() const
-{
-    // NB: Only each ancestor's display matters here, so read it out of the record's box group
-    //     payload instead of materializing a full style record view.
-    // NB: A slottable is below the slot it is assigned to, which is not among its ancestors in the DOM.
-    for (auto const* ancestor = this; ancestor;) {
-        auto const* ancestor_element = as_if<Element>(ancestor);
-        if (!ancestor_element) {
-            ancestor = ancestor->parent_or_shadow_host();
-            continue;
-        }
-        if (ancestor_element->installed_style().display_is_none_ignoring_animations())
-            return true;
-        // NB: A child of a shadow host that no slot takes is not in the flat tree, so it generates no box, as if it
-        //     were below a display:none element.
-        if (auto parent = ancestor_element->parent_element(); parent && parent->shadow_root() && !ancestor_element->has_assigned_slot())
-            return true;
-        ancestor = ancestor_element->element_to_inherit_style_from({}).ptr();
-    }
-    return false;
 }
 
 GC::Ptr<ShadowRoot> Node::containing_shadow_root()
@@ -2992,28 +2984,6 @@ public:
         as<HTML::HTMLElement>(*element).disabled_state_may_have_changed();
     }
 
-    static bool encoding_parse_and_serialize_url(Node* node, size_t raw_url, size_t* serialized)
-    {
-        auto url_string = Utf16String::from_raw(raw_url);
-        auto url = node->document().encoding_parse_and_serialize_url(url_string);
-        if (!url.has_value())
-            return false;
-        *serialized = static_cast<size_t>(move(*url).into_raw());
-        return true;
-    }
-
-    static bool parse_and_serialize_url_with_fallback_base_url(Node* document, size_t raw_url, size_t* serialized)
-    {
-        auto url_string = Utf16String::from_raw(raw_url);
-        auto& node_document = as<Document>(*document);
-        auto encoding = node_document.encoding_or_default();
-        auto url_record = DOMURL::parse(url_string, node_document.fallback_base_url(), encoding.utf16_view());
-        if (!url_record.has_value())
-            return false;
-        *serialized = static_cast<size_t>(utf16_string_from_url_ascii(url_record->to_string()).into_raw());
-        return true;
-    }
-
     static void set_link_color(Node* document, RustFFI::LinkColor kind, bool has_color, u32 color)
     {
         auto& node_document = as<Document>(*document);
@@ -3032,22 +3002,6 @@ public:
             return;
         }
         VERIFY_NOT_REACHED();
-    }
-
-    static void encoding_parse_url(Node* node, size_t raw_url, void* context, void (*on_url)(void*, void const*))
-    {
-        auto url = node->document().encoding_parse_url(Utf16String::from_raw(raw_url));
-        if (!url.has_value())
-            return;
-        auto rust_url = url->to_rust();
-        on_url(context, &rust_url);
-    }
-
-    static size_t serialize_origin_of_url(void const* rust_url)
-    {
-        URL::URL url;
-        URL::URL::set_from_rust_callback(&url, static_cast<URL::FFI::RustUrl const*>(rust_url));
-        return static_cast<size_t>(utf16_string_from_url_ascii(url.origin().serialize()).into_raw());
     }
 
     static void hyperlink_state_changed(Node* element, bool href_attribute_changed)
@@ -3274,15 +3228,10 @@ public:
         VERIFY_NOT_REACHED();
     }
 
-    static void update_layout_for_caret_navigation(Node* node)
+    static void update_layout_if_needed_for_node(Node* node, RustFFI::LayoutRead read)
     {
-        node->document().update_layout_if_needed_for_node(*node, UpdateLayoutReason::CursorLineNavigation);
-    }
-
-    static void const* resolved_value(Node* element, u16 property)
-    {
-        auto value = Editing::resolved_value(*element, static_cast<CSS::PropertyID>(property));
-        return value ? CSS::StyleValueFFI::rust_style_value_retain(value->rust_style_value_data()) : nullptr;
+        auto reason = read == RustFFI::LayoutRead::CaretGeometry ? UpdateLayoutReason::CursorLineNavigation : UpdateLayoutReason::NavigableSelectedText;
+        node->document().update_layout_if_needed_for_node(*node, reason);
     }
 
     static void const* inline_style_declarations(Node* element)
@@ -3951,7 +3900,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .shadow_root_needs_slot_assignment = RustDOMHooks::shadow_root_needs_slot_assignment,
     },
     .selected_range_changed = RustRangeHooks::selected_range_changed,
-    .highlighted_range_changed = RustRangeHooks::highlighted_range_changed,
+    .request_frame_for_pending_repaint = [](Node* document) { as<Document>(*document).request_frame_for_pending_repaint(); },
     .create_range = RustDOMHooks::create_range,
     .ensure_rare_data = RustDOMHooks::ensure_rare_data,
     .create_collection = web_dom_create_collection,
@@ -3989,16 +3938,12 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .run_shared_declarative_refresh_steps = RustDOMHooks::run_shared_declarative_refresh_steps,
         .enforce_meta_content_security_policy = RustDOMHooks::enforce_meta_content_security_policy,
         .first_base_elements_changed = RustDOMHooks::first_base_elements_changed,
-        .encoding_parse_and_serialize_url = RustDOMHooks::encoding_parse_and_serialize_url,
-        .parse_and_serialize_url_with_fallback_base_url = RustDOMHooks::parse_and_serialize_url_with_fallback_base_url,
         .navigable_container = RustDOMHooks::navigable_container,
         .appropriate_template_contents_owner_document = RustDOMHooks::appropriate_template_contents_owner_document,
         .manual_slot_assignment = RustDOMHooks::manual_slot_assignment,
         .set_manual_slot_assignment = RustDOMHooks::set_manual_slot_assignment,
         .invalidate_cached_accessibility_data = RustDOMHooks::invalidate_cached_accessibility_data,
         .set_link_color = RustDOMHooks::set_link_color,
-        .encoding_parse_url = RustDOMHooks::encoding_parse_url,
-        .serialize_origin_of_url = RustDOMHooks::serialize_origin_of_url,
         .hyperlink_state_changed = RustDOMHooks::hyperlink_state_changed,
         .hyperlink_activation_facts = RustDOMHooks::hyperlink_activation_facts,
         .follow_the_hyperlink = RustDOMHooks::follow_the_hyperlink,
@@ -4027,8 +3972,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .fire_beforetoggle_event = RustDOMHooks::fire_beforetoggle_event,
         .close_watcher_manager = RustDOMHooks::close_watcher_manager,
         .window_step = RustDOMHooks::window_step,
-        .update_layout_for_caret_navigation = RustDOMHooks::update_layout_for_caret_navigation,
-        .resolved_value = RustDOMHooks::resolved_value,
+        .update_layout_if_needed_for_node = RustDOMHooks::update_layout_if_needed_for_node,
         .inline_style_declarations = RustDOMHooks::inline_style_declarations,
         .fire_an_untrusted_synthetic_click_event = RustDOMHooks::fire_an_untrusted_synthetic_click_event,
         .focus_step = RustDOMHooks::focus_step,
@@ -4083,9 +4027,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .editing_history_state_changed = Editing::RustEditingHooks::editing_history_state_changed,
         .set_inline_style_property = Editing::RustEditingHooks::set_inline_style_property,
         .parse_a_css_color = Editing::RustEditingHooks::parse_a_css_color,
-        .author_style_sheet_sets_white_space = Editing::RustEditingHooks::author_style_sheet_sets_white_space,
         .create_contextual_fragment = Editing::RustEditingHooks::create_contextual_fragment,
-        .inline_style_without_redundant_declarations = Editing::RustEditingHooks::inline_style_without_redundant_declarations,
         .materialized_legacy_font_color = Editing::RustEditingHooks::materialized_legacy_font_color,
         .script_edits_for_the_user = Editing::RustEditingHooks::script_edits_for_the_user,
         .did_make_user_edit = Editing::RustEditingHooks::did_make_user_edit,
@@ -4097,7 +4039,6 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .finish_editing_command = Editing::RustEditingHooks::finish_editing_command,
         .request_spell_check = Editing::RustEditingHooks::request_spell_check,
         .is_accepted_spelling_word = Editing::RustEditingHooks::is_accepted_spelling_word,
-        .spelling_markers_changed = Editing::RustEditingHooks::spelling_markers_changed,
         .request_writing_suggestion = Editing::RustEditingHooks::request_writing_suggestion,
         .writing_suggestion_changed = Editing::RustEditingHooks::writing_suggestion_changed,
         .can_draw_writing_suggestion_at = Editing::RustEditingHooks::can_draw_writing_suggestion_at,

@@ -34,7 +34,10 @@
 #include <LibGfx/Point.h>
 #include <LibGfx/ShareableBitmap.h>
 #include <LibGfx/Size.h>
+#include <LibIPC/ChannelEnd.h>
+#include <LibIPC/File.h>
 #include <LibIPC/Forward.h>
+#include <LibIPC/Reply.h>
 #include <LibMain/Main.h>
 #include <LibRequests/Forward.h>
 #include <LibURL/URL.h>
@@ -68,8 +71,12 @@
 #include <LibWebView/Profile.h>
 #include <LibWebView/Settings.h>
 #include <LibWebView/StorageJar.h>
+#include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebDriverSessionConfig.h>
 #include <RequestServer/SiteBinding.h>
+
+class CompositorWebContentServerEndpoint;
+class VideoPresentationClientEndpoint;
 
 #if defined(AK_OS_MACOS)
 #    include <LibIPC/TransportBootstrapMach.h>
@@ -186,7 +193,7 @@ public:
     // Grants the extension the optional permissions, as JSON that permissions.request() made in the document of the
     // page, once the user accepts the prompt that this has the UI show, and resolves the request with whether they were
     // granted. One prompt shows at a time.
-    void request_extension_permissions(Extension&, WebContentPage&, Web::HTML::CrossProcessId document_id, u64 request_id, String const& permissions_json);
+    void request_extension_permissions(Extension&, WebContentPage&, ExtensionAPIReply reply, String const& permissions_json);
     void answer_extension_permission_prompt(u64 request_id, bool accepted);
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/permissions/remove
     // Returns false if the change could not be kept, which then changes nothing.
@@ -421,8 +428,8 @@ public:
     ErrorOr<void> connect_web_content_to_compositor(WebContentClient&);
     // Hands the Compositor its end of a video presentation channel for the renderer. False if the renderer has no
     // Compositor connection to pair it with.
-    bool connect_video_presentation_to_compositor(WebContentClient&, IPC::TransportHandle compositor_end);
-    void connect_worker_to_compositor(WebWorkerClient&);
+    bool connect_video_presentation_to_compositor(WebContentClient&, IPC::ChannelEnd<VideoPresentationClientEndpoint> compositor_end);
+    void connect_worker_to_compositor(WebWorkerClient&, IPC::ChannelEnd<CompositorWebContentServerEndpoint> client, IPC::Reply<u64> reply);
     // Counts the Compositor processes that were launched, so that a client can tell which one it is connected to.
     u64 compositor_generation() const { return m_compositor_generation; }
     size_t compositor_restart_count() const { return m_compositor_restart_count; }
@@ -451,8 +458,8 @@ public:
     void show_context_in_remote_layer(u64 remote_layer_id, Optional<Web::CompositorContextId>, Compositing::RemoteLayerWaitForFrame);
     void set_remote_layer_fit(u64 remote_layer_id, Optional<Gfx::IntSize> fit_within);
     void begin_synchronized_resize(u64 remote_layer_id, u64 token);
-    void await_synchronized_resize_frame(u64 remote_layer_id, u64 token, Gfx::IntSize);
-    void commit_synchronized_resize(u64 remote_layer_id, u64 token);
+    void await_synchronized_resize_frame(u64 remote_layer_id, u64 token, Gfx::IntSize, Function<void(IPC::ReplyOr<void>)> on_reply);
+    void commit_synchronized_resize(u64 remote_layer_id, u64 token, Function<void(IPC::ReplyOr<void>)> on_reply);
     void take_frame_snapshot(Web::CompositorContextId, Function<void(Optional<Gfx::ShareableBitmap>)>);
     // Asks the Compositor for a screenshot that the page names the context and area of once it is sent the request. The
     // callback is called once the Compositor answers, or the page's process says it won't name them, or goes away.
@@ -480,8 +487,8 @@ public:
     virtual void open_url_in_new_tab(URL::URL const&, Web::HTML::ActivateTab, ViewImplementation const* source_view = nullptr) const;
     virtual void open_urls_in_new_tabs(ReadonlySpan<URL::URL>) const;
     virtual void open_url_in_new_window(URL::URL const&, IsPrivate) { }
-    virtual void open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor, Web::HTML::ActivateTab, ViewImplementation const* source_view = nullptr) const;
-    virtual void open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor, IsPrivate) { }
+    virtual void open_navigation_in_new_tab(WebContentPage::NavigationFromPage, Web::HTML::ActivateTab, ViewImplementation const* source_view = nullptr) const;
+    virtual void open_navigation_in_new_window(WebContentPage::NavigationFromPage, IsPrivate) { }
 
     virtual void resolve_external_url_handler(URL::URL const&, ExternalURLHandlerCallback callback) const { callback(nullptr); }
 
@@ -560,6 +567,7 @@ public:
     void set_shows_compositor_layers(bool);
 
     bool devtools_enabled() const { return m_devtools; }
+    Optional<u16> bound_devtools_port() const { return m_bound_devtools_port; }
     void dump_cookies() const;
     void crash_compositor_process();
     bool has_compositor_process() const { return m_compositor_client; }
@@ -670,7 +678,8 @@ private:
     ErrorOr<void> launch_devtools_server();
     // Returns whether the combined rules changed.
     ErrorOr<bool> load_content_blocker_lists();
-    void install_content_blocker_rules_in_ui_process();
+    ErrorOr<void> install_content_blocker_rules_in_ui_process(IPC::File const* compiled_rules_file, u64 compiled_rules_size);
+    void send_content_blockers(WebContentClient&);
     void apply_content_blocker_settings();
     void rebuild_content_blocker_list_paths();
     ByteString content_blocker_list_path(StringView identifier) const;
@@ -726,9 +735,7 @@ private:
     virtual void remove_indexed_database_change_listener(DevTools::TabDescription const&, u64) const override;
     virtual void inspect_tab(DevTools::TabDescription const&, OnTabInspectionComplete) const override;
     virtual void inspect_accessibility_tree(DevTools::TabDescription const&, OnAccessibilityTreeInspectionComplete) const override;
-    virtual void listen_for_dom_properties(DevTools::TabDescription const&, OnDOMNodePropertiesReceived) const override;
-    virtual void stop_listening_for_dom_properties(DevTools::TabDescription const&) const override;
-    virtual void inspect_dom_node(DevTools::TabDescription const&, DOMNodeProperties::Type, Web::UniqueNodeID, Optional<Web::CSS::PseudoElement>, JsonObject options = {}) const override;
+    virtual void inspect_dom_node(DevTools::TabDescription const&, DOMNodeProperties::Type, Web::UniqueNodeID, Optional<Web::CSS::PseudoElement>, JsonObject options, OnDOMNodePropertiesReceived) const override;
     virtual void clear_inspected_dom_node(DevTools::TabDescription const&) const override;
     virtual void start_node_picker(DevTools::TabDescription const&, OnNodePickerEvent) const override;
     virtual void stop_node_picker(DevTools::TabDescription const&) const override;
@@ -756,9 +763,7 @@ private:
     virtual void clone_dom_node(DevTools::TabDescription const&, Web::UniqueNodeID, OnDOMNodeEditComplete) const override;
     virtual void remove_dom_node(DevTools::TabDescription const&, Web::UniqueNodeID, OnDOMNodeEditComplete) const override;
     virtual void retrieve_style_sheets(DevTools::TabDescription const&, OnStyleSheetsReceived) const override;
-    virtual void retrieve_style_sheet_source(DevTools::TabDescription const&, Web::CSS::StyleSheetIdentifier const&) const override;
-    virtual void listen_for_style_sheet_sources(DevTools::TabDescription const&, OnStyleSheetSourceReceived) const override;
-    virtual void stop_listening_for_style_sheet_sources(DevTools::TabDescription const&) const override;
+    virtual void retrieve_style_sheet_source(DevTools::TabDescription const&, Web::CSS::StyleSheetIdentifier const&, OnStyleSheetSourceReceived) const override;
     virtual void retrieve_sources(DevTools::TabDescription const&, OnSourcesReceived) const override;
     virtual void retrieve_source(DevTools::TabDescription const&, Web::HTML::ScriptRegistryIdentifier, OnSourceReceived) const override;
     virtual void listen_for_sources(DevTools::TabDescription const&, OnSourceAvailable) const override;
@@ -833,6 +838,9 @@ private:
     OwnPtr<Gfx::FontService> m_font_service;
     JsonValue m_site_compatibility_data;
     Optional<Core::AnonymousBuffer> m_content_blocker_list_buffer;
+    // What the lists compile to, which every process that uses the rules maps. Absent where there are no rules.
+    Optional<IPC::File> m_compiled_content_blocker_rules;
+    u64 m_compiled_content_blocker_rules_size { 0 };
     RefPtr<Core::Timer> m_content_blocker_list_update_timer;
     ByteString m_instance_data_directory;
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
@@ -862,8 +870,7 @@ private:
         u64 prompt_id { 0 };
         NonnullRefPtr<Extension> extension;
         NonnullRefPtr<WebContentPage> page;
-        Web::HTML::CrossProcessId document_id;
-        u64 request_id { 0 };
+        ExtensionAPIReply reply;
         String permissions_json;
         // Whether the UI shows it, rather than a test answering it.
         bool is_shown { false };
@@ -910,7 +917,13 @@ private:
     OwnPtr<RequestServerManager> m_request_server_manager;
     OwnPtr<ImageDecoderManager> m_image_decoder_manager;
     RefPtr<CompositorClient> m_compositor_client;
-    Vector<WeakPtr<WebWorkerClient>> m_workers_awaiting_compositor;
+    struct PendingWorkerConnection {
+        WeakPtr<WebWorkerClient> worker;
+        IPC::ChannelEnd<CompositorWebContentServerEndpoint> client;
+        IPC::Reply<u64> reply;
+    };
+    Vector<PendingWorkerConnection> m_workers_awaiting_compositor;
+    i32 m_next_web_content_connection_id { 0 };
 
     struct PendingScreenshot {
         WeakPtr<WebContentClient> client;
@@ -969,8 +982,8 @@ private:
     HashTable<NonnullRefPtr<WebContentClient>> m_web_content_clients;
     bool m_has_queued_task_to_launch_spare_web_content_process { false };
     u64 m_next_page_or_compositor_context_id { 1 };
-    u64 m_next_cross_process_id_namespace { 1 };
-    Web::HTML::CrossProcessIdAllocator m_ui_process_cross_process_id_allocator;
+    u64 m_next_cross_process_id_namespace { Web::HTML::CrossProcessId::first_renderer_namespace_id };
+    Web::HTML::CrossProcessIdAllocator m_ui_process_cross_process_id_allocator { .namespace_id = Web::HTML::CrossProcessId::hub_namespace_id };
 
     OwnPtr<DownloadStore> m_download_store;
     RefPtr<BrowsingSession> m_default_session;
@@ -1031,6 +1044,7 @@ private:
 #endif
 
     OwnPtr<DevTools::DevToolsServer> m_devtools;
+    Optional<u16> m_bound_devtools_port;
     OwnPtr<DevTools::FirefoxClient> m_devtools_client;
 
     mutable HashMap<u64, u64> m_navigation_listener_ids;

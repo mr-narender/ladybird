@@ -44,12 +44,18 @@ namespace Web::Bindings {
 //     declared on the Rust side in Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs.
 extern "C" {
 Wrappable* web_bindings_wrappable_relevant_global_impl(Wrappable*);
+u16 web_bindings_wrappable_interface_name(Wrappable*);
 RustInterfaceCell* web_bindings_wrappable_rust_interface_owner(Wrappable*, u16* interface_name);
 }
 
 Wrappable* web_bindings_wrappable_relevant_global_impl(Wrappable* wrappable)
 {
     return wrappable->relevant_global_impl().ptr();
+}
+
+u16 web_bindings_wrappable_interface_name(Wrappable* wrappable)
+{
+    return to_underlying(wrappable->interface_name());
 }
 
 RustInterfaceCell* web_bindings_wrappable_rust_interface_owner(Wrappable* wrappable, u16* interface_name)
@@ -76,7 +82,8 @@ u8 web_navigator_compatibility_mode();
 bool web_bindings_settings_object_exposes_experimental_member(HTML::EnvironmentSettingsObject*, ReadonlyBytes name);
 void web_bindings_for_each_active_window(void* ctx, void (*on_window)(void*, HTML::Window*));
 DOM::Document* web_bindings_window_associated_document(HTML::Window*);
-u64 web_bindings_window_page_id(HTML::Window*);
+PageClient* web_bindings_window_page_client(HTML::Window*);
+HTML::BrowsingContext* web_bindings_window_browsing_context(HTML::Window*);
 bool web_bindings_window_pdf_viewer_supported(HTML::Window*);
 bool web_bindings_window_is_webdriver_active(HTML::Window*);
 MediaCapture::MediaDevices* web_bindings_window_media_devices(HTML::Window*);
@@ -85,7 +92,7 @@ bool web_bindings_window_has_transient_activation(HTML::Window*);
 void web_bindings_window_consume_user_activation(HTML::Window*);
 void web_bindings_window_give_transient_activation(HTML::Window*);
 bool web_bindings_wrappable_is_dedicated_worker_global_scope(Wrappable*);
-void web_bindings_guess_mime_type_based_on_filename(u8 const* name, size_t name_length, void* ctx, void (*on_mime_type)(void*, u8 const*, size_t));
+void web_bindings_mime_type_for_upload(u8 const* name, size_t name_length, void* ctx, void (*on_mime_type)(void*, u8 const*, size_t));
 
 // What the bucket file system of an environment answered, declared on the Rust side in
 // Libraries/LibWeb/Bindings/Rust/src/file_system/entry.rs.
@@ -132,9 +139,6 @@ bool web_bindings_document_is_fully_active_descendant_of_a_top_level_traversable
 DOM::DocumentObserver* web_bindings_document_observe_visibility_state(DOM::Document*, GC::Cell*, void (*steps)(GC::Cell*, bool visible));
 bool web_bindings_document_has_been_destroyed(DOM::Document*);
 URL::FFI::RustUrl web_bindings_document_url(DOM::Document*);
-void web_bindings_document_base_url(DOM::Document*, void* url, void (*on_url)(void*, URL::FFI::RustUrl const*));
-void web_bindings_document_fallback_base_url(DOM::Document*, void* url, void (*on_url)(void*, URL::FFI::RustUrl const*));
-void web_bindings_document_encoding_parse_url(DOM::Document*, FlatPtr url, void* parsed_url, void (*on_url)(void*, URL::FFI::RustUrl const*));
 HTML::PolicyContainer* web_bindings_document_policy_container(DOM::Document*);
 HTML::PolicyContainer* web_bindings_policy_container_clone(HTML::PolicyContainer const*);
 void web_bindings_policy_container_unref(HTML::PolicyContainer const*);
@@ -167,7 +171,6 @@ HTML::WindowProxy* web_bindings_window_proxy_in_world(HTML::WindowProxy* window_
 bool web_bindings_a_require_trusted_types_for_directive_was_made();
 void* web_bindings_element_attribute_map(void* element);
 void* web_bindings_relevant_settings_object_of_node_document(void* node);
-size_t web_bindings_encoding_parse_and_serialize_url_relative_to_node_document(void* node, size_t url);
 u8 web_bindings_take_hook_exception(DOM::RustFFI::HookException* exception, u8* simple_exception_type, FlatPtr* message, WebIDL::DOMException** dom_exception);
 bool web_bindings_extract_an_origin(Wrappable* wrappable, void* ctx, void (*on_origin)(void*, URL::FFI::FfiOrigin const*));
 
@@ -195,15 +198,6 @@ void* web_bindings_relevant_settings_object_of_node_document(void* node)
     return &document.relevant_settings_object();
 }
 
-size_t web_bindings_encoding_parse_and_serialize_url_relative_to_node_document(void* node, size_t url)
-{
-    auto& document = static_cast<DOM::Node*>(static_cast<GC::Cell*>(node))->document();
-    auto url_string = document.encoding_parse_and_serialize_url(Utf16String::from_raw(static_cast<FlatPtr>(url)));
-    if (!url_string.has_value())
-        return 0;
-    return static_cast<size_t>(move(*url_string).into_raw());
-}
-
 bool web_bindings_settings_object_exposes_experimental_member(HTML::EnvironmentSettingsObject* settings_object, ReadonlyBytes name)
 {
     return HTML::WindowOrWorkerGlobalScopeMixin::expose_experimental_interface(*settings_object, StringView { name });
@@ -228,9 +222,14 @@ DOM::Document* web_bindings_window_associated_document(HTML::Window* window)
     return &window->associated_document();
 }
 
-u64 web_bindings_window_page_id(HTML::Window* window)
+PageClient* web_bindings_window_page_client(HTML::Window* window)
 {
-    return window->page().client().id().value();
+    return &window->page().client();
+}
+
+HTML::BrowsingContext* web_bindings_window_browsing_context(HTML::Window* window)
+{
+    return window->associated_document().browsing_context().ptr();
 }
 
 bool web_bindings_window_pdf_viewer_supported(HTML::Window* window)
@@ -320,9 +319,9 @@ void web_bindings_file_system_request(HTML::EnvironmentSettingsObject* environme
     }
 }
 
-void web_bindings_guess_mime_type_based_on_filename(u8 const* name, size_t name_length, void* ctx, void (*on_mime_type)(void*, u8 const*, size_t))
+void web_bindings_mime_type_for_upload(u8 const* name, size_t name_length, void* ctx, void (*on_mime_type)(void*, u8 const*, size_t))
 {
-    auto mime_type = Core::guess_mime_type_based_on_filename({ name, name_length });
+    auto mime_type = Core::mime_type_for_upload({ name, name_length });
     on_mime_type(ctx, mime_type.bytes().data(), mime_type.length());
 }
 
@@ -396,30 +395,6 @@ bool web_bindings_document_has_been_destroyed(DOM::Document* document)
 URL::FFI::RustUrl web_bindings_document_url(DOM::Document* document)
 {
     return document->url().to_rust();
-}
-
-void web_bindings_document_base_url(DOM::Document* document, void* url, void (*on_url)(void*, URL::FFI::RustUrl const*))
-{
-    // NB: The base URL is a temporary that the Rust URL may point into, so it is lent for the call.
-    auto base_url = document->base_url();
-    auto rust_url = base_url.to_rust();
-    on_url(url, &rust_url);
-}
-
-void web_bindings_document_fallback_base_url(DOM::Document* document, void* url, void (*on_url)(void*, URL::FFI::RustUrl const*))
-{
-    auto fallback_base_url = document->fallback_base_url();
-    auto rust_url = fallback_base_url.to_rust();
-    on_url(url, &rust_url);
-}
-
-void web_bindings_document_encoding_parse_url(DOM::Document* document, FlatPtr url, void* parsed_url, void (*on_url)(void*, URL::FFI::RustUrl const*))
-{
-    auto result = document->encoding_parse_url(Utf16String::from_raw(url));
-    if (!result.has_value())
-        return;
-    auto rust_url = result->to_rust();
-    on_url(parsed_url, &rust_url);
 }
 
 HTML::PolicyContainer* web_bindings_document_policy_container(DOM::Document* document)

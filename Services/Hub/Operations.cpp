@@ -6,7 +6,7 @@
 
 #include <Hub/Application.h>
 #include <Hub/ConnectionFromUI.h>
-#include <Hub/HubReplies.h>
+#include <Hub/HubCalls.h>
 #include <Hub/HubRustFFI.h>
 #include <Hub/HubServerEndpoint.h>
 #include <Hub/Proxies.h>
@@ -184,7 +184,7 @@ void hub_initialize(void* reply)
     state.raw_urls = options.raw_urls;
     state.new_window = options.new_window;
     state.crash_report_directory = WebView::CrashReportStore::the().directory();
-    state.devtools_port = options.devtools_port;
+    state.devtools_port = Application::the().devtools_enabled() ? Application::the().bound_devtools_port() : options.devtools_port;
     auto const& profile = Application::profile();
     state.config_directory = profile.paths().config;
     state.data_directory = profile.paths().data;
@@ -427,10 +427,10 @@ void hub_forget_state_of_discarded_tab(u64 discarded_tab_state_id)
     WebView::ViewImplementation::forget_state_of_discarded_tab(discarded_tab_state_id);
 }
 
-void hub_release_held_source_of_navigation(Arguments::ReleaseHeldSourceOfNavigation& arguments)
+void hub_release_held_navigation(Arguments::ReleaseHeldNavigation& arguments)
 {
     auto& navigation_id = arguments.navigation_id;
-    WebView::WebContentPage::release_held_source_of_navigation(navigation_id);
+    (void)WebView::WebContentPage::take_held_navigation(navigation_id);
 }
 
 size_t hub_current_history_step_index(View const* view)
@@ -461,13 +461,12 @@ void hub_view_page_description(View* view, void* reply)
     return respond(reply, page.url, page.user_agent, page.viewport_size, page.device_pixel_ratio, page.zoom_level);
 }
 
-void hub_view_load_navigation(View* view, Arguments::ViewLoadNavigation& arguments)
+void hub_view_load_held_navigation(View* view, Arguments::ViewLoadHeldNavigation& arguments)
 {
-    auto& navigation = arguments.navigation;
-    if (view)
-        view->load(move(navigation));
-    else
-        WebView::WebContentPage::release_held_source_of_navigation(navigation.navigation_id);
+    auto& navigation_id = arguments.navigation_id;
+    auto navigation = WebView::WebContentPage::take_held_navigation(navigation_id);
+    if (view && navigation.has_value())
+        view->load(navigation.release_value());
 }
 
 void hub_view_translate_to(View* view, Arguments::ViewTranslateTo& arguments)
@@ -492,23 +491,9 @@ void hub_view_prefer_higher_quality_translation(View* view, bool prefers_higher_
     view->page_translation().prefer_higher_quality_models(prefers_higher_quality);
 }
 
-void hub_view_download_url(View* view, Arguments::ViewDownloadUrl& arguments)
-{
-    auto& [url, prompt_for_path, image_mime_type] = arguments;
-    view->download_url(url, prompt_for_path ? WebView::ViewImplementation::PromptForPath::Yes : WebView::ViewImplementation::PromptForPath::No, image_mime_type);
-}
-
 void hub_view_click_extension_menu_item(View* view, u64 item_id, u32 modifiers)
 {
     WebView::ExtensionMenus::click(*view, item_id, modifiers);
-}
-
-void hub_view_authentication_closed(View* view, u64 request_id, Arguments::ViewAuthenticationClosed& arguments)
-{
-    if (arguments.username.has_value())
-        view->authentication_closed(request_id, WebView::AuthenticationStore::Credentials { arguments.username->to_byte_string(), arguments.password.to_byte_string() });
-    else
-        view->authentication_closed(request_id, {});
 }
 
 void hub_view_save_screenshot(View* view, Arguments::ViewSaveScreenshot& arguments)
@@ -518,47 +503,63 @@ void hub_view_save_screenshot(View* view, Arguments::ViewSaveScreenshot& argumen
         view->save_screenshot(*bitmap.bitmap());
 }
 
-void hub_view_request_selected_text(View* view, u64 request_id)
+class Answer {
+    AK_MAKE_NONCOPYABLE(Answer);
+
+public:
+    explicit Answer(PendingReply* reply)
+        : m_reply(reply)
+    {
+    }
+
+    Answer(Answer&& other)
+        : m_reply(exchange(other.m_reply, nullptr))
+    {
+    }
+
+    ~Answer()
+    {
+        if (m_reply)
+            hub_finish_reply(m_reply, false, {}, {});
+    }
+
+    void operator()(IPC::ReplyOr<void> result)
+    {
+        if (!result.is_error())
+            hub_finish_reply(exchange(m_reply, nullptr), true, {}, {});
+    }
+
+    void operator()(auto const& value)
+    {
+        IPC::MessageBuffer buffer;
+        IPC::Encoder encoder { buffer };
+        MUST(encoder.encode(value));
+        auto attachments = IPC::release_raw_attachments(buffer.take_attachments());
+        hub_finish_reply(exchange(m_reply, nullptr), true, buffer.data().span(), attachments);
+    }
+
+private:
+    PendingReply* m_reply;
+};
+
+void hub_view_request_selected_text(View* view, PendingReply* reply)
 {
-    auto view_id = view->view_id();
-    auto promise = view->selected_text();
-    promise->when_resolved([view_id, request_id](ByteString& text) {
-        if (auto* ui = ConnectionFromUI::the())
-            ui->send<Messages::HubClient::ViewSelectedText>(view_id, request_id, text);
-    });
-    promise->when_rejected([view_id, request_id](Error const&) {
-        if (auto* ui = ConnectionFromUI::the())
-            ui->send<Messages::HubClient::ViewSelectedText>(view_id, request_id, Optional<ByteString> {});
-    });
+    view->selected_text()->when_resolved([reply = Answer { reply }](ByteString& text) mutable { reply(text); });
 }
 
-void hub_view_request_close_preflight(View* view, u64 request_id)
+void hub_view_request_close_preflight(View* view, PendingReply* reply)
 {
-    auto view_id = view->view_id();
-    view->request_close_preflight([view_id, request_id](bool may_close) {
-        if (auto* ui = ConnectionFromUI::the())
-            ui->send<Messages::HubClient::ViewClosePreflightFinished>(view_id, request_id, may_close);
-    });
+    view->request_close_preflight(Answer { reply });
 }
 
-void hub_view_request_page_dumps(View* view, u64 request_id)
+void hub_view_request_page_dumps(View* view, PendingReply* reply)
 {
-    auto view_id = view->view_id();
-    auto promise = WebView::WebCompatReport::request_page_dumps(*view);
-    promise->when_resolved([view_id, request_id](String& dumps) {
-        if (auto* ui = ConnectionFromUI::the())
-            ui->send<Messages::HubClient::ViewPageDumps>(view_id, request_id, dumps);
-    });
-    promise->when_rejected([view_id, request_id](Error const&) {
-        if (auto* ui = ConnectionFromUI::the())
-            ui->send<Messages::HubClient::ViewPageDumps>(view_id, request_id, Optional<String> {});
-    });
+    WebView::WebCompatReport::request_page_dumps(*view)->when_resolved([reply = Answer { reply }](String& dumps) mutable { reply(dumps); });
 }
 
-void hub_request_platform_features_description(u64 request_id)
+void hub_request_platform_features_description(PendingReply* reply)
 {
-    if (auto* ui = ConnectionFromUI::the())
-        ui->send<Messages::HubClient::PlatformFeaturesDescription>(request_id, Application::the().describe_platform_features_for_report({}));
+    Answer { reply }(Application::the().describe_platform_features_for_report({}));
 }
 
 void hub_extension_command_activated(View* view, Arguments::ExtensionCommandActivated& arguments)
@@ -698,12 +699,6 @@ void hub_window_did_report(Arguments::WindowDidReport& arguments)
     (void)WebView::ExtensionTabs::window_did_report(report);
 }
 
-void hub_window_request_done(u64 request_id, Arguments::WindowRequestDone& arguments)
-{
-    auto& [error, window_key] = arguments;
-    WebView::ExtensionTabs::window_request_done(request_id, move(error), window_key);
-}
-
 void hub_update_settings(u64 change_id, Arguments::UpdateSettings& arguments)
 {
     auto& changes_json = arguments.changes_json;
@@ -783,28 +778,17 @@ void hub_view_load(View* view, Arguments::ViewLoad& arguments)
     view->load_from_browser_ui(*url, history_behavior);
 }
 
-void hub_view_check_single_word_search(View* view, u64 lookup_id, Arguments::ViewCheckSingleWordSearch& arguments)
+void hub_view_check_single_word_search(View* view, Arguments::ViewCheckSingleWordSearch& arguments, PendingReply* reply)
 {
-    WebView::check_single_word_search(arguments.input, view->session(), [view_id = view->view_id(), lookup_id](URL::URL url) {
-        if (auto* ui = ConnectionFromUI::the())
-            ui->send<Messages::HubClient::ViewSingleWordHostResolved>(view_id, lookup_id, url);
-    });
+    WebView::check_single_word_search(arguments.input, view->session(), Answer { reply });
 }
 
 void hub_page_host_create(u64 page_host_id)
 {
-    WebView::PageHost::create(page_host_id,
-        {
-            .on_remote_layer_change = [page_host_id](Compositing::RemoteLayerHostHandle host_handle) {
-                if (auto* ui = ConnectionFromUI::the())
-                    ui->send<Messages::HubClient::PageHostSetRemoteLayer>(page_host_id, host_handle); },
-            .on_synchronized_resize_frame_held = [page_host_id](u64 token) {
-                if (auto* ui = ConnectionFromUI::the())
-                    hub_resize_frame_held(&ui->service(), page_host_id, token); },
-            .on_synchronized_resize_committed = [page_host_id](u64 token) {
-                if (auto* ui = ConnectionFromUI::the())
-                    hub_resize_committed(&ui->service(), page_host_id, token); },
-        });
+    WebView::PageHost::create(page_host_id, [page_host_id](Compositing::RemoteLayerHostHandle host_handle) {
+        if (auto* ui = ConnectionFromUI::the())
+            ui->send<Messages::HubClient::PageHostSetRemoteLayer>(page_host_id, host_handle);
+    });
 }
 
 void hub_page_host_destroy(u64 page_host_id)
@@ -824,22 +808,20 @@ void hub_page_host_begin_synchronized_resize(u64 page_host_id, u64 token)
         page_host->begin_synchronized_resize(token);
 }
 
-bool hub_page_host_await_synchronized_resize_frame(u64 page_host_id, u64 token, i32 width, i32 height)
+void hub_page_host_await_synchronized_resize_frame(u64 page_host_id, u64 token, Arguments::PageHostAwaitSynchronizedResizeFrame& arguments, PendingReply* reply)
 {
-    auto* page_host = WebView::PageHost::find(page_host_id);
-    if (!page_host)
-        return false;
-    page_host->await_synchronized_resize_frame(token, { width, height });
-    return true;
+    if (auto* page_host = WebView::PageHost::find(page_host_id))
+        page_host->await_synchronized_resize_frame(token, arguments.size, Answer { reply });
+    else
+        Answer { reply }({});
 }
 
-bool hub_page_host_commit_synchronized_resize(u64 page_host_id, u64 token)
+void hub_page_host_commit_synchronized_resize(u64 page_host_id, u64 token, PendingReply* reply)
 {
-    auto* page_host = WebView::PageHost::find(page_host_id);
-    if (!page_host)
-        return false;
-    page_host->commit_synchronized_resize(token);
-    return true;
+    if (auto* page_host = WebView::PageHost::find(page_host_id))
+        page_host->commit_synchronized_resize(token, Answer { reply });
+    else
+        Answer { reply }({});
 }
 
 void hub_view_set_page_host(View* view, u64 const* page_host_id)
@@ -851,13 +833,9 @@ void hub_view_set_page_host(View* view, u64 const* page_host_id)
         current_page_host->remove_view(*view);
 }
 
-void hub_view_take_frame_snapshot(View* view, u64 request_id)
+void hub_view_take_frame_snapshot(View* view, PendingReply* reply)
 {
-    auto view_id = view->view_id();
-    view->take_frame_snapshot([view_id, request_id](Optional<Gfx::ShareableBitmap> snapshot) {
-        if (auto* ui = ConnectionFromUI::the())
-            ui->send<Messages::HubClient::ViewDidTakeFrameSnapshot>(view_id, request_id, move(snapshot));
-    });
+    view->take_frame_snapshot(Answer { reply });
 }
 
 void hub_view_paste(View* view, Arguments::ViewPaste& arguments)

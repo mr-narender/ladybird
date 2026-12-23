@@ -14,11 +14,9 @@
 #include <LibFetch/Loader/ContentBlocker.h>
 #include <LibFetch/Loader/LoaderConfig.h>
 #include <LibWeb/CSS/Enums.h>
-#include <LibWeb/CSS/FontFaceSet.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/RustMediaList.h>
-#include <LibWeb/CSS/StyleComputeFFI.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleScope.h>
@@ -219,12 +217,12 @@ void StyleScope::build_user_style_sheet_if_needed() const
         auto selectors = current_loader_config()->config.site_compatibility->data.selectors_to_hide(top_level_origin, origin);
         for (auto const& selector : selectors) {
             auto text = Utf16String::from_utf8(selector);
-            auto parsed = parse_selector(params, text.utf16_view());
-            if (!parsed.has_value())
+            size_t serialized = 0;
+            if (!StyleEngineFFI::rust_css_serialize_selector_text(text.raw_identity(), &serialized))
                 continue;
             source.append_ascii('\n');
-            auto serialized = serialize_a_group_of_selectors(*parsed);
-            source.append(serialized.utf16_view());
+            auto serialized_selector = Utf16String::adopt_raw(serialized);
+            source.append(serialized_selector.utf16_view());
             source.append_ascii(" { display: none !important; }"sv);
         }
     }
@@ -388,12 +386,6 @@ void StyleEngineFFI::web_css_note_counter_style_scope_to_settle(DOM::Node const*
 {
     auto& shadow_root = const_cast<DOM::ShadowRoot&>(as<DOM::ShadowRoot>(*shadow_root_node));
     shadow_root.document().note_counter_style_scope_to_settle(shadow_root);
-}
-
-void StyleEngineFFI::web_css_lend_document_length_resolution_context(DOM::Node const* document, void* context, void (*call)(void*, void const*))
-{
-    auto length_resolution_context = to_ffi_length_resolution_context(Length::ResolutionContext::for_document(as<DOM::Document>(*document)));
-    call(context, &length_resolution_context);
 }
 
 void StyleEngineFFI::web_css_for_each_shadow_root(DOM::Node const* document, void* context, void (*callback)(void*, DOM::Node const*))

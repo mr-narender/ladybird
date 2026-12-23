@@ -474,8 +474,8 @@ pub unsafe extern "C" fn render_state_take_visual_context_tree_compositor_update
         .replace(false)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_update_visual_viewport_transform(
+/// Moves and scales what `host`'s document paints to its visual viewport as `inputs` have it.
+pub(crate) fn update_visual_viewport_transform(
     host: &crate::render_state::DocumentHost,
     read: &crate::render_state::BegunRead,
     inputs: FfiVisualContextTreeInputs,
@@ -811,8 +811,7 @@ fn frame_inputs(
 /// # Safety
 ///
 /// `host` must be the live document host of the live document `document`, on its document's thread, and the text
-/// fragment ranges must be live. Input arrays and byte buffers must be valid and immutable for this call; fonts for
-/// enabled overlays must be live `Gfx::Font`s.
+/// fragment ranges must be live. Input arrays and byte buffers must be valid and immutable for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn render_state_record_display_list(
     document: &crate::dom::node::NodeCell,

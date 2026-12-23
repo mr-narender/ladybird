@@ -30,7 +30,6 @@
 #include <LibHTTP/Cookie/ParsedCookie.h>
 #include <LibIPC/Transport.h>
 #include <LibURL/Parser.h>
-#include <LibWeb/Bindings/CSS.h>
 #include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
@@ -79,6 +78,7 @@
 #include <LibWeb/WebDriver/Properties.h>
 #include <LibWeb/WebDriver/Screenshot.h>
 #include <LibWeb/WebDriver/UserPrompt.h>
+#include <LibWebCommon/Bindings/CSS.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
 #include <LibWebCommon/WebDriver/Screenshot.h>
 #include <WebContent/PageClient.h>
@@ -224,12 +224,6 @@ NonnullRefPtr<WebDriverConnection> WebDriverConnection::create(PageClient& page_
 WebDriverConnection::WebDriverConnection(PageClient& page_client)
     : m_page_client(page_client)
 {
-    page_client.page().set_window_rect_observer(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr()), [](auto& connection, Web::DevicePixelRect rect, u64 request_id) {
-        if (!connection)
-            return;
-        if (connection->m_pending_window_rect_requests.remove(request_id) && connection->m_pending_window_rect_requests.is_empty())
-            connection->driver_execution_complete(serialize_rect(rect.to_type<int>()));
-    }));
     page_client.page().set_is_webdriver_active(true);
 }
 
@@ -238,16 +232,18 @@ void WebDriverConnection::driver_execution_complete(Web::WebDriver::Response res
     if (!m_current_command_id.has_value())
         return;
 
-    m_pending_window_rect_requests.clear();
+    m_pending_window_rect_requests = 0;
 
-    auto command_id = m_current_command_id.release_value();
-    m_page_client->webdriver_command_complete(command_id, move(response));
+    m_current_command_id.clear();
+    auto on_complete = exchange(m_on_command_complete, nullptr);
+    on_complete->function()(move(response));
 }
 
-void WebDriverConnection::run_command(u64 command_id, Optional<Web::HTML::CrossProcessId> navigable_id, String const& name, JsonValue payload, Vector<String> arguments, Optional<Compositing::ScreenshotRequestId> screenshot_request_id)
+void WebDriverConnection::run_command(u64 command_id, Optional<Web::HTML::CrossProcessId> navigable_id, String const& name, JsonValue payload, Vector<String> arguments, Optional<Compositing::ScreenshotRequestId> screenshot_request_id, GC::Ref<GC::Function<void(Web::WebDriver::Response)>> on_complete)
 {
     VERIFY(!m_current_command_id.has_value());
     m_current_command_id = command_id;
+    m_on_command_complete = on_complete;
 
     auto& page = m_page_client->page();
     GC::Ptr<Web::HTML::Navigable> navigable = navigable_id.has_value() ? page.navigable_with_id(*navigable_id) : GC::Ptr { page.top_level_traversable() };
@@ -417,6 +413,7 @@ void WebDriverConnection::set_session_config(Web::WebDriver::PageLoadStrategy pa
 void WebDriverConnection::visit_edges(GC::Cell::Visitor& visitor)
 {
     visitor.visit(m_page_client);
+    visitor.visit(m_on_command_complete);
     visitor.visit(m_current_browsing_context);
     visitor.visit(m_element_locator);
     visitor.visit(m_action_executor);
@@ -760,18 +757,16 @@ Web::WebDriver::Response WebDriverConnection::set_window_rect(JsonValue payload)
             if (width.has_value() && height.has_value()) {
                 // a. Set the width, in CSS pixels, of the operating system window containing the current top-level browsing context, including any browser chrome and externally drawn window decorations to a value that is as close as possible to width.
                 // b. Set the height, in CSS pixels, of the operating system window containing the current top-level browsing context, including any browser chrome and externally drawn window decorations to a value that is as close as possible to height.
-                auto request_id = connection->register_window_rect_request();
-                page.client().page_did_request_resize_window({ *width, *height }, request_id);
+                page.client().page_did_request_resize_window({ *width, *height }, connection->window_rect_completion());
             }
 
             // 12. If x and y are not null:
             if (x.has_value() && y.has_value()) {
                 // a. Run the implementation-specific steps to set the position of the operating system level window containing the current top-level browsing context to the position given by the x and y coordinates.
-                auto request_id = connection->register_window_rect_request();
-                page.client().page_did_request_reposition_window({ *x, *y }, request_id);
+                page.client().page_did_request_reposition_window({ *x, *y }, connection->window_rect_completion());
             }
 
-            if (connection->m_pending_window_rect_requests.is_empty())
+            if (connection->m_pending_window_rect_requests == 0)
                 connection->driver_execution_complete(serialize_rect(compute_window_rect(page)));
         }));
     }));
@@ -2836,15 +2831,18 @@ void WebDriverConnection::maximize_the_window()
     // To maximize the window, given an operating system level window with an associated top-level browsing context, run
     // the implementation-specific steps to transition the operating system level window into the maximized window state.
     // Return when the window has completed the transition, or within an implementation-defined timeout.
-    auto request_id = register_window_rect_request();
-    current_top_level_browsing_context()->page().client().page_did_request_maximize_window(request_id);
+    current_top_level_browsing_context()->page().client().page_did_request_maximize_window(window_rect_completion());
 }
 
-u64 WebDriverConnection::register_window_rect_request()
+Function<void()> WebDriverConnection::window_rect_completion()
 {
-    auto request_id = m_next_window_rect_request_id++;
-    m_pending_window_rect_requests.set(request_id);
-    return request_id;
+    ++m_pending_window_rect_requests;
+    return [connection = make_weak_ptr(), command_id = m_current_command_id] {
+        if (!connection || command_id != connection->m_current_command_id)
+            return;
+        if (--connection->m_pending_window_rect_requests == 0)
+            connection->driver_execution_complete(serialize_rect(compute_window_rect(connection->m_page_client->page())));
+    };
 }
 
 // https://w3c.github.io/webdriver/#dfn-iconify-the-window

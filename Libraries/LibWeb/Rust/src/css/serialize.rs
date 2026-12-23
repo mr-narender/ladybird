@@ -20,6 +20,7 @@ use crate::css::style_value::{
     RandomValueSharingPayload, RatioPayload, RayPayload, RectPayload, ScrollbarColorPayload, ShadowPayload,
     ShorthandPayload, TransformationPayload, UnresolvedPayload, UrlPayload,
 };
+use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
 use std::fmt::Write;
 
 mod declarations;
@@ -29,7 +30,7 @@ use crate::css::css_enums::keyword;
 use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::display::FfiDisplay;
 use crate::css::parser::component_value::{ComponentSerializationMode, serialize_component_values_into};
-pub(crate) use declarations::{serialize_a_css_declaration_block, shorthand_value_of_longhands};
+pub(crate) use declarations::{serialize_a_css_declaration_block, shorthand_value, shorthand_value_of_longhands};
 
 use crate::css::style_value::{
     BasicShapeData, COUNTER_FUNCTION_COUNTERS, RetainedColorStopList, RetainedString, StyleValueData,
@@ -432,8 +433,7 @@ fn source_texts_equal(
     first: &[crate::css::parser::component_value::ComponentValue],
     second: &[crate::css::parser::component_value::ComponentValue],
 ) -> bool {
-    use crate::css::css_tokenizer::ParserTokenKind;
-    use crate::css::parser::component_value::{ComponentKind, ComponentValue, source_is_whitespace};
+    use crate::css::parser::component_value::{ComponentKind, ComponentValue};
     fn opening(value: &ComponentValue) -> impl Iterator<Item = u16> + '_ {
         value.original_source_text.iter().take(value.opening_source_length)
     }
@@ -449,16 +449,6 @@ fn source_texts_equal(
             .iter()
             .zip(second)
             .all(|(first, second)| match (&first.kind, &second.kind) {
-                // NB: A whitespace token that stands for a comment is not spelled the same wherever the engine rewrote
-                //     it, so it matches any whitespace token.
-                (
-                    ComponentKind::Token(ParserTokenKind::Whitespace),
-                    ComponentKind::Token(ParserTokenKind::Whitespace),
-                ) if !source_is_whitespace(&first.original_source_text)
-                    || !source_is_whitespace(&second.original_source_text) =>
-                {
-                    true
-                }
                 (ComponentKind::Token(_), ComponentKind::Token(_)) => {
                     first.original_source_text.iter().eq(second.original_source_text.iter())
                 }
@@ -486,23 +476,10 @@ fn source_texts_equal(
             })
 }
 
-pub(crate) fn original_component_values_source(
-    values: &[crate::css::parser::component_value::ComponentValue],
-) -> Option<Vec<u16>> {
-    let mut source = Vec::new();
-    for value in values {
-        if value.original_source_text.len() == 0 {
-            return None;
-        }
-        value.original_source_text.append_to(&mut source);
-    }
-    Some(source)
-}
-
 pub(crate) fn trim_ascii_whitespace_start(value: &[u16]) -> &[u16] {
     let start = value
         .iter()
-        .position(|unit| !matches!(*unit, 0x09 | 0x0a | 0x0c | 0x0d | 0x20))
+        .position(|unit| !is_ascii_whitespace(*unit))
         .unwrap_or(value.len());
     &value[start..]
 }

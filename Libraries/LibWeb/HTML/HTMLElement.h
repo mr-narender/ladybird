@@ -10,7 +10,6 @@
 #include <AK/Optional.h>
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16View.h>
-#include <LibWeb/Bindings/HTMLElement.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/HTML/EventNames.h>
@@ -18,6 +17,7 @@
 #include <LibWeb/HTML/GlobalEventHandlers.h>
 #include <LibWeb/HTML/HTMLOrSVGOrMathMLElement.h>
 #include <LibWeb/HTML/TokenizedFeatures.h>
+#include <LibWebCommon/Bindings/HTMLElement.h>
 
 namespace Web::HTML {
 
@@ -169,7 +169,7 @@ protected:
 
     [[nodiscard]] Utf16String get_the_text_steps();
 
-    static void set_own_inline_style(DOM::Element&, CSS::CSSStyleProperties const& defaults);
+    static void set_own_inline_style(DOM::Element&, CSS::RustDeclarationBlock const& defaults);
 
     virtual void computed_properties_changed() override;
     virtual bool needs_preparation_for_style_computation() const override;

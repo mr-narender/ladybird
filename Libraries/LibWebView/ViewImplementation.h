@@ -13,6 +13,7 @@
 #include <AK/HashFunctions.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
+#include <AK/IntrusiveList.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
@@ -37,7 +38,7 @@
 #include <LibGfx/SharedImage.h>
 #include <LibGfx/SharedImageBuffer.h>
 #include <LibHTTP/Header.h>
-#include <LibIPC/BufferCopiedOnReceipt.h>
+#include <LibIPC/ReplyScope.h>
 #include <LibRequests/CacheState.h>
 #include <LibRequests/Forward.h>
 #include <LibRequests/NetworkError.h>
@@ -57,6 +58,7 @@
 #include <LibWebCommon/HTML/MuteState.h>
 #include <LibWebCommon/HTML/NavigationParamsDescriptor.h>
 #include <LibWebCommon/HTML/PreparedNavigationDescriptor.h>
+#include <LibWebCommon/HTML/ResourceRequestSettings.h>
 #include <LibWebCommon/HTML/Scripting/ScriptRegistryTypes.h>
 #include <LibWebCommon/HTML/SelectItem.h>
 #include <LibWebCommon/Page/DragEvent.h>
@@ -156,6 +158,7 @@ class WEBVIEW_API ViewImplementation
     friend class WebContentClient;
     friend class WebContentPage;
     friend class CanonicalTraversable;
+    friend class PageTranslation;
 
 public:
     // Tells the processes of the pages of the view whether speculative connections and lookups are made.
@@ -293,7 +296,6 @@ public:
     void request_discard(DiscardReason);
     // The UI may keep a tab that the Hub asked it to discard, such as one with an unfinished edit of its address.
     void did_decline_discard();
-    void did_save_session_history_entry_states(Badge<WebContentPage>, WebContentPage&);
 
     // Whether the view shows its frames from CPU memory for now, so that the Compositor shares them there rather than
     // in GPU memory that the view would have to read back for every frame.
@@ -346,8 +348,9 @@ public:
     // own if the application has none, as in a headless browser.
     Optional<ViewImplementation&> open_blank_new_tab_for_extension(Web::HTML::ActivateTab, IsPrivate);
     void load(Web::HTML::PreparedNavigationDescriptor);
-    void open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor, Web::HTML::ActivateTab);
-    void open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor, IsPrivate);
+    void load(WebContentPage::NavigationFromPage);
+    void open_navigation_in_new_tab(WebContentPage::NavigationFromPage, Web::HTML::ActivateTab);
+    void open_navigation_in_new_window(WebContentPage::NavigationFromPage, IsPrivate);
     void set_next_history_visit_transition(HistoryVisitTransition transition) { m_history_visit_transition_for_next_load = transition; }
     void load_html(StringView);
 
@@ -441,7 +444,6 @@ public:
     void did_lose_input_event_endpoint(Badge<WebContentPage>, WebContentPage&, WebContentProcessLost);
     void did_consume_input_event_in_compositor(Badge<WebContentPage>, u64 event_id);
     void did_update_compositor_layers(Badge<WebContentPage>, Compositing::CompositorLayersDescription const&);
-    void did_describe_owners_of_visual_context_nodes(Badge<WebContentPage>, u64 structural_epoch, Vector<u32> const& spatial_node_indices, Vector<u32> const& effect_node_indices, Vector<String> const& owners);
     void did_not_dispatch_input_event_through_compositor(Badge<WebContentPage>, u64 event_id);
     void did_dispatch_input_event_through_compositor(Badge<WebContentPage>, u64 event_id, bool performed_default_action);
     void discard_input_events_routed_through_lost_compositor(Badge<Application>);
@@ -505,8 +507,6 @@ public:
     NonnullRefPtr<Core::Promise<ByteString>> selected_text();
     NonnullRefPtr<Core::Promise<Optional<String>>> selected_text_with_whitespace_collapsed();
     bool look_up_selected_text_at(Gfx::IntPoint widget_position);
-    void did_receive_selected_text(Badge<WebContentPage>, WebContentPage const& answering_page, u64 request_id, ByteString selection);
-    void did_receive_dictionary_lookup(Badge<WebContentPage>, WebContentPage const& answering_page, u64 request_id, Optional<DictionaryLookup> lookup);
     void select_all();
     void undo();
     void redo();
@@ -525,9 +525,9 @@ public:
     bool can_report_website_issue() const;
     void report_website_issue();
 
-    void inspect_dom_tree();
-    void inspect_storage(Web::StorageAPI::StorageEndpointType, u64 request_id);
-    void inspect_accessibility_tree();
+    void inspect_dom_tree(DevTools::DevToolsDelegate::OnTabInspectionComplete);
+    void inspect_storage(Web::StorageAPI::StorageEndpointType, DevTools::DevToolsDelegate::OnStorageItemsReceived);
+    void inspect_accessibility_tree(DevTools::DevToolsDelegate::OnAccessibilityTreeInspectionComplete);
     void request_accessibility_tree();
     void perform_accessibility_action(i64 node_id, String action, WebView::AccessibilityActionValue value = {});
     void start_node_picker(DevTools::DevToolsDelegate::OnNodePickerEvent);
@@ -539,12 +539,12 @@ public:
     void node_picker_preview(Web::DevicePixelPoint);
     void node_picker_cancel();
 
-    void inspect_dom_node(Web::UniqueNodeID node_id, DOMNodeProperties::Type, Optional<Web::CSS::PseudoElement> pseudo_element, JsonValue options = {});
-    void inspect_grid_layouts(Web::UniqueNodeID root_node_id);
-    void inspect_current_grid(Web::UniqueNodeID node_id);
-    void inspect_current_flexbox(Web::UniqueNodeID node_id, bool only_look_at_parents);
+    void inspect_dom_node(Web::UniqueNodeID node_id, DOMNodeProperties::Type, Optional<Web::CSS::PseudoElement> pseudo_element, JsonValue options, DevTools::DevToolsDelegate::OnDOMNodePropertiesReceived);
+    void inspect_grid_layouts(Web::UniqueNodeID root_node_id, DevTools::DevToolsDelegate::OnGridLayoutsReceived);
+    void inspect_current_grid(Web::UniqueNodeID node_id, DevTools::DevToolsDelegate::OnCurrentGridReceived);
+    void inspect_current_flexbox(Web::UniqueNodeID node_id, bool only_look_at_parents, DevTools::DevToolsDelegate::OnCurrentFlexboxReceived);
     void retrieve_devtools_sources(DevTools::DevToolsDelegate::OnSourcesReceived);
-    void request_devtools_source(Web::HTML::ScriptRegistryIdentifier const&);
+    void request_devtools_source(Web::HTML::ScriptRegistryIdentifier const&, DevTools::DevToolsDelegate::OnSourceReceived);
     void attach_debugger(DevTools::DevToolsDelegate::OnDebuggerPaused, DevTools::DevToolsDelegate::OnDebuggerResumed);
     void configure_debugger(DebuggerConfiguration);
     void detach_debugger();
@@ -555,7 +555,6 @@ public:
     void update_debugger_blackboxing(Utf16String, Vector<DebuggerBlackboxRange>, DebuggerBlackboxingOperation);
     void set_debugger_breakpoint(DebuggerBreakpointLocation, DebuggerBreakpointOptions, DevTools::DevToolsDelegate::OnDebuggerBreakpointOperationComplete);
     void remove_debugger_breakpoint(DebuggerBreakpointLocation, DevTools::DevToolsDelegate::OnDebuggerBreakpointOperationComplete);
-    void did_complete_debugger_breakpoint_operation(u64 request_id, Optional<String> error);
     void retrieve_debugger_environments(u64 frame_id, DevTools::DevToolsDelegate::OnDebuggerEnvironmentsReceived);
     void evaluate_javascript_in_debugger_frame(u64 frame_id, String const&, DevTools::DevToolsDelegate::OnDebuggerEvaluationComplete);
     void retrieve_debugger_object_properties(u64 object_id, DebuggerObjectScope, DevTools::DevToolsDelegate::OnDebuggerObjectPropertiesReceived);
@@ -575,20 +574,20 @@ public:
     void did_connect_devtools_client();
     void did_disconnect_devtools_client();
     void start_sending_console_output(bool messages, bool errors);
-    void get_dom_node_inner_html(Web::UniqueNodeID node_id);
-    void get_dom_node_outer_html(Web::UniqueNodeID node_id);
-    void set_dom_node_outer_html(Web::UniqueNodeID node_id, String const& html);
-    void set_dom_node_text(Web::UniqueNodeID node_id, String const& text);
-    void set_dom_node_tag(Web::UniqueNodeID node_id, Utf16FlyString const& name);
-    void add_dom_node_attributes(Web::UniqueNodeID node_id, ReadonlySpan<Attribute> attributes);
-    void replace_dom_node_attribute(Web::UniqueNodeID node_id, Utf16FlyString const& name, ReadonlySpan<Attribute> replacement_attributes);
-    void create_child_element(Web::UniqueNodeID node_id);
-    void insert_dom_node_before(Web::UniqueNodeID node_id, Web::UniqueNodeID parent_node_id, Optional<Web::UniqueNodeID> sibling_node_id);
-    void clone_dom_node(Web::UniqueNodeID node_id);
-    void remove_dom_node(Web::UniqueNodeID node_id);
+    void get_dom_node_inner_html(Web::UniqueNodeID node_id, DevTools::DevToolsDelegate::OnDOMNodeHTMLReceived);
+    void get_dom_node_outer_html(Web::UniqueNodeID node_id, DevTools::DevToolsDelegate::OnDOMNodeHTMLReceived);
+    void set_dom_node_outer_html(Web::UniqueNodeID node_id, String const& html, Function<void(IPC::ReplyOr<Optional<Web::UniqueNodeID>>)>);
+    void set_dom_node_text(Web::UniqueNodeID node_id, String const& text, Function<void(IPC::ReplyOr<Optional<Web::UniqueNodeID>>)>);
+    void set_dom_node_tag(Web::UniqueNodeID node_id, Utf16FlyString const& name, Function<void(IPC::ReplyOr<Optional<Web::UniqueNodeID>>)>);
+    void add_dom_node_attributes(Web::UniqueNodeID node_id, ReadonlySpan<Attribute> attributes, Function<void(IPC::ReplyOr<Optional<Web::UniqueNodeID>>)>);
+    void replace_dom_node_attribute(Web::UniqueNodeID node_id, Utf16FlyString const& name, ReadonlySpan<Attribute> replacement_attributes, Function<void(IPC::ReplyOr<Optional<Web::UniqueNodeID>>)>);
+    void create_child_element(Web::UniqueNodeID node_id, Function<void(IPC::ReplyOr<Optional<Web::UniqueNodeID>>)>);
+    void insert_dom_node_before(Web::UniqueNodeID node_id, Web::UniqueNodeID parent_node_id, Optional<Web::UniqueNodeID> sibling_node_id, Function<void(IPC::ReplyOr<Optional<Web::UniqueNodeID>>)>);
+    void clone_dom_node(Web::UniqueNodeID node_id, Function<void(IPC::ReplyOr<Optional<Web::UniqueNodeID>>)>);
+    void remove_dom_node(Web::UniqueNodeID node_id, Function<void(IPC::ReplyOr<Optional<Web::UniqueNodeID>>)>);
 
-    void list_style_sheets();
-    void request_style_sheet_source(Web::CSS::StyleSheetIdentifier const&);
+    void list_style_sheets(DevTools::DevToolsDelegate::OnStyleSheetsReceived);
+    void request_style_sheet_source(Web::CSS::StyleSheetIdentifier const&, DevTools::DevToolsDelegate::OnStyleSheetSourceReceived);
 
     void did_block_resource(Badge<WebContentPage>, URL::URL const&, StringView kind);
     void reset_blocked_resources();
@@ -598,14 +597,14 @@ public:
     void debug_request(ByteString const& request, ByteString const& argument = {});
 
     void run_javascript(String const&);
-    void js_console_input(String const&);
+    void js_console_input(String const&, DevTools::DevToolsDelegate::OnScriptEvaluationComplete);
     void exit_fullscreen();
     void deny_fullscreen_window();
     // The user lets go of the pointer, as with the default unlock gesture.
     void exit_pointer_lock();
     // The UI has the pointer that the view asked it to lock, see on_pointer_lock_change.
     void did_capture_pointer();
-    void request_pointer_lock(Badge<WebContentPage>, WebContentPage&, Web::HTML::CrossProcessId document_id, bool has_transient_activation);
+    void request_pointer_lock(Badge<WebContentPage>, WebContentPage&, Web::HTML::CrossProcessId document_id, bool has_transient_activation, IPC::Reply<Web::PointerLockResponse>);
     void release_pointer_lock(Badge<WebContentPage>, WebContentPage&, bool released_by_document);
 
     void set_is_fullscreen(Web::ViewportIsFullscreen is_fullscreen);
@@ -718,17 +717,17 @@ public:
     // https://w3c.github.io/webdriver-bidi/#commands
     void run_webdriver_bidi_content_command(u64 command_id, Web::HTML::CrossProcessId navigable_id, String const& method, JsonValue params);
     void run_webdriver_commands_waiting_for_a_document(Badge<CanonicalTraversable>);
-    void did_complete_webdriver_content_command(WebContentPage&, u64 command_id, Web::WebDriver::Response);
-    void did_set_webdriver_current_browsing_context(Badge<WebContentPage>, u64 command_id, Web::HTML::CrossProcessId navigable_id);
+    void did_set_webdriver_current_browsing_context(Badge<WebContentPage>, WebContentPage const&, u64 command_id, Web::HTML::CrossProcessId navigable_id);
     void enqueue_webdriver_mouse_event(Badge<WebContentPage>, Web::MouseEvent, Function<void()> on_handled);
     void enqueue_pinch_event_for_testing(Badge<WebContentPage>, Web::PinchEvent);
     void did_lose_page(Badge<CanonicalTraversable>, WebContentPage&, WebContentProcessLost);
     void move_pending_webdriver_commands_to_new_host(Badge<CanonicalNavigable>, Web::HTML::CrossProcessId navigable_id, WebContentPage& old_host, WebContentPage& new_host);
     void set_webdriver_current_browsing_context_to_top_level();
+    // NB: None is the top-level traversable.
+    Optional<Web::HTML::CrossProcessId> const& webdriver_current_navigable_id() const { return m_webdriver_current_navigable_id; }
     void switch_webdriver_to_parent_frame(Function<void(Web::WebDriver::Response)> on_complete);
     void did_close_browsing_context(Badge<WebContentPage>);
     void run_webdriver_user_prompt_handling(Function<void(Web::WebDriver::Response)> on_complete);
-    void did_complete_webdriver_user_prompt_handling(Badge<WebContentPage>, u64 request_id, Web::WebDriver::Response);
     void did_open_user_prompt(Badge<WebContentPage>);
 
     // NB: Under WebDriver, a renderer has some of the browser's powers only while it runs a command that needs them.
@@ -757,7 +756,6 @@ public:
     virtual void did_receive_screenshot(Badge<ViewImplementation>, Gfx::ShareableBitmap const&);
 
     NonnullRefPtr<Core::Promise<String>> request_internal_page_info(PageInfoType);
-    void did_receive_internal_page_info(Badge<WebContentPage>, PageInfoType, Optional<IPC::BufferCopiedOnReceipt> const&);
 
     ErrorOr<LexicalPath> dump_gc_graph();
 
@@ -819,29 +817,13 @@ public:
     Function<void()> on_request_website_issue_report;
     Function<void()> on_request_screenshot;
     Function<void()> on_request_dismiss_dialog;
-    Function<void(JsonObject)> on_received_dom_tree;
-    Function<void(DOMNodeProperties)> on_received_dom_node_properties;
-    HashMap<u64, Function<void(ErrorOr<Vector<DevTools::DevToolsDelegate::StorageItem>>)>> on_received_storage_items;
-    Function<void(JsonArray)> on_received_grid_layouts;
-    Function<void(Optional<JsonObject>)> on_received_current_grid;
-    Function<void(Optional<JsonObject>)> on_received_current_flexbox;
-    Function<void(JsonObject)> on_received_accessibility_tree;
     Function<void(u64 sequence, EncodedAccessibilityTree)> on_accessibility_tree_received;
     Function<void(u64 base_sequence, u64 sequence, EncodedAccessibilityTreeDelta)> on_accessibility_tree_changed;
     Function<void(i64)> on_accessibility_focus_changed;
     Function<void(Mutation)> on_dom_mutation_received;
-    Function<void(Optional<Web::UniqueNodeID> const& node_id)> on_finished_editing_dom_node;
-    Function<void(String)> on_received_dom_node_html;
-    Function<void(Vector<Web::CSS::StyleSheetIdentifier>)> on_received_style_sheet_list;
-    Function<void(Web::CSS::StyleSheetIdentifier const&, URL::URL const&, Utf16String const&)> on_received_style_sheet_source;
-    HashMap<u64, DevTools::DevToolsDelegate::OnSourcesReceived> on_received_devtools_sources;
-    HashMap<Web::HTML::ScriptRegistryIdentifier, Function<void(Optional<Web::HTML::ScriptRegistryContent>)>> on_received_devtools_source;
-    HashMap<u64, DevTools::DevToolsDelegate::OnResolvedURLReceived> on_resolved_dom_node_url;
-    HashMap<u64, DevTools::DevToolsDelegate::OnConsoleInputCompleted> on_completed_js_console_input;
     Function<void(Web::HTML::ScriptRegistryDescription)> on_devtools_source_available;
     DevTools::DevToolsDelegate::OnDebuggerPaused on_debugger_paused;
     DevTools::DevToolsDelegate::OnDebuggerResumed on_debugger_resumed;
-    Function<void(DebuggerValue)> on_received_js_console_result;
     Function<void(ConsoleOutput)> on_console_message;
     Function<void(Web::UniqueNodeID)> on_inspect_element_request;
     Function<void(u64 request_id, URL::URL const&, ByteString const&, Vector<HTTP::Header> const&, ByteBuffer, Optional<String>, String, bool, Web::Fetch::Infrastructure::RequestPriority)> on_network_request_started;
@@ -862,7 +844,7 @@ public:
     Function<void(bool locked, String const& host)> on_pointer_lock_change;
     Function<void(Color current_color)> on_request_color_picker;
     Function<void(Utf16String const& input_type, Utf16String const& value, Utf16String const& minimum, Utf16String const& maximum)> on_request_date_picker;
-    Function<void(WebContentPage& requesting_page, u64 request_id, Web::HTML::CrossProcessId document_id)> on_request_geolocation_position;
+    Function<void(WebContentPage& requesting_page, u64 request_id, Web::HTML::CrossProcessId document_id, IPC::Reply<WebView::GeolocationPositionData, Optional<u16>>)> on_request_geolocation_position;
     Function<void(WebContentPage& requesting_page, u64 request_id)> on_cancel_geolocation_position_request;
     Function<void(WebContentPage& requesting_page, u64 request_id, Web::HTML::CrossProcessId document_id)> on_start_geolocation_position_watch;
     Function<void(WebContentPage& requesting_page, u64 request_id)> on_stop_geolocation_position_watch;
@@ -920,20 +902,19 @@ public:
     void did_request_page_context_menu(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, Web::ContextMenuForInputEventsTarget for_input_events_target, Optional<Utf16String> misspelled_word, Optional<u64> text_fragment_generation_id);
     void activate_spelling_menu_action_for_testing(Badge<WebContentPage>, WebContentPage& requesting_page, Web::SpellingMenuActionForTesting, u32 guess_index);
 
-    void did_request_spell_check(Badge<WebContentPage>, WebContentPage& requesting_page, u64 request_id, Utf16String text);
-    void did_request_writing_suggestion(Badge<WebContentPage>, WebContentPage& requesting_page, u64 request_id, Utf16String text, u32 caret_offset);
-    void did_request_text_replacement(Badge<WebContentPage>, WebContentPage& requesting_page, u64 request_id, Utf16String text);
+    void did_request_spell_check(Badge<WebContentPage>, Utf16String text, IPC::Reply<Vector<Web::SpellingError>>);
+    void did_request_writing_suggestion(Badge<WebContentPage>, Utf16String text, u32 caret_offset, IPC::Reply<Optional<Web::WritingSuggestion>>);
+    void did_request_text_replacement(Badge<WebContentPage>, Utf16String text, IPC::Reply<Optional<Web::TextReplacement>>);
     void reset_spell_checking();
-    void did_request_link_context_menu(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor, Optional<u64> text_fragment_generation_id);
-    void did_generate_text_fragment_url(u64 request_id, Optional<URL::URL>);
-    void did_request_image_context_menu(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor, bool image_can_be_copied, Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation, Optional<String> image_mime_type);
-    void did_request_media_context_menu(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, Web::MediaContextMenu, Optional<Web::HTML::PreparedNavigationDescriptor>);
+    void did_request_link_context_menu(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, WebContentPage::NavigationFromPage, Optional<ByteString> download_filename, Optional<u64> text_fragment_generation_id);
+    void did_request_image_context_menu(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, WebContentPage::NavigationFromPage, bool image_can_be_copied, Optional<WebContentPage::NavigationFromPage> link_navigation, Optional<ByteString> link_download_filename, Optional<String> image_mime_type, Web::HTML::ResourceRequestSettings const&);
+    void did_request_media_context_menu(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, Web::MediaContextMenu, Optional<WebContentPage::NavigationFromPage>, Web::HTML::ResourceRequestSettings const&);
 
     void did_request_color_picker(Badge<WebContentPage>, WebContentPage& requesting_page, Color current_color);
-    void did_request_date_picker(Badge<WebContentPage>, WebContentPage& requesting_page, Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum);
-    void did_request_file_picker(Badge<WebContentPage>, WebContentPage& requesting_page, Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles);
+    void did_request_date_picker(Badge<WebContentPage>, WebContentPage& requesting_page, Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum, IPC::Reply<Optional<Utf16String>>);
+    void did_request_file_picker(Badge<WebContentPage>, WebContentPage& requesting_page, Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles, IPC::Reply<Vector<Web::HTML::SelectedFile>>);
     void did_close_select_dropdown(Badge<WebContentPage>, WebContentPage&);
-    void did_request_select_dropdown(Badge<WebContentPage>, WebContentPage& requesting_page, u64 page_request_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items);
+    void did_request_select_dropdown(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items, Optional<IPC::Reply<Optional<u32>>>);
 
     // Something the UI shows about this view may have changed, like whether it can undo or show its source.
     virtual void did_change_state() { }
@@ -959,14 +940,10 @@ public:
     void replace_context_menu_misspelling(Utf16String const&);
     void ignore_misspelling(Utf16String const&);
     void learn_misspelling(Utf16String const&);
+    void do_context_menu_navigation_action(u64 context_menu_id, ContextMenuNavigationTarget, ContextMenuNavigationAction);
     void do_context_menu_media_action(ContextMenuMediaAction);
     void copy_context_menu_image();
     void set_context_menu_media_playback_rate(double);
-    enum class PromptForPath : u8 {
-        No,
-        Yes,
-    };
-    void download_url(URL::URL const&, PromptForPath, Optional<String> const& image_mime_type = {});
 
     PageTranslation& page_translation() { return *m_page_translation; }
 
@@ -1065,7 +1042,7 @@ protected:
     void send_force_dark_to_embedded_pages() const;
 
     void handle_resize();
-    void fail_pending_debugger_requests();
+    void cancel_page_requests();
     void set_debugger_paused(bool);
     bool handle_picture_in_picture_controls_mouse_event(Web::MouseEvent const&);
     void set_picture_in_picture_controls_shown(bool);
@@ -1106,7 +1083,7 @@ protected:
         // Whether the user started the navigation to retry in the browser's UI, which the retry is then too.
         StartedInBrowserUI started_in_browser_ui { StartedInBrowserUI::No };
     };
-    void load(Web::HTML::PreparedNavigationDescriptor, StartedInBrowserUI);
+    void load(Web::HTML::PreparedNavigationDescriptor, Optional<WebContentPage::SourceOfNavigation>, StartedInBrowserUI);
     Optional<NavigationToRetry> navigation_to_retry_for_ongoing_navigation() const;
     void retry_navigation(NavigationToRetry, Web::Bindings::NavigationHistoryBehavior);
 
@@ -1127,6 +1104,7 @@ protected:
     virtual void global_privacy_control_changed() override;
     virtual void config_variable_changed(ConfigVariableID) override;
 
+    struct PendingContextMenu;
     void send_context_menu_request(ContextMenuRequest, Gfx::IntPoint content_position, Optional<String> const& selected_text = {}, Optional<Web::PageId> selection_page = {});
     void handle_external_url(URL::URL, URL::Origin, bool has_transient_activation);
     void handle_external_url_from_user_input(URL::URL const&);
@@ -1135,7 +1113,6 @@ protected:
     void request_text_fragment_url(Optional<u64> generation_id);
     void request_context_menu_dictionary_lookup(Function<void(Optional<DictionaryLookup> const&)> on_complete);
     NonnullRefPtr<Core::Promise<Optional<DictionaryLookup>>> request_dictionary_lookup(Optional<Web::DevicePixelPoint>);
-    void reject_pending_selection_requests();
     void finish_closing_browsing_context();
 
     String m_window_handle;
@@ -1187,9 +1164,17 @@ protected:
     bool m_frame_rate_capped { false };
     bool m_scales_frames_to_fit { false };
 
+    enum class PromptForPath : u8 {
+        No,
+        Yes,
+    };
+    void download_hyperlink(WebContentPage::NavigationFromPage, Optional<ByteString> proposed_filename, PromptForPath);
+    void save_resource(WebContentPage::NavigationFromPage, Web::Fetch::Infrastructure::Request::Destination, Web::HTML::ResourceRequestSettings const&, Optional<String> const& image_mime_type, PromptForPath);
+
     u64 m_context_menu_request_id { 0 };
     RefPtr<WebContentPage> m_media_context_menu_page;
     RefPtr<WebContentPage> m_image_context_menu_page;
+    OwnPtr<PendingContextMenu> m_pending_context_menu;
 
     SpellChecker::DocumentTag spell_document_tag();
     Optional<SpellChecker::DocumentTag> m_spell_document_tag;
@@ -1199,17 +1184,8 @@ protected:
 
     OwnPtr<PageTranslation> m_page_translation;
 
-    u64 m_next_text_fragment_url_request_id { 1 };
-    Optional<u64> m_pending_text_fragment_url_request_id;
-
-    u64 m_next_selection_request_id { 1 };
-    HashMap<u64, NonnullRefPtr<Core::Promise<ByteString>>> m_pending_selected_text_requests;
-    HashMap<u64, NonnullRefPtr<Core::Promise<Optional<DictionaryLookup>>>> m_pending_dictionary_lookup_requests;
-    // The page that each request for the selected text went to, the only one that may answer it.
-    HashMap<u64, Web::PageId> m_selection_request_pages;
-
     void prepare_inspect_element(Gfx::IntPoint content_position);
-    Optional<u64> m_inspect_element_hit_test_request_id;
+    bool m_inspect_element_hit_test_pending { false };
     Optional<Web::UniqueNodeID> m_inspect_element_node_id;
     bool m_inspect_element_activated_before_hit_test { false };
 
@@ -1385,10 +1361,7 @@ protected:
 
     RefPtr<Core::Promise<LexicalPath>> m_pending_screenshot;
     Optional<Compositing::ScreenshotRequestId> m_pending_screenshot_request_id;
-    RefPtr<Core::Promise<String>> m_pending_info_request;
 
-    u64 m_next_webdriver_user_prompt_request_id { 0 };
-    HashMap<u64, Function<void(Web::WebDriver::Response)>> m_pending_webdriver_user_prompt_requests;
     u64 m_next_close_preflight_request_id { 0 };
     struct PendingClosePreflightRequest {
         Web::PageId page_id;
@@ -1399,7 +1372,11 @@ protected:
         Classic,
         BiDi,
     };
-    struct PendingWebDriverCommand {
+    // A renderer may act on behalf of a command only while it runs there. The reply owns this record.
+    struct RunningWebDriverCommand {
+        AK_ALLOC_WITH_KMALLOC;
+
+        u64 id;
         NonnullRefPtr<WebContentPage> page;
         String name;
         Optional<Web::HTML::CrossProcessId> navigable_id;
@@ -1410,9 +1387,17 @@ protected:
         bool only_waits_for_navigation { false };
         // The URL of the document a cookie command is for, whose cookies alone the renderer may reach.
         Optional<URL::URL> cookie_document_url {};
+        IntrusiveListNode<RunningWebDriverCommand> node {};
+
+        ~RunningWebDriverCommand()
+        {
+            if (node.is_in_list())
+                node.remove();
+        }
     };
-    HashMap<u64, PendingWebDriverCommand> m_pending_webdriver_commands;
-    HashMap<u64, PendingWebDriverCommand> m_pending_webdriver_crash_commands;
+    IntrusiveList<&RunningWebDriverCommand::node> m_running_webdriver_commands;
+    Vector<u64> m_webdriver_commands_awaiting_crash;
+    void send_webdriver_content_command(NonnullOwnPtr<RunningWebDriverCommand>, JsonValue, Vector<String>, Optional<Compositing::ScreenshotRequestId>);
     struct WebDriverCommandWaitingForADocument {
         Optional<Web::HTML::CrossProcessId> navigable_id;
         String name;
@@ -1435,8 +1420,7 @@ protected:
     void complete_webdriver_input_command(u64, Web::WebDriver::Response);
     void dispatch_next_webdriver_input_command();
     static bool webdriver_content_command_outlives_its_page(StringView name);
-    bool complete_webdriver_content_command_after_navigation(u64 command_id, PendingWebDriverCommand const&);
-    void complete_webdriver_content_commands_after_process_replacement(HashMap<u64, PendingWebDriverCommand> const&);
+    bool complete_webdriver_content_command_after_navigation(RunningWebDriverCommand const&);
 
     // https://w3c.github.io/webdriver/#dfn-current-browsing-context
     // NB: The current top-level browsing context is the current browsing context when this is unset.
@@ -1489,7 +1473,7 @@ protected:
         // traversable.
         Optional<Web::HTML::CrossProcessId> root_navigable_id;
         // The page has the lock once the UI has the pointer.
-        bool granted { false };
+        Optional<IPC::Reply<Web::PointerLockResponse>> pending_reply;
     };
     enum class PointerLockEnd : u8 {
         ReleasedByDocument,
@@ -1504,10 +1488,11 @@ protected:
 
     RefPtr<WebContentPage> m_color_picker_page;
     RefPtr<WebContentPage> m_date_picker_page;
+    Optional<IPC::Reply<Optional<Utf16String>>> m_date_picker_reply;
     RefPtr<WebContentPage> m_file_picker_page;
+    Optional<IPC::Reply<Vector<Web::HTML::SelectedFile>>> m_file_picker_reply;
     RefPtr<WebContentPage> m_select_dropdown_page;
-    u64 m_select_dropdown_page_request_id { 0 };
-    Optional<Web::PageId> m_closed_select_dropdown_page_id;
+    Optional<IPC::Reply<Optional<u32>>> m_select_dropdown_reply;
     u64 m_select_dropdown_request_id { 0 };
 
     static constexpr size_t MAX_SPELLING_GUESSES = 5;
@@ -1517,7 +1502,11 @@ protected:
     Vector<Utf16String> m_spelling_guesses;
     RefPtr<WebContentPage> m_spelling_context_menu_page;
 
-    HashMap<GeolocationRequestKey, Core::GeolocationProvider::RequestId> m_geolocation_position_request_ids;
+    struct GeolocationRequest {
+        Core::GeolocationProvider::RequestId provider_id;
+        IPC::Reply<WebView::GeolocationPositionData, Optional<u16>> reply;
+    };
+    HashMap<GeolocationRequestKey, GeolocationRequest> m_geolocation_requests;
     HashMap<GeolocationRequestKey, Core::GeolocationProvider::WatchId> m_geolocation_watch_ids;
     HashMap<GeolocationRequestKey, Web::HTML::CrossProcessId> m_geolocation_request_documents;
     Vector<Web::Permissions::PermissionName> m_permissions_requested_by_page;
@@ -1566,28 +1555,9 @@ protected:
 
     HashMap<u64, DevTools::DevToolsDelegate::OnStorageChange> m_storage_change_listeners;
     u64 m_next_storage_change_listener_id { 1 };
-    u64 m_next_devtools_sources_request_id { 1 };
-    u64 m_next_debugger_breakpoint_request_id { 1 };
-    u64 m_next_debugger_environments_request_id { 1 };
-    u64 m_next_debugger_evaluation_request_id { 1 };
-    u64 m_next_debugger_object_properties_request_id { 1 };
-    u64 m_next_debugger_source_positions_request_id { 1 };
-    u64 m_next_resolve_dom_node_url_request_id { 1 };
-    void answer_pending_console_input_completions();
-    u64 m_next_js_console_completion_request_id { 1 };
 
-    HashMap<u64, DevTools::DevToolsDelegate::OnDebuggerBreakpointOperationComplete> m_pending_debugger_breakpoint_requests;
-    HashMap<u64, DevTools::DevToolsDelegate::OnDebuggerEnvironmentsReceived> m_pending_debugger_environments_requests;
-    HashMap<u64, DevTools::DevToolsDelegate::OnDebuggerEvaluationComplete> m_pending_debugger_evaluation_requests;
-    HashMap<u64, DevTools::DevToolsDelegate::OnDebuggerObjectPropertiesReceived> m_pending_debugger_object_properties_requests;
-    HashMap<u64, DevTools::DevToolsDelegate::OnDebuggerSourcePositionsReceived> m_pending_debugger_source_positions_requests;
-    HashTable<u64> m_cancelled_debugger_environments_requests;
-    HashTable<u64> m_cancelled_debugger_evaluation_requests;
-    HashTable<u64> m_cancelled_debugger_object_properties_requests;
-    HashTable<u64> m_cancelled_debugger_source_positions_requests;
-
-    HashMap<u64, DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete> m_pending_indexed_database_inspection_requests;
-    u64 m_next_indexed_database_inspection_request_id { 1 };
+    IPC::ReplyScope m_page_requests;
+    IPC::ReplyScope m_debugger_requests;
 
     // FIXME: Reconcile this ID with `page_id`. The latter is only unique per WebContent connection, whereas the view ID
     //        is required to be globally unique for Firefox DevTools.
@@ -1613,14 +1583,12 @@ protected:
         Previewed,
     };
     void request_node_picker_hit_test(NodePickerRequestType, Web::DevicePixelPoint);
-    void did_receive_node_hit_test(u64 request_id, Web::UniqueNodeID);
-    void did_receive_node_picker_hit_test(u64 request_id, Web::UniqueNodeID);
-    void did_receive_indexed_database_inspection(u64 request_id, JsonObject);
+    void did_receive_node_picker_hit_test(NodePickerRequestType, Web::UniqueNodeID);
 
     bool m_node_picker_active { false };
     Optional<Web::UniqueNodeID> m_node_picker_hovered_node_id;
-    u64 m_next_node_hit_test_request_id { 1 };
-    HashMap<u64, NodePickerRequestType> m_pending_node_picker_requests;
+    u64 m_inspect_element_generation { 0 };
+    u64 m_node_picker_generation { 0 };
     DevTools::DevToolsDelegate::OnNodePickerEvent m_on_node_picker_event;
 
     bool m_devtools_connected { false };
@@ -1643,8 +1611,8 @@ protected:
     bool m_discard_requested { false };
     DiscardReason m_discard_reason { DiscardReason::Inactivity };
     Optional<u64> m_discarded_tab_state_id;
-    // NB: These are kept alive, so that no other page can take the place of one that closes before it answers.
-    Vector<NonnullRefPtr<WebContentPage>> m_pages_saving_session_history_entry_states;
+    u64 m_discard_generation { 0 };
+    size_t m_pending_history_saves { 0 };
     RefPtr<Core::Timer> m_save_session_history_entry_states_timer;
 };
 

@@ -113,8 +113,6 @@ public:
 private:
     virtual void die() override { }
     virtual void devices_changed(Vector<Camera::DeviceInfo>) override { ++device_list_count; }
-    virtual void capture_stream_created(u64 stream_id, u32 width, u32 height, u32 frame_rate) override { created.append({ stream_id, width, height, frame_rate }); }
-    virtual void capture_stream_creation_failed(u64 stream_id, Camera::CaptureFailure failure) override { failed.append({ stream_id, failure }); }
     virtual void capture_stream_closed(u64 stream_id) override { closed.append(stream_id); }
     virtual void capture_stream_ended(u64 stream_id) override { ended.append(stream_id); }
 };
@@ -151,7 +149,8 @@ public:
 
     u32 width { 0 };
     u32 height { 0 };
-    u8 format { 0xff };
+    Optional<Media::PictureLayout> layout;
+    Optional<Media::PictureColor> color;
     u32 pitch { 0xffff'ffff };
     Vector<Core::AnonymousBuffer> buffers;
     size_t start_count { 0 };
@@ -161,11 +160,12 @@ public:
 private:
     virtual void die() override { is_gone = true; }
 
-    virtual void stream_started(u32 stream_width, u32 stream_height, u8 stream_format, u32 stream_pitch, Vector<Core::AnonymousBuffer> stream_buffers) override
+    virtual void stream_started(u32 stream_width, u32 stream_height, Media::PictureLayout stream_layout, Media::PictureColor stream_color, u32 stream_pitch, Vector<Core::AnonymousBuffer> stream_buffers) override
     {
         width = stream_width;
         height = stream_height;
-        format = stream_format;
+        layout = stream_layout;
+        color = stream_color;
         pitch = stream_pitch;
         buffers = move(stream_buffers);
         ++start_count;
@@ -245,7 +245,15 @@ struct CameraStreams {
     void create_stream(u64 stream_id, Camera::StreamRequest request = {})
     {
         cameras.listener = nullptr;
-        client->async_create_capture_stream(stream_id, "camera"sv, PAGE_LABEL, request);
+        client->async_create_capture_stream(stream_id, "camera"sv, PAGE_LABEL, request, [this, stream_id](auto result) {
+            if (result.is_error())
+                return;
+            auto& response = result.value();
+            if (response.failure().has_value())
+                client->failed.append({ stream_id, response.failure().value() });
+            else
+                client->created.append({ stream_id, response.width(), response.height(), response.frame_rate() });
+        });
         if (allow_at_once)
             VERIFY(wait_until([&] { return cameras.listener; }));
     }
@@ -261,9 +269,8 @@ struct CameraStreams {
 
     TestReader& attach_reader(u64 stream_id)
     {
-        auto paired = MUST(IPC::Transport::create_paired());
-        client->async_attach_capture_stream_reader(stream_id, move(paired.remote_handle));
-        auto reader = adopt_ref(*new TestReader(move(paired.local)));
+        auto [reader, writer_end] = MUST(IPC::open_channel<TestReader>());
+        client->async_attach_capture_stream_reader(stream_id, writer_end);
         readers.append(reader);
         VERIFY(wait_until([&] { return reader->start_count > 0; }));
         return *reader;
@@ -318,7 +325,8 @@ TEST_CASE(a_reader_maps_the_announced_buffers_and_finds_each_picture_in_one)
     auto& reader = streams.attach_reader(1);
     EXPECT_EQ(reader.width, WIDTH);
     EXPECT_EQ(reader.height, HEIGHT);
-    EXPECT_EQ(reader.format, 0);
+    EXPECT(reader.layout == Media::PictureLayout::I420);
+    EXPECT(reader.color == Media::PictureColor::Unspecified);
     EXPECT_EQ(reader.pitch, 0u);
     EXPECT_EQ(reader.buffers.size(), 3u);
     for (auto const& buffer : reader.buffers)
@@ -384,9 +392,8 @@ TEST_CASE(a_reader_attached_before_the_camera_opens_is_ignored)
 {
     CameraStreams streams;
     streams.create_stream(1);
-    auto paired = MUST(IPC::Transport::create_paired());
-    streams.client->async_attach_capture_stream_reader(1, move(paired.remote_handle));
-    auto early_reader = adopt_ref(*new TestReader(move(paired.local)));
+    auto [early_reader, writer_end] = MUST(IPC::open_channel<TestReader>());
+    streams.client->async_attach_capture_stream_reader(1, writer_end);
     streams.settle();
 
     streams.camera().format_decided(WIDTH, HEIGHT, 30);
@@ -551,12 +558,14 @@ TEST_CASE(a_stream_closed_while_its_camera_is_heard_from_says_nothing_more)
     streams.camera().format_decided(WIDTH, HEIGHT, 30);
     streams.server->set_capture_permitted(false);
 
-    EXPECT(streams.wait_until([&] { return streams.client->closed.size() == 2; }));
+    EXPECT(streams.wait_until([&] { return streams.client->closed.size() == 1 && streams.client->failed.size() == 1; }));
     EXPECT(streams.wait_until([&] { return reader.is_gone; }));
     streams.settle();
-    EXPECT_EQ(streams.client->closed, (Vector<u64> { 1, 2 }));
+    EXPECT_EQ(streams.client->closed, (Vector<u64> { 1 }));
     EXPECT(streams.client->ended.is_empty());
-    EXPECT(streams.client->failed.is_empty());
+    EXPECT_EQ(streams.client->failed.size(), 1u);
+    EXPECT_EQ(streams.client->failed[0].stream_id, 2u);
+    EXPECT_EQ(streams.client->failed[0].failure, Camera::CaptureFailure::Refused);
     EXPECT_EQ(streams.client->created.size(), 1u);
     EXPECT(reader.frames.is_empty());
     EXPECT_EQ(streams.cameras.open_count, 0u);

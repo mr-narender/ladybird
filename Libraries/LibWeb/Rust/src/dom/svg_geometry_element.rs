@@ -20,6 +20,7 @@ use crate::dom::svg_graphics_element::ctm;
 use crate::layout::StyleValues;
 use crate::layout::svg_formatting_context::{FfiSvgGeometryElementShape, SvgAttributeFacts};
 use crate::stage::{MainThread, OnMainThread};
+use crate::svg::referrers::web_svg_request_layout_update;
 use crate::svg::stroke_style::{percentage_basis, svg_stroke_style_for_percentage_basis};
 
 unsafe extern "C" {
@@ -28,7 +29,6 @@ unsafe extern "C" {
         context: *mut c_void,
         measure: unsafe extern "C" fn(*mut c_void, &FfiSvgGeometryElementShape),
     );
-    fn web_svg_geometry_element_set_needs_layout_update(element: RawNodeRef);
 }
 
 fn measure_geometry<R, M>(_: &mut MainThread<'_>, element: NodeRef, measure: M) -> Option<R>
@@ -96,12 +96,12 @@ pub fn svg_geometry_element_stroke_contains(cx: impl OnMainThread, element: &Nod
         // infinitely must remain zero, while any non-percentage value greater than zero must become +Infinity.
         // AD-HOC: The stroke draws solid, for web compatibility, rather than keeping each zero-length dash or gap at
         //         zero; that's the same stroke for any dash array without a zero in it.
-        let dash_scale = if !geometry.has_path_length || geometry.path_length < 0.0 {
+        let dash_scale = if !geometry.rarer().has_path_length || geometry.rarer().path_length < 0.0 {
             1.0
-        } else if geometry.path_length == 0.0 {
+        } else if geometry.rarer().path_length == 0.0 {
             f32::INFINITY
         } else {
-            path.length() / geometry.path_length
+            path.length() / geometry.rarer().path_length
         };
         let stroke = svg_stroke_style_for_percentage_basis(&style, percentage_basis(shape.viewport_size));
         // https://svgwg.org/svg2-draft/painting.html#PaintingVectorEffects
@@ -179,6 +179,6 @@ pub(crate) fn attribute_change_steps(
     .contains(&local_name)
     {
         // SAFETY: The element is live.
-        unsafe { web_svg_geometry_element_set_needs_layout_update(element) };
+        unsafe { web_svg_request_layout_update(element) };
     }
 }

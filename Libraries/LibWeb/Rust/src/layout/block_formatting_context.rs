@@ -9072,9 +9072,10 @@ impl<'pass> BlockFormattingContext<'pass> {
         // The space allocated for the element's border on the block-start side is expected to be the element's
         // 'border-block-start-width' or the rendered legend's margin box size in the fieldset's block-flow direction,
         // whichever is greater.
-        let effective_border = fieldset
-            .cells
-            .border_top
+        // NB: The border comes from the style, as a measurement leaves the borders of its root unresolved.
+        let effective_border = self
+            .style(fieldset.node)
+            .border_top_width()
             .max(outcome.cells.margin_box_block_size(false));
         (outcome, effective_border)
     }
@@ -9099,7 +9100,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         let (mut legend_outcome, effective_border) =
             self.layout_fieldset_legend(fieldset_block_container, legend, child_space.layout_input());
         let legend_cells = legend_outcome.cells;
-        let extra_top = effective_border - fieldset_block_container.cells.border_top;
+        let extra_top = effective_border - self.style(fieldset).border_top_width();
 
         // Lay out non-legend children below the legend accommodation.
         self.margin_state_mut().reset();
@@ -10070,10 +10071,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             // FIXME: Nothing re-runs layout here. The substituted size replaces the block size the contents produced,
             //        and size containment keeps those contents from depending on it, so a second pass has nothing to
             //        change today.
-            if style.contain_intrinsic_height_has_length() {
-                return CssPixels::nearest_value_for(style.contain_intrinsic_height_px());
-            }
-            return CssPixels::default();
+            return facts.explicit_intrinsic_inner_height().unwrap_or_default();
         }
         // With a summary of children this flow laid out, we already know the box shares its formatting context.
         debug_assert!(
@@ -10519,11 +10517,7 @@ pub(crate) fn automatic_block_size_of_independent_root_ahead_of_its_contents(
     let style = facts.style();
     let display = style.display();
     let automatic_content_block_size = if facts.node_has_size_containment() {
-        if style.contain_intrinsic_height_has_length() {
-            CssPixels::nearest_value_for(style.contain_intrinsic_height_px())
-        } else {
-            CssPixels::default()
-        }
+        facts.explicit_intrinsic_inner_height().unwrap_or_default()
     } else if facts.creates_block_formatting_context()
         || display.is_flex_inside()
         || display.is_grid_inside()

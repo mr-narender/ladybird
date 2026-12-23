@@ -227,6 +227,7 @@ impl Value {
         unsafe { self.cell() }
     }
 
+    #[inline]
     pub fn as_string(self) -> Gc<PrimitiveString> {
         assert!(self.is_string());
         // SAFETY: The tag says the value holds a string.
@@ -245,6 +246,7 @@ impl Value {
         unsafe { self.cell() }
     }
 
+    #[inline]
     pub fn as_accessor(self) -> Gc<Accessor> {
         assert!(self.is_accessor());
         // SAFETY: The tag says the value holds an accessor.

@@ -8,6 +8,7 @@
 
 #include <Hub/View.h>
 #include <LibCore/GeolocationProvider.h>
+#include <LibIPC/ReplyScope.h>
 #include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/DefaultBrowser.h>
 #include <LibWebView/ExtensionPopup.h>
@@ -101,6 +102,7 @@ private:
     virtual void stop_watching_position(WatchId) override;
     virtual Core::GeolocationAuthorization authorization() const override { return m_authorization; }
 
+    IPC::ReplyScope m_positions;
     Core::GeolocationAuthorization m_authorization { Core::GeolocationAuthorization::Unknown };
 };
 
@@ -117,6 +119,9 @@ private:
     // The UI reads the status again whenever it may have changed, and tells the Hub.
     virtual void refresh() override { }
     virtual void make_default(Function<void(WebView::MakeDefaultBrowserResult const&)> on_complete) override;
+
+    Vector<Function<void(WebView::MakeDefaultBrowserResult const&)>> m_waiting;
+    IPC::ReplyScope m_prompt;
 };
 
 class GamepadSourceInUI final : public WebView::GamepadSource {
@@ -150,6 +155,8 @@ private:
     virtual void close_session(SessionId) override;
     virtual void translate(SessionId, Web::TranslationUnit, Function<void(Optional<Vector<Web::TranslationRun>>)> on_complete) override;
     virtual void open_language_download_settings() override;
+
+    HashMap<SessionId, NonnullOwnPtr<IPC::ReplyScope>> m_sessions;
 };
 
 class SpellCheckerInUI final : public WebView::SpellChecker {

@@ -16,17 +16,18 @@ use super::bridge::{
     FfiDemandedPseudoElement, FfiElementDeclarationDelta, FfiLocalFeatureDelta, FfiPseudoElementRecordDemand,
     FfiRecordDemand, FfiRecordDemandAnswer, borrow,
 };
-use super::font_computer::FontComputerState;
 use super::font_resolution::{FontResolverHost, PublishedFontFaces};
 use super::identities::MintedElements;
 use super::inputs::RetainedCustomPropertyData;
 use super::instrumentation::Counter;
+use super::pipeline::compute::DocumentFonts;
 use super::pipeline::projection::ProjectionPublication;
 use super::publication::RecordDemand;
 use super::random_bases::ParkedBaseValues;
 use super::tree::{StyleNodeID, TextArrival, TreeScopeID};
 use super::{HashMap, StyleAtomID};
 use crate::css::transition::{FfiTransitionAction, FfiTransitionInput, TransitionDecision};
+use crate::platform::font_plugin::FontPlugin;
 use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -207,7 +208,11 @@ impl EngineWrite {
             } => {
                 match &mut engine.host.font_resolver {
                     Some(resolver) => resolver.publish(font_faces),
-                    None => engine.host.font_resolver = Some(FontResolverHost::new(font_faces)),
+                    None => {
+                        engine.host.font_resolver = Some(FontResolverHost::new(font_faces));
+                        engine.retained.document_fonts =
+                            DocumentFonts::without_document_element(FontPlugin::the().initial_font_metrics());
+                    }
                 }
                 let font_resolution = engine.retained.font_resolution.get_or_insert_default();
                 font_resolution.forget_earlier_generations();
@@ -338,18 +343,6 @@ impl EngineWrite {
 
 /// Queues `write` for the render state of `host`'s document.
 pub(super) fn queue(host: &DocumentHost, write: EngineWrite) {
-    host.queue_change(ArenaChange::Engine(write));
-}
-
-/// Publishes the `@font-face` table that a font computer published last and the memo of the cascades resolved from it,
-/// which every later font resolution of the engine reads.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_publish_font_faces(host: &DocumentHost, font_computer: &FontComputerState) {
-    let font_faces = font_computer.font_faces().clone();
-    let write = EngineWrite::PublishFontFaces {
-        feature_values_shadow_scopes: font_faces.snapshot.feature_values_shadow_scopes(),
-        font_faces,
-    };
     host.queue_change(ArenaChange::Engine(write));
 }
 
@@ -1206,18 +1199,6 @@ pub extern "C" fn style_engine_may_have_styles_decided_by_size_containers(
         Some(facts) => facts.may_have_styles_decided_by_size_containers,
         None => with_engine(read, host, |engine| engine.may_have_styles_decided_by_size_containers()),
     }
-}
-
-/// The engine's id of the native rule `identity` names, plus one, or 0 for none.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_native_rule_id(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    identity: u64,
-) -> u32 {
-    with_engine(read, host, |engine| {
-        engine.native_rule_id(identity).map_or(0, |id| id.0 + 1)
-    })
 }
 
 /// The name of the style memory owner at `index`, with its length written out, or null past the last one.

@@ -6,12 +6,7 @@
 
 #include <AK/ScopeGuard.h>
 #include <LibGfx/Color.h>
-#include <LibWeb/CSS/CSSGroupingRule.h>
-#include <LibWeb/CSS/CSSRuleList.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
-#include <LibWeb/CSS/CSSStyleRule.h>
-#include <LibWeb/CSS/CSSStyleSheet.h>
-#include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/Node.h>
@@ -57,10 +52,10 @@ void RustEditingHooks::set_inline_style_property(DOM::Node* element, u16 propert
     auto property_id = static_cast<CSS::PropertyID>(property);
     if (!value) {
         if (auto inline_style = target.inline_style())
-            (void)MUST(inline_style->remove_property(property_id));
+            inline_style->set_property(property_id, {});
         return;
     }
-    MUST(target.style()->set_property(property_id, Utf16String::from_raw(value)));
+    target.style()->set_property(property_id, Utf16String::from_raw(value));
 }
 
 // https://drafts.csswg.org/css-color/#parse-a-css-color-value
@@ -89,33 +84,6 @@ bool RustEditingHooks::parse_a_css_color(size_t value, DOM::Node* context, u32* 
         return false;
     *rgba = resolved_color->value();
     return true;
-}
-
-// NB: This looks at the rules that match element, and not at the cascade, so it also finds rules that are overridden.
-bool RustEditingHooks::author_style_sheet_sets_white_space(DOM::Node* node)
-{
-    auto& element = as<DOM::Element>(*node);
-    auto rule_list_sets_white_space = [&](auto& self, CSS::CSSRuleList& rules) -> bool {
-        for (size_t index = 0; index < rules.length(); ++index) {
-            auto* rule = rules.item(index);
-            if (auto* style_rule = as_if<CSS::CSSStyleRule>(rule); style_rule
-                && style_rule->style()->has_property(CSS::PropertyID::WhiteSpaceCollapse)) {
-                auto matches = element.matches(style_rule->selector_text());
-                if (!matches.is_error() && matches.value())
-                    return true;
-            }
-            if (auto* grouping_rule = as_if<CSS::CSSGroupingRule>(rule); grouping_rule && self(self, grouping_rule->css_rules()))
-                return true;
-        }
-        return false;
-    };
-
-    bool sets_white_space = false;
-    element.document().style_scope().for_each_css_style_sheet([&](CSS::StyleSheetState& style_sheet) {
-        if (!sets_white_space && !style_sheet.disabled() && style_sheet.is_origin_clean())
-            sets_white_space = rule_list_sets_white_space(rule_list_sets_white_space, style_sheet.rules());
-    });
-    return sets_white_space;
 }
 
 DOM::Node* RustEditingHooks::create_contextual_fragment(DOM::AbstractRange* range, size_t html, bool inert)
@@ -208,11 +176,6 @@ bool RustEditingHooks::is_accepted_spelling_word(DOM::Node* document, size_t wor
 {
     auto word_string = Utf16String::from_raw(word);
     return document->document().page().is_accepted_spelling_word(word_string.utf16_view());
-}
-
-void RustEditingHooks::spelling_markers_changed(DOM::Node* document)
-{
-    as<DOM::Document>(*document).note_spelling_markers_changed();
 }
 
 void RustEditingHooks::request_writing_suggestion(DOM::Node* node, u64 request_id, size_t text, u32 caret_offset)

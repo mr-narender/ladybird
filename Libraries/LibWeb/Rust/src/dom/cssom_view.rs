@@ -100,7 +100,7 @@ pub(crate) fn effective_zoom(rows: &impl PaintRead, slot: NodeSlotId) -> f64 {
 }
 
 /// The viewport of the navigable of the document, as C++ answered it: where it is scrolled to and its size.
-fn viewport_rect(facts: &GeometryReadFacts) -> CssPixelRect {
+pub(super) fn viewport_rect(facts: &GeometryReadFacts) -> CssPixelRect {
     CssPixelRect::new(
         CssPixels::from_raw(facts.viewport_x),
         CssPixels::from_raw(facts.viewport_y),
@@ -1401,20 +1401,26 @@ pub unsafe extern "C" fn rust_dom_range_client_rects(
     }
 }
 
-/// Whether one of the rects that getClientRects() answers for `range` contains the point (`x`, `y`), in the coordinates
-/// of the viewport, for C++.
+/// Whether one of the rects that getClientRects() answers for `range`, a live range or a StaticRange, contains the point
+/// (`x`, `y`), in the coordinates of the viewport.
+pub fn range_client_rects_contain_point(cx: impl OnMainThread, range: &RangeCell, x: f64, y: f64) -> bool {
+    // NB: A rect contains the points of its left and top edges, but not those of its right and bottom edges, so that
+    //     the empty rect of a collapsed range contains no point.
+    range_get_client_rects(cx, range)
+        .iter()
+        .any(|rect| x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height)
+}
+
+/// See [`range_client_rects_contain_point`], for C++.
 ///
 /// # Safety
 ///
 /// The range must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_range_client_rects_contain_point(range: &RangeCell, x: f64, y: f64) -> bool {
-    // NB: A rect contains the points of its left and top edges, but not those of its right and bottom edges, so that
-    //     the empty rect of a collapsed range contains no point.
     // SAFETY: Guaranteed by the caller.
-    unsafe { range_get_client_rects(crate::dom::bindings::OnMainThreadByContract::new(), range) }
-        .iter()
-        .any(|rect| x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height)
+    let cx = unsafe { OnMainThreadByContract::new() };
+    range_client_rects_contain_point(cx, range, x, y)
 }
 
 /// The rect that getBoundingClientRect() answers for `range`, for C++.
@@ -1743,7 +1749,17 @@ pub fn append_pending_scroll_event(
     let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
     // SAFETY: The caller keeps the target alive for the call.
     let target = unsafe { EventTargetRef::from_cell(target, &main_thread) };
-    let events = &crate::css::scroll_state::ensure_scroll_state(&mut main_thread, document).pending_scroll_events;
+    append_pending_scroll_event_at(&mut main_thread, document, target, event_type)
+}
+
+/// See [`append_pending_scroll_event`].
+pub(super) fn append_pending_scroll_event_at(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    target: EventTargetRef,
+    event_type: PendingScrollEventType,
+) -> bool {
+    let events = &crate::css::scroll_state::ensure_scroll_state(main_thread, document).pending_scroll_events;
     // SAFETY: Nothing borrows the list across a call out of this module.
     let pending = unsafe { &mut *events.events.get() };
     if pending
@@ -2442,4 +2458,28 @@ pub fn has_layout_box(cx: impl OnMainThread, node: &NodeCell) -> bool {
 pub fn layout_is_usable(cx: impl OnMainThread, document: &NodeCell) -> bool {
     let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
     hooks::prepare_geometry_read(&mut main_thread, document, GeometryRead::LayoutIsUsable).layout_is_usable
+}
+
+/// Brings the layout of `document` up to date, for the media queries of a document in a frame of it.
+pub fn update_layout_for_media_queries_of_a_frame(cx: impl OnMainThread, document: &NodeCell) {
+    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    hooks::prepare_geometry_read(&mut main_thread, document, GeometryRead::MediaQueryListMatches);
+}
+
+/// The cell of the media query lists of `document`, or none where script made none.
+pub fn media_query_lists(cx: impl OnMainThread, document: &NodeCell) -> Option<NonNull<c_void>> {
+    let (_, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    document.document_core().media_query_lists().get()
+}
+
+/// Has `document` keep `media_query_lists`, the cell of its media query lists.
+pub fn set_media_query_lists(cx: impl OnMainThread, document: &NodeCell, media_query_lists: NonNull<c_void>) {
+    let (_, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    document.document_core().media_query_lists().set(media_query_lists);
+}
+
+/// Has the next rendering update of `document` evaluate its media query lists.
+pub fn set_needs_media_query_list_evaluation(cx: impl OnMainThread, document: &NodeCell) {
+    let (_, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    document.document_core().set_needs_media_query_list_evaluation();
 }

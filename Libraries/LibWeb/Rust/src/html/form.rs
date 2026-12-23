@@ -929,12 +929,13 @@ pub(crate) fn action(main_thread: &mut MainThread<'_>, form: NodeRef) -> ak::Utf
     // content attribute is missing or its value is the empty string, the element's node document's URL must be
     // returned instead.
     let action = attribute_in_no_namespace(as_element(main_thread, form), ak::fly_string_raw!("action"))
-        .filter(|action| !action.is_empty())
-        .map(StringField::to_utf16_string);
+        .filter(|action| !action.is_empty());
     let Some(action) = action else {
         return hooks::form_string(main_thread, form.document(), FormString::DocumentUrl).unwrap_or_default();
     };
-    hooks::encoding_parse_and_serialize_url(main_thread, form, &action).unwrap_or_default()
+    form.document_object()
+        .encoding_parse_and_serialize_url(action.units())
+        .unwrap_or_default()
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fs-action
@@ -952,12 +953,14 @@ pub(crate) fn form_action(main_thread: &mut MainThread<'_>, element: NodeRef) ->
         as_element(main_thread, element),
         ak::fly_string_raw!("formaction"),
     )
-    .filter(|form_action| !form_action.is_empty())
-    .map(StringField::to_utf16_string);
+    .filter(|form_action| !form_action.is_empty());
     let Some(form_action) = form_action else {
         return hooks::form_string(main_thread, element.document(), FormString::DocumentUrl).unwrap_or_default();
     };
-    hooks::encoding_parse_and_serialize_url(main_thread, element, &form_action).unwrap_or_default()
+    element
+        .document_object()
+        .encoding_parse_and_serialize_url(form_action.units())
+        .unwrap_or_default()
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fs-formaction
@@ -1327,21 +1330,6 @@ pub unsafe extern "C" fn rust_html_form_set_planned_navigation(form: &NodeCell, 
     // SAFETY: The form is live.
     let form = unsafe { form_ref(form, &main_thread) };
     set_planned_navigation(form, task_id);
-}
-
-/// The indexed property `index` of `form`, or null where it has none, for the bindings in C++.
-/// https://html.spec.whatwg.org/multipage/forms.html#dom-form-item
-///
-/// # Safety
-///
-/// The form must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_form_item(form: &NodeCell, index: u32) -> *const NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The form is live.
-    let form = unsafe { form_ref(form, &main_thread) };
-    item(&mut main_thread, form, index).map_or(core::ptr::null(), |element| element.cell() as *const NodeCell)
 }
 
 /// Whether the fly string whose raw word is `name` is a supported property name of `node`, a node of a shell class with

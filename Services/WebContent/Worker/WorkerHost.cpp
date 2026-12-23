@@ -8,9 +8,6 @@
 #include <LibFetch/HTML/Scripting/RemoteEnvironmentSettings.h>
 #include <LibGC/Heap.h>
 #include <LibIPC/File.h>
-#include <LibWeb/Bindings/DedicatedWorkerGlobalScope.h>
-#include <LibWeb/Bindings/MessageEvent.h>
-#include <LibWeb/Bindings/SharedWorkerGlobalScope.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
@@ -311,7 +308,9 @@ void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder mes
         //     true or the worker stops being a suspendable worker
 
         // 9. Set inside settings's execution ready flag.
+        // NB: The Hub needs the creation URL before the script runs, as it gives it to the workers that the script starts.
         inside_settings->execution_ready = true;
+        as<WebWorker::PageHost>(page->client()).did_set_execution_ready_flag(inside_settings->creation_url);
 
         // 10. If script is a classic script, then run the classic script script.
         //     Otherwise, it is a module script; run the module script script.
@@ -321,7 +320,7 @@ void WorkerHost::run(GC::Ref<Web::Page> page, Web::HTML::TransferDataEncoder mes
             as<Web::HTML::ModuleScript>(*script).run();
         protected_this->notify_script_ran();
 
-        as<WebWorker::PageHost>(page->client()).did_finish_loading_worker_script(Web::HTML::is_secure_context(*inside_settings), inside_settings->creation_url);
+        as<WebWorker::PageHost>(page->client()).did_finish_loading_worker_script();
 
         // FIXME: 11. Enable outside port's port message queue.
 

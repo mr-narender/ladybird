@@ -6,13 +6,9 @@
 
 #include <AK/Utf16String.h>
 #include <LibGC/RootVector.h>
-#include <LibWeb/Bindings/CSS.h>
-#include <LibWeb/Bindings/MessagePort.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
-#include <LibWeb/CSS/MediaQueryList.h>
-#include <LibWeb/CSS/VisualViewport.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Event.h>
@@ -39,6 +35,7 @@
 #include <LibWeb/ServiceWorker/ServiceWorkerRegistration.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/Promise.h>
+#include <LibWebCommon/Bindings/CSS.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 
 // NB: The engine functions that the Rust bindings of the members of Window and of the worker global scopes call. The
@@ -63,7 +60,6 @@ enum class GlobalScopeObject : u8 {
     History,
     Navigation,
     FrameElement,
-    VisualViewport,
     Event,
     LocalStorage,
     SessionStorage,
@@ -153,8 +149,6 @@ u32 web_html_window_cross_origin_number(DOM::EventTarget*, RemoteWindow*, Window
 void web_html_window_cross_origin_steps(DOM::EventTarget*, RemoteWindow*, WindowCrossOriginSteps);
 RemoteNavigable* web_html_remote_window_navigable(RemoteWindow*);
 void web_html_window_set_opener_browsing_context_to_null(DOM::EventTarget*);
-void* web_html_window_get_computed_style(DOM::EventTarget*, DOM::Element*, bool has_pseudo_element, FlatPtr pseudo_element);
-CSS::MediaQueryList* web_html_window_match_media(DOM::EventTarget*, FlatPtr query);
 Selection::Selection* web_html_window_get_selection(DOM::EventTarget*);
 void web_html_window_did_request_animation_frame(DOM::EventTarget*, size_t callback_count);
 void web_html_window_did_cancel_animation_frame(DOM::EventTarget*, size_t callback_count);
@@ -202,8 +196,6 @@ bool web_html_global_scope_object(DOM::RustFFI::HookException* exception, DOM::E
             return object_to_wrap(as_window(target).navigation());
         case GlobalScopeObject::FrameElement:
             return object_to_wrap(GC::Ptr { const_cast<DOM::Element*>(as_window(target).frame_element().ptr()) });
-        case GlobalScopeObject::VisualViewport:
-            return object_to_wrap(as_window(target).visual_viewport());
         case GlobalScopeObject::Event: {
             auto event = as_window(target).event(*wrapper_world);
             if (!event.has<GC::Ref<DOM::Event>>())
@@ -399,22 +391,9 @@ void web_html_window_set_opener_browsing_context_to_null(DOM::EventTarget* targe
         navigable->report_opener_browsing_context();
 }
 
-void* web_html_window_get_computed_style(DOM::EventTarget* target, DOM::Element* element, bool has_pseudo_element, FlatPtr pseudo_element)
-{
-    Optional<Utf16String> pseudo_element_string;
-    if (has_pseudo_element)
-        pseudo_element_string = Utf16String::from_raw(pseudo_element);
-    return &as_window(target).get_computed_style(*element, pseudo_element_string)->ensure_owner();
-}
-
 CustomElementRegistry* web_html_window_custom_elements(DOM::EventTarget* target)
 {
     return as_window(target).custom_elements().ptr();
-}
-
-CSS::MediaQueryList* web_html_window_match_media(DOM::EventTarget* target, FlatPtr query)
-{
-    return MUST(as_window(target).match_media(Utf16String::from_raw(query))).ptr();
 }
 
 Selection::Selection* web_html_window_get_selection(DOM::EventTarget* target)

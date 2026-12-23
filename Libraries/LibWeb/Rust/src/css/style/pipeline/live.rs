@@ -393,7 +393,6 @@ fn record_animation_names(record: &Record) -> impl Iterator<Item = &crate::css::
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct InitialStyleInputs {
     device_pixels_per_css_pixel: u64,
-    initial_font_metrics: [u64; 5],
     initial_font_size_raw: i32,
     default_font_size_raw: i32,
     font_environment_generation: u64,
@@ -403,14 +402,6 @@ impl InitialStyleInputs {
     fn of(inputs: &super::super::bridge::FfiDocumentStyleComputationInputs) -> Self {
         Self {
             device_pixels_per_css_pixel: inputs.device_pixels_per_css_pixel.to_bits(),
-            initial_font_metrics: [
-                inputs.initial_font_size,
-                inputs.initial_font_x_height,
-                inputs.initial_font_cap_height,
-                inputs.initial_font_zero_advance,
-                inputs.initial_line_height,
-            ]
-            .map(f64::to_bits),
             initial_font_size_raw: inputs.initial_font_size_raw,
             default_font_size_raw: inputs.default_font_size_raw,
             font_environment_generation: inputs.font_environment_generation,
@@ -592,7 +583,7 @@ impl Live {
     /// they were.
     pub(in super::super) fn note_transaction(&mut self, state: &RetainedState, transaction: &StyleUpdate) {
         #[cfg(test)]
-        let _section = super::allocation_count::StyleSection::enter();
+        let _section = libweb_test_allocations::StyleSection::enter();
         self.generation += 1;
         // NB: An environment change or a restart can move how any element computes.
         if transaction.restyles_everything {
@@ -4757,7 +4748,7 @@ impl StyleEngine {
     /// document, and answer the rows installing the records that replaced the ones the host has.
     pub(in super::super) fn install_restyled(&mut self, root: StyleNodeID) -> Vec<PublishedStyleDeltaRecord> {
         #[cfg(test)]
-        let _section = super::allocation_count::StyleSection::enter();
+        let _section = libweb_test_allocations::StyleSection::enter();
         self.live_restyle(root);
         let kept_hidden = self.demand_kept_hidden();
         let Some(mut live) = self.retained.live_style.take() else {

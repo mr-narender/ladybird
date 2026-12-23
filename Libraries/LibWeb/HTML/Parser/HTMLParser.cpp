@@ -21,15 +21,12 @@
 #include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
 #include <LibWeb/DOM/Attr.h>
-#include <LibWeb/DOM/Comment.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentFragment.h>
-#include <LibWeb/DOM/DocumentType.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/EventDispatcher.h>
 #include <LibWeb/DOM/NamedNodeMap.h>
-#include <LibWeb/DOM/ProcessingInstruction.h>
 #include <LibWeb/DOM/QualifiedName.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
@@ -115,7 +112,6 @@ void rust_html_parser_abort(HTMLParser const*, bool update_readiness);
 enum class HtmlParserFlag : u8 {
     Aborted,
     Stopped,
-    StreamingBodyIsExhausted,
 };
 bool rust_html_parser_flag(HTMLParser const*, HtmlParserFlag);
 void rust_html_parser_set_allow_declarative_shadow_roots(HTMLParser const*, bool);
@@ -136,11 +132,6 @@ void HTMLParser::run()
 void HTMLParser::run_and_record_source()
 {
     Parser::rust_html_parser_run_and_record_source(this);
-}
-
-bool HTMLParser::streaming_body_is_exhausted() const
-{
-    return Parser::rust_html_parser_flag(this, Parser::HtmlParserFlag::StreamingBodyIsExhausted);
 }
 
 void HTMLParser::set_allow_declarative_shadow_roots(AllowDeclarativeShadowRoots allow)
@@ -578,7 +569,6 @@ Optional<Color> parse_legacy_color_value(Utf16View string)
 extern "C" {
 void web_html_parser_perform_a_microtask_checkpoint_if_the_javascript_execution_context_stack_is_empty();
 void web_html_parser_perform_pre_progress_microtask_checkpoint();
-void web_html_parser_document_encoding(DOM::Document&, ReadonlyBytes& out_encoding);
 void web_html_parser_set_document_encoding(DOM::Document&, ReadonlyBytes encoding_name);
 void web_html_parser_set_document_source(DOM::Document&, FlatPtr source);
 void web_html_parser_defer_resume_check(HTMLParser&);
@@ -618,11 +608,6 @@ extern "C" void web_html_parser_defer_resume_check(HTMLParser& parser)
     Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(parser), [](HTMLParser& self) {
         Parser::rust_html_parser_run_resume_check(&self);
     }));
-}
-
-extern "C" void web_html_parser_document_encoding(DOM::Document& document, ReadonlyBytes& out_encoding)
-{
-    out_encoding = document.has_encoding() ? TextCodec::get_standardized_encoding(document.encoding().value()).value().bytes() : ReadonlyBytes {};
 }
 
 extern "C" void web_html_parser_set_document_encoding(DOM::Document& document, ReadonlyBytes encoding_name)

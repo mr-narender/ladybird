@@ -49,18 +49,6 @@ enum class NamespaceStyleSheets : u8 {
 };
 AK_ENUM_BITWISE_OPERATORS(NamespaceStyleSheets);
 
-// What a StyleEngine rule identity has to be turned back into before it can decide anything: the
-// declaration it carries and where that declaration sits in the cascade.
-struct StyleEngineRuleTarget {
-    u64 rule_identity;
-    u32 declaration_version;
-    RustDeclarationBlockSnapshot declaration;
-    RefPtr<StyleSheetState const> source_style_sheet;
-    bool has_container_conditions { false };
-    Utf16FlyString qualified_layer_name;
-    CascadeOrigin cascade_origin { CascadeOrigin::Author };
-};
-
 // The style sheets and what is collected from them of a document or shadow root, which the node keeps in Rust. This is
 // a handle to that state, made on demand.
 class StyleScope {
@@ -116,7 +104,7 @@ public:
     static WEB_API void prepare_user_agent_rules_before_any_document();
     // Lets go of the parsed sheets and sheet segments only the process keeps, past the documents that used them.
     static WEB_API void release_kept_data();
-    // Lets go of the shaped texts that this thread and the style and layout threads keep, for a process short of memory.
+    // Lets go of the shaped texts that the process keeps, for a process short of memory.
     static WEB_API void release_shaped_texts();
     static WEB_API void for_each_user_agent_stylesheet(bool include_quirks_mode_stylesheet, NamespaceStyleSheets, Function<void(CSS::StyleSheetState&, StyleSheetIdentifier const&)> const&);
 

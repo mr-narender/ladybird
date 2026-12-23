@@ -21,12 +21,16 @@
 #include <LibGfx/Rect.h>
 #include <LibGfx/ShareableBitmap.h>
 #include <LibGfx/Size.h>
+#include <LibIPC/ChannelEnd.h>
 #include <LibIPC/ConnectionToServer.h>
+#include <LibIPC/ReplyScope.h>
 #include <LibIPC/ThreadSafeMessagePoster.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/Export.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/Page/PageId.h>
+
+class RenderClockClientEndpoint;
 
 namespace Compositing::RustFFI {
 
@@ -86,7 +90,6 @@ public:
     bool can_send_message_to_compositor() const;
     u64 serial() const { return m_serial; }
     void commit_placeholder_canvas(Web::Compositor::PlaceholderCanvasLink, Optional<Compositing::CanvasId> source_canvas_id, Gfx::IntSize, bool origin_clean);
-    Web::Compositor::PlaceholderCanvasPixels get_placeholder_canvas_pixels(Compositing::CanvasId, Gfx::IntRect);
     // Has the compositor rasterize `image` into `target`, and waits for it to.
     bool rasterize_image(Layout::RustFFI::FfiImageRasterization const&, NonnullRefPtr<Gfx::Bitmap> target);
     // Has the compositor rasterize the recording the document of the host took in last into `target`, which holds the
@@ -121,7 +124,7 @@ public:
     void ensure_image_decoder_channel();
     // Takes up the render clock channel the Browser made between this process and the Compositor, which delivers
     // display ticks over it from then on.
-    void attach_render_clock(IPC::TransportHandle);
+    void attach_render_clock(IPC::ChannelEnd<RenderClockClientEndpoint> const&);
     Function<void(Web::PageId page_id, Web::MouseEvent)> on_mouse_event;
     Function<void(u64 dispatch_id, bool performed_default_action, Optional<u64> user_input_scroll_count_with_nothing_to_scroll)> on_keyboard_scroll_finished;
     Function<void(Web::PageId page_id, Web::PinchEvent)> on_pinch_event;
@@ -141,9 +144,7 @@ private:
     virtual void animated_content_moved_under_pointer(Web::CompositorContextId, i64 frame_time_nanoseconds) override;
     virtual void raster_scale_of_embedding_changed(Web::CompositorContextId, double raster_scale) override;
     bool did_rasterize(Layout::RustFFI::RasterizationOutcome);
-    virtual void video_sink_is_up_to_date(u64 token) override;
-    virtual void paint_contexts_for_screenshot(u64 preparation_id, Vector<Web::CompositorContextId>) override;
-    virtual void remote_descendants_prepared_for_screenshot(Compositing::ScreenshotRequestId) override;
+    virtual void paint_contexts_for_screenshot(Vector<Web::CompositorContextId>, IPC::Reply<>) override;
     virtual void did_lose_compositor() override;
     virtual void placeholder_canvas_committed(Compositing::CanvasId, Gfx::IntSize, bool origin_clean) override;
     virtual void overlay_scrollbar_visibilities_changed(Vector<Web::OverlayScrollbarVisibility>) override;
@@ -153,12 +154,11 @@ private:
     // Posts to the transport from any thread: the Paint thread presents through it, and Rust posts what it encodes.
     NonnullRefPtr<IPC::ThreadSafeMessagePoster> m_poster;
 
-    HashMap<Compositing::ScreenshotRequestId, Function<void()>> m_remote_descendant_preparations;
+    IPC::ReplyScope m_remote_descendant_preparations;
     // What the compositor process scrolled since the last rendering update adopted it, per context.
     HashMap<Web::CompositorContextId, Compositing::PendingAsyncScrollUpdates> m_pending_async_scroll_updates;
     Atomic<u64> m_next_rasterization_token { 1 };
     u64 m_serial { 0 };
-    u64 m_next_video_sink_up_to_date_token { 1 };
     bool m_has_lost_compositor { false };
     // The media server whose presentation channel the Compositor holds; a replacement server needs a new channel.
     Optional<u64> m_video_presentation_channel_media_client_generation;

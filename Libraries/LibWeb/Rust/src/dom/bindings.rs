@@ -9,7 +9,6 @@
 //! its call, so the bindings crate never holds one, and takes the nodes the bindings found behind their wrappers as the
 //! starts of their cells.
 
-use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
@@ -102,6 +101,7 @@ use super::node_core::DOCUMENT_OPEN_WRITE_LIMIT_REACHED;
 use super::node_core::DocumentLoadingFlag;
 use super::node_core::DocumentReadyState;
 use super::node_core::NodeType;
+use super::node_interface::node_name as node_interface_node_name;
 use super::node_interface::node_value as node_interface_node_value;
 use super::node_interface::set_node_value as node_interface_set_node_value;
 use super::node_interface::set_text_content as node_interface_set_text_content;
@@ -173,8 +173,11 @@ use super::remove::pre_remove as remove_pre_remove;
 use super::remove::remove;
 use super::replace::replace;
 use super::replace::replace_all_collecting;
+pub use super::rooted_nodes::RootedNodes;
 use super::rooted_nodes::with_rooted_node_list;
 use super::rooted_nodes::with_rooted_nodes;
+use super::selector_query;
+pub use super::selector_query::InvalidSelectors;
 use super::slots;
 use super::slots::SHADOW_ROOT_AVAILABLE_TO_ELEMENT_INTERNALS;
 use super::slots::SHADOW_ROOT_CLONABLE;
@@ -250,7 +253,7 @@ pub use crate::html::key_input::produces_keypress;
 use crate::html::label;
 use crate::html::legend;
 use crate::html::marquee;
-pub use crate::html::media::MediaException;
+pub use crate::html::media::{HAVE_ENOUGH_DATA, MediaException};
 use crate::html::named_properties;
 use crate::html::option;
 pub use crate::html::option::OptionMember;
@@ -909,12 +912,28 @@ pub fn whole_text(cx: impl OnMainThread, this: &NodeCell) -> ak::Utf16String {
     text_whole_text(&main_thread, node)
 }
 
+pub fn encoding_parse_url(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    url: ak::Utf16StringUnits<'_>,
+) -> Option<liburl_rust::Url> {
+    node(cx, this).document_object().encoding_parse_url(url)
+}
+
+pub fn encoding_parse_and_serialize_url(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    url: ak::Utf16StringUnits<'_>,
+) -> Option<ak::Utf16String> {
+    node(cx, this).document_object().encoding_parse_and_serialize_url(url)
+}
+
 /// https://html.spec.whatwg.org/multipage/semantics.html#dom-base-href
 pub fn base_element_href(cx: impl OnMainThread, this: &NodeCell) -> ak::Utf16String {
     let (mut main_thread, element) = main_thread_and_node(cx, this);
 
     // 1. Let document be this's node document.
-    let document = element.document();
+    let document = element.document_object();
 
     // 2. Let url be the value of this's href content attribute, if present, or the empty string otherwise.
     const HREF: ReflectedAttribute = ReflectedAttribute::new("href");
@@ -923,9 +942,17 @@ pub fn base_element_href(cx: impl OnMainThread, this: &NodeCell) -> ak::Utf16Str
 
     // 3. Let urlRecord be the result of parsing url with document's fallback base URL, and document's character
     //    encoding. (Thus, the base element isn't affected by other base elements or itself.)
+    let base_url = document.fallback_base_url();
+    let encoding = document.encoding_or_default();
+    let url_record = crate::domurl::parse(url.as_units(), Some(base_url.as_url_ref()), Some(encoding));
+
     // 4. If urlRecord is failure, return url.
+    let Some(url_record) = url_record else {
+        return url;
+    };
+
     // 5. Return the serialization of urlRecord.
-    hooks::parse_and_serialize_url_with_fallback_base_url(&mut main_thread, document, &url).unwrap_or(url)
+    ak::Utf16String::from_ascii(url_record.serialize(liburl_rust::url::ExcludeFragment::No).as_bytes())
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-legend-form
@@ -2080,6 +2107,19 @@ pub fn document_throw_on_dynamic_markup_insertion_counter(cx: impl OnMainThread,
         .throw_on_dynamic_markup_insertion_counter()
 }
 
+pub fn document_has_parser_end_state(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    node(cx, this).document_core().parser_end_state().get().is_some()
+}
+
+pub fn document_parser_body_is_exhausted(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    // SAFETY: The parser is not used once something else can be associated with the document.
+    unsafe { document_parser(cx, this) }.is_some_and(|parser| parser.parser().streaming_body_is_exhausted())
+}
+
+pub fn document_had_user_edits(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    node(cx, this).document_core().had_user_edits()
+}
+
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#active-parser-was-aborted
 #[inline(always)]
 pub fn document_active_parser_was_aborted(cx: impl OnMainThread, this: &NodeCell) -> bool {
@@ -2985,34 +3025,6 @@ pub unsafe fn attr_owner_element(cx: impl OnMainThread, this: &NodeCell) -> Opti
         .map(|element| cell_of(this, element))
 }
 
-/// The names nodeName answers for the nodes of the types that have one name each, which the getter hands out as C++
-/// handed out its interned strings, rather than making a string for each call. Made on first use.
-struct ConstantNodeNames(UnsafeCell<Option<[ak::Utf16String; 5]>>);
-
-// SAFETY: Only the main thread, which alone has nodes, reads or writes the names.
-unsafe impl Sync for ConstantNodeNames {}
-
-static CONSTANT_NODE_NAMES: ConstantNodeNames = ConstantNodeNames(UnsafeCell::new(None));
-
-/// A name of CONSTANT_NODE_NAMES.
-#[derive(Clone, Copy)]
-enum ConstantNodeName {
-    Text,
-    CdataSection,
-    Comment,
-    Document,
-    DocumentFragment,
-}
-
-fn constant_node_name(_main_thread: &MainThread<'_>, name: ConstantNodeName) -> ak::Utf16String {
-    // SAFETY: Only the main thread, which the token stands for, uses the names, and nothing borrows them across this.
-    let names = unsafe { &mut *CONSTANT_NODE_NAMES.0.get() }.get_or_insert_with(|| {
-        ["#text", "#cdata-section", "#comment", "#document", "#document-fragment"]
-            .map(|name| ak::Utf16String::from_ascii(name.as_bytes()))
-    });
-    names[name as usize].clone()
-}
-
 /// https://dom.spec.whatwg.org/#element-html-uppercased-qualified-name
 #[inline(always)]
 pub(crate) fn html_uppercased_qualified_name(element: NodeRef) -> ak::Utf16FlyString {
@@ -3090,55 +3102,7 @@ pub fn generate_a_css_selector(cx: impl OnMainThread, target: &EventTargetCell) 
 #[inline(always)]
 pub fn node_name(cx: impl OnMainThread, this: &NodeCell) -> ak::Utf16String {
     let (main_thread, node) = main_thread_and_node(cx, this);
-    // The nodeName getter steps are to return the first matching statement, switching on the interface this
-    // implements:
-    match node.node_type() {
-        // Element
-        //     Its HTML-uppercased qualified name.
-        NodeType::ELEMENT_NODE => html_uppercased_qualified_name(node).into(),
-        // Attr
-        //     Its qualified name.
-        NodeType::ATTRIBUTE_NODE => node
-            .attr_core()
-            .expect("an Attr node has an Attr core")
-            .qualified_name()
-            .parts()
-            .as_string()
-            .to_fly_string()
-            .into(),
-        // An exclusive Text node
-        //     "#text".
-        NodeType::TEXT_NODE => constant_node_name(&main_thread, ConstantNodeName::Text),
-        // CDATASection
-        //     "#cdata-section".
-        NodeType::CDATA_SECTION_NODE => constant_node_name(&main_thread, ConstantNodeName::CdataSection),
-        // ProcessingInstruction
-        //     Its target.
-        NodeType::PROCESSING_INSTRUCTION_NODE => node
-            .processing_instruction_core()
-            .expect("the node is a processing instruction")
-            .target()
-            .to_fly_string()
-            .into(),
-        // Comment
-        //     "#comment".
-        NodeType::COMMENT_NODE => constant_node_name(&main_thread, ConstantNodeName::Comment),
-        // Document
-        //     "#document".
-        NodeType::DOCUMENT_NODE => constant_node_name(&main_thread, ConstantNodeName::Document),
-        // DocumentType
-        //     Its name.
-        NodeType::DOCUMENT_TYPE_NODE => node
-            .document_type_core()
-            .expect("the node is a doctype")
-            .name()
-            .to_fly_string()
-            .into(),
-        // DocumentFragment
-        //     "#document-fragment".
-        NodeType::DOCUMENT_FRAGMENT_NODE => constant_node_name(&main_thread, ConstantNodeName::DocumentFragment),
-        _ => unreachable!("a node has one of the types of the interfaces that inherit from Node"),
-    }
+    node_interface_node_name(&main_thread, node)
 }
 
 /// https://html.spec.whatwg.org/multipage/parsing.html#parsing-html-fragments
@@ -4346,6 +4310,59 @@ pub unsafe fn get_element_by_id<'a>(
     get_an_element_by_id(node, element_id.as_units()).map(|element| cell_of(this, element))
 }
 
+/// https://dom.spec.whatwg.org/#dom-parentnode-queryselector
+///
+/// # Safety
+///
+/// The returned node is only guaranteed to stay alive until the caller next calls into C++, which any entry point that
+/// takes a call context may do, so the caller must root it, as wrapping it does, before then.
+pub unsafe fn query_selector<'a>(
+    cx: impl OnMainThread,
+    this: &'a NodeCell,
+    selectors: &ak::Utf16String,
+) -> Result<Option<&'a NodeCell>, InvalidSelectors> {
+    let (mut main_thread, node) = main_thread_and_node(cx, this);
+    // The querySelector(selectors) method steps are to return the first result of running scope-match a selectors
+    // string selectors against this, if the result is not an empty list; otherwise null.
+    let element = selector_query::query_selector(&mut main_thread, node, selectors)?;
+    Ok(element.map(|element| cell_of(this, element)))
+}
+
+/// Runs `steps` with the elements that querySelectorAll() returns the static result of, which stay alive for the call.
+/// https://dom.spec.whatwg.org/#dom-parentnode-queryselectorall
+pub fn with_query_selector_all<R>(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    selectors: &ak::Utf16String,
+    steps: impl FnOnce(&RootedNodes<'_>) -> R,
+) -> Result<R, InvalidSelectors> {
+    let (mut main_thread, node) = main_thread_and_node(cx, this);
+    // The querySelectorAll(selectors) method steps are to return the static result of running scope-match a selectors
+    // string selectors against this.
+    selector_query::with_query_selector_all(&mut main_thread, node, selectors, steps)
+}
+
+/// https://dom.spec.whatwg.org/#dom-element-matches
+pub fn matches(cx: impl OnMainThread, this: &NodeCell, selectors: &ak::Utf16String) -> Result<bool, InvalidSelectors> {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    selector_query::matches(&mut main_thread, element, selectors)
+}
+
+/// https://dom.spec.whatwg.org/#dom-element-closest
+///
+/// # Safety
+///
+/// As for [`query_selector`].
+pub unsafe fn closest<'a>(
+    cx: impl OnMainThread,
+    this: &'a NodeCell,
+    selectors: &ak::Utf16String,
+) -> Result<Option<&'a NodeCell>, InvalidSelectors> {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    let found = selector_query::closest(&mut main_thread, element, selectors)?;
+    Ok(found.map(|element| cell_of(this, element)))
+}
+
 /// https://dom.spec.whatwg.org/#dom-document-doctype
 ///
 /// # Safety
@@ -5199,6 +5216,19 @@ pub unsafe fn shadow_root(cx: impl OnMainThread, this: &NodeCell) -> Option<&Nod
     Some(cell_of(this, element.shadow_root()?))
 }
 
+pub fn ensure_input_shadow_tree(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    if element.class_id() == NodeClassId::HTMLInputElement {
+        crate::html::input_shadow_tree::create_shadow_tree_if_needed(&mut main_thread, element);
+    }
+}
+
+/// https://w3c.github.io/webdriver/#dfn-clear-algorithm
+pub fn run_clear_algorithm(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::form_controls::run_clear_algorithm(&mut main_thread, element);
+}
+
 /// https://dom.spec.whatwg.org/#dom-shadowroot-mode
 ///
 /// Answers whether the mode is "closed", rather than "open".
@@ -5351,6 +5381,19 @@ pub fn form_element_elements(cx: impl OnMainThread, this: &NodeCell) -> NonNull<
 pub fn form_element_length(cx: impl OnMainThread, this: &NodeCell) -> u32 {
     let (mut main_thread, form) = main_thread_and_node(cx, this);
     form::length(&mut main_thread, form)
+}
+
+/// https://html.spec.whatwg.org/multipage/forms.html#dom-form-item
+///
+/// # Safety
+///
+/// The returned node is only guaranteed to stay alive until the caller next calls into C++, which any entry point that
+/// takes a call context may do, so the caller must root it, as wrapping it does, before then.
+#[inline(always)]
+pub unsafe fn form_element_item(cx: impl OnMainThread, this: &NodeCell, index: u32) -> Option<&NodeCell> {
+    let (mut main_thread, form) = main_thread_and_node(cx, this);
+    let element = form::item(&mut main_thread, form, index)?;
+    Some(cell_of(this, element))
 }
 
 /// What the named property of a form element is.
@@ -5625,6 +5668,7 @@ pub enum MediaFlag {
     Ended,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-muted
     Muted,
+    IsPlayingAudio,
 }
 
 /// Whether the flag `flag` of `this`, a media element, is set.
@@ -5639,9 +5683,25 @@ pub unsafe fn media_flag(this: &NodeCell, flag: MediaFlag) -> bool {
         MediaFlag::Paused => crate::html::media::MEDIA_PAUSED,
         MediaFlag::Ended => crate::html::media::MEDIA_ENDED,
         MediaFlag::Muted => crate::html::media::MEDIA_MUTED,
+        MediaFlag::IsPlayingAudio => crate::html::media::MEDIA_IS_PLAYING_AUDIO,
     };
     // SAFETY: Guaranteed by the caller.
     unsafe { media_core_of(this) }.has(flag)
+}
+
+pub fn set_media_ready_state(cx: impl OnMainThread, this: &NodeCell, ready_state: u8) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media::set_ready_state(&mut main_thread, element, ready_state);
+}
+
+pub fn set_media_paused(cx: impl OnMainThread, this: &NodeCell, paused: bool) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media::set_paused(&mut main_thread, element, paused);
+}
+
+pub fn set_media_seeking(cx: impl OnMainThread, this: &NodeCell, seeking: bool) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media::set_seeking(&mut main_thread, element, seeking);
 }
 
 /// The numbers of a media element that its duration, defaultPlaybackRate, playbackRate and volume attributes return.
@@ -5655,6 +5715,28 @@ pub enum MediaNumber {
     PlaybackRate,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-volume
     Volume,
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#dom-media-buffered
+///
+/// # Safety
+///
+/// The node must be a live media element, and the call must be made on the main thread.
+pub unsafe fn media_buffered_ranges(this: &NodeCell) -> Vec<(f64, f64)> {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, element) = unsafe { crate::html::media::media_element(this) };
+    crate::html::media::buffered_ranges(&mut main_thread, element)
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#dom-media-seekable
+///
+/// # Safety
+///
+/// The node must be a live media element, and the call must be made on the main thread.
+pub unsafe fn media_seekable_range(this: &NodeCell) -> Option<(f64, f64)> {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, element) = unsafe { crate::html::media::media_element(this) };
+    crate::html::media::seekable_range(&mut main_thread, element)
 }
 
 /// The number `number` of `this`, a media element.

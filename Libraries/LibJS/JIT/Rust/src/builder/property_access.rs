@@ -210,13 +210,17 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let Action::Get { holder, offset } = entry.action else {
             unreachable!("only gets load");
         };
-        let Holder::Prototype {
-            prototype,
-            validity,
-            valid,
-        } = holder
-        else {
-            return self.load_named_holding(object, offset, entry.property_holds_data);
+        let (prototype, validity, valid) = match holder {
+            Holder::Receiver => return self.load_named_holding(object, offset, entry.property_holds_data),
+            Holder::ReceiverValue { validity, valid } => {
+                self.check_prototype_chain(validity, valid);
+                return self.load_named_holding(object, offset, entry.property_holds_data);
+            }
+            Holder::Prototype {
+                prototype,
+                validity,
+                valid,
+            } => (prototype, validity, valid),
         };
         self.check_prototype_chain(validity, valid);
         self.embed(prototype);
@@ -333,46 +337,6 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             return Ok(false);
         };
         self.build_get(dst, base, entries, None)
-    }
-
-    /// Loads a cached getter value from the receiver, after checking the
-    /// accessor's identity and the prototype chain that found it.
-    pub(super) fn try_build_cached_getter(
-        &mut self,
-        dst: Operand,
-        base: Operand,
-        cache: u32,
-    ) -> Result<bool, CompileFailure> {
-        let Some(entries) = self.cache_entries(cache) else {
-            return Ok(false);
-        };
-        let first = entries[0];
-        let Some(accessor) = first.accessor_function else {
-            return Ok(false);
-        };
-        let Some(offset) = accessor.cached_value_offset else {
-            return Ok(false);
-        };
-        let location @ Some((Some(_), _)) = first.accessor_location(AccessorPart::Getter) else {
-            return Ok(false);
-        };
-        let same_cached_getter = entries.iter().all(|entry| {
-            entry.holds_accessor
-                && entry.accessor_location(AccessorPart::Getter) == location
-                && entry.accessor_function.is_some_and(|entry_accessor| {
-                    entry_accessor.function == accessor.function
-                        && entry_accessor.cached_value_offset == accessor.cached_value_offset
-                })
-        });
-        let gates = [ExitKind::NotObject, ExitKind::BadShape, ExitKind::UnexpectedValue];
-        if !same_cached_getter || !gates.into_iter().all(|kind| self.may_speculate(kind)) {
-            return Ok(false);
-        }
-        let (object, getter) = self.check_accessor_call(base, entries, AccessorPart::Getter)?;
-        debug_assert!(getter.is_none(), "all entries have the same checked getter");
-        let value = self.load_named(object, offset);
-        self.write(dst, value)?;
-        Ok(true)
     }
 
     /// Arrays whose magical length property was the only receiver kind seen
@@ -662,14 +626,16 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     /// receivers the getter throws for, and the instruction's slow path
     /// calls the getter then, or the code exits there for lookups (see
     /// `HelperResult::Lookup`). Only getters of the realm of the calling
-    /// code are called that way, since helpers run in that realm.
+    /// code are called that way, since helpers run in that realm. Keyed
+    /// gets (`base[key]`) check the key first.
     pub(super) fn try_build_helper_getter(
         &mut self,
         dst: Operand,
         base: Operand,
-        cache: u32,
+        entries: &'a [CacheEntry],
+        key_check: Option<KeyCheck>,
     ) -> Result<bool, CompileFailure> {
-        let Some((entries, target)) = self.native_accessor_entries(cache, AccessorPart::Getter) else {
+        let Some((entries, target)) = self.native_accessor_entries_of(entries, AccessorPart::Getter) else {
             return Ok(false);
         };
         let Some(intrinsic) = entries[0].accessor_function.and_then(|accessor| accessor.intrinsic) else {
@@ -692,6 +658,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         {
             return Ok(false);
         }
+        self.check_key(key_check);
         let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
         if call.result == HelperResult::Lookup {
             self.exit_instead_of_slow_path(&mut slow_paths);
@@ -811,6 +778,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 self.constant(prototype)
             }
             Holder::Receiver => object,
+            Holder::ReceiverValue { .. } => unreachable!("values on receivers are no accessors"),
         };
         let address = self.cell_address(holder);
         if self.calls_known_accessor(entries) {
@@ -1048,7 +1016,9 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let Some((entries, key_check)) = self.keyed_cache_entries(cache, property)? else {
             return Ok(false);
         };
-        if self.try_build_this_value_getter(dst, base, entries, key_check)? {
+        if self.try_build_this_value_getter(dst, base, entries, key_check)?
+            || self.try_build_helper_getter(dst, base, entries, key_check)?
+        {
             return Ok(true);
         }
         self.build_get(dst, base, entries, key_check)

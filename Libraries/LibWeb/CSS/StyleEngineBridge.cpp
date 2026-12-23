@@ -390,21 +390,6 @@ void StyleEngine::record_derived_element_style_input_change(StyleNodeID style_no
     }
 }
 
-void StyleEngine::set_highlight_observing_elements(PseudoElement pseudo_element, ReadonlySpan<StyleNodeID> style_nodes)
-{
-    flush_deferred_geometry_transaction_before_non_replayable_input(*this, m_style_computer);
-    request_frame_for_first_recorded_input(*this, m_style_computer);
-    StyleEngineFFI::style_engine_set_highlight_observing_elements(host(), to_underlying(pseudo_element), style_nodes);
-}
-
-void StyleEngine::set_custom_highlight_observing_elements(ReadonlySpan<StyleNodeID> style_nodes, ReadonlySpan<StyleAtomID> names)
-{
-    VERIFY(style_nodes.size() == names.size());
-    flush_deferred_geometry_transaction_before_non_replayable_input(*this, m_style_computer);
-    request_frame_for_first_recorded_input(*this, m_style_computer);
-    StyleEngineFFI::style_engine_set_custom_highlight_observing_elements(host(), style_nodes, names);
-}
-
 void StyleEngine::set_view_transition_classes(StyleNodeID document_element, ReadonlySpan<StyleAtomID> names, ReadonlySpan<StyleAtomID> classes)
 {
     VERIFY(names.size() == classes.size());
@@ -638,29 +623,14 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
         publish_scope(document.style_scope());
         document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) { publish_scope(shadow_root.style_scope()); });
     }
-    auto const& root_font_metrics = m_style_computer->root_element_font_metrics();
-    auto const& initial_font = m_style_computer->document().font_computer().initial_font();
-    Length::FontMetrics const initial_font_metrics { initial_font.pixel_size(), initial_font.pixel_metrics(), normal_line_height(initial_font.pixel_metrics()) };
     lent.inputs = {
         .in_quirks_mode = m_style_computer->document().in_quirks_mode(),
         .viewport_width = viewport_rect.width().to_double(),
         .viewport_height = viewport_rect.height().to_double(),
-        .root_font_size = root_font_metrics.font_size,
-        .root_font_x_height = root_font_metrics.x_height.to_double(),
-        .root_font_cap_height = root_font_metrics.cap_height.to_double(),
-        .root_font_zero_advance = root_font_metrics.zero_advance.to_double(),
-        .root_line_height = root_font_metrics.line_height.to_double(),
-        .root_font_metrics_depend_on_viewport_metrics = m_style_computer->root_element_font_metrics_depend_on_viewport_metrics(),
-        .root_effective_zoom = m_style_computer->root_element_effective_zoom(),
-        .initial_font_size = initial_font_metrics.font_size,
-        .initial_font_x_height = initial_font_metrics.x_height.to_double(),
-        .initial_font_cap_height = initial_font_metrics.cap_height.to_double(),
-        .initial_font_zero_advance = initial_font_metrics.zero_advance.to_double(),
-        .initial_line_height = initial_font_metrics.line_height.to_double(),
         .initial_font_size_raw = InitialValues::font_size().raw_value(),
         .default_font_size_raw = StyleComputer::default_user_font_size().raw_value(),
         .device_pixels_per_css_pixel = m_style_computer->document().page().client().device_pixels_per_css_pixel(),
-        .font_environment_generation = m_style_computer->document().font_computer().environment_generation(),
+        .font_environment_generation = web_css_font_computer_environment_generation(m_style_computer->document().font_computer()),
         .preferred_color_scheme = static_cast<u8>(to_underlying(m_style_computer->document().page().preferred_color_scheme())),
         .has_document_supported_schemes = false,
         .document_supported_scheme_count = 0,
@@ -673,7 +643,6 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
         .style_sheet_resource_context_count = m_style_sheet_resource_contexts->entries.size(),
         .style_sheet_resource_contexts_version = m_style_sheet_resource_contexts->version,
         .media_features = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(media_environment.features),
-        .media_length_resolution_context = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(media_environment.length_resolution_context),
         .custom_functions = lent.custom_functions ? reinterpret_cast<StyleEngineFFI::FfiHostHandle>(StyleEngineFFI::style_engine_lent_custom_functions_entries(lent.custom_functions)) : StyleEngineFFI::FfiHostHandle {},
         .custom_function_count = lent.custom_functions ? StyleEngineFFI::style_engine_lent_custom_functions_count(lent.custom_functions) : 0,
         .has_starting_style_rules = has_starting_style_rules(),
@@ -710,7 +679,7 @@ StyleEngine::StyleUpdateTimings StyleEngine::run_style_update(Layout::BegunRead 
     gather_computation_inputs(lent);
     auto bridge_started_at = MonotonicTime::now();
     if (m_style_computer)
-        publish_font_faces(m_style_computer->document().font_computer());
+        publish_font_faces(m_style_computer->document());
     StyleEngineFFI::style_engine_run_style_update(m_render_document->host(), &read, root.value(), lent.inputs);
     note_style_update_for_scratch_trim();
     return style_update_timings(submission_started_at, bridge_started_at);
@@ -740,7 +709,7 @@ void StyleEngine::end_flown_style_drain()
             restyle_children_reading_sibling_position(*element);
     }
     // So are the elements whose styles use a font that resolves differently since the transaction flew.
-    m_style_computer->document().font_computer().did_end_flown_style_drain();
+    web_css_font_computer_did_end_flown_style_drain(m_style_computer->document().font_computer());
 }
 
 void StyleEngine::take_in_fonts_resolved_against_older_tables()
@@ -749,8 +718,8 @@ void StyleEngine::take_in_fonts_resolved_against_older_tables()
         return;
     // NB: A pass resolves against an older table than the memo's only while the one the engine holds is behind.
     auto& font_computer = m_style_computer->document().font_computer();
-    if (m_published_font_environment_generation != font_computer.environment_generation())
-        font_computer.take_in_resolutions_against_older_tables();
+    if (m_published_font_environment_generation != web_css_font_computer_environment_generation(font_computer))
+        web_css_font_computer_take_in_resolutions_against_older_tables(font_computer);
 }
 
 void StyleEngine::restyle_children_reading_sibling_position(DOM::Element& parent)
@@ -775,7 +744,7 @@ bool StyleEngine::let_style_update_fly(StyleUpdateInputs const&, StyleNodeID roo
     submit_recorded_input();
     LentComputationInputs lent;
     gather_computation_inputs(lent);
-    publish_font_faces(m_style_computer->document().font_computer());
+    publish_font_faces(m_style_computer->document());
     // The reactions are read inside the style record view epoch the transaction is taken in, which stays open until
     // run_style_update() takes them.
     m_style_computer->begin_style_record_view_epoch();
@@ -825,30 +794,6 @@ bool StyleEngine::begin_deferred_geometry_transaction_flush(Layout::BegunRead co
 {
     submit_recorded_input();
     return StyleEngineFFI::style_engine_begin_deferred_geometry_transaction_flush(m_render_document->host(), &read);
-}
-
-bool StyleEngine::matched_rules(Layout::BegunRead const& read, StyleNodeID node, Vector<MatchedRule>& matches)
-{
-    // A synchronous match is an observation boundary. Most matching follows a published style
-    // transaction, but detached-document style reads can arrive directly while mutation facts are
-    // still staged. Settle those facts before asking the committed arrangement.
-    if (has_pending_transaction(read))
-        flush();
-    auto raw_node = node.value();
-    matches.resize(64);
-    auto match = [&] {
-        return StyleEngineFFI::style_engine_matched_rules(host(), &read, { &raw_node, 1 }, matches.span(), true);
-    };
-    auto count = match();
-    if (count > matches.size()) {
-        // Nothing was written, so grow and ask again rather than reporting a truncated answer.
-        matches.resize(count);
-        count = match();
-        VERIFY(count <= matches.size());
-    }
-    matches.shrink(count);
-    // An element that could not be matched is reported with a rule of zero.
-    return !(count == 1 && matches[0].rule == 0);
 }
 
 bool StyleEngine::counter(Layout::BegunRead const& read, size_t index, StringView& out_name, u64& out_value) const
@@ -914,12 +859,9 @@ static_assert(to_underlying(PseudoElement::KnownPseudoElementCount) <= 64);
 // The engine resolves fonts against the @font-face table and cascade memo it was given, at the generation of the
 // computation inputs it was given with them. It names the @font-feature-values of the nearest of the shadow tree scopes
 // declaring some around an element, which the table carries.
-void StyleEngine::publish_font_faces(FontComputer const& font_computer)
+void StyleEngine::publish_font_faces(DOM::Document const& document)
 {
-    if (m_published_font_environment_generation == font_computer.environment_generation())
-        return;
-    m_published_font_environment_generation = font_computer.environment_generation();
-    StyleEngineFFI::style_engine_publish_font_faces(m_render_document->host(), &font_computer.published_state());
+    m_published_font_environment_generation = web_css_font_computer_publish(document.font_computer(), m_published_font_environment_generation);
 }
 
 }

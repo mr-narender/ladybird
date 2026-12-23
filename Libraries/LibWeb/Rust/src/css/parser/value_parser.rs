@@ -16,7 +16,7 @@ use crate::css::css_enums::{
 use crate::css::css_pixels::CssPixels;
 use crate::css::css_string::{CssString, CssStringList};
 use crate::css::css_tokenizer::{
-    CssNumberType, ParserTokenKind, TokenizerInput, filter_code_points, tokenize_for_parser,
+    CssNumberType, ParserTokenKind, TokenizerInput, filter_code_points, tokenize_for_parser, tokens_without_source,
     trim_component_value_boundary_whitespace,
 };
 use crate::css::display::FfiDisplay;
@@ -60,7 +60,7 @@ use crate::css::style_value::{
 use crate::css::style_value::{
     RetainedByteList, RetainedCounterDefinition, RetainedCounterDefinitionList, RetainedNumericRangeList,
     RetainedPropertyIdList, RetainedRequestUrlModifier, RetainedRequestUrlModifierList, RetainedString,
-    RetainedStyleValueData, RetainedStyleValueDataList, StyleValueData, UnresolvedValueComponents, shared_style_value,
+    RetainedStyleValueData, RetainedStyleValueDataList, StyleValueData, shared_style_value,
 };
 use crate::css::style_value_arc::StyleValueArc;
 use crate::css::value_codes::*;
@@ -157,7 +157,8 @@ pub struct ParseContext<'a> {
     pub declared_namespaces: Option<&'a crate::css::rule::NativeNamespaceContext>,
     pub document_url: ak::Span<'a, u8>,
     pub document_base_url: ak::Span<'a, u8>,
-    pub length_resolution_context: Option<&'a crate::css::style_compute::FfiLengthResolutionContext>,
+    /// The viewport of the document that a calculated descriptor resolves its lengths in.
+    pub viewport_size: Option<&'a crate::css::media_features::FfiViewportSize>,
     pub random_function_index: Option<&'a RandomFunctionIndex>,
 }
 
@@ -174,7 +175,7 @@ impl Default for ParseContext<'_> {
             declared_namespaces: None,
             document_url: ak::Span::default(),
             document_base_url: ak::Span::default(),
-            length_resolution_context: None,
+            viewport_size: None,
             random_function_index: None,
         }
     }
@@ -1804,9 +1805,6 @@ fn parse_contain_intrinsic_size_shorthand(
 }
 
 // https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override
-// FIXME: auto parses and computes here, but doesn't change layout yet: "If auto is specified and the element has a
-//        last remembered size and is currently skipping its contents, its explicit intrinsic inner size in the
-//        corresponding axis is the last remembered size in that axis." Nothing tracks a last remembered size yet.
 fn parse_contain_intrinsic_size_property(
     context: &ParseContext,
     property: u16,
@@ -4276,7 +4274,7 @@ pub(crate) fn parse_initial_value(property: u16) -> Option<StyleValueArc> {
         declared_namespaces: None,
         document_url: ak::Span::default(),
         document_base_url: ak::Span::default(),
-        length_resolution_context: None,
+        viewport_size: None,
         random_function_index: None,
     };
     let values = component_values_from_source(property_initial_value(property).as_bytes()).ok()?;
@@ -6383,19 +6381,10 @@ pub(crate) fn unresolved_value(
     values: &[ComponentValue],
     presence: SubstitutionFunctionsPresence,
 ) -> StyleValueData {
-    unresolved_value_with_components(unresolved_source, UnresolvedValueComponents::OfText(values), presence)
-}
-
-/// An unresolved value whose source text is `unresolved_source`, made of `components`.
-fn unresolved_value_with_components(
-    unresolved_source: &[u16],
-    components: UnresolvedValueComponents<'_>,
-    presence: SubstitutionFunctionsPresence,
-) -> StyleValueData {
     let source_text = trim_component_value_boundary_whitespace(unresolved_source);
     StyleValueData::Unresolved(crate::css::style_value::UnresolvedBox::new(
         TokenizerInput::Utf16(source_text),
-        components,
+        values,
         presence,
         false,
         RetainedStyleValueData::none(),
@@ -6410,7 +6399,7 @@ pub(crate) fn unresolved_value_from_component_values(
         &values,
         crate::css::parser::component_value::ComponentSerializationMode::Retokenize,
     );
-    unresolved_value_with_components(&source, UnresolvedValueComponents::OfSerialization(&values), presence)
+    unresolved_value(&source, &values, presence)
 }
 
 pub(crate) fn parse_css_value_with_source(
@@ -6466,11 +6455,7 @@ fn parse_css_value_after_substitution_scan(
                 values,
                 crate::css::parser::component_value::ComponentSerializationMode::Retokenize,
             );
-            unresolved_value_with_components(
-                &serialization,
-                UnresolvedValueComponents::OfSerialization(values),
-                substitution_presence,
-            )
+            unresolved_value(&serialization, values, substitution_presence)
         } else {
             serialization = Vec::new();
             unresolved_value(unresolved_source, values, substitution_presence)
@@ -6906,7 +6891,10 @@ pub(crate) fn component_values_from_source<'a>(
     if let Some(name) = source.short_identifier() {
         return Ok(smallvec::smallvec![ComponentValue::identifier(name)]);
     }
-    consume_a_small_list_of_component_values(filter_code_points(source).tokens_without_source())
+    match filter_code_points(source).as_input() {
+        TokenizerInput::Latin1(units) => consume_a_small_list_of_component_values(tokens_without_source(units)),
+        TokenizerInput::Utf16(units) => consume_a_small_list_of_component_values(tokens_without_source(units)),
+    }
 }
 
 /// The result category returned through the value-parser FFI.

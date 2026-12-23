@@ -533,11 +533,10 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         //     context measures it in each axis that has no explicit intrinsic inner size.
         if self.measures_tracks_under_size_containment(node) && facts.node_has_size_containment() {
             // NB: Both the style and the auto content size are in the frame of the pass.
-            let style = facts.style();
-            if !style.contain_intrinsic_width_has_length() {
+            if facts.explicit_intrinsic_inner_width().is_none() {
                 size.width = None;
             }
-            if !style.contain_intrinsic_height_has_length() {
+            if facts.explicit_intrinsic_inner_height().is_none() {
                 size.height = None;
             }
         }
@@ -554,10 +553,10 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
                     CssPixels::from_integer(i64::from(crate::html::select_rendering::CHEVRON_ICON_INLINE_SPACE))
                         .scaled(f64::from(style.effective_zoom()));
                 if !self.establishes_orthogonal_flow(node) {
-                    if !style.contain_intrinsic_width_has_length() {
+                    if facts.explicit_intrinsic_inner_width().is_none() {
                         size.width = Some(chevron_space);
                     }
-                } else if !style.contain_intrinsic_height_has_length() {
+                } else if facts.explicit_intrinsic_inner_height().is_none() {
                     size.height = Some(chevron_space);
                 }
             }
@@ -3459,7 +3458,7 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         if facts.is_replaced_box()
             || !facts.lays_out_in_columns()
             || self.establishes_orthogonal_flow(node)
-            || facts.style().contain_intrinsic_width_has_length()
+            || facts.explicit_intrinsic_inner_width().is_some()
         {
             return content_size;
         }
@@ -3478,7 +3477,7 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         //     comes from too.
         if self.measures_tracks_under_size_containment(node)
             && (facts.node_has_size_containment() || !self.establishes_orthogonal_flow(node))
-            && !facts.style().contain_intrinsic_width_has_length()
+            && facts.explicit_intrinsic_inner_width().is_none()
         {
             return None;
         }
@@ -4099,6 +4098,7 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         &self,
         node: Node,
         inline_size: CssPixels,
+        definite_content_block_size: Option<CssPixels>,
         constraints: ContainingBlockConstraints,
     ) -> Option<(formatting_context::DerivedBaselines, CssPixels)> {
         let facts = self.facts(node);
@@ -4112,12 +4112,34 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         {
             return None;
         }
-        let result = self.measure_block_size_with_normal_layout(
-            node,
-            inline_size,
-            constraints,
-            ContentBlockSizeMeasurement::WithLayout,
-        );
+        // NB: A box whose block size is definite lays out its contents at that size, as where they wrap in it.
+        let mut root = used_values::cells_before_sizing(&self.pass, node, constraints);
+        root.set_content_inline_size(inline_size);
+        let result = match definite_content_block_size {
+            Some(block_size) => {
+                let block_size = clamp_to_max_dimension_value(block_size);
+                root.set_content_block_size(block_size);
+                root.has_definite_block_size = true;
+                let input = LayoutInput::new(
+                    AvailableSpace {
+                        inline_size: AvailableSize::definite(inline_size),
+                        block_size: AvailableSize::definite(block_size),
+                    },
+                    constraints,
+                    ParticipationInParentFormattingContext::Root,
+                );
+                formatting_context::lay_out_shape_for_its_result(
+                    self.pass,
+                    formatting_context::ChildRunShape::of_measurement_root(&self.pass, node, root, input),
+                )
+            }
+            None => self.measure_block_size_with_normal_layout(
+                node,
+                inline_size,
+                constraints,
+                ContentBlockSizeMeasurement::WithLayout,
+            ),
+        };
         Some((
             result.baselines,
             natural_block_size.unwrap_or(result.automatic_content_block_size),

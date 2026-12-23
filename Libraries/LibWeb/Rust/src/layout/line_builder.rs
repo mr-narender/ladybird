@@ -1112,18 +1112,57 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         self.max_block_size_on_current_line = self.max_block_size_on_current_line.max(line_block_length);
     }
 
-    /// The preceding word already started this line. Borrow both items from the queue,
-    /// since neither needs splitting or tracking for a clamp.
-    pub(super) fn append_fitting_pair(
+    /// The preceding word started this line. Borrow all the following spaces
+    /// and words that fit, and update the line's block size once.
+    pub(super) fn append_fitting_text(
         &mut self,
-        space: &inline_level_iterator::Item,
-        word: &inline_level_iterator::Item,
+        items: &[inline_level_iterator::Item],
         prepared: &prepared_inline_content::PreparedInlineContent,
         style: StyleValues,
     ) {
         debug_assert!(!self.context().parent.has_line_clamp());
         let mut line = self.line_mut(self.line_count() - 1);
-        for item in [space, word] {
+        // Fitting words have no margins, borders or padding. Without
+        // justification or bidi reordering, extend the last fragment
+        // directly until a change of font or a gap starts another one.
+        let line_data = &mut *line;
+        let mut items = items;
+        if !self.may_justify_lines
+            && prepared.bidi.is_none()
+            && let Some(last) = line_data.fragments.last_mut()
+            && last.bidi_position.is_none()
+        {
+            // Reserve once when the rest of the line is likely to merge into this fragment.
+            if prepared.fonts.len() == 1
+                && style.writing_mode() == writing_mode::HORIZONTAL_TB
+                && let Some(first) = items.first()
+                && !last.has_soft_wrap_opportunity_after
+                && last.layout_node == first.node
+                && last.start() + last.length_in_code_units() == first.offset_in_node
+                && let Some(glyphs) = &mut last.glyphs
+            {
+                let additional = items.iter().map(|item| item.glyph_count(prepared)).sum();
+                glyphs.glyphs.reserve(additional);
+            }
+
+            while let Some((item, rest)) = items.split_first() {
+                debug_assert!(!item.carries_inline_box_edges());
+                let glyphs = item.glyph_run(prepared).expect("a text item has a glyph run");
+                if item.bidi_inline_box_edges.is_some() || !last.can_merge_text(item.node, item.offset_in_node, &glyphs)
+                {
+                    break;
+                }
+                debug_assert_eq!(
+                    last.block_length,
+                    self.text_layout_bounds(style, Some(glyphs.font)).block_size()
+                );
+                last.merge_text(item.length_in_node, &glyphs, item.inline_size, item.trailing_whitespace);
+                last.bidi_edges_on_left += item.bidi_start_edges_on_left + item.bidi_end_edges_on_left;
+                line_data.record.inline_length += item.inline_size;
+                items = rest;
+            }
+        }
+        for item in items {
             let glyphs = item.glyph_run(prepared).expect("a text item has a glyph run");
             self.add_text_fragment(
                 &mut line,

@@ -5,13 +5,9 @@
  */
 
 #include <LibWeb/Animations/AnimationEffect.h>
-#include <LibWeb/CSS/CSSStyleRule.h>
 #include <LibWeb/CSS/ElementBoxKind.h>
-#include <LibWeb/CSS/FontComputer.h>
-#include <LibWeb/CSS/FontFaceSet.h>
 #include <LibWeb/CSS/Invalidation/FormControlInvalidator.h>
 #include <LibWeb/CSS/Invalidation/PseudoClassInvalidator.h>
-#include <LibWeb/CSS/Selector.h>
 #include <LibWeb/CSS/Sizing.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
@@ -467,9 +463,8 @@ void StyleEngineFFI::web_css_publish_dom_paint_facts_of_arrivals(DOM::Node const
     }
 }
 
-void StyleEngineFFI::web_css_finish_subtree_arrivals(DOM::Node const* document_node, GC::Ref<DOM::Node> const* roots, size_t root_count, bool took_in)
+void StyleEngineFFI::web_css_finish_subtree_arrivals(GC::Ref<DOM::Node> const* roots, size_t root_count)
 {
-    auto& document = const_cast<DOM::Document&>(as<DOM::Document>(*document_node));
     // The insertion that connected a subtree marked it for the layout tree build under the identity it did not have
     // yet, so the mark is made here, as the insertion would have made it.
     for (size_t i = 0; i < root_count; ++i) {
@@ -478,13 +473,6 @@ void StyleEngineFFI::web_css_finish_subtree_arrivals(DOM::Node const* document_n
             continue;
         roots[i]->set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::NodeInsertBefore);
     }
-    if (!took_in)
-        return;
-    // NB: An element shows a highlight only once it has an identity to be named by, which a hidden child can take
-    //     without the tree changing.
-    document.set_needs_highlight_style_update(PseudoElement::Selection);
-    document.set_needs_highlight_style_update(PseudoElement::SearchText);
-    document.set_needs_highlight_style_update(PseudoElement::SpellingError);
 }
 
 void StyleEngineFFI::web_css_republish_context_of_moved_subtree(DOM::Node const* element_node)
@@ -564,15 +552,14 @@ static void record_element_inline_style_properties(DOM::Element& element)
 
 // The hints an element's attributes map to, published at its arrival, wherever what they are mapped
 // from moves, and from where the cascade collects them.
-bool record_element_presentational_hint_properties(DOM::Element& element, ReadonlySpan<PresentationalHint> hints)
+void record_element_presentational_hint_properties(DOM::Element& element, ReadonlySpan<PresentationalHint> hints)
 {
     auto* style_engine = style_engine_for_published(element);
     if (!style_engine)
-        return false;
+        return;
     // NB: The SvgPresentationAttribute kind is the one whose declarations the engine takes as
     //     current: every element's hints are published where they move.
     style_engine->set_element_presentational_hint_properties(element.style_node_id(), StyleEngineFFI::FfiElementDeclarationKind::SvgPresentationAttribute, hints);
-    return true;
 }
 
 void record_element_declarations_changed(DOM::Element& element, ElementDeclarationKind kind, bool had_declarations, bool has_declarations)
@@ -629,10 +616,16 @@ void const* StyleEngineFFI::web_css_style_engine_host(DOM::Node const* document)
     return document_of(document).style_computer().style_engine().host();
 }
 
-void StyleEngineFFI::web_css_lend_media_environment(DOM::Node const* document, void* context, void (*call)(void*, Parser::ValueParserFFI::FfiMediaEnvironment))
+void StyleEngineFFI::web_css_lend_media_environment(DOM::Node const* document_node, MediaEnvironmentReaders readers, void* context, void (*call)(void*, Parser::ValueParserFFI::FfiMediaEnvironment))
 {
-    MediaEnvironmentSnapshot environment { document_of(document) };
-    call(context, environment.ffi_environment(&document_of(document).steady_viewport_for_media_rules()));
+    auto& document = document_of(document_node);
+    MediaEnvironmentSnapshot environment { document };
+    call(context, environment.ffi_environment(readers == MediaEnvironmentReaders::MediaRules ? &document.steady_viewport_for_media_rules() : &document.steady_viewport_for_media_query_lists()));
+}
+
+void StyleEngineFFI::web_css_note_matching_dark_color_scheme_query(DOM::Node const* document)
+{
+    document_of(document).note_matching_dark_color_scheme_query();
 }
 
 void StyleEngineFFI::web_css_take_in_pending_style_arrivals(DOM::Node const* document_node)
@@ -661,36 +654,6 @@ void StyleEngineFFI::web_css_sheet_lend_base_url(void const* companion, DOM::Nod
     call(context, serialized_base_url.bytes());
 }
 
-void StyleEngineFFI::web_css_sheet_fonts(void const* companion, DOM::Node const* document, FfiSheetFontsChange change)
-{
-    switch (change) {
-    case FfiSheetFontsChange::Rules:
-        state_of(companion).synchronize_fonts_after_rule_change();
-        break;
-    case FfiSheetFontsChange::MediaQueries:
-        state_of(companion).reload_fonts_after_media_query_change();
-        break;
-    case FfiSheetFontsChange::Enabled:
-    case FfiSheetFontsChange::Disabled:
-        state_of(companion).synchronize_fonts_after_disabled_change(document ? &document_of(document) : nullptr);
-        break;
-    case FfiSheetFontsChange::OwnerAddedLoadingFonts:
-        document_of(document).font_computer().load_fonts_from_sheet(state_of(companion));
-        state_of(companion).forget_font_feature_values();
-        break;
-    case FfiSheetFontsChange::OwnerRemovedUnloadingFonts:
-        document_of(document).font_computer().unload_fonts_from_sheet(state_of(companion));
-        state_of(companion).forget_font_feature_values();
-        break;
-    case FfiSheetFontsChange::OwnersChanged:
-        state_of(companion).forget_font_feature_values();
-        break;
-    case FfiSheetFontsChange::ConnectedFontOrder:
-        document_of(document).fonts()->synchronize_css_connected_font_order();
-        break;
-    }
-}
-
 void StyleEngineFFI::web_css_sheet_recalculate_rule_caches(void const* companion)
 {
     state_of(companion).recalculate_rule_caches();
@@ -711,10 +674,9 @@ void StyleEngineFFI::web_css_sheet_state_visit_edges(void const* companion, void
     state_of(companion).visit_edges(*static_cast<GC::Cell::Visitor*>(visitor));
 }
 
-void flush_deferred_style_change_events_for_rule(CSSRule& rule)
+bool StyleEngineFFI::web_css_has_flown_style_update(DOM::Node const* document)
 {
-    if (auto* sheet = rule.parent_style_sheet())
-        StyleEngineFFI::rust_sheet_flush_deferred_style_change_events(native_of(sheet));
+    return document_of(document).has_flown_style_update();
 }
 
 // The sheet is named rather than asked for, because removing a rule from its list detaches it: by

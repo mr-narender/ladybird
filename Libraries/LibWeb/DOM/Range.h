@@ -10,7 +10,6 @@
 #pragma once
 
 #include <LibGfx/Rect.h>
-#include <LibWeb/Bindings/Range.h>
 #include <LibWeb/DOM/AbstractRange.h>
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/Export.h>
@@ -38,7 +37,6 @@ WebIDL::ExceptionOr<void> throw_range_exception(RustFFI::RangeException, u32 arg
 // The callbacks of the range algorithms in libweb_rust, which DOM::Node registers with the other DOM hooks.
 struct RustRangeHooks {
     static void selected_range_changed(Node* document);
-    static void highlighted_range_changed(Node* document, AbstractRange*);
 };
 
 // https://dom.spec.whatwg.org/#concept-live-range

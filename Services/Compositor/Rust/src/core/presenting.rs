@@ -14,12 +14,13 @@ use crate::layer_plan::StackPreparationTask;
 use crate::presenting::pacing::PacedTickRequest;
 use crate::presenting::{ContextPresenting, LayerPlanRequest, NestedContexts, PresentingEnvironment};
 use crate::raster_host::{FrameHandOff, RasterHost};
-use crate::remote_layers::{RemoteLayer, ResizeNotice};
+use crate::remote_layers::RemoteLayer;
 use crate::surfaces::painting_surface::PaintingSurface;
 use crate::window_server::{Frame, FrameSublayer};
 use ak::time::MonotonicTime;
 use libcompositing_rust::display_list::commands::CompositorContextId;
 use libcompositing_rust::display_list::replay::{CompositedContexts, NoCompositedContexts, ResolvedCompositedContext};
+use libcompositing_rust::ipc_types::render_clock_server::messages::RequestWorkerDisplayTickResponse;
 use libcompositing_rust::ipc_types::{
     Compositing_ContextVisibility as ContextVisibility,
     Compositing_RenderingOpportunityFrameTime as RenderingOpportunityFrameTime, compositor_presentation_client,
@@ -795,11 +796,9 @@ impl CompositorCore {
             self.context_left_remote_layer(context_id, now);
             return;
         }
-        let held = self
-            .remote_layers
+        self.remote_layers
             .borrow_mut()
             .did_show_frame(context_id, viewport_size, laid_out_by_page);
-        self.tell_of_held_synchronized_resize_frames(held);
         self.release_content_window_server_let_go_of();
         self.host.post_to_presentation(
             presentation,
@@ -810,18 +809,6 @@ impl CompositorCore {
                 device_pixel_ratio: delivery.device_pixel_ratio,
             },
         );
-    }
-
-    pub(super) fn tell_of_held_synchronized_resize_frames(&self, held: Vec<ResizeNotice>) {
-        for notice in held {
-            self.host.post_to_presentation(
-                notice.presentation,
-                compositor_presentation_client::messages::DidHoldSynchronizedResizeFrame {
-                    remote_layer_id: notice.remote_layer_id,
-                    token: notice.token,
-                },
-            );
-        }
     }
 
     pub(super) fn frame_hand_off(&self, context_id: CompositorContextId) -> FrameHandOff {
@@ -1004,6 +991,11 @@ impl CompositorCore {
         if context.borrow().visibility() == ContextVisibility::Visible {
             return;
         }
+        // A remote layer that shows the context goes on showing the store. Once it shows another of its contexts, it
+        // holds nothing of this one.
+        if self.remote_layers.borrow().layer_showing(context_id).is_some() {
+            return;
+        }
         let bound_presentation = context.borrow().bound_presentation();
         let mut presenting = presenting.borrow_mut();
         if !presenting.presents_to_client {
@@ -1019,9 +1011,13 @@ impl CompositorCore {
         }
     }
 
-    /// Drops the tiles of a hidden context and of the contexts nested in it, and the textures of the images they draw.
-    /// Their frames make both again once the context is shown.
-    pub(super) fn drop_tiles_and_images_of_hidden_context(&self, context_id: CompositorContextId) {
+    /// Lets go of the tiles of a hidden context and of the contexts nested in it, and drops the textures of the images
+    /// they draw. Their frames make what is gone again once the context is shown.
+    pub(super) fn let_go_of_tiles_and_images_of_hidden_context(
+        &self,
+        context_id: CompositorContextId,
+        let_go_of_tiles: impl Fn(&mut ContextPresenting),
+    ) {
         let (Some(context), Some(presenting)) = (self.context_if_present(context_id), self.presenting_of(context_id))
         else {
             return;
@@ -1041,22 +1037,24 @@ impl CompositorCore {
             }
             self.raster.forget_images_of_image_frames(*id);
             if !window_server_shows_tiles && let Some(presenting) = self.presenting_of(*id) {
-                presenting.borrow_mut().drop_tiles_while_hidden();
+                let_go_of_tiles(&mut presenting.borrow_mut());
             }
         }
         // Skia keeps the surfaces of the tiles for the surfaces made next, and only lets go of them after a flush.
         self.raster.purge_unused_gpu_resources_once_idle();
     }
 
-    /// A hidden context kept its tiles for as long as the layer showed them, so it drops them once it has stayed hidden
-    /// for as long again as a context is before it drops its tiles.
+    /// A hidden context kept its tiles and its last store for as long as the layer showed them, so it drops each once it
+    /// has stayed hidden for as long again as a context is before it drops them.
     pub(super) fn remote_layer_stopped_showing_context(&self, context_id: CompositorContextId) {
         let (Some(context), Some(presenting)) = (self.context_if_present(context_id), self.presenting_of(context_id))
         else {
             return;
         };
         if context.borrow().visibility() == ContextVisibility::Hidden {
-            presenting.borrow().schedule_hidden_tile_drop(context_id, &self.host);
+            let presenting = presenting.borrow();
+            presenting.schedule_hidden_last_store_retirement(context_id, &self.host);
+            presenting.schedule_hidden_tile_drop(context_id, &self.host);
         }
     }
 
@@ -1324,22 +1322,26 @@ impl CompositorCore {
         self.raster.request_vsync(display_id, display_refresh_rate);
     }
 
-    // Answers whether the context can have a display tick. A request that comes just after a tick takes that tick.
-    pub fn request_worker_display_tick(&self, context_id: CompositorContextId, now: MonotonicTime) -> bool {
+    // A request that comes just after a tick takes that tick.
+    pub fn request_worker_display_tick(
+        &self,
+        context_id: CompositorContextId,
+        now: MonotonicTime,
+        reply: libipc_rust::Reply<RequestWorkerDisplayTickResponse>,
+    ) {
         let _entered = self.enter();
-
-        let (Some(context), Some(presenting)) = (self.context_if_present(context_id), self.presenting_of(context_id))
-        else {
-            return false;
+        let Some(presenting) = self.presenting_of(context_id) else {
+            return;
         };
         let (display_id, refresh_rate) = self.display_of(context_id);
+        presenting.borrow_mut().worker_display_tick_reply = Some(reply);
         if !presenting
             .borrow_mut()
             .worker_display_tick_request
             .request(refresh_rate)
             || !self.context_is_effectively_visible_inner(context_id)
         {
-            return true;
+            return;
         }
         if let Some(frame_time) = self.raster.most_recent_tick_time(display_id, now, refresh_rate)
             && presenting
@@ -1348,11 +1350,10 @@ impl CompositorCore {
                 .deliver_if_due(frame_time, refresh_rate)
                 .is_some()
         {
-            context.borrow().post_worker_display_tick();
-            return true;
+            presenting.borrow_mut().deliver_worker_display_tick();
+            return;
         }
         self.raster.request_vsync(display_id, refresh_rate);
-        true
     }
 
     // Delivers the rendering opportunity a context requested now rather than at the next display tick: a viewport
@@ -1441,7 +1442,7 @@ impl CompositorCore {
                 );
             }
             if deliver_requested_tick(&mut presenting.borrow_mut().worker_display_tick_request).is_some() {
-                context.borrow().post_worker_display_tick();
+                presenting.borrow_mut().deliver_worker_display_tick();
             }
 
             let present_is_scheduled_on_tick_display = {

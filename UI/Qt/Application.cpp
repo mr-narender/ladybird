@@ -134,6 +134,7 @@
 #include <QFileDialog>
 #include <QFileOpenEvent>
 #include <QFont>
+#include <QKeyEvent>
 #include <QKeySequence>
 #include <QLocale>
 #include <QLoggingCategory>
@@ -379,6 +380,24 @@ public:
         QLoggingCategory::setFilterRules(QStringLiteral("qt.accessibility.atspi=false"));
     }
 
+    virtual bool notify(QObject* receiver, QEvent* event) override
+    {
+        // The browser passes some keys on again later, such as one that the page did not handle. Only those from the
+        // system are new.
+        if (!event->spontaneous() || !receiver->isWidgetType() || !first_is_one_of(event->type(), QEvent::KeyPress, QEvent::KeyRelease))
+            return QApplication::notify(receiver, event);
+
+        auto const& key_event = static_cast<QKeyEvent const&>(*event);
+        if (event->type() == QEvent::KeyPress && !key_event.isAutoRepeat())
+            WebContentView::did_press_key(key_event, static_cast<QWidget&>(*receiver));
+
+        // The receiver can be gone after this, as a dialog is that a key closed.
+        auto handled = QApplication::notify(receiver, event);
+        if (event->type() == QEvent::KeyRelease && !key_event.isAutoRepeat())
+            WebContentView::did_release_key(key_event);
+        return handled;
+    }
+
     virtual bool event(QEvent* event) override
     {
         // NB: Events also arrive while the launch asks the user what to do about a browser that is already running.
@@ -524,7 +543,7 @@ Application* Application::s_the = nullptr;
 ErrorOr<NonnullOwnPtr<Application>> Application::create(Main::Arguments const& arguments, Optional<ByteString> ladybird_binary_path)
 {
     auto application = adopt_own(*new Application);
-    application->m_command_line = MUST(String::join(' ', arguments.strings));
+    application->m_command_line = String::from_utf8_with_replacement_character(ByteString::join(' ', arguments.strings), String::WithBOMHandling::No);
     if (auto executable = Core::System::current_executable_path(); !executable.is_error()) {
         application->m_restart_command.executable = executable.release_value();
         // FIXME: Should we omit --new-window --private and its URLs so restarting doesn't reopen private windows?
@@ -822,13 +841,9 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
     });
 
     WebView::ReportSubmission::set_post_function([](auto const& url, auto headers, auto body, auto on_response) -> Function<void()> {
-        auto request_id = HubConnection::the().post_report(url, move(headers), move(body), [on_response = move(on_response)](auto response) {
+        return HubConnection::the().post_report(url, move(headers), move(body), [on_response = move(on_response)](auto response) {
             on_response({ .had_network_error = response.had_network_error, .response_code = response.response_code, .headers = move(response.headers), .body = move(response.body) });
         });
-        return [request_id] {
-            if (auto* hub = HubConnection::the_if_connected())
-                hub->stop_request(request_id);
-        };
     });
 
 #if defined(AK_OS_MACOS)
@@ -1526,8 +1541,8 @@ void Application::create_history_store(ByteString const& data_directory, bool us
 
 Function<void()> Application::fetch_remote_suggestions(WebView::SearchEngine const& engine, String const& query, WebView::IsPrivate is_private, Function<void(RemoteResponse)> on_response)
 {
-    auto request_id = HubConnection::the().fetch_search_suggestions(engine.name, query, is_private,
-        [on_response = move(on_response)](HubConnection::RequestResponse response) {
+    return HubConnection::the().fetch_search_suggestions(engine.name, query, is_private,
+        [on_response = move(on_response)](Hub::RequestResponse response) {
             auto content_type = HTTP::HeaderList::create(move(response.headers))->get("Content-Type"sv);
             on_response({
                 .had_network_error = response.had_network_error,
@@ -1536,10 +1551,6 @@ Function<void()> Application::fetch_remote_suggestions(WebView::SearchEngine con
                 .body = MUST(ByteBuffer::copy(response.body.bytes())),
             });
         });
-    return [request_id] {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->stop_request(request_id);
-    };
 }
 
 WebView::FaviconStore& Application::favicon_store(WebView::IsPrivate is_private)
@@ -2656,7 +2667,7 @@ void Application::open_navigation_in_new_window(Web::HTML::PreparedNavigationDes
     new_window({ move(url) }, configuration_for_new_window(), BrowserWindow::IsPopupWindow::No, is_private, {}, ShowWindow::Yes, move(navigation));
 }
 
-void Application::ask_user_for_download_path(u64 request_id, ByteString const& file) const
+void Application::ask_user_for_download_path(ByteString const& file, IPC::Reply<Optional<ByteString>> reply) const
 {
     // NB: The suggestion is either an absolute path in the downloads directory or a bare file name.
     auto suggested_path = LexicalPath { file };
@@ -2669,12 +2680,11 @@ void Application::ask_user_for_download_path(u64 request_id, ByteString const& f
     dialog->setAcceptMode(QFileDialog::AcceptSave);
     dialog->selectFile(qstring_from_ak_string(suggested_path.basename()));
 
-    QObject::connect(dialog, &QDialog::finished, [request_id, dialog = QPointer { dialog }](auto result) {
+    QObject::connect(dialog, &QDialog::finished, [reply = move(reply), dialog = QPointer { dialog }](auto result) {
         Optional<ByteString> path;
         if (result == QDialog::Accepted && dialog && !dialog->selectedFiles().isEmpty())
             path = ak_byte_string_from_qstring(dialog->selectedFiles().first());
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_answer_download_path(request_id, move(path));
+        reply(path);
     });
 
     dialog->open();
@@ -3169,7 +3179,11 @@ Web::Clipboard::SystemClipboardItem clipboard_item_from_mime_data(QMimeData cons
             if (!parsed_mime_type.has_value())
                 continue;
 
-            auto data = ak_byte_string_from_qbytearray(mime_data.data(format));
+            // Keep unsupported names so an async read still asks for confirmation when no format is supported.
+            // An extra name tells is_clipboard_data_written_by() that the offer isn't the page's own clipboard write.
+            ByteString data;
+            if (parsed_mime_type->essence().is_one_of("text/html"sv, "image/png"sv))
+                data = ak_byte_string_from_qbytearray(mime_data.data(format));
             representations.empend(move(mime_type), move(data));
         }
     }
@@ -3276,7 +3290,7 @@ static NonnullRefPtr<Application::BookmarkPromise> display_add_or_edit_bookmark_
         });
     });
 
-    dialog->open();
+    dialog->present();
     return promise;
 }
 
@@ -3332,7 +3346,7 @@ static NonnullRefPtr<Application::BookmarkPromise> display_add_or_edit_bookmark_
         });
     });
 
-    dialog->open();
+    dialog->present();
     return promise;
 }
 
@@ -3373,35 +3387,29 @@ WebView::NotificationBackend& Application::notification_backend()
     return *m_notification_backend;
 }
 
-void Application::resolve_external_url_handler_for_hub(u64 request_id, URL::URL const& url)
+void Application::resolve_external_url_handler_for_hub(URL::URL const& url, IPC::Reply<Optional<u64>, String, bool> reply)
 {
-    resolve_external_url_handler(url, [this, request_id](RefPtr<WebView::ExternalURLHandler> handler) {
-        auto* hub = HubConnection::the_if_connected();
-        if (!hub)
-            return;
+    resolve_external_url_handler(url, [this, reply = move(reply)](RefPtr<WebView::ExternalURLHandler> handler) {
         if (!handler) {
-            hub->async_external_url_handler_resolved(request_id, Optional<u64> {}, String {}, false);
+            reply(Optional<u64> {}, String {}, false);
             return;
         }
         auto handler_id = m_next_external_url_handler_id++;
         auto application_name = handler->application_name();
         auto is_ladybird = handler->is_ladybird();
         m_external_url_handlers.set(handler_id, handler.release_nonnull());
-        hub->async_external_url_handler_resolved(request_id, handler_id, move(application_name), is_ladybird);
+        reply(handler_id, move(application_name), is_ladybird);
     });
 }
 
-void Application::launch_external_url(u64 handler_id, u64 request_id, URL::URL const& url)
+void Application::launch_external_url(u64 handler_id, URL::URL const& url, IPC::Reply<bool> reply)
 {
     auto handler = m_external_url_handlers.get(handler_id);
     if (!handler.has_value()) {
-        HubConnection::the().async_external_url_launched(request_id, false);
+        reply(false);
         return;
     }
-    (*handler)->launch(url, [request_id](bool launched) {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_external_url_launched(request_id, launched);
-    });
+    (*handler)->launch(url, move(reply));
 }
 
 void Application::release_external_url_handler(u64 handler_id)

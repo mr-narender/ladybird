@@ -20,7 +20,6 @@
 #include <AK/Vector.h>
 #include <LibGC/DeferGC.h>
 #include <LibGC/Weak.h>
-#include <LibWeb/Bindings/Node.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/DOM/FragmentSerializationMode.h>
 #include <LibWeb/DOM/RustFFI.h>
@@ -150,6 +149,9 @@ struct RustMadePrefix {
 // The C++ half of the elements whose objects libweb_rust defines (see DOM/ElementObjects.cpp), which the shells of
 // their classes befriend.
 struct RustElementObjectHooks;
+
+// The same for the nodes other than elements (see DOM/NodeObjects.cpp).
+struct RustNodeObjectHooks;
 
 // Whether T is the C++ shell of a class of nodes whose objects libweb_rust defines whole, as RustObject: it adds no
 // member to the object Rust lays out, has no allocator of its own, so that C++ cannot allocate one, and no destructor
@@ -303,10 +305,7 @@ public:
     bool has_child_nodes() const { return has_children(); }
     GC::RootVector<GC::Ref<Node>> children_as_vector() const;
 
-    // NB: Not pure, so that Node is not an abstract class: the node objects libweb_rust defines destroy the members of
-    //     Node with a call to its destructor (see DOM/NodeObjects.cpp), and a compiler may leave out the destructor
-    //     that destroys a complete object of an abstract class.
-    virtual Utf16FlyString node_name() const { VERIFY_NOT_REACHED(); }
+    Utf16String node_name() const;
 
     virtual Optional<Utf16String> alternative_text() const;
 
@@ -549,7 +548,6 @@ public:
 
     bool is_inert() const;
 
-    bool has_inclusive_ancestor_with_display_none_ignoring_animations() const;
     GC::Ptr<ShadowRoot> containing_shadow_root();
     GC::Ptr<ShadowRoot const> containing_shadow_root() const
     {
@@ -642,6 +640,9 @@ private:
 
     mutable OwnPtr<RareData> m_rare_data;
 };
+
+WEB_API Utf16String document_type_public_id(DocumentType const&);
+WEB_API Utf16String document_type_system_id(DocumentType const&);
 
 static_assert(Node::parent_node_offset().value == offsetof(RustFFI::NodePrefix, core) + offsetof(RustFFI::NodeCore, parent));
 // NB: libweb_rust reads the class id and the wrapper preservation flags of an event target from the WrappablePrefix the

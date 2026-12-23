@@ -8,14 +8,14 @@ use crate::ipc_types::picture_feed_client::{self, messages};
 use crate::ipc_types::picture_feed_server::{self, messages::ReleaseFrame};
 use crate::live_picture_source::{LivePictureSource, MappedPicture, PicturePacking};
 use libcore_rust::event_loop_handle::{EventLoopHandle, LoopBoundWeak};
-use libipc_rust::transport::Transport;
 use libipc_rust::wire::Misbehavior;
-use libipc_rust::{Connection, DispatcherSlot, TransportHandle};
+use libipc_rust::{ChannelEnd, Connection, DispatcherSlot};
 use libmedia_rust::color::coding_independent_code_points::{
     CodingIndependentCodePoints, ColorPrimaries, MatrixCoefficients, TransferCharacteristics, VideoFullRangeFlag,
 };
 use libmedia_rust::color::color_metadata::ColorMetadata;
 use libmedia_rust::gfx::IntSize;
+use libmedia_rust::picture_feed::picture_format::{PictureColor, PictureLayout};
 use libmedia_rust::subsampling::Subsampling;
 use libmedia_rust::video_frame_metadata::VideoFrameMetadata;
 use std::cell::RefCell;
@@ -56,10 +56,10 @@ struct FeedHandler {
 impl PictureFeed {
     pub(crate) fn connect(
         event_loop: EventLoopHandle,
-        pictures: TransportHandle,
+        pictures: ChannelEnd<{ picture_feed_client::ENDPOINT_MAGIC }>,
         source: Weak<LivePictureSource>,
     ) -> Option<Rc<Self>> {
-        let transport = match Transport::from_handle(pictures.0) {
+        let transport = match pictures.into_transport() {
             Ok(transport) => transport,
             Err(error) => {
                 ak::dbgln!("MediaServer: Unable to connect to a picture feed: {}", error);
@@ -90,16 +90,16 @@ impl picture_feed_client::Handler for FeedHandler {
         if message.buffers.is_empty() || message.buffers.len() > MAXIMUM_BUFFERS {
             return Err(Misbehavior("Invalid picture buffer count"));
         }
-        let (packing, cicp) = match message.format {
-            0 if message.pitch == 0 => (PicturePacking::Adjacent, CAMERA_PICTURE_CODE_POINTS),
-            1 => (
-                PicturePacking::Bgra {
-                    pitch: message.pitch as usize,
-                },
-                SRGB_AS_BT601_LIMITED_RANGE,
-            ),
-            2 if message.pitch == 0 => (PicturePacking::Adjacent, SRGB_AS_BT601_LIMITED_RANGE),
-            _ => return Err(Misbehavior("Invalid picture format")),
+        let packing = match message.layout {
+            PictureLayout::I420 if message.pitch == 0 => PicturePacking::Adjacent,
+            PictureLayout::I420 => return Err(Misbehavior("I420 picture with a pitch")),
+            PictureLayout::Bgra => PicturePacking::Bgra {
+                pitch: message.pitch as usize,
+            },
+        };
+        let cicp = match message.color {
+            PictureColor::Unspecified => CAMERA_PICTURE_CODE_POINTS,
+            PictureColor::Srgb => SRGB_AS_BT601_LIMITED_RANGE,
         };
         let metadata = VideoFrameMetadata {
             size: IntSize::new(message.width as i32, message.height as i32),

@@ -16,9 +16,9 @@ use libipc_rust::wire::ByteString;
 use super::certificate_exceptions::{CA_CERTIFICATE, DEVICE_NAME_CERTIFICATE, DEVICE_NAME_KEY, run_test_trusting};
 use super::harness::TestService;
 use super::tls_server::{ApplicationProtocol, TlsServer, TlsStream};
-use crate::ipc_types::{
-    RequestServer_SiteBinding, request_client, request_server, request_server_control, request_server_control_client,
-};
+#[cfg(target_os = "linux")]
+use crate::ipc_types::request_server_control_client;
+use crate::ipc_types::{RequestServer_SiteBinding, request_server, request_server_control};
 
 /// The name that the certificate of every server here is for. The service resolves it to this machine.
 const HOST: &str = "device.test";
@@ -185,21 +185,13 @@ fn closed_port() -> u16 {
 }
 
 async fn detect(service: &mut TestService, host: &str, port: u16) -> String {
-    service.post(request_server_control::messages::DetectDnsServer {
-        detection_id: 7,
+    let detection = request_server_control::messages::DetectDnsServer {
         host: ByteString(host.as_bytes().to_vec()),
         port,
-    });
+    };
     // NB: Each transport that detection tries may take a while to give up on, as the settings page allows for.
-    let server = service
-        .wait_for_within(Duration::from_secs(30), |message| match message {
-            request_server_control_client::Message::DetectedDnsServer(detected) if detected.detection_id == 7 => {
-                Some(detected.server)
-            }
-            _ => None,
-        })
-        .await;
-    String::from_utf8(server.0).unwrap()
+    let detected = service.call(Duration::from_secs(30), detection).await;
+    String::from_utf8(detected.server.0).unwrap()
 }
 
 #[test]
@@ -213,18 +205,12 @@ fn lookup_through_a_configured_https_dns_server() {
             validate_dnssec_locally: false,
         });
         let mut client = service.connect_client(RequestServer_SiteBinding::Unrestricted).await;
-        client.post(request_server::messages::ResolveHost {
-            lookup_id: 1,
+        let lookup = client.call(request_server::messages::ResolveHost {
             host: ByteString(b"example.com".to_vec()),
             cache_only: false,
             bypass_cache: false,
         });
-        let addresses = client
-            .wait_for(|message| match message {
-                request_client::Message::HostResolved(resolved) if resolved.lookup_id == 1 => Some(resolved.addresses),
-                _ => None,
-            })
-            .await;
+        let addresses = client.answer(lookup).await.addresses;
         assert_eq!(addresses.len(), 1);
         assert_eq!(addresses[0].0, b"127.0.0.1");
 
@@ -251,18 +237,12 @@ fn lookup_through_an_https_dns_server_at_a_path_with_a_query() {
             validate_dnssec_locally: false,
         });
         let mut client = service.connect_client(RequestServer_SiteBinding::Unrestricted).await;
-        client.post(request_server::messages::ResolveHost {
-            lookup_id: 1,
+        let lookup = client.call(request_server::messages::ResolveHost {
             host: ByteString(b"example.com".to_vec()),
             cache_only: false,
             bypass_cache: false,
         });
-        let addresses = client
-            .wait_for(|message| match message {
-                request_client::Message::HostResolved(resolved) if resolved.lookup_id == 1 => Some(resolved.addresses),
-                _ => None,
-            })
-            .await;
+        let addresses = client.answer(lookup).await.addresses;
         assert_eq!(addresses.len(), 1);
         assert!(
             heads
@@ -398,8 +378,7 @@ fn names_within_exceptions_are_looked_up_with_the_system_resolver() {
             validate_dnssec_locally: false,
         });
         let mut client = service.connect_client(RequestServer_SiteBinding::Unrestricted).await;
-        client.post(request_server::messages::ResolveHost {
-            lookup_id: 1,
+        let lookup = client.call(request_server::messages::ResolveHost {
             host: ByteString(b"wiki.intranet.example".to_vec()),
             cache_only: false,
             bypass_cache: false,
@@ -407,31 +386,25 @@ fn names_within_exceptions_are_looked_up_with_the_system_resolver() {
 
         let mut looked_up_names = Vec::new();
         let addresses = service
-            .handle_messages_until(
-                client.wait_for(|message| match message {
-                    request_client::Message::HostResolved(resolved) if resolved.lookup_id == 1 => {
-                        Some(resolved.addresses)
-                    }
-                    _ => None,
-                }),
-                |service, message| {
-                    let request_server_control_client::Message::ResolveHostWithSystemResolver(resolve) = message else {
-                        return;
-                    };
-                    let addresses = if resolve.ipv6 {
-                        Vec::new()
-                    } else {
-                        vec![ByteString(b"10.1.2.3".to_vec())]
-                    };
-                    service.post(request_server_control::messages::ResolvedHostWithSystemResolver {
-                        resolution_id: resolve.resolution_id,
+            .handle_messages_until(client.answer(lookup), |_, message, reply_to| {
+                let request_server_control_client::Message::ResolveHostWithSystemResolver(resolve) = message else {
+                    return;
+                };
+                let addresses = if resolve.ipv6 {
+                    Vec::new()
+                } else {
+                    vec![ByteString(b"10.1.2.3".to_vec())]
+                };
+                libipc_rust::Reply::new(reply_to).send(
+                    request_server_control_client::messages::ResolveHostWithSystemResolverResponse {
                         addresses: Some(addresses),
                         canonical_name: None,
-                    });
-                    looked_up_names.push(String::from_utf8_lossy(&resolve.host.0).into_owned());
-                },
-            )
-            .await;
+                    },
+                );
+                looked_up_names.push(String::from_utf8_lossy(&resolve.host.0).into_owned());
+            })
+            .await
+            .addresses;
         assert_eq!(addresses.len(), 1);
         assert_eq!(addresses[0].0, b"10.1.2.3");
         assert!(looked_up_names.iter().all(|name| name == "wiki.intranet.example"));

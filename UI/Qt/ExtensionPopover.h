@@ -60,6 +60,7 @@ public:
     u64 owner_view_id() const { return m_owner_view_id; }
 
     void set_page_size(Gfx::IntSize);
+    void show_when_ready();
     void update_chrome_style(QPalette const&);
 
     // The popover is open from when it is made, though it is shown only once its page is ready to be seen.
@@ -83,6 +84,7 @@ private:
 
     void block_input_for_a_moment();
     void fit_title(int width);
+    void show_if_still_open();
     void tell_hub_it_is_dismissed();
 
     u64 m_view_id { 0 };
@@ -96,6 +98,7 @@ private:
     PressedInputs m_delivered_presses;
     PressedInputs m_held_back_presses;
     bool m_did_show { false };
+    bool m_waiting_for_frame { false };
     bool m_is_dismissed { false };
 };
 

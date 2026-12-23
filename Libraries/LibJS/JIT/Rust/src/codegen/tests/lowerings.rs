@@ -1340,6 +1340,9 @@ fn fake_object_layout() -> RuntimeLayout {
         typed_array_cached_data_offset: 32,
         typed_array_cached_data_offset_invalid: u64::MAX,
         typed_array_array_length: 40,
+        typed_array_byte_offset: 56,
+        typed_array_viewed_array_buffer: 64,
+        array_buffer_shared_store_data_offset: 72,
         typed_array_kind: 48,
         typed_array_kind_uint8: 0,
         typed_array_kind_uint8_clamped: 1,
@@ -3131,11 +3134,21 @@ fn get_by_id_through_property_caches() {
     // Properties of a prototype, while its chain is valid.
     let prototype = FakeCachedObject::new(&[value::TRUE]);
     let mut validity = vec![1u64];
-    fake.set_entry(3, 0, false);
+    fake.set_entry(5, 0, false);
     fake.entry[4] = prototype.object.as_ptr() as u64;
     fake.entry[5] = validity.as_ptr() as u64;
     assert_eq!(fake.get(fake.value()), value::TRUE);
     assert_eq!(fake.get_length(), value::TRUE);
+    validity[0] = 0;
+    std::hint::black_box(&validity);
+    assert_eq!(fake.get(fake.value()), MARKER);
+
+    // Values an accessor of the chain keeps on the object, while the chain
+    // is valid: entries of the chain without a prototype.
+    validity[0] = 1;
+    std::hint::black_box(&validity);
+    fake.entry[4] = 0;
+    assert_eq!(fake.get(fake.value()), value::int32(10));
     validity[0] = 0;
     std::hint::black_box(&validity);
     assert_eq!(fake.get(fake.value()), MARKER);
@@ -3218,7 +3231,6 @@ fn run_direct_getter(
                     function,
                     intrinsic: None,
                     inline_executable: None,
-                    cached_value_offset: None,
                     native: Some(NativeCallTarget {
                         function,
                         realm: CellId::from_address(crate::builder::tests::inlining::REALM),
@@ -3826,7 +3838,6 @@ fn put_by_id_calls_native_setters_of_prototypes() {
         function: target.function,
         intrinsic: None,
         inline_executable: None,
-        cached_value_offset: None,
         native: Some(target),
     });
     let program = assemble(|_| {

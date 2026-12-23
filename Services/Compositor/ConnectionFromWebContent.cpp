@@ -14,7 +14,7 @@ ConnectionFromWebContent::ConnectionFromWebContent(NonnullOwnPtr<IPC::Transport>
     : IPC::ConnectionFromClient<CompositorWebContentClientEndpoint, CompositorWebContentServerEndpoint>(*this, move(transport), client_id)
     , m_compositor_state(move(compositor_state))
     , m_web_content_client_id(m_compositor_state->register_web_content_client(*this))
-    , m_canvas_host(m_compositor_state->skia_backend_context(), m_compositor_state->canvas_surface_registry())
+    , m_canvas_host(m_compositor_state->skia_backend_context(), m_registered_image_frames)
 {
     set_message_readiness_check([this](IPC::Message const& message) {
         return m_compositor_state->is_web_content_message_ready(m_web_content_client_id, message.message_id());
@@ -36,15 +36,15 @@ void ConnectionFromWebContent::die()
         m_on_death(*this);
 }
 
-void ConnectionFromWebContent::install_render_clock_channel(IPC::TransportHandle handle)
+void ConnectionFromWebContent::install_render_clock_channel(IPC::ChannelEnd<RenderClockServerEndpoint> const& client)
 {
-    auto transport_or_error = handle.create_transport();
-    if (transport_or_error.is_error()) {
-        dbgln("Compositor: Could not take up a render clock channel: {}", transport_or_error.error());
+    auto connection = client.connect<RenderClockConnection>(client_id());
+    if (connection.is_error()) {
+        dbgln("Compositor: Could not take up a render clock channel: {}", connection.error());
         return;
     }
     // A new channel replaces the one before it, whose requests were for the contexts the process armed then.
-    m_render_clock_connection = RenderClockConnection::construct(transport_or_error.release_value(), client_id());
+    m_render_clock_connection = connection.release_value();
     m_render_clock_connection->on_raw_message = [this](IPC::RawMessage& message) {
         auto outcome = m_compositor_state->handle_message_from_render_clock(web_content_client_id(), message);
         if (outcome.misbehavior.has_value())
@@ -57,32 +57,25 @@ void ConnectionFromWebContent::drop_image_decoder()
     if (!m_image_decoder)
         return;
     m_image_decoder->on_death = nullptr;
-    m_image_decoder->on_animation_frames_decoded = nullptr;
-    m_image_decoder->on_animation_decode_failed = nullptr;
+    m_animation_frames.cancel_all();
     m_image_decoder = nullptr;
 }
 
-void ConnectionFromWebContent::connect_to_image_decoder(IPC::TransportHandle handle)
+void ConnectionFromWebContent::connect_to_image_decoder(IPC::ChannelEnd<ImageDecoderClientEndpoint> end)
 {
     // NB: A new channel means a new decoder, whose sessions the ones of the old decoder must not be confused with.
     m_compositor_state->animated_image_decoder_lost(*this);
     drop_image_decoder();
 
-    auto transport_or_error = handle.create_transport();
-    if (transport_or_error.is_error()) {
-        dbgln("Compositor: Could not take up an image decoder channel: {}", transport_or_error.error());
+    auto image_decoder = end.connect<ImageDecoderClient::Client>();
+    if (image_decoder.is_error()) {
+        dbgln("Compositor: Could not take up an image decoder channel: {}", image_decoder.error());
         return;
     }
-    m_image_decoder = make_ref_counted<ImageDecoderClient::Client>(transport_or_error.release_value());
+    m_image_decoder = image_decoder.release_value();
     m_image_decoder->on_death = [this] {
         m_compositor_state->animated_image_decoder_lost(*this);
         drop_image_decoder();
-    };
-    m_image_decoder->on_animation_frames_decoded = [this](i64 session_id, Vector<NonnullRefPtr<Gfx::Bitmap>> bitmaps) {
-        m_compositor_state->animated_image_frames_decoded(*this, session_id, move(bitmaps));
-    };
-    m_image_decoder->on_animation_decode_failed = [this](i64 session_id, String) {
-        m_compositor_state->animated_image_decode_failed(*this, session_id);
     };
 }
 
@@ -122,8 +115,24 @@ Messages::CompositorWebContentServer::AnimatedImageStateForTestingResponse Conne
 
 void ConnectionFromWebContent::request_animated_image_frames(AnimatedImage::FrameRequest const& request)
 {
-    if (m_image_decoder)
-        m_image_decoder->request_animation_frames(request.session_id, request.start_frame_index, request.count);
+    if (!m_image_decoder)
+        return;
+    m_image_decoder->async_request_animation_frames(request.session_id, request.start_frame_index, request.count, m_animation_frames.track([this, session_id = request.session_id](IPC::ReplyOr<ImageDecoder::FrameResult> response) {
+        // A stopped or superseded job gives up its reply. Losing the decoder ends all its animations together.
+        if (response.is_error())
+            return;
+        auto frames = response.release_value();
+        if (frames.has<String>()) {
+            m_compositor_state->animated_image_decode_failed(*this, session_id);
+            return;
+        }
+        Vector<NonnullRefPtr<Gfx::Bitmap>> bitmaps;
+        for (auto& bitmap : frames.get<Gfx::BitmapSequence>().bitmaps) {
+            if (bitmap)
+                bitmaps.append(bitmap.release_nonnull());
+        }
+        m_compositor_state->animated_image_frames_decoded(*this, session_id, move(bitmaps));
+    }));
 }
 
 void ConnectionFromWebContent::notify_compositor_lost()
@@ -220,42 +229,9 @@ Messages::CompositorWebContentServer::DragImageForTestingResponse ConnectionFrom
     return { rect, pixel_color };
 }
 
-Messages::CompositorWebContentServer::AllocatePlaceholderCanvasResponse ConnectionFromWebContent::allocate_placeholder_canvas(Gfx::IntSize size)
+void ConnectionFromWebContent::prepare_remote_descendants_for_screenshot(Compositing::ScreenshotRequestId request_id, Web::CompositorContextId context_id, IPC::Reply<> reply)
 {
-    auto allocation = m_compositor_state->allocate_placeholder_canvas(*this, size);
-    return { allocation.canvas_id, allocation.secret };
-}
-
-void ConnectionFromWebContent::release_placeholder_canvas(Compositing::CanvasId canvas_id)
-{
-    m_compositor_state->release_placeholder_canvas(*this, canvas_id);
-}
-
-void ConnectionFromWebContent::commit_placeholder_canvas(Compositing::CanvasId canvas_id, u64 secret, Optional<Compositing::CanvasId> source_canvas_id, Gfx::IntSize size, bool origin_clean)
-{
-    RefPtr<Gfx::PaintingSurface> source_surface;
-    if (source_canvas_id.has_value()) {
-        source_surface = m_canvas_host.presented_surface(*source_canvas_id);
-        if (!source_surface)
-            return;
-    }
-    m_compositor_state->commit_placeholder_canvas(canvas_id, secret, move(source_surface), size, origin_clean);
-}
-
-Messages::CompositorWebContentServer::GetPlaceholderCanvasPixelsResponse ConnectionFromWebContent::get_placeholder_canvas_pixels(Compositing::CanvasId canvas_id, Gfx::IntRect rect)
-{
-    auto result = m_compositor_state->read_placeholder_canvas_pixels(*this, canvas_id, rect);
-    return { move(result.pixels), result.origin_clean };
-}
-
-void ConnectionFromWebContent::did_paint_contexts_for_screenshot(u64 preparation_id)
-{
-    m_compositor_state->did_paint_contexts_for_screenshot(*this, preparation_id);
-}
-
-void ConnectionFromWebContent::prepare_remote_descendants_for_screenshot(Compositing::ScreenshotRequestId request_id, Web::CompositorContextId context_id)
-{
-    m_compositor_state->prepare_remote_descendants_for_screenshot(*this, request_id, context_id);
+    m_compositor_state->prepare_remote_descendants_for_screenshot(*this, request_id, context_id, move(reply));
 }
 
 void ConnectionFromWebContent::screenshot_frame_ready(Compositing::ScreenshotRequestId request_id, Web::CompositorContextId context_id, Gfx::IntSize size, Gfx::IntPoint origin)

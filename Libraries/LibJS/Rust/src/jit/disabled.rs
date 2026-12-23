@@ -225,6 +225,8 @@ pub mod calls {
     use crate::bytecode::encoding::Operand;
     use crate::bytecode::op;
     use crate::interpreter::runtime_functions::SlowPathControl;
+    use crate::layout::cell::Gc;
+    use crate::layout::function_object::FunctionObject;
     use crate::layout::value::Value;
 
     pub fn call_getter_from_jit(
@@ -247,10 +249,22 @@ pub mod calls {
     ) -> Option<SlowPathControl> {
         unreachable!("only JIT code calls its slow paths");
     }
+
+    pub fn call_setter_from_jit(
+        _vm: &Vm,
+        _pc: u32,
+        _return_pc: u32,
+        _receiver: Value,
+        _setter: Gc<FunctionObject>,
+        _value: Value,
+    ) -> SlowPathControl {
+        unreachable!("only JIT code calls its slow paths");
+    }
 }
 
 pub mod dependencies {
     use super::Vm;
+    use crate::layout::cell::Gc;
     use crate::layout::object::Object;
 
     /// A cell that JIT code depends on, which nothing reads without the JIT.
@@ -285,6 +299,8 @@ pub mod dependencies {
     }
 
     pub fn note_global_object_slot_assignments(_vm: &Vm, _object: &Object, _offsets: core::ops::Range<u32>) {}
+
+    pub fn note_moved_view_storage(_vm: &Vm, _view: Gc<Object>, _offset: usize) {}
 
     pub fn note_htmldda_object(_vm: &Vm) {}
 }

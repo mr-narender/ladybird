@@ -181,7 +181,8 @@ Vector<CSS::StyleProperty> const& SVGElement::presentation_attribute_style() con
     if (m_presentation_attribute_style.has_value())
         return *m_presentation_attribute_style;
 
-    Vector<CSS::StyleProperty> presentation_attribute_style;
+    // NB: The element keeps a copy with no spare capacity.
+    Vector<CSS::StyleProperty, 8> presentation_attribute_style;
     for_each_attribute([&](DOM::QualifiedName const& name, Utf16View const& value) {
         if (name.namespace_().has_value())
             return;
@@ -190,7 +191,7 @@ Vector<CSS::StyleProperty> const& SVGElement::presentation_attribute_style() con
                 presentation_attribute_style.append({ .property_id = *property_id, .value = style_value.release_nonnull() });
         }
     });
-    m_presentation_attribute_style = move(presentation_attribute_style);
+    m_presentation_attribute_style = Vector<CSS::StyleProperty> { presentation_attribute_style };
     return *m_presentation_attribute_style;
 }
 
@@ -538,7 +539,7 @@ void SVGElement::publish_svg_attribute_facts()
     // An element that has not been named by the style tree yet publishes when it is: its style node is what the
     // publication is keyed by.
     if (style_node_id() != 0)
-        Layout::publish_svg_attribute_facts(*this);
+        Layout::RustFFI::rust_svg_publish_attribute_facts(document().layout_node_arena().host(), this);
 }
 
 Gfx::Size<double> SVGElement::viewport_size_for_percentage_resolution(Layout::BegunRead const& read)
@@ -576,6 +577,13 @@ void Web::DOM::RustFFI::web_svg_request_layout_tree_rebuild(Node* element, Layou
         return element->set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::SVGUseElementShadowTreeRebuild);
     case LayoutTreeRebuild::ResourceContentChange:
         return element->set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::SVGResourceContentChange);
+    case LayoutTreeRebuild::ConditionalProcessingAttributeChange:
+        return element->set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::StyleChange);
     }
     VERIFY_NOT_REACHED();
+}
+
+void Web::DOM::RustFFI::web_svg_request_layout_update(Node* element)
+{
+    element->set_needs_layout_update(SetNeedsLayoutReason::StyleChange);
 }

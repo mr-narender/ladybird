@@ -1256,10 +1256,22 @@ impl StringPrototype {
         Self::replace_string(vm, string, search_string, replace_value, replace_primitive_string)
     }
 
+    /// ToString(replace_value) of the replacement of String.prototype.replace and replaceAll for JIT code, where it runs
+    /// no code and throws nothing: of a primitive that is not a symbol, such as the numbers templates are filled in with.
+    /// None otherwise, also for a function replacement, which the steps call.
+    #[cfg(feature = "jit")]
+    fn replacement_string_running_no_code(vm: &Vm, replace_value: Value) -> Option<Gc<PrimitiveString>> {
+        if replace_value.is_object() || replace_value.is_symbol() {
+            return None;
+        }
+        Some(replace_value.to_primitive_string(vm).must())
+    }
+
     /// OPTIMIZATION: String.prototype.replace(search_value, replace_value) of a string for JIT code, where it runs no
-    ///               code and throws nothing: for a string replacement of a string pattern that makes no string too
-    ///               long, or one without $ substitution patterns of a RegExp object whose @@replace it finds and runs
-    ///               without running code. None otherwise.
+    ///               code and throws nothing: for a replacement that converts to a string without running code (see
+    ///               `replacement_string_running_no_code()`), of a string pattern where that makes no string too long,
+    ///               or without $ substitution patterns of a RegExp object whose @@replace it finds and runs without
+    ///               running code. None otherwise.
     #[cfg(feature = "jit")]
     pub(crate) fn replace_running_no_code(
         vm: &Vm,
@@ -1267,10 +1279,8 @@ impl StringPrototype {
         search_value: Value,
         replace_value: Value,
     ) -> Option<Value> {
-        if !replace_value.is_string() {
-            return None;
-        }
-        let replace_string = replace_value.as_string();
+        let replace_string = Self::replacement_string_running_no_code(vm, replace_value)?;
+        let replace_value = Value::from_string(replace_string);
         if search_value.is_string() {
             if !replacing_string_pattern_cannot_throw(string, replace_string) {
                 return None;
@@ -1295,9 +1305,10 @@ impl StringPrototype {
     }
 
     /// OPTIMIZATION: String.prototype.replaceAll(search_value, replace_value) of a string for JIT code, where it runs
-    ///               no code and throws nothing: for a string replacement of a string pattern that makes no string too
-    ///               long, or one without $ substitution patterns of a global RegExp object whose @@match and @@replace
-    ///               it finds and runs without running code. None otherwise.
+    ///               no code and throws nothing: for a replacement that converts to a string without running code (see
+    ///               `replacement_string_running_no_code()`), of a string pattern where that makes no string too long,
+    ///               or without $ substitution patterns of a global RegExp object whose @@match and @@replace it finds
+    ///               and runs without running code. None otherwise.
     #[cfg(feature = "jit")]
     pub(crate) fn replace_all_running_no_code(
         vm: &Vm,
@@ -1305,10 +1316,8 @@ impl StringPrototype {
         search_value: Value,
         replace_value: Value,
     ) -> Option<Value> {
-        if !replace_value.is_string() {
-            return None;
-        }
-        let replace_string = replace_value.as_string();
+        let replace_string = Self::replacement_string_running_no_code(vm, replace_value)?;
+        let replace_value = Value::from_string(replace_string);
         if search_value.is_string() {
             if !replacing_string_pattern_cannot_throw(string, replace_string) {
                 return None;
@@ -1365,6 +1374,26 @@ impl StringPrototype {
     ) -> ThrowCompletionOr<Value> {
         // 7. Let searchLength be the length of searchString.
         let search_length = search_string.length_in_utf16_code_units();
+
+        // A literal replacement depends only on the three immutable strings. Repeated
+        // substitutions in a template can reuse the result after all observable conversions
+        // have run, without searching and copying the template again.
+        let slots = if let Some(replacement) = replace_primitive_string
+            && string.length_in_utf16_code_units() >= 32
+        {
+            let slots = vm.string_replacement_slots(string, search_string, replacement);
+            for slot in slots {
+                let Some([source, needle, substitute, result]) = slot.0.get() else {
+                    break;
+                };
+                if source == string && needle == search_string && substitute == replacement {
+                    return Ok(Value::from_string(result));
+                }
+            }
+            Some(slots)
+        } else {
+            None
+        };
 
         // 8. Let position be StringIndexOf(string, searchString, 0).
         let position = string_index_of(string.utf16_string_view(), search_string.utf16_string_view(), 0);
@@ -1438,10 +1467,19 @@ impl StringPrototype {
                 replace_view.length_in_code_units(),
                 ErrorType::StringSizeMustNotOverflow,
             )?;
-            return Ok(Value::from_string(PrimitiveString::create_from_views(
-                vm,
-                &[preceding, replace_view, following],
-            )));
+            let result = PrimitiveString::create_from_views(vm, &[preceding, replace_view, following]);
+            if let Some(slots) = slots {
+                // Keep the most recent substitutions first. Losing one result in a chain
+                // of replacements can otherwise make every later substitution miss too.
+                let mut entry = Some([string, search_string, replace_primitive_string, result]);
+                for slot in slots {
+                    entry = slot.0.replace(entry);
+                    if entry.is_none() {
+                        break;
+                    }
+                }
+            }
+            return Ok(Value::from_string(result));
         }
 
         // OPTIMIZATION: Steps 13.b to 14 can append the pieces of the substitution directly to the result.

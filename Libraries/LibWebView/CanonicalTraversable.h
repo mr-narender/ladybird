@@ -71,6 +71,16 @@ public:
         bool bypasses_cache { false };
     };
 
+    // A traversal that the traverse navigate event fired at the page's active window paused.
+    struct PausedTraversal {
+        Web::HTML::CrossProcessId check_id;
+        // NB: Only compared, never dereferenced: it is cleared as the page is lost.
+        WebContentPage const* page { nullptr };
+        i32 target_step { 0 };
+        Web::HTML::UserNavigationInvolvement user_involvement { Web::HTML::UserNavigationInvolvement::None };
+    };
+    void pause_traversal_for_testing(PausedTraversal paused_traversal) { m_paused_traversals.set(paused_traversal.check_id, paused_traversal); }
+
     // Apply-the-history-step coordination. Operations serialize on the traversable's session history traversal
     // queue; the algorithm runs here and dispatches its per-navigable jobs to the processes hosting the documents.
     void enqueue_history_operation(Web::HTML::CrossProcessId operation_id, Web::HistoryOperationParameters, RefPtr<WebContentPage> requesting_page, Optional<ReloadRequest> = {});
@@ -84,28 +94,24 @@ public:
     RefPtr<WebContentPage> page_hosting(CanonicalNavigable const&) const;
 
     void revoke_history_operation(WebContentPage& source_page, Web::HTML::CrossProcessId operation_id);
-    void did_receive_beforeunload_check_result(WebContentPage& source_page, Web::HTML::CrossProcessId check_id, Web::HTML::CheckIfUnloadingIsCanceledResult, Web::HTML::UnloadPromptShown);
+    bool is_waiting_for_beforeunload(WebContentPage const&, Web::HTML::CrossProcessId check_id) const;
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
     void check_if_unloading_is_canceled(CanonicalNavigable&, Function<void(Web::HTML::CheckIfUnloadingIsCanceledResult)> on_complete, Optional<Utf16String> navigation_id = {});
     // Whether a document of the tab is checking if unloading is canceled, for a navigation, a history step or a close.
     bool is_checking_if_unloading_is_canceled() const { return !m_pending_beforeunload_checks.is_empty(); }
+    using DialogReply = Variant<IPC::Reply<>, IPC::Reply<bool>, IPC::Reply<Optional<Utf16String>>>;
     // Whether a document of the tab shows a dialog, which blocks the whole tab.
-    bool has_open_dialog() const { return m_dialog_page != nullptr; }
-    void set_dialog_page(WebContentPage const*, Optional<Web::HTML::CrossProcessId> check_id = {});
+    bool has_open_dialog() const { return m_dialog.has_value(); }
+    void open_dialog(WebContentPage&, Web::PendingDialog, Utf16String const&, DialogReply, Optional<Web::HTML::CrossProcessId> check_id = {});
+    void close_dialog(Web::PendingDialog, bool accepted = false, Optional<Utf16String> const& response = {}, Optional<Web::HTML::CrossProcessId> check_id = {});
     void definitely_close_top_level_traversable(bool prompt_to_unload);
     void request_close_preflight(Function<void(bool)>);
-    bool answer_beforeunload_prompt(Web::HTML::CrossProcessId, bool accepted);
     void run_webdriver_commands_waiting_for_a_document();
-    void did_receive_changing_navigable_history_job_ready(WebContentPage& source_page, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ChangingNavigableHistoryStepJobDisposition, bool update_only);
-    void did_receive_changing_navigable_history_job_reached_population(WebContentPage& source_page, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Optional<Web::HTML::NavigationSourceSnapshot> active_document_source_snapshot_params);
     // The history populations of the navigable whose navigation params the UI process fetches see each change of its
     // ongoing navigation.
     void ongoing_navigation_changed(CanonicalNavigable const&);
-    void did_receive_descendant_unload_task_complete(WebContentPage& source_page, Web::HTML::CrossProcessId unload_id, Web::HTML::CrossProcessId navigable_id);
     void did_receive_child_navigable_unload_request(WebContentPage& source_page, Web::HTML::CrossProcessId navigable_id);
-    void did_receive_changing_navigable_continuation_applied(WebContentPage& source_page, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Optional<Web::HTML::HostedNavigableState> activated_navigable_state, Optional<Web::HTML::SessionHistoryEntryPersistedState> previous_entry_persisted_state);
-    void did_receive_nonchanging_navigable_history_state_updated(WebContentPage& source_page, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id);
 
     void insert(NonnullRefPtr<WebContentPage> reporting_page, CanonicalNavigable& parent, Web::HTML::CrossProcessId frame_id, CanonicalNavigableContainer, Web::HTML::HostedNavigableState, NonnullRefPtr<CanonicalSessionHistoryEntry> active_session_history_entry, NonnullRefPtr<CanonicalDocument>, Web::HTML::CrossProcessId operation_id);
     void adopt_nested_history_for_created_child(CanonicalNavigable const& parent, CanonicalDocument const& container_document, Web::HTML::CrossProcessId child_navigable_id);
@@ -147,7 +153,6 @@ public:
     void did_activate_document_in(Badge<CanonicalNavigable>, WebContentPage& host);
     void remove_child_navigables_of(CanonicalNavigable&, CanonicalDocument const&);
     void did_lose_page(WebContentPage&, WebContentProcessLost);
-    void did_not_receive_reply(OwedReply const&);
 
     TraversableSessionHistory const& session_history() const { return m_session_history; }
     NonnullRefPtr<CanonicalSessionHistoryEntry> session_history_entry_for(CanonicalNavigable const&, Web::HTML::SameDocumentNavigationEntry const&) const;
@@ -184,7 +189,6 @@ public:
     void reload(BypassCache, Optional<Utf16String> navigation_id = {});
     void stop_loading();
     static CanonicalTraversable& create_a_new_top_level_traversable(Web::HTML::CrossProcessId id, Optional<CanonicalNavigable&> opener, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId document_id, Optional<Web::HTML::EnvironmentId> environment_id = {}, Web::HTML::SandboxingFlagSet popup_sandboxing_flags = {});
-    static bool is_origin_held_by_a_document(URL::Origin const&);
     static CanonicalTraversable* traversable_containing(Web::HTML::CrossProcessId navigable_id);
     static CanonicalNavigable* navigable_with_active_browsing_context(CanonicalBrowsingContext const&);
     static void remove_from_user_agent_top_level_traversable_set(CanonicalTraversable&);
@@ -231,8 +235,11 @@ private:
     };
     void unload_a_document_and_its_descendants(CanonicalNavigable&, RefPtr<WebContentPage> continuing_endpoint, UnloadReason, Function<void()> queue_document_unload_task);
     void unload_the_documents_of_child_navigables(CanonicalNavigable const&, UnloadReason, Function<void()> after_child_navigable_unloads);
+    void changing_navigable_job_did_not_reply(Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id);
+    void did_receive_changing_navigable_history_job_ready(Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ChangingNavigableHistoryStepJobDisposition, bool update_only);
+    void did_receive_changing_navigable_history_job_reached_population(WebContentPage& source_page, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Optional<Web::HTML::NavigationSourceSnapshot> active_document_source_snapshot_params);
+    void did_receive_changing_navigable_continuation_applied(WebContentPage& source_page, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Optional<Web::HTML::HostedNavigableState> activated_navigable_state, Optional<Web::HTML::SessionHistoryEntryPersistedState> previous_entry_persisted_state);
     void run_document_unload_task(RefPtr<WebContentPage>, Web::HTML::CrossProcessId navigable_id, UnloadReason, Web::HTML::StopHostingAfterUnload, Function<void()> after_unload);
-    void complete_document_unload_task(Web::HTML::CrossProcessId unload_id);
 
     void stand_in_for_lost_document(CanonicalNavigable&);
     RefPtr<WebContentPage> changing_job_endpoint(CanonicalNavigable const&, CanonicalDocumentState const& target_document_state) const;
@@ -250,7 +257,7 @@ private:
     void enqueue_browser_history_traversal(i32 target_step, bool check_for_cancelation);
     void run_browser_history_traversal_at_queue_position(i32 target_step, bool check_for_cancelation, u64 sequence_number, Function<void()> on_ready, NonnullRefPtr<Core::Promise<Empty>>);
     void did_attempt_to_populate_the_history_entry_document(WebContentPage& source_page, Web::FinalizeCrossDocumentNavigationHistoryOperationParameters const&);
-    void navigate_to_a_javascript_url(CanonicalNavigable&, CanonicalNavigation&, Web::FinalizeCrossDocumentNavigationHistoryOperationParameters const&);
+    void navigate_to_a_javascript_url(WebContentPage& source_page, CanonicalNavigable&, CanonicalNavigation&, Web::FinalizeCrossDocumentNavigationHistoryOperationParameters const&);
     void finalize_a_cross_document_navigation(HistoryOperation&);
     void apply_history_step(HistoryOperation&, i32 step, bool check_for_cancelation, Optional<Web::HTML::CrossProcessId> initiator_to_check, Web::HTML::UserNavigationInvolvement, Optional<Web::Bindings::NavigationType>, Optional<Web::HTML::NavigationSourceSnapshot> source_snapshot_params = {});
     void apply_the_push_or_replace_history_step(HistoryOperation&, i32 step, Web::HTML::HistoryHandlingBehavior, Web::HTML::UserNavigationInvolvement);
@@ -293,13 +300,6 @@ private:
     HistoryOperation* m_browser_history_traversal { nullptr };
     RefPtr<WebContentPage> m_page_standing_in_for_lost_document;
 
-    // The tasks queued by step 6 of unload a document and its descendants, keyed by the ID the page replies with.
-    struct PendingDocumentUnload {
-        Function<void()> after_unload;
-        RefPtr<ResponsivenessWatch> responsiveness_watch;
-    };
-    HashMap<Web::HTML::CrossProcessId, PendingDocumentUnload> m_document_unload_tasks;
-
     // Pages that hold this tab, and host none of it, in a process holding part of a tab of its group.
     Vector<NonnullRefPtr<WebContentPage>> m_representing_pages;
 
@@ -323,12 +323,22 @@ private:
     };
     HashMap<Web::HTML::CrossProcessId, PendingBeforeunloadCheck> m_pending_beforeunload_checks;
     Optional<Web::HTML::CrossProcessId> check_if_unloading_is_canceled(Vector<Web::HTML::CrossProcessId>, PendingBeforeunloadCheck, ApplyHistoryStep const* traversal = nullptr);
+    bool answer_beforeunload_prompt(Web::HTML::CrossProcessId, bool accepted);
+    void did_receive_beforeunload_check_result(Web::HTML::CrossProcessId check_id, size_t next_group, Web::HTML::CheckIfUnloadingIsCanceledResult, Web::HTML::UnloadPromptShown);
     void watch_page_for_close(Web::HTML::CrossProcessId check_id, PendingBeforeunloadCheck&);
     void dispatch_next_beforeunload_group(Web::HTML::CrossProcessId check_id);
 
-    // NB: Only compared, never dereferenced: it is cleared as the page is lost.
-    WebContentPage const* m_dialog_page { nullptr };
-    Optional<Web::HTML::CrossProcessId> m_beforeunload_prompt_check_id;
+    struct Dialog {
+        // Only compared. The dialog ends when this page goes away.
+        WebContentPage const* origin;
+        Web::PendingDialog kind;
+        DialogReply reply;
+        Optional<Web::HTML::CrossProcessId> check_id;
+    };
+    Optional<Dialog> m_dialog;
+
+    // NB: A navigate event that pauses its traversal aborts the navigate events of those paused before it.
+    HashMap<Web::HTML::CrossProcessId, PausedTraversal> m_paused_traversals;
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#is-created-by-web-content
     bool m_is_created_by_web_content { false };

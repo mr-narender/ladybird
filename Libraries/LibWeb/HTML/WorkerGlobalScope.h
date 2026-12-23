@@ -45,8 +45,6 @@ class WEB_API WorkerGlobalScope
     WEB_WRAPPABLE(WorkerGlobalScope, DOM::EventTarget);
     GC_DECLARE_ALLOCATOR(WorkerGlobalScope);
 
-    friend void Bindings::initialize_worker_web_interfaces(WorkerGlobalScope&);
-
 public:
     using Owner = Variant<SerializedDocument, SerializedWorkerGlobalScope>;
 
@@ -70,8 +68,6 @@ public:
     virtual PerformTheFetchHook import_scripts_perform_the_fetch_hook() { return nullptr; }
 
     // Non-IDL public methods
-
-    CSS::FontComputer& font_computer();
 
     URL::URL const& url() const { return m_url.value(); }
     void set_url(URL::URL const& url) { m_url = url; }
@@ -110,8 +106,6 @@ protected:
     explicit WorkerGlobalScope(GC::Ref<Web::Page>);
 
     virtual void visit_edges(Cell::Visitor&) override;
-
-    virtual void initialize_web_interfaces_impl() { }
 
     void close_a_worker();
 
@@ -156,10 +150,6 @@ private:
 
     // https://html.spec.whatwg.org/multipage/workers.html#dom-workerglobalscope-closing
     bool m_closing { false };
-
-    // https://drafts.csswg.org/css-font-loading/#font-source
-
-    GC::Ptr<CSS::FontComputer> m_font_computer;
 
     // https://html.spec.whatwg.org/multipage/workers.html#concept-WorkerGlobalScope-owner-set
     // A WorkerGlobalScope object has an associated owner set (a set of Document and WorkerGlobalScope objects). It is initially empty and populated when the worker is created or obtained.

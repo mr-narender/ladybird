@@ -11,6 +11,7 @@
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Queue.h>
 #include <Hub/View.h>
+#include <LibIPC/ReplyScope.h>
 #include <LibWebView/ContextMenuRequest.h>
 #include <LibWebView/HistoryStore.h>
 #include <LibWebView/WebCompatReport.h>
@@ -56,9 +57,6 @@ public:
     void set_initial_state(Hub::ViewState state) { set_state(move(state)); }
 
     void did_update_zoom() { update_zoom(); }
-    void did_get_selected_text(u64 request_id, Optional<ByteString>);
-    void did_finish_close_preflight(u64 request_id, bool may_close);
-    void did_get_page_dumps(u64 request_id, Optional<String>);
 
     // The step of the session history that is this far from the current one, if there is one.
     Optional<i32> history_step_at_delta(int delta) const;
@@ -101,7 +99,6 @@ public:
     void set_wants_frame_notifications(bool wants_frame_notifications) { HubConnection::the().async_view_set_wants_frame_notifications(view_id(), wants_frame_notifications); }
     // What the view shows, from the Compositor, scaled down to fit within the size given.
     void take_frame_snapshot(Function<void(Optional<Gfx::ShareableBitmap>)>);
-    void did_take_frame_snapshot(u64 request_id, Optional<Gfx::ShareableBitmap>);
     void set_has_system_focus(bool has_system_focus) { HubConnection::the().async_view_set_has_system_focus(view_id(), has_system_focus); }
     void load_new_tab_page();
     void load(URL::URL const& url, Web::Bindings::NavigationHistoryBehavior navigation_history_behavior = Web::Bindings::NavigationHistoryBehavior::Auto);
@@ -111,8 +108,6 @@ public:
     void open_url_in_new_tab(URL::URL const&, Web::HTML::ActivateTab);
     void open_url_in_new_window(URL::URL const&, WebView::IsPrivate);
     void load(Web::HTML::PreparedNavigationDescriptor navigation);
-    void open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab) { HubConnection::the().async_view_open_navigation_in_new_tab(view_id(), move(navigation), activate_tab); }
-    void open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor navigation, WebView::IsPrivate is_private) { HubConnection::the().async_view_open_navigation_in_new_window(view_id(), move(navigation), is_private); }
     void set_next_history_visit_transition(WebView::HistoryVisitTransition transition) { HubConnection::the().async_view_set_next_history_visit_transition(view_id(), move(transition)); }
     void load_html(StringView html) { HubConnection::the().async_view_load_html(view_id(), html); }
     void load_navigation_error_page(StringView input);
@@ -128,11 +123,6 @@ public:
     void traverse_the_history_by_delta(i32 delta) { HubConnection::the().async_view_traverse_the_history_by_delta(view_id(), delta); }
     bool can_navigate_back() const { return m_state.can_navigate_back; }
     bool can_navigate_forward() const { return m_state.can_navigate_forward; }
-    enum class PromptForPath : u8 {
-        No,
-        Yes,
-    };
-    void download_url(URL::URL const& url, PromptForPath prompt_for_path, Optional<String> const& image_mime_type = {}) { HubConnection::the().async_view_download_url(view_id(), url, prompt_for_path == PromptForPath::Yes, image_mime_type); }
     Vector<WebView::HistoryEntry> recent_history_entries(size_t limit) const;
     Optional<SessionTabId> session_tab_id() const { return m_session_tab_id; }
     void set_session_tab_id(SessionTabId session_tab_id)
@@ -197,14 +187,7 @@ public:
     void node_picker_preview(Web::DevicePixelPoint device_pixel_point) { HubConnection::the().async_view_node_picker_preview(view_id(), move(device_pixel_point)); }
     void node_picker_cancel() { HubConnection::the().async_view_node_picker_cancel(view_id()); }
     WebView::ContentBlockingSnapshot content_blocking_snapshot() const { return m_state.content_blocking_snapshot; }
-    void alert_closed() { HubConnection::the().async_view_alert_closed(view_id()); }
-    void confirm_closed(bool accepted) { HubConnection::the().async_view_confirm_closed(view_id(), accepted); }
-    void prompt_closed(Optional<Utf16String> const& response) { HubConnection::the().async_view_prompt_closed(view_id(), response); }
-    void authentication_closed(u64 request_id, Optional<Utf16String> const& username, Utf16String const& password) { HubConnection::the().async_view_authentication_closed(view_id(), request_id, username, password); }
     void color_picker_update(Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) { HubConnection::the().async_view_color_picker_update(view_id(), move(picked_color), move(state)); }
-    void date_picker_closed(Optional<Utf16String> picked_value) { HubConnection::the().async_view_date_picker_closed(view_id(), move(picked_value)); }
-    void file_picker_closed(Vector<Web::HTML::SelectedFile> selected_files) { HubConnection::the().async_view_file_picker_closed(view_id(), move(selected_files)); }
-    void select_dropdown_closed(u64 request_id, Optional<u32> const& selected_item_id) { HubConnection::the().async_view_select_dropdown_closed(view_id(), request_id, selected_item_id); }
     void set_marked_text_from_input_method(Utf16String const& text) { HubConnection::the().async_view_set_marked_text_from_input_method(view_id(), text); }
     void commit_text_from_input_method(Utf16String const& text, i32 replacement_start = 0, i32 replacement_length = 0) { HubConnection::the().async_view_commit_text_from_input_method(view_id(), text, replacement_start, replacement_length); }
     InputMethodState const& input_method_state() const { return m_state.input_method_state; }
@@ -258,10 +241,10 @@ public:
         if (auto* hub = HubConnection::the_if_connected())
             hub->async_forget_state_of_discarded_tab(discarded_tab_state_id);
     }
-    static void release_held_source_of_navigation(Utf16String const& navigation_id)
+    static void release_held_navigation(Utf16String const& navigation_id)
     {
         if (auto* hub = HubConnection::the_if_connected())
-            hub->async_release_held_source_of_navigation(navigation_id);
+            hub->async_release_held_navigation(navigation_id);
     }
     void exit_fullscreen() { HubConnection::the().async_view_exit_fullscreen(view_id()); }
     void deny_fullscreen_window() { HubConnection::the().async_view_deny_fullscreen_window(view_id()); }
@@ -386,11 +369,7 @@ private:
     bool m_scales_frames_to_fit { false };
     Hub::ViewState m_state;
     HashMap<u64, NavigationListener> m_navigation_listeners;
-    HashMap<u64, NonnullRefPtr<Core::Promise<ByteString>>> m_pending_selected_text;
-    HashMap<u64, Function<void(bool)>> m_pending_close_preflights;
-    HashMap<u64, NonnullRefPtr<Core::Promise<String>>> m_pending_page_dumps;
-    HashMap<u64, Function<void(Optional<Gfx::ShareableBitmap>)>> m_pending_frame_snapshots;
-    u64 m_next_request_id { 1 };
+    IPC::ReplyScope m_replies;
     u64 m_next_navigation_listener_id { 1 };
     WebView::PageBackingStores m_backing_stores;
     u64 m_backing_stores_page_id { 0 };
@@ -400,7 +379,6 @@ private:
     u64 m_next_input_id { 1 };
 
 public:
-    Function<void(u64, URL::URL)> on_single_word_host_resolved;
     decltype(Hub::View::on_load_start) on_load_start;
     decltype(Hub::View::on_load_finish) on_load_finish;
     Function<void()> on_load_from_user_input;
@@ -427,12 +405,12 @@ public:
     decltype(Hub::View::on_enter_tooltip_area) on_enter_tooltip_area;
     decltype(Hub::View::on_leave_tooltip_area) on_leave_tooltip_area;
     decltype(Hub::View::on_content_blocking_change) on_content_blocking_change;
-    decltype(Hub::View::on_request_alert) on_request_alert;
+    Function<void(Utf16String, IPC::Reply<>)> on_request_alert;
     decltype(Hub::View::on_request_before_unload) on_request_before_unload;
-    decltype(Hub::View::on_request_confirm) on_request_confirm;
-    decltype(Hub::View::on_request_prompt) on_request_prompt;
+    Function<void(Utf16String, IPC::Reply<bool>)> on_request_confirm;
+    Function<void(Utf16String, Utf16String, IPC::Reply<Optional<Utf16String>>)> on_request_prompt;
     decltype(Hub::View::on_request_set_prompt_text) on_request_set_prompt_text;
-    Function<void(u64 request_id, URL::URL const&, bool navigates_top_level_traversable)> on_request_authentication;
+    Function<void(u64, URL::URL, bool, IPC::Reply<Optional<Utf16String>, Utf16String>)> on_request_authentication;
     decltype(Hub::View::on_cancel_authentication_request) on_cancel_authentication_request;
     decltype(Hub::View::on_page_cover_change) on_page_cover_change;
     decltype(Hub::View::on_before_browser_initiated_navigation) on_before_browser_initiated_navigation;
@@ -453,7 +431,7 @@ public:
     decltype(Hub::View::on_exit_fullscreen_window) on_exit_fullscreen_window;
     decltype(Hub::View::on_pointer_lock_change) on_pointer_lock_change;
     decltype(Hub::View::on_request_color_picker) on_request_color_picker;
-    decltype(Hub::View::on_request_date_picker) on_request_date_picker;
+    Function<void(Utf16String, Utf16String, Utf16String, Utf16String, IPC::Reply<Optional<Utf16String>>)> on_request_date_picker;
     decltype(Hub::View::on_request_permission) on_request_permission;
     Function<void(WebView::PermissionPromptRequest const&)> on_cancel_permission_prompt;
     decltype(Hub::View::on_request_paste_confirmation) on_request_paste_confirmation;
@@ -471,9 +449,9 @@ public:
     decltype(Hub::View::on_show_passkey_message) on_show_passkey_message;
     decltype(Hub::View::on_tab_indicator_change) on_tab_indicator_change;
     Function<void(Hub::ViewState const& previous_state)> on_state_change;
-    decltype(Hub::View::on_request_file_picker) on_request_file_picker;
+    Function<void(Web::HTML::FileFilter, Web::HTML::AllowMultipleFiles, IPC::Reply<Vector<Web::HTML::SelectedFile>>)> on_request_file_picker;
     decltype(Hub::View::on_show_validation_message) on_show_validation_message;
-    decltype(Hub::View::on_request_select_dropdown) on_request_select_dropdown;
+    Function<void(u64, Gfx::IntRect, float, Vector<Web::HTML::SelectItem>, IPC::Reply<Optional<u32>>)> on_request_select_dropdown;
     decltype(Hub::View::on_close_select_dropdown) on_close_select_dropdown;
     decltype(Hub::View::on_finish_handling_key_event) on_finish_handling_key_event;
     decltype(Hub::View::on_finish_handling_mouse_event) on_finish_handling_mouse_event;

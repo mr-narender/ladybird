@@ -16,13 +16,20 @@
 #include <AK/Weakable.h>
 #include <LibCore/Promise.h>
 #include <LibCore/Timer.h>
-#include <LibIPC/TransportHandle.h>
 #include <LibRequests/CacheSizes.h>
 #include <LibRequests/RequestClient.h>
 #include <LibRequests/RequestControlClient.h>
+#include <LibURL/Origin.h>
+#include <LibURL/URL.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Forward.h>
 #include <RequestServer/SiteBinding.h>
+
+namespace RequestServer {
+
+struct SiteGrant;
+
+}
 
 namespace WebView {
 
@@ -39,6 +46,9 @@ struct NavigationRequestSites {
 struct NavigationFrame {
     u64 frame_id { 0 };
     i64 parent_frame_id { -1 };
+    Optional<URL::Origin> document_origin {};
+    Optional<URL::URL> inherited_url {};
+    Optional<URL::URL> parent_document_url {};
 
     bool operator==(NavigationFrame const&) const = default;
 };
@@ -125,7 +135,7 @@ public:
     RefPtr<RequestServerInstance> instance_for_client(int client_id);
     void for_each_instance(Function<IterationDecision(RequestServerInstance&)> const&);
 
-    ErrorOr<RequestServerClientConnection> connect_new_client(RequestServerInstance&, BrowsingSession&, RequestServer::SiteBinding, Optional<Utf16String> const& top_level_site = {});
+    ErrorOr<RequestServerClientConnection> connect_new_client(RequestServerInstance&, BrowsingSession&, RequestServer::SiteBinding, Optional<Utf16String> const& top_level_site = {}, Vector<RequestServer::SiteGrant> const& sites = {});
 
     // Connects a client for the requests of a navigation the UI process fetches, bound to the given sites, or to none on
     // the session's RequestServer with no site.

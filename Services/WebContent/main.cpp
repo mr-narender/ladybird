@@ -28,8 +28,8 @@
 #include <LibFetch/Loader/GeneratedPagesLoader.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/Font/FontDatabase.h>
+#include <LibIPC/ChannelEnd.h>
 #include <LibIPC/ConnectionFromClient.h>
-#include <LibIPC/TransportHandle.h>
 #include <LibMain/Main.h>
 #include <LibMediaCodecs/FFmpeg/BundledFFmpeg.h>
 #include <LibRequests/RequestClient.h>
@@ -182,7 +182,7 @@ static void install_crash_signal_handlers()
 }
 #endif
 
-static ErrorOr<void> connect_to_resource_loader(GC::Heap& heap, IPC::TransportHandle const& handle, Optional<int> client_id, Optional<Utf16String> const& top_level_site);
+static ErrorOr<void> connect_to_resource_loader(GC::Heap& heap, IPC::ChannelEnd<RequestClientEndpoint> const& end, int client_id, Optional<Utf16String> const& top_level_site);
 
 // What the process keeps for as long as its event loop runs.
 struct ProcessState {
@@ -359,39 +359,37 @@ NEVER_INLINE NO_STACK_PROTECTOR static ErrorOr<ProcessState> initialize_process(
     auto webcontent_client = TRY(IPC::take_over_accepted_client_from_system_server<WebContent::ConnectionFromClient>(mach_server_name, enable_test_mode));
 
     auto& heap = GC::Heap::the();
-    webcontent_client->on_request_server_connection = [&heap](auto const& handle, auto client_id, auto const& top_level_site) {
-        if (auto result = connect_to_resource_loader(heap, handle, client_id, top_level_site); result.is_error())
+    webcontent_client->on_request_server_connection = [&heap](auto const& end, auto client_id, auto const& top_level_site) {
+        if (auto result = connect_to_resource_loader(heap, end, client_id, top_level_site); result.is_error())
             dbgln("Failed to connect to resource loader: {}", result.error());
     };
     // Many processes never decode an image, so the Browser connects this one to a decoder when it first has one to decode.
     Web::Platform::ImageCodecPlugin::install(*new Web::Platform::RemoteImageCodecPlugin(
-        [webcontent_client] -> ErrorOr<NonnullRefPtr<ImageDecoderClient::Client>> {
-            return try_make_ref_counted<ImageDecoderClient::Client>(TRY(webcontent_client->request_image_decoder_transport()));
-        },
+        [webcontent_client] { return webcontent_client->connect_to_image_decoder(); },
         [webcontent_client] { webcontent_client->async_did_release_image_decoder(); }));
 
-    MediaClient::Client::set_transport_factory([webcontent_client] {
-        return webcontent_client->request_media_server_transport_handle();
+    MediaClient::Client::set_server_connector([webcontent_client](auto client) {
+        webcontent_client->async_request_media_server_connection(client);
     });
     // Microphones and the list of devices are reached through the AudioServer; this process never opens a device.
-    Audio::ClientConnection::set_transport_factory([webcontent_client](auto callback) {
-        callback(webcontent_client->request_audio_server_transport());
+    Audio::ClientConnection::set_server_connector([webcontent_client](auto client) {
+        webcontent_client->async_request_audio_server_connection(client);
     });
     // Likewise for WebAudio's output, which plays through a connection of its own.
-    Web::WebAudio::set_audio_server_transport_factory([webcontent_client] {
-        return webcontent_client->request_audio_server_transport_handle();
+    Web::WebAudio::set_audio_server_connector([webcontent_client](auto client) {
+        webcontent_client->async_request_audio_server_connection(client);
     });
     // Likewise for cameras, which the CameraServer opens.
-    Camera::ClientConnection::set_transport_factory([webcontent_client] {
-        return webcontent_client->request_camera_server_transport();
+    Camera::ClientConnection::set_server_connector([webcontent_client](auto client) {
+        webcontent_client->async_request_camera_server_connection(client);
     });
     // Displays are captured by the ScreenCaptureServer that Hub launches for this process, which Hub connects once.
-    Web::MediaCapture::ScreenCaptureStream::set_transport_factory([webcontent_client] {
-        return webcontent_client->request_screen_capture_server_transport_handle();
+    Web::MediaCapture::ScreenCaptureStream::set_server_connector([webcontent_client](auto client) {
+        webcontent_client->async_request_screen_capture_server_connection(client);
     });
     // The sandbox keeps this process from spawning the WebRTC helper, so the Browser launches one for it.
-    Web::WebRTC::WebRTCAgent::set_transport_factory([webcontent_client] {
-        return webcontent_client->request_webrtc_client_transport();
+    Web::WebRTC::WebRTCAgent::set_helper_launcher([webcontent_client](auto client) {
+        webcontent_client->async_request_webrtc_client_connection(client);
     });
 
     if (stats_log) {
@@ -422,13 +420,9 @@ NO_STACK_PROTECTOR ErrorOr<int> ladybird_main(Main::Arguments arguments)
     return event_loop.exec();
 }
 
-ErrorOr<void> connect_to_resource_loader(GC::Heap& heap, IPC::TransportHandle const& handle, Optional<int> client_id, Optional<Utf16String> const& top_level_site)
+ErrorOr<void> connect_to_resource_loader(GC::Heap& heap, IPC::ChannelEnd<RequestClientEndpoint> const& end, int client_id, Optional<Utf16String> const& top_level_site)
 {
-    auto transport = TRY(handle.create_transport());
-    // Querying the client ID runs the event loop and could dispatch a request before the client is ready.
-    auto request_client = client_id.has_value()
-        ? TRY(try_make_ref_counted<Requests::RequestClient>(move(transport), *client_id))
-        : TRY(try_make_ref_counted<Requests::RequestClient>(move(transport)));
+    auto request_client = TRY(end.connect<Requests::RequestClient>(client_id));
     if (!Web::ResourceLoader::is_initialized())
         Web::ResourceLoader::initialize(heap);
     Web::ResourceLoader::the().set_client(top_level_site, move(request_client));

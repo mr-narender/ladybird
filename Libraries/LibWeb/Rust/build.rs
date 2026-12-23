@@ -787,6 +787,13 @@ fn generate_property_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(),
         if let Some(value) = object.get(field) {
             return Some(value.clone());
         }
+        // https://drafts.csswg.org/css-values-4/#deprecated-quirky-length
+        // https://drafts.csswg.org/css-color-4/#quirky-color
+        // NB: Both quirks apply only to explicitly listed properties. Logical properties don't
+        //     inherit them from their physical counterparts.
+        if field == "quirks" {
+            return None;
+        }
         let group = object.get("logical-alias-for")?.as_object()?.get("group")?.as_str()?;
         let physical = first_physical_in_group(group)?;
         properties[physical].as_object().unwrap().get(field).cloned()
@@ -1548,6 +1555,7 @@ fn generate_property_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(),
     let mut keyword_alias_rows = Vec::new();
     let mut keyword_only_rows = Vec::new();
     let mut coordinating_list_rows = Vec::new();
+    let mut list_valued_rows = Vec::new();
     let mut maximum_value_count_rows = Vec::new();
     let mut percentages_resolve_to_rows = Vec::new();
     let mut numeric_range_rows = Vec::new();
@@ -1637,6 +1645,17 @@ fn generate_property_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(),
         coordinating_list_rows.push(
             property_field(name, "multiplicity").and_then(|value| value.as_str().map(str::to_string))
                 == Some("coordinating-list".to_string()),
+        );
+        list_valued_rows.push(
+            match property_field(name, "typed-om-multiplicity")
+                .or_else(|| property_field(name, "multiplicity"))
+                .as_ref()
+                .and_then(serde_json::Value::as_str)
+            {
+                None | Some("single") => false,
+                Some("list" | "coordinating-list") => true,
+                Some(multiplicity) => return Err(format!("unknown multiplicity '{multiplicity}' for {name}").into()),
+            },
         );
         maximum_value_count_rows.push(
             property_field(name, "max-values")
@@ -1803,6 +1822,11 @@ fn generate_property_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(),
         "pub(crate) static PROPERTY_HAS_COORDINATING_LIST_MULTIPLICITY: [bool; {}] = {:?};\n\n",
         coordinating_list_rows.len(),
         coordinating_list_rows
+    ));
+    output.push_str(&format!(
+        "pub(crate) static PROPERTY_IS_LIST_VALUED: [bool; {}] = {:?};\n\n",
+        list_valued_rows.len(),
+        list_valued_rows
     ));
     output.push_str(&format!(
         "pub(crate) static PROPERTY_MAXIMUM_VALUE_COUNTS: [u64; {}] = {:?};\n\n",
@@ -2465,8 +2489,8 @@ struct NodeClass {
     last_descendant: usize,
     /// Whether the class is a class of elements, whose objects libweb_rust defines (see src/dom/element_objects.rs).
     rust_owned: bool,
-    /// For a class of elements that adds nothing to the class it derives from, whose C++ class is the header-only shell
-    /// that generate_element_shells() writes: whether the class has an IDL interface of its own.
+    /// For a class of nodes that adds nothing to the class it derives from, whose C++ class is the header-only shell
+    /// that generate_node_shells() writes: whether the class has an IDL interface of its own.
     shell: Option<ShellInterface>,
     /// The steps that Rust has for the class, which its shell forwards to.
     forwarded_steps: Vec<ForwardedStep>,
@@ -2590,8 +2614,9 @@ const NAMED_PROPERTY_FORWARDERS: &str = "    virtual bool is_supported_property_
      return names;\n    \
      }\n";
 
-/// Whether the shell of a class of elements has an IDL interface of its own, which DOM/NodeClasses.json says by listing
-/// the class as "shell" or as "non-IDL shell" rather than with its subclasses.
+/// Whether the shell of a class of nodes has an IDL interface of its own, which DOM/NodeClasses.json says by listing
+/// the class as "shell" or as "non-IDL shell". The shell of an abstract class lists its subclasses after its kind, as in
+/// ["shell", { "SVG::SVGSetElement": "shell" }].
 #[derive(Clone, Copy, PartialEq)]
 enum ShellInterface {
     Idl,
@@ -2641,15 +2666,20 @@ fn collect_node_classes(
                 has_named_properties = entries[1..]
                     .iter()
                     .any(|entry| entry.as_str() == Some("named properties"));
+                let subclasses = entries[1..]
+                    .iter()
+                    .find_map(|entry| entry.as_object())
+                    .unwrap_or(&empty);
                 let steps = entries[1..]
                     .iter()
+                    .filter(|entry| !entry.is_object())
                     .filter(|entry| !matches!(entry.as_str(), Some("inlines" | "named properties")))
                     .map(|step| step.as_str().and_then(ForwardedStep::from_name))
                     .collect::<Option<Vec<_>>>()
                     .ok_or_else(|| {
                         format!("{qualified_name} in DOM/NodeClasses.json names a step that a shell cannot forward to")
                     })?;
-                (&empty, entries[0].as_str().and_then(shell_kind), steps)
+                (subclasses, entries[0].as_str().and_then(shell_kind), steps)
             }
             _ => {
                 return Err(format!(
@@ -2846,11 +2876,11 @@ fn generate_node_classes(manifest_dir: &Path, out_dir: &Path) -> Result<(), Box<
         writeln!(headers, "#include <LibWeb/{}/{}.h>", class.namespace, class.name)?;
     }
     std::fs::write(out_dir.join("DOM/NodeClassHeadersGenerated.h"), headers)?;
-    generate_element_shells(&classes, out_dir)
+    generate_node_shells(&classes, out_dir)
 }
 
-// Writes the C++ class of each class of elements that DOM/NodeClasses.json lists as a shell: a header-only class that
-// adds nothing to the class it derives from. The class keeps the C++ type identity of the elements, for is<>, as<> and
+// Writes the C++ class of each class of nodes that DOM/NodeClasses.json lists as a shell: a header-only class that
+// adds nothing to the class it derives from. The class keeps the C++ type identity of the nodes, for is<>, as<> and
 // the bindings, and the interface name its vtable answers with, and overrides the C++ virtual functions of the steps
 // that Rust has for the class, to forward to them (see ForwardedStep). CMakeLists.txt copies the headers to where
 // <LibWeb/Namespace/Class.h> finds them.
@@ -2859,27 +2889,26 @@ fn generate_node_classes(manifest_dir: &Path, out_dir: &Path) -> Result<(), Box<
 // elements of whole, with the vtable pointers DOM/ElementObjects.cpp takes from a probe of the class. One that derives
 // from another class of elements has the payload of that class, which C++ constructs over the prefix libweb_rust made,
 // see DOM::RustMadePrefix. DOM/ElementObjects.cpp checks that each is one or the other.
-fn generate_element_shells(classes: &[NodeClass], out_dir: &Path) -> Result<(), Box<dyn Error>> {
-    for class in classes {
+//
+// A shell that is no element is always made whole, with the vtable pointers DOM/NodeObjects.cpp takes from a probe. It
+// has none of the members that Rust keeps after its base class, which C++ has no use for.
+fn generate_node_shells(classes: &[NodeClass], out_dir: &Path) -> Result<(), Box<dyn Error>> {
+    for (index, class) in classes.iter().enumerate() {
         let Some(interface) = class.shell else {
             continue;
         };
-        let base = &classes[class.parent.expect("a shell is an element")];
-        if !class.rust_owned {
-            return Err(format!(
-                "the shell {} is no class of elements whose objects libweb_rust defines",
-                class.name
-            )
-            .into());
-        }
+        let is_abstract = class.last_descendant != index;
+        let base = &classes[class.parent.expect("a shell derives from a class of nodes")];
         let wrappable = match interface {
             ShellInterface::Idl => "WEB_WRAPPABLE",
             ShellInterface::NonIdl => "WEB_NON_IDL_WRAPPABLE",
         };
-        let base_has_no_payload = ELEMENT_LAYOUT_CLASSES
-            .iter()
-            .chain(&MEMBERLESS_BASE_CLASSES)
-            .any(|name| *name == base.name);
+        let is_element = class.rust_owned;
+        let base_has_no_payload = !is_element
+            || ELEMENT_LAYOUT_CLASSES
+                .iter()
+                .chain(&MEMBERLESS_BASE_CLASSES)
+                .any(|name| *name == base.name);
         let constructor_argument = if base_has_no_payload {
             "DOM::VtableProbe probe"
         } else {
@@ -2887,15 +2916,22 @@ fn generate_element_shells(classes: &[NodeClass], out_dir: &Path) -> Result<(), 
         };
         let constructor_argument_name = constructor_argument.rsplit(' ').next().unwrap();
         let (name, base_name) = (&class.name, &base.name);
+        let (final_specifier, friend, constructor_access) = if is_abstract {
+            ("", "", "protected")
+        } else if is_element {
+            (" final", "    friend struct DOM::RustElementObjectHooks;\n", "private")
+        } else {
+            (" final", "    friend struct DOM::RustNodeObjectHooks;\n", "private")
+        };
         let header = format!(
             "// Generated by Rust/build.rs from DOM/NodeClasses.json, which lists {name} as a shell.\n\n\
              #pragma once\n\n\
              {document_include}#include <LibWeb/{base_namespace}/{base_name}.h>\n\n\
              namespace Web::{namespace} {{\n\n\
-             class {name} final : public {base_name} {{\n    \
-             {wrappable}({name}, {base_name});\n    \
-             friend struct DOM::RustElementObjectHooks;\n\n\
-             private:\n    \
+             class {name}{final_specifier} : public {base_name} {{\n    \
+             {wrappable}({name}, {base_name});\n\
+             {friend}\n\
+             {constructor_access}:\n    \
              explicit {name}({constructor_argument})\n        \
              : {base_name}({constructor_argument_name})\n    \
              {{\n    \
@@ -2972,45 +3008,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
 
     let base_config = cbindgen::Config::from_file(manifest_dir.join("cbindgen.toml"))?;
 
-    let mut web_audio_config = base_config.clone();
-    web_audio_config.namespaces = Some(vec!["Web".into(), "WebAudio".into(), "RustFFI".into()]);
-    for name in ["NodeHandle", "ControlMessageQueue"] {
-        web_audio_config.export.rename.insert(name.into(), "void".into());
-        web_audio_config.export.exclude.push(name.into());
-    }
-    web_audio_config.export.include.push("AutomationRate".into());
-    // A transport handle is the structure of LibIPC/TransportHandleFFI.h.
-    web_audio_config
-        .export
-        .rename
-        .insert("FfiTransportHandle".into(), "LadybirdIPCTransportHandle".into());
-    web_audio_config.export.exclude.push("FfiTransportHandle".into());
-    web_audio_config
-        .after_includes
-        .get_or_insert_with(String::new)
-        .push_str("\nstruct LadybirdIPCTransportHandle;");
-    web_audio_config.export.item_types = vec![
-        cbindgen::ItemType::Enums,
-        cbindgen::ItemType::Structs,
-        cbindgen::ItemType::Typedefs,
-        cbindgen::ItemType::OpaqueItems,
-        cbindgen::ItemType::Functions,
-    ];
-    generate_ffi_header(
-        web_audio_config,
-        &[
-            manifest_dir.join("src/web_audio/rendering/render_node.rs"),
-            manifest_dir.join("src/web_audio/rendering/audio_frame_ring.rs"),
-            manifest_dir.join("src/web_audio/rendering/media_stream_destination_render_node.rs"),
-            manifest_dir.join("src/web_audio/rendering/pipe_callbacks.rs"),
-            manifest_dir.join("src/web_audio/audio_server_connection.rs"),
-            manifest_dir.join("src/web_audio/control_message.rs"),
-            manifest_dir.join("src/web_audio/control_thread.rs"),
-        ],
-        out_dir,
-        Path::new("WebAudio/RustFFI.h"),
-    );
-
     // CSS tokenizer header — namespace Web::CSS::Parser::FFI, CSS types only.
     let mut css_config = base_config.clone();
     css_config.namespaces = Some(vec![
@@ -3020,7 +3017,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "FFI".to_string(),
     ]);
     css_config.export.include = vec![
-        "CssHashType".to_string(),
         "CssNumberType".to_string(),
         "CssSyntaxToken".to_string(),
         "CssTokenType".to_string(),
@@ -3065,6 +3061,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "LibGC/CAPI.h".to_string(),
         "LibGC/Member.h".to_string(),
         "LibGC/Ptr.h".to_string(),
+        "LibURL/RustFFI.h".to_string(),
         "LibWeb/CSS/StyleEngineIdentifiers.h".to_string(),
         "LibWeb/DOM/ElementData.h".to_string(),
         "LibWeb/DOM/ClassNames.h".to_string(),
@@ -3072,6 +3069,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "LibWeb/DOM/NodeClassId.h".to_string(),
         "LibWeb/DOM/OpaqueCxx.h".to_string(),
         "LibWeb/DOM/QualifiedName.h".to_string(),
+        "LibWeb/HTMLTokenizerRustFFI.h".to_string(),
         "LibWeb/MediaClient/PlaybackManagerField.h".to_string(),
         "LibWebCommon/DOM/NodeType.h".to_string(),
     ];
@@ -3082,8 +3080,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "TreeVersions".to_string(),
         "CharacterDataCore".to_string(),
         "TextCore".to_string(),
-        "ProcessingInstructionCore".to_string(),
-        "DocumentTypeCore".to_string(),
         "DocumentFragmentCore".to_string(),
         "DocumentCore".to_string(),
         "DocumentLifecycleFlag".to_string(),
@@ -3105,10 +3101,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "HTMLElementPrefix".to_string(),
         "MathMLElementPrefix".to_string(),
         "TextObject".to_string(),
-        "CDATASectionObject".to_string(),
-        "CommentObject".to_string(),
-        "ProcessingInstructionObject".to_string(),
-        "DocumentTypeObject".to_string(),
         "AttrObject".to_string(),
         "DocumentFragmentObject".to_string(),
         "ShadowRootObject".to_string(),
@@ -3151,6 +3143,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         ("NodeCell", "Web::DOM::Node"),
         ("NodeRef", "GC::Ref<Web::DOM::Node>"),
         ("NullableNodeRef", "GC::Ptr<Web::DOM::Node>"),
+        ("RustUrl", "URL::FFI::RustUrl"),
         // NB: A function that crosses to C++ takes and returns a cell as a raw pointer, never as a GC::Ref or GC::Ptr,
         //     which MSVC returns through a hidden pointer where Rust expects a pointer back.
         ("RawNodeRef", "Web::DOM::Node*"),
@@ -3222,7 +3215,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         ("RangeCell", "Web::DOM::AbstractRange"),
         ("RangeRef", "GC::Ref<Web::DOM::Range>"),
         ("RangeMember", "GC::Member<Web::DOM::Range>"),
-        ("AbstractRangeRef", "GC::Ref<Web::DOM::AbstractRange>"),
         // NB: HTMLCollection and NodeList share this base, whose start is theirs.
         ("CollectionCell", "Web::Bindings::RustInterfaceCell"),
         // NB: The visitor LibGC hands visit_edges(), which C++ passes as the GCVisitor of LibGC/CAPI.h.
@@ -3319,6 +3311,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/css/style/sheet_owners.rs"),
             manifest_dir.join("src/dom/top_layer.rs"),
             manifest_dir.join("src/dom/id_map.rs"),
+            manifest_dir.join("src/dom/selector_query.rs"),
             manifest_dir.join("src/dom/language.rs"),
             manifest_dir.join("src/dom/element_tree_positions.rs"),
             manifest_dir.join("src/dom/adopt.rs"),
@@ -3326,7 +3319,9 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/dom/trace.rs"),
             manifest_dir.join("src/dom/tree_version.rs"),
             manifest_dir.join("src/dom/user_select.rs"),
-            manifest_dir.join("src/dom/highlight_states.rs"),
+            manifest_dir.join("src/dom/document_highlights.rs"),
+            manifest_dir.join("src/dom/highlight_styles.rs"),
+            manifest_dir.join("src/dom/visual_viewport.rs"),
             manifest_dir.join("src/dom/box_description.rs"),
             manifest_dir.join("src/dom/weak_cells.rs"),
             manifest_dir.join("src/dom/xpath.rs"),
@@ -3430,59 +3425,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         Path::new("DOM/RustFFI.h"),
     );
 
-    // Selector matching header - namespace Web::CSS::SelectorFFI. Generate both sides of this
-    // ABI from the Rust declarations so changes to layouts or signatures cannot drift silently.
-    let mut selector_config = base_config.clone();
-    selector_config.namespaces = Some(vec!["Web".to_string(), "CSS".to_string(), "SelectorFFI".to_string()]);
-    for (rust_name, cxx_name) in [
-        ("FfiStringView", "StringView"),
-        ("FfiParsedPseudoElement", "ParsedPseudoElement"),
-        ("FfiElement", "Element"),
-        ("FfiElementQualifiedName", "ElementQualifiedName"),
-        ("FfiInternedStringList", "InternedStringList"),
-        ("FfiDomStringView", "DomStringView"),
-        ("FfiDomAttribute", "DomAttribute"),
-        ("FfiResolvedNamespaceType", "ResolvedNamespaceType"),
-        ("FfiResolvedNamespace", "ResolvedNamespace"),
-        ("FfiElementAndShadowHost", "ElementAndShadowHost"),
-    ] {
-        selector_config
-            .export
-            .rename
-            .insert(rust_name.to_string(), cxx_name.to_string());
-    }
-    // A selector parses against a namespace context as the value parser header declares it.
-    selector_config.export.rename.insert(
-        "NativeNamespaceContext".to_string(),
-        "Web::CSS::Parser::ValueParserFFI::NativeNamespaceContext".to_string(),
-    );
-    // The DOM's queries take and return nodes as the cells C++ allocates them, and hold them opaque.
-    for (rust_name, cxx_name) in [("NodeCell", "Web::DOM::Node"), ("FfiQueryNode", "const void*")] {
-        selector_config.export.exclude.push(rust_name.to_string());
-        selector_config
-            .export
-            .rename
-            .insert(rust_name.to_string(), cxx_name.to_string());
-    }
-    selector_config
-        .after_includes
-        .get_or_insert_with(String::new)
-        .push_str("\nnamespace Web::CSS::Parser::ValueParserFFI { struct NativeNamespaceContext; }\nnamespace Web::DOM { class Node; }");
-
-    generate_ffi_header(
-        selector_config,
-        &[
-            manifest_dir.join("src/css/selector.rs"),
-            manifest_dir.join("src/css/selector_parser.rs"),
-            manifest_dir.join("src/css/selector_operations.rs"),
-            manifest_dir.join("src/css/selector_serialization.rs"),
-            manifest_dir.join("src/css/dom_selector_matching.rs"),
-            manifest_dir.join("src/css/ffi_support.rs"),
-        ],
-        out_dir,
-        Path::new("SelectorRustFFI.h"),
-    );
-
     // Style value header - namespace Web::CSS::StyleValueFFI. The StyleValueData layout is
     // exposed so converted C++ StyleValue subclasses can read variant payloads inline without
     // an FFI call.
@@ -3583,6 +3525,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "FfiQueryHandle".to_string(),
         "FfiMediaEnvironment".to_string(),
         "MediaFeatureEnvironment".to_string(),
+        "FfiViewportSize".to_string(),
         "FfiSteadyViewport".to_string(),
         "ParseContext".to_string(),
     ];
@@ -3597,15 +3540,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         .export
         .exclude
         .push("RandomFunctionIndex".to_string());
-    // A parse context names the lengths it resolves against as the computed values header declares them.
-    value_parser_config.export.rename.insert(
-        "FfiLengthResolutionContext".to_string(),
-        "Web::CSS::ComputedValuesFFI::FfiLengthResolutionContext".to_string(),
-    );
-    value_parser_config
-        .after_includes
-        .get_or_insert_with(String::new)
-        .push_str("\nnamespace Web::CSS::ComputedValuesFFI { struct FfiLengthResolutionContext; }");
     // A counter style's system is read as the style value header declares it.
     value_parser_config.export.rename.insert(
         "StyleValueData".to_string(),
@@ -3813,7 +3747,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/css/style/identities.rs"),
             manifest_dir.join("src/css/style/engine_calls.rs"),
             manifest_dir.join("src/css/style/font_computer.rs"),
-            manifest_dir.join("src/css/style/font_face_snapshot.rs"),
             manifest_dir.join("src/css/style/dom_inputs.rs"),
             manifest_dir.join("src/css/style/style_nodes.rs"),
             manifest_dir.join("src/css/style/arrivals.rs"),
@@ -3826,12 +3759,13 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/css/style/reaction_application.rs"),
             manifest_dir.join("src/css/style/pipeline/install.rs"),
             manifest_dir.join("src/css/style/pipeline/main_effects.rs"),
-            manifest_dir.join("src/css/style/pipeline/matched_rules.rs"),
+            manifest_dir.join("src/css/style/applied_rules.rs"),
             manifest_dir.join("src/css/style/rule_cache.rs"),
             manifest_dir.join("src/css/style/rule_writes.rs"),
             manifest_dir.join("src/css/style/non_author_sheets.rs"),
             manifest_dir.join("src/css/style/scope_sheets.rs"),
             manifest_dir.join("src/css/style/sheet_input.rs"),
+            manifest_dir.join("src/css/style/computed_style_read.rs"),
             manifest_dir.join("src/css/style/style_job.rs"),
             manifest_dir.join("src/css/ffi_support.rs"),
             manifest_dir.join("src/css/style/hover_lane.rs"),
@@ -3901,11 +3835,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "FfiFontGroupBuildInputs".to_string(),
         "TextResetValues".to_string(),
         "AnchorValues".to_string(),
-        "FfiEffectiveLonghandValue".to_string(),
         "FfiUtf16View".to_string(),
-        "EFFECTIVE_LONGHAND_SOURCE_TABLE".to_string(),
-        "EFFECTIVE_LONGHAND_SOURCE_OVERLAY".to_string(),
-        "EFFECTIVE_LONGHAND_SOURCE_SPECIFIED".to_string(),
     ];
     expose_css_pixel_types_as_web_types(&mut computed_values_config);
     // An effect the host samples carries its easing as the compositing crate describes one.
@@ -4044,10 +3974,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "NodeFlag".to_string(),
         "NodeKind".to_string(),
     ];
-    tree_builder_config.export.exclude = vec![
-        "ladybird_layout_node_shell_destroy".to_string(),
-        "rust_calc_resolve".to_string(),
-    ];
+    tree_builder_config.export.exclude = vec!["ladybird_layout_node_shell_destroy".to_string()];
     // The groups of a style record are opaque to C++, which holds them by pointer.
     declare_style_record_groups_of_computed_values_header(&mut tree_builder_config);
     expose_css_pixel_types_as_web_types(&mut tree_builder_config);
@@ -4280,7 +4207,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
     let mut layout_config = base_config;
     layout_config.namespaces = Some(vec!["Web".to_string(), "Layout".to_string(), "RustFFI".to_string()]);
     layout_config.export.exclude = vec![
-        "rust_calc_resolve".to_string(),
         "rust_calc_root_from_calculated".to_string(),
         "rust_calc_external_resolutions".to_string(),
         "rust_calc_external_resolutions_release".to_string(),

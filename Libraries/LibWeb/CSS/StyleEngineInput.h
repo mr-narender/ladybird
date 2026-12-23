@@ -38,7 +38,6 @@ class StyleEngine;
 
 // Settle a style-change boundary deferred by a geometry read before mutating a rule's declaration
 // block. Constructed sheets can have copies in multiple document engines.
-WEB_API void flush_deferred_style_change_events_for_rule(CSSRule&);
 
 // Translates DOM and CSSOM mutations into StyleEngine's typed semantic inputs.
 //
@@ -70,7 +69,7 @@ WEB_API void record_element_assigned_slot_changed(DOM::Element&, DOM::Element* o
 Layout::RustFFI::DocumentHost const* style_engine_host_for_identified(DOM::Element&);
 // Called where what an element gives the natural size of its replaced content moves.
 WEB_API void record_element_replaced_content_input(DOM::Element&);
-WEB_API bool record_element_presentational_hint_properties(DOM::Element&, ReadonlySpan<PresentationalHint>);
+WEB_API void record_element_presentational_hint_properties(DOM::Element&, ReadonlySpan<PresentationalHint>);
 // Publish the element's hints again, after something they are mapped from beside its own attributes moved.
 WEB_API void republish_presentational_hints(DOM::Element&);
 // Called where an effect takes keyframes or a target: ahead of the read that samples it, as an attr() in the keyframes

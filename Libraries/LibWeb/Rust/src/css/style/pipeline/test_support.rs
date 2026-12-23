@@ -15,9 +15,11 @@ use super::super::bridge::{
 };
 use super::super::font_resolution::{FontResolverHost, HeldResolvedFont};
 use super::super::*;
+use super::compute::DocumentFonts;
 use super::records::Record;
 use super::write_once::WriteOnce;
 use super::{self_check, traversal};
+use crate::css::style_compute::FfiFontMetrics;
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -48,21 +50,18 @@ pub(super) fn hosted_engine() -> StyleEngine {
     engine.retained.document_style_computation_inputs = FfiDocumentStyleComputationInputs {
         viewport_width: 800.0,
         viewport_height: 600.0,
-        root_font_size: 16.0,
-        root_font_x_height: 8.0,
-        root_font_cap_height: 11.0,
-        root_font_zero_advance: 8.0,
-        root_line_height: 18.0,
-        root_effective_zoom: 1.0,
-        initial_font_size: 16.0,
-        initial_font_x_height: 8.0,
-        initial_font_cap_height: 11.0,
-        initial_font_zero_advance: 8.0,
         initial_font_size_raw: 16 << 6,
         default_font_size_raw: 16 << 6,
         device_pixels_per_css_pixel: 1.0,
         ..Default::default()
     };
+    engine.retained.document_fonts = DocumentFonts::without_document_element(FfiFontMetrics {
+        font_size: 16.0,
+        x_height: 8.0,
+        cap_height: 11.0,
+        zero_advance: 8.0,
+        line_height: 18.0,
+    });
     engine
 }
 
@@ -275,7 +274,7 @@ pub(super) struct ParsedRule {
 pub(super) fn parse_rules(source: &str) -> Vec<ParsedRule> {
     use crate::css::css_tokenizer::TokenizerInput;
     use crate::css::parser::syntax_parser::parse_shared_stylesheet;
-    use crate::css::rule::{NativeRuleList, NativeRuleType, rust_rule_list_count, rust_rule_type};
+    use crate::css::rule::{NativeRuleList, NativeRuleType, rust_rule_list_count};
     let units: Vec<_> = source.encode_utf16().collect();
     // NB: A random function parses only where its declaration is numbered, as the host numbers
     //     those of a sheet.
@@ -291,7 +290,7 @@ pub(super) fn parse_rules(source: &str) -> Vec<ParsedRule> {
         .map(|index| {
             let rule = rules.rule_at(index);
             assert!(
-                matches!(rust_rule_type(&rule), NativeRuleType::Style),
+                matches!(rule.cssom_type(), NativeRuleType::Style),
                 "only style rules are published: {source:?}"
             );
             ParsedRule {

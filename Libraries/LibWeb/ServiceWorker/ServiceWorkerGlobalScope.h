@@ -27,7 +27,6 @@ public:
     virtual ~ServiceWorkerGlobalScope() override;
 
     GC::Ref<WebIDL::Promise> skip_waiting();
-    void skip_waiting_finished(ServiceWorkerRequestId);
 
     GC::Ref<ServiceWorkerRegistration> registration();
     GC::Ref<ServiceWorker> service_worker();
@@ -52,7 +51,6 @@ protected:
     explicit ServiceWorkerGlobalScope(GC::Ref<Web::Page>);
 
 private:
-    virtual void initialize_web_interfaces_impl() override;
     virtual void visit_edges(Cell::Visitor&) override;
 
     // https://w3c.github.io/ServiceWorker/#serviceworkerglobalscope-service-worker
@@ -84,9 +82,6 @@ private:
 
     // https://w3c.github.io/ServiceWorker/#service-worker-registration-stale
     bool m_registration_is_stale { false };
-
-    HashMap<ServiceWorkerRequestId, GC::Ref<WebIDL::Promise>> m_skip_waiting_promises;
-    ServiceWorkerRequestId m_next_skip_waiting_request_id { 0 };
 };
 
 }

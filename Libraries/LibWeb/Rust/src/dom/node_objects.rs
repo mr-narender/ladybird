@@ -8,7 +8,7 @@
 //! DocumentType, Attr and DocumentFragment. Rust lays
 //! out each object as a struct of its own, allocates it from LibGC's heap with a type info of its own, traces it,
 //! finalizes it and destroys it. C++ keeps the class as a shell over the object, through which C++ code and the
-//! bindings reach the node as before. The shell has no member of its own beyond the core Rust lays out at its end, and
+//! bindings reach the node as before. The shell has no member of its own beyond the core C++ reads at its end, and
 //! no allocator, so C++ can neither allocate one nor construct one but as the probe below, and its destructor is
 //! private and never runs.
 //!
@@ -18,7 +18,7 @@
 //! dispatches through the type info Rust gives each class, whose functions trace, finalize, measure and destroy the
 //! fields Rust defines, and have C++ do the same for the members in the slots through the hooks.
 //!
-//! The objects are allocated with the cell size and alignment C++ gave the classes, in blocks of their own for each
+//! The objects are allocated with the size and alignment of their structs, in blocks of their own for each
 //! class, and traced on the main thread only, as C++ cells are, since what C++ visits of them is not all their own.
 
 use core::cell::UnsafeCell;
@@ -247,7 +247,7 @@ unsafe fn payload_allocator_of<T: PayloadObject>(index: usize) -> Allocator {
 /// # Safety
 ///
 /// The type must be #[repr(C)], and start with the prefix of the class, which the C++ class asserts it starts with.
-unsafe trait PayloadObject: RustCell {
+pub(super) unsafe trait PayloadObject: RustCell {
     #[inline(always)]
     fn node(&self) -> &NodeCell {
         // SAFETY: The object starts with its NodePrefix, so it is a node.
@@ -365,8 +365,8 @@ impl Drop for DocumentObject {
 ///
 /// # Safety
 ///
-/// The type must be #[repr(C)], start with a NodePrefix, and have the size and alignment of the C++ class it defines,
-/// which asserts them.
+/// The type must be #[repr(C)], start with a NodePrefix, and be no smaller and no less aligned than the C++ class it
+/// defines, which C++ asserts.
 unsafe trait NodeObject: RustCell {
     /// The type info of the class, which the allocator of the class allocates with.
     const TYPE_INFO: &'static CellTypeInfo;
@@ -539,7 +539,7 @@ node_object!(CDATASectionObject, "CDATASection", text);
 
 static CDATA_SECTION_TYPE_INFO: CellTypeInfo = type_info_of::<CDATASectionObject>();
 
-// SAFETY: The object starts with its NodePrefix, and CDATASection.cpp asserts its size and alignment.
+// SAFETY: The object starts with its NodePrefix, and NodeObjects.cpp asserts the size of its class.
 unsafe impl NodeObject for CDATASectionObject {
     const TYPE_INFO: &'static CellTypeInfo = &CDATA_SECTION_TYPE_INFO;
 }
@@ -565,7 +565,7 @@ node_object!(CommentObject, "Comment", character_data);
 
 static COMMENT_TYPE_INFO: CellTypeInfo = type_info_of::<CommentObject>();
 
-// SAFETY: The object starts with its NodePrefix, and Comment.cpp asserts its size and alignment.
+// SAFETY: The object starts with its NodePrefix, and NodeObjects.cpp asserts the size of its class.
 unsafe impl NodeObject for CommentObject {
     const TYPE_INFO: &'static CellTypeInfo = &COMMENT_TYPE_INFO;
 }
@@ -597,7 +597,7 @@ node_object!(
 
 static PROCESSING_INSTRUCTION_TYPE_INFO: CellTypeInfo = type_info_of::<ProcessingInstructionObject>();
 
-// SAFETY: The object starts with its NodePrefix, and ProcessingInstruction.cpp asserts its size and alignment.
+// SAFETY: The object starts with its NodePrefix, and NodeObjects.cpp asserts the size of its class.
 unsafe impl NodeObject for ProcessingInstructionObject {
     const TYPE_INFO: &'static CellTypeInfo = &PROCESSING_INSTRUCTION_TYPE_INFO;
 }
@@ -625,7 +625,7 @@ node_object!(DocumentTypeObject, "DocumentType", node, core);
 
 static DOCUMENT_TYPE_TYPE_INFO: CellTypeInfo = type_info_of::<DocumentTypeObject>();
 
-// SAFETY: The object starts with its NodePrefix, and DocumentType.cpp asserts its size and alignment.
+// SAFETY: The object starts with its NodePrefix, and NodeObjects.cpp asserts the size of its class.
 unsafe impl NodeObject for DocumentTypeObject {
     const TYPE_INFO: &'static CellTypeInfo = &DOCUMENT_TYPE_TYPE_INFO;
 }
@@ -1025,96 +1025,6 @@ pub unsafe extern "C" fn rust_dom_create_text(document: &NodeCell, data: usize) 
         )
     };
     let node = create_text(&mut main_thread, document, data);
-    NonNull::from(node.cell())
-}
-
-/// A new CDATASection node with the node document `document` and the data `data`, whose reference passes to it, for
-/// DOM::CDATASection::create().
-///
-/// # Safety
-///
-/// As for rust_dom_create_text().
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_create_cdata_section(document: &NodeCell, data: usize) -> NonNull<NodeCell> {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let (document, data) = unsafe {
-        (
-            NodeRef::from_cell(document, &main_thread),
-            ak::Utf16String::from_raw_owned(data),
-        )
-    };
-    let node = create_cdata_section(&mut main_thread, document, data);
-    NonNull::from(node.cell())
-}
-
-/// A new Comment node with the node document `document` and the data `data`, whose reference passes to it, for
-/// DOM::Comment::create().
-///
-/// # Safety
-///
-/// `document` must be a live document, `data` the raw word of an AK::Utf16String whose reference the caller hands
-/// over, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_create_comment(document: &NodeCell, data: usize) -> NonNull<NodeCell> {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let (document, data) = unsafe {
-        (
-            NodeRef::from_cell(document, &main_thread),
-            ak::Utf16String::from_raw_owned(data),
-        )
-    };
-    let node = create_comment(&mut main_thread, document, data);
-    NonNull::from(node.cell())
-}
-
-/// A new ProcessingInstruction node with the node document `document`, the data `data` and the target `target`, whose
-/// references pass to it, for DOM::ProcessingInstruction::create().
-///
-/// # Safety
-///
-/// `document` must be a live document, `data` the raw word of an AK::Utf16String and `target` that of an
-/// AK::Utf16FlyString whose references the caller hands over, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_create_processing_instruction(
-    document: &NodeCell,
-    data: usize,
-    target: usize,
-) -> NonNull<NodeCell> {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let (document, data, target) = unsafe {
-        (
-            NodeRef::from_cell(document, &main_thread),
-            ak::Utf16String::from_raw_owned(data),
-            ak::Utf16FlyString::from_raw_owned(target),
-        )
-    };
-    let node = create_processing_instruction(&mut main_thread, document, data, target);
-    NonNull::from(node.cell())
-}
-
-/// A new DocumentType node with the node document `document`, whose name, public ID and system ID are empty, for
-/// DOM::DocumentType::create().
-///
-/// # Safety
-///
-/// `document` must be a live document, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_create_document_type(document: &NodeCell) -> NonNull<NodeCell> {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
-    let node = create_document_type(
-        &mut main_thread,
-        document,
-        ak::Utf16FlyString::default(),
-        ak::Utf16String::default(),
-        ak::Utf16String::default(),
-    );
     NonNull::from(node.cell())
 }
 

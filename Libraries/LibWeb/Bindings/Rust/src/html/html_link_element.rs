@@ -24,14 +24,15 @@ use libhttp_rust::link_header::{Link, parse_link_field_value};
 use libjs_rust::api::{Trace, Vm};
 use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{RustUrl, Url};
-use libweb_rust::NativeMediaList;
 use libweb_rust::dom::bindings::TokenListAttribute;
+use libweb_rust::domurl;
 use libweb_rust::html::image::referrer_policy_attribute_state;
 use libweb_rust::html::link::{
     LINK_TYPE_ICON, LINK_TYPE_STYLESHEET, current_fetch_generation, link_types_of, module_preload_destination,
     remove_associated_css_style_sheet, type_matches_destination,
 };
 use libweb_rust::html::source_set::{SourceSet, create_a_source_set_for_document, source_set_of_link_element};
+use libweb_rust::{NativeMediaList, media_queries_match_document};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, WeakCppCell, cpp_class};
@@ -41,12 +42,10 @@ use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::Ref;
 use crate::bindings::world::{BrandedCallContext, on_main_thread};
-use crate::css::media_query_list::matches_the_environment;
 use crate::dom::document::CppDocument;
 use crate::dom::dom_token_list::{DOMTokenList, reflected_token_list};
 use crate::dom::element::CppElement;
 use crate::dom::event::Event;
-use crate::domurl::url::parse_url;
 use crate::fetch::fetching::{
     BodyIntent, FetchAlgorithms, ProcessResponseConsumeBody, ProcessResponseConsumeBodySteps, UseParallelQueue, fetch,
 };
@@ -337,7 +336,7 @@ fn create_a_link_request(options: &LinkProcessingOptions) -> Option<Infrastructu
     // 2. Let url be the result of encoding-parsing a URL given options's href, relative to options's base URL.
     // FIXME: Spec issue: We should be parsing this URL relative to a document or environment settings object.
     //        https://github.com/whatwg/html/issues/9715
-    let url = parse_url((&options.href).into(), Some(&options.base_url));
+    let url = domurl::parse(options.href.as_units(), Some(options.base_url.as_url_ref()), None);
 
     // 3. If url is failure, then return null.
     let url = url?;
@@ -754,7 +753,7 @@ fn preconnect(options: &LinkProcessingOptions) {
     // 2. Let url be the result of encoding-parsing a URL given options's href, relative to options's base URL.
     // FIXME: Spec issue: We should be parsing this URL relative to a document or environment settings object.
     //        https://github.com/whatwg/html/issues/9715
-    let url = parse_url((&options.href).into(), Some(&options.base_url));
+    let url = domurl::parse(options.href.as_units(), Some(options.base_url.as_url_ref()), None);
 
     // 3. If url is failure, then return.
     let Some(url) = url else {
@@ -957,7 +956,7 @@ fn modulepreload(vm: &Vm, options: &LinkProcessingOptions) {
         return;
     }
 
-    let Some(url) = parse_url((&options.href).into(), Some(&options.base_url)) else {
+    let Some(url) = domurl::parse(options.href.as_units(), Some(options.base_url.as_url_ref()), None) else {
         return;
     };
 
@@ -1104,7 +1103,7 @@ pub(crate) fn process_link_headers(
         // 5. If attribs["media"] exists and attribs["media"] does not match the environment, then continue.
         if let Some(media) = attribs("media") {
             let media = NativeMediaList::parse(Utf16String::from_utf8(media).as_units());
-            if !matches_the_environment(&media, document.as_ptr()) {
+            if !media_queries_match_document(on_main_thread(vm), document.cell(), &media.queries(), false) {
                 continue;
             }
         }

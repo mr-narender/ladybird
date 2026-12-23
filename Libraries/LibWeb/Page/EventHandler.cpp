@@ -16,12 +16,12 @@
 #include <LibGC/RootHashTable.h>
 #include <LibGC/RootVector.h>
 #include <LibGfx/Bitmap.h>
+#include <LibURL/Parser.h>
 #include <LibUnicode/CharacterTypes.h>
 #include <LibUnicode/Segmenter.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
-#include <LibWeb/CSS/VisualViewport.h>
 #include <LibWeb/Clipboard/ClipboardEvent.h>
 #include <LibWeb/Compositor/NavigablePresenter.h>
 #include <LibWeb/DOM/DOMEventListener.h>
@@ -32,6 +32,7 @@
 #include <LibWeb/DOM/StaticRange.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/Editing/EditingHistory.h>
+#include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/Gamepad/NavigatorGamepad.h>
 #include <LibWeb/HTML/DragDataStore.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
@@ -350,7 +351,8 @@ EventResult EventHandler::handle_mousedown(CSSPixelPoint visual_viewport_positio
     if (!document->is_fully_active())
         return EventResult::Dropped;
 
-    auto viewport_position = document->visual_viewport()->map_to_layout_viewport(visual_viewport_position);
+    auto viewport_position = visual_viewport_position;
+    DOM::RustFFI::rust_dom_map_to_layout_viewport(document.ptr(), &viewport_position);
 
     Layout::ForcedReadScope read { *document };
     document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseDown);
@@ -492,6 +494,8 @@ EventResult EventHandler::handle_mousedown(CSSPixelPoint visual_viewport_positio
     // NB: A press of a locked pointer opens no context menu, as there is no cursor to open it at. Nor does it move the
     //     focus or the caret for one, to what is under where the pointer was locked.
     auto is_context_menu_trigger = press_opens_context_menu(button, modifiers) && !press_is_locked;
+    if (button == UIEvents::MouseButton::Primary)
+        m_primary_mousedown_opened_context_menu = is_context_menu_trigger;
 
     if (is_context_menu_trigger && dispatch_result == PointerEventDispatchResult::RunDefaultActions && !pressed_on_chrome) {
         if (m_navigable->active_document() != document)
@@ -573,7 +577,8 @@ EventResult EventHandler::handle_mousemove(CSSPixelPoint visual_viewport_positio
     if (!document->is_fully_active())
         return EventResult::Dropped;
 
-    auto viewport_position = document->visual_viewport()->map_to_layout_viewport(visual_viewport_position);
+    auto viewport_position = visual_viewport_position;
+    DOM::RustFFI::rust_dom_map_to_layout_viewport(document.ptr(), &viewport_position);
     Layout::ForcedReadScope read { *document };
     document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseMove);
 
@@ -828,7 +833,8 @@ EventResult EventHandler::handle_mouseup(CSSPixelPoint visual_viewport_position,
     if (!document->is_fully_active())
         return EventResult::Dropped;
 
-    auto viewport_position = document->visual_viewport()->map_to_layout_viewport(visual_viewport_position);
+    auto viewport_position = visual_viewport_position;
+    DOM::RustFFI::rust_dom_map_to_layout_viewport(document.ptr(), &viewport_position);
     Layout::ForcedReadScope read { *document };
     document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseUp);
 
@@ -920,6 +926,11 @@ EventResult EventHandler::handle_mouseup(CSSPixelPoint visual_viewport_position,
         }
     }
 #endif
+
+    // INTEROP: Ctrl+click on macOS opens the context menu instead of clicking, even if the page shows its own menu. Blink
+    //          fires no click event for it either.
+    if (button == UIEvents::MouseButton::Primary && m_primary_mousedown_opened_context_menu)
+        return dispatched_pointer_up.result == PointerEventDispatchResult::CancelledByPage ? EventResult::Cancelled : EventResult::Handled;
 
     // NB: If the middle button was used to scroll, suppress click and activation behavior.
     GC::Ptr<DOM::Node> click_target = DOM::RustFFI::rust_html_target_for_click_event(m_mousedown_target.ptr().ptr(), node.ptr(), dispatched_pointer_up.pointer_capture_target.ptr());
@@ -1302,7 +1313,8 @@ EventResult EventHandler::dispatch_wheel_event(Layout::BegunRead const& read, La
     if (auto pointer_lock_target = this->pointer_lock_target())
         node = pointer_lock_target;
 
-    auto viewport_position = document->visual_viewport()->map_to_layout_viewport(visual_viewport_position);
+    auto viewport_position = visual_viewport_position;
+    DOM::RustFFI::rust_dom_map_to_layout_viewport(document.ptr(), &viewport_position);
     auto page_offset = compute_mouse_event_page_offset(viewport_position);
     auto const* offset_layout_node = Painting::has_committed_box(*layout_node) ? layout_node : &hit_layout_node;
     auto offset = Painting::mouse_event_offset(*offset_layout_node, viewport_position);
@@ -1674,7 +1686,8 @@ void EventHandler::update_hover_after_scroll(HoverUpdateCause cause, CSSPixelPoi
     if (!document || !document->is_fully_active())
         return;
 
-    auto viewport_position = document->visual_viewport()->map_to_layout_viewport(visual_viewport_position);
+    auto viewport_position = visual_viewport_position;
+    DOM::RustFFI::rust_dom_map_to_layout_viewport(document.ptr(), &viewport_position);
     Layout::ForcedReadScope read { *document };
     document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseMove);
 
@@ -1976,7 +1989,8 @@ EventResult EventHandler::handle_drag_and_drop_event(DragEvent::Type type, CSSPi
         return EventResult::Dropped;
 
     auto& document = *m_navigable->active_document();
-    auto viewport_position = document.visual_viewport()->map_to_layout_viewport(visual_viewport_position);
+    auto viewport_position = visual_viewport_position;
+    DOM::RustFFI::rust_dom_map_to_layout_viewport(&document, &viewport_position);
 
     Layout::ForcedReadScope read { document };
     document.update_layout(DOM::UpdateLayoutReason::EventHandlerHandleDragAndDrop);
@@ -2059,7 +2073,8 @@ EventResult EventHandler::handle_drag_and_drop_event(DragEvent::Type type, CSSPi
         // NB: A drag that starts while another one goes on would replace it.
         if (operation)
             return EventResult::Dropped;
-        auto drag_origin = m_mousedown_visual_viewport_position.has_value() ? document.visual_viewport()->map_to_layout_viewport(*m_mousedown_visual_viewport_position) : viewport_position;
+        auto drag_origin = m_mousedown_visual_viewport_position.value_or(visual_viewport_position);
+        DOM::RustFFI::rust_dom_map_to_layout_viewport(&document, &drag_origin);
         // NB: The contents of the files pass to the drag data store, and the names are lent for the call.
         Vector<DraggedFile> dragged_files;
         for (auto& file : files) {
@@ -2098,7 +2113,8 @@ EventResult EventHandler::cancel_drag_and_drop_event(CSSPixelPoint visual_viewpo
     if (!document->is_fully_active())
         return EventResult::Dropped;
 
-    auto viewport_position = document->visual_viewport()->map_to_layout_viewport(visual_viewport_position);
+    auto viewport_position = visual_viewport_position;
+    DOM::RustFFI::rust_dom_map_to_layout_viewport(document.ptr(), &viewport_position);
     auto page_offset = compute_mouse_event_page_offset(viewport_position);
     auto was_dragging = should_ignore_device_input_event();
     auto result = EventResult::Cancelled;
@@ -2285,7 +2301,7 @@ EventResult EventHandler::perform_paste_action(Clipboard::PasteMode paste_mode)
 
     // NB: The system clipboard lives in the UI process. So, retrieve its contents first — and run the rest of the paste
     //     action once the contents arrive.
-    document->page().request_clipboard_entries_for_paste(GC::create_function(document->heap(), GC::captures(GC::Ref { *document }, paste_mode), [](auto& document, auto paste_mode, Optional<Vector<Clipboard::SystemClipboardItem>> maybe_system_clipboard_data) {
+    document->page().client().page_did_request_clipboard_entries_for_paste(GC::create_function(document->heap(), GC::captures(GC::Ref { *document }, paste_mode), [](auto& document, auto paste_mode, Optional<Vector<Clipboard::SystemClipboardItem>> maybe_system_clipboard_data) {
         auto system_clipboard_data = maybe_system_clipboard_data.value_or({});
         for (auto& item : system_clipboard_data)
             Clipboard::apply_paste_mode(item, paste_mode);
@@ -2799,7 +2815,8 @@ GC::Ptr<DOM::Range> EventHandler::dictionary_lookup_range_at(CSSPixelPoint visua
 
     DOM::RustFFI::MouseSelectionInput input {};
     input.point = visual_viewport_position;
-    input.viewport_point = document->visual_viewport()->map_to_layout_viewport(visual_viewport_position);
+    input.viewport_point = visual_viewport_position;
+    DOM::RustFFI::rust_dom_map_to_layout_viewport(document.ptr(), &input.viewport_point);
     return run_mouse_selection_step(*document, DOM::RustFFI::MouseSelectionStep::DictionaryLookup, input).lookup_range;
 }
 
@@ -2904,6 +2921,36 @@ void EventHandler::maybe_show_context_menu(GC::Ref<DOM::Node> node, MouseEventCo
     show_context_menu(node, viewport_position, modifiers, coordinates);
 }
 
+// A URL for the blob of a revoked URL that an element loaded, until the browser process holds the blob.
+class BlobURLForContextMenu {
+    AK_MAKE_NONCOPYABLE(BlobURLForContextMenu);
+    AK_MAKE_NONMOVABLE(BlobURLForContextMenu);
+
+public:
+    BlobURLForContextMenu(DOM::Document& document, URL::URL const& loaded_url)
+        : m_document(document)
+        , m_url(FileAPI::add_url_for_blob_of_revoked_url(document, loaded_url))
+    {
+    }
+
+    ~BlobURLForContextMenu()
+    {
+        if (m_url.has_value())
+            m_document->page().client().page_did_remove_blob_url_entries(m_document->relevant_settings_object(), { *m_url });
+    }
+
+    Optional<URL::URL> url() const
+    {
+        if (!m_url.has_value())
+            return {};
+        return URL::Parser::basic_parse(m_url->utf16_view());
+    }
+
+private:
+    GC::Ref<DOM::Document> m_document;
+    Optional<Utf16String> m_url;
+};
+
 void EventHandler::show_context_menu(GC::Ref<DOM::Node> target, CSSPixelPoint viewport_position, unsigned modifiers, Optional<MouseEventCoordinates const&> mouse_coordinates)
 {
     auto document = m_navigable->active_document();
@@ -2975,8 +3022,13 @@ void EventHandler::show_context_menu(GC::Ref<DOM::Node> target, CSSPixelPoint vi
 
     auto const* link = target->enclosing_link_element();
     Optional<URL::URL> link_url;
-    if (link)
+    Optional<ByteString> link_download_filename;
+    if (link) {
         link_url = document->encoding_parse_url(link->hyperlink_href());
+        link_download_filename = link->attribute(HTML::AttributeNames::download).map([](auto const& filename) {
+            return filename.utf16_view().to_utf8_but_should_be_ported_to_utf16().to_byte_string();
+        });
+    }
 
     // NB: An image without a source has nothing for the image menu to act on.
     auto* image_element = as_if<HTML::HTMLImageElement>(*context_menu_node);
@@ -2999,13 +3051,18 @@ void EventHandler::show_context_menu(GC::Ref<DOM::Node> target, CSSPixelPoint vi
             link_navigation = HTML::prepare_navigation_from_document(*document, *link_url, link->hyperlink_referrer_policy());
 
         Optional<String> image_mime_type;
-        if (auto request = image_element->current_shared_resource_request())
+        Optional<BlobURLForContextMenu> blob_url;
+        if (auto request = image_element->current_shared_resource_request()) {
             image_mime_type = request->image_mime_type();
+            blob_url.emplace(image_element->document(), request->url());
+            if (auto url = blob_url->url(); url.has_value())
+                image_url = url.release_value();
+        }
 
         auto navigation = HTML::prepare_navigation_from_document(image_element->document(), image_url.release_value(), ReferrerPolicy::ReferrerPolicy::EmptyString);
         m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Image, .target = *image_element, .position = page_viewport_position, .link_url = move(link_url), .image_mime_type = image_mime_type });
         m_navigable->page().did_request_image_context_menu(image_element->unique_id());
-        m_navigable->page().client().page_did_request_image_context_menu(local_root_id, m_navigable->id(), page_viewport_position, move(navigation), "", modifiers, image_can_be_copied, move(link_navigation), move(image_mime_type));
+        m_navigable->page().client().page_did_request_image_context_menu(local_root_id, m_navigable->id(), page_viewport_position, move(navigation), "", modifiers, image_can_be_copied, move(link_navigation), move(link_download_filename), move(image_mime_type), image_element->request_settings());
     } else if (link) {
         // A selected range is only offered when the click lands within it.
         if (mouse_coordinates.has_value()) {
@@ -3019,7 +3076,7 @@ void EventHandler::show_context_menu(GC::Ref<DOM::Node> target, CSSPixelPoint vi
             auto const& element = *link;
             auto navigation = HTML::prepare_navigation_from_document(*document, link_url.release_value(), element.hyperlink_referrer_policy());
             m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Link, .target = const_cast<DOM::Element&>(element), .position = page_viewport_position });
-            m_navigable->page().client().page_did_request_link_context_menu(local_root_id, m_navigable->id(), page_viewport_position, move(navigation), link->get_attribute_value(HTML::AttributeNames::target).to_byte_string(), modifiers, selected_text_range_at_context_menu_position());
+            m_navigable->page().client().page_did_request_link_context_menu(local_root_id, m_navigable->id(), page_viewport_position, move(navigation), link->get_attribute_value(HTML::AttributeNames::target).to_byte_string(), modifiers, selected_text_range_at_context_menu_position(), move(link_download_filename));
         }
     } else if (is<HTML::HTMLMediaElement>(*context_menu_node)) {
         auto& media_element = as<HTML::HTMLMediaElement>(*context_menu_node);
@@ -3048,11 +3105,16 @@ void EventHandler::show_context_menu(GC::Ref<DOM::Node> target, CSSPixelPoint vi
         if (media_element.can_change_playback_rate())
             menu.playback_rate = media_element.playback_rate();
 
-        auto navigation = menu.media_url.map([&](auto const& url) {
-            return HTML::prepare_navigation_from_document(media_element.document(), url, ReferrerPolicy::ReferrerPolicy::EmptyString);
+        Optional<BlobURLForContextMenu> blob_url;
+        if (auto fetched_url = media_element.fetched_url(); fetched_url.has_value())
+            blob_url.emplace(media_element.document(), *fetched_url);
+
+        auto navigation = menu.media_url.map([&](auto const& current_src) {
+            auto url = blob_url.has_value() ? blob_url->url() : Optional<URL::URL> {};
+            return HTML::prepare_navigation_from_document(media_element.document(), url.value_or(current_src), ReferrerPolicy::ReferrerPolicy::EmptyString);
         });
         m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Media, .target = media_element, .position = page_viewport_position, .media = menu });
-        m_navigable->page().did_request_media_context_menu(media_element.unique_id(), local_root_id, m_navigable->id(), page_viewport_position, "", modifiers, menu, move(navigation));
+        m_navigable->page().did_request_media_context_menu(media_element.unique_id(), local_root_id, m_navigable->id(), page_viewport_position, "", modifiers, menu, move(navigation), { .cors_setting = media_element.crossorigin() });
     } else {
         Optional<ContextMenuMisspelling> misspelling;
         if (mouse_coordinates.has_value()) {
@@ -3094,13 +3156,13 @@ void EventHandler::show_keyboard_context_menu(DOM::Document& document, unsigned 
     if (!element->is_connected() || &element->document() != &document || m_navigable->active_document().ptr() != &document || !document.is_fully_active())
         return;
 
-    auto const& visual_viewport = *document.visual_viewport();
-    auto position = visual_viewport.offset();
+    auto position = document.visual_viewport_offset();
 
     if (document.focused_area().ptr() == element) {
+        auto visual_viewport = DOM::RustFFI::rust_dom_visual_viewport_metrics(&document);
         CSSPixelSize viewport_size {
-            CSSPixels::nearest_value_for(visual_viewport.width()),
-            CSSPixels::nearest_value_for(visual_viewport.height()),
+            CSSPixels::nearest_value_for(visual_viewport.width),
+            CSSPixels::nearest_value_for(visual_viewport.height),
         };
 
         CSSPixelRect viewport_rect { position, viewport_size };
@@ -3162,6 +3224,7 @@ void EventHandler::clear_mousedown_tracking(int click_count)
     m_mousedown_visual_viewport_position = {};
     m_mousedown_click_count = click_count;
     m_mousedown_was_locked = false;
+    m_primary_mousedown_opened_context_menu = false;
     m_mousedown_target_is_drag_candidate = false;
 #if defined(AK_OS_MACOS)
     m_mousedown_preserved_selection = false;
@@ -3428,7 +3491,8 @@ EventResult EventHandler::handle_pointer_event(Web::MouseEvent const& input, CSS
     document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseMove);
     if (!has_committed_root_box() && !(is_touch && cancelled))
         return EventResult::Dropped;
-    auto viewport_position = document->visual_viewport()->map_to_layout_viewport(visual_viewport_position);
+    auto viewport_position = visual_viewport_position;
+    DOM::RustFFI::rust_dom_map_to_layout_viewport(document.ptr(), &viewport_position);
     auto hit = target_for_mouse_position(visual_viewport_position);
     GC::Ptr<DOM::Node> hit_target = hit.has_value() ? hit->dom_node() : nullptr;
     auto* layout_node = hit.has_value() ? hit->layout_node(read) : nullptr;
@@ -3490,7 +3554,8 @@ EventResult EventHandler::handle_pointer_event(Web::MouseEvent const& input, CSS
             document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseMove);
             if (!has_committed_root_box())
                 return EventResult::Dropped;
-            viewport_position = document->visual_viewport()->map_to_layout_viewport(visual_viewport_position);
+            viewport_position = visual_viewport_position;
+            DOM::RustFFI::rust_dom_map_to_layout_viewport(document.ptr(), &viewport_position);
             hit = target_for_mouse_position(visual_viewport_position);
             hit_target = hit.has_value() ? hit->dom_node() : nullptr;
             layout_node = hit.has_value() ? hit->layout_node(read) : nullptr;

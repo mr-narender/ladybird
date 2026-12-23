@@ -11,9 +11,10 @@ crate reaches it through `extern "C"` accessors (see Libraries/LibGfx/RustProces
 Everything that stays in such a crate has to be listed below with the reason it may be per copy.
 
 It also keeps count of the state in libweb_rust, whose render states are to move to a thread that
-renders. A thread other than the document's either shares a `static` with it or silently gets a
-fresh `thread_local!` of its own, and either can be wrong, so every one there has to be listed
-below with the reason it is fine on another thread.
+renders, and in libweb_webaudio, which renders audio on other threads. A thread other than the
+document's either shares a `static` with it or silently gets a fresh `thread_local!` of its own, and
+either can be wrong, so every one there has to be listed below with the reason it is fine on another
+thread.
 
 The check is a line-based heuristic, not a parser: it misses a static whose type hides its interior
 mutability, behind an alias or in a struct, unless its initializer names it.
@@ -34,13 +35,17 @@ ALLOWED = {
     "Libraries/LibFetch/Rust/src/cpp.rs:HTTP_CACHE": "the HTTP memory cache of the agent on the thread, in the module that only LibFetch's copy of the crate has, under its `cpp` feature; LibWeb's copy leaves the module out",
     "Libraries/LibGfx/Rust/src/fontconfig.rs:CONFIGURATION": "the Fontconfig configuration of the process, in a module that only LibGfx's copy of the crate has, under its `fontconfig` feature",
     "Libraries/LibGfx/Rust/src/system_fonts/matcher_fontconfig.rs:MATCHER": "what matching installed fonts keeps, behind a mutex, in a module that only LibGfx's copy of the crate has, under its `fontconfig` feature",
+    "Libraries/LibGfx/Rust/src/system_fonts/core_text_font.rs:SYSTEM_UI_TYPEFACES": "the system UI fonts of CoreText, in a module that only LibGfx's copy of the crate has, under its `core-text` feature",
+    "Libraries/LibGfx/Rust/src/system_fonts/matcher_core_text.rs:FACE_INDICES": "the faces that CoreText matched, in a module that only LibGfx's copy of the crate has, under its `core-text` feature",
+    "Libraries/LibGfx/Rust/src/system_fonts/matcher_direct_write.rs:DIRECT_WRITE": "the system fonts of DirectWrite, in a module that only LibGfx's copy of the crate has, under its `direct-write` feature",
     "Libraries/LibGfx/Rust/src/system_fonts/matcher.rs:MATCH_CACHES": "memo of which installed font files load, for the matcher of the font database and the font service, which both come from LibGfx's copy of the crate; a second copy costs memory, never an answer",
     "Libraries/LibGfx/Rust/src/system_fonts/test_support.rs:NEXT_ID": "test stub for LibGfx's C++ counters, in the cargo test binary that has no C++ side",
     "Libraries/LibGfx/Rust/src/system_fonts/test_support.rs:FLY_STRINGS": "test stub for AK's table of fly strings, in the cargo test binary that has no C++ side",
     "Libraries/LibGfx/Rust/src/system_fonts/test_support.rs:FACES": "test stub for LibGfx's registry of pending faces, in the cargo test binary that has no C++ side",
     "Libraries/LibGfx/Rust/src/system_fonts/test_support.rs:DATABASE": "test stub for LibGfx's font database, in the cargo test binary that has no C++ side",
+    "Libraries/LibGfx/Rust/src/font.rs:WANTED_PENDING_FACES": "the faces that render passes want, which only LibWeb's copy of the crate fills and drains: libweb_rust makes every cascade with a pending face and looks code points up in it, and the archive of libweb_bindings_rust, which has the document resolve them, holds that copy",
     "Libraries/LibGfx/Rust/src/path.rs:GLYPH_OUTLINE_CACHE": "per-thread memo of a pure function keyed by process-unique FontId and glyph_id; a second copy costs memory, never an answer",
-    "Libraries/LibGfx/Rust/src/text_layout.rs:SHAPING_CACHE": "per-thread memo of a pure function; a second copy costs memory, never an answer",
+    "Libraries/LibGfx/Rust/src/text_layout.rs:SHAPING_CACHE": "memo of a pure function behind locks, shared by all threads; a second copy costs memory, never an answer",
     "Libraries/LibGfx/Rust/src/path/glyph_outlines.rs:GLYPH_OUTLINE_DRAW_FUNCS": "immutable HarfBuzz callback table built once; each copy builds the same table, so a second copy costs one more, never an answer",
     "Libraries/LibGfx/Rust/src/glyph_ink.rs:INK_EXTENT_DRAW_FUNCS": "immutable HarfBuzz callback table built once; each copy builds the same table, so a second copy costs one more, never an answer",
     "AK/Rust/src/stack.rs:LOWEST_ADDRESS": "per-thread cache of the thread's stack bounds; each copy finds the same bounds, so a second copy costs only another lookup",
@@ -88,7 +93,7 @@ ALLOWED = {
 
 # The crates that another crate depends on by path but that are in one library of a process all the same: the crates
 # that depend on each, which have to be exactly these for the claim to hold, and the reason. The state of libweb_rust
-# is still checked below, for the threads that share it.
+# and libweb_webaudio is still checked below, for the threads that share it.
 IN_ONE_LIBRARY = {
     "libjs_rust": (
         {"libtest_rust", "libweb_bindings_rust", "test_js_runtime", "test_wasm", "wasm_utility"},
@@ -99,11 +104,19 @@ IN_ONE_LIBRARY = {
         {"test_js_runtime", "test_wasm"},
         "a dependency of the crates of the JavaScript test programs, each of which links one of its own",
     ),
+    "libweb_test_allocations": (
+        {"libweb_rust", "libweb_webaudio"},
+        "a dev-dependency that counts allocations in each unit test binary",
+    ),
     "libweb_rust": (
         {"libweb_bindings_rust", "ua_stylesheet_compiler"},
         "a dependency of libweb_bindings_rust, whose archive LibWeb's library links, and of the crate of the program "
         "that parses the user agent style sheets as LibWeb is built, which links a copy of its own and is no part of "
         "the browser",
+    ),
+    "libweb_webaudio": (
+        {"libweb_bindings_rust"},
+        "a dependency of libweb_bindings_rust alone, whose archive LibWeb's library links",
     ),
     "libmediaclient_rust": (
         {"libweb_bindings_rust", "libweb_rust"},
@@ -129,8 +142,9 @@ IN_ONE_LIBRARY = {
     ),
 }
 
-# libweb_rust: `file:name` -> why the state is fine on a thread other than the document's.
+# libweb_rust and libweb_webaudio: `file:name` -> why the state is fine on a thread other than the document's.
 RENDER_STATE_CRATE = "Libraries/LibWeb/Rust"
+WEB_AUDIO_CRATE = "Libraries/LibWeb/WebAudio/Rust"
 
 SCRATCH = "per-thread allocation pool; a thread without one only allocates more"
 DIAGNOSTIC = "counter diagnostics; off unless an environment variable turns them on"
@@ -185,8 +199,8 @@ RENDER_STATE_ALLOWED = {
             "animations/effect.rs:NEXT",
             "animations/timeline.rs:NEXT",
             "cow_column.rs:NEXT",
-            "css/declaration_block.rs:NEXT_DECLARATION_BLOCK_IDENTITY",
             "css/rule.rs:NEXT_RULE_IDENTITY",
+            "css/style/font_computer.rs:NEXT_ENVIRONMENT_GENERATION",
             "css/style_compute/working_set.rs:NEXT_OVERLAY_IDENTITY",
             "css/style_sheet.rs:NEXT_SHEET_IDENTITY",
             "html/option.rs:SELECTEDNESS_UPDATES",
@@ -211,6 +225,7 @@ RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/dom/dispatch.rs:HOOKS": "the table of the C++ callbacks of event dispatch, which C++ registers before any event exists and never changes after; only the main thread, which dispatches every event, calls through it",
     f"{RENDER_STATE_CRATE}/src/html/close_watcher.rs:SCRIPT_OPS": "the table of the operations that the Rust bindings hand over with every internal close watcher they establish, before any close watcher acts as one, and which never changes; only the main thread, which runs every close watcher, calls through it",
     f"{RENDER_STATE_CRATE}/src/html/custom_element_reactions.rs:CUSTOM_ELEMENT_REACTIONS_STACK": "the custom element reactions stack, which only the main thread, which owns the DOM, reads and writes, as its token proves",
+    f"{RENDER_STATE_CRATE}/src/css/style/sheet_input.rs:SHEET_FONTS_CHANGE_HANDLER": "the handler of the Rust bindings for a change of the fonts of a sheet, which the font computer of the first document installs and which never changes after; only the main thread, which owns the sheets of documents, calls through it",
     f"{RENDER_STATE_CRATE}/src/html/form_submission.rs:OPS": "the table of the entry list operations of the Rust bindings, which they register before any form exists and never change after; only the main thread, which constructs every entry list, calls through it",
     f"{RENDER_STATE_CRATE}/src/dom/hooks.rs:HOOKS": "the table of the DOM's C++ callbacks, which C++ registers before any node exists and never changes after; only the main thread, which owns the DOM, calls through it",
     f"{RENDER_STATE_CRATE}/src/dom/node_objects.rs:TEXT_TYPE_INFO": "the immutable type info LibGC allocates and dispatches every Text node with",
@@ -238,7 +253,7 @@ RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/dom/node_directory.rs:DIRECTORY": "the node directory, which only the main thread, which owns the DOM, reads and writes, as its token proves",
     f"{RENDER_STATE_CRATE}/src/dom/tree_version.rs:LAST_STAMP": "the last stamp of the DOM's tree versions, which only the main thread, which owns the DOM, reads and writes, as its token proves; the unit tests keep one per thread",
     f"{RENDER_STATE_CRATE}/src/dom/tree_version.rs:LAST_GARBAGE_COLLECTION_STAMP": "the stamp of the last garbage collection of the main thread's heap, which only the main thread, which owns the DOM, reads and writes, as its token proves; the unit tests keep one per thread",
-    f"{RENDER_STATE_CRATE}/src/dom/bindings.rs:CONSTANT_NODE_NAMES": "the strings nodeName answers for the nodes of the types that have one name each, which only the main thread, which owns the DOM, makes and hands out, as its token proves",
+    f"{RENDER_STATE_CRATE}/src/dom/node_interface.rs:CONSTANT_NODE_NAMES": "the strings nodeName answers for the nodes of the types that have one name each, which only the main thread, which owns the DOM, makes and hands out, as its token proves",
     f"{RENDER_STATE_CRATE}/src/dom/rooted_nodes.rs:RUST_ROOTED_NODE_LISTS": "the stack of the lists of nodes that Rust code makes in frames of its own, which only the main thread, which owns the DOM, pushes and pops, and whose heap alone reads it",
     f"{RENDER_STATE_CRATE}/src/dom/node.rs:HEAP_REGION_BASE": "the copy of the heap region base that LibGC fills in before any cell exists and never changes after; every thread reads the same value",
     f"{RENDER_STATE_CRATE}/src/html/fragment_fast_path.rs:NEWLINE_THEN_SPACES_STRINGS": "per-thread table of the immutable strings of a newline followed by spaces that the parser shares between Text nodes; a thread without one only makes the strings again",
@@ -269,7 +284,6 @@ RENDER_STATE_ALLOWED = {
             "css/style_compute.rs:TABLE",
             "layout/counters.rs:NAME",
             "style_layout_pool.rs:THREAD_COUNT",
-            "web_audio/rendering/render_nodes.rs:COEFFICIENTS",
         ],
     ),
     **render_state_entries(
@@ -290,13 +304,6 @@ RENDER_STATE_ALLOWED = {
             "css/style/font_resolution.rs:FORK_LIST",
             "css/style/font_resolution.rs:LIST",
             "css/style/font_resolution.rs:RESOLVES",
-            "css/style/pipeline/allocation_count.rs:ALLOCATIONS",
-            "css/style/pipeline/allocation_count.rs:COUNTING",
-            "css/style/pipeline/allocation_count.rs:LIVE_BYTES",
-            "css/style/pipeline/allocation_count.rs:PRINTS_BACKTRACES",
-            "css/style/pipeline/allocation_count.rs:PRINTS_BACKTRACES_CACHE",
-            "css/style/pipeline/allocation_count.rs:STYLE_ALLOCATIONS",
-            "css/style/pipeline/allocation_count.rs:STYLE_SECTION_DEPTH",
             "css/style/pipeline/test_support.rs:NAMES",
             "css/style_compute/ffi_test_stubs.rs:FLY_STRINGS",
             "css/style_compute/ffi_test_stubs.rs:NEXT",
@@ -315,6 +322,7 @@ RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/stage_thread.rs:RENDER_THREAD": "the process's one Render thread, which every thread hands its jobs to",
     f"{RENDER_STATE_CRATE}/src/paint_stage.rs:PAINT_THREAD": "the process's one Paint thread, which every thread hands its jobs to, and the stage only its own jobs reach",
     f"{RENDER_STATE_CRATE}/src/stage_thread.rs:THREAD": "test only",
+    f"{WEB_AUDIO_CRATE}/src/rendering/render_nodes.rs:COEFFICIENTS": BUILT_ONCE,
 }
 
 STATE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?static\s+(mut\s+)?([A-Z_][A-Z0-9_]*)\s*:\s*(.*)$")
@@ -419,10 +427,11 @@ def main():
 
     render_state_failures = []
     render_state_present = set()
-    for relative, number, name in state_in(root, root / RENDER_STATE_CRATE / "src", every_thread_local=True):
-        render_state_present.add(f"{relative}:{name}")
-        if f"{relative}:{name}" not in RENDER_STATE_ALLOWED:
-            render_state_failures.append(f"{relative}:{number}: {name}")
+    for crate in (RENDER_STATE_CRATE, WEB_AUDIO_CRATE):
+        for relative, number, name in state_in(root, root / crate / "src", every_thread_local=True):
+            render_state_present.add(f"{relative}:{name}")
+            if f"{relative}:{name}" not in RENDER_STATE_ALLOWED:
+                render_state_failures.append(f"{relative}:{number}: {name}")
     for entry in sorted(RENDER_STATE_ALLOWED.keys() - render_state_present):
         render_state_failures.append(f"{entry}: listed in RENDER_STATE_ALLOWED but no longer present")
 
@@ -435,7 +444,7 @@ def main():
         print("Move it behind C++-owned storage (see Libraries/LibGfx/RustProcessState.cpp), or add it")
         print("to ALLOWED in this script with the reason a per-copy instance is harmless.")
     if render_state_failures:
-        print("A static or thread_local in libweb_rust is state another thread shares or copies:")
+        print("A static or thread_local in libweb_rust or libweb_webaudio is state another thread shares or copies:")
         for failure in render_state_failures:
             print(f"  {failure}")
         print("Move it into a document's render state, or add it to RENDER_STATE_ALLOWED in this")

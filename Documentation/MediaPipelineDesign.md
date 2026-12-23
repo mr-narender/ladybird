@@ -140,7 +140,9 @@ every piece of media that was captured.
   `LiveAudioSink` plays whatever audio is due when its output plays, with silence where none has
   arrived. Video holds its last frame until the next one is due.
 - Resuming after a pause goes on from what is being captured at that moment.
-- Media that can't be decoded doesn't stop playback. The track goes on from its next keyframe.
+- Media that can't be decoded doesn't stop playback. The track goes on from its next keyframe. A frame
+  whose data the decoder reports as corrupted is skipped, the same decoder goes on with the frames after
+  it, and the source is asked for a keyframe.
 - Playback ends once every source has ended and their media has played out. Paused playback ends as soon as
   every source has ended, as resuming would go on from after all of their media.
 
@@ -177,10 +179,11 @@ The renderer still decodes incoming WebRTC audio and converts track audio for We
 ### Camera, Display and Canvas Pictures
 
 Each camera, captured display or canvas with subscribers has a `LivePictureSource` in the
-MediaServer. The renderer connects the CameraServer or ScreenCaptureServer directly to that
-picture source. Both helpers use LibMedia's Rust picture feed writer to lend shared I420 buffers.
-The MediaServer copies each picture into a pool slot before releasing the buffer. The writer
-reclaims outstanding loans when the reader disconnects.
+MediaServer. The renderer connects the CameraServer, the ScreenCaptureServer or the Compositor
+directly to that picture source. All three use LibMedia's Rust picture feed writer to lend shared
+buffers, which hold I420 pictures of cameras and displays and BGRA pictures of canvases. The
+MediaServer copies each picture into a pool slot before releasing the buffer. The writer reclaims
+outstanding loans when the reader disconnects.
 
 The CameraServer asks Hub for permission and opens the platform's camera. Each stream has three
 buffers. Its Rust session drops frames beyond the requested rate or when all three buffers are

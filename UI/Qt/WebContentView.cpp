@@ -12,7 +12,9 @@
 #include <AK/ByteBuffer.h>
 #include <AK/Format.h>
 #include <AK/GenericShorthands.h>
+#include <AK/HashMap.h>
 #include <AK/LexicalPath.h>
+#include <AK/NeverDestroyed.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/QuickSort.h>
 #include <AK/ScopeGuard.h>
@@ -23,7 +25,6 @@
 #include <LibCore/Resource.h>
 #include <LibCore/Timer.h>
 #include <LibGfx/Bitmap.h>
-#include <LibGfx/Font/FontDatabase.h>
 #include <LibGfx/ImageFormats/PNGWriter.h>
 #include <LibGfx/Palette.h>
 #include <LibGfx/Rect.h>
@@ -382,6 +383,8 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         if (!is_page_covered_by_overlay()) {
             schedule_repaint();
         }
+        if (m_frame_notification_interest)
+            emit frame_presented();
     };
 
     on_cursor_change = [this](auto cursor) {
@@ -453,23 +456,17 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
     };
 
     m_select_dropdown = new SelectDropdown(this);
-    m_select_dropdown->on_closed = [this](u64 request_id, Optional<u32> const& selected_item_id) {
-        select_dropdown_closed(request_id, selected_item_id);
-    };
 
     on_show_validation_message = [this](Gfx::IntPoint position, Utf16String const& message) {
         if (isVisible() && this->window()->isActiveWindow())
             show_tooltip(map_point_to_global_position(position), qstring_from_utf16_string(message), *this);
     };
 
-    on_request_select_dropdown = [this](u64 request_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items) {
+    on_request_select_dropdown = [this](u64 request_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items, auto reply) {
         if (!items.is_empty() && items.first().has<Web::HTML::DataListSuggestion>()) {
-            if (!m_data_list_popup) {
+            if (!m_data_list_popup)
                 m_data_list_popup = new DataListPopup(this);
-                m_data_list_popup->on_closed = [this](u64 id, Optional<u32> const& choice) {
-                    select_dropdown_closed(id, choice);
-                };
-            }
+            m_data_list_popup->on_closed = [reply = AK::move(reply)](u64, Optional<u32> const& choice) { reply(choice); };
             auto position = mapToGlobal(QPointF(select_rect.x(), select_rect.y()) / device_pixel_ratio());
             auto size = QSizeF(select_rect.width(), select_rect.height()) / device_pixel_ratio();
             m_data_list_popup->open(request_id, QRectF(position, size).toAlignedRect(), items);
@@ -477,14 +474,14 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         }
         // NB: Showing the dropdown runs a nested event loop, which may destroy this view along with this callback. So it
         //     runs with nothing of the request on the stack.
-        QTimer::singleShot(0, m_select_dropdown, [this, request_id, select_rect, item_font_size, items = AK::move(items), crash_count = m_select_dropdown_crash_count, refreshes_showing_menu = m_select_dropdown->isVisible() && m_select_dropdown_closes_queued == 0] {
+        QTimer::singleShot(0, m_select_dropdown, [this, request_id, select_rect, item_font_size, items = AK::move(items), reply = AK::move(reply), crash_count = m_select_dropdown_crash_count, refreshes_showing_menu = m_select_dropdown->isVisible() && m_select_dropdown_closes_queued == 0]() mutable {
             // NB: A request from a page that crashed since doesn't open, and neither do new options for a menu the user
             //     has closed since. The page hears that the request closed without a choice, as it can be another
             //     select's.
             if (crash_count != m_select_dropdown_crash_count)
                 return;
             if (refreshes_showing_menu && !m_select_dropdown->isVisible()) {
-                select_dropdown_closed(request_id, {});
+                reply({});
                 return;
             }
             // NB: The view has a native window of its own, which Qt refuses as the transient parent of a popup. The
@@ -494,6 +491,10 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
             auto top_left = map_point_to_global_position(select_rect.top_left());
             auto bottom_left = map_point_to_global_position(select_rect.bottom_left());
             auto size = QSize(qRound(select_rect.width() / device_pixel_ratio()), bottom_left.y() - top_left.y());
+            m_select_dropdown->on_closed = [request_id, reply = AK::move(reply)](u64 id, Optional<u32> const& choice) {
+                if (id == request_id)
+                    reply(choice);
+            };
             m_select_dropdown->open(request_id, { top_left, size }, item_font_size, items);
         });
     };
@@ -501,12 +502,15 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
     // NB: The close comes after any request still queued above, so it closes the menu that request shows. And a request
     //     that comes after it is for a menu of its own, not new options for the menu it closes.
     on_close_select_dropdown = [this] {
-        if (m_data_list_popup)
+        if (m_data_list_popup) {
             m_data_list_popup->close_without_reporting();
+            m_data_list_popup->on_closed = nullptr;
+        }
         ++m_select_dropdown_closes_queued;
         QTimer::singleShot(0, m_select_dropdown, [this] {
             --m_select_dropdown_closes_queued;
             m_select_dropdown->close_without_reporting();
+            m_select_dropdown->on_closed = nullptr;
         });
     };
 }
@@ -913,8 +917,59 @@ FindInPageWidget* WebContentView::visible_find_bar() const
     return nullptr;
 }
 
+// What a key types can change while it is held, such as when Shift is released before it, but its native code does not.
+static i64 held_key_id(QKeyEvent const& event)
+{
+    // An event that did not come from a keyboard has no native code. The ID is negative, to be unlike any native code.
+    if (event.nativeScanCode() == 0)
+        return -static_cast<i64>(event.key());
+#if defined(AK_OS_MACOS)
+    // Qt gives every key the same scan code on macOS, where the virtual key stands for the key itself.
+    return event.nativeVirtualKey();
+#else
+    return event.nativeScanCode();
+#endif
+}
+
+static HashMap<i64, QPointer<QWidget>>& widgets_that_got_held_keys()
+{
+    static NeverDestroyed<HashMap<i64, QPointer<QWidget>>> widgets;
+    return *widgets;
+}
+
+void WebContentView::did_press_key(QKeyEvent const& event, QWidget& receiver)
+{
+    widgets_that_got_held_keys().set(held_key_id(event), &receiver);
+}
+
+void WebContentView::did_release_key(QKeyEvent const& event)
+{
+    widgets_that_got_held_keys().remove(held_key_id(event));
+}
+
+// A key can close a dialog or a popup as it is pressed, which gives the focus back to the page while the key is still
+// held. The page then ignores the rest of that key press, as it would act on a key that was meant for the dialog.
+// A release without any known press still counts, since an input method can take just the press for itself. So does Tab,
+// which moves the focus into the page and goes on through it while it is held.
+bool WebContentView::is_rest_of_key_press_in_other_widget(QKeyEvent const& event) const
+{
+    if (event.type() == QEvent::KeyPress && !event.isAutoRepeat())
+        return false;
+    if (first_is_one_of(event.key(), Qt::Key_Tab, Qt::Key_Backtab))
+        return false;
+    auto widget = widgets_that_got_held_keys().get(held_key_id(event));
+    return widget.has_value() && *widget != this;
+}
+
 void WebContentView::keyPressEvent(QKeyEvent* event)
 {
+    if (is_rest_of_key_press_in_other_widget(*event)) {
+        event->accept();
+        return;
+    }
+    if (!event->isAutoRepeat())
+        did_press_key(*event, *this);
+
     // NB: Escape is the default unlock gesture of a locked pointer, which the view takes ahead of the shortcuts below.
     if (pointer_is_locked() && event->key() == Qt::Key_Escape) {
         enqueue_native_event(Web::KeyEvent::Type::KeyDown, *event);
@@ -952,6 +1007,11 @@ void WebContentView::keyPressEvent(QKeyEvent* event)
 
 void WebContentView::keyReleaseEvent(QKeyEvent* event)
 {
+    if (is_rest_of_key_press_in_other_widget(*event)) {
+        event->accept();
+        return;
+    }
+
     if (m_compositor_layer_picker.has_value() || is_node_picker_active()) {
         event->accept();
         return;
@@ -1674,6 +1734,15 @@ void WebContentView::take_visible_snapshot(Function<void(QImage)> on_snapshot)
     });
 }
 
+bool WebContentView::has_frame_at_viewport_size() const
+{
+    auto frame = backing_stores().displayed_frame();
+    if (!frame.has_value() || frame->size != m_viewport_size || frame->device_pixel_ratio != device_pixel_ratio())
+        return false;
+    // A remote layer has no local image. A local image without a bitmap ID is a backup from an earlier page.
+    return !frame->shared_image_buffer || frame->bitmap_id.has_value();
+}
+
 void WebContentView::add_frame_notification_interest()
 {
     if (m_frame_notification_interest++ == 0)
@@ -1838,10 +1907,13 @@ private:
 
 void WebContentView::close_select_dropdown_after_crash()
 {
-    if (m_data_list_popup)
+    if (m_data_list_popup) {
         m_data_list_popup->close_without_reporting();
+        m_data_list_popup->on_closed = nullptr;
+    }
     ++m_select_dropdown_crash_count;
     m_select_dropdown->close_without_reporting();
+    m_select_dropdown->on_closed = nullptr;
 }
 
 void WebContentView::set_crash_overlay_visible(bool visible)
@@ -2413,11 +2485,8 @@ void WebContentView::did_open_view()
 
 void WebContentView::update_viewport_size()
 {
-    auto scaled_width = int(width() * device_pixel_ratio());
-    auto scaled_height = int(height() * device_pixel_ratio());
-    Gfx::IntRect rect(0, 0, scaled_width, scaled_height);
-
-    set_viewport_rect(rect);
+    auto scaled_size = size() * device_pixel_ratio();
+    set_viewport_rect({ 0, 0, scaled_size.width(), scaled_size.height() });
 }
 
 void WebContentView::update_zoom()

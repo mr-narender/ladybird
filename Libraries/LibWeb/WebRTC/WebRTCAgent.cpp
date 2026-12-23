@@ -7,20 +7,22 @@
 #include <AK/Format.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/ScopeGuard.h>
+#include <LibIPC/ChannelEnd.h>
 #include <LibIPC/Transport.h>
 #include <LibWeb/FileAPI/Blob.h>
 #include <LibWeb/Loader/ResourceLoader.h>
+#include <LibWeb/WebRTC/IncomingAudioThread.h>
 #include <LibWeb/WebRTC/RTCDataChannel.h>
 #include <LibWeb/WebRTC/RTCPeerConnection.h>
 #include <LibWeb/WebRTC/WebRTCAgent.h>
 
 namespace Web::WebRTC {
 
-static NeverDestroyed<WebRTCAgent::TransportFactory> s_transport_factory;
+static NeverDestroyed<WebRTCAgent::HelperLauncher> s_helper_launcher;
 
-void WebRTCAgent::set_transport_factory(TransportFactory factory)
+void WebRTCAgent::set_helper_launcher(HelperLauncher launcher)
 {
-    *s_transport_factory = move(factory);
+    *s_helper_launcher = move(launcher);
 }
 
 WebRTCAgent& WebRTCAgent::the()
@@ -84,33 +86,39 @@ void WebRTCAgent::ensure_client()
     m_attempted_to_launch = true;
     ScopeGuard reset_attempt = [&] { m_attempted_to_launch = false; };
 
-    if (!*s_transport_factory) {
+    if (!*s_helper_launcher) {
         dbgln("WebRTCAgent: No way to reach a WebRTCClient in this process");
         return;
     }
-    auto transport = (*s_transport_factory)();
-    if (transport.is_error()) {
-        dbgln("WebRTCAgent: Unable to connect to a WebRTCClient: {}", transport.error());
+
+    auto received_audio_writer = start_incoming_audio_thread();
+    if (received_audio_writer.is_error()) {
+        dbgln("WebRTCAgent: Unable to receive audio from a WebRTCClient: {}", received_audio_writer.error());
         return;
     }
 
-    m_client = adopt_ref(*new WebRTCClient::Client(transport.release_value()));
+    auto channel = IPC::open_channel<WebRTCClient::Client>();
+    if (channel.is_error()) {
+        dbgln("WebRTCAgent: Unable to connect to a WebRTCClient: {}", channel.error());
+        return;
+    }
+    m_client = channel.value().connection;
+    (*s_helper_launcher)(move(channel.value().peer_end));
     wire_event_handlers();
+    m_client->async_set_received_audio_writer(received_audio_writer.release_value());
     // The helper has no resolver of its own, so that its lookups follow the browser's DNS settings like any other.
-    m_client->on_resolve_host = [client = m_client.ptr()](u64 request_id, String host) {
+    m_client->on_resolve_host = [](String host, IPC::Reply<Vector<String>> reply) {
         // NB: A lookup carries no site's state, so it goes to the RequestServer with no site.
         auto request_client = ResourceLoader::the().request_client_for_top_level_site({});
         if (!request_client) {
-            client->async_resolved_host(request_id, {});
+            reply({});
             return;
         }
-        request_client->resolve_host(host.to_byte_string(), Requests::RequestClient::HostCacheUse::Normal, [client = NonnullRefPtr { *client }, request_id](Vector<ByteString> addresses, ByteString) {
-            if (!client->is_open())
-                return;
+        request_client->resolve_host(host.to_byte_string(), Requests::RequestClient::HostCacheUse::Normal, [reply = move(reply)](Vector<ByteString> addresses, ByteString) {
             Vector<String> resolved;
             for (auto const& address : addresses)
                 resolved.append(MUST(String::from_byte_string(address)));
-            client->async_resolved_host(request_id, resolved);
+            reply(resolved);
         });
     };
     m_client->on_death = [this] {
@@ -130,7 +138,6 @@ void WebRTCAgent::ensure_client()
 
 void WebRTCAgent::wire_event_handlers()
 {
-    ROUTE_PC_EVENT(on_stats_result, on_stats_received);
     ROUTE_PC_EVENT(on_signaling_state_change, on_signaling_state_event);
     ROUTE_PC_EVENT(on_connection_state_change, on_connection_state_event);
     ROUTE_PC_EVENT(on_ice_gathering_state_change, on_ice_gathering_state_event);
@@ -140,17 +147,11 @@ void WebRTCAgent::wire_event_handlers()
     ROUTE_PC_EVENT(on_negotiation_needed_event, on_negotiation_needed_received);
     ROUTE_PC_EVENT(on_track_event, on_remote_track_added);
     ROUTE_PC_EVENT(on_track_ended_event, on_remote_track_ended);
-    ROUTE_PC_EVENT(on_encoded_audio_frame_event, on_encoded_audio_frame_received);
     ROUTE_PC_EVENT(on_encoded_video_frame_event, on_encoded_video_frame_received);
     ROUTE_PC_EVENT(on_audio_track_added_event, on_sender_track_ready);
     ROUTE_PC_EVENT(on_video_track_added_event, on_sender_track_ready);
     ROUTE_PC_EVENT(on_video_sender_codec_event, on_video_sender_codec);
     ROUTE_PC_EVENT(on_key_frame_requested_event, on_key_frame_requested);
-    ROUTE_PC_EVENT(on_create_offer_completion, on_create_offer_result_received);
-    ROUTE_PC_EVENT(on_create_answer_completion, on_create_answer_result_received);
-    ROUTE_PC_EVENT(on_set_local_description_completion, on_set_local_description_result_received);
-    ROUTE_PC_EVENT(on_set_remote_description_completion, on_set_remote_description_result_received);
-    ROUTE_PC_EVENT(on_add_ice_candidate_completion, on_add_ice_candidate_result_received);
     ROUTE_PC_EVENT(on_data_channel_event, on_remote_data_channel_received);
 
     m_client->on_data_channel_open_event = [this](u64 channel_id) {
