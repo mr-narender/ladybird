@@ -177,6 +177,36 @@ pub fn non_empty_environment_path(name: &str) -> Option<PathBuf> {
     env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from)
 }
 
+// The directory in a build directory that holds the shared libraries of the build. Its name depends on the system.
+fn library_directory_of(build_directory: &Path) -> Option<PathBuf> {
+    ["lib", "lib64"]
+        .iter()
+        .map(|name| build_directory.join(name))
+        .find(|directory| has_lagom_library(directory, "ak"))
+}
+
+/// The build directory that the crate is built in, such as Build/release, if it is built in one with shared libraries.
+pub fn find_build_directory() -> Option<PathBuf> {
+    non_empty_environment_path("LADYBIRD_BUILD_DIRECTORY").or_else(|| {
+        PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"))
+            .ancestors()
+            .find(|directory| library_directory_of(directory).is_some())
+            .map(Path::to_path_buf)
+    })
+}
+
+/// The directory that holds the shared libraries of the build that the crate is built in, if there is one.
+pub fn find_library_directory() -> Option<PathBuf> {
+    non_empty_environment_path("LADYBIRD_LIBRARY_DIRECTORY").or_else(|| library_directory_of(&find_build_directory()?))
+}
+
+/// Links liblagom-ak into the crate's unit tests, for crates that call functions of the ak crate that C++ implements.
+pub fn link_ak_for_tests() {
+    if let Some(library_directory) = find_library_directory() {
+        link_lagom_libraries(&library_directory, &["ak"]);
+    }
+}
+
 // Whether the directory holds the shared library of Ladybird's build that is named by what follows "liblagom-". On
 // Windows, that is the import library that the linker reads, which is not in the directory of the DLL.
 pub fn has_lagom_library(library_directory: &Path, library: &str) -> bool {
@@ -188,6 +218,15 @@ pub fn has_lagom_library(library_directory: &Path, library: &str) -> bool {
             .join(format!("liblagom-{library}.{extension}"))
             .exists()
     })
+}
+
+/// Links the runtimes of the sanitizers that Ladybird's build uses into the binaries that cargo links for the crate.
+/// Crates that link the shared libraries of the build need this, as those call into the runtimes without linking them.
+pub fn link_sanitizer_runtimes() {
+    println!("cargo::rerun-if-env-changed=LADYBIRD_SANITIZERS");
+    if let Some(sanitizers) = env::var("LADYBIRD_SANITIZERS").ok().filter(|value| !value.is_empty()) {
+        println!("cargo::rustc-link-arg=-fsanitize={sanitizers}");
+    }
 }
 
 // Links the shared libraries of Ladybird's build in the directory, named by what follows "liblagom-", into the
@@ -205,6 +244,8 @@ pub fn link_lagom_libraries(library_directory: &Path, libraries: &[&str]) {
         }
         return;
     }
+
+    link_sanitizer_runtimes();
 
     // Linked with rustc-link-lib, the libraries would also be linked into the binaries of the crates that depend on
     // this one, which have no rpath to find them.

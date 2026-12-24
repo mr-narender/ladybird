@@ -13,6 +13,7 @@
 mod adopt;
 mod auto_scrolls;
 mod exports;
+pub(crate) mod for_pointers;
 mod gestures;
 mod perform;
 mod requests;
@@ -47,6 +48,7 @@ use crate::bindings::promise::queue_a_microtask;
 use crate::bindings::services::web_bindings_relevant_settings_object_of_node_document;
 use crate::bindings::world::StoredPromise;
 use crate::css::visual_viewport::VisualViewport;
+use crate::dom::document::CppDocument;
 use crate::platform::timer::CppTimer;
 use libjs_rust::api::{Realm, Value};
 use smallvec::SmallVec;
@@ -164,7 +166,6 @@ unsafe extern "C" {
     /// document has no navigable.
     fn web_navigable_scrolling_of_document(document: *mut c_void) -> *mut c_void;
     fn web_navigable_scrolling_update_hover(navigable: *mut c_void);
-    fn web_navigable_scrolling_decode_images_of_shown_documents_at_sizes_drawn(navigable: *mut c_void);
     /// Reads what the synthetic pseudo-element scroll node `id` has scrolled to into `offset`, or with `store`, stores
     /// `offset` as that and answers whether that moved it. False if the pseudo-element does not exist.
     fn web_navigable_scrolling_pseudo_element_scroll_offset(
@@ -182,6 +183,23 @@ fn scrolling_of_document(document: &NodeCell) -> Option<ScrollingRef> {
         NonNull::new(unsafe { web_navigable_scrolling_of_document((&raw const *document).cast_mut().cast()) })?;
     // SAFETY: LibWeb answers the live cell of the scrolls of the navigable.
     Some(unsafe { Gc::from_non_null(scrolling.cast()) })
+}
+
+/// Adds a promise to each wheel scroll in flight of the navigable of `document`, which it resolves as it ends, and hands
+/// it to `wait`.
+pub(crate) fn wait_for_wheel_scrolls(document: &CppDocument, wait: &mut dyn FnMut(StoredPromise)) {
+    if let Some(scrolling) = scrolling_of_document(document.cell()) {
+        let _call_in = scrolling.call_in(None);
+        scrolling.wait_for_wheel_scrolls(wait);
+    }
+}
+
+/// Has `document` painted again, with a frame that shows it, if it has a navigable.
+pub(crate) fn request_repaint(document: &CppDocument) {
+    if let Some(navigable) = document.navigable() {
+        // SAFETY: The navigable and the document are live.
+        unsafe { web_navigable_scrolling_request_frame(navigable.as_ptr(), document.as_ptr(), true, true) };
+    }
 }
 
 fn on_main_thread() -> OnMainThreadByContract {
@@ -561,10 +579,9 @@ impl Document {
     }
 
     fn document_element(&self) -> Option<CppCell> {
-        // SAFETY: The document is live.
-        let element = unsafe { libweb_rust::dom::bindings::document_element(on_main_thread(), self.node()) }?;
+        let element = libweb_rust::dom::bindings::document_element(on_main_thread(), self.node())?;
         // SAFETY: The element is live.
-        Some(unsafe { CppCell::from_raw((&raw const *element).cast_mut().cast()) })
+        Some(unsafe { CppCell::from_raw(core::ptr::from_ref(element.cell()).cast_mut().cast()) })
     }
 
     /// The relevant realm of the document, which names its main world.

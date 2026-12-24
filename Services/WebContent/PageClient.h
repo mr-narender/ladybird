@@ -19,7 +19,6 @@
 #include <LibIPC/ReplyScope.h>
 #include <LibJS/Forward.h>
 #include <LibWeb/CSS/StyleSheetIdentifier.h>
-#include <LibWeb/DOM/AccessibilityChangeTracker.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/SameDocumentNavigationEntry.h>
 #include <LibWeb/HTML/Scripting/ConsoleInputCompletion.h>
@@ -283,10 +282,10 @@ private:
     virtual void page_did_request_hyperlink_download(Web::HTML::SerializedEnvironmentSettingsObject const&, URL::URL const&, Optional<ByteString> const& proposed_filename, Web::ReferrerPolicy::ReferrerPolicy) override;
     virtual void page_did_change_accessibility_focus(Web::UniqueNodeID) override;
 
-    virtual void page_did_request_alert(Utf16String const&, GC::Ref<GC::Function<void()>>) override;
+    virtual void page_did_request_alert(Web::HTML::CrossProcessId, Utf16String const&, GC::Ref<GC::Function<void()>>) override;
     virtual void page_did_request_before_unload(Web::HTML::CrossProcessId check_id, String const&, GC::Ref<GC::Function<void(bool)>>) override;
-    virtual void page_did_request_confirm(Utf16String const&, GC::Ref<GC::Function<void(bool)>>) override;
-    virtual void page_did_request_prompt(Utf16String const&, Utf16String const&, GC::Ref<GC::Function<void(Optional<Utf16String>)>>) override;
+    virtual void page_did_request_confirm(Web::HTML::CrossProcessId, Utf16String const&, GC::Ref<GC::Function<void(bool)>>) override;
+    virtual void page_did_request_prompt(Web::HTML::CrossProcessId, Utf16String const&, Utf16String const&, GC::Ref<GC::Function<void(Optional<Utf16String>)>>) override;
     virtual void page_did_request_set_prompt_text(Utf16String const&) override;
     virtual void page_did_request_accept_dialog() override;
     virtual void page_did_request_dismiss_dialog() override;
@@ -352,8 +351,8 @@ private:
     virtual void page_did_show_validation_message(Web::HTML::CrossProcessId, Web::CSSPixelPoint, Utf16String) override;
     virtual void page_did_close_select_dropdown() override;
     virtual void page_did_request_select_dropdown(Web::HTML::CrossProcessId local_root_id, Web::DevicePixelRect select_rect, Web::CSSPixels item_font_size, Vector<Web::HTML::SelectItem> items, GC::Ptr<GC::Function<void(Optional<u32>)>>) override;
-    virtual void page_did_request_geolocation_position(u64 request_id, Web::HTML::CrossProcessId requesting_document_id, Web::Page::GeolocationPositionCallback) override;
-    virtual void page_did_cancel_geolocation_position_request(u64 request_id) override;
+    virtual void page_did_request_geolocation_position(u64 request_id, Web::HTML::CrossProcessId requesting_document_id) override;
+    virtual void page_did_cancel_geolocation_position_request() override;
     virtual void page_did_cancel_screenshot(Compositing::ScreenshotRequestId) override;
     virtual void page_did_start_geolocation_position_watch(u64 request_id, Web::HTML::CrossProcessId requesting_document_id) override;
     virtual void page_did_stop_geolocation_position_watch(u64 request_id) override;
@@ -454,14 +453,18 @@ private:
     double m_maximum_frames_per_second { 60.0 };
     bool m_frame_rate_capped { false };
     IPC::ReplyScope m_requests;
-    struct DocumentCeremonies {
+    IPC::ReplyScope m_geolocation_request;
+    IPC::ReplyScope m_select_dropdown_request;
+    struct WebAuthenticationRequest {
         AK_ALLOC_WITH_KMALLOC;
+        u64 id { 0 };
         Web::HTML::CrossProcessId document_id;
-        IPC::ReplyScope requests;
+        IPC::ReplyScope scope;
     };
     u64 m_next_web_authentication_request_id { 0 };
-    Vector<NonnullOwnPtr<DocumentCeremonies>> m_web_authentication_ceremonies;
-    IPC::ReplyScope& web_authentication_requests_for(Web::HTML::CrossProcessId);
+    Vector<NonnullOwnPtr<WebAuthenticationRequest>> m_web_authentication_requests;
+    template<typename Result>
+    IPC::ReplyCallback<Result> track_web_authentication_request(u64 request_id, Web::HTML::CrossProcessId, GC::Ref<GC::Function<void(Result const&)>>);
     Web::PageId m_id { 0 };
     bool m_has_pending_input_method_state_update { false };
     u64 m_next_text_fragment_generation_id { 1 };
@@ -512,7 +515,6 @@ private:
     Web::UniqueNodeID m_last_accessibility_publish_document_id { 0 };
     // What the UI process was last sent of the accessibility tree, and the number of the last tree sent: Each change
     // names the number of the tree it applies to, so the UI process can tell when it doesn't hold that tree.
-    Web::DOM::AccessibilityChangeTracker m_accessibility_change_tracker;
     u64 m_accessibility_tree_sequence { 0 };
     RefPtr<Core::Timer> m_accessibility_focus_timer;
     Optional<i64> m_pending_accessibility_focus;

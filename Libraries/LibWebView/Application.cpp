@@ -507,6 +507,9 @@ void BrowserArguments::add_options(Core::ArgsParser& args_parser)
     args_parser.add_option(window_width, "Set viewport width in pixels (default: 800) (currently only supported for headless mode)", "window-width", 0, "pixels");
     args_parser.add_option(window_height, "Set viewport height in pixels (default: 600) (currently only supported for headless mode)", "window-height", 0, "pixels");
     args_parser.add_option(device_pixel_ratio, "Set the device pixel ratio (default: 1) (only supported for headless terminal mode)", "device-pixel-ratio", 0, "ratio");
+#if !defined(AK_OS_WINDOWS)
+    args_parser.add_option(hide_status_line, "Use the whole pane for the page except while the Ctrl+L URL prompt is open (only supported for headless terminal mode)", "hide-status-line");
+#endif
     args_parser.add_option(certificates, "Path to a certificate file", "certificate", 'C', "certificate");
     args_parser.add_option(Core::ArgsParser::Option {
         .argument_mode = Core::ArgsParser::OptionArgumentMode::Required,
@@ -705,6 +708,7 @@ ErrorOr<void> BrowserArguments::build_options(BrowserOptions& browser_options, R
         .urls = {},
         .raw_urls = move(raw_urls),
         .headless_mode = headless_mode,
+        .show_terminal_status_line = hide_status_line ? ShowTerminalStatusLine::No : ShowTerminalStatusLine::Yes,
         .new_window = private_window ? NewWindow::Private : (new_window ? NewWindow::Yes : NewWindow::No),
         .allow_popups = allow_popups ? AllowPopups::Yes : AllowPopups::No,
         .disable_scripting = disable_scripting ? DisableScripting::Yes : DisableScripting::No,
@@ -2157,61 +2161,38 @@ void Application::did_disconnect_request_server_client(int client_id)
 {
     m_request_server_client_sessions.remove(client_id);
     m_unrestricted_request_server_clients.remove(client_id);
-
-    if (auto prompts = m_prompts_for_credentials.take(client_id); prompts.has_value()) {
-        for (auto const& [prompt_id, prompt] : *prompts) {
-            if (auto* view = prompt.view.ptr(); view && prompt.authentication_request.has_value())
-                view->cancel_authentication_request(*prompt.authentication_request);
-        }
-    }
 }
 
-void Application::prompt_for_credentials(int client_id, u64 prompt_id, ViewImplementation& view, NonnullRefPtr<BrowsingSession> session, Utf16String top_level_site, URL::URL url, ByteString realm, Function<void(Optional<u64> entry_id)> on_complete)
+void Application::prompt_for_credentials(ViewImplementation& view, NonnullRefPtr<BrowsingSession> session, Utf16String top_level_site, URL::URL url, ByteString realm, IPC::Reply<Optional<u64>> reply)
 {
-    if (!view.on_request_authentication) {
-        on_complete({});
-        return;
-    }
+    if (!view.on_request_authentication)
+        return reply({});
 
-    // The view may run the steps before it returns.
-    m_prompts_for_credentials.ensure(client_id).set(prompt_id, { view.make_weak_ptr(), {} });
-    auto authentication_request = view.request_authentication(url, ViewImplementation::NavigatesTopLevelTraversable::No, [client_id, prompt_id, weak_view = view.make_weak_ptr(), session, top_level_site, url, realm, on_complete = move(on_complete)](auto result) mutable {
-        auto& application = the();
-        if (auto prompts = application.m_prompts_for_credentials.get(client_id); prompts.has_value())
-            prompts->remove(prompt_id);
-
+    // NB: The view may run the steps before it returns.
+    struct AuthenticationRequest : public RefCounted<AuthenticationRequest> {
+        Optional<u64> id;
+    };
+    auto authentication_request = make_ref_counted<AuthenticationRequest>();
+    reply.on_cancelled([weak_view = view.make_weak_ptr(), authentication_request] {
+        if (weak_view && authentication_request->id.has_value())
+            weak_view->cancel_authentication_request(*authentication_request->id);
+    });
+    authentication_request->id = view.request_authentication(url, ViewImplementation::NavigatesTopLevelTraversable::No, [weak_view = view.make_weak_ptr(), session, top_level_site, url, realm, reply = move(reply)](auto result) mutable {
         result.visit(
-            [&](Empty) { on_complete({}); },
+            [&](Empty) { reply({}); },
             [&](AuthenticationStore::Credentials& credentials) {
-                on_complete(session->authentication_store.set_credentials(top_level_site, url, realm, move(credentials)));
+                reply(session->authentication_store.set_credentials(top_level_site, url, realm, move(credentials)));
             },
             [&](ViewImplementation::CredentialsOfAnotherRequest) {
                 // The credentials may be for another realm.
                 if (auto entry = session->authentication_store.entry_for_realm(top_level_site, url, realm); entry.has_value())
-                    on_complete(entry);
+                    reply(entry);
                 else if (auto* view = weak_view.ptr())
-                    application.prompt_for_credentials(client_id, prompt_id, *view, session, move(top_level_site), move(url), move(realm), move(on_complete));
+                    prompt_for_credentials(*view, session, move(top_level_site), move(url), move(realm), move(reply));
                 else
-                    on_complete({});
+                    reply({});
             });
     });
-
-    if (auto prompts = m_prompts_for_credentials.get(client_id); prompts.has_value()) {
-        if (auto prompt = prompts->get(prompt_id); prompt.has_value())
-            prompt->authentication_request = authentication_request;
-    }
-}
-
-void Application::close_prompt_for_credentials(int client_id, u64 prompt_id)
-{
-    auto prompts = m_prompts_for_credentials.get(client_id);
-    if (!prompts.has_value())
-        return;
-    auto prompt = prompts->take(prompt_id);
-    if (!prompt.has_value())
-        return;
-    if (auto* view = prompt->view.ptr(); view && prompt->authentication_request.has_value())
-        view->cancel_authentication_request(*prompt->authentication_request);
 }
 
 bool Application::request_server_client_may_use_cookies_in(int client_id, Optional<HTTP::Cookie::PartitionContext> const& context) const
@@ -2637,7 +2618,7 @@ void Application::begin_synchronized_resize(u64 remote_layer_id, u64 token)
     m_compositor_client->async_begin_synchronized_resize(remote_layer_id, token);
 }
 
-void Application::await_synchronized_resize_frame(u64 remote_layer_id, u64 token, Gfx::IntSize size, Function<void(IPC::ReplyOr<void>)> on_reply)
+void Application::await_synchronized_resize_frame(u64 remote_layer_id, u64 token, Gfx::IntSize size, IPC::ReplyCallback<void> on_reply)
 {
     if (!can_send_compositor_process_ipc(m_compositor_client))
         return;
@@ -2646,7 +2627,7 @@ void Application::await_synchronized_resize_frame(u64 remote_layer_id, u64 token
     m_compositor_client->async_await_synchronized_resize_frame(remote_layer_id, token, size, move(on_reply));
 }
 
-void Application::commit_synchronized_resize(u64 remote_layer_id, u64 token, Function<void(IPC::ReplyOr<void>)> on_reply)
+void Application::commit_synchronized_resize(u64 remote_layer_id, u64 token, IPC::ReplyCallback<void> on_reply)
 {
     if (!can_send_compositor_process_ipc(m_compositor_client))
         return;
@@ -2668,9 +2649,16 @@ Compositing::ScreenshotRequestId Application::request_screenshot(WebContentPage&
 
 void Application::ask_compositor_for_screenshot(Compositing::ScreenshotRequestId request_id, i32 web_content_connection_id)
 {
-    // A Compositor that dies before it is asked is asked once it is replaced.
-    if (can_send_compositor_process_ipc(m_compositor_client))
-        (void)m_compositor_client->try_take_screenshot(web_content_connection_id, request_id);
+    // A Compositor that dies before it answers is asked again once it is replaced.
+    if (!can_send_compositor_process_ipc(m_compositor_client))
+        return;
+    auto request = make<IPC::ReplyScope>();
+    m_compositor_client->async_take_screenshot(web_content_connection_id, request_id, request->track([this, request_id](IPC::ReplyOr<Optional<Gfx::ShareableBitmap>> screenshot) {
+        if (!screenshot.is_error())
+            did_take_screenshot(request_id, screenshot.release_value());
+    }));
+    m_pending_screenshots.get(request_id)->request = move(request);
+    (void)m_compositor_client->try_wait_for_earlier_messages();
 }
 
 void Application::cancel_screenshot(Compositing::ScreenshotRequestId request_id)
@@ -2678,8 +2666,6 @@ void Application::cancel_screenshot(Compositing::ScreenshotRequestId request_id)
     auto screenshot = m_pending_screenshots.take(request_id);
     if (!screenshot.has_value())
         return;
-    if (can_send_compositor_process_ipc(m_compositor_client))
-        m_compositor_client->async_cancel_screenshot(request_id);
     if (screenshot->client && screenshot->client->is_open())
         screenshot->client->async_screenshot_finished(screenshot->page_id, request_id);
 }
@@ -2690,8 +2676,6 @@ void Application::web_content_did_cancel_screenshot(WebContentClient& web_conten
     auto screenshot = m_pending_screenshots.get(request_id);
     if (!screenshot.has_value() || screenshot->client.ptr() != &web_content_client)
         return;
-    if (can_send_compositor_process_ipc(m_compositor_client))
-        m_compositor_client->async_cancel_screenshot(request_id);
     if (auto pending = m_pending_screenshots.take(request_id); pending.has_value())
         pending->callback({});
 }
@@ -3426,9 +3410,6 @@ ErrorOr<void> Application::launch_compositor_process()
     m_compositor_client->on_gpu_device_reported = [this](Optional<Gfx::GpuDeviceIdentity> identity, Optional<Gfx::DrmRenderNode> render_node) {
         compositor_reported_gpu_device({ move(identity), render_node });
     };
-    m_compositor_client->on_screenshot_taken = [this](Compositing::ScreenshotRequestId request_id, Optional<Gfx::ShareableBitmap> screenshot) {
-        did_take_screenshot(request_id, move(screenshot));
-    };
 
     update_compositor_high_dynamic_range_surfaces();
 
@@ -3814,12 +3795,10 @@ void Application::configure_request_server_control_client(Requests::RequestContr
         return session->authentication_store.entry_for_realm(*top_level_site, url, realm);
     };
 
-    control_client.on_prompt_for_credentials = [](int client_id, u64 prompt_id, u64 page_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, ByteString const& realm, Function<void(Optional<u64> entry_id)> on_complete) {
+    control_client.on_prompt_for_credentials = [](int client_id, u64 page_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, ByteString const& realm, IPC::Reply<Optional<u64>> reply) {
         auto session = the().session_for_request_server_client(client_id);
-        if (!session || !partition_context.has_value() || !the().request_server_client_may_use_cookies_in(client_id, partition_context)) {
-            on_complete({});
-            return;
-        }
+        if (!session || !partition_context.has_value() || !the().request_server_client_may_use_cookies_in(client_id, partition_context))
+            return reply({});
 
         ViewImplementation* view = nullptr;
         WebContentClient::for_each_client([&](WebContentClient& client) {
@@ -3829,15 +3808,9 @@ void Application::configure_request_server_control_client(Requests::RequestContr
                 view = page->view_if_exists();
             return IterationDecision::Break;
         });
-        if (!view) {
-            on_complete({});
-            return;
-        }
-        the().prompt_for_credentials(client_id, prompt_id, *view, session.release_nonnull(), partition_context->top_level_site, url, realm, move(on_complete));
-    };
-
-    control_client.on_close_prompt_for_credentials = [](int client_id, u64 prompt_id) {
-        the().close_prompt_for_credentials(client_id, prompt_id);
+        if (!view)
+            return reply({});
+        prompt_for_credentials(*view, session.release_nonnull(), partition_context->top_level_site, url, realm, move(reply));
     };
 
     control_client.on_store_url_credentials = [](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, ByteString const& realm) {
@@ -3995,7 +3968,7 @@ ErrorOr<int> Application::execute()
 
 #if !defined(AK_OS_WINDOWS)
         if (*m_browser_options.headless_mode == HeadlessMode::Terminal)
-            view = TRY(TerminalWebView::create(move(theme), m_browser_options.device_pixel_ratio));
+            view = TRY(TerminalWebView::create(move(theme), m_browser_options.device_pixel_ratio, m_browser_options.show_terminal_status_line));
         else
 #endif
             view = TRY(HeadlessWebView::try_create(move(theme), { m_browser_options.window_width, m_browser_options.window_height }));

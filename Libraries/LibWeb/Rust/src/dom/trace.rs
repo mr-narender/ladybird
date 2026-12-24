@@ -72,7 +72,7 @@ macro_rules! fields_without_cells {
     };
 }
 
-pub(super) use fields_without_cells;
+pub(crate) use fields_without_cells;
 pub(super) use member_fields;
 
 /// A field that holds a GC-allocated wrappable that is no node, such as a DOMTokenList, or null, laid out as C++'s
@@ -106,6 +106,39 @@ impl WrappableMember {
     pub(crate) fn set(&self, cell: NonNull<c_void>) {
         let compressed = libgc_api::member::compress(heap_region_base(), cell.as_ptr().expose_provenance());
         libgc_api::member::store_member(&self.0, compressed);
+    }
+
+    /// The object that the field holds, if any.
+    ///
+    /// # Safety
+    ///
+    /// The field must be one that a live cell traces, and hold only what an [`InterfaceObjectRef`] did.
+    #[inline(always)]
+    pub(crate) unsafe fn interface_object(&self) -> Option<InterfaceObjectRef> {
+        // SAFETY: The cell keeps the object alive, and the caller guarantees that it is one.
+        self.get().map(|cell| unsafe { InterfaceObjectRef::from_cell(cell) })
+    }
+}
+
+/// An object of an interface that the Rust bindings implement, such as a File, which this crate cannot name. It is held
+/// on the stack, which keeps it alive. The bindings check which interface it is of as they read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct InterfaceObjectRef(NonNull<c_void>);
+
+impl InterfaceObjectRef {
+    /// # Safety
+    ///
+    /// `cell` must be the start of the cell of a live object of an interface that the Rust bindings implement.
+    #[inline(always)]
+    pub unsafe fn from_cell(cell: NonNull<c_void>) -> Self {
+        Self(cell)
+    }
+
+    /// The start of the cell of the live object.
+    #[inline(always)]
+    pub fn cell(self) -> NonNull<c_void> {
+        self.0
     }
 }
 

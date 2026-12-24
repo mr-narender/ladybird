@@ -188,7 +188,6 @@ impl<'a> Node<'a> {
         self.class_id().is_a(NodeClassId::ShadowRoot)
     }
 
-    /// The data of a CharacterData node, which DOM::CharacterData keeps in its core.
     /// https://dom.spec.whatwg.org/#concept-cd-data
     #[inline(always)]
     pub fn data(self) -> &'a StringField {
@@ -199,7 +198,7 @@ impl<'a> Node<'a> {
                 | NodeType::PROCESSING_INSTRUCTION_NODE
                 | NodeType::COMMENT_NODE
         ));
-        // SAFETY: Every CharacterData node starts with a CharacterDataPrefix, which CharacterData.cpp asserts.
+        // SAFETY: Every CharacterData node starts with a CharacterDataPrefix.
         unsafe { prefix_of::<CharacterDataPrefix, _>(self.cell) }.core.data()
     }
 
@@ -229,8 +228,7 @@ impl<'a> Node<'a> {
     /// https://dom.spec.whatwg.org/#concept-documentfragment-host
     #[inline(always)]
     pub fn host(self) -> Option<Node<'a>> {
-        // NB: An element starts with its node, which DocumentFragment::set_host() verifies, so the core names the host
-        //     as a node.
+        // NB: An element starts with its node, so the core names the host as a node.
         self.follow(self.fragment_core().host())
     }
 
@@ -258,7 +256,7 @@ impl<'a> Node<'a> {
     #[inline(always)]
     fn fragment_core(self) -> &'a DocumentFragmentCore {
         assert!(self.node_type() == NodeType::DOCUMENT_FRAGMENT_NODE);
-        // SAFETY: Every DocumentFragment starts with a DocumentFragmentPrefix, which DocumentFragment.cpp asserts.
+        // SAFETY: Every DocumentFragment starts with a DocumentFragmentPrefix.
         &unsafe { prefix_of::<DocumentFragmentPrefix, _>(self.cell) }.core
     }
 

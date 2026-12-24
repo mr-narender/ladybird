@@ -56,6 +56,9 @@ pub(crate) struct Item {
     pub(super) bidi_inline_box_edges: Option<Box<bidi::InlineBoxEdges>>,
     pub(crate) entered_right_to_left_end_margin: CssPixels,
     pub(crate) exited_right_to_left_end_margin: CssPixels,
+    /// The prepared item has no internal soft wraps, grapheme continuation or whitespace
+    /// collapse into a preceding space. Shortening the item preserves this guarantee.
+    has_simple_breaks: bool,
     pub(crate) is_collapsible_whitespace: bool,
     pub(crate) can_break_before: bool,
     pub(crate) preceded_by_unattached_inline_start_edges: bool,
@@ -410,6 +413,7 @@ impl Item {
             bidi_inline_box_edges: None,
             entered_right_to_left_end_margin: CssPixels::default(),
             exited_right_to_left_end_margin: CssPixels::default(),
+            has_simple_breaks: false,
             is_collapsible_whitespace: false,
             can_break_before: false,
             preceded_by_unattached_inline_start_edges: false,
@@ -422,7 +426,8 @@ impl Item {
     /// Whether this is collapsible white space that follows another collapsible space, so that it has no advance
     /// wherever lines break.
     pub(crate) fn collapses_into_preceding_space(&self, prepared: &PreparedInlineContent) -> bool {
-        self.type_ == ItemType::Text
+        !self.has_simple_breaks
+            && self.type_ == ItemType::Text
             && self
                 .prepared_item(prepared)
                 .has(PreparedItem::COLLAPSES_INTO_PRECEDING_SPACE)
@@ -452,6 +457,22 @@ impl Item {
             Some(owned) => owned.glyphs.len(),
             None => self.prepared_item(prepared).shape().glyphs().len(),
         }
+    }
+
+    /// The unaltered glyphs of a horizontal item that continues a left-to-right run.
+    pub(super) fn horizontal_ltr_glyphs<'a>(
+        &self,
+        prepared: &'a PreparedInlineContent,
+    ) -> Option<&'a libgfx_rust::text_layout::GlyphBuffer> {
+        debug_assert_eq!(self.type_, ItemType::Text);
+        let item = self.prepared_item(prepared);
+        if self.owned_glyph_run.is_some()
+            || item.has(PreparedItem::UPRIGHT)
+            || item.text_type() == line_box_fragment::GLYPH_TEXT_TYPE_RTL
+        {
+            return None;
+        }
+        Some(item.shape().glyphs())
     }
 
     /// The glyphs of a text item, read against the content the item was resolved from.
@@ -607,6 +628,9 @@ impl Item {
         item.length_in_node = prepared_item.length_in_node();
         item.inline_size = inline_size;
         item.trailing_whitespace = prepared_item.trailing_whitespace(inline_size);
+        item.has_simple_breaks = !prepared_item.has(
+            PreparedItem::SOFT_WRAPS | PreparedItem::CONTINUES_GRAPHEME | PreparedItem::COLLAPSES_INTO_PRECEDING_SPACE,
+        );
         item.is_collapsible_whitespace = prepared_item.has(PreparedItem::COLLAPSIBLE_WHITESPACE);
         item.can_break_before = prepared_item.has(PreparedItem::CAN_BREAK_BEFORE);
         item
@@ -791,7 +815,7 @@ impl Item {
 
     #[inline]
     pub(crate) fn has_soft_wraps(&self, prepared: &PreparedInlineContent) -> bool {
-        if self.type_ != ItemType::Text {
+        if self.has_simple_breaks || self.type_ != ItemType::Text {
             return false;
         }
         let item = self.prepared_item(prepared);
@@ -809,7 +833,7 @@ impl Item {
 
     /// Whether this item's current start is a shaping boundary inside a grapheme of the same text node.
     pub(super) fn continues_grapheme(&self, prepared: &PreparedInlineContent) -> bool {
-        if self.type_ != ItemType::Text {
+        if self.has_simple_breaks || self.type_ != ItemType::Text {
             return false;
         }
         let item = self.prepared_item(prepared);
@@ -870,7 +894,7 @@ impl Item {
         prepared: &PreparedInlineContent,
         style: StyleValues<'_>,
     ) -> Option<(usize, CssPixels)> {
-        if self.type_ != ItemType::Text {
+        if self.has_simple_breaks || self.type_ != ItemType::Text {
             return None;
         }
         prepared.first_soft_wrap_with_width(
@@ -1575,6 +1599,16 @@ impl PreparedInlineContent {
         InlineContentPreparer::prepare(&pass, block_container, inline_basis)
     }
 
+    /// Text between inline box edges, with no tab stops to position.
+    fn resolved_text_items(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = Item> {
+        let start = range.start;
+        self.items[range].iter().enumerate().map(move |(offset, item)| {
+            let mut item = Item::from_prepared_text(start + offset, item);
+            item.add_autospace_gap(self);
+            item
+        })
+    }
+
     pub(crate) fn resolve_items_for_run(
         self: std::sync::Arc<Self>,
         context: &mut inline_formatting_context::InlineFormattingContext<'_>,
@@ -1590,16 +1624,7 @@ impl PreparedInlineContent {
             && self.tab_stops.is_empty()
             && self.items.iter().all(|item| item.type_() == ItemType::Text)
         {
-            let items = self
-                .items
-                .iter()
-                .enumerate()
-                .map(|(index, item)| {
-                    let mut item = Item::from_prepared_text(index, item);
-                    item.add_autospace_gap(&self);
-                    item
-                })
-                .collect::<Vec<_>>();
+            let items = self.resolved_text_items(0..self.items.len()).collect::<Vec<_>>();
             return InlineLevelIterator {
                 entered_box_model_nodes: Vec::new(),
                 empty_inline_boxes: Default::default(),
@@ -2456,6 +2481,73 @@ impl<'pass> InlineContentPreparer<'pass> {
         Some(item)
     }
 
+    // Between two spaces a single word has no joining context. Take a run of
+    // such words with their spaces in one pass, reusing the prepared font and
+    // direction. Stop before the last chunk so it can take the trailing edges.
+    fn prepare_words_after_space(&mut self, context: &mut TextNodeContext<'pass, '_>) {
+        use text_chunker::{GraphemeContinuation, SoftWraps};
+
+        let Some((font_index, level, space)) = &context.interior_space else {
+            return;
+        };
+        let chunks = context.chunks;
+        let cursor = &mut context.cursor;
+        if cursor.offset != 0 || context.writing_mode != writing_mode::HORIZONTAL_TB {
+            return;
+        }
+        let same_run = |chunk: &text_chunker::TextChunk| {
+            chunk.font_index == *font_index
+                && chunk.bidi_level == *level
+                && chunk.wraps == SoftWraps::None
+                && chunk.grapheme_continuation == GraphemeContinuation::None
+                && !chunk.has_breaking_newline
+                && !chunk.has_breaking_tab
+        };
+        let style = &context.chunk_style;
+        let text_type =
+            libgfx_rust::text_layout::TextType::try_from(space.text_type()).expect("invalid Gfx::GlyphRun::TextType");
+        while let Some([word, next, _, ..]) = chunks.get(cursor.index..) {
+            let start = word.start();
+            let end = start + word.length();
+            if !same_run(word)
+                || !same_run(next)
+                || word.is_all_whitespace
+                || !next.is_all_whitespace
+                || next.length != 1
+                || next.start() != end
+                || start == 0
+                || context.text[start - 1] != 0x20
+                || context.text[end] != 0x20
+                || is_ascii_space(context.text[end - 1])
+            {
+                break;
+            }
+            let text = &context.text[start..end];
+            let shape = libgfx_rust::text_layout::shape_text_shared(
+                chunks.font_of(word),
+                text,
+                text_type,
+                style.letter_spacing,
+                style.word_spacing,
+                Default::default(),
+                false,
+                style.shaping_language,
+            );
+            self.buffers.items.push(PreparedItem::text(
+                space.node(),
+                start..end,
+                shape,
+                space.text_type(),
+                space.font_index(),
+                0,
+            ));
+            // The word ends in a non-space, so the following space cannot collapse
+            // into a preceding space and leaves the collapse state unchanged.
+            self.buffers.items.push(space.at_offset(next.start));
+            cursor.index += 2;
+        }
+    }
+
     fn prepare_items(&mut self) {
         let mut chunks = text_chunker::ChunkedText::default();
         let mut follows_collapsible_space = false;
@@ -2466,7 +2558,14 @@ impl<'pass> InlineContentPreparer<'pass> {
                 let mut context = self.enter_text_node(node, facts, &mut chunks);
                 while let Some(mut item) = self.prepare_text_item(node, &mut context) {
                     Self::collapse_into_preceding_space(&mut item, &context, &mut follows_collapsible_space);
+                    let after_space = item.has(PreparedItem::TRAILING_WHITESPACE_IS_WHOLE_ITEM)
+                        && item.length_in_node() == 1
+                        && context.text[item.offset_in_node()] == 0x20
+                        && !self.previous_chunk_can_break_after;
                     self.buffers.items.push(item);
+                    if after_space {
+                        self.prepare_words_after_space(&mut context);
+                    }
                 }
                 // A node with no combined runs has no shaping work to save on the next preparation.
                 if context.can_memoize_independent_chunks && (1..usize::MAX).contains(&context.independent_chunks_until)
@@ -2707,7 +2806,10 @@ impl<'context> RunItemResolver<'_, 'context> {
         let prepared = self.prepared;
         let mut items: Vec<Item> = Vec::with_capacity(prepared.items.len());
         let mut next_non_whitespace = 0;
-        for (index, prepared_item) in prepared.items.iter().enumerate() {
+        let mut next_item = 0;
+        while let Some(prepared_item) = prepared.items.get(next_item) {
+            let index = next_item;
+            next_item += 1;
             self.item_count = items.len();
             self.apply_inline_box_events_at(index, false);
             // Between inline box edges, text already has its final metrics. Once past the last tab
@@ -2717,11 +2819,18 @@ impl<'context> RunItemResolver<'_, 'context> {
                 && self.closed_bidi_empty_boxes.is_empty()
                 && self.next_tab_stop == prepared.tab_stops.len()
             {
-                self.in_flow_item_count += 1;
+                // No box can open or close until the next event. Resolve the whole
+                // run of text before it without checking the edges of every word.
+                let end = prepared
+                    .box_events
+                    .get(self.next_box_event)
+                    .map_or(prepared.items.len(), InlineBoxEvent::item_index);
+                while next_item < end && prepared.items[next_item].type_() == ItemType::Text {
+                    next_item += 1;
+                }
+                self.in_flow_item_count += next_item - index;
                 self.inline_boxes_ending_with_item.clear();
-                let mut item = Item::from_prepared_text(index, prepared_item);
-                item.add_autospace_gap(prepared);
-                items.push(item);
+                items.extend(prepared.resolved_text_items(index..next_item));
                 continue;
             }
             if !self.pending_inline_edges.is_empty()

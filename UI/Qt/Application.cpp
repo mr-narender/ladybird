@@ -132,6 +132,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFileOpenEvent>
 #include <QFont>
 #include <QKeyEvent>
@@ -1977,11 +1978,25 @@ void Application::update_feedback_buttons()
     }
 }
 
+void Application::remember_open_file(QString const& path, WebView::IsPrivate is_private)
+{
+    if (!QDir::isAbsolutePath(path))
+        return;
+    settings().set_last_open_directory(ak_byte_string_from_qstring(QFileInfo(path).absolutePath()), is_private);
+}
+
+Optional<URL::URL> Application::choose_file_to_open(QWidget* parent, WebView::IsPrivate is_private)
+{
+    auto directory = qstring_from_ak_string(settings().last_open_directory(is_private));
+    auto filename = QFileDialog::getOpenFileUrl(parent, "Open file", QUrl::fromLocalFile(directory), "All Files (*.*)");
+    remember_open_file(filename.toLocalFile(), is_private);
+    return ak_url_from_qurl(filename);
+}
+
 void Application::open_file()
 {
     if (!m_active_window) {
-        auto filename = QFileDialog::getOpenFileUrl(nullptr, "Open file", QDir::homePath(), "All Files (*.*)");
-        if (auto url = ak_url_from_qurl(filename); url.has_value())
+        if (auto url = choose_file_to_open(nullptr, WebView::IsPrivate::No); url.has_value())
             new_window({ url.release_value() });
         return;
     }
@@ -2324,7 +2339,8 @@ void Application::do_window_request(WebView::WindowRequest const& request, Funct
             window->pin_tab(*tab);
         else
             window->unpin_tab(*tab);
-        on_done({}, {});
+        auto pin_was_refused = request.kind == Kind::SetTabPinned && request.pinned && !tab->is_pinned();
+        on_done(pin_was_refused ? "Cannot pin a tab while it is closing"_string : Optional<String> {}, {});
         return;
     }
 

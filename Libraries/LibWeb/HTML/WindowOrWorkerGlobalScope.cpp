@@ -20,6 +20,7 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibGfx/ScalingMode.h>
+#include <LibImageDecoderClient/Client.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
@@ -27,6 +28,7 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/EventTiming/PerformanceEventTiming.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
+#include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -161,9 +163,6 @@ void web_html_decode_image_for_image_bitmap(u8 const* data, size_t size, GC::Cel
         steps(cell.ptr());
     };
     auto on_successful_decode = [token, cell = GC::Root(*cell), steps, slot](Web::Platform::DecodedImage& result) -> ErrorOr<void> {
-        // NB: Only the first frame is used, so an animation the decoder opened is stopped right away.
-        if (result.session_id != 0)
-            Web::Platform::ImageCodecPlugin::the().stop_animation_decode(result.session_id);
         if (Core::StatsLog::the())
             end_rendering_pending_operation(token);
         slot->decoded = true;
@@ -172,7 +171,7 @@ void web_html_decode_image_for_image_bitmap(u8 const* data, size_t size, GC::Cel
         steps(cell.ptr());
         return {};
     };
-    (void)Web::Platform::ImageCodecPlugin::the().decode_image({ data, size }, {}, move(on_successful_decode), move(on_failed_decode));
+    (void)Web::Platform::ImageCodecPlugin::the().decode_image(ImageDecoderClient::share_encoded_data({ data, size }), {}, move(on_successful_decode), move(on_failed_decode));
 }
 
 void WindowOrWorkerGlobalScopeMixin::queue_performance_entry(GC::Ref<PerformanceTimeline::PerformanceEntry> new_entry)

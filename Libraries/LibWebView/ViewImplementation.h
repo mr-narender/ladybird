@@ -258,7 +258,11 @@ public:
 
     String const& handle() const { return m_window_handle; }
 
-    void server_did_paint(Badge<WebContentPage>, i32 bitmap_id, Gfx::IntSize size, Gfx::IntRect damage_rect, double device_pixel_ratio);
+    enum class DidShowFrame : u8 {
+        No,
+        Yes,
+    };
+    DidShowFrame server_did_paint(Badge<WebContentPage>, i32 bitmap_id, Gfx::IntSize size, Gfx::IntRect damage_rect, double device_pixel_ratio);
     // The Compositor showed the frame itself, in the remote layer of this view.
     void server_did_present_frame_in_remote_layer(Badge<WebContentPage>, Gfx::IntSize size, Gfx::IntRect damage_rect, double device_pixel_ratio);
 
@@ -635,7 +639,7 @@ public:
     void color_picker_update(Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state);
     void date_picker_closed(Optional<Utf16String> picked_value);
     void file_picker_closed(Vector<Web::HTML::SelectedFile> selected_files);
-    void select_dropdown_closed(u64 request_id, Optional<u32> const& selected_item_id);
+    void select_dropdown_closed(Optional<u32> const& selected_item_id);
 
     void copy_selection();
     void cut_selection();
@@ -786,7 +790,8 @@ public:
     // The size in CSS pixels that the content of an extension's popup asks for, which nothing has checked.
     Function<void(Gfx::IntSize, Web::DevicePixelSize viewport_size)> on_preferred_size_change;
     // A document in an extension's popup paints something, or content, for the first time.
-    Function<void(Web::HTML::CrossProcessId document_id, bool is_contentful)> on_first_paint;
+    Function<void(Web::HTML::CrossProcessId document_id, bool is_contentful, u64 frame_generation)> on_first_paint;
+    Function<void()> on_frame_presented;
     Function<void(URL::URL const&)> on_link_hover;
     Function<void()> on_link_unhover;
     Function<void(Utf16String const&)> on_title_change;
@@ -803,10 +808,14 @@ public:
     Function<void(ByteString const&)> on_enter_tooltip_area;
     Function<void()> on_leave_tooltip_area;
     Function<void(ContentBlockingSnapshot const&)> on_content_blocking_change;
-    Function<void(Utf16String const& message)> on_request_alert;
+    Function<void(URL::Origin const& origin, Utf16String const& message)> on_request_alert;
+    // The page whose dialog or picker is open is gone, so nothing waits for an answer.
+    Function<void()> on_withdraw_dialog;
+    Function<void()> on_withdraw_date_picker;
+    Function<void()> on_withdraw_file_picker;
     Function<void(String const& source, Function<void(bool)> on_complete)> on_request_before_unload;
-    Function<void(Utf16String const& message)> on_request_confirm;
-    Function<void(Utf16String const& message, Utf16String const& default_)> on_request_prompt;
+    Function<void(URL::Origin const& origin, Utf16String const& message)> on_request_confirm;
+    Function<void(URL::Origin const& origin, Utf16String const& message, Utf16String const& default_)> on_request_prompt;
     Function<void(Utf16String const& message)> on_request_set_prompt_text;
     Function<void(AuthenticationRequestId, URL::URL const&, NavigatesTopLevelTraversable)> on_request_authentication;
     Function<void(AuthenticationRequestId)> on_cancel_authentication_request;
@@ -845,11 +854,10 @@ public:
     Function<void(Color current_color)> on_request_color_picker;
     Function<void(Utf16String const& input_type, Utf16String const& value, Utf16String const& minimum, Utf16String const& maximum)> on_request_date_picker;
     Function<void(WebContentPage& requesting_page, u64 request_id, Web::HTML::CrossProcessId document_id, IPC::Reply<WebView::GeolocationPositionData, Optional<u16>>)> on_request_geolocation_position;
-    Function<void(WebContentPage& requesting_page, u64 request_id)> on_cancel_geolocation_position_request;
     Function<void(WebContentPage& requesting_page, u64 request_id, Web::HTML::CrossProcessId document_id)> on_start_geolocation_position_watch;
     Function<void(WebContentPage& requesting_page, u64 request_id)> on_stop_geolocation_position_watch;
     Function<void(PermissionPromptRequest const&, PermissionPromptCallback)> on_request_permission;
-    Function<void(ReadonlySpan<PermissionPromptRequest>)> on_cancel_permission_prompts;
+    Function<void()> on_cancel_permission_prompts;
     Function<void(Function<void(bool)>)> on_request_paste_confirmation;
     Function<void()> on_cancel_paste_confirmation;
     // See request_display_capture_choice() and withdraw_display_capture_choice().
@@ -876,7 +884,8 @@ public:
     Function<void(TabIndicator, bool visible)> on_tab_indicator_change;
     Function<void(Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles)> on_request_file_picker;
     Function<void(Gfx::IntPoint position, Utf16String const& message)> on_show_validation_message;
-    Function<void(u64 request_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items)> on_request_select_dropdown;
+    Function<void(Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items)> on_request_select_dropdown;
+    Function<void(Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items)> on_update_select_dropdown;
     Function<void()> on_close_select_dropdown;
     Function<void(Web::KeyEvent const&)> on_finish_handling_key_event;
     Function<void(Web::MouseEvent const&, Web::EventResult)> on_finish_handling_mouse_event;
@@ -913,8 +922,8 @@ public:
     void did_request_color_picker(Badge<WebContentPage>, WebContentPage& requesting_page, Color current_color);
     void did_request_date_picker(Badge<WebContentPage>, WebContentPage& requesting_page, Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum, IPC::Reply<Optional<Utf16String>>);
     void did_request_file_picker(Badge<WebContentPage>, WebContentPage& requesting_page, Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles, IPC::Reply<Vector<Web::HTML::SelectedFile>>);
-    void did_close_select_dropdown(Badge<WebContentPage>, WebContentPage&);
-    void did_request_select_dropdown(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items, Optional<IPC::Reply<Optional<u32>>>);
+    void did_request_select_dropdown(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items, IPC::Reply<Optional<u32>>);
+    void did_update_select_dropdown(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items);
 
     // Something the UI shows about this view may have changed, like whether it can undo or show its source.
     virtual void did_change_state() { }
@@ -1493,7 +1502,7 @@ protected:
     Optional<IPC::Reply<Vector<Web::HTML::SelectedFile>>> m_file_picker_reply;
     RefPtr<WebContentPage> m_select_dropdown_page;
     Optional<IPC::Reply<Optional<u32>>> m_select_dropdown_reply;
-    u64 m_select_dropdown_request_id { 0 };
+    void close_select_dropdown();
 
     static constexpr size_t MAX_SPELLING_GUESSES = 5;
     void update_context_menu_misspelling(Optional<Utf16String> misspelled_word, Function<void()> on_complete);
@@ -1557,6 +1566,7 @@ protected:
     u64 m_next_storage_change_listener_id { 1 };
 
     IPC::ReplyScope m_page_requests;
+    IPC::ReplyScope m_accessibility_press_requests;
     IPC::ReplyScope m_debugger_requests;
 
     // FIXME: Reconcile this ID with `page_id`. The latter is only unique per WebContent connection, whereas the view ID

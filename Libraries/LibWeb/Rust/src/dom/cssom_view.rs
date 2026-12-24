@@ -42,18 +42,20 @@ use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::layout::script_entries::{TextRange, text_range_rects};
 use crate::layout::used_values::FfiCssPixelSize;
 use crate::painting::ffi::render_state_has_paintable_row;
+use crate::painting::hit_test::to_css_point;
 use crate::painting::paint_read::{GeometryRead as _, PaintRead, PaintRow};
 use crate::painting::paintable_data::{
     SELECTION_STATE_END, SELECTION_STATE_FULL, SELECTION_STATE_START, SELECTION_STATE_START_AND_END,
 };
-use crate::painting::viewport_mapping::{ResolvedViewportMapping, ViewportMapping, resolved_viewport_mapping};
+use crate::painting::viewport_mapping::{
+    ResolvedViewportMapping, ViewportMapping, ViewportSpace, resolved_viewport_mapping,
+};
+use crate::painting::visual_context::ClipBehavior;
 use crate::painting::{client_rects, paintable_geometry, style_queries};
 use crate::render_state::{DocumentHost, ScriptForcedRead};
 use crate::stage::MainThread;
 use crate::stage::OnMainThread;
 use libcompositing_rust::scrolling::AsyncScrollNodeKind;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// Mints the forced read of a script call that reaches the host through this module.
 pub(crate) struct ScriptEntry {
@@ -166,7 +168,7 @@ fn has_sticky_positioned_inclusive_ancestor(rows: &impl PaintRead, slot: NodeSlo
 fn root_and_body(element: NodeRef) -> (bool, bool) {
     let document = element.document();
     let is_root = document_element(document) == Some(element);
-    let is_body = crate::html::title::body_element(document) == Some(element);
+    let is_body = crate::html::body::body_element(document) == Some(element);
     (is_root, is_body)
 }
 
@@ -1102,23 +1104,22 @@ pub fn element_bounding_client_rect(cx: impl OnMainThread, element: &NodeCell) -
     bounding_client_rect_of(&mut main_thread, element)
 }
 
-/// The rects that getClientRects() answers for `element`, handed to `push_rect` in order, for C++.
-///
-/// # Safety
-///
-/// The element must be live, the call must be made on the main thread, and the callback must be sound to call with
-/// `context`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_client_rects(
-    element: &NodeCell,
-    context: *mut core::ffi::c_void,
-    push_rect: unsafe extern "C" fn(*mut core::ffi::c_void, FfiCssPixelRect),
-) {
-    // SAFETY: Guaranteed by the caller.
-    for rect in unsafe { element_client_rects(crate::dom::bindings::OnMainThreadByContract::new(), element) } {
-        // SAFETY: Guaranteed by the caller; the consumer copies the plain-data rect synchronously.
-        unsafe { push_rect(context, rect.into()) };
-    }
+/// How far the padding box of `element` is from its border box at the left and the top, as of layout that is up to date,
+/// or nothing where its box was not laid out.
+pub fn element_border_offset(cx: impl OnMainThread, element: &NodeCell) -> CssPixelPoint {
+    let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
+    hooks::prepare_geometry_read(&mut main_thread, element.document(), GeometryRead::DocumentState);
+    let host = host_of(&main_thread, element);
+    let Some((host, slot)) = host.and_then(|host| Some((host, layout_node(&main_thread, host, element)?))) else {
+        return CssPixelPoint::default();
+    };
+    host.read_rows(forced_read(), false, |rows| {
+        if !rows.paintable_row_is_populated(slot) {
+            return CssPixelPoint::default();
+        }
+        let (_, _, border) = crate::painting::paintable_geometry::unbroken_box_model(rows, slot);
+        CssPixelPoint::new(border.left, border.top)
+    })
 }
 
 /// The rect that getBoundingClientRect() answers for `element`, for C++.
@@ -1411,18 +1412,6 @@ pub fn range_client_rects_contain_point(cx: impl OnMainThread, range: &RangeCell
         .any(|rect| x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height)
 }
 
-/// See [`range_client_rects_contain_point`], for C++.
-///
-/// # Safety
-///
-/// The range must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_range_client_rects_contain_point(range: &RangeCell, x: f64, y: f64) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let cx = unsafe { OnMainThreadByContract::new() };
-    range_client_rects_contain_point(cx, range, x, y)
-}
-
 /// The rect that getBoundingClientRect() answers for `range`, for C++.
 ///
 /// # Safety
@@ -1434,10 +1423,9 @@ pub unsafe extern "C" fn rust_dom_range_bounding_client_rect(range: &RangeCell) 
     unsafe { range_get_bounding_client_rect(crate::dom::bindings::OnMainThreadByContract::new(), range) }
 }
 
-/// What the pointer does over the resizer of a box, in the order of EventHandler::PointerEventType.
-#[repr(u8)]
+/// What the pointer does over the resizer of a box.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum FfiResizerPointerEvent {
+pub enum ResizerPointerEvent {
     Down,
     Up,
     Move,
@@ -1455,20 +1443,15 @@ pub(crate) struct ResizeAction {
 /// Hands a pointer event to the resizer of the box in `slot` of the layout of `document`, or, given the invalid slot, to
 /// the resize the document's resizer captured the pointer for. Answers whether the resizer captures the pointer.
 /// https://drafts.csswg.org/css-ui#resize
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_resizer_pointer_event(
+pub fn resizer_pointer_event(
+    cx: impl OnMainThread,
     document: &NodeCell,
     slot: NodeSlotId,
-    event: FfiResizerPointerEvent,
+    event: ResizerPointerEvent,
     is_primary_button: bool,
-    position: crate::layout::used_values::FfiCssPixelPoint,
+    position: CssPixelPoint,
 ) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
     let Some(action_slot) = resize_action(&main_thread, document) else {
         return false;
     };
@@ -1477,10 +1460,10 @@ pub unsafe extern "C" fn rust_dom_resizer_pointer_event(
     } else {
         None
     };
-    if event == FfiResizerPointerEvent::Cancel {
+    if event == ResizerPointerEvent::Cancel {
         return false;
     }
-    if event == FfiResizerPointerEvent::Move {
+    if event == ResizerPointerEvent::Move {
         if action.is_none() {
             return false;
         }
@@ -1501,7 +1484,6 @@ pub unsafe extern "C" fn rust_dom_resizer_pointer_event(
     let Some(element) = element.filter(|element| element.is_connected()) else {
         return false;
     };
-    let position = CssPixelPoint::from(position);
     let action = match action {
         None => {
             let initial_border_box_size = host_of(&main_thread, element)
@@ -1524,7 +1506,7 @@ pub unsafe extern "C" fn rust_dom_resizer_pointer_event(
             action
         }
     };
-    if event == FfiResizerPointerEvent::Up {
+    if event == ResizerPointerEvent::Up {
         return false;
     }
     if let Some(action_slot) = resize_action(&main_thread, document) {
@@ -1540,13 +1522,10 @@ fn resize_action<'a>(
     host_of(main_thread, document).map(|host| &host.host_tables().resize_action)
 }
 
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_cancel_resize_if_target_removed(document: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, document) = unsafe { main_thread_and_node(document) };
+/// Ends the resize that the resizer of `document` captured the pointer for, where its element was removed, and answers
+/// whether it did.
+pub fn cancel_resize_if_target_removed(cx: impl OnMainThread, document: &NodeCell) -> bool {
+    let (main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
     let Some(action_slot) = resize_action(&main_thread, document) else {
         return false;
     };
@@ -1747,8 +1726,7 @@ pub fn append_pending_scroll_event(
     event_type: PendingScrollEventType,
 ) -> bool {
     let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
-    // SAFETY: The caller keeps the target alive for the call.
-    let target = unsafe { EventTargetRef::from_cell(target, &main_thread) };
+    let target = EventTargetRef::from_cell(target, &main_thread);
     append_pending_scroll_event_at(&mut main_thread, document, target, event_type)
 }
 
@@ -2185,8 +2163,8 @@ impl<'a> ScrollBox<'a> {
     ) -> (CssPixelPoint, bool) {
         let (mut main_thread, document, host) = self.main_thread_document_and_host();
         // SAFETY: The nodes are live, as the caller holds them.
-        let [focused_node, targeted_element] = [focused_node, targeted_element]
-            .map(|node| node.map(|node| unsafe { NodeRef::from_cell(node, &main_thread) }));
+        let [focused_node, targeted_element] =
+            [focused_node, targeted_element].map(|node| node.map(|node| NodeRef::from_cell(node, &main_thread)));
         let selection = crate::css::scroll_state::snapped_areas_of_scroll_container(document, id);
         let destination = render_state_has_paintable_row(host, self.slot)
             .then(|| {
@@ -2220,8 +2198,7 @@ impl<'a> ScrollBox<'a> {
     pub fn of_node(cx: OnMainThreadByContract, document: &'a NodeCell, node: &NodeCell) -> Option<Self> {
         let (main_thread, document_ref) = crate::dom::bindings::main_thread_and_node(cx, document);
         let host = document_and_host(&main_thread, document_ref)?;
-        // SAFETY: The node is live, as the caller holds it.
-        let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+        let node = NodeRef::from_cell(node, &main_thread);
         let slot = if node == document_ref {
             host.row_identities(forced_read()).bound_viewport_row()?
         } else {
@@ -2248,6 +2225,29 @@ impl<'a> ScrollBox<'a> {
         self.with_slot(crate::painting::ffi::render_state_box_ending_scroll_chain(
             host, self.slot, delta_x, delta_y,
         ))
+    }
+
+    /// What names the scroll containers around the box, this one included, innermost first.
+    pub fn scroll_chain(self) -> Vec<libcompositing_rust::scrolling::AsyncScrollNodeStableID> {
+        let (mut main_thread, document, host) = self.main_thread_document_and_host();
+        let boxes = core::iter::successors(Some(self), |scroll_box| scroll_box.containing_block());
+        boxes
+            .filter(|scroll_box| {
+                host.read_rows(forced_read(), false, |rows| {
+                    crate::painting::style_queries::is_scroll_container(rows, scroll_box.slot)
+                })
+            })
+            .filter_map(|scroll_box| {
+                crate::dom::box_description::async_scroll_node_stable_id(
+                    &mut main_thread,
+                    document,
+                    host,
+                    forced_read(),
+                    scroll_box.slot,
+                )
+            })
+            .map(Into::into)
+            .collect()
     }
 
     pub fn is_viewport(self) -> bool {
@@ -2327,14 +2327,140 @@ impl<'a> ScrollBox<'a> {
     }
 
     pub fn absolute_padding_box_rect(self) -> CssPixelRect {
-        let mut rect = FfiCssPixelRect::default();
-        crate::layout::script_entries::layout_script_paintable_absolute_padding_box_rect(
-            self.host(),
-            self.slot,
-            &mut rect,
-        );
-        rect.into()
+        crate::layout::script_entries::paintable_absolute_padding_box_rect(self.host(), self.slot)
     }
+}
+
+/// What the coordinates of a mouse event are computed from: the committed layout of the active document of a navigable.
+pub struct MouseEventGeometry<'a> {
+    main_thread: &'a MainThread<'a>,
+    host: Option<&'a DocumentHost>,
+    viewport_mapping: ResolvedViewportMapping,
+    /// The values of the scrollX and scrollY attributes of the document's Window, or zero without a navigable.
+    pub scroll_offset: CssPixelPoint,
+}
+
+impl<'a> MouseEventGeometry<'a> {
+    /// The geometry of `document` with `facts`, which were just read.
+    pub(crate) fn of_document(main_thread: &'a MainThread<'a>, document: NodeRef, facts: &GeometryReadFacts) -> Self {
+        let host = document_and_host(main_thread, document);
+        // NB: Making a viewport mapping brings the document's visual context tree up to date, which can compact it and
+        //     move a box's visual context to other nodes, so the visual contexts of the boxes are read after it.
+        let viewport_mapping = match host {
+            Some(host) if facts.is_rendered => {
+                let read = host.begun_read_of_script_call(forced_read());
+                resolved_viewport_mapping(main_thread, host, read, facts.device_pixels_per_css_pixel as f32)
+            }
+            _ => ResolvedViewportMapping::unmapped(),
+        };
+        Self {
+            main_thread,
+            host,
+            viewport_mapping,
+            scroll_offset: CssPixelPoint::new(
+                CssPixels::from_raw(facts.viewport_x),
+                CssPixels::from_raw(facts.viewport_y),
+            ),
+        }
+    }
+
+    /// The offset of an event at `viewport_position` whose target has the box in `slot`, or none if that box is not
+    /// committed.
+    pub fn offset_in_box(&self, slot: NodeSlotId, viewport_position: CssPixelPoint) -> Option<CssPixelPoint> {
+        mouse_event_offset_in_box(self.host?, slot, &self.viewport_mapping, viewport_position)
+    }
+
+    /// The offsetX and offsetY of an event at `viewport_position` that is dispatched to `target`, a node of the
+    /// document, or none if the target has no layout node, or is of another document.
+    /// https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsetx
+    pub fn offset(&self, target: &NodeCell, viewport_position: CssPixelPoint) -> Option<CssPixelPoint> {
+        let host = self.host?;
+        let target = NodeRef::from_cell(target, self.main_thread);
+        if !document_and_host(self.main_thread, target.document()).is_some_and(|other| core::ptr::eq(other, host)) {
+            return None;
+        }
+        let slot = if target.is_document() {
+            host.row_identities(forced_read()).bound_viewport_row()?
+        } else {
+            layout_node(self.main_thread, host, target)?
+        };
+        Some(
+            mouse_event_offset_in_box(host, slot, &self.viewport_mapping, viewport_position)
+                .unwrap_or(viewport_position),
+        )
+    }
+
+    /// The position in the viewport of the content navigable that the box in `slot` shows, of `position` in the visual
+    /// viewport of the document, or none if that box shows no content navigable.
+    pub(crate) fn position_in_content_navigable(
+        &self,
+        slot: NodeSlotId,
+        position: CssPixelPoint,
+    ) -> Option<CssPixelPoint> {
+        let host = self.host?;
+        let shows_content_navigable = host.row_identities(forced_read()).shell_facts(slot)?.kind
+            == NodeKind::NavigableContainerViewport
+            && render_state_has_paintable_row(host, slot);
+        if !shows_content_navigable {
+            return None;
+        }
+        let (context, rect) = host.read_rows(forced_read(), false, |rows| {
+            let context = rows.paintable_data(slot).accumulated_visual_context;
+            (context, paintable_geometry::absolute_rect_or_default(rows, slot))
+        });
+        let local = self
+            .viewport_mapping
+            .mapping()
+            .point_to_local(context, position, ViewportSpace::VisualViewport, ClipBehavior::Ignore)
+            .map_or(position, to_css_point);
+        Some(CssPixelPoint::new(local.x - rect.x, local.y - rect.y))
+    }
+}
+
+/// Runs `body` with the geometry that the coordinates of the mouse events in `document` are computed from. Layout is
+/// used as it is, which is that of the hit test that found the targets, or as the caller brought it up to date.
+pub fn with_mouse_event_geometry<R>(
+    cx: impl OnMainThread,
+    document: &NodeCell,
+    body: impl FnOnce(&MouseEventGeometry<'_>) -> R,
+) -> R {
+    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    let facts = hooks::prepare_geometry_read(&mut main_thread, document, GeometryRead::DocumentState);
+    body(&MouseEventGeometry::of_document(&main_thread, document, &facts))
+}
+
+/// The offsetX and offsetY of a mouse event at `viewport_position` whose target has the box in `slot`, or none if that
+/// box is not committed.
+/// https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsetx
+pub(crate) fn mouse_event_offset_in_box(
+    host: &DocumentHost,
+    slot: NodeSlotId,
+    viewport_mapping: &ResolvedViewportMapping,
+    viewport_position: CssPixelPoint,
+) -> Option<CssPixelPoint> {
+    if !render_state_has_paintable_row(host, slot) {
+        return None;
+    }
+    // The position where the event occurred, ignoring the transforms that apply to the element and its ancestors,
+    // relative to the origin of the padding edge of the target node.
+    let context = host.read_rows(forced_read(), false, |rows| {
+        rows.paintable_data(slot).accumulated_visual_context
+    });
+    let position = viewport_mapping
+        .mapping()
+        .point_to_local(
+            context,
+            viewport_position,
+            ViewportSpace::LayoutViewport,
+            ClipBehavior::Ignore,
+        )
+        .map_or(viewport_position, to_css_point);
+    let origin = crate::painting::ffi::inline_paintable_first_piece_position(host, slot).unwrap_or_else(|| {
+        host.read_rows(forced_read(), false, |rows| {
+            paintable_geometry::first_fragment_padding_box_rect(rows, slot).location()
+        })
+    });
+    Some(CssPixelPoint::new(position.x - origin.x, position.y - origin.y))
 }
 
 // https://drafts.csswg.org/css-scroll-snap-1/#re-snap

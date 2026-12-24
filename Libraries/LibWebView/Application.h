@@ -38,6 +38,7 @@
 #include <LibIPC/File.h>
 #include <LibIPC/Forward.h>
 #include <LibIPC/Reply.h>
+#include <LibIPC/ReplyScope.h>
 #include <LibMain/Main.h>
 #include <LibRequests/Forward.h>
 #include <LibURL/URL.h>
@@ -458,8 +459,8 @@ public:
     void show_context_in_remote_layer(u64 remote_layer_id, Optional<Web::CompositorContextId>, Compositing::RemoteLayerWaitForFrame);
     void set_remote_layer_fit(u64 remote_layer_id, Optional<Gfx::IntSize> fit_within);
     void begin_synchronized_resize(u64 remote_layer_id, u64 token);
-    void await_synchronized_resize_frame(u64 remote_layer_id, u64 token, Gfx::IntSize, Function<void(IPC::ReplyOr<void>)> on_reply);
-    void commit_synchronized_resize(u64 remote_layer_id, u64 token, Function<void(IPC::ReplyOr<void>)> on_reply);
+    void await_synchronized_resize_frame(u64 remote_layer_id, u64 token, Gfx::IntSize, IPC::ReplyCallback<void> on_reply);
+    void commit_synchronized_resize(u64 remote_layer_id, u64 token, IPC::ReplyCallback<void> on_reply);
     void take_frame_snapshot(Web::CompositorContextId, Function<void(Optional<Gfx::ShareableBitmap>)>);
     // Asks the Compositor for a screenshot that the page names the context and area of once it is sent the request. The
     // callback is called once the Compositor answers, or the page's process says it won't name them, or goes away.
@@ -929,6 +930,8 @@ private:
         WeakPtr<WebContentClient> client;
         Web::PageId page_id;
         Function<void(Optional<Gfx::ShareableBitmap>)> callback;
+        // The request to the Compositor, if it was asked already.
+        OwnPtr<IPC::ReplyScope> request {};
     };
     void ask_compositor_for_screenshot(Compositing::ScreenshotRequestId, i32 web_content_connection_id);
     void did_take_screenshot(Compositing::ScreenshotRequestId, Optional<Gfx::ShareableBitmap>);
@@ -993,14 +996,8 @@ private:
     // The RequestServer clients of the UI process itself, which may use the cookies of any site.
     HashTable<int> m_unrestricted_request_server_clients;
 
-    struct PromptForCredentials {
-        WeakPtr<ViewImplementation> view;
-        Optional<u64> authentication_request;
-    };
-    void prompt_for_credentials(int client_id, u64 prompt_id, ViewImplementation&, NonnullRefPtr<BrowsingSession>, Utf16String top_level_site, URL::URL, ByteString realm, Function<void(Optional<u64> entry_id)> on_complete);
-    void close_prompt_for_credentials(int client_id, u64 prompt_id);
-    // The prompts of each RequestServer client, by the ID the client gave them.
-    HashMap<int, HashMap<u64, PromptForCredentials>> m_prompts_for_credentials;
+    // Has the user asked for the credentials that a RequestServer client requests.
+    static void prompt_for_credentials(ViewImplementation&, NonnullRefPtr<BrowsingSession>, Utf16String top_level_site, URL::URL, ByteString realm, IPC::Reply<Optional<u64>>);
 
     // Whether a RequestServer client may use cookies in the given context for a request for url.
     bool request_server_client_may_use_cookies_in(int client_id, Optional<HTTP::Cookie::PartitionContext> const&) const;

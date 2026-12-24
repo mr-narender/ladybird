@@ -148,7 +148,7 @@ pub(crate) fn host_of(document: NodeRef) -> &'static DocumentHost {
 /// `cell` must be a live node, and the call made on the main thread.
 pub(super) unsafe fn node(cell: &NodeCell) -> NodeRef {
     // SAFETY: Guaranteed by the caller.
-    unsafe { NodeRef::from_cell(cell, &main_thread()) }
+    NodeRef::from_cell(cell, &unsafe { main_thread() })
 }
 
 pub(super) fn flush_deferred_style_change_event(document: NodeRef) {
@@ -725,6 +725,7 @@ pub(super) fn add_owner(sheet: &NativeStyleSheet, owner: NodeRef) {
     //     walk the owners before it.
     let had_document_owner = owner.is_document() && sheet.has_document_owner();
     sheet.add_owner(owner);
+    super::scope_sheets::note_possible_layers(owner, sheet);
     let document = owner.document();
     document.document_core().note_style_sheet_set_change();
 
@@ -1520,14 +1521,5 @@ mod ffi_test_stubs {
     #[unsafe(no_mangle)]
     extern "C" fn web_css_layout_node_arena_host(_: &NodeCell, _: bool) -> *const c_void {
         std::ptr::null()
-    }
-    #[unsafe(no_mangle)]
-    extern "C" fn web_css_note_counter_style_scope_to_settle(_: &NodeCell) {}
-    #[unsafe(no_mangle)]
-    extern "C" fn web_css_for_each_shadow_root(
-        _: &NodeCell,
-        _: *mut c_void,
-        _: unsafe extern "C" fn(*mut c_void, &NodeCell),
-    ) {
     }
 }

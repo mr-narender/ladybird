@@ -72,14 +72,17 @@ public:
     Optional<Gfx::FloatRect> drag_image_for_testing(ConnectionFromWebContent&, Web::CompositorContextId, Gfx::IntPoint pixel, Optional<Gfx::Color>& pixel_color);
     // Hands the logic in Rust the end of the client's video presentation channel that shows its videos.
     void connect_video_presentation(WebContentClientId, IPC::ChannelEnd<VideoPresentationClientEndpoint> const&);
-    void add_animated_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId, AnimatedImage::Description);
-    void remove_animated_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId);
-    void start_animated_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId);
-    void stop_animated_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId);
-    void animated_image_frames_decoded(ConnectionFromWebContent&, i64 session_id, Vector<NonnullRefPtr<Gfx::Bitmap>>);
-    void animated_image_decode_failed(ConnectionFromWebContent&, i64 session_id);
-    // The client's images lost the decoder their sessions were on. Each keeps the frame it shows.
-    void animated_image_decoder_lost(ConnectionFromWebContent&);
+    void register_animated_image(ConnectionFromWebContent&, Compositing::EncodedImageResource const&);
+    void unregister_animated_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId);
+    void set_image_animation_start_time(ConnectionFromWebContent&, Compositing::ImageFrameResourceId, Optional<MonotonicTime>);
+    void animated_image_frames_decoded(ConnectionFromWebContent&, Compositing::ImageFrameResourceId, Vector<NonnullRefPtr<Gfx::Bitmap>>);
+    // The client's image decoder is gone, or another one took its place.
+    void image_decoder_changed(ConnectionFromWebContent&, bool last_one_had_answered);
+
+    // The logic in Rust decides when the still images of a client are decoded, and when their pixels go again.
+    void register_still_image(ConnectionFromWebContent&, Compositing::EncodedImageResource const&, Optional<u8> reduction_denominator_of_pixels);
+    void unregister_still_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId);
+    void still_image_was_decoded(ConnectionFromWebContent&, Compositing::ImageFrameResourceId, Compositing::RegisteredImageFrame&, Optional<Gfx::DecodedImageFrame>);
     AnimatedImage const* animated_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId) const;
     // The messages of WebContent and of a presentation that the scroll and input logic takes undecoded.
     IPC::RawMessage::OutcomeInRust handle_message_from_web_content(WebContentClientId, IPC::RawMessage&);
@@ -93,15 +96,13 @@ public:
     void did_refresh_display(u64 display_id, MonotonicTime refresh_time, AK::Duration refresh_interval);
     void set_context_visibility(Web::CompositorContextId, Compositing::ContextVisibility);
     // A screenshot for the Browser of a context of the client, which names the context and area once it has handed over
-    // their frames. The Browser is answered through on_screenshot_taken.
-    void request_screenshot(Compositing::ScreenshotRequestId, ConnectionFromWebContent& client);
+    // their frames.
+    void request_screenshot(Compositing::ScreenshotRequestId, ConnectionFromWebContent& client, IPC::Reply<Optional<Gfx::ShareableBitmap>>);
     // Has each process that owns a descendant of the context in another process paint it, along with whatever lies below
     // it, and tells the client once every one of them has handed over its frames, or gone away. Only a screenshot that
     // the Browser asked the client for, of a context the client owns, has them paint.
     void prepare_remote_descendants_for_screenshot(ConnectionFromWebContent& client, Compositing::ScreenshotRequestId, Web::CompositorContextId, IPC::Reply<>);
     void screenshot_frame_ready(ConnectionFromWebContent& client, Compositing::ScreenshotRequestId, Web::CompositorContextId, Gfx::IntSize, Gfx::IntPoint origin);
-    void cancel_screenshot(Compositing::ScreenshotRequestId);
-    Function<void(Compositing::ScreenshotRequestId, Optional<Gfx::ShareableBitmap>)> on_screenshot_taken;
     Optional<Gfx::ShareableBitmap> take_frame_snapshot(Web::CompositorContextId);
     void presented_bitmap_ready_to_paint(Web::CompositorContextId, i32 bitmap_id);
 
@@ -199,7 +200,9 @@ private:
         Gfx::IntPoint origin;
     };
     void take_screenshot_of_frame(ScreenshotFrame);
+    void cancel_screenshot(Compositing::ScreenshotRequestId);
     void finish_screenshot(Compositing::ScreenshotRequestId, Optional<Gfx::ShareableBitmap>);
+    HashMap<Compositing::ScreenshotRequestId, IPC::Reply<Optional<Gfx::ShareableBitmap>>> m_screenshot_replies;
     // The screenshots waiting for their clients to name their frames.
     HashMap<Compositing::ScreenshotRequestId, WebContentClientId> m_requested_screenshots;
     u64 m_next_web_content_client_id { 1 };
@@ -220,24 +223,25 @@ private:
     u64 m_next_presentation_id { 1 };
     HashMap<PresentationId, ConnectionFromPresentation*> m_presentations_by_id;
 
-    // A screenshot that waits for the video sinks it draws to catch up to their clocks, ticking or not.
+    // A screenshot that waits for the video sinks it draws to catch up to their clocks, ticking or not, and for the still
+    // images it draws to be decoded.
     struct PendingScreenshot {
         ScreenshotFrame frame;
         Gfx::ShareableBitmap target_bitmap;
+        MonotonicTime waits_since;
         RefPtr<Core::Timer> deadline;
     };
-    void paint_screenshots_whose_sinks_have_caught_up();
+    void paint_screenshots_whose_content_is_ready();
     void paint_pending_screenshot(u64 screenshot_id);
     HashMap<u64, PendingScreenshot> m_pending_screenshots;
     bool m_screenshot_check_is_scheduled { false };
     u64 m_next_pending_screenshot_id { 1 };
 
     AnimatedImage* animated_image_mutable(ConnectionFromWebContent&, Compositing::ImageFrameResourceId);
-    AnimatedImage* animated_image_with_session(ConnectionFromWebContent&, i64 session_id);
+    template<typename Callback>
+    void for_each_context_drawing_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId, Callback);
     bool animated_image_is_drawn(ConnectionFromWebContent*, Compositing::ImageFrameResourceId);
     void show_animated_image_frame(ConnectionFromWebContent*, Compositing::ImageFrameResourceId, Gfx::DecodedImageFrame const&);
-    // A frame that names an animated image brings frame 0 with it, whichever frame the image is at.
-    void show_animated_image_frames_in(PresentedContext&);
     void update_animated_images();
     void schedule_animated_image_update(AK::Duration delay);
     HashMap<ConnectionFromWebContent*, HashMap<u64, NonnullOwnPtr<AnimatedImage>>> m_animated_images;

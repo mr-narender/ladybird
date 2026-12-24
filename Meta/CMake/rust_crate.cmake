@@ -32,6 +32,30 @@ list(JOIN RUSTC_TARGET_FLAGS " " RUSTC_BINARY_TARGET_FLAGS)
 list(APPEND RUSTC_TARGET_FLAGS ${RUSTC_TARGET_PGO_FLAGS})
 list(JOIN RUSTC_TARGET_FLAGS " " RUSTC_TARGET_FLAGS)
 
+# The sanitizers whose runtime a Rust executable has to link where it links the C++ libraries, separated by commas. The
+# instrumented libraries call into it, but the compiler driver only links it into executables.
+set(RUST_SANITIZERS "")
+if (NOT WIN32)
+    if (ENABLE_ADDRESS_SANITIZER)
+        list(APPEND RUST_SANITIZERS address)
+    endif()
+    if (ENABLE_UNDEFINED_SANITIZER)
+        list(APPEND RUST_SANITIZERS undefined)
+    endif()
+endif()
+list(JOIN RUST_SANITIZERS "," RUST_SANITIZERS)
+
+# Whether unit tests can call into the C++ libraries. They only link shared libraries, and they are not instrumented,
+# which the memory and thread sanitizers need all of a program to be.
+set(RUST_TESTS_CAN_LINK_CXX_LIBRARIES ON)
+if (NOT BUILD_SHARED_LIBS OR ENABLE_MEMORY_SANITIZER OR ENABLE_THREAD_SANITIZER)
+    set(RUST_TESTS_CAN_LINK_CXX_LIBRARIES OFF)
+endif()
+
+# Cargo resolves dependencies before rustc sets cfg(test). Let manifests leave out dependencies
+# that only the non-test build of a crate needs, even when cargo test builds the whole workspace.
+set(RUSTC_TEST_TARGET_FLAGS "${RUSTC_TARGET_FLAGS} --cfg ladybird_unit_tests")
+
 # import_rust_crate(MANIFEST_PATH path/to/Cargo.toml CRATE_NAME name [PANIC_UNWIND] [NO_AK] [NO_DEFAULT_FEATURES]
 #                   [SEPARATE_TARGET_DIR] [FEATURES feature...] [KEEP_SYMBOLS symbol...]
 #                   [ENVIRONMENT VARIABLE=value...] [GENERATED_SOURCES file...])
@@ -372,14 +396,26 @@ function(build_rust_binary)
     endif()
 endfunction()
 
+# test_rust_crate(MANIFEST_PATH path/to/Cargo.toml CRATE_NAME name [LINKS_AK] [ENVIRONMENT VARIABLE=value...])
+#
+# Adds the target <crate>-test, which runs the unit tests of the crate.
+# LINKS_AK is for a crate whose tests call functions of the ak crate that C++ implements. Builds in which tests cannot
+# link the C++ libraries do not have the target.
 function(test_rust_crate)
-    cmake_parse_arguments(PARSE_ARGV 0 ARG "" "MANIFEST_PATH;CRATE_NAME" "ENVIRONMENT")
+    cmake_parse_arguments(PARSE_ARGV 0 ARG "LINKS_AK" "MANIFEST_PATH;CRATE_NAME" "ENVIRONMENT")
+    if (ARG_LINKS_AK)
+        if (NOT RUST_TESTS_CAN_LINK_CXX_LIBRARIES)
+            return()
+        endif()
+        list(APPEND ARG_ENVIRONMENT "LADYBIRD_LIBRARY_DIRECTORY=$<TARGET_LINKER_FILE_DIR:AK>")
+    endif()
     _rust_crate_common_setup(
         MANIFEST_PATH "${ARG_MANIFEST_PATH}"
         CRATE_NAME ${ARG_CRATE_NAME}
         TARGET_DIR "${CMAKE_BINARY_DIR}/cargo/tests/${ARG_CRATE_NAME}"
+        UNIT_TEST
     )
-    list(APPEND cargo_env ${ARG_ENVIRONMENT})
+    list(APPEND cargo_env ${ARG_ENVIRONMENT} "LADYBIRD_SANITIZERS=${RUST_SANITIZERS}")
     # A test binary that links Ladybird's C++ libraries can also hold Rust definitions of their symbols, such as the
     # stubs of LibMedia's test support. The Unix linkers let those take precedence, and MSVC has to be told to allow it.
     if (MSVC)
@@ -415,7 +451,7 @@ endfunction()
 
 # Shared cargo setup for Rust build and test targets.
 function(_rust_crate_common_setup)
-    cmake_parse_arguments(PARSE_ARGV 0 ARG "BINARY" "MANIFEST_PATH;CRATE_NAME;TARGET_DIR;LIBRARY_TARGET_DIR;NO_AK" "")
+    cmake_parse_arguments(PARSE_ARGV 0 ARG "BINARY;UNIT_TEST" "MANIFEST_PATH;CRATE_NAME;TARGET_DIR;LIBRARY_TARGET_DIR;NO_AK" "")
 
     set(manifest_path "${CMAKE_CURRENT_SOURCE_DIR}/${ARG_MANIFEST_PATH}")
 
@@ -459,6 +495,8 @@ function(_rust_crate_common_setup)
 
     if (ARG_BINARY)
         set(rustc_target_flags "${RUSTC_BINARY_TARGET_FLAGS}")
+    elseif (ARG_UNIT_TEST)
+        set(rustc_target_flags "${RUSTC_TEST_TARGET_FLAGS}")
     else()
         set(rustc_target_flags "${RUSTC_TARGET_FLAGS}")
     endif()

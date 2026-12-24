@@ -49,7 +49,6 @@
 #include <LibWeb/CSS/StyleValues/StyleValueList.h>
 #include <LibWeb/CSS/Zoom.h>
 #include <LibWeb/ComputedValuesRustFFI.h>
-#include <LibWeb/DOM/Attr.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ShadowRoot.h>
@@ -71,7 +70,7 @@
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/RenderingStats.h>
-#include <LibWeb/SVG/SVGElement.h>
+#include <LibWeb/SVG/SVGUseElement.h>
 #include <LibWeb/StyleValueRustFFI.h>
 #include <LibWeb/ValueParserRustFFI.h>
 #include <LibWeb/WebDriver/JSON.h>
@@ -190,8 +189,8 @@ void StyleComputer::end_style_record_view_epoch() const
 void StyleEngineFFI::web_css_publish_attribute_facts_of_registered_element(DOM::Node const* node)
 {
     auto& element = const_cast<DOM::Element&>(as<DOM::Element>(*node));
-    if (auto* svg_element = as_if<SVG::SVGElement>(element))
-        Layout::RustFFI::rust_svg_publish_attribute_facts(svg_element->document().layout_node_arena().host(), svg_element);
+    if (element.is_svg_element())
+        Layout::RustFFI::rust_svg_publish_attribute_facts(element.document().layout_node_arena().host(), &element);
     else if (auto* mathml_element = as_if<MathML::MathMLElement>(element))
         DOM::RustFFI::rust_mathml_publish_attribute_facts(mathml_element->document().layout_node_arena().host(), mathml_element);
 }
@@ -215,8 +214,14 @@ void StyleComputer::prepare_elements_for_style_computation()
             break;
         for (auto style_node : elements) {
             auto element = element_for_style_node(style_node);
-            if (element && element->is_connected())
-                element->prepare_for_style_computation({});
+            if (!element || !element->is_connected())
+                continue;
+            if (is<SVG::SVGUseElement>(*element))
+                DOM::RustFFI::rust_svg_use_element_prepare_for_style_computation(element.ptr());
+            else if (is<HTML::HTMLDetailsElement>(*element))
+                DOM::RustFFI::rust_html_details_create_default_summary_if_needed(element.ptr());
+            else if (is<HTML::HTMLImageElement>(*element))
+                DOM::RustFFI::rust_html_image_create_alt_text_shadow_tree_if_needed(element.ptr());
         }
     }
 }
@@ -344,7 +349,6 @@ struct StyleComputer::AnimationSample {
     Vector<u8> document_supported_color_scheme_codes;
     // The custom-property environments whose stores the input names.
     RefPtr<CustomPropertyData const> custom_property_data;
-    RefPtr<CustomPropertyData const> base_custom_property_data;
     RefPtr<CustomPropertyData const> inheritance_custom_property_data;
     ComputedValuesFFI::FfiStyleComputationEnvironment environment {};
     ComputedValuesFFI::FfiHostAnimationSample input {};
@@ -430,12 +434,13 @@ NonnullOwnPtr<StyleComputer::AnimationSample> StyleComputer::begin_animation_sam
     // composes over them with the overlay of the sample before peeled off, and a keyframe saying `inherit` takes
     // the environment the element inherits.
     auto& custom_property_data = sample->custom_property_data;
-    auto& base_custom_property_data = sample->base_custom_property_data;
     auto& inheritance_custom_property_data = sample->inheritance_custom_property_data;
     custom_property_data = abstract_element.custom_property_data();
-    base_custom_property_data = custom_property_data;
-    if (base_custom_property_data && abstract_element.custom_property_data_is_animation_overlay())
-        base_custom_property_data = base_custom_property_data->parent();
+    // The sample keeps the store alive, and an overlay keeps its base alive in turn.
+    auto const* custom_property_store = custom_property_data ? custom_property_data->rust_store() : nullptr;
+    auto const* base_custom_property_store = custom_property_store;
+    if (custom_property_store && abstract_element.custom_property_data_is_animation_overlay())
+        base_custom_property_store = ComputedValuesFFI::rust_custom_property_store_chain_parent(custom_property_store);
     auto inheritance_parent = abstract_element.element_to_inherit_style_from();
     inheritance_custom_property_data = inheritance_parent.has_value() ? inheritance_parent->custom_property_data() : nullptr;
 
@@ -483,8 +488,8 @@ NonnullOwnPtr<StyleComputer::AnimationSample> StyleComputer::begin_animation_sam
         .animations = &abstract_element.element().ensure_animations(),
         .working_set = &working_set,
         .style_record = abstract_element.installed_style().record_pointer(),
-        .custom_property_store = custom_property_data ? custom_property_data->rust_store() : nullptr,
-        .base_custom_property_store = base_custom_property_data ? base_custom_property_data->rust_store() : nullptr,
+        .custom_property_store = custom_property_store,
+        .base_custom_property_store = base_custom_property_store,
         .inheritance_custom_property_store = inheritance_custom_property_data ? inheritance_custom_property_data->rust_store() : nullptr,
         .custom_property_environments = {
             custom_property_data ? custom_property_data->identity() : 0,
@@ -545,10 +550,17 @@ bool StyleComputer::animated_custom_properties_may_move(DOM::AbstractElement abs
     return changes <= ordinary_change_limit + animated_above;
 }
 
+static RefPtr<CustomPropertyData const> animated_custom_property_overlay(DOM::AbstractElement const& abstract_element)
+{
+    if (!abstract_element.custom_property_data_is_animation_overlay())
+        return nullptr;
+    return abstract_element.custom_property_data();
+}
+
 void StyleComputer::stop_publishing_animated_custom_properties(DOM::AbstractElement abstract_element) const
 {
-    auto data = abstract_element.custom_property_data();
-    if (!data || !abstract_element.custom_property_data_is_animation_overlay())
+    auto data = animated_custom_property_overlay(abstract_element);
+    if (!data)
         return;
     if (!animated_custom_properties_may_move(abstract_element, data->declared_count()))
         return;
@@ -558,16 +570,16 @@ void StyleComputer::stop_publishing_animated_custom_properties(DOM::AbstractElem
 
 void StyleComputer::publish_animated_custom_properties(ComputedValuesFFI::AnimationWorkingSet const& working_set, ComputedValuesFFI::FfiHostAnimationSampleResult const& result, DOM::AbstractElement abstract_element) const
 {
+    if (result.animated_custom_property_count == 0) {
+        stop_publishing_animated_custom_properties(abstract_element);
+        return;
+    }
+
     auto data = abstract_element.custom_property_data();
     bool const holds_animation_overlay = data && abstract_element.custom_property_data_is_animation_overlay();
     RefPtr<CustomPropertyData const> base = data;
     if (holds_animation_overlay)
         base = data->parent();
-
-    if (result.animated_custom_property_count == 0) {
-        stop_publishing_animated_custom_properties(abstract_element);
-        return;
-    }
 
     auto const* overlay = ComputedValuesFFI::rust_animation_working_set_custom_property_overlay(&working_set, holds_animation_overlay ? data->rust_store() : nullptr, base ? base->rust_store() : nullptr);
     if (!overlay)
@@ -660,14 +672,7 @@ void StyleComputer::compose_installed_engine_record(Layout::BegunRead const& rea
         stop_publishing_animated_custom_properties(abstract_element);
         return;
     }
-    auto const& style = abstract_element.installed_style();
-    if (!style)
-        return;
-    Animations::AnimationUpdateContext::ElementData element_data { style, create_animation_working_set(style) };
-    element_data.base_is_current = true;
-    Animations::AnimationUpdateContext context;
-    context.elements.set(abstract_element, move(element_data));
-    context.publish();
+    Animations::AnimationUpdateContext::sample_installed_style(abstract_element);
 }
 
 static Optional<double> collect_dimension_attribute(Vector<PresentationalHint>& properties, DOM::Element const& element, Utf16FlyString const& attribute_name, CSS::PropertyID property_id)
@@ -725,9 +730,6 @@ Optional<StyleComputer::SampledAnimationOverlay> StyleComputer::sample_transitio
         return {};
     auto& element = abstract_element.element();
     auto pseudo_element = abstract_element.pseudo_element();
-
-    if (before_change_style)
-        record_transition_baseline_for_later_passes(element.style_node_id(), pseudo_element, before_change_style);
 
     // OPTIMIZATION: The transition entries and existing transitions `start_needed_transitions` decides over, plus this
     //               element's own provisional states. With none of them there is nothing to decide, and the
@@ -817,8 +819,8 @@ RequiredInvalidationAfterStyleChange StyleComputer::install_transition_sample(La
     element.refresh_computed_style(read, pseudo_element, InstalledStyle::adopt(publication.record));
     if (auto* layout_node = pseudo_element.has_value() ? element.pseudo_element_unsafe_layout_node(read, *pseudo_element) : element.unsafe_layout_node(read))
         layout_node->apply_animated_style(element.installed_style(pseudo_element), publication.invalidation);
-    if (auto* svg_element = as_if<SVG::SVGElement>(element); svg_element && !pseudo_element.has_value())
-        svg_element->note_svg_paint_resource_description_may_have_changed();
+    if (element.is_svg_element() && !pseudo_element.has_value())
+        DOM::RustFFI::rust_svg_element_style_changed(&element);
     return decode_style_invalidation(publication.invalidation.invalidation);
 }
 
@@ -889,9 +891,7 @@ AnimationWorkingSet StyleComputer::start_needed_transitions(Layout::BegunRead co
     if (pseudo_element.has_value())
         pseudo_element_serialization = Utf16FlyString { serialize_pseudo_element(*pseudo_element) };
     auto slot = Animations::Animatable::owner_slot(pseudo_element);
-    auto overlay = abstract_element.custom_property_data();
-    if (!abstract_element.custom_property_data_is_animation_overlay())
-        overlay = nullptr;
+    auto overlay = animated_custom_property_overlay(abstract_element);
     Animations::RustFFI::FfiTransitionStep step {
         .animations = &element.ensure_animations(),
         .owner = transition_owner(abstract_element),
@@ -924,9 +924,10 @@ AnimationWorkingSet StyleComputer::start_needed_transitions(Layout::BegunRead co
     //               changes to the effect stack require rebuilding the overlay.
     auto working_set = create_animation_working_set(abstract_element.installed_style());
     ComputedValuesFFI::rust_animation_working_set_clear_animated_properties(working_set.ptr());
-    GC::RootVector<Animations::EffectRef> effects;
+    GC::RootVector<Animations::EffectRef, 1> effects;
+    effects.ensure_capacity(animations.size());
     for (auto const& animation : animations)
-        effects.append(*animation.effect());
+        effects.unchecked_append(*animation.effect());
     if (!effects.is_empty())
         collect_animations_into(read, abstract_element, effects, *working_set.ptr());
     else
@@ -951,7 +952,7 @@ InstalledStyle StyleComputer::starting_style(Layout::BegunRead const& read, DOM:
     // An element that is not rendered after the change has no starting style.
     if (has_flag(abstract_element.installed_style().dependency_flags(), StyleRecordDependencyFlag::InDisplayNoneSubtree))
         return {};
-    if (!m_style_engine.has_starting_style_rules())
+    if (!m_style_engine.last_style_update_has_starting_style_rules())
         return {};
 
     auto const node = abstract_element.element().style_node_id();
@@ -1002,7 +1003,7 @@ Vector<PresentationalHint> StyleComputer::collect_presentational_hint_properties
     element.append_presentational_hints(properties);
     if (element.supports_dimension_attributes()) {
         auto const& dimension_source = is<HTML::HTMLImageElement>(element)
-            ? static_cast<HTML::HTMLImageElement const&>(element).dimension_attribute_source()
+            ? as<DOM::Element>(*DOM::RustFFI::rust_html_image_dimension_attribute_source(&element))
             : element;
         auto width = collect_dimension_attribute(properties, dimension_source, HTML::AttributeNames::width, CSS::PropertyID::Width);
         auto height = collect_dimension_attribute(properties, dimension_source, HTML::AttributeNames::height, CSS::PropertyID::Height);
@@ -1169,6 +1170,11 @@ void StyleComputer::publish_sampled_animation_overlays(Layout::BegunRead const& 
     // The engine composes each overlay over the record the element installed, rebuilding only the groups the overlay
     // writes, compares it with that record, and publishes it, answering the view of the record it published.
     VERIFY(overlays.size() == publications.size());
+
+    // OPTIMIZATION: A refresh can leave every element with its installed values.
+    if (overlays.is_empty())
+        return;
+
     Vector<StyleEngineFFI::FfiAnimationOverlayPublicationInput, 1> inputs;
     inputs.ensure_capacity(overlays.size());
     for (auto const& [abstract_element, working_set] : overlays) {

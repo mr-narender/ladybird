@@ -11,7 +11,7 @@
 //! change.
 
 use super::StyleEngine;
-use super::atoms::{AtomKey, AtomLease};
+use super::atoms::AtomLease;
 use super::bridge::{
     FfiDemandedPseudoElement, FfiElementDeclarationDelta, FfiLocalFeatureDelta, FfiPseudoElementRecordDemand,
     FfiRecordDemand, FfiRecordDemandAnswer, borrow,
@@ -194,6 +194,23 @@ impl EngineWrite {
         !matches!(self, Self::TextData { .. } | Self::EndStyleUpdate { .. })
     }
 
+    /// Whether the write is a publication, says where nodes stand in the tree whose links one publishes, or has the
+    /// engine read rows that one made before it holds.
+    pub(crate) fn goes_with_publications(&self) -> bool {
+        matches!(
+            self,
+            Self::Publish(_)
+                | Self::DomOrderLinks(_)
+                | Self::RetireTexts(_)
+                | Self::ShadowRoot { .. }
+                | Self::TreeScopeRoot { .. }
+                | Self::SlotAssignedNodes
+                | Self::TopLayerMove { .. }
+                | Self::BoxKindChange { .. }
+                | Self::MoveHover(_)
+        )
+    }
+
     pub(crate) fn apply(self, engine: &mut StyleEngine) {
         match self {
             Self::EndStyleUpdate { pinned } => {
@@ -306,15 +323,7 @@ impl EngineWrite {
                         .map_or(Default::default(), |data| data.custom_properties()),
                 );
             }
-            Self::AdoptAtom(lease) => {
-                debug_assert!(lease.is_of(engine.retained.atoms.process_atoms()));
-                let atom = match lease.key() {
-                    AtomKey::Raw(raw) => engine.intern_atom(raw).0,
-                    AtomKey::Qualified(namespace, name) => engine.intern_qualified_atom(namespace, name).0,
-                };
-                // The engine took a reference of its own, so the global atom stays the one the lease held.
-                assert_eq!(atom, lease.atom().0, "a document adopts the atom its host interned");
-            }
+            Self::AdoptAtom(lease) => engine.atoms.adopt(lease),
             Self::ParkRandomBaseValues { node, slot } => {
                 *slot.lock().expect("a parked row is never poisoned") =
                     engine.random_base_values.take_element_values(node);
@@ -422,7 +431,7 @@ pub extern "C" fn style_engine_mint_style_node(host: &DocumentHost) -> u32 {
 
 /// The host publishes the nodes' facts under the same identities it sends the engine.
 /// A shadow root can take its identity alone before any of its descendants arrive.
-pub(super) fn mint_style_nodes(host: &DocumentHost, count: usize) -> MintedElements {
+pub(crate) fn mint_style_nodes(host: &DocumentHost, count: usize) -> MintedElements {
     let nodes = host.engine_memo().identities.borrow_mut().mint_elements(count);
     host.engine_memo().projection.borrow_mut().writes().mint(nodes.iter());
     host.queue_change(ArenaChange::Engine(EngineWrite::MintStyleNodes(nodes.clone())));

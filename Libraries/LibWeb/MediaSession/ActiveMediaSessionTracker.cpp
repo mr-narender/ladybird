@@ -13,6 +13,7 @@
 #include <LibGC/Heap.h>
 #include <LibGC/RootVector.h>
 #include <LibGC/WeakInlines.h>
+#include <LibImageDecoderClient/Client.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOMURL/DOMURL.h>
@@ -512,9 +513,6 @@ void ActiveMediaSessionTracker::fetch_next_artwork()
             return;
         }
         auto on_decoded = [page = GC::Root(page), generation](Platform::DecodedImage& image) -> ErrorOr<void> {
-            // Platform artwork uses only the first frame, so release any animation session, even for a stale decode.
-            if (image.session_id != 0)
-                Platform::ImageCodecPlugin::the().stop_animation_decode(image.session_id);
             auto& tracker = page->active_media_session_tracker();
             if (generation != tracker.m_artwork_generation)
                 return {};
@@ -547,7 +545,7 @@ void ActiveMediaSessionTracker::fetch_next_artwork()
             if (generation == tracker.m_artwork_generation)
                 tracker.fetch_next_artwork();
         };
-        (void)Platform::ImageCodecPlugin::the().decode_image(bytes.get<Core::ImmutableBytes>().bytes(), {}, move(on_decoded), move(on_failed));
+        (void)Platform::ImageCodecPlugin::the().decode_image(ImageDecoderClient::share_encoded_data(bytes.get<Core::ImmutableBytes>().bytes()), {}, move(on_decoded), move(on_failed));
     });
     m_artwork_fetch_controller = Fetch::Fetching::fetch(settings, request, Fetch::Infrastructure::FetchAlgorithms::create(move(algorithms)));
 }

@@ -262,18 +262,6 @@ void View::forward_callbacks_to_ui(bool is_tab)
             }));
         };
 
-        on_request_external_url_confirmation = [this](URL::URL const& url, URL::Origin const& initiator_origin, WebView::ExternalURLHandler const& handler, Function<void(bool)> on_complete) {
-            auto* ui = ConnectionFromUI::the();
-            if (!ui) {
-                on_complete(false);
-                return;
-            }
-            push_state_to_ui();
-            FFI::async_view_request_external_url_confirmation(ui->service(), view_id(), url, initiator_origin, handler.application_name(), m_replies.track([on_complete = move(on_complete)](IPC::ReplyOr<bool> reply) {
-                on_complete(reply.value_or(false));
-            }));
-        };
-
         on_request_permission = [this](WebView::PermissionPromptRequest const& request, WebView::PermissionPromptCallback on_outcome) {
             auto* ui = ConnectionFromUI::the();
             if (!ui) {
@@ -282,20 +270,12 @@ void View::forward_callbacks_to_ui(bool is_tab)
             }
             push_state_to_ui();
             FFI::async_view_request_permission(ui->service(), view_id(), request, m_permission_replies.track([on_outcome = move(on_outcome)](IPC::ReplyOr<Web::Permissions::PromptOutcome> reply) {
-                if (!reply.is_error() || reply.error() != IPC::ReplyError::Cancelled)
+                if (!was_superseded(reply))
                     on_outcome(reply.value_or(Web::Permissions::PromptOutcome::Dismissed));
             }));
         };
 
-        on_cancel_permission_prompts = [this](ReadonlySpan<WebView::PermissionPromptRequest> requests) {
-            auto* ui = ConnectionFromUI::the();
-            if (!ui)
-                return;
-            m_permission_replies.cancel_all();
-            push_state_to_ui();
-            for (auto const& request : requests)
-                ui->send<Messages::HubClient::ViewCancelPermissionPrompt>(view_id(), request);
-        };
+        on_cancel_permission_prompts = [this] { m_permission_replies.cancel_all(); };
 
         on_request_display_capture_choice = [this](u64 choice_id, ScreenCapture::SelectionOptions options, URL::Origin const& origin_of_asking_document) {
             auto* ui = ConnectionFromUI::the();
@@ -304,15 +284,14 @@ void View::forward_callbacks_to_ui(bool is_tab)
                 return;
             }
             push_state_to_ui();
-            FFI::async_view_request_display_capture_choice(ui->service(), view_id(), choice_id, options, origin_of_asking_document, m_replies.track([this, choice_id](IPC::ReplyOr<Optional<WebView::DisplayCaptureChoice>> reply) {
-                answer_display_capture_choice(choice_id, reply.value_or({}));
+            FFI::async_view_request_display_capture_choice(ui->service(), view_id(), options, origin_of_asking_document, m_display_capture_choice.track([this, choice_id](IPC::ReplyOr<Optional<WebView::DisplayCaptureChoice>> reply) {
+                if (!was_superseded(reply))
+                    answer_display_capture_choice(choice_id, reply.value_or({}));
             }));
         };
 
-        on_withdraw_display_capture_choice = [this](u64 choice_id) {
-            if (auto* ui = ConnectionFromUI::the())
-                ui->send<Messages::HubClient::ViewWithdrawDisplayCaptureChoice>(view_id(), choice_id);
-        };
+        // NB: The Hub asks for one choice at a time in the whole browser.
+        on_withdraw_display_capture_choice = [this](u64) { m_display_capture_choice.cancel_all(); };
 
         on_request_security_key_prompt = [this](WebView::SecurityKeyPromptKind kind, String const& rp_id, ReadonlyBytes qr_code, Function<void()> on_cancel) {
             auto* ui = ConnectionFromUI::the();
@@ -365,6 +344,20 @@ void View::forward_callbacks_to_ui(bool is_tab)
             push_state_to_ui();
             FFI::async_view_request_passkey_choice(ui->service(), view_id(), kind, rp_id, options, m_replies.track([on_choice = move(on_choice)](IPC::ReplyOr<Optional<u32>> reply) {
                 on_choice(reply.value_or({}));
+            }));
+        };
+    }
+
+    if (is_tab || extension_sidebar_window().has_value() || is_extension_popup()) {
+        on_request_external_url_confirmation = [this](URL::URL const& url, URL::Origin const& initiator_origin, WebView::ExternalURLHandler const& handler, Function<void(bool)> on_complete) {
+            auto* ui = ConnectionFromUI::the();
+            if (!ui) {
+                on_complete(false);
+                return;
+            }
+            push_state_to_ui();
+            FFI::async_view_request_external_url_confirmation(ui->service(), view_id(), url, initiator_origin, handler.application_name(), m_replies.track([on_complete = move(on_complete)](IPC::ReplyOr<bool> reply) {
+                on_complete(reply.value_or(false));
             }));
         };
 
@@ -456,36 +449,39 @@ void View::forward_callbacks_to_ui(bool is_tab)
     on_enter_tooltip_area = forward_event<Messages::HubClient::ViewEnterTooltipArea>(*this);
     on_leave_tooltip_area = forward_event<Messages::HubClient::ViewLeaveTooltipArea>(*this);
     on_content_blocking_change = forward_event<Messages::HubClient::ViewContentBlockingChange>(*this);
-    on_request_alert = [this](auto const& message) {
+    on_request_alert = [this](auto const& origin, auto const& message) {
         m_dialog_replies.cancel_all();
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
-            FFI::async_view_request_alert(ui->service(), view_id(), message, m_dialog_replies.track([this](IPC::ReplyOr<void> reply) {
+            FFI::async_view_request_alert(ui->service(), view_id(), origin, message, m_dialog_replies.track([this](IPC::ReplyOr<void> reply) {
                 if (!was_superseded(reply) && has_traversable() && traversable().has_open_dialog())
                     alert_closed();
             }));
         }
     };
-    on_request_confirm = [this](auto const& message) {
+    on_request_confirm = [this](auto const& origin, auto const& message) {
         m_dialog_replies.cancel_all();
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
-            FFI::async_view_request_confirm(ui->service(), view_id(), message, m_dialog_replies.track([this](IPC::ReplyOr<bool> reply) {
+            FFI::async_view_request_confirm(ui->service(), view_id(), origin, message, m_dialog_replies.track([this](IPC::ReplyOr<bool> reply) {
                 if (!was_superseded(reply) && has_traversable() && traversable().has_open_dialog())
                     confirm_closed(reply.value_or(false));
             }));
         }
     };
-    on_request_prompt = [this](auto const& message, auto const& default_value) {
+    on_request_prompt = [this](auto const& origin, auto const& message, auto const& default_value) {
         m_dialog_replies.cancel_all();
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
-            FFI::async_view_request_prompt(ui->service(), view_id(), message, default_value, m_dialog_replies.track([this](IPC::ReplyOr<Optional<Utf16String>> reply) {
+            FFI::async_view_request_prompt(ui->service(), view_id(), origin, message, default_value, m_dialog_replies.track([this](IPC::ReplyOr<Optional<Utf16String>> reply) {
                 if (!was_superseded(reply) && has_traversable() && traversable().has_open_dialog())
                     prompt_closed(reply.value_or({}));
             }));
         }
     };
+    on_withdraw_dialog = [this] { m_dialog_replies.cancel_all(); };
+    on_withdraw_date_picker = [this] { m_date_picker_replies.cancel_all(); };
+    on_withdraw_file_picker = [this] { m_file_picker_replies.cancel_all(); };
     on_request_set_prompt_text = forward_event<Messages::HubClient::ViewRequestSetPromptText>(*this);
     on_before_browser_initiated_navigation = forward_event<Messages::HubClient::ViewBeforeBrowserInitiatedNavigation>(*this);
     on_request_accept_dialog = forward_event<Messages::HubClient::ViewRequestAcceptDialog>(*this);
@@ -506,7 +502,7 @@ void View::forward_callbacks_to_ui(bool is_tab)
     on_request_authentication = [this](auto request_id, auto const& url, auto navigates_top_level_traversable) {
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
-            FFI::async_view_request_authentication(ui->service(), view_id(), request_id, url, navigates_top_level_traversable == NavigatesTopLevelTraversable::Yes, m_replies.track([this, request_id](IPC::ReplyOr<Messages::HubClient::ViewRequestAuthenticationResponse> reply) {
+            FFI::async_view_request_authentication(ui->service(), view_id(), url, navigates_top_level_traversable == NavigatesTopLevelTraversable::Yes, m_authentication_reply.track([this, request_id](IPC::ReplyOr<Messages::HubClient::ViewRequestAuthenticationResponse> reply) {
                 if (reply.is_error() || !reply.value().username().has_value())
                     return authentication_closed(request_id, {});
                 authentication_closed(request_id, WebView::AuthenticationStore::Credentials { reply.value().username()->to_byte_string(), reply.value().password().to_byte_string() });
@@ -516,10 +512,8 @@ void View::forward_callbacks_to_ui(bool is_tab)
         }
     };
 
-    on_cancel_authentication_request = [this](auto request_id) {
-        if (auto* ui = ConnectionFromUI::the())
-            ui->send<Messages::HubClient::ViewCancelAuthenticationRequest>(view_id(), request_id);
-    };
+    // NB: The UI is asked for one authentication at a time.
+    on_cancel_authentication_request = [this](auto) { m_authentication_reply.cancel_all(); };
 
     on_page_cover_change = [this](bool is_covered) {
         if (auto* ui = ConnectionFromUI::the())
@@ -542,15 +536,13 @@ void View::forward_callbacks_to_ui(bool is_tab)
             return;
         }
         push_state_to_ui();
-        FFI::async_view_request_paste_confirmation(ui->service(), view_id(), m_replies.track([on_answer = move(on_answer)](IPC::ReplyOr<bool> reply) {
-            on_answer(reply.value_or(false));
+        FFI::async_view_request_paste_confirmation(ui->service(), view_id(), m_paste_confirmation.track([on_answer = move(on_answer)](IPC::ReplyOr<bool> reply) {
+            if (!was_superseded(reply))
+                on_answer(reply.value_or(false));
         }));
     };
 
-    on_cancel_paste_confirmation = [this] {
-        if (auto* ui = ConnectionFromUI::the())
-            ui->send<Messages::HubClient::ViewCancelPasteConfirmation>(view_id());
-    };
+    on_cancel_paste_confirmation = [this] { m_paste_confirmation.cancel_all(); };
 
     on_tab_indicator_change = forward_event<Messages::HubClient::ViewTabIndicatorChange>(*this);
     on_request_file_picker = [this](auto const& accepted_file_types, auto const& allow_multiple_files) {
@@ -569,19 +561,18 @@ void View::forward_callbacks_to_ui(bool is_tab)
             ui->send<Messages::HubClient::ViewShowValidationMessage>(view_id(), position, message);
     };
 
-    on_close_select_dropdown = [this] {
-        if (auto* ui = ConnectionFromUI::the())
-            ui->send<Messages::HubClient::ViewCloseSelectDropdown>(view_id());
-    };
-
-    on_request_select_dropdown = [this](auto const& request_id, auto const& select_rect, auto const& item_font_size, auto const& items) {
+    on_request_select_dropdown = [this](auto const& select_rect, auto const& item_font_size, auto const& items) {
+        m_select_dropdown.cancel_all();
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
-            FFI::async_view_request_select_dropdown(ui->service(), view_id(), request_id, select_rect, item_font_size, items, m_replies.track([this, request_id](IPC::ReplyOr<Optional<u32>> reply) {
-                select_dropdown_closed(request_id, reply.value_or({}));
+            FFI::async_view_request_select_dropdown(ui->service(), view_id(), select_rect, item_font_size, items, m_select_dropdown.track([this](IPC::ReplyOr<Optional<u32>> reply) {
+                if (!was_superseded(reply))
+                    select_dropdown_closed(reply.value_or({}));
             }));
         }
     };
+    on_update_select_dropdown = forward_event<Messages::HubClient::ViewUpdateSelectDropdown>(*this);
+    on_close_select_dropdown = [this] { m_select_dropdown.cancel_all(); };
     on_picture_in_picture_control_activated = forward_event<Messages::HubClient::ViewPictureInPictureControlActivated>(*this);
     on_find_in_page = forward_event<Messages::HubClient::ViewFindInPage>(*this);
     on_page_background_color_change = forward_event<Messages::HubClient::ViewPageBackgroundColorChange>(*this);

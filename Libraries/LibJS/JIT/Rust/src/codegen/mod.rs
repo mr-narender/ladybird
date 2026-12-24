@@ -801,7 +801,7 @@ fn fused_probe_branch(graph: &Graph, allocation: &Allocation, block: BlockId) ->
     let (failure, success) = match (&graph.node(probe).op, &graph.node(control).op) {
         (
             Op::ProbePropertyCache { .. }
-            | Op::ProbeDirectIndexedGetter
+            | Op::ProbeDirectIndexedGetter { .. }
             | Op::ProbeKeyedCache { .. }
             | Op::ProbeGlobalCache { .. }
             | Op::ProbeHasProperty { .. },
@@ -2167,12 +2167,18 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 executable,
                 cache,
                 property,
-                direct_getters,
+                native_getters,
             } => {
-                self.emit_probe_property_cache(node_id, *executable, *cache, *property, direct_getters)?;
+                self.emit_probe_property_cache(node_id, *executable, *cache, *property, native_getters)?;
             }
-            Op::ProbeKeyedCache { executable, cache } => self.emit_probe_keyed_cache(node_id, *executable, *cache)?,
-            Op::ProbeDirectIndexedGetter => self.emit_direct_indexed_getter(node_id),
+            Op::ProbeKeyedCache {
+                executable,
+                cache,
+                native_getters,
+            } => self.emit_probe_keyed_cache(node_id, *executable, *cache, native_getters)?,
+            Op::ProbeDirectIndexedGetter { reads_past_end } => {
+                self.emit_direct_indexed_getter(node_id, *reads_past_end);
+            }
             Op::ProbeKeyedStore { executable, cache } => self.emit_probe_keyed_store(node_id, *executable, *cache)?,
             Op::ProbeFieldDefinition { executable, cache } => {
                 self.emit_probe_field_definition(node_id, *executable, *cache)?;
@@ -2979,6 +2985,19 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             BranchCondition::Builtin(builtin) => {
                 self.emit_builtin_test(node, input, builtin, self.label(if_true), self.label(if_false));
                 self.jump_to(if_false);
+                return;
+            }
+            BranchCondition::Accessor { getter } => {
+                let no = self.label(if_false);
+                self.branch_on_tag(Condition::NotEqual, input, value::ACCESSOR_TAG, scratch, no);
+                if let Some(getter) = getter {
+                    let accessor = self.temp(node, 0);
+                    self.emit_unbox_cell(accessor, input);
+                    let address = Address::new(accessor, self.runtime.offsets.accessor_getter as i32);
+                    self.masm
+                        .branch32_memory_cell(Condition::NotEqual, &address, getter.compressed(), no);
+                }
+                self.jump_to(if_true);
                 return;
             }
             BranchCondition::ResolvedString => {

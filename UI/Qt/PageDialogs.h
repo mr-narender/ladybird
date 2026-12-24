@@ -36,10 +36,14 @@ class PageDialogs final : public QObject {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    explicit PageDialogs(WebContentView&);
+    explicit PageDialogs(WebContentView&, QString popup_extension_name = {});
+
+    JavaScriptDialog& javascript_dialog() { return *m_javascript_dialog; }
+    Function<bool()> prepare_to_open = [] { return true; };
 
     // Called before a JavaScript dialog or the question about an external URL opens.
     Function<void()> on_open;
+    Function<void(QDialog&)> on_open_modal_dialog;
     // Called before the page asks the user whether it may close.
     Function<void()> on_before_unload_prompt;
     // Called once the user keeps the page that asked, before the page answers whoever wanted to close it.
@@ -52,7 +56,8 @@ public:
     void did_crash();
 
     // Returns whether the page can go at once. Otherwise, the page was asked, and its view closes once it agrees.
-    [[nodiscard]] bool request_close();
+    [[nodiscard]] bool request_close(Function<void(bool)> on_preflight);
+    bool has_pending_close_request() const { return m_already_requested_close; }
     // Asks the page whether it may close, without closing it.
     void request_close_preflight(Function<void(bool approved)> on_complete);
     void cancel_close_preflight();
@@ -65,11 +70,17 @@ private:
     void connect_javascript_dialogs();
     void connect_questions();
     void connect_pickers();
-    void will_open_javascript_dialog();
+    void open_modal_dialog(QDialog&);
+    void will_open_javascript_dialog(bool show_page_icon = true);
+    // These close what a page asked the user, without an answer.
+    void withdraw_javascript_dialog();
+    void withdraw_date_picker();
+    void withdraw_file_picker();
     void show_the_waiting_authentication_request();
     void update_page_cover();
 
     WebContentView& m_view;
+    QString m_popup_extension_name;
 
     PageCover* m_page_cover { nullptr };
     bool m_navigation_covers_page { false };
@@ -82,6 +93,8 @@ private:
         bool navigates_top_level_traversable { false };
         IPC::Reply<Optional<Utf16String>, Utf16String> reply;
     };
+    void cancel_authentication_request(u64 request_id);
+    u64 m_next_authentication_request_id { 0 };
     Optional<AuthenticationRequest> m_waiting_authentication_request;
     Optional<AuthenticationRequest> m_shown_authentication_request;
     QPointer<QColorDialog> m_color_picker_dialog;

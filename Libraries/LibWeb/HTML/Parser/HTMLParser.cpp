@@ -20,22 +20,18 @@
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
-#include <LibWeb/DOM/Attr.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentFragment.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/EventDispatcher.h>
 #include <LibWeb/DOM/NamedNodeMap.h>
 #include <LibWeb/DOM/QualifiedName.h>
-#include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/HTML/CustomElements/CustomElementDefinition.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLHtmlElement.h>
-#include <LibWeb/HTML/HTMLLinkElement.h>
 #include <LibWeb/HTML/HTMLMetaElement.h>
 #include <LibWeb/HTML/HTMLOptionElement.h>
 #include <LibWeb/HTML/HTMLTemplateElement.h>
@@ -65,8 +61,6 @@
 
 namespace Web::HTML {
 
-static DOM::Node& node_from_html_parser_ffi(size_t);
-
 template<typename Label>
 static void set_document_encoding(DOM::Document& document, Label label)
 {
@@ -82,14 +76,13 @@ static Utf16String decode_html_parser_input(StringView input, StringView encodin
     return MUST(TextCodec::decode_to_utf16(input.bytes(), *decoder));
 }
 
-extern "C" void ladybird_html_parser_log_parse_error(void*, u8 const*, size_t);
+extern "C" void ladybird_html_parser_log_parse_error(u8 const*, size_t);
 extern "C" bool ladybird_html_parser_parse_errors_enabled();
 // NB: Rust passes and takes its RustFfiHtmlQuirksMode, which has the values of DOM::QuirksMode.
 static_assert(to_underlying(DOM::QuirksMode::No) == 0 && to_underlying(DOM::QuirksMode::Limited) == 1 && to_underlying(DOM::QuirksMode::Yes) == 2);
 extern "C" void ladybird_html_parser_set_document_quirks_mode(DOM::Document&, DOM::QuirksMode);
 extern "C" bool ladybird_html_parser_document_is_iframe_srcdoc_document(DOM::Document&);
-extern "C" void ladybird_html_parser_handle_element_popped(size_t);
-extern "C" size_t ladybird_html_parser_attach_declarative_shadow_root(size_t, RustFfiHtmlShadowRootMode, RustFfiHtmlSlotAssignmentMode, bool, bool, bool, bool);
+extern "C" void ladybird_html_parser_handle_element_popped(DOM::Node&);
 
 namespace Parser {
 
@@ -369,7 +362,7 @@ void web_html_the_end_run(DOM::Document& document, TheEndOperation operation)
         return;
     case TheEndOperation::FireLoadEventAtWindow: {
         auto& window = relevant_window(document);
-        DOM::EventDispatcher::dispatch(window, DOM::Event::create(EventNames::load, current_high_resolution_time_of(window)), true);
+        window.dispatch_event_with_legacy_target_override(DOM::Event::create(EventNames::load, current_high_resolution_time_of(window)));
         return;
     }
     case TheEndOperation::ClearPendingTextDirectives:
@@ -447,20 +440,12 @@ void web_html_the_end_stop_timeout(Platform::Timer& timer)
     timer.stop();
 }
 
-void web_html_parser_did_create_element(DOM::Element& element, DOM::Document& document, bool parsing_fragment, bool has_disabled_attribute)
+void web_html_parser_did_create_media_element(HTMLMediaElement& element)
 {
-    // AD-HOC: Let <link> elements know which document they were originally parsed for.
-    //         This is used for the render-blocking logic.
-    if (auto* link_element = as_if<HTMLLinkElement>(element); link_element && !parsing_fragment) {
-        link_element->set_parser_document(HTMLParser::badge(), document);
-        link_element->set_was_enabled_when_created_by_parser(HTMLParser::badge(), !has_disabled_attribute);
-    }
-
     // https://html.spec.whatwg.org/multipage/media.html#blocked-on-parser
     // When a media element is created by an HTML parser or XML parser, the user agent must set the element's
     // blocked-on-parser flag to true.
-    if (auto* media_element = as_if<HTMLMediaElement>(element))
-        media_element->set_blocked_on_parser();
+    element.set_blocked_on_parser();
 }
 
 void web_html_parser_set_had_duplicate_attribute(DOM::Element& element)
@@ -620,7 +605,7 @@ extern "C" void web_html_parser_set_document_source(DOM::Document& document, Fla
     document.set_source(Utf16String::from_raw(source));
 }
 
-extern "C" void ladybird_html_parser_log_parse_error(void*, u8 const* message_ptr, size_t message_len)
+extern "C" void ladybird_html_parser_log_parse_error(u8 const* message_ptr, size_t message_len)
 {
     dbgln_if(HTML_PARSER_DEBUG, "Rust parser parse error: {}", ffi_string_view(message_ptr, message_len));
 }
@@ -628,12 +613,6 @@ extern "C" void ladybird_html_parser_log_parse_error(void*, u8 const* message_pt
 extern "C" bool ladybird_html_parser_parse_errors_enabled()
 {
     return HTML_PARSER_DEBUG;
-}
-
-static DOM::Node& node_from_html_parser_ffi(size_t node)
-{
-    VERIFY(node);
-    return *reinterpret_cast<DOM::Node*>(node);
 }
 
 extern "C" void ladybird_html_parser_set_document_quirks_mode(DOM::Document& document, DOM::QuirksMode mode)
@@ -652,51 +631,22 @@ extern "C" bool ladybird_html_parser_document_is_iframe_srcdoc_document(DOM::Doc
     return url_matches_about_srcdoc(document.url());
 }
 
-extern "C" void ladybird_html_parser_handle_element_popped(size_t element)
+extern "C" void ladybird_html_parser_handle_element_popped(DOM::Node& element)
 {
     // https://html.spec.whatwg.org/multipage/form-elements.html#the-option-element
     // When an option element is popped off the stack of open elements of an HTML parser or XML parser,
     // the user agent must run maybe clone an option into selectedcontent given the option element.
     // AD-HOC: The Rust tree builder flushes buffered text before invoking this hook, so the option's content is
     // up-to-date before cloning.
-    if (auto* option_element = as_if<HTML::HTMLOptionElement>(node_from_html_parser_ffi(element)))
+    if (auto* option_element = as_if<HTML::HTMLOptionElement>(element))
         DOM::RustFFI::rust_html_option_maybe_clone_into_selectedcontent(option_element);
 
     // https://html.spec.whatwg.org/multipage/media.html#blocked-on-parser
     // When a media element is popped off the stack of open elements of an HTML parser or XML parser, the user agent
     // must honor user preferences for automatic text track selection, populate the list of pending text tracks, and set
     // the element's blocked-on-parser flag to false.
-    if (auto* media_element = as_if<HTMLMediaElement>(node_from_html_parser_ffi(element)))
+    if (auto* media_element = as_if<HTMLMediaElement>(element))
         media_element->did_pop_off_parser_stack_of_open_elements();
-}
-
-extern "C" size_t ladybird_html_parser_attach_declarative_shadow_root(size_t host, RustFfiHtmlShadowRootMode mode, RustFfiHtmlSlotAssignmentMode slot_assignment, bool clonable, bool serializable, bool delegates_focus, bool keep_custom_element_registry_null)
-{
-    auto& host_element = as<DOM::Element>(node_from_html_parser_ffi(host));
-    if (host_element.is_shadow_host())
-        return 0;
-
-    GC::Ptr<CustomElementRegistry> registry;
-    if (!keep_custom_element_registry_null)
-        registry = host_element.document().custom_element_registry();
-
-    auto result = host_element.attach_a_shadow_root(
-        mode == RustFfiHtmlShadowRootMode::Open ? Web::DOM::ShadowRootMode::Open : Web::DOM::ShadowRootMode::Closed,
-        clonable,
-        serializable,
-        delegates_focus,
-        slot_assignment == RustFfiHtmlSlotAssignmentMode::Manual ? Web::DOM::SlotAssignmentMode::Manual : Web::DOM::SlotAssignmentMode::Named,
-        registry);
-    if (result.is_error())
-        return 0;
-
-    auto shadow_root = host_element.shadow_root();
-    VERIFY(shadow_root);
-    shadow_root->set_declarative(true);
-    shadow_root->set_available_to_element_internals(true);
-    if (keep_custom_element_registry_null)
-        shadow_root->set_keep_custom_element_registry_null(true);
-    return reinterpret_cast<size_t>(shadow_root.ptr());
 }
 
 }

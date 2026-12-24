@@ -5,7 +5,7 @@
  */
 
 #include <Compositor/ConnectionFromWebContent.h>
-#include <LibGfx/ColorSpace.h>
+#include <LibGfx/ImageFormats/ImageDecoder.h>
 #include <LibWebCommon/Page/InputEvent.h>
 
 namespace Compositor {
@@ -57,82 +57,148 @@ void ConnectionFromWebContent::drop_image_decoder()
     if (!m_image_decoder)
         return;
     m_image_decoder->on_death = nullptr;
-    m_animation_frames.cancel_all();
+    m_open_animations.clear();
+    m_still_image_decodes.clear();
     m_image_decoder = nullptr;
+}
+
+void ConnectionFromWebContent::set_image_decoder(RefPtr<ImageDecoderClient::Client> image_decoder)
+{
+    drop_image_decoder();
+    m_image_decoder = move(image_decoder);
+    m_compositor_state->image_decoder_changed(*this, exchange(m_image_decoder_has_answered, false));
+}
+
+bool ConnectionFromWebContent::ensure_image_decoder()
+{
+    if (m_image_decoder)
+        return true;
+    if (!exchange(m_has_requested_image_decoder, true))
+        async_request_image_decoder_channel();
+    return false;
 }
 
 void ConnectionFromWebContent::connect_to_image_decoder(IPC::ChannelEnd<ImageDecoderClientEndpoint> end)
 {
-    // NB: A new channel means a new decoder, whose sessions the ones of the old decoder must not be confused with.
-    m_compositor_state->animated_image_decoder_lost(*this);
-    drop_image_decoder();
-
+    m_has_requested_image_decoder = false;
     auto image_decoder = end.connect<ImageDecoderClient::Client>();
     if (image_decoder.is_error()) {
         dbgln("Compositor: Could not take up an image decoder channel: {}", image_decoder.error());
         return;
     }
-    m_image_decoder = image_decoder.release_value();
-    m_image_decoder->on_death = [this] {
-        m_compositor_state->animated_image_decoder_lost(*this);
-        drop_image_decoder();
-    };
+    image_decoder.value()->on_death = [this] { set_image_decoder(nullptr); };
+    set_image_decoder(image_decoder.release_value());
 }
 
-void ConnectionFromWebContent::add_animated_image(u64 frame_id, i64 session_id, Gfx::IntSize size, Gfx::ColorSpace color_space, Vector<u32> frame_durations_in_milliseconds, u32 loop_count)
+void ConnectionFromWebContent::image_decoder_is_in_use(IPC::Reply<bool> reply)
 {
-    if (frame_durations_in_milliseconds.is_empty()) {
-        did_misbehave("WebContent added an animated image with no frames");
+    reply(!m_still_image_decodes.is_empty() || !m_open_animations.is_empty());
+}
+
+bool ConnectionFromWebContent::decode_still_image(Compositing::ImageFrameResourceId id, u8 reduction_denominator)
+{
+    if (!ensure_image_decoder())
+        return false;
+    auto image = m_registered_image_frames.image_frame(id);
+    VERIFY(image);
+    auto decode = make<IPC::ReplyScope>();
+    auto size = Gfx::reduced_size(image->natural_size(), reduction_denominator);
+    m_image_decoder->async_decode_image(image->encoded_data(), size, {}, {}, decode->track([this, id, size](IPC::ReplyOr<ImageDecoder::ImageResult> response) {
+        still_image_was_decoded(id, size, move(response));
+    }));
+    m_still_image_decodes.set(id, move(decode));
+    return true;
+}
+
+void ConnectionFromWebContent::cancel_decode_of_still_image(Compositing::ImageFrameResourceId id)
+{
+    m_still_image_decodes.remove(id);
+}
+
+// The image decoder parses untrusted data, so its answer is only taken for what it was asked for.
+static ErrorOr<Gfx::DecodedImageFrame> still_image_frame_from(ImageDecoder::ImageData image, Gfx::IntSize expected_size)
+{
+    if (image.is_animated || image.bitmaps.bitmaps.size() != 1 || !image.bitmaps.bitmaps.first())
+        return Error::from_string_literal("Not a still image");
+    auto bitmap = image.bitmaps.bitmaps.first().release_nonnull();
+    if (bitmap->size() != expected_size)
+        return Error::from_string_literal("Not of the size asked for");
+    return Gfx::DecodedImageFrame::create(*bitmap, move(image.color_profile), move(image.gain_map));
+}
+
+void ConnectionFromWebContent::still_image_was_decoded(Compositing::ImageFrameResourceId id, Gfx::IntSize size, IPC::ReplyOr<ImageDecoder::ImageResult> response)
+{
+    // NB: Losing the decoder ends all of its decodes together.
+    if (response.is_error())
         return;
-    }
-    m_compositor_state->add_animated_image(*this, Compositing::ImageFrameResourceId { frame_id },
-        { .session_id = session_id, .size = size, .color_space = move(color_space), .frame_durations_in_milliseconds = move(frame_durations_in_milliseconds), .loop_count = loop_count });
-}
-
-void ConnectionFromWebContent::remove_animated_image(u64 frame_id)
-{
-    m_compositor_state->remove_animated_image(*this, Compositing::ImageFrameResourceId { frame_id });
-}
-
-void ConnectionFromWebContent::start_animated_image(u64 frame_id)
-{
-    m_compositor_state->start_animated_image(*this, Compositing::ImageFrameResourceId { frame_id });
-}
-
-void ConnectionFromWebContent::stop_animated_image(u64 frame_id)
-{
-    m_compositor_state->stop_animated_image(*this, Compositing::ImageFrameResourceId { frame_id });
-}
-
-Messages::CompositorWebContentServer::AnimatedImageStateForTestingResponse ConnectionFromWebContent::animated_image_state_for_testing(u64 frame_id)
-{
-    auto const* image = m_compositor_state->animated_image(*this, Compositing::ImageFrameResourceId { frame_id });
+    m_image_decoder_has_answered = true;
+    // NB: This runs in the callback that the decode holds.
+    auto decode = m_still_image_decodes.take(id);
+    auto image = m_registered_image_frames.image_frame(id);
     if (!image)
-        return { false, 0, 0, 0 };
-    auto now = MonotonicTime::now();
-    return { image->is_animating(now), image->frame_index_at(now), image->shown_frame_index(), image->loops_completed_at(now) };
+        return;
+
+    auto result = response.release_value();
+    auto frame = [&] -> ErrorOr<Gfx::DecodedImageFrame> {
+        if (result.has<String>())
+            return Error::from_string_literal("The image decoder failed");
+        return still_image_frame_from(move(result.get<ImageDecoder::ImageData>()), size);
+    }();
+    if (frame.is_error())
+        dbgln("Compositor: Could not decode a still image at {}: {}", size, frame.error());
+    m_compositor_state->still_image_was_decoded(*this, id, *image, frame.is_error() ? OptionalNone {} : Optional<Gfx::DecodedImageFrame> { frame.release_value() });
 }
 
-void ConnectionFromWebContent::request_animated_image_frames(AnimatedImage::FrameRequest const& request)
+void ConnectionFromWebContent::drop_pixels_of_still_image(Compositing::ImageFrameResourceId id)
 {
-    if (!m_image_decoder)
-        return;
-    m_image_decoder->async_request_animation_frames(request.session_id, request.start_frame_index, request.count, m_animation_frames.track([this, session_id = request.session_id](IPC::ReplyOr<ImageDecoder::FrameResult> response) {
-        // A stopped or superseded job gives up its reply. Losing the decoder ends all its animations together.
+    if (auto image = m_registered_image_frames.image_frame(id))
+        image->replace_pixels({});
+}
+
+void ConnectionFromWebContent::set_image_animation_start_time(Compositing::ImageFrameResourceId id, Optional<MonotonicTime> start_time)
+{
+    m_compositor_state->set_image_animation_start_time(*this, id, start_time);
+}
+
+Messages::CompositorWebContentServer::AnimatedImageStateForTestingResponse ConnectionFromWebContent::animated_image_state_for_testing(Compositing::ImageFrameResourceId id)
+{
+    auto const* image = m_compositor_state->animated_image(*this, id);
+    if (!image)
+        return { false, 0, 0, 0, false };
+    auto now = MonotonicTime::now();
+    return { image->is_animating(now), image->frame_index_at(now), image->shown_frame_index(), image->loops_completed_at(now), m_open_animations.contains(id) };
+}
+
+bool ConnectionFromWebContent::decode_frames_of_animated_image(Compositing::ImageFrameResourceId id, u32 start_frame_index)
+{
+    if (!ensure_image_decoder())
+        return false;
+    auto& decode = m_open_animations.ensure(id, [&] {
+        m_image_decoder->async_open_animation(id.value(), m_registered_image_frames.image_frame(id)->encoded_data());
+        return make<IPC::ReplyScope>();
+    });
+    m_image_decoder->async_decode_animation_frames(id.value(), start_frame_index, AnimatedImage::FRAMES_PER_REQUEST, decode->track([this, id](IPC::ReplyOr<ImageDecoder::FrameResult> response) {
+        // NB: Losing the decoder ends all of its decodes together.
         if (response.is_error())
             return;
+        m_image_decoder_has_answered = true;
         auto frames = response.release_value();
-        if (frames.has<String>()) {
-            m_compositor_state->animated_image_decode_failed(*this, session_id);
-            return;
-        }
         Vector<NonnullRefPtr<Gfx::Bitmap>> bitmaps;
-        for (auto& bitmap : frames.get<Gfx::BitmapSequence>().bitmaps) {
-            if (bitmap)
-                bitmaps.append(bitmap.release_nonnull());
+        if (auto* sequence = frames.get_pointer<Gfx::BitmapSequence>()) {
+            for (auto& bitmap : sequence->bitmaps) {
+                if (bitmap)
+                    bitmaps.append(bitmap.release_nonnull());
+            }
         }
-        m_compositor_state->animated_image_frames_decoded(*this, session_id, move(bitmaps));
+        m_compositor_state->animated_image_frames_decoded(*this, id, move(bitmaps));
     }));
+    return true;
+}
+
+void ConnectionFromWebContent::close_animation(Compositing::ImageFrameResourceId id)
+{
+    if (m_open_animations.remove(id))
+        m_image_decoder->async_close_animation(id.value());
 }
 
 void ConnectionFromWebContent::notify_compositor_lost()
@@ -195,8 +261,31 @@ void ConnectionFromWebContent::register_image_frames(Vector<Compositing::Display
         m_registered_image_frames.register_image_frame(move(image_frame));
 }
 
+void ConnectionFromWebContent::register_encoded_images(Vector<Compositing::EncodedImageResource> images)
+{
+    for (auto& image : images) {
+        if (image.animation.has_value()) {
+            m_compositor_state->register_animated_image(*this, image);
+        } else {
+            Optional<u8> reduction_denominator_of_pixels;
+            if (image.pixels.has_value())
+                reduction_denominator_of_pixels = Gfx::reduction_denominator_giving(image.pixels->size(), image.natural_size);
+            if (reduction_denominator_of_pixels.has_value() != image.pixels.has_value()) {
+                did_misbehave("WebContent registered an encoded image with pixels of another one");
+                return;
+            }
+            m_compositor_state->register_still_image(*this, image, reduction_denominator_of_pixels);
+        }
+        m_registered_image_frames.register_encoded_image(move(image));
+    }
+}
+
 void ConnectionFromWebContent::unregister_image_frame(Compositing::ImageFrameResourceId image_frame_id)
 {
+    m_still_image_decodes.remove(image_frame_id);
+    m_compositor_state->unregister_still_image(*this, image_frame_id);
+    close_animation(image_frame_id);
+    m_compositor_state->unregister_animated_image(*this, image_frame_id);
     m_registered_image_frames.unregister_image_frame(image_frame_id);
 }
 

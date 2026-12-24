@@ -20,7 +20,7 @@ use core::ffi::c_void;
 use core::ops::Deref;
 use core::ptr::NonNull;
 
-use ak::{Utf16FlyString, Utf16String};
+use ak::Utf16FlyString;
 use libjs_rust::api::NAMES;
 use libjs_rust::api::{
     Attribute, CellHeader, DeferGc, DirectGetter, DirectGetterClass, DirectGetterFunction, EmbedderCell, EmbedderClass,
@@ -30,6 +30,7 @@ use libjs_rust::api::{
     ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm, WrapperOffsets, get_function_realm, host_class_of,
     host_data_of, is_host_instance_of,
 };
+use libweb_rust::dom::bindings::InterfaceObjectRef;
 
 use libweb_rust::dom::direct_getters::{self, Field, node_class_id_range};
 use libweb_rust::dom::node_class::NodeClassId;
@@ -111,11 +112,6 @@ pub(crate) trait Wrappable {
     {
     }
 
-    /// Whether the name is a supported property name, or None to look for it among the supported property names.
-    fn is_supported_property_name(&self, _cx: &BrandedCallContext<'_>, _name: &Utf16String) -> Option<bool> {
-        None
-    }
-
     /// The C++ EventTarget that the object owns, which its wrappers hold as their wrappable
     /// (bindings::event_target).
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
@@ -172,8 +168,40 @@ pub(crate) trait Inherits<Parent> {
     fn parent(&self) -> &Parent;
 }
 
+/// # Safety
+/// The child must contain a Parent at offset zero, at the same offset in its wrapped cell.
+pub(crate) unsafe trait InlineParent<Parent>: Inherits<Parent> {}
+
+macro_rules! inherits {
+    ($child:ty, $parent:ty, $field:ident) => {
+        const _: () = {
+            use $crate::bindings::interface::Wrapped;
+
+            // A reference could coerce through Deref to a separately allocated parent.
+            let _: fn(&$child) -> *const $parent = |child| &raw const child.$field;
+            assert!(core::mem::offset_of!($child, $field) == 0);
+            assert!(
+                Wrapped::<$child>::IMPLEMENTATION_OFFSET_IN_CELL == Wrapped::<$parent>::IMPLEMENTATION_OFFSET_IN_CELL
+            );
+        };
+
+        impl $crate::bindings::interface::Inherits<$parent> for $child {
+            const PARENT_IS_AT_START: bool = true;
+
+            fn parent(&self) -> &$parent {
+                &self.$field
+            }
+        }
+
+        // SAFETY: The field type and both offsets are checked above.
+        unsafe impl $crate::bindings::interface::InlineParent<$parent> for $child {}
+    };
+}
+
+pub(crate) use inherits;
+
 /// The cell is still of its own class, so wrapping the result would make a wrapper of the wrong interface.
-pub(crate) fn upcast<T: Interface + Inherits<P>, P: Interface>(object: Ref<T>) -> Ref<P> {
+pub(crate) fn upcast<T: Interface + InlineParent<P>, P: Interface>(object: Ref<T>) -> Ref<P> {
     const {
         assert!(T::PARENT_IS_AT_START);
         assert!(Wrapped::<T>::IMPLEMENTATION_OFFSET_IN_CELL == Wrapped::<P>::IMPLEMENTATION_OFFSET_IN_CELL);
@@ -656,6 +684,19 @@ fn create_wrapper<T: Interface>(vm: &Vm, realm: Gc<Realm>, object: Ref<T>) -> Gc
 /// Web::Bindings::RustInterfaceCell.
 pub(crate) fn cell_into_abi<T: Interface>(object: Ref<T>) -> *mut c_void {
     object.as_ptr().cast()
+}
+
+/// The object of the interface, as libweb_rust holds it.
+pub(crate) fn interface_object_ref<T: Interface>(object: Ref<T>) -> InterfaceObjectRef {
+    let cell = NonNull::new(cell_into_abi(object)).expect("a cell has an address");
+    // SAFETY: The object is live, and the bindings implement its interface.
+    unsafe { InterfaceObjectRef::from_cell(cell) }
+}
+
+/// The cell of an object that libweb_rust holds, whose interface it says. The caller holds the object on the stack.
+pub(crate) fn interface_cell(object: &InterfaceObjectRef) -> &InterfaceCell {
+    // SAFETY: The object is live for as long as it is held, and the bindings implement its interface.
+    unsafe { InterfaceCell::from_raw(object.cell().as_ptr()) }
 }
 
 /// The cell of an object of an interface implemented in Rust, which LibWeb's C++ code holds as a pointer to a class that

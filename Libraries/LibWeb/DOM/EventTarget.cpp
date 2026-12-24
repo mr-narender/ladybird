@@ -14,16 +14,17 @@
 #include <LibWeb/Bindings/RustEventTarget.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
+#include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/DOM/AbortSignal.h>
 #include <LibWeb/DOM/BindingsGlue.h>
 #include <LibWeb/DOM/DOMEventListener.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/EventDispatcher.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/DOM/Node.h>
+#include <LibWeb/EventTiming/EventTiming.h>
 #include <LibWeb/HTML/EventNames.h>
-#include <LibWeb/HTML/FormAssociatedElement.h>
+#include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
@@ -334,10 +335,8 @@ bool web_dom_uncompiled_event_handler(EventTarget& event_target, EventTarget** e
 
     // 5. If element is not null and element has a form owner, let form owner be that form owner. Otherwise, let form owner be null.
     GC::Ptr<HTML::HTMLFormElement> form_owner;
-    if (auto* form_associated_element = as_if<HTML::FormAssociatedElement>(element.ptr())) {
-        if (auto* form = form_associated_element->form())
-            form_owner = form;
-    }
+    if (auto const* html_element = as_if<HTML::HTMLElement>(element.ptr()))
+        form_owner = HTML::form_owner(*html_element);
 
     // 6. Let settings object be the relevant settings object of document.
     *settings_object_out = &document->relevant_settings_object();
@@ -377,13 +376,6 @@ WebIDL::CallbackType* web_dom_event_handler_callback_for_event(Event& event, Web
     *is_beforeunload = name == HTML::EventNames::beforeunload;
 
     return &callback;
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-attributes:concept-element-attributes-change-ext
-void EventTarget::element_event_handler_attribute_changed(Utf16FlyString const& local_name, Optional<Utf16String> const& value)
-{
-    // NB: libweb_rust runs the steps, see Rust/src/dom/event_handlers.rs.
-    RustFFI::rust_dom_element_event_handler_attribute_changed(&as<Node>(*this), local_name.raw_identity(), value.has_value() ? value->raw_identity() : 0, value.has_value());
 }
 
 bool EventTarget::dispatch_event(Event& event)
@@ -437,7 +429,8 @@ bool EventTarget::dispatch_event(Event& event)
             HTML::Window::run_activation_notification_steps(*document);
     }
 
-    return EventDispatcher::dispatch(*this, event);
+    bool legacy_output_did_listeners_throw = false;
+    return RustFFI::rust_dom_dispatch(&event, this, this, &legacy_output_did_listeners_throw);
 }
 
 bool EventTarget::has_event_listener(Utf16FlyString const& type) const
@@ -445,13 +438,6 @@ bool EventTarget::has_event_listener(Utf16FlyString const& type) const
     if (!may_have_event_listener(event_type_summary_bit(type)))
         return false;
     return RustFFI::rust_dom_event_listener_list_has(this, RustFFI::EventListenerQuery::OfType, type.raw_identity());
-}
-
-bool EventTarget::has_non_passive_event_listener(Utf16FlyString const& type) const
-{
-    if (!may_have_event_listener(event_type_summary_bit(type)))
-        return false;
-    return RustFFI::rust_dom_event_listener_list_has(this, RustFFI::EventListenerQuery::NonPassiveOfType, type.raw_identity());
 }
 
 Vector<Utf16FlyString> EventTarget::event_types_of_event_listeners() const
@@ -493,6 +479,97 @@ bool EventTarget::has_activation_behavior() const
 
 void EventTarget::activation_behavior(Event const&)
 {
+}
+
+}
+
+namespace Web::DOM {
+
+// Defined in Bindings/Rust/src/dom/event_handlers.rs.
+extern "C" WebIDL::CallbackType* web_dom_create_event_handler_listener_callback(WebIDL::CallbackType* event_handler_value, HTML::EnvironmentSettingsObject*, Bindings::WrapperWorld* other_world);
+
+// Called by the dispatch in libweb_rust, see Rust/src/dom/dispatch.rs.
+extern "C" {
+void web_dom_event_listener_list_changed(EventTarget*, u8 steps);
+EventTarget* web_dom_get_the_parent(EventTarget*, Event*);
+bool web_dom_has_activation_behavior(EventTarget*);
+void web_dom_run_activation_behavior(Event*, EventTarget* activation_target);
+DOMEventListener* web_dom_create_event_handler_listener(EventTarget*, size_t name, void* value, void* other_world);
+bool web_dom_inline_event_handler_is_blocked(Node* element, size_t value);
+EventTarget* web_dom_window_of_document(Node* document, RustFFI::WindowOfDocument);
+EventTarget* web_dom_relevant_window_of_event_target(EventTarget*);
+}
+
+void web_dom_event_listener_list_changed(EventTarget* target, u8 steps)
+{
+    target->run_event_listener_list_changed_steps(steps);
+}
+
+EventTarget* web_dom_get_the_parent(EventTarget* target, Event* event)
+{
+    return target->get_parent(*event);
+}
+
+bool web_dom_has_activation_behavior(EventTarget* target)
+{
+    return target->has_activation_behavior();
+}
+
+void web_dom_run_activation_behavior(Event* event, EventTarget* activation_target)
+{
+    activation_target->activation_behavior(*event);
+}
+
+// Steps 4 and 5 of https://html.spec.whatwg.org/multipage/webappapis.html#activate-an-event-handler
+DOMEventListener* web_dom_create_event_handler_listener(EventTarget* target, size_t name, void* raw_value, void* other_world)
+{
+    // 4. Let callback be the result of creating a Web IDL EventListener instance representing a reference to a
+    //    function of one argument that executes the steps of the event handler processing algorithm, given
+    //    eventTarget, name, and its argument.
+    // NB: The Rust bindings create the callback, in Libraries/LibWeb/Bindings/Rust/src/dom/event_handlers.rs, in the
+    //     realm of the event handler's value if that is a callback, and otherwise in the realm of the relevant settings
+    //     object of the document of eventTarget, an element or a Window, whose handler is uncompiled.
+    auto* value = static_cast<WebIDL::CallbackType*>(raw_value);
+    HTML::EnvironmentSettingsObject* settings_object = nullptr;
+    if (!value) {
+        if (auto* node = as_if<Node>(*target))
+            settings_object = &node->document().relevant_settings_object();
+        else
+            settings_object = &as<HTML::Window>(*target).associated_document().relevant_settings_object();
+    }
+    auto& callback = *web_dom_create_event_handler_listener_callback(value, settings_object, static_cast<Bindings::WrapperWorld*>(other_world));
+
+    // 5. Let listener be a new event listener whose type is the event handler event type corresponding to
+    //    eventHandler and callback is callback.
+    auto listener = GC::Heap::the().allocate<DOMEventListener>();
+    listener->type = Utf16FlyString::from_raw(name);
+    listener->callback = callback;
+    return listener.ptr();
+}
+
+bool web_dom_inline_event_handler_is_blocked(Node* element, size_t value)
+{
+    auto blocked = ContentSecurityPolicy::should_elements_inline_type_behavior_be_blocked_by_content_security_policy(
+                       as<Element>(*element),
+                       ContentSecurityPolicy::Directives::Directive::InlineType::ScriptAttribute,
+                       Utf16String::from_raw(value))
+        == ContentSecurityPolicy::Directives::Directive::Result::Blocked;
+    if (blocked)
+        dbgln("EventTarget: Refusing to add inline event handler as it violates the Content Security Policy.");
+    return blocked;
+}
+
+EventTarget* web_dom_window_of_document(Node* document, RustFFI::WindowOfDocument which)
+{
+    auto& node_document = as<Document>(*document);
+    if (which == RustFFI::WindowOfDocument::IfActive && !node_document.is_active())
+        return nullptr;
+    return node_document.window().ptr();
+}
+
+EventTarget* web_dom_relevant_window_of_event_target(EventTarget* target)
+{
+    return EventTiming::relevant_window_of_event_target(*target);
 }
 
 }

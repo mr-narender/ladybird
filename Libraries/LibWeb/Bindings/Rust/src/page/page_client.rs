@@ -8,8 +8,15 @@ use core::ffi::c_void;
 
 use ak::{Span, Utf16String};
 use libjs_rust::api::{Root, Trace, Value, Vm};
+use libweb_rust::dom::fullscreen::FullscreenRequestType;
+use libweb_rust::editing::spelling::SpellingError;
 
+use super::fullscreen::CrossProcessId;
+use super::text_services::{self, LentRequest, LentSuggestion};
+use super::translation::{self, LentRun, LentUnit};
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::dom::document::CppDocument;
+use crate::html::navigable::CppBrowsingContext;
 use crate::webdriver::json::{ErrorSlot, JsonBuilder, JsonCloneSteps, Session, json_clone_steps};
 
 /// Gamepad::ReceivedDualRumbleEffect.
@@ -54,7 +61,69 @@ unsafe extern "C" {
         context: *mut c_void,
         steps: JsonCloneSteps,
     );
+    fn web_page_client_request_fullscreen(
+        page_client: *mut c_void,
+        request: u8,
+        navigable_id: &CrossProcessId,
+        request_type: FullscreenRequestType,
+    );
+    fn web_page_client_request_geolocation(
+        page_client: *mut c_void,
+        request: GeolocationClientRequest,
+        id: u64,
+        document: *mut c_void,
+    );
+    fn web_page_client_request_spell_check(
+        page_client: *mut c_void,
+        text: usize,
+        request: *mut c_void,
+        on_answer: unsafe extern "C" fn(&LentRequest, Span<'_, SpellingError>),
+    );
+    fn web_page_client_request_writing_suggestion(
+        page_client: *mut c_void,
+        text: usize,
+        caret_offset: u32,
+        request: *mut c_void,
+        on_answer: OnSuggestion,
+    );
+    fn web_page_client_request_text_replacement(
+        page_client: *mut c_void,
+        text: usize,
+        request: *mut c_void,
+        on_answer: OnSuggestion,
+    );
+    fn web_page_client_request_spelling_menu_action_for_testing(page_client: *mut c_void, action: u8, guess_index: u32);
+    fn web_page_client_request_translation(
+        page_client: *mut c_void,
+        runs: Span<'_, LentRun<'_>>,
+        unit: *mut c_void,
+        on_answer: unsafe extern "C" fn(&LentUnit, Option<&Span<'_, LentRun<'_>>>),
+    );
+    fn web_page_client_request_page_translation_for_testing(page_client: *mut c_void, target_language: usize);
 }
+
+/// What the page asks its client to do for a request to enter or to exit fullscreen.
+pub(super) enum FullscreenClientRequest {
+    EnterWindow,
+    ExitWindow,
+    /// Makes the container of the navigable, which another process holds, fullscreen.
+    EnterContainer(CrossProcessId, FullscreenRequestType),
+    /// Has the document of the container of the navigable, which another process holds, exit fullscreen.
+    ExitContainer(CrossProcessId),
+    /// Tells the process of the navigable that the documents above it have left fullscreen.
+    DidExitContainer(CrossProcessId),
+}
+
+/// What the page asks its client to do for a request for the position of the device.
+#[repr(u8)]
+pub(super) enum GeolocationClientRequest {
+    Position,
+    CancelPosition,
+    StartWatch,
+    StopWatch,
+}
+
+type OnSuggestion = unsafe extern "C" fn(&LentRequest, Option<&LentSuggestion<'_>>);
 
 #[derive(Clone, Trace)]
 pub(crate) struct CppPageClient(CppCell);
@@ -120,20 +189,101 @@ impl CppPageClient {
     pub(crate) fn received_message_from_web_ui(
         &self,
         vm: &Vm,
-        browsing_context: &CppCell,
+        browsing_context: &CppBrowsingContext,
         name: &Utf16String,
         data: Value,
     ) {
         let data = Root::new(vm, data);
         let mut steps = |builder: &JsonBuilder, error: &ErrorSlot| {
-            // SAFETY: The browsing context is live, and outlives the session.
-            let mut session = unsafe { Session::new(vm, browsing_context.as_ptr(), error) };
-            session.json_clone(builder, data.value()).is_ok()
+            let result = Session::new(vm, browsing_context.clone()).json_clone(builder, data.value());
+            result.inspect_err(|failure| failure.set_in(error)).is_ok()
         };
         let (context, steps) = json_clone_steps(&mut steps);
         // SAFETY: The page client and the name are live, and the context outlives the call.
         unsafe {
             web_page_client_received_message_from_web_ui(self.0.as_ptr(), name.raw_identity(), context, steps);
         }
+    }
+
+    pub(super) fn request_fullscreen(&self, request: FullscreenClientRequest) {
+        let standard = FullscreenRequestType::Standard;
+        let (request, navigable_id, request_type) = match request {
+            FullscreenClientRequest::EnterWindow => (0, CrossProcessId::default(), standard),
+            FullscreenClientRequest::ExitWindow => (1, CrossProcessId::default(), standard),
+            FullscreenClientRequest::EnterContainer(navigable_id, request_type) => (2, navigable_id, request_type),
+            FullscreenClientRequest::ExitContainer(navigable_id) => (3, navigable_id, standard),
+            FullscreenClientRequest::DidExitContainer(navigable_id) => (4, navigable_id, standard),
+        };
+        // SAFETY: The page client is live.
+        unsafe { web_page_client_request_fullscreen(self.0.as_ptr(), request, &navigable_id, request_type) };
+    }
+
+    pub(super) fn request_geolocation(&self, request: GeolocationClientRequest, id: u64, document: &CppDocument) {
+        // SAFETY: The page client and the document are live.
+        unsafe { web_page_client_request_geolocation(self.0.as_ptr(), request, id, document.as_ptr()) };
+    }
+
+    // SAFETY (of each request): The page client is live, the strings are lent for the call, and the function that C++
+    //                           hands the client keeps the request alive until the answer calls back with it.
+
+    pub(super) fn request_spell_check(&self, text: &Utf16String, request: &CppCell) {
+        // SAFETY: See above.
+        unsafe {
+            web_page_client_request_spell_check(
+                self.0.as_ptr(),
+                text.raw_identity(),
+                request.as_ptr(),
+                text_services::did_check_spelling,
+            );
+        }
+    }
+
+    pub(super) fn request_writing_suggestion(&self, text: &Utf16String, caret_offset: u32, request: &CppCell) {
+        // SAFETY: See above.
+        unsafe {
+            web_page_client_request_writing_suggestion(
+                self.0.as_ptr(),
+                text.raw_identity(),
+                caret_offset,
+                request.as_ptr(),
+                text_services::did_suggest_writing,
+            );
+        }
+    }
+
+    pub(super) fn request_text_replacement(&self, text: &Utf16String, request: &CppCell) {
+        // SAFETY: See above.
+        unsafe {
+            web_page_client_request_text_replacement(
+                self.0.as_ptr(),
+                text.raw_identity(),
+                request.as_ptr(),
+                text_services::did_find_text_replacement,
+            );
+        }
+    }
+
+    pub(super) fn request_translation(&self, runs: &[LentRun<'_>], unit: &CppCell) {
+        // SAFETY: See above.
+        unsafe {
+            web_page_client_request_translation(
+                self.0.as_ptr(),
+                Span::new(runs),
+                unit.as_ptr(),
+                translation::did_translate,
+            );
+        }
+    }
+
+    pub(super) fn request_page_translation_for_testing(&self, target_language: &Utf16String) {
+        // SAFETY: The page client is live, and the string is lent for the call.
+        unsafe {
+            web_page_client_request_page_translation_for_testing(self.0.as_ptr(), target_language.raw_identity());
+        }
+    }
+
+    pub(super) fn request_spelling_menu_action_for_testing(&self, action: u8, guess_index: u32) {
+        // SAFETY: The page client is live.
+        unsafe { web_page_client_request_spelling_menu_action_for_testing(self.0.as_ptr(), action, guess_index) };
     }
 }

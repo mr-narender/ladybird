@@ -26,6 +26,7 @@ use crate::css::custom_properties::CustomPropertyValueToFinalize;
 use crate::css::easing::{Easing, FfiEasingDescriptor, FfiLinearEasingPoint};
 use crate::css::property_metadata::{property_animation_type, property_numeric_ranges};
 use crate::css::style::effect_descriptions::PublishedEffect;
+pub(crate) use crate::css::style_compute::FontMetricReads;
 use crate::css::style_value::{
     BasicShapeData, ColorBase, CssString, CssStringList, FILTER_KIND_BLUR, FILTER_KIND_COLOR, FILTER_KIND_DROP_SHADOW,
     FILTER_KIND_HUE_ROTATE, GridTrackEntryKind, OwnedBasicShapeData, RetainedGridTrackEntry,
@@ -789,15 +790,6 @@ fn resolve_animation_declarations(
         unfixed_random_sharings,
         ..ResolvedAnimationDeclarations::default()
     }
-}
-
-/// Which first available fonts the keyframe values of an element's effects resolve lengths against
-/// a metric of: the element's own, its parent's for its font-size, or the document element's.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct FontMetricReads {
-    pub(crate) own: bool,
-    pub(crate) parent: bool,
-    pub(crate) root: bool,
 }
 
 /// The declarations of the effects an element samples, resolved into what the animation core
@@ -9142,11 +9134,6 @@ pub(crate) struct PublishedAnimationDeclarations {
     pub(crate) substitution_marks: u8,
 }
 
-/// The key of `keyframe` on the scale keyframes are interpolated on.
-fn keyframe_key(keyframe: &crate::animations::keyframes::Keyframe) -> i64 {
-    i64::try_from(keyframe.key).expect("a keyframe's offset is at most 100%")
-}
-
 #[derive(Clone, Copy)]
 struct CustomPropertyKeyframeLookup {
     keyframe_index: usize,
@@ -9200,7 +9187,7 @@ fn select_custom_property_interval_span(
         (0, keyframe_lookups.len() - 1)
     } else {
         keyframe_interval(keyframe_lookups.len(), current_key, |index| {
-            keyframe_key(&effect.keyframes()[keyframe_lookups[index].keyframe_index])
+            effect.keyframes()[keyframe_lookups[index].keyframe_index].key
         })
     };
 
@@ -9347,7 +9334,7 @@ pub(crate) fn resolve_published_animation_declarations(
         let first_keyframe_index = keyframes.len();
         for keyframe in effect.keyframes() {
             let keyframe_index = keyframes.len();
-            keyframes.push((keyframe_key(keyframe), effect.composite_of(keyframe)));
+            keyframes.push((keyframe.key, effect.composite_of(keyframe)));
             // A keyframe's own easing written as a value substitutes against the element; one that
             // resolves to no easing runs its animation's, as does one that declares none.
             let written_easing = match &keyframe.easing {

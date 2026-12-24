@@ -95,7 +95,7 @@ static bool subtree_has_referenceable_svg_element(DOM::Element const& target)
 {
     bool has_referenceable_svg_element = false;
     target.for_each_in_inclusive_subtree_of_type<SVG::SVGElement>([&](SVG::SVGElement const& element) {
-        if (!element.is_referenceable_in_display_none_subtree())
+        if (!DOM::RustFFI::rust_svg_element_is_referenceable_in_display_none_subtree(&element))
             return TraversalDecision::Continue;
         has_referenceable_svg_element = true;
         return TraversalDecision::Break;
@@ -309,9 +309,9 @@ static bool style_around_node_depends_on_size_container_query(DOM::Node& node)
     if (auto* element = as_if<DOM::Element>(node)) {
         inheriting_element = DOM::AbstractElement { *element };
     } else if (auto* shadow_root = as_if<DOM::ShadowRoot>(node)) {
-        if (shadow_root->host()->style_depends_on_size_container_query())
+        if (host_of(*shadow_root)->style_depends_on_size_container_query())
             return true;
-        inheriting_element = DOM::AbstractElement { *shadow_root->host() };
+        inheriting_element = DOM::AbstractElement { *host_of(*shadow_root) };
     }
     if (inheriting_element.has_value()) {
         for (auto ancestor = inheriting_element->element_to_inherit_style_from(); ancestor.has_value(); ancestor = ancestor->element_to_inherit_style_from()) {

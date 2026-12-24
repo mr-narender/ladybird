@@ -26,7 +26,7 @@
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventLoop/FrameCompletion.h>
 #include <LibWeb/HTML/EventLoop/RenderingSchedulerCounters.h>
-#include <LibWeb/HTML/FormAssociatedElement.h>
+#include <LibWeb/HTML/FormAssociatedTextControlElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
@@ -618,15 +618,15 @@ void EventLoop::process_input_events() const
                 [&](Web::KeyEvent const& key_event) {
                     switch (key_event.type) {
                     case Web::KeyEvent::Type::KeyDown:
-                        return page.handle_keydown(key_event.key, key_event.modifiers, key_event.code_point, key_event.repeat, key_event.should_insert_text, key_event.async_scroll_performed_default_action, key_event.editing_commands, key_event.native_editing_binding_resolved, key_event.user_input_scroll_count_with_nothing_to_scroll, key_event.physical_key, key_event.unmodified_key);
+                        return page.handle_keydown(key_event);
                     case Web::KeyEvent::Type::KeyUp:
-                        return page.handle_keyup(key_event.key, key_event.modifiers, key_event.code_point, key_event.repeat, key_event.physical_key, key_event.unmodified_key);
+                        return page.handle_keyup(key_event);
                     }
                     VERIFY_NOT_REACHED();
                 },
                 [&](Web::MouseEvent const& mouse_event) {
                     if (auto* pointer = mouse_event.pointer_data.ptr(); pointer && pointer->pointer_type != PointerType::Mouse)
-                        return root->event_handler().handle_pointer_event(mouse_event, page.device_to_css_point(mouse_event.position), page.device_to_css_point(mouse_event.screen_position), &remote_target);
+                        return root->event_handler().handle_pointer_event(mouse_event, page.device_to_css_point(mouse_event.position), page.device_to_css_point(mouse_event.screen_position), remote_target);
                     // NB: The event of a lock that ended before the UI heard of it is not where the pointer is. The
                     //     release of a button is the exception: the page would otherwise keep a press that never ends.
                     //     The UI sends it from where the pointer was locked, which is where the cursor shows again.
@@ -651,11 +651,7 @@ void EventLoop::process_input_events() const
                     case Web::MouseEvent::Type::MouseCancel:
                         return page.handle_mousecancel(*root);
                     case Web::MouseEvent::Type::MouseWheel:
-                        if (mouse_event.async_scroll_performed_default_action) {
-                            dbgln_if(COMPOSITOR_DEBUG, "[Compositor] Main thread handling DOM wheel after async default action");
-                            return page.handle_mousewheel(*root, mouse_event.position, mouse_event.screen_position, mouse_event.button, mouse_event.buttons, mouse_event.modifiers, mouse_event.wheel_delta_x, mouse_event.wheel_delta_y, mouse_event.wheel_tick_120ths_x, mouse_event.wheel_tick_120ths_y, mouse_event.wheel_delta_precision, mouse_event.scroll_gesture_phase, true, nullptr, &remote_target, mouse_event.wheel_gesture_mark);
-                        }
-                        return page.handle_mousewheel(*root, mouse_event.position, mouse_event.screen_position, mouse_event.button, mouse_event.buttons, mouse_event.modifiers, mouse_event.wheel_delta_x, mouse_event.wheel_delta_y, mouse_event.wheel_tick_120ths_x, mouse_event.wheel_tick_120ths_y, mouse_event.wheel_delta_precision, mouse_event.scroll_gesture_phase, false, nullptr, &remote_target, mouse_event.wheel_gesture_mark);
+                        return page.handle_mousewheel(*root, mouse_event, nullptr, &remote_target);
                     }
                     VERIFY_NOT_REACHED();
                 },
@@ -998,7 +994,7 @@ Vector<GC::Root<DOM::Document>> EventLoop::take_clock_lanes_and_input_events_in(
         if (owed.pointer.has_value())
             owed.navigable->event_handler().update_hover_at(owed.navigable->page().device_to_css_point(*owed.pointer), hover_target);
         else
-            owed.navigable->event_handler().handle_mouseleave();
+            owed.navigable->event_handler().handle_mouse_input({ .type = MouseInput::Type::Leave });
     }
     // AD-HOC: A hover left stale between the tasks, as the style or layout it reads was pending, follows now. The
     //         update brings the style and layout up to date next, so the hover may bring them up to date first.
@@ -1098,7 +1094,7 @@ void EventLoop::update_the_rendering()
     // FIXME: 5. Remove from docs all Document objects for which the user agent believes that it's preferable to skip updating the rendering for other reasons.
 
     // AD-HOC: A style sheet link only holds the first rendering of its document, see
-    //         HTMLLinkElement::stylesheet_linked_resource_fetch_setup_steps().
+    //         stylesheet_linked_resource_fetch_setup_steps() in Rust/src/html/link.rs.
     for (auto& document : docs)
         document->set_has_been_rendered();
 
@@ -1121,9 +1117,9 @@ void EventLoop::update_the_rendering()
         if (auto navigable = document->navigable())
             navigable->run_scrolls_for_rendering_update();
         // AD-HOC: A text control that script edited reveals its cursor now, once for all of the edits. See the note
-        //         at FormAssociatedTextControlElement::reveal_cursor_if_pending().
+        //         at reveal_cursor_if_pending() in Rust/src/html/text_control.rs.
         if (auto* text_control = as_if<FormAssociatedTextControlElement>(document->focused_area().ptr()))
-            text_control->reveal_cursor_if_pending();
+            DOM::RustFFI::rust_html_text_control_reveal_cursor_if_pending(text_control);
         document->run_the_scroll_steps(frame_timestamp);
     }
 
@@ -1564,11 +1560,11 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
     // AD-HOC: Any scroll or layout of a document between a navigable container and its local root moves the rect the
     //         UI process routes input over the container's content navigable by. Report the rects of the containers
     //         in docs, whose layout is up to date along with that of every document above them.
-    for (auto container : NavigableContainer::all_instances()) {
+    for (auto container : all_navigable_containers()) {
         if (any_of(docs, [&](auto const& document) { return document.ptr() == &container->document(); })) {
             // The container's box is the rendering update's own read of its document's render state.
             Layout::ForcedReadScope read { container->document() };
-            container->report_content_navigable_viewport_rect(read);
+            report_content_navigable_viewport_rect(*container, read);
         }
     }
 

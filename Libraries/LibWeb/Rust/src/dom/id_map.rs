@@ -17,6 +17,7 @@
 //! track of gives a miss rather than a freed pointer. Elements leave the map as they leave the tree, so no entry is
 //! meant to outlive its element.
 
+use crate::dom::entry_node::EntryNode;
 use core::cell::Cell;
 use core::ptr::NonNull;
 
@@ -25,7 +26,6 @@ use hashbrown::HashTable;
 use libgc_api::WeakImpl;
 use smallvec::SmallVec;
 
-use super::character_data::units_of_view;
 use super::node::NodeCell;
 use super::node_core::NodeType;
 use super::node_ref::NodeRef;
@@ -36,8 +36,6 @@ use super::strings::string_hash;
 use super::strings::units_equal;
 use super::strings::units_hash;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The elements of a connected tree by their IDs, laid out as C++ embeds it in a tree scope's core: a pointer to the
 /// map, which Rust allocates as the first element with an ID joins the tree, or null while it has none.
@@ -394,24 +392,17 @@ pub(crate) fn get_an_element_by_id(node: NodeRef, element_id: Utf16StringUnits<'
     Some(element)
 }
 
-/// Gets an element by ID given `node` and the ID whose code units C++ passes as a view of `length` Latin-1 code units
-/// at `latin1`, where it is not null, or UTF-16 code units at `utf16`, for DOM::ParentNode::get_element_by_id().
+/// Gets an element by ID given `node` and the ID whose raw word is `id`, for C++.
 ///
 /// # Safety
 ///
-/// The node must be live, the code units live for the call, and the call must be made on the main thread.
+/// `id` must be the raw word of a live string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_get_element_by_id(
-    node: &NodeCell,
-    latin1: *const u8,
-    utf16: *const u16,
-    length: usize,
-) -> *const NodeCell {
+pub unsafe extern "C" fn rust_dom_get_element_by_id(node: EntryNode<'_>, id: usize) -> *const NodeCell {
+    let (_, node) = node.enter();
     // SAFETY: Guaranteed by the caller.
-    let (_, node) = unsafe { main_thread_and_node(node) };
-    // SAFETY: The code units live for the call.
-    let element_id = unsafe { units_of_view(latin1, utf16, length) };
-    get_an_element_by_id(node, element_id).map_or(core::ptr::null(), |element| element.cell() as *const NodeCell)
+    let id = unsafe { BorrowedString::from_raw(id) };
+    get_an_element_by_id(node, id.units()).map_or(core::ptr::null(), |element| element.cell() as *const NodeCell)
 }
 
 /// Appends the elements of the connected tree whose root is `root` whose ID is `id` to `result`, in no particular order.

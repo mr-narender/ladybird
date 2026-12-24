@@ -1697,9 +1697,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let decoded = self.decoded(executable, pc)?;
         let next_pc = decoded.next_pc();
         let (dst, argument) = match (part, decoded.instruction) {
-            (AccessorPart::Getter, Instruction::GetById { dst, .. } | Instruction::GetLength { dst, .. }) => {
-                (Some(dst), None)
-            }
+            (
+                AccessorPart::Getter,
+                Instruction::GetById { dst, .. }
+                | Instruction::GetLength { dst, .. }
+                | Instruction::GetByValue { dst, .. },
+            ) => (Some(dst), None),
             (AccessorPart::Setter, Instruction::PutById { .. }) => {
                 (None, Some(CallOperand::Register(self.input(node, 1))))
             }
@@ -1905,8 +1908,31 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         // Call the native function: it returns a ThrowCompletionOr<Value>,
         // the value or exception in the first return register and whether it
         // is an exception in the low byte of the second.
+        let returned = self.masm.new_label();
+        if let Some(member) = target.host_member
+            && self.runtime.raw_native_result == RawNativeResult::Registers
+            && !matches!(this_operand, CallOperand::Empty)
+        {
+            // A member of a host interface with an entry: check the `this` value as the member says, and call the
+            // entry with the wrapper, in the frame of the native function, whose realm is the current one. The
+            // native function checks other `this` values itself, through the slow path of its adapter.
+            // NB: The second argument register may hold the native frame, which the native function needs.
+            let [vm_argument, wrapper_argument, wrapper, temp] =
+                [registers[0], registers[1], registers[2], registers[3]];
+            let native = self.masm.new_label();
+            self.masm.load64(wrapper, &field(offsets.execution_context_this_value));
+            self.unbox_object_or_branch(wrapper, wrapper, native);
+            self.check_host_receiver(wrapper, member.receiver(), temp, native);
+            self.masm.move64(wrapper_argument, wrapper);
+            self.masm.move_imm64(scratch, member.entry().address() as u64);
+            self.masm.move64(vm_argument, vm);
+            self.masm.call_register(scratch);
+            self.masm.jump(returned);
+            self.masm.bind(native);
+        }
         self.masm.move_imm64(scratch, entry.get());
         self.emit_raw_native_call(scratch);
+        self.masm.bind(returned);
         let [value_register, variant] = [M::RETURN_GPRS[0], M::RETURN_GPRS[1]];
         let threw = self.masm.new_label();
         self.masm.branch_test32(Condition::NonZero, variant, 0xFF, threw);

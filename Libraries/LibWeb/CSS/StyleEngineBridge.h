@@ -165,6 +165,8 @@ public:
     // where the read is C++'s.
     [[nodiscard]] StyleEngineFFI::FfiRecordDemandAnswer answer_record_demand(Layout::BegunRead const& read, StyleNodeID, RecordDemand);
     [[nodiscard]] bool has_starting_style_rules();
+    // Whether the document had @starting-style rules as the last style update gathered its inputs.
+    [[nodiscard]] bool last_style_update_has_starting_style_rules() const { return m_last_style_update_has_starting_style_rules; }
     [[nodiscard]] bool has_size_dependent_starting_style();
     // Whether the environment `identity` names is one the engine resolved.
     [[nodiscard]] bool is_engine_custom_property_environment(Layout::BegunRead const& read, u64 identity) const { return identity && StyleEngineFFI::style_engine_custom_property_environment_is_engine_made(host(), &read, identity); }
@@ -233,7 +235,6 @@ public:
     void note_staged_first_input();
     // The hover moves to `target`, or off the document for none, as the events of a mouse move hover it, once the rest
     // of the recorded input is in place.
-    void record_hover(Optional<StyleNodeID> target);
     void record_element_declaration_delta(StyleEngineFFI::FfiElementDeclarationDelta const&);
     enum StyleReaction : u8 {
         PublishedStyle = 1 << 0,
@@ -344,6 +345,7 @@ private:
     bool m_document_has_function_rules { false };
     Optional<u64> m_starting_style_rules_checked_generation;
     bool m_document_has_starting_style_rules { false };
+    bool m_last_style_update_has_starting_style_rules { false };
     bool m_document_has_size_dependent_starting_style { false };
 
     NonnullRefPtr<Layout::RenderDocument> m_render_document;

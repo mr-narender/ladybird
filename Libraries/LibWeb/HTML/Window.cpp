@@ -25,8 +25,6 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/EventDispatcher.h>
-#include <LibWeb/DOM/ParentNode.h>
 #include <LibWeb/DOM/RootedNodeList.h>
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
@@ -55,7 +53,6 @@
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
-#include <LibWeb/Internals/Internals.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/MediaCapture/MediaDevices.h>
 #include <LibWeb/Page/Page.h>
@@ -71,16 +68,13 @@
 namespace Web::Bindings {
 
 // Defined on the Rust side, see Bindings/Rust/src/html/environments.rs.
-extern "C" void web_html_initialize_window_web_interfaces(GC::Cell* realm_execution_context, Wrappable* internals, bool process_hosts_extension_pages);
+extern "C" void web_html_initialize_window_web_interfaces(GC::Cell* realm_execution_context, bool is_internals_object_exposed, bool process_hosts_extension_pages);
 
 // Sets up the web interfaces of the window in the realm of a realm execution context from
 // create_a_new_javascript_realm(), whose global object is a wrapper of the window.
 WebIDL::ExceptionOr<void> initialize_window_web_interfaces(HTML::Window& window, GC::Cell& realm_execution_context)
 {
-    GC::Ptr<Internals::Internals> internals;
-    if (window.is_internals_object_exposed())
-        internals = GC::Heap::the().allocate<Internals::Internals>(window);
-    web_html_initialize_window_web_interfaces(&realm_execution_context, internals.ptr(), WebExtensions::process_hosts_extension_pages());
+    web_html_initialize_window_web_interfaces(&realm_execution_context, window.is_internals_object_exposed(), WebExtensions::process_hosts_extension_pages());
     return {};
 }
 
@@ -146,7 +140,7 @@ bool web_html_window_named_navigable(Web::HTML::Window& window, FlatPtr name, vo
     // 1. Let container be the first navigable container in window's associated Document's descendants whose content navigable is in objects.
     GC::Ptr<HTML::NavigableContainer> container = nullptr;
     document.for_each_in_subtree_of_type<HTML::NavigableContainer>([&](HTML::NavigableContainer& navigable_container) {
-        auto content_navigable = navigable_container.content_navigable();
+        auto content_navigable = HTML::content_navigable(navigable_container);
         if (!content_navigable)
             return TraversalDecision::Continue;
         if (navigables.contains_slow(GC::Ref { *content_navigable })) {
@@ -157,7 +151,7 @@ bool web_html_window_named_navigable(Web::HTML::Window& window, FlatPtr name, vo
     });
     // 2. Return container's content navigable's active WindowProxy.
     VERIFY(container);
-    *out_window_proxy = container->content_navigable()->active_window_proxy().ptr();
+    *out_window_proxy = content_navigable(*container)->active_window_proxy().ptr();
     return true;
 }
 }
@@ -415,7 +409,18 @@ WebIDL::ExceptionOr<Window::OpenedWindow> Window::window_open_steps_internal(Utf
 
 bool Window::dispatch_event(DOM::Event& event)
 {
-    return DOM::EventDispatcher::dispatch(*this, event);
+    bool legacy_output_did_listeners_throw = false;
+    return DOM::RustFFI::rust_dom_dispatch(&event, this, this, &legacy_output_did_listeners_throw);
+}
+
+// https://dom.spec.whatwg.org/#concept-event-dispatch
+bool Window::dispatch_event_with_legacy_target_override(DOM::Event& event)
+{
+    // 2. Let targetOverride be target, if legacy target override flag is not given, and target's associated Document
+    //    otherwise. [HTML]
+    // NOTE: legacy target override flag is only used by HTML and only when target is a Window object.
+    bool legacy_output_did_listeners_throw = false;
+    return DOM::RustFFI::rust_dom_dispatch(&event, this, &associated_document(), &legacy_output_did_listeners_throw);
 }
 
 Page& Window::page()
@@ -479,7 +484,7 @@ void Window::fire_a_page_transition_event(Utf16FlyString const& event_name, bool
     auto event = create_page_transition_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this)), event_name, { .bubbles = true, .cancelable = true }, persisted);
 
     // and legacy target override flag set.
-    DOM::EventDispatcher::dispatch(*this, event, true);
+    dispatch_event_with_legacy_target_override(event);
 }
 
 // https://html.spec.whatwg.org/multipage/webstorage.html#dom-localstorage
@@ -626,7 +631,7 @@ void Window::notify_about_user_activation()
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#activation-notification
-void Window::run_activation_notification_steps(DOM::Document& document)
+void Window::run_activation_notification_steps(DOM::Document& document, NotifyPageClient notify_page_client)
 {
     // 1. Assert: document is fully active.
     // AD-HOC: The spec asserts this, but we return instead — so input reaching a document as it's being torn down
@@ -676,7 +681,7 @@ void Window::run_activation_notification_steps(DOM::Document& document)
         window->notify_about_user_activation();
     }
 
-    if (reaches_navigables_other_pages_host || gives_a_window_sticky_activation)
+    if (notify_page_client == NotifyPageClient::Yes && (reaches_navigables_other_pages_host || gives_a_window_sticky_activation))
         document.page().client().page_did_notify_about_user_activation(document.id());
 }
 
@@ -712,6 +717,30 @@ void Window::set_associated_document(DOM::Document& document)
 void Window::set_environment_settings_object(Badge<WindowEnvironmentSettingsObject>, WindowEnvironmentSettingsObject& settings_object)
 {
     m_environment_settings_object = &settings_object;
+}
+
+// Called by Bindings/Rust/src/bindings/global_object.rs.
+extern "C" {
+DOM::Event* web_html_window_current_event(Window*, Bindings::WrapperWorld*);
+void web_html_window_set_current_event(Window*, Bindings::WrapperWorld*, DOM::Event*);
+}
+
+DOM::Event* web_html_window_current_event(Window* window, Bindings::WrapperWorld* world)
+{
+    return window->current_event(*world);
+}
+
+void web_html_window_set_current_event(Window* window, Bindings::WrapperWorld* world, DOM::Event* event)
+{
+    window->set_current_event(*world, event);
+}
+
+// Called by the dispatch in libweb_rust, see Rust/src/dom/dispatch.rs.
+extern "C" void web_html_window_set_has_dispatched_scroll_event(DOM::EventTarget*);
+
+void web_html_window_set_has_dispatched_scroll_event(DOM::EventTarget* window)
+{
+    as<Window>(*window).set_has_dispatched_scroll_event();
 }
 
 DOM::Event* Window::current_event(Bindings::WrapperWorld const& world) const
@@ -1380,30 +1409,6 @@ bool Window::is_supported_property_name(Utf16FlyString const& name) const
     if (DOM::RustFFI::rust_html_window_has_named_element(&associated_document(), name.raw_identity()))
         return true;
     return const_cast<Window&>(*this).document_tree_child_navigable_target_name_property_set().contains(name);
-}
-
-bool Window::find(Utf16View string)
-{
-    auto& document = associated_document();
-    if (string.is_empty() || !document.is_fully_active())
-        return false;
-
-    auto selection = document.get_selection();
-    if (!selection)
-        return false;
-
-    Optional<DOM::BoundaryPoint> search_start;
-    if (auto current_range = selection->range())
-        search_start = current_range->end();
-    auto match = document.find_first_matching_text(string, CaseSensitivity::CaseInsensitive, search_start);
-    if (!match)
-        return false;
-
-    auto start = match->start();
-    auto end = match->end();
-    MUST(selection->set_base_and_extent(start.node, start.offset, end.node, end.offset));
-    selection->scroll_focus_into_view();
-    return true;
 }
 
 }

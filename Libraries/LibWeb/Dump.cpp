@@ -88,7 +88,7 @@ void dump_tree(StringBuilder& builder, DOM::Node const& node)
             builder.appendff("  (pseudo-element: {})\n", CSS::pseudo_element_name(element->associated_shadow_host_pseudo_element().value()));
         }
     } else if (auto const* text = as_if<DOM::Text>(node)) {
-        builder.appendff("\"{}\"\n", text->data());
+        builder.appendff("\"{}\"\n", DOM::data_of(*text));
     } else {
         builder.appendff("{}\n", node.node_name());
     }
@@ -96,7 +96,7 @@ void dump_tree(StringBuilder& builder, DOM::Node const& node)
     if (auto const* element = as_if<DOM::Element>(node); element && element->shadow_root())
         dump_tree(builder, *element->shadow_root());
     if (auto const* image = as_if<HTML::HTMLImageElement>(node)) {
-        if (auto svg_data = image->decoded_image_data(); svg_data && svg_data->is_vector()) {
+        if (auto svg_data = HTML::shown_image_data_of(*image); svg_data && svg_data->is_vector()) {
             ++indent;
             for (int i = 0; i < indent; ++i)
                 builder.append("  "sv);
@@ -112,12 +112,10 @@ void dump_tree(StringBuilder& builder, DOM::Node const& node)
         dump_tree(builder, HTML::template_contents(*template_element));
         builder.append("(template normal subtree)\n"sv);
     }
-    if (auto const* parent_node = as_if<DOM::ParentNode>(node)) {
-        parent_node->for_each_child([&](auto const& child) {
-            dump_tree(builder, child);
-            return IterationDecision::Continue;
-        });
-    }
+    node.for_each_child([&](auto const& child) {
+        dump_tree(builder, child);
+        return IterationDecision::Continue;
+    });
     --indent;
 }
 

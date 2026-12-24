@@ -11,6 +11,7 @@
 //! auto and hint popover lists of a document are in their rarer extras, see dom/rare_extras.rs. C++ keeps the focusing
 //! steps and the toggle events, which the algorithms here reach through hooks.
 
+use crate::dom::entry_node::EntryNode;
 use core::cell::Cell;
 use core::cell::OnceCell;
 
@@ -26,11 +27,11 @@ use crate::dom::attributes::set_an_attribute_value;
 use crate::dom::hooks;
 use crate::dom::hooks::PopoverStep;
 use crate::dom::hooks::ToggleTaskTracker;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_core::NodePointer;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::queries::flat_tree_ancestor_html_element;
 use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
 use crate::dom::rare_extras::ensure_rare_extras;
@@ -51,10 +52,8 @@ use crate::html::focus::ScrollIntoViewOnFocus;
 use crate::html::presentational_hints::attribute;
 use crate::stage::MainThread;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
 /// The raw word of the interned string of the popover attribute.
-const POPOVER: usize = ak::fly_string_raw!("popover");
+const POPOVER: BorrowedString<'static> = BorrowedString::constant("popover");
 
 /// A state of the popover attribute other than the No Popover state.
 /// https://html.spec.whatwg.org/multipage/popover.html#attr-popover
@@ -389,7 +388,7 @@ pub enum PopoverException {
 }
 
 /// The result of a popover algorithm that runs with throwExceptions false, which throws no exception.
-fn not_thrown<T>(result: Result<T, PopoverException>) -> T {
+pub(crate) fn not_thrown<T>(result: Result<T, PopoverException>) -> T {
     result.unwrap_or_else(|_| unreachable!("the popover algorithms only throw when they are asked to"))
 }
 
@@ -1408,10 +1407,8 @@ fn topmost_auto_or_hint_popover(document: NodeRef) -> Option<NodeRef> {
     last_popover_of(document, PopoverList::Hint).or_else(|| last_popover_of(document, PopoverList::Auto))
 }
 
-/// The type of a pointer event that the light dismiss activities run for, as C++ passes it.
-#[repr(u8)]
+/// The type of a pointer event that the light dismiss activities run for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
 pub enum LightDismissEventType {
     PointerDown,
     PointerUp,
@@ -1556,41 +1553,28 @@ pub(crate) fn hide_popovers_until_topmost_popover_ancestor(main_thread: &mut Mai
     );
 }
 
-/// The popover attribute change steps, which C++ runs for a change of the popover attribute in no namespace of
-/// `element`, whose popover visibility state is showing, from the string whose raw word is `old_value`, or from null
-/// for 0, to that whose raw word is `value`, or to null for 0.
 /// https://html.spec.whatwg.org/multipage/popover.html#the-popover-attribute:concept-element-attributes-change-ext
 /// https://whatpr.org/html/9457/popover.html#the-popover-attribute:concept-element-attributes-change-ext
-///
-/// # Safety
-///
-/// The element must be live, the strings live for the call, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_popover_attribute_changed(element: &NodeCell, old_value: usize, value: usize) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
-    // SAFETY: The strings are live for the call.
-    let (old_value, value) = unsafe {
-        (
-            (old_value != 0).then(|| BorrowedString::from_raw(old_value)),
-            (value != 0).then(|| BorrowedString::from_raw(value)),
-        )
-    };
-
+pub(crate) fn attribute_change_steps(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    name: &QualifiedNameImpl,
+    old_value: Option<Utf16StringUnits<'_>>,
+    value: Option<Utf16StringUnits<'_>>,
+) {
     // The following attribute change steps, given element, localName, oldValue, value, and namespace, are used for all
     // HTML elements:
     // 1. If namespace is not null, then return.
     // 2. If localName is not popover, then return.
-    // NB: C++ only calls this for the popover attribute in no namespace.
+    if name.namespace().is_some() || name.local_name().raw_identity() != ak::fly_string_raw!("popover") {
+        return;
+    }
 
     // 3. If element's popover visibility state is in the showing state and oldValue and value are in different states,
     //    then run the hide popover algorithm given element, true, true, false, true, and null.
-    if is_showing(element)
-        && popover_value_to_state(old_value.as_ref().map(BorrowedString::units))
-            != popover_value_to_state(value.as_ref().map(BorrowedString::units))
-    {
+    if is_showing(element) && popover_value_to_state(old_value) != popover_value_to_state(value) {
         not_thrown(hide_popover(
-            &mut main_thread,
+            main_thread,
             element,
             FocusPreviousElement::Yes,
             FireEvents::Yes,
@@ -1599,33 +1583,6 @@ pub unsafe extern "C" fn rust_html_popover_attribute_changed(element: &NodeCell,
             None,
         ));
     }
-}
-
-/// The step of the HTML element removing steps that hides a removed popover, which C++ runs for `removed_node`, an HTML
-/// element whose popover visibility state is showing.
-/// https://html.spec.whatwg.org/multipage/infrastructure.html#dom-trees:concept-node-remove-ext
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_popover_removing_steps(removed_node: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, removed_node) = unsafe { main_thread_and_node(removed_node) };
-
-    // 5. If removedNode's popover attribute is not in the No Popover state, then run the hide popover algorithm given
-    //    removedNode, false, false, false, true, and null.
-    // OPTIMIZATION: The hide popover algorithm immediately returns for a hidden popover, so C++ only calls this where
-    //               removal can actually hide it.
-    not_thrown(hide_popover(
-        &mut main_thread,
-        removed_node,
-        FocusPreviousElement::No,
-        FireEvents::No,
-        ThrowExceptions::No,
-        IgnoreDomState::Yes,
-        None,
-    ));
 }
 
 /// The closeAction of the popover close watcher of `element`, which is to hide a popover given element, true, true,
@@ -1648,14 +1605,9 @@ pub(crate) fn close_watcher_close_action(main_thread: &mut MainThread<'_>, eleme
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-details-toggle-event-task
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-dialog-toggle-event-task
 /// https://html.spec.whatwg.org/multipage/popover.html#queue-a-popover-toggle-event-task
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_toggle_task_ran(element: &NodeCell, tracker: ToggleTaskTracker) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, element) = unsafe { main_thread_and_node(element) };
+pub extern "C" fn rust_html_toggle_task_ran(element: EntryNode<'_>, tracker: ToggleTaskTracker) {
+    let (_, element) = element.enter();
     match tracker {
         ToggleTaskTracker::Details => details::toggle_task_ran(element),
         ToggleTaskTracker::Dialog => dialog::toggle_task_ran(element),
@@ -1722,11 +1674,9 @@ pub(crate) fn popover(main_thread: &MainThread<'_>, this: NodeRef) -> Option<&'s
 pub(crate) fn set_popover(main_thread: &mut MainThread<'_>, this: NodeRef, value: Option<ak::Utf16String>) {
     // The popover IDL attribute must reflect the popover attribute, limited to only known values.
     match value {
-        Some(value) => set_an_attribute_value(main_thread, this, POPOVER, value, 0, 0),
+        Some(value) => set_an_attribute_value(main_thread, this, POPOVER, value, None, None),
         None => {
-            // SAFETY: The interned local name lives for as long as the program does.
-            let popover = unsafe { BorrowedString::from_raw(POPOVER) };
-            remove_an_attribute_by_name(main_thread, this, popover);
+            remove_an_attribute_by_name(main_thread, this, POPOVER);
         }
     }
 }

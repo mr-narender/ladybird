@@ -119,8 +119,7 @@ impl DocumentVisualViewport {
 
     /// Has the document keep `object`, its VisualViewport, whose events are fired at `event_target`.
     pub fn set_object(&self, object: NonNull<c_void>, event_target: &EventTargetCell) {
-        // SAFETY: The caller keeps the target alive for the call.
-        let event_target = unsafe { EventTargetRef::from_cell(event_target, &self.main_thread) };
+        let event_target = EventTargetRef::from_cell(event_target, &self.main_thread);
         self.state().object.set(object);
         self.state().event_target.set(Some(event_target));
     }
@@ -407,14 +406,12 @@ unsafe fn visual_viewport_of(document: &NodeCell) -> DocumentVisualViewport {
 }
 
 /// Maps `position` from the visual viewport of `document` to its layout viewport.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_map_to_layout_viewport(document: &NodeCell, position: &mut FfiCssPixelPoint) {
-    // SAFETY: Guaranteed by the caller.
-    let inverse = unsafe { visual_viewport_of(document) }
+pub(crate) fn map_to_layout_viewport(
+    cx: impl OnMainThread,
+    document: &NodeCell,
+    position: CssPixelPoint,
+) -> CssPixelPoint {
+    let inverse = DocumentVisualViewport::of(cx, document)
         .transform()
         .inverse()
         .unwrap_or_default();
@@ -422,10 +419,10 @@ pub unsafe extern "C" fn rust_dom_map_to_layout_viewport(document: &NodeCell, po
         x: position.x.to_float(),
         y: position.y.to_float(),
     });
-    *position = FfiCssPixelPoint {
-        x: CssPixels::nearest_value_for_f32(mapped.x),
-        y: CssPixels::nearest_value_for_f32(mapped.y),
-    };
+    CssPixelPoint::new(
+        CssPixels::nearest_value_for_f32(mapped.x),
+        CssPixels::nearest_value_for_f32(mapped.y),
+    )
 }
 
 /// Maps `rect` from the layout viewport of `document` to its visual viewport.

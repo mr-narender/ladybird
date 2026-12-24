@@ -18,7 +18,6 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/DOMURL/DOMURL.h>
-#include <LibWeb/HTML/HTMLLinkElement.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/Layout/RenderDocument.h>
@@ -245,7 +244,7 @@ void StyleSheetState::for_each_owning_style_scope(Function<void(StyleScope const
 {
     for (auto& document_or_shadow_root : owning_documents_or_shadow_roots()) {
         auto style_scope = document_or_shadow_root->is_shadow_root()
-            ? as<DOM::ShadowRoot>(*document_or_shadow_root).style_scope()
+            ? StyleScope { *document_or_shadow_root }
             : document_or_shadow_root->document().style_scope();
 
         callback(style_scope);
@@ -423,8 +422,8 @@ void StyleSheetState::check_if_loading_completed()
         // We're finished loading, so propagate that to our owner.
         if (auto* owner = owner_node(); owner && (owner->is_html_style_element() || owner->is_svg_style_element())) {
             DOM::RustFFI::rust_html_style_element_finished_loading_critical_subresources(owner, state == LoadingState::Error);
-        } else if (auto* link_element = as_if<HTML::HTMLLinkElement>(owner_node())) {
-            link_element->finished_loading_critical_style_subresources(state == LoadingState::Error ? HTML::HTMLLinkElement::AnyFailed::Yes : HTML::HTMLLinkElement::AnyFailed::No);
+        } else if (owner && owner->is_html_link_element()) {
+            DOM::RustFFI::rust_html_link_element_finished_loading_critical_subresources(owner, state == LoadingState::Error);
         } else if (auto* import_rule = owner_import()) {
             import_rule->set_loading_state(state);
         }
@@ -539,14 +538,6 @@ void* DOM::RustFFI::web_html_style_element_parse_a_style_sheet(DOM::Node* elemen
 u8 DOM::RustFFI::web_html_style_element_sheet_loading_state(void const* companion)
 {
     return to_underlying(static_cast<CSS::StyleSheetState const*>(companion)->loading_state());
-}
-
-void DOM::RustFFI::web_html_style_element_queue_critical_subresources_task(DOM::Node* node, bool success, u64 generation)
-{
-    auto& element = as<DOM::Element>(*node);
-    element.queue_an_element_task(HTML::Task::Source::Networking, GC::create_function<void()>(GC::Heap::the(), GC::captures(element, success, generation), [](DOM::Element& element, auto& success, auto& generation) {
-        DOM::RustFFI::rust_html_style_element_critical_subresources_task(&element, success, generation);
-    }));
 }
 
 }

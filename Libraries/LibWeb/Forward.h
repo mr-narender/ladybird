@@ -71,6 +71,7 @@ struct RemoteInputEventTarget;
 namespace Web::Compositor {
 
 class CompositorConnection;
+class EncodedImage;
 class CompositorContextHandle;
 class CompositorHost;
 class NavigablePresenter;
@@ -92,12 +93,6 @@ class Animatable;
 class AnimationRef;
 class EffectRef;
 class TimelineView;
-
-}
-
-namespace Web::ARIA {
-
-class ARIAMixin;
 
 }
 
@@ -145,8 +140,6 @@ enum class RequestRedirect : u8;
 enum class ResponseType : u8;
 enum class ServiceWorkerState : u8;
 enum class ServiceWorkerUpdateViaCache : u8;
-enum class ShadowRootMode : u8;
-enum class SlotAssignmentMode : u8;
 enum class TransferFunction : u8;
 enum class XMLHttpRequestResponseType : u8;
 
@@ -157,6 +150,7 @@ namespace Web::MediaCapture {
 class AudioFrameFanout;
 class CanvasCaptureMediaStreamTrack;
 class CanvasCaptureSource;
+class MediaDevices;
 class MediaStream;
 class MediaStreamTrack;
 class TrackMedia;
@@ -167,17 +161,13 @@ namespace Web::WebRTC {
 
 class IncomingAudioReceiver;
 class OutgoingAudioSender;
-class RTCDataChannel;
+class PeerConnectionMedia;
 class RTCEncodedAudioFrame;
 class RTCEncodedVideoFrame;
-class RTCPeerConnection;
 class RTCRtpReceiver;
 class RTCRtpScriptTransform;
 class RTCRtpScriptTransformer;
 class RTCRtpSender;
-class RTCRtpTransceiver;
-class RTCSctpTransport;
-class RTCSessionDescription;
 class RTCSFrameReceiverTransform;
 class RTCSFrameSenderTransform;
 class TransformedAudioSink;
@@ -326,6 +316,7 @@ namespace Web::DOM::RustFFI {
 enum class SelectionAlteration : u8;
 enum class SelectionDirection : u8;
 enum class SelectionGranularity : u8;
+struct PageHoverLink;
 
 }
 
@@ -335,8 +326,6 @@ class AbortController;
 class AbortSignal;
 class AbstractElement;
 class AbstractRange;
-class AccessibilityChangeTracker;
-class AnchorNameMap;
 class Attr;
 class CDATASection;
 class CharacterData;
@@ -354,7 +343,6 @@ class Event;
 class EventHandler;
 class EventTarget;
 class HTMLCollection;
-class MutationObserver;
 class NamedNodeMap;
 class Node;
 class NodeIdentity;
@@ -365,7 +353,6 @@ class ProcessingInstruction;
 class PseudoElement;
 class Range;
 class ShadowRoot;
-class SlottableMixin;
 class StaticRange;
 class SubtreeInsertionScope;
 class SyntheticPseudoElement;
@@ -375,9 +362,6 @@ class XMLDocument;
 enum class QuirksMode;
 enum class SetNeedsLayoutReason;
 enum class UpdateLayoutReason;
-
-using ShadowRootMode = Bindings::ShadowRootMode;
-using SlotAssignmentMode = Bindings::SlotAssignmentMode;
 
 }
 
@@ -453,8 +437,7 @@ class FileList;
 
 namespace Web::Geolocation {
 
-class Geolocation;
-class GeolocationCoordinates;
+struct GeolocationPositionResult;
 
 }
 
@@ -486,10 +469,8 @@ class DecodedImageData;
 class DedicatedWorkerThreadLink;
 class DocumentState;
 class DOMStringList;
-class DOMStringMap;
-class DragDataStore;
 class EventLoop;
-class FormAssociatedElement;
+class Favicon;
 class FormAssociatedTextControlElement;
 class History;
 class HistoryExecutor;
@@ -630,12 +611,6 @@ struct SourceSnapshotParams;
 namespace Web::HighResolutionTime {
 
 class Performance;
-
-}
-
-namespace Web::Internals {
-
-class Internals;
 
 }
 
@@ -821,7 +796,6 @@ class SVGViewElement;
 namespace Web::UIEvents {
 
 struct MouseEventData;
-class Touch;
 class UIEvent;
 
 }
@@ -868,13 +842,6 @@ template<typename ValueType>
 class ExceptionOr;
 
 class Promise;
-
-}
-
-namespace Web::WebDriver {
-
-struct ActionObject;
-struct InputState;
 
 }
 

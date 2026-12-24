@@ -9,6 +9,7 @@
 //! live ranges where they were.
 //! https://dom.spec.whatwg.org/#ranges
 
+use crate::dom::entry_node::EntryRange;
 use crate::stage::OnMainThread;
 use core::cell::Cell;
 use core::cell::UnsafeCell;
@@ -21,7 +22,6 @@ use core::ptr::NonNull;
 use libgc_api::{ForeignCellRoot, Trace};
 use smallvec::SmallVec;
 
-use super::bindings::OnMainThreadByContract;
 use super::character_data::substring_of_data;
 use super::direct_getters::{Field, FieldKind, member};
 use super::document_highlights::highlighted_range_changed;
@@ -41,8 +41,6 @@ use super::slots::is_slot;
 use super::strings::units_slice;
 use super::weak_cells::WeakCoreListField;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// How many bytes into the cell of a range object of the Rust bindings its core starts, which the bindings assert.
 pub const RANGE_CORE_OFFSET: usize = 24;
@@ -517,7 +515,7 @@ impl RangeComparison {
     }
 }
 
-/// Which boundary point of a range to set, laid out as C++'s DOM::Range::StartOrEnd, which is this type.
+/// Which boundary point of a range to set.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartOrEnd {
@@ -1085,13 +1083,10 @@ pub fn start_container(cx: impl OnMainThread, range: &RangeCell) -> &NodeCell {
 pub(crate) fn start_node_and_common_ancestor(main_thread: &MainThread<'_>, range: &RangeCell) -> (NodeRef, NodeRef) {
     let (start, _) = range.core().start(main_thread);
     let common_ancestor = get_the_common_ancestor(main_thread, range.core());
-    // SAFETY: The range keeps its start node, and so its ancestors, alive.
-    unsafe {
-        (
-            NodeRef::from_cell(start.cell(), main_thread),
-            NodeRef::from_cell(common_ancestor.cell(), main_thread),
-        )
-    }
+    (
+        NodeRef::from_cell(start.cell(), main_thread),
+        NodeRef::from_cell(common_ancestor.cell(), main_thread),
+    )
 }
 
 /// https://dom.spec.whatwg.org/#get-the-common-ancestor
@@ -1325,59 +1320,6 @@ pub(crate) fn position_of_boundary_point_in_flat_tree(
     })
 }
 
-/// position_of_boundary_point_in_flat_tree(), for C++, which has brought the assigned nodes of every slot of the
-/// document up to date. Answers false where the boundary points are not in the same flat tree.
-///
-/// # Safety
-///
-/// The nodes must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_position_of_boundary_point_in_flat_tree(
-    node_a: &NodeCell,
-    offset_a: u32,
-    node_b: &NodeCell,
-    offset_b: u32,
-    position: &mut RelativeBoundaryPointPosition,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live.
-    let (node_a, node_b) = unsafe {
-        (
-            NodeRef::from_cell(node_a, &main_thread),
-            NodeRef::from_cell(node_b, &main_thread),
-        )
-    };
-    match position_of_boundary_point_in_flat_tree(node_a, offset_a, node_b, offset_b) {
-        Some(found) => {
-            *position = found;
-            true
-        }
-        None => false,
-    }
-}
-
-/// Sets the start or end of `range` to (`node`, `offset`), for DOM::Range, and tells its owner document, selection and
-/// highlights of the change. Answers which DOMException to throw, if one is thrown.
-///
-/// # Safety
-///
-/// The range and node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_range_set_start_or_end(
-    range: &RangeCell,
-    node: &NodeCell,
-    offset: u32,
-    start_or_end: StartOrEnd,
-) -> RangeException {
-    let method = match start_or_end {
-        StartOrEnd::Start => SetBoundaryPoints::SetStart(offset),
-        StartOrEnd::End => SetBoundaryPoints::SetEnd(offset),
-    };
-    // SAFETY: Guaranteed by the caller.
-    unsafe { range_set_boundary_points(OnMainThreadByContract::new(), range, node, method) }
-}
-
 /// Returns whether the range was associated with a selection before.
 ///
 /// # Safety
@@ -1397,9 +1339,8 @@ pub unsafe extern "C" fn rust_dom_range_set_associated_with_selection(range: &Ra
 ///
 /// The range must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_range_common_ancestor(range: &RangeCell) -> &NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
+pub unsafe extern "C" fn rust_dom_range_common_ancestor(range: EntryRange<'_>) -> &NodeCell {
+    let (main_thread, range) = range.enter();
     let common_ancestor = get_the_common_ancestor(&main_thread, range.core());
     // SAFETY: The range keeps its start node, and so its ancestors, alive for as long as the range is borrowed.
     unsafe { &*(common_ancestor.cell() as *const NodeCell) }
@@ -1411,9 +1352,8 @@ pub unsafe extern "C" fn rust_dom_range_common_ancestor(range: &RangeCell) -> &N
 ///
 /// The range and node must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_range_intersects_node(range: &RangeCell, node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
+pub unsafe extern "C" fn rust_dom_range_intersects_node(range: EntryRange<'_>, node: &NodeCell) -> bool {
+    let (main_thread, range) = range.enter();
     // SAFETY: The node is live, and nothing changes the DOM while the token is borrowed.
     let node = unsafe { Node::from_cell(node, &main_thread) };
     intersects_node(&main_thread, range.core(), node)
@@ -1598,18 +1538,6 @@ fn contains_node(main_thread: &MainThread<'_>, range: &RangeCore, node: Node<'_>
         && position_of_boundary_point((node, 0), range.start(main_thread)) == RelativeBoundaryPointPosition::After
         && position_of_boundary_point((node, offset(node.length())), range.end(main_thread))
             == RelativeBoundaryPointPosition::Before
-}
-
-/// The string `range` stringifies to, as a reference that passes to the caller, for DOM::Range.
-///
-/// # Safety
-///
-/// The range must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_range_stringify(range: &RangeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    stringify(&main_thread, range.core()).into_raw()
 }
 
 // The entry points of the Rust bindings of the members of AbstractRange and Range, which libweb_bindings_rust calls as

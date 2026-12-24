@@ -641,22 +641,32 @@ void WebContentPage::did_dispatch_input_event_through_compositor(u64 event_id, b
     }
 }
 
-void WebContentPage::did_present_bitmap(Gfx::IntRect content_rect, Gfx::IntRect damage_rect, i32 bitmap_id, double device_pixel_ratio)
+void WebContentPage::did_present_bitmap(Gfx::IntRect content_rect, Gfx::IntRect damage_rect, i32 bitmap_id, double device_pixel_ratio, u64 generation)
 {
     dbgln_if(COMPOSITOR_DEBUG, "[Compositor] UI compositor IPC did_paint for page {} bitmap {} rect={}x{} at {},{}",
         m_id, bitmap_id, content_rect.width(), content_rect.height(), content_rect.x(), content_rect.y());
     if (displays_tab()) {
-        view().server_did_paint({}, bitmap_id, content_rect.size(), damage_rect, device_pixel_ratio);
+        if (view().server_did_paint({}, bitmap_id, content_rect.size(), damage_rect, device_pixel_ratio) == ViewImplementation::DidShowFrame::Yes)
+            did_show_frame(generation);
         return;
     }
     dbgln_if(COMPOSITOR_DEBUG, "[Compositor] UI dropping did_paint for page {} bitmap {}: no view", m_id, bitmap_id);
     release_presented_bitmap(bitmap_id);
 }
 
-void WebContentPage::did_present_frame_in_remote_layer(Gfx::IntRect content_rect, Gfx::IntRect damage_rect, double device_pixel_ratio)
+void WebContentPage::did_present_frame_in_remote_layer(Gfx::IntRect content_rect, Gfx::IntRect damage_rect, double device_pixel_ratio, u64 generation)
 {
-    if (displays_tab())
-        view().server_did_present_frame_in_remote_layer({}, content_rect.size(), damage_rect, device_pixel_ratio);
+    if (!displays_tab())
+        return;
+    view().server_did_present_frame_in_remote_layer({}, content_rect.size(), damage_rect, device_pixel_ratio);
+    did_show_frame(generation);
+}
+
+void WebContentPage::did_show_frame(u64 generation)
+{
+    m_presented_frame_generation = generation;
+    if (auto* view = view_if_exists(); view && view->on_frame_presented)
+        view->on_frame_presented();
 }
 
 void WebContentPage::did_present_backing_stores(Vector<i32> bitmap_ids, Vector<Gfx::SharedImage> backing_stores)
@@ -696,13 +706,15 @@ void WebContentPage::did_retire_backing_stores(ReadonlySpan<i32> bitmap_ids)
     }
     if (!m_presented_backing_stores.has_value())
         return;
-    // The first store is the one the view installs as its front buffer, which the compositor never retires.
-    for (size_t i = m_presented_backing_stores->bitmap_ids.size(); i-- > 1;) {
+    for (size_t i = m_presented_backing_stores->bitmap_ids.size(); i-- > 0;) {
         if (!bitmap_ids.contains_slow(m_presented_backing_stores->bitmap_ids[i]))
             continue;
         m_presented_backing_stores->bitmap_ids.remove(i);
         m_presented_backing_stores->backing_stores.remove(i);
     }
+    // The first store, which the view would install as its front buffer, is only retired along with all others.
+    if (m_presented_backing_stores->bitmap_ids.is_empty())
+        m_presented_backing_stores.clear();
 }
 
 Optional<WebContentPage::PresentedBackingStores> WebContentPage::take_presented_backing_stores()
@@ -1514,6 +1526,11 @@ void WebContentPage::did_notify_about_user_activation(Web::HTML::CrossProcessId 
             return;
     }
 
+    propagate_user_activation(document_id);
+}
+
+bool WebContentPage::propagate_user_activation(Web::HTML::CrossProcessId document_id)
+{
     HashTable<Web::HTML::CrossProcessId> notified_document_ids;
     CanonicalNavigable const* navigable = nullptr;
     for_each_navigable_with_a_hosted_active_document([&](CanonicalNavigable const& hosted_navigable) {
@@ -1523,8 +1540,10 @@ void WebContentPage::did_notify_about_user_activation(Web::HTML::CrossProcessId 
             navigable = &hosted_navigable;
         return IterationDecision::Continue;
     });
-    if (navigable)
-        navigable->run_activation_notification_steps_for_active_document(notified_document_ids);
+    if (!navigable)
+        return false;
+    navigable->run_activation_notification_steps_for_active_document(notified_document_ids);
+    return true;
 }
 
 void WebContentPage::webdriver_did_set_current_browsing_context(u64 command_id, Web::HTML::CrossProcessId navigable_id)
@@ -1990,7 +2009,7 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
     }
 
     auto answer = extension->handle_api_request(document_id, Extension::APIRequester::ExtensionPage, namespace_name, function_name, arguments_json);
-    if (namespace_name.is_one_of("webRequest"sv, "contentScripts"sv, "declarativeNetRequest"sv))
+    if (namespace_name.is_one_of("webRequest"sv, "contentScripts"sv, "userScripts"sv, "declarativeNetRequest"sv))
         ExtensionWebRequests::listeners_may_have_changed();
     if (auto* background_page = extension->background_page(); background_page && namespace_name == "webRequest"sv)
         background_page->web_request_listeners_did_change(document_id);
@@ -2924,7 +2943,7 @@ static Optional<WebAuthenticationDocumentFacts> web_authentication_document_fact
     return facts;
 }
 
-void WebContentPage::did_request_make_credential(u64 request_id, Web::HTML::CrossProcessId document_id, Web::WebAuthentication::MakeCredentialRequest request, IPC::Reply<Web::WebAuthentication::MakeCredentialResult> reply)
+void WebContentPage::did_request_make_credential(Web::HTML::CrossProcessId document_id, Web::WebAuthentication::MakeCredentialRequest request, IPC::Reply<Web::WebAuthentication::MakeCredentialResult> reply)
 {
     auto facts = web_authentication_document_facts(*this, document_id, Web::PermissionsPolicy::PolicyControlledFeature::PublickeyCredentialsCreate);
     // NB: A renderer that asks for a document that is not a secure context, or whose permissions policy does not
@@ -2945,11 +2964,12 @@ void WebContentPage::did_request_make_credential(u64 request_id, Web::HTML::Cros
     auto document = facts->document;
     // NB: This goes into the client data that the Relying Party trusts, so it is never what the renderer says.
     request.same_origin_with_ancestors = facts->same_origin_with_ancestors;
+    auto request_id = m_next_web_authentication_request_id++;
     auto cancellation = start_web_authentication_request(request_id, move(reply), false, request.timeout);
     AuthenticatorManager::Caller caller { .view_id = view().view_id(), .origin = document->origin(), .top_level_origin = document->top_level_origin(), .cancellation = cancellation };
     auto user_interface = web_authentication_user_interface(*this, IsConditionalMediation::No, cancellation);
     AuthenticatorManager::the().make_credential(move(caller), move(request), move(user_interface), [page = NonnullRefPtr { *this }, request_id, cancellation](auto result) {
-        // NB: A request that was taken back has its answer, and its ID can be that of another request by now.
+        // NB: A request that was taken back has no use for an answer.
         if (cancellation->is_cancelled())
             return;
         dismiss_passkey_prompt(*page, *cancellation);
@@ -2958,7 +2978,7 @@ void WebContentPage::did_request_make_credential(u64 request_id, Web::HTML::Cros
     });
 }
 
-void WebContentPage::did_request_get_assertion(u64 request_id, Web::HTML::CrossProcessId document_id, Web::WebAuthentication::GetAssertionRequest request, IPC::Reply<Web::WebAuthentication::GetAssertionResult> reply)
+void WebContentPage::did_request_get_assertion(Web::HTML::CrossProcessId document_id, Web::WebAuthentication::GetAssertionRequest request, IPC::Reply<Web::WebAuthentication::GetAssertionResult> reply)
 {
     // NB: A page can host a document before it has a view, and after its view is gone.
     if (!view_if_exists())
@@ -2994,6 +3014,7 @@ void WebContentPage::did_request_get_assertion(u64 request_id, Web::HTML::CrossP
             return;
     }
 
+    auto request_id = m_next_web_authentication_request_id++;
     (void)start_web_authentication_request(request_id, move(reply), request.is_conditional, request.timeout);
 
     // NB: A virtual authenticator answers at once, as there is no user to wait for.
@@ -3018,7 +3039,7 @@ void WebContentPage::run_get_assertion(u64 request_id, Web::HTML::CrossProcessId
 
     auto is_conditional = request.is_conditional;
     auto complete = [page = NonnullRefPtr { *this }, request_id, is_conditional, cancellation](Web::WebAuthentication::GetAssertionResult result) {
-        // NB: A request that was taken back has its answer, and its ID can be that of another request by now.
+        // NB: A request that was taken back has no use for an answer.
         if (cancellation->is_cancelled())
             return;
         dismiss_passkey_prompt(*page, *cancellation);
@@ -3112,10 +3133,10 @@ static constexpr u32 DEFAULT_WEB_AUTHENTICATION_TIMEOUT_IN_MILLISECONDS = SHORTE
 // https://w3c.github.io/webauthn/#sctn-getAssertion
 NonnullRefPtr<AuthenticatorManager::CeremonyCancellation> WebContentPage::start_web_authentication_request(u64 request_id, WebAuthenticationReply reply, bool is_conditional, Optional<u32> timeout)
 {
-    // NB: A process that an attacker controls can use the ID of a request again.
-    if (auto earlier_request = m_active_web_authentication_requests.find(request_id); earlier_request != m_active_web_authentication_requests.end())
-        dismiss_passkey_prompt(*this, *earlier_request->value.cancellation);
-    (void)end_web_authentication_request(request_id);
+    // NB: The page owns the reply, and the callback goes with it.
+    reply.visit([&](auto& reply) {
+        reply.on_cancelled([this, request_id] { cancel_web_authentication_request(request_id); });
+    });
 
     auto cancellation = adopt_ref(*new AuthenticatorManager::CeremonyCancellation);
 
@@ -3130,14 +3151,12 @@ NonnullRefPtr<AuthenticatorManager::CeremonyCancellation> WebContentPage::start_
             auto request = m_active_web_authentication_requests.find(request_id);
             if (request == m_active_web_authentication_requests.end())
                 return;
-            // NB: The timer and the page outlive the end of the request, which would otherwise take both away here.
-            NonnullRefPtr protected_page { *this };
+            // NB: The timer outlives the end of the request, which would otherwise take it away here.
             auto protected_timer = request->value.lifetime_timer;
 
             // If lifetimeTimer expires, for each authenticator in issuedRequests invoke the authenticatorCancel
             // operation on authenticator and remove authenticator from issuedRequests.
-            dismiss_passkey_prompt(*this, *request->value.cancellation);
-            (void)end_web_authentication_request(request_id);
+            cancel_web_authentication_request(request_id);
         });
         lifetime_timer->start();
     }
@@ -3160,13 +3179,15 @@ Optional<WebContentPage::ActiveWebAuthenticationRequest> WebContentPage::end_web
     return request;
 }
 
-void WebContentPage::did_cancel_web_authentication_request(u64 request_id)
+void WebContentPage::cancel_web_authentication_request(u64 request_id)
 {
-    if (auto request = m_active_web_authentication_requests.find(request_id); request != m_active_web_authentication_requests.end()) {
-        dismiss_passkey_prompt(*this, *request->value.cancellation);
-        (void)end_web_authentication_request(request_id);
-    }
-    m_conditional_get_assertion_requests.remove_all_matching([&](auto const& pending) { return pending.request_id == request_id; });
+    // NB: The end of the request can take the last reference to the page away.
+    NonnullRefPtr protected_page { *this };
+    auto request = m_active_web_authentication_requests.find(request_id);
+    if (request == m_active_web_authentication_requests.end())
+        return;
+    dismiss_passkey_prompt(*this, *request->value.cancellation);
+    (void)end_web_authentication_request(request_id);
 }
 
 void WebContentPage::did_focus_web_authentication_field(Web::HTML::CrossProcessId document_id)
@@ -3248,12 +3269,6 @@ void WebContentPage::did_request_fail_held_notification_show_for_testing()
 {
     if (auto* recording_backend = NotificationManager::the().backend().as_recording_backend())
         recording_backend->fail_held_shows_of(id());
-}
-
-void WebContentPage::did_cancel_geolocation_position_request(u64 request_id)
-{
-    if (view().on_cancel_geolocation_position_request)
-        view().on_cancel_geolocation_position_request(*this, request_id);
 }
 
 void WebContentPage::did_start_geolocation_position_watch(u64 request_id, Web::HTML::CrossProcessId document_id)
@@ -4725,11 +4740,11 @@ void WebContentPage::did_change_preferred_size(Gfx::IntSize size, Web::DevicePix
 }
 
 // Only the popup of an extension waits for its page to paint.
-void WebContentPage::did_first_paint(Web::HTML::CrossProcessId document_id, bool is_contentful)
+void WebContentPage::did_first_paint(Web::HTML::CrossProcessId document_id, bool is_contentful, u64 frame_generation)
 {
     auto* view = view_if_exists();
     if (is_page_of_extension_popup(*this, view) && view->on_first_paint)
-        view->on_first_paint(document_id, is_contentful);
+        view->on_first_paint(document_id, is_contentful, frame_generation);
 }
 
 void WebContentPage::did_change_title(Utf16String title)
@@ -4839,13 +4854,20 @@ void WebContentPage::did_get_highlighted_source(String html)
     }
 }
 
-void WebContentPage::did_request_alert(Utf16String message, IPC::Reply<> reply)
+URL::Origin WebContentPage::dialog_origin(Web::HTML::CrossProcessId document_id) const
+{
+    if (auto document = hosted_document_with_id(document_id))
+        return document->origin();
+    return URL::Origin::create_opaque();
+}
+
+void WebContentPage::did_request_alert(Web::HTML::CrossProcessId document_id, Utf16String message, IPC::Reply<> reply)
 {
     if (!view().on_request_alert || traversable().has_open_dialog())
         return;
     traversable().open_dialog(*this, Web::PendingDialog::Alert, message, move(reply));
     view().did_open_user_prompt({});
-    view().on_request_alert(message);
+    view().on_request_alert(dialog_origin(document_id), message);
 }
 
 static HashTable<String>& origins_with_before_unload_prompts_for_testing()
@@ -4948,22 +4970,22 @@ void WebContentPage::did_request_before_unload(Web::HTML::CrossProcessId check_i
     close_prompt(true);
 }
 
-void WebContentPage::did_request_confirm(Utf16String message, IPC::Reply<bool> reply)
+void WebContentPage::did_request_confirm(Web::HTML::CrossProcessId document_id, Utf16String message, IPC::Reply<bool> reply)
 {
     if (!view().on_request_confirm || traversable().has_open_dialog())
         return;
     traversable().open_dialog(*this, Web::PendingDialog::Confirm, message, move(reply));
     view().did_open_user_prompt({});
-    view().on_request_confirm(message);
+    view().on_request_confirm(dialog_origin(document_id), message);
 }
 
-void WebContentPage::did_request_prompt(Utf16String message, Utf16String default_, IPC::Reply<Optional<Utf16String>> reply)
+void WebContentPage::did_request_prompt(Web::HTML::CrossProcessId document_id, Utf16String message, Utf16String default_, IPC::Reply<Optional<Utf16String>> reply)
 {
     if (!view().on_request_prompt || traversable().has_open_dialog())
         return;
     traversable().open_dialog(*this, Web::PendingDialog::Prompt, message, move(reply));
     view().did_open_user_prompt({});
-    view().on_request_prompt(message, default_);
+    view().on_request_prompt(dialog_origin(document_id), message, default_);
 }
 
 void WebContentPage::did_change_favicon(Web::HTML::CrossProcessId document_id, Optional<URL::URL> icon_url, Optional<Gfx::ShareableBitmap> favicon, Web::HTML::FaviconChangeCause cause)
@@ -5090,12 +5112,6 @@ void WebContentPage::did_show_validation_message(Web::HTML::CrossProcessId local
         target->view.on_show_validation_message(target->view.to_widget_position(target->position), move(message));
 }
 
-void WebContentPage::did_close_select_dropdown()
-{
-    if (auto* view = view_if_exists())
-        view->did_close_select_dropdown({}, *this);
-}
-
 void WebContentPage::did_request_select_dropdown(Web::HTML::CrossProcessId local_root_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items, IPC::Reply<Optional<u32>> reply)
 {
     if (auto target = view_position(local_root_id, select_rect.location()); target.has_value())
@@ -5105,7 +5121,7 @@ void WebContentPage::did_request_select_dropdown(Web::HTML::CrossProcessId local
 void WebContentPage::did_update_select_dropdown(Web::HTML::CrossProcessId local_root_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items)
 {
     if (auto target = view_position(local_root_id, select_rect.location()); target.has_value())
-        target->view.did_request_select_dropdown({}, *this, { target->position, select_rect.size() }, item_font_size, move(items), {});
+        target->view.did_update_select_dropdown({}, *this, { target->position, select_rect.size() }, item_font_size, move(items));
 }
 
 void WebContentPage::did_request_primary_paste()

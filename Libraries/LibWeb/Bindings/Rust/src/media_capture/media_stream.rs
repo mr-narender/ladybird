@@ -125,6 +125,10 @@ impl MediaStream {
         self.tracks.borrow().contains(&track)
     }
 
+    pub(crate) fn id_value(&self) -> &Utf16String {
+        &self.id
+    }
+
     // https://w3c.github.io/mediacapture-main/#dom-mediastream-id
     pub(crate) fn id(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.id.clone())
@@ -194,7 +198,7 @@ impl MediaStream {
     }
 
     // https://w3c.github.io/mediacapture-main/#dfn-add-a-track
-    fn add_a_track(&self, vm: &Vm, track: AnyMediaStreamTrack) {
+    pub(crate) fn add_a_track(&self, vm: &Vm, track: AnyMediaStreamTrack) {
         // 1. If track is already in stream's track set, then abort these steps.
         if self.contains(track) {
             return;
@@ -222,7 +226,7 @@ impl MediaStream {
     }
 
     // https://w3c.github.io/mediacapture-main/#dfn-remove-a-track
-    fn remove_a_track(&self, vm: &Vm, track: AnyMediaStreamTrack) {
+    pub(crate) fn remove_a_track(&self, vm: &Vm, track: AnyMediaStreamTrack) {
         // 1. If track is not in stream's track set, then abort these steps.
         // 2. Remove track from stream's track set.
         if !self.remove_from_track_set(vm, track) {
@@ -295,21 +299,10 @@ impl MediaStream {
     }
 }
 
-/// A new MediaStream without tracks, with the ID if it is a string, or else a newly generated one.
-///
-/// # Safety
-///
-/// `id` must be 0 or a raw AK::Utf16String that the caller hands over.
+/// A new MediaStream without tracks, with a newly generated ID.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_media_stream_create(id: usize) -> *mut c_void {
-    let vm = Vm::of_this_thread();
-    let stream = if id == 0 {
-        MediaStream::create(vm)
-    } else {
-        // SAFETY: The caller hands over the ID.
-        MediaStream::create_with_id(vm, unsafe { Utf16String::from_raw_owned(id) })
-    };
-    cell_into_abi(stream)
+pub extern "C" fn web_rust_media_stream_create() -> *mut c_void {
+    cell_into_abi(MediaStream::create(Vm::of_this_thread()))
 }
 
 #[unsafe(no_mangle)]
@@ -341,25 +334,12 @@ pub unsafe extern "C" fn web_rust_media_stream_for_each_track(
     }
 }
 
-/// Runs the steps of addTrack(), or of "add a track" if `fire_event` is set, with the track.
+/// Runs the steps of addTrack() with the track.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_media_stream_add_track(stream: &InterfaceCell, track: &InterfaceCell, fire_event: bool) {
-    let vm = Vm::of_this_thread();
-    let track = AnyMediaStreamTrack::from_abi(track);
-    let stream = stream.implementation::<MediaStream>();
-    if fire_event {
-        stream.add_a_track(vm, track);
-    } else {
-        stream.add_track_steps(vm, track);
-    }
-}
-
-/// Runs the steps of "remove a track" with the track.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_media_stream_remove_a_track(stream: &InterfaceCell, track: &InterfaceCell) {
+pub extern "C" fn web_rust_media_stream_add_track(stream: &InterfaceCell, track: &InterfaceCell) {
     stream
         .implementation::<MediaStream>()
-        .remove_a_track(Vm::of_this_thread(), AnyMediaStreamTrack::from_abi(track));
+        .add_track_steps(Vm::of_this_thread(), AnyMediaStreamTrack::from_abi(track));
 }
 
 /// Has the stream tell the observer when tracks join or leave it, through the weak reference that the stream takes

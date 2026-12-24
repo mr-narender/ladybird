@@ -234,6 +234,7 @@ public:
     // The user activation the UI process gives a page when it delivers input the user produced. Unlike the activation
     // a renderer reports, a compromised renderer cannot claim it.
     void give_user_activation();
+    bool propagate_user_activation(Web::HTML::CrossProcessId document_id);
     struct ExtensionClick final : public RefCounted<ExtensionClick> {
         explicit ExtensionClick(u64 token, MonotonicTime now = MonotonicTime::now())
             : token(token)
@@ -281,8 +282,9 @@ public:
     void did_update_compositor_layers(Compositing::CompositorLayersDescription const&);
     void did_not_dispatch_input_event_through_compositor(u64 event_id);
     void did_dispatch_input_event_through_compositor(u64 event_id, bool performed_default_action);
-    void did_present_bitmap(Gfx::IntRect content_rect, Gfx::IntRect damage_rect, i32 bitmap_id, double device_pixel_ratio);
-    void did_present_frame_in_remote_layer(Gfx::IntRect content_rect, Gfx::IntRect damage_rect, double device_pixel_ratio);
+    void did_present_bitmap(Gfx::IntRect content_rect, Gfx::IntRect damage_rect, i32 bitmap_id, double device_pixel_ratio, u64 generation);
+    void did_present_frame_in_remote_layer(Gfx::IntRect content_rect, Gfx::IntRect damage_rect, double device_pixel_ratio, u64 generation);
+    u64 presented_frame_generation() const { return m_presented_frame_generation; }
     void did_present_backing_stores(Vector<i32> bitmap_ids, Vector<Gfx::SharedImage> backing_stores);
     void did_add_backing_stores(Vector<i32> bitmap_ids, Vector<Gfx::SharedImage> backing_stores);
     void did_retire_backing_stores(ReadonlySpan<i32> bitmap_ids);
@@ -297,6 +299,8 @@ public:
     void reset_state_for_testing();
 
 private:
+    void did_show_frame(u64 generation);
+
     void update_system_sleep_inhibitor();
 
     void relay_finished_input_event(WebContentPage const& reporting_page, u64 event_id, Web::EventResult event_result, Optional<Web::HTML::CrossProcessId> scrolling_navigable_id);
@@ -312,6 +316,7 @@ private:
         Gfx::IntPoint position;
     };
     Optional<ViewPosition> view_position(Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint) const;
+    URL::Origin dialog_origin(Web::HTML::CrossProcessId document_id) const;
     void maybe_record_history_visit_for_current_load(URL::URL const&, Optional<String> title, StringView reason);
 
     virtual void did_request_navigation_of_navigable(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId source_navigable_id, Web::HTML::CrossProcessId source_document_id, Web::HTML::PreparedNavigationDescriptor navigation) override;
@@ -391,7 +396,6 @@ private:
     virtual void did_request_color_picker(Color current_color) override;
     virtual void did_request_date_picker(Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum, IPC::Reply<Optional<Utf16String>>) override;
     virtual void did_request_geolocation_position(u64 request_id, Web::HTML::CrossProcessId document_id, IPC::Reply<WebView::GeolocationPositionData, Optional<u16>>) override;
-    virtual void did_cancel_geolocation_position_request(u64 request_id) override;
     virtual void did_start_geolocation_position_watch(u64 request_id, Web::HTML::CrossProcessId document_id) override;
     virtual void did_stop_geolocation_position_watch(u64 request_id) override;
     virtual void did_request_permission(Web::HTML::CrossProcessId document_id, Utf16String name, bool names_device, IPC::Reply<Web::Permissions::EffectiveState>) override;
@@ -406,9 +410,8 @@ private:
     virtual void did_request_dismiss_notification_for_testing(u64 notification_id) override;
     virtual void did_request_hold_next_notification_show_for_testing() override;
     virtual void did_request_fail_held_notification_show_for_testing() override;
-    virtual void did_request_make_credential(u64 request_id, Web::HTML::CrossProcessId document_id, Web::WebAuthentication::MakeCredentialRequest request, IPC::Reply<Web::WebAuthentication::MakeCredentialResult>) override;
-    virtual void did_request_get_assertion(u64 request_id, Web::HTML::CrossProcessId document_id, Web::WebAuthentication::GetAssertionRequest request, IPC::Reply<Web::WebAuthentication::GetAssertionResult>) override;
-    virtual void did_cancel_web_authentication_request(u64 request_id) override;
+    virtual void did_request_make_credential(Web::HTML::CrossProcessId document_id, Web::WebAuthentication::MakeCredentialRequest request, IPC::Reply<Web::WebAuthentication::MakeCredentialResult>) override;
+    virtual void did_request_get_assertion(Web::HTML::CrossProcessId document_id, Web::WebAuthentication::GetAssertionRequest request, IPC::Reply<Web::WebAuthentication::GetAssertionResult>) override;
     virtual void did_focus_web_authentication_field(Web::HTML::CrossProcessId document_id) override;
     virtual void did_request_file_picker(Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files, IPC::Reply<Vector<Web::HTML::SelectedFile>>) override;
     virtual void did_finish_handling_input_event(u64 event_id, Web::EventResult event_result, Optional<Web::HTML::CrossProcessId> scrolling_navigable_id) override;
@@ -470,21 +473,20 @@ private:
     virtual void did_finish_loading(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id) override;
     virtual void did_change_title(Utf16String title) override;
     virtual void did_change_preferred_size(Gfx::IntSize size, Web::DevicePixelSize viewport_size) override;
-    virtual void did_first_paint(Web::HTML::CrossProcessId document_id, bool is_contentful) override;
+    virtual void did_first_paint(Web::HTML::CrossProcessId document_id, bool is_contentful, u64 frame_generation) override;
     virtual void did_request_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::ContextMenuForInputEventsTarget for_input_events_target, Optional<Utf16String> misspelled_word, Optional<u64> text_fragment_generation_id) override;
     virtual void did_request_link_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, ByteString, unsigned, Optional<u64> text_fragment_generation_id, Optional<ByteString> download_filename) override;
     virtual void did_request_image_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, ByteString, unsigned, bool image_can_be_copied, Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation, Optional<ByteString> link_download_filename, Optional<String> image_mime_type, Web::HTML::ResourceRequestSettings request_settings) override;
     virtual void did_request_media_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, ByteString, unsigned, Web::MediaContextMenu menu, Optional<Web::HTML::PreparedNavigationDescriptor> navigation, Web::HTML::ResourceRequestSettings request_settings) override;
     virtual void did_get_highlighted_source(String html) override;
-    virtual void did_request_alert(Utf16String message, IPC::Reply<>) override;
+    virtual void did_request_alert(Web::HTML::CrossProcessId document_id, Utf16String message, IPC::Reply<>) override;
     virtual void did_request_before_unload(Web::HTML::CrossProcessId check_id, String source, IPC::Reply<bool>) override;
-    virtual void did_request_confirm(Utf16String message, IPC::Reply<bool>) override;
-    virtual void did_request_prompt(Utf16String message, Utf16String default_, IPC::Reply<Optional<Utf16String>>) override;
+    virtual void did_request_confirm(Web::HTML::CrossProcessId document_id, Utf16String message, IPC::Reply<bool>) override;
+    virtual void did_request_prompt(Web::HTML::CrossProcessId document_id, Utf16String message, Utf16String default_, IPC::Reply<Optional<Utf16String>>) override;
     virtual void did_change_favicon(Web::HTML::CrossProcessId document_id, Optional<URL::URL> icon_url, Optional<Gfx::ShareableBitmap> favicon, Web::HTML::FaviconChangeCause cause) override;
     virtual void did_request_delete_all_cookies(URL::URL url, IPC::Reply<>) override;
     Messages::WebContentClient::DidRequestNewWebViewResponse did_request_new_web_view(Web::HTML::ActivateTab activate_tab, Web::HTML::WebViewHints hints, Web::HTML::CrossProcessId current_navigable_id, Utf16String name, bool no_opener, Optional<URL::URL> current_document_base_url);
     virtual void did_show_validation_message(Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint position, Utf16String message) override;
-    virtual void did_close_select_dropdown() override;
     virtual void did_request_select_dropdown(Web::HTML::CrossProcessId local_root_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items, IPC::Reply<Optional<u32>>) override;
     virtual void did_update_select_dropdown(Web::HTML::CrossProcessId local_root_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items) override;
     virtual void did_request_primary_paste() override;
@@ -561,8 +563,10 @@ private:
         RefPtr<Core::Timer> lifetime_timer;
     };
     HashMap<u64, ActiveWebAuthenticationRequest> m_active_web_authentication_requests;
+    u64 m_next_web_authentication_request_id { 0 };
     IPC::ReplyScope m_page_requests;
     NonnullRefPtr<AuthenticatorManager::CeremonyCancellation> start_web_authentication_request(u64 request_id, WebAuthenticationReply, bool is_conditional, Optional<u32> timeout);
+    void cancel_web_authentication_request(u64 request_id);
     Optional<ActiveWebAuthenticationRequest> end_web_authentication_request(u64 request_id);
     // https://w3c.github.io/webauthn/#GetAssn-ConditionalMediation-Interact-FormControl
     // The request with conditional mediation, which waits for the user to use a form control with the "webauthn"
@@ -581,6 +585,7 @@ private:
     RefPtr<SharedSystemSleepInhibitor> m_system_sleep_inhibitor;
     HashTable<CaptureDevice> m_capturing_devices;
     Optional<PresentedBackingStores> m_presented_backing_stores;
+    u64 m_presented_frame_generation { 0 };
     bool m_needs_beforeunload_check { true };
     bool m_has_reported_needs_beforeunload_check { false };
     bool m_had_user_edits { false };

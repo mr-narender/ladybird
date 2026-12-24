@@ -13,9 +13,11 @@
 //! find the elements and boxes again. The core allocates a DocumentHighlights for the rest once a document has
 //! find-in-page matches or a highlight registry, which most never do.
 
+use crate::dom::entry_node::EntryNode;
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use std::sync::OnceLock;
 
 use ak::Utf16String;
 use libgc_api::{ForeignCellRoot, Trace, Visitor};
@@ -34,11 +36,11 @@ use super::node_core::{
 use super::node_ref::NodeRef;
 use super::queries::shadow_including_root;
 use super::range::{
-    AbstractRangeRef, RangeCell, RangeException, RangeMember, RangeRef, StartOrEnd, boundary_points_set,
-    is_invalid_static_range, range_boundary_points, range_text, set_the_start_or_end,
+    AbstractRangeRef, RangeCell, RangeException, RangeMember, StartOrEnd, boundary_points_set, is_invalid_static_range,
+    range_boundary_points, range_text, set_the_start_or_end,
 };
 use super::strings::{units_equal, units_slice};
-use super::trace::WrappableMember;
+use super::trace::{InterfaceObjectRef, WrappableMember};
 use super::tree_version::{character_data_version, dom_tree_version};
 use crate::layout::tree_update_marks::{FfiBoxMarks, render_state_mark_node_box};
 use crate::painting::paint_changes::{
@@ -49,8 +51,6 @@ use crate::render_state::{BegunRead, DocumentHost};
 use crate::selection::core::selection_range_of;
 use crate::stage::{MainThread, OnMainThread};
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
 /// A custom highlight that a document registered, lent by its registry.
 pub struct CustomHighlight<'a> {
     pub name: &'a Utf16String,
@@ -60,14 +60,27 @@ pub struct CustomHighlight<'a> {
 /// What a HighlightRegistry lends its custom highlights to.
 pub type CustomHighlightCallback<'a> = &'a mut dyn FnMut(CustomHighlight<'_>);
 
-/// What this crate asks of a HighlightRegistry, a cell of libweb_bindings_rust, which hands these functions over with it.
-pub struct HighlightRegistryFunctions {
-    /// Whether a custom highlight registered in the live registry has the live range.
-    pub contains_range: unsafe fn(registry: NonNull<c_void>, range: NonNull<RangeCell>) -> bool,
-    /// Calls back with each custom highlight registered in the live registry, from the bottom
-    /// of the stacking order to the top.
-    pub for_each_highlight_in_stacking_order:
-        unsafe fn(registry: NonNull<c_void>, callback: CustomHighlightCallback<'_>),
+/// What the Rust bindings do with a HighlightRegistry, which register it with [`register_highlight_registry_ops`].
+pub struct HighlightRegistryOps {
+    /// Whether a custom highlight registered in the registry has the range.
+    pub contains_range: fn(registry: InterfaceObjectRef, range: NonNull<RangeCell>) -> bool,
+    /// Calls back with each custom highlight registered in the registry, from the bottom of the stacking order to the
+    /// top.
+    pub for_each_highlight_in_stacking_order: fn(registry: InterfaceObjectRef, callback: CustomHighlightCallback<'_>),
+}
+
+static REGISTRY_OPS: OnceLock<HighlightRegistryOps> = OnceLock::new();
+
+fn registry_ops() -> &'static HighlightRegistryOps {
+    REGISTRY_OPS
+        .get()
+        .expect("the bindings register the highlight registry operations before any document exists")
+}
+
+/// Registers what the Rust bindings do with a HighlightRegistry, which each agent does as it starts, before any document
+/// exists in it. All of them register the same operations, of which the first stay.
+pub fn register_highlight_registry_ops(ops: HighlightRegistryOps) {
+    REGISTRY_OPS.get_or_init(|| ops);
 }
 
 /// A find-in-page match, and the text it matched, which the match stops being one of once its range no longer has it.
@@ -115,7 +128,6 @@ pub(crate) struct DocumentHighlights {
     /// The document's HighlightRegistry, which the Rust bindings make once script asks for it.
     /// https://drafts.csswg.org/css-highlight-api-1/#highlight-registry
     registry: WrappableMember,
-    registry_functions: Cell<Option<&'static HighlightRegistryFunctions>>,
     find_in_page: RefCell<FindInPage>,
     /// The versions of the document's tree and of its character data that the highlighted matches were last held against
     /// their texts at.
@@ -128,8 +140,9 @@ pub(crate) struct DocumentHighlights {
 }
 
 impl DocumentHighlights {
-    fn registry(&self) -> Option<(NonNull<c_void>, &'static HighlightRegistryFunctions)> {
-        self.registry.get().zip(self.registry_functions.get())
+    fn registry(&self) -> Option<InterfaceObjectRef> {
+        // SAFETY: The document traces the field, which only set_highlight_registry() sets.
+        unsafe { self.registry.interface_object() }
     }
 }
 
@@ -232,22 +245,16 @@ pub(crate) fn spelling_markers_changed(main_thread: &mut MainThread<'_>, documen
 // The custom highlights.
 
 /// The HighlightRegistry of the document `document`, or none where script did not ask for it yet.
-pub fn highlight_registry(cx: impl OnMainThread, document: &NodeCell) -> Option<NonNull<c_void>> {
+pub fn highlight_registry(cx: impl OnMainThread, document: &NodeCell) -> Option<InterfaceObjectRef> {
     let (_, document) = super::bindings::main_thread_and_node(cx, document);
-    highlights_of(&document)?.registry.get()
+    highlights_of(&document)?.registry()
 }
 
-/// Makes `registry`, a HighlightRegistry that `functions` read, that of the document `document`, which keeps it alive.
-pub fn set_highlight_registry(
-    cx: impl OnMainThread,
-    document: &NodeCell,
-    registry: NonNull<c_void>,
-    functions: &'static HighlightRegistryFunctions,
-) {
+/// Makes `registry`, a HighlightRegistry, that of the document `document`, which keeps it alive.
+pub fn set_highlight_registry(cx: impl OnMainThread, document: &NodeCell, registry: InterfaceObjectRef) {
     let (_, document) = super::bindings::main_thread_and_node(cx, document);
     let highlights = document.document_core().highlights().ensure();
-    highlights.registry.set(registry);
-    highlights.registry_functions.set(Some(functions));
+    highlights.registry.set(registry.cell());
 }
 
 /// Handles a change to the custom highlights registered for `document`, which now are some where `has_highlights`
@@ -294,11 +301,10 @@ pub(super) fn highlighted_range_changed(
     if !has_flag(document, DOCUMENT_HIGHLIGHT_HAS_CUSTOM_RANGES) {
         return;
     }
-    let Some((registry, functions)) = highlights_of(&document).and_then(DocumentHighlights::registry) else {
+    let Some(registry) = highlights_of(&document).and_then(DocumentHighlights::registry) else {
         return;
     };
-    // SAFETY: The registry and the range are live, and the functions are the registry's.
-    if unsafe { (functions.contains_range)(registry, range) } {
+    if (registry_ops().contains_range)(registry, range) {
         invalidate_custom_highlights(main_thread, document);
     }
 }
@@ -306,13 +312,10 @@ pub(super) fn highlighted_range_changed(
 /// Calls `callback` with each custom highlight registered for `document`, from the bottom of the stacking order to the
 /// top. The callback must not change the highlights or their ranges.
 pub(super) fn for_each_custom_highlight(document: NodeRef, mut callback: impl FnMut(CustomHighlight<'_>)) {
-    let Some((registry, functions)) = highlights_of(&document).and_then(DocumentHighlights::registry) else {
+    let Some(registry) = highlights_of(&document).and_then(DocumentHighlights::registry) else {
         return;
     };
-    // SAFETY: The registry is live, and the functions are its.
-    unsafe {
-        (functions.for_each_highlight_in_stacking_order)(registry, &mut callback);
-    }
+    (registry_ops().for_each_highlight_in_stacking_order)(registry, &mut callback);
 }
 
 /// Whether `range`, a range of a custom highlight registered for `document`, is painted at all.
@@ -361,7 +364,7 @@ pub(super) fn for_each_find_in_page_highlighted_match(document: NodeRef, mut cal
     }
 }
 
-fn has_find_in_page_highlighted_matches(document: NodeRef) -> bool {
+pub(super) fn has_find_in_page_highlighted_matches(document: NodeRef) -> bool {
     highlights_of(&document).is_some_and(|highlights| !highlights.find_in_page.borrow().highlighted_matches.is_empty())
 }
 
@@ -373,7 +376,11 @@ fn invalidate_search_text(main_thread: &mut MainThread<'_>, document: NodeRef) {
     );
 }
 
-fn set_find_in_page_active_match(main_thread: &mut MainThread<'_>, document: NodeRef, range: Option<&RangeCell>) {
+pub(super) fn set_find_in_page_active_match(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    range: Option<&RangeCell>,
+) {
     if find_in_page_active_match(document) == range.map(NonNull::from) {
         return;
     }
@@ -383,14 +390,15 @@ fn set_find_in_page_active_match(main_thread: &mut MainThread<'_>, document: Nod
     invalidate_search_text(main_thread, document);
 }
 
-fn set_find_in_page_highlighted_matches(main_thread: &mut MainThread<'_>, document: NodeRef, ranges: &[RangeRef]) {
-    if ranges.is_empty() && !has_find_in_page_highlighted_matches(document) {
+pub(super) fn set_find_in_page_highlighted_matches<'a>(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    ranges: impl ExactSizeIterator<Item = &'a RangeCell>,
+) {
+    if ranges.len() == 0 && !has_find_in_page_highlighted_matches(document) {
         return;
     }
-    let matches = ranges
-        .iter()
-        .map(|range| Match::new(main_thread, range.cell()))
-        .collect();
+    let matches = ranges.map(|range| Match::new(main_thread, range)).collect();
     let highlights = document.document_core().highlights().ensure();
     highlights.find_in_page.borrow_mut().highlighted_matches = matches;
     invalidate_search_text(main_thread, document);
@@ -569,9 +577,8 @@ fn update_custom_highlight_states(
 ///
 /// The document must be live, `read` a read of its render state, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_update_highlight_states_if_needed(document: &NodeCell, read: &BegunRead) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+pub unsafe extern "C" fn rust_dom_update_highlight_states_if_needed(document: EntryNode<'_>, read: &BegunRead) {
+    let (mut main_thread, document) = document.enter();
     let main_thread = &mut main_thread;
     if !document.core().cpp_flags().is_rendered() {
         // NB: A document without its viewport's box paints nothing, and gets its highlights as it commits a layout.
@@ -629,9 +636,11 @@ pub unsafe extern "C" fn rust_dom_update_highlight_states_if_needed(document: &N
 ///
 /// The document must be live, `read` a read of its render state, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_update_highlights_after_layout_commit(document: &NodeCell, read: &BegunRead) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+pub unsafe extern "C" fn rust_dom_update_highlights_after_layout_commit(
+    document: EntryNode<'_>,
+    read: &BegunRead,
+) -> bool {
+    let (mut main_thread, document) = document.enter();
     let main_thread = &mut main_thread;
     let Some(host) = document.document_core().style_engine_host() else {
         return false;
@@ -647,73 +656,18 @@ pub unsafe extern "C" fn rust_dom_update_highlights_after_layout_commit(document
     dropped_all_matches
 }
 
-/// The range of the active find-in-page match of `document`, or null, for the page. A match whose text changed is
-/// collapsed first.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_find_in_page_active_match(document: &NodeCell) -> Option<NonNull<RangeCell>> {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
-    collapse_active_match_if_its_text_changed(&mut main_thread, document);
+/// The range of the active find-in-page match of `document`, for the page. A match whose text changed is collapsed first.
+pub(super) fn current_find_in_page_active_match(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+) -> Option<NonNull<RangeCell>> {
+    collapse_active_match_if_its_text_changed(main_thread, document);
     find_in_page_active_match(document)
 }
 
-/// Makes `range` the active find-in-page match of `document`, or leaves it without one where `range` is null.
-///
-/// # Safety
-///
-/// The document and the range must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_set_find_in_page_active_match(document: &NodeCell, range: Option<&RangeCell>) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
-    set_find_in_page_active_match(&mut main_thread, document, range);
-}
-
-/// Makes `matches` the find-in-page matches that `document` highlights.
-///
-/// # Safety
-///
-/// The document and the ranges must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_set_find_in_page_highlighted_matches(
-    document: &NodeCell,
-    matches: ak::Span<'_, RangeRef>,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
-    set_find_in_page_highlighted_matches(&mut main_thread, document, matches.as_slice());
-}
-
-/// Whether `document` highlights find-in-page matches.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_has_find_in_page_highlighted_matches(document: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (_, document) = unsafe { main_thread_and_node(document) };
-    has_find_in_page_highlighted_matches(document)
-}
-
 /// Notes whether the page dims `document` around its find-in-page matches, which paint over the dim.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_set_is_dimmed_for_find_in_page(document: &NodeCell, is_dimmed: bool) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+pub(super) fn set_is_dimmed_for_find_in_page(main_thread: &mut MainThread<'_>, document: NodeRef, is_dimmed: bool) {
     let highlights = document.document_core().highlights().ensure();
     highlights.is_dimmed_for_find_in_page.set(is_dimmed);
-    invalidate(
-        &mut main_thread,
-        document,
-        DOCUMENT_HIGHLIGHT_SEARCH_TEXT_STATES_ARE_STALE,
-    );
+    invalidate(main_thread, document, DOCUMENT_HIGHLIGHT_SEARCH_TEXT_STATES_ARE_STALE);
 }

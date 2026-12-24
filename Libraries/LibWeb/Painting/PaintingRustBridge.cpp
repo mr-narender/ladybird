@@ -23,9 +23,9 @@
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
-#include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLBRElement.h>
 #include <LibWeb/HTML/HTMLCanvasElement.h>
+#include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/HTMLHtmlElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
@@ -298,7 +298,7 @@ static void dump_layout_tree(Layout::Node const& root, size_t initial_indent, bo
         .document = static_cast<DOM::Node*>(&const_cast<DOM::Document&>(root.document())),
         .navigable_container_content_document = [](void* document, Layout::RustFFI::FfiNodeIdentity node, void* url_sink) -> Layout::RustFFI::FfiNestedLayoutRoot {
             auto const* container = as_if<HTML::NavigableContainer>(node_identity_of(node).resolve(document_of_dump(document)).ptr());
-            auto const* content_document = container ? container->content_document_without_origin_check() : nullptr;
+            auto const* content_document = container ? HTML::content_document_without_origin_check(*container) : nullptr;
             if (!content_document)
                 return { .has_document = false, .layout_root = nullptr };
             auto serialized_url = content_document->url().serialize();
@@ -310,7 +310,7 @@ static void dump_layout_tree(Layout::Node const& root, size_t initial_indent, bo
             auto const* image_element = as_if<HTML::HTMLImageElement>(node_identity_of(node).resolve(document_of_dump(document)).ptr());
             if (!image_element)
                 return nullptr;
-            auto svg_image_data = image_element->decoded_image_data();
+            auto svg_image_data = HTML::shown_image_data_of(*image_element);
             if (!svg_image_data || !svg_image_data->is_vector())
                 return nullptr;
             // The image's tree is the dump's own read of its document's render state.
@@ -396,11 +396,12 @@ static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::Begun
     auto device_viewport_rect = navigable_of_document ? navigable_of_document->present_viewport_rect() : Gfx::IntRect {};
     auto has_root_blocking_wheel_event_listener = Painting::has_root_blocking_wheel_event_listener(document);
     auto& inputs = storage.inputs;
-    inputs.find_in_page_dim_opacity = document.page().find_in_page_dim_opacity(document);
+    auto find_in_page_dim = document.page().find_in_page_dim(document);
+    inputs.find_in_page_dim_opacity = find_in_page_dim.opacity;
     // The page counts as dimmed until the fade timer has ended the fade, because that is when the matches of an ended
     // find are cleared. Before then they would be painted as ordinary highlights.
-    inputs.dims_page_for_find_in_page = document.page().is_dimmed_for_find_in_page(document) || document.page().is_fading_find_in_page_dim(document);
-    inputs.find_in_page_current_match_scale = document.page().find_in_page_current_match_scale(document);
+    inputs.dims_page_for_find_in_page = find_in_page_dim.is_dimmed || find_in_page_dim.is_fading;
+    inputs.find_in_page_current_match_scale = find_in_page_dim.current_match_scale;
     auto mark_color_scheme = document.page().preferred_color_scheme();
     inputs.mark_color = CSS::SystemColor::mark(mark_color_scheme);
     inputs.mark_text_color = CSS::SystemColor::mark_text(mark_color_scheme);

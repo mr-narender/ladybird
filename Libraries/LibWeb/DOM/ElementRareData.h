@@ -15,9 +15,7 @@
 
 namespace Web::DOM {
 
-struct Element::RareData
-    : Node::RareData
-    , SlottableMixin::RareData {
+struct Element::RareData : Node::RareData {
     AK_ALLOC_WITH_KMALLOC;
 
     virtual ~RareData() override;
@@ -26,8 +24,6 @@ struct Element::RareData
     GC::Ptr<CSS::StylePropertyMap> attribute_style_map;
     GC::Ptr<DOMTokenList> class_list;
     mutable OwnPtr<PseudoElementData> pseudo_element_data;
-    // NB: Few elements have an ARIA element reference, and many have rare data, so the references are a block of their own.
-    OwnPtr<ARIA::ARIAMixin::RareData> aria;
 
     // NB: Elements with only a class list or pseudo-elements need no additional allocation.
     struct AdditionalData {
@@ -52,12 +48,6 @@ struct Element::RareData
         GC::Ptr<GC::ForeignCell> registered_resize_observers;
 
         CSS::ParkedRandomBaseValues random_base_values_without_style_node;
-
-        // https://html.spec.whatwg.org/multipage/dom.html#dom-dataset-dev
-        GC::Ptr<HTML::DOMStringMap> dataset;
-
-        // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#cryptographicnonce
-        Utf16String cryptographic_nonce;
 
         // The stamp Element::animation_style_generation() gives, or 0 while nothing has read one, see Element.cpp.
         u64 animation_style_generation { 0 };

@@ -21,8 +21,10 @@ use super::nested_records::{
 use super::record_fields::visit_command_fields;
 use super::recorder::{RecordNotes, RecordOrigin};
 use super::storage::{ChunkIndexInList, DisplayListStorage};
+use crate::dom::entry_node::EntryHost;
 use crate::layout::LayoutNodeArena;
 use crate::layout::node_data::NodeSlotId;
+use crate::painting::drawn_image::DrawnImage;
 use crate::painting::dump::{push_affine_transform, push_float_rect};
 use crate::painting::paint_read::PaintRead;
 use crate::painting::vector_image_records::display_list_holding_vector_image_records;
@@ -35,8 +37,6 @@ use libgfx_rust::{FloatPoint, FloatRect, IntRect, IntSize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fmt::Write;
-
-crate::stage::main_thread_ffi_entries!();
 
 /// What the display list dump prints besides what it always does.
 #[derive(Clone, Copy)]
@@ -72,7 +72,10 @@ pub struct FfiPaintingDumpCallbacks {
 }
 
 impl FfiPaintingDumpCallbacks {
-    fn gain_map_size(&self, _: &MainThread, frame: &libgfx_rust::image_frame::ImageFrameHandle) -> Option<IntSize> {
+    fn gain_map_size(&self, _: &MainThread, image: &DrawnImage) -> Option<IntSize> {
+        let DrawnImage::Frame(frame) = image else {
+            return None;
+        };
         let mut size = IntSize::default();
         (self.gain_map_size)(self.context, frame.as_raw(), &mut size);
         (!size.is_empty()).then_some(size)
@@ -230,7 +233,7 @@ impl FfiVisualContextNodeOwnerCallbacks {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn painting_describe_owners_of_visual_context_nodes(
     document: &crate::dom::node::NodeCell,
-    host: &crate::render_state::DocumentHost,
+    host: EntryHost<'_>,
     read: &crate::render_state::BegunRead,
     viewport: NodeSlotId,
     spatial_node_indices: *const u32,
@@ -239,10 +242,8 @@ pub unsafe extern "C" fn painting_describe_owners_of_visual_context_nodes(
     effect_node_count: usize,
     callbacks: FfiVisualContextNodeOwnerCallbacks,
 ) -> u64 {
-    // SAFETY: Guaranteed by the entry point's contract.
-    let mut main_thread = unsafe { main_thread(host) };
-    // SAFETY: The document is live.
-    let document = unsafe { crate::dom::node_ref::NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, host) = host.enter();
+    let document = crate::dom::node_ref::NodeRef::from_cell(document, &main_thread);
     // SAFETY: As above.
     let Some(visual_context_tree) = (unsafe { crate::painting::ffi::main_visual_context_tree(host, read) }) else {
         return 0;
@@ -290,13 +291,14 @@ pub unsafe extern "C" fn painting_describe_owners_of_visual_context_nodes(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn painting_dump(
     document: &crate::dom::node::NodeCell,
-    host: &crate::render_state::DocumentHost,
+    host: EntryHost<'_>,
     read: &crate::render_state::BegunRead,
     viewport: NodeSlotId,
     device_viewport_rect: IntRect,
     options: FfiDisplayListDumpOptions,
     callbacks: FfiPaintingDumpCallbacks,
 ) {
+    let (mut main_thread, host) = host.enter();
     let options = if options.jsonl {
         FfiDisplayListDumpOptions {
             owners: true,
@@ -309,10 +311,7 @@ pub unsafe extern "C" fn painting_dump(
     } else {
         options
     };
-    // SAFETY: Guaranteed by the entry point's contract.
-    let mut main_thread = unsafe { main_thread(host) };
-    // SAFETY: The document is live.
-    let document = unsafe { crate::dom::node_ref::NodeRef::from_cell(document, &main_thread) };
+    let document = crate::dom::node_ref::NodeRef::from_cell(document, &main_thread);
     // SAFETY: As above.
     let published_visual_context_tree = unsafe { crate::painting::ffi::main_visual_context_tree(host, read) }
         .expect("a document with a committed viewport box has a visual context tree");
@@ -349,9 +348,9 @@ pub unsafe extern "C" fn painting_dump(
         .unwrap_or_default();
     let resources = recording.resources.with_vector_image_resources();
     let gain_map_sizes: HashMap<u64, IntSize> = resources
-        .image_frames
+        .images
         .iter()
-        .filter_map(|(id, frame)| Some((*id, callbacks.gain_map_size(&main_thread, frame)?)))
+        .filter_map(|(id, image)| Some((*id, callbacks.gain_map_size(&main_thread, image)?)))
         .collect();
     let font_descriptions = options.fonts.then(|| {
         resources

@@ -40,10 +40,10 @@ u8 Node::dom_paint_facts_of(DOM::Node const* node)
         facts |= static_cast<u8>(RustFFI::DomPaintFact::EditableOrEditingHost);
     if (node->inside_blocking_wheel_event_handler())
         facts |= static_cast<u8>(RustFFI::DomPaintFact::InsideBlockingWheelEventHandler);
-    if (auto const* navigable_container = as_if<HTML::NavigableContainer>(*node); navigable_container && navigable_container->content_navigable())
+    if (auto const* navigable_container = as_if<HTML::NavigableContainer>(*node); navigable_container && HTML::content_navigable(*navigable_container))
         facts |= static_cast<u8>(RustFFI::DomPaintFact::NestedNavigableContainer);
     if (auto const* html_element = as_if<HTML::HTMLElement>(*node)) {
-        if (html_element->is_devolvable_widget())
+        if (HTML::is_devolvable_widget(*html_element))
             facts |= static_cast<u8>(RustFFI::DomPaintFact::DevolvableWidget);
         if (html_element->associated_shadow_host_pseudo_element() == CSS::PseudoElement::Placeholder)
             facts |= static_cast<u8>(RustFFI::DomPaintFact::Placeholder);
@@ -107,22 +107,10 @@ bool NodeWithStyle::is_positioned() const
     return position() != CSS::Positioning::Static;
 }
 
-bool NodeWithStyle::is_absolutely_positioned() const
-{
-    auto position = this->position();
-    return position == CSS::Positioning::Absolute || position == CSS::Positioning::Fixed;
-}
-
 bool NodeWithStyle::is_fixed_position() const
 {
     auto position = this->position();
     return position == CSS::Positioning::Fixed;
-}
-
-bool NodeWithStyle::is_sticky_position() const
-{
-    auto position = this->position();
-    return position == CSS::Positioning::Sticky;
 }
 
 // The build stamped the row with its style, which this layout node reads off the row, and told the document what that
@@ -304,7 +292,7 @@ static bool uses_button_layout(Node const& node)
     if (node.is_generated_for_pseudo_element())
         return false;
     auto const* html_element = as_if<HTML::HTMLElement>(node.dom_node());
-    return html_element && html_element->uses_button_layout();
+    return html_element && HTML::uses_button_layout(*html_element);
 }
 
 void NodeWithStyle::set_style_record_identity(CSS::InstalledStyle const& style)

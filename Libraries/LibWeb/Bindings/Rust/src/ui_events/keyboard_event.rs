@@ -10,7 +10,6 @@
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::mem::offset_of;
-use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
 use libcompositing_rust::ipc_types::Web_UIEvents_KeyCode as KeyCode;
@@ -24,9 +23,11 @@ use super::event_modifier::EventModifierInit;
 use super::ui_event::{UIEvent, UIEventData, UIEventInit};
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, cell_into_abi};
+use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::world::BrandedCallContext;
+use crate::dom::event::inherits_event;
 use crate::dom::event::{AnyEvent, EventInit, EventInterface};
+use libweb_rust::dom::bindings::EventRef;
 
 /// The KeyModifier flags of a key event from the platform, see LibWebCommon/UIEvents/KeyCode.h.
 const MOD_ALT: u32 = 1 << 0;
@@ -620,13 +621,7 @@ pub(crate) struct KeyboardEvent {
     char_code: u32,
 }
 
-impl Inherits<UIEvent> for KeyboardEvent {
-    const PARENT_IS_AT_START: bool = offset_of!(Self, ui_event) == 0;
-
-    fn parent(&self) -> &UIEvent {
-        &self.ui_event
-    }
-}
+inherits_event!(KeyboardEvent, UIEvent, ui_event);
 
 impl Wrappable for KeyboardEvent {}
 
@@ -883,11 +878,7 @@ pub(crate) unsafe extern "C" fn web_ui_events_create_keyboard_event_from_platfor
 
 /// Creates the trusted KeyboardEvent of user input `platform_event` that is to be fired at `target`, which the dispatch
 /// in libweb_rust calls through its event hooks.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn web_dom_create_keyboard_event(
-    target: &NodeCell,
-    platform_event: &PlatformKeyboardEvent,
-) -> NonNull<c_void> {
+pub(crate) fn create_keyboard_event(target: &NodeCell, platform_event: &PlatformKeyboardEvent) -> EventRef {
     // SAFETY: libweb_rust passes the keys that C++ handed it as UIEvents::KeyCode values.
     let (platform_key, physical_key, unmodified_key) = unsafe {
         (
@@ -937,7 +928,7 @@ pub(crate) extern "C" fn web_dom_create_keyboard_event(
             object.is_composing.set(true);
         }
     }
-    object.as_non_null().cast()
+    AnyEvent::from(object).event_ref()
 }
 
 #[allow(clippy::too_many_arguments, reason = "the members of a key event from the platform")]

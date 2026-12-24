@@ -72,7 +72,6 @@ public:
 
     bool has_event_listener(Utf16FlyString const& type) const;
     // Whether the target has a listener of the type whose removed is false and whose passive is not true.
-    bool has_non_passive_event_listener(Utf16FlyString const& type) const;
     Vector<Utf16FlyString> event_types_of_event_listeners() const;
     // https://dom.spec.whatwg.org/#eventtarget-event-listener-list
     size_t event_listener_count() const;
@@ -84,7 +83,6 @@ public:
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-attributes:concept-element-attributes-change-ext
     // NB: For an attribute without a namespace. libweb_rust runs the steps for the event handler content attributes of
     //     GlobalEventHandlers, see Rust/src/dom/event_handlers.rs.
-    void element_event_handler_attribute_changed(Utf16FlyString const& local_name, Optional<Utf16String> const& value);
 
     // Whether the target may have a listener of any of the types whose bits are set in types, see
     // event_type_summary_bit(). A type whose bit is clear has none.

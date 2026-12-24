@@ -33,6 +33,7 @@
 #include <LibWeb/HTML/AutoplaySettings.h>
 #include <LibWeb/HTML/CORSSettingAttribute.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
+#include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLAudioElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/HTMLSourceElement.h>
@@ -781,6 +782,8 @@ bool HTMLMediaElement::rust_media_step(DOM::Node* node, DOM::RustFFI::MediaStep 
         return self.m_delaying_the_load_event.has_value();
     case Step::HasAttachedMediaSource:
         return self.m_attached_media_source != nullptr;
+    case Step::IsAddingMediaStreamTracks:
+        return self.m_media_stream_playback && self.m_media_stream_playback->is_adding_tracks();
     }
     VERIFY_NOT_REACHED();
 }
@@ -1101,7 +1104,7 @@ void HTMLMediaElement::toggle_fullscreen()
     auto& document = this->document();
 
     if (document.fullscreen_element().ptr() == this)
-        document.exit_fullscreen(nullptr);
+        document.exit_fullscreen();
     else
         request_fullscreen(nullptr);
 }
@@ -1768,6 +1771,9 @@ void HTMLMediaElement::load_local_resource(MediaProvider const& media_provider, 
             });
             m_media_stream_playback->on_track_failed = GC::weak_callback(*this, [](auto& self) {
                 self.update_media_stream_ready_state();
+            });
+            m_media_stream_playback->on_adding_tracks_change = GC::weak_callback(*this, [](auto& self) {
+                self.update_pending_activity();
             });
             update_volume();
             playback_manager().start();
@@ -3195,4 +3201,9 @@ void* web_html_media_element_error(HTMLMediaElement* element)
     return static_cast<Bindings::RustInterfaceCell*>(element->error().ptr());
 }
 
+}
+
+void* Web::DOM::RustFFI::web_html_media_element_text_tracks(Node* media_element)
+{
+    return as<HTML::HTMLMediaElement>(*media_element).text_tracks().ptr();
 }

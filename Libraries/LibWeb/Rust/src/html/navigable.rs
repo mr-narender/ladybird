@@ -38,28 +38,38 @@ crate::stage::main_thread_ffi_entries!(without_host);
 type ReceiveLentValue = unsafe extern "C" fn(context: *mut c_void, value: *const c_void);
 
 unsafe extern "C" {
-    /// The core of `navigable`, an HTML::Navigable, which lives as long as the navigable.
-    fn web_html_navigable_core(navigable: NonNull<c_void>) -> NonNull<NavigableCore>;
+    /// The core of `navigable`, which lives as long as the navigable.
+    fn web_html_navigable_core(navigable: RawNavigableRef) -> NonNull<NavigableCore>;
+    /// Whether `navigable` is an HTML::LocalNavigable.
+    fn web_html_navigable_is_local(navigable: RawNavigableRef) -> bool;
+    fn web_html_navigable_set_has_been_destroyed(navigable: RawNavigableRef);
+    fn web_html_local_navigable_stop_delaying_load_events(navigable: RawLocalNavigableRef);
+    fn web_html_inform_the_navigation_api_about_child_navigable_destruction(navigable: RawLocalNavigableRef);
+    /// The active document of `navigable`, or null.
+    fn web_html_local_navigable_active_document(navigable: RawLocalNavigableRef) -> RawNullableNodeRef;
+    /// The active HTML::WindowProxy of `navigable`, or null.
+    fn web_html_navigable_active_window_proxy(navigable: RawNavigableRef) -> *mut c_void;
+    fn web_html_navigable_delays_the_load_event_of_its_container(navigable: RawNavigableRef) -> bool;
     /// Calls `receive` with the URL of the active document of `navigable`, if it has one.
     fn web_html_navigable_active_document_url(
-        navigable: NonNull<c_void>,
+        navigable: RawNavigableRef,
         context: *mut c_void,
         receive: ReceiveLentValue,
     );
     /// Calls `receive` with the origin of the active document of `navigable`, if it has one.
     fn web_html_navigable_active_document_origin(
-        navigable: NonNull<c_void>,
+        navigable: RawNavigableRef,
         context: *mut c_void,
         receive: ReceiveLentValue,
     );
-    /// The one permitted sandboxed navigator of the active browsing context of `navigable`, an HTML::Navigable, or null.
-    fn web_html_navigable_one_permitted_sandboxed_navigator(navigable: NonNull<c_void>) -> *mut c_void;
+    /// The one permitted sandboxed navigator of the active browsing context of `navigable`, or null.
+    fn web_html_navigable_one_permitted_sandboxed_navigator(navigable: RawNavigableRef) -> RawNullableNavigableRef;
     fn web_html_snapshot_source_snapshot_params(source_document: RawNullableNodeRef) -> SourceSnapshotParams;
     /// Asks the browser process to keep the blob URL entry of `url`, a URL::FFI::RustUrl.
-    fn web_html_retain_blob_url_entry(source_document: RawNodeRef, navigable: NonNull<c_void>, url: *const c_void);
+    fn web_html_retain_blob_url_entry(source_document: RawNodeRef, navigable: RawNavigableRef, url: *const c_void);
     /// Runs the steps of navigate from step 9 on.
     fn web_html_continue_navigation(
-        navigable: NonNull<c_void>,
+        navigable: RawNavigableRef,
         url: *const c_void,
         params: &NavigateParams,
         snapshots: &NavigationSnapshots,
@@ -159,10 +169,71 @@ pub struct NavigationSnapshots {
 #[derive(Debug)]
 pub(super) struct SecurityError;
 
+/// An HTML::Navigable, held on the stack, which keeps it alive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct NavigableRef(NonNull<c_void>);
+
+/// A navigable, as a function that crosses to C++ takes or returns it, see [`crate::dom::node_ref::RawNodeRef`].
+pub type RawNavigableRef = NavigableRef;
+
+/// An HTML::LocalNavigable, whose document this process hosts, held on the stack, which keeps it alive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct LocalNavigableRef(NavigableRef);
+
+/// A local navigable, as a function that crosses to C++ takes or returns it.
+pub type RawLocalNavigableRef = LocalNavigableRef;
+
+/// A navigable or null, as C++ hands one over.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct NullableNavigableRef(Option<NavigableRef>);
+
+/// A navigable or null, as a function that crosses to C++ takes or returns it.
+pub type RawNullableNavigableRef = NullableNavigableRef;
+
+impl From<Option<NavigableRef>> for NullableNavigableRef {
+    fn from(navigable: Option<NavigableRef>) -> Self {
+        Self(navigable)
+    }
+}
+
+impl From<NullableNavigableRef> for Option<NavigableRef> {
+    fn from(navigable: NullableNavigableRef) -> Self {
+        navigable.0
+    }
+}
+
+impl core::ops::Deref for LocalNavigableRef {
+    type Target = NavigableRef;
+
+    fn deref(&self) -> &NavigableRef {
+        &self.0
+    }
+}
+
 /// A field that holds a navigable or null, laid out as C++'s GC::Member<HTML::Navigable>.
 #[derive(Trace)]
 #[repr(transparent)]
 pub struct NavigableMember(WrappableMember);
+
+impl NavigableMember {
+    pub(super) const fn null() -> Self {
+        Self(WrappableMember::null())
+    }
+
+    pub(super) fn get(&self) -> Option<NavigableRef> {
+        self.0.get().map(NavigableRef)
+    }
+
+    pub(super) fn set(&self, navigable: Option<NavigableRef>) {
+        match navigable {
+            Some(navigable) => self.0.set(navigable.0),
+            None => self.0.clear(),
+        }
+    }
+}
 
 /// The state of a navigable that Rust keeps.
 #[derive(Trace)]
@@ -177,31 +248,116 @@ pub struct NavigableCore {
     has_been_destroyed: Cell<bool>,
 }
 
-/// The core of `navigable`, a live HTML::Navigable.
-fn core_of<'a>(navigable: NonNull<c_void>) -> &'a NavigableCore {
-    // SAFETY: The navigable is live, and keeps its core.
-    unsafe { web_html_navigable_core(navigable).as_ref() }
+impl NavigableRef {
+    /// # Safety
+    ///
+    /// `cell` must be the start of a live HTML::Navigable, which the caller keeps alive for as long as the reference is
+    /// held.
+    pub unsafe fn from_cell(cell: NonNull<c_void>) -> Self {
+        Self(cell)
+    }
+
+    fn core(&self) -> &NavigableCore {
+        // SAFETY: The navigable is live, and keeps its core.
+        unsafe { web_html_navigable_core(*self).as_ref() }
+    }
+
+    pub(super) fn as_local(self) -> Option<LocalNavigableRef> {
+        // SAFETY: The navigable is live.
+        unsafe { web_html_navigable_is_local(self) }.then_some(LocalNavigableRef(self))
+    }
+
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-parent
+    fn parent(self) -> Option<NavigableRef> {
+        self.core().parent.get()
+    }
+
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-container
+    pub(super) fn set_container(self, container: Option<NodeRef>) {
+        self.core().container.set(container.map(NodeRef::pointer));
+    }
+
+    /// https://github.com/whatwg/html/issues/9690
+    pub(super) fn has_been_destroyed(self) -> bool {
+        self.core().has_been_destroyed.get()
+    }
+
+    /// https://github.com/whatwg/html/issues/9690
+    pub(super) fn set_has_been_destroyed(self) {
+        // SAFETY: The navigable is live.
+        unsafe { web_html_navigable_set_has_been_destroyed(self) };
+    }
+
+    /// The navigable and its ancestors, from the innermost one out.
+    fn inclusive_ancestors(self) -> impl Iterator<Item = NavigableRef> {
+        core::iter::successors(Some(self), |navigable| navigable.parent())
+    }
+
+    fn is_ancestor_of(self, other: NavigableRef) -> bool {
+        other.inclusive_ancestors().skip(1).any(|ancestor| ancestor == self)
+    }
+
+    // AD-HOC: Destroying a child navigable detaches its subtree from the traversable, although the documents in that
+    //         subtree keep their navigable until the destruction's unload steps complete. The spec destroys each of those
+    //         documents from a queued task, so the node navigable of a removed iframe's documents stays non-null — leaving
+    //         them reporting their child navigables long after the removal. Other engines detach the whole subtree at once.
+    pub fn is_in_a_destroyed_subtree(self) -> bool {
+        self.inclusive_ancestors().any(NavigableRef::has_been_destroyed)
+    }
+
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#top-level-traversable
+    pub(super) fn is_top_level_traversable(self) -> bool {
+        // A top-level traversable is a traversable navigable with a null parent.
+        // NB: Every navigable with a null parent is a traversable navigable.
+        self.parent().is_none()
+    }
+
+    fn active_document_url(self) -> Option<Url> {
+        // SAFETY: The navigable is live.
+        receive_from(|context| unsafe { web_html_navigable_active_document_url(self, context, receive_url) })
+    }
+
+    fn active_document_origin(self) -> Option<Origin> {
+        // SAFETY: The navigable is live.
+        receive_from(|context| unsafe { web_html_navigable_active_document_origin(self, context, receive_origin) })
+    }
+
+    /// The active HTML::WindowProxy of the navigable, or null.
+    pub(super) fn active_window_proxy(self) -> *mut c_void {
+        // SAFETY: The navigable is live.
+        unsafe { web_html_navigable_active_window_proxy(self) }
+    }
+
+    pub(super) fn delays_the_load_event_of_its_container(self) -> bool {
+        // SAFETY: The navigable is live.
+        unsafe { web_html_navigable_delays_the_load_event_of_its_container(self) }
+    }
+
+    fn one_permitted_sandboxed_navigator(self) -> Option<NavigableRef> {
+        // SAFETY: The navigable is live.
+        unsafe { web_html_navigable_one_permitted_sandboxed_navigator(self) }.into()
+    }
 }
 
-pub(super) fn set_container(navigable: NonNull<c_void>, container: NodeRef) {
-    core_of(navigable).container.set(Some(container.pointer()));
-}
+impl LocalNavigableRef {
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-document
+    pub(super) fn active_document(self) -> Option<NodeRef> {
+        // SAFETY: The navigable is live, and keeps its active document alive.
+        unsafe { web_html_local_navigable_active_document(self) }.into()
+    }
 
-/// `navigable` and its ancestors, from the innermost one out.
-fn inclusive_ancestors(navigable: NonNull<c_void>) -> impl Iterator<Item = NonNull<c_void>> {
-    core::iter::successors(Some(navigable), |&navigable| core_of(navigable).parent.0.get())
-}
+    /// Clears the "is delaying load events" flag of the navigable.
+    pub(super) fn stop_delaying_load_events(self) {
+        // SAFETY: The navigable is live.
+        unsafe { web_html_local_navigable_stop_delaying_load_events(self) };
+    }
 
-fn is_ancestor_of(navigable: NonNull<c_void>, other: NonNull<c_void>) -> bool {
-    inclusive_ancestors(other).skip(1).any(|ancestor| ancestor == navigable)
-}
-
-// AD-HOC: Destroying a child navigable detaches its subtree from the traversable, although the documents in that
-//         subtree keep their navigable until the destruction's unload steps complete. The spec destroys each of those
-//         documents from a queued task, so the node navigable of a removed iframe's documents stays non-null — leaving
-//         them reporting their child navigables long after the removal. Other engines detach the whole subtree at once.
-pub fn is_in_a_destroyed_subtree(navigable: NonNull<c_void>) -> bool {
-    inclusive_ancestors(navigable).any(|navigable| core_of(navigable).has_been_destroyed.get())
+    /// Can run script.
+    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#inform-the-navigation-api-about-child-navigable-destruction
+    pub(super) fn inform_the_navigation_api_about_child_navigable_destruction(self, _: &mut MainThread<'_>) {
+        // SAFETY: The navigable is live.
+        unsafe { web_html_inform_the_navigation_api_about_child_navigable_destruction(self) };
+    }
 }
 
 unsafe extern "C" fn receive_url(context: *mut c_void, url: *const c_void) {
@@ -221,14 +377,18 @@ fn receive_from<T>(query: impl FnOnce(*mut c_void)) -> Option<T> {
     value
 }
 
-fn active_document_url(navigable: NonNull<c_void>) -> Option<Url> {
-    // SAFETY: The navigable is live.
-    receive_from(|context| unsafe { web_html_navigable_active_document_url(navigable, context, receive_url) })
-}
-
-fn active_document_origin(navigable: NonNull<c_void>) -> Option<Origin> {
-    // SAFETY: The navigable is live.
-    receive_from(|context| unsafe { web_html_navigable_active_document_origin(navigable, context, receive_origin) })
+/// Whether an ancestor of the node navigable of `document` has an active document whose origin is not the same as that of
+/// `document`.
+pub(super) fn has_cross_origin_ancestor(document: NodeRef) -> bool {
+    let Some(navigable) = node_navigable(document) else {
+        return false;
+    };
+    let origin = document_origin(document.cell());
+    navigable.inclusive_ancestors().skip(1).any(|ancestor| {
+        ancestor
+            .active_document_origin()
+            .is_none_or(|ancestor_origin| !origin.is_same_origin(&ancestor_origin))
+    })
 }
 
 fn urls_equal_excluding_fragments(a: &Url, b: &Url) -> bool {
@@ -240,23 +400,16 @@ fn urls_equal_excluding_fragments(a: &Url, b: &Url) -> bool {
 pub(super) fn inclusive_ancestor_navigables_with_url(node: NodeRef, url: &Url) -> usize {
     node_navigable(node)
         .into_iter()
-        .flat_map(inclusive_ancestors)
-        .filter_map(active_document_url)
+        .flat_map(|navigable| navigable.inclusive_ancestors())
+        .filter_map(NavigableRef::active_document_url)
         .filter(|active_document_url| urls_equal_excluding_fragments(active_document_url, url))
         .count()
-}
-
-/// https://html.spec.whatwg.org/multipage/document-sequences.html#top-level-traversable
-fn is_top_level_traversable(navigable: NonNull<c_void>) -> bool {
-    // A top-level traversable is a traversable navigable with a null parent.
-    // NB: Every navigable with a null parent is a traversable navigable.
-    core_of(navigable).parent.0.get().is_none()
 }
 
 // INTEROP: The spec only stops a frame from loading the URL of an ancestor, so a page that gives each copy of itself a
 //          new URL nests without end. Like other engines, we limit how deep frames can load documents. URLs that fetch
 //          nothing stay allowed at any depth.
-fn is_too_deeply_nested_to_load(navigable: NonNull<c_void>, url: &Url, may_navigate_to_a_fragment: bool) -> bool {
+fn is_too_deeply_nested_to_load(navigable: NavigableRef, url: &Url, may_navigate_to_a_fragment: bool) -> bool {
     const MAXIMUM_DEPTH: usize = 10;
 
     if url_matches_about_blank(url) || url_matches_about_srcdoc(url) || url.scheme() == "javascript" {
@@ -266,24 +419,26 @@ fn is_too_deeply_nested_to_load(navigable: NonNull<c_void>, url: &Url, may_navig
     // A navigation to a fragment of the active document stays in that document.
     if may_navigate_to_a_fragment
         && url.fragment().is_some()
-        && active_document_url(navigable).is_some_and(|active_url| urls_equal_excluding_fragments(url, &active_url))
+        && navigable
+            .active_document_url()
+            .is_some_and(|active_url| urls_equal_excluding_fragments(url, &active_url))
     {
         return false;
     }
 
-    inclusive_ancestors(navigable).count() > MAXIMUM_DEPTH
+    navigable.inclusive_ancestors().count() > MAXIMUM_DEPTH
 }
 
 /// Whether the node navigable of `document` is too deeply nested to load `url`.
 pub fn is_document_too_deeply_nested_to_load(cx: impl OnMainThread, document: &NodeCell, url: &Url) -> bool {
     let (_, document) = main_thread_and_node_of_call(cx, document);
-    node_navigable(document).is_some_and(|navigable| is_too_deeply_nested_to_load(navigable, url, true))
+    node_navigable(document).is_some_and(|navigable| is_too_deeply_nested_to_load(*navigable, url, true))
 }
 
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#allowed-to-navigate
 fn allowed_by_sandboxing_to_navigate(
-    source: NonNull<c_void>,
-    target: NonNull<c_void>,
+    source: NavigableRef,
+    target: NavigableRef,
     source_snapshot_params: &SourceSnapshotParams,
 ) -> bool {
     let has_transient_activation = source_snapshot_params.has_transient_activation;
@@ -295,12 +450,12 @@ fn allowed_by_sandboxing_to_navigate(
     }
 
     // 2. If source is an ancestor of target, then return true.
-    if is_ancestor_of(source, target) {
+    if source.is_ancestor_of(target) {
         return true;
     }
 
     // 3. If target is a top-level traversable and is an ancestor of source:
-    if is_top_level_traversable(target) && is_ancestor_of(target, source) {
+    if target.is_top_level_traversable() && target.is_ancestor_of(source) {
         // 1. If sourceSnapshotParams's has transient activation is true, and sourceSnapshotParams's sandboxing flags's
         //    sandboxed top-level navigation with user activation browsing context flag is set, then return false.
         if has_transient_activation
@@ -323,10 +478,7 @@ fn allowed_by_sandboxing_to_navigate(
 
     // 4. If target is a top-level traversable and source is the one permitted sandboxed navigator of target, then return
     //    true.
-    if is_top_level_traversable(target)
-        // SAFETY: The navigable is live.
-        && unsafe { web_html_navigable_one_permitted_sandboxed_navigator(target) } == source.as_ptr()
-    {
+    if target.is_top_level_traversable() && target.one_permitted_sandboxed_navigator() == Some(source) {
         return true;
     }
 
@@ -339,7 +491,7 @@ fn allowed_by_sandboxing_to_navigate(
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
 pub(super) fn navigate(
     _: &mut MainThread<'_>,
-    navigable: NonNull<c_void>,
+    navigable: NavigableRef,
     url: &Url,
     source_document: Option<NodeRef>,
     params: &NavigateParams,
@@ -371,7 +523,7 @@ pub(super) fn navigate(
             // 2. If url's scheme is "javascript", then set initiatorOriginSnapshot to navigable's active document's origin.
             if url.scheme() == "javascript" {
                 // NB: Without an active document, there is nothing to run the script in.
-                let Some(origin) = active_document_origin(navigable) else {
+                let Some(origin) = navigable.active_document_origin() else {
                     return Ok(());
                 };
                 initiator_origin_snapshot = origin;
@@ -390,7 +542,7 @@ pub(super) fn navigate(
 
             // 2. If sourceDocument's node navigable is not allowed by sandboxing to navigate navigable given
             //    sourceSnapshotParams:
-            if !allowed_by_sandboxing_to_navigate(source_navigable, navigable, &source_snapshot_params) {
+            if !allowed_by_sandboxing_to_navigate(*source_navigable, navigable, &source_snapshot_params) {
                 // 1. If exceptionsEnabled is true, then throw a "SecurityError" DOMException.
                 if params.exceptions_enabled {
                     return Err(SecurityError);
@@ -467,15 +619,14 @@ pub(super) fn navigate(
 /// call, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_navigate(
-    navigable: NonNull<c_void>,
+    navigable: RawNavigableRef,
     url: *const c_void,
     source_document: Option<&NodeCell>,
     params: &NavigateParams,
 ) -> bool {
     // SAFETY: Guaranteed by the caller.
     let mut main_thread = unsafe { main_thread() };
-    // SAFETY: A document that C++ passes is live.
-    let source_document = source_document.map(|document| unsafe { NodeRef::from_cell(document, &main_thread) });
+    let source_document = source_document.map(|document| NodeRef::from_cell(document, &main_thread));
     // SAFETY: Guaranteed by the caller.
     let url = unsafe { (*url.cast::<RustUrl>()).to_url() };
     navigate(&mut main_thread, navigable, &url, source_document, params).is_ok()
@@ -486,8 +637,8 @@ pub unsafe extern "C" fn rust_html_navigate(
 /// `source` and `target` must be live HTML::Navigables, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_navigable_allowed_by_sandboxing_to_navigate(
-    source: NonNull<c_void>,
-    target: NonNull<c_void>,
+    source: RawNavigableRef,
+    target: RawNavigableRef,
     source_snapshot_params: &SourceSnapshotParams,
 ) -> bool {
     allowed_by_sandboxing_to_navigate(source, target, source_snapshot_params)
@@ -507,16 +658,16 @@ pub unsafe extern "C" fn rust_html_trace_navigable(core: &NavigableCore, visitor
 /// `navigable` and `other` must be live HTML::Navigables, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_navigable_is_ancestor_of(
-    navigable: NonNull<c_void>,
-    other: NonNull<c_void>,
+    navigable: RawNavigableRef,
+    other: RawNavigableRef,
 ) -> bool {
-    is_ancestor_of(navigable, other)
+    navigable.is_ancestor_of(other)
 }
 
 /// # Safety
 ///
 /// As for [`rust_html_navigable_is_ancestor_of`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_navigable_is_in_a_destroyed_subtree(navigable: NonNull<c_void>) -> bool {
-    is_in_a_destroyed_subtree(navigable)
+pub unsafe extern "C" fn rust_html_navigable_is_in_a_destroyed_subtree(navigable: RawNavigableRef) -> bool {
+    navigable.is_in_a_destroyed_subtree()
 }

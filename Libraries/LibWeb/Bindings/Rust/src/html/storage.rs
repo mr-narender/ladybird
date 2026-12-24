@@ -202,6 +202,10 @@ pub(crate) fn dispatch_storage_events(
 }
 
 impl Storage {
+    pub(crate) fn is_supported_property_name(&self, _: &BrandedCallContext<'_>, name: &Utf16String) -> bool {
+        self.map.contains_key(name)
+    }
+
     pub(crate) fn create(vm: &Vm, realm: Gc<Realm>, storage_type: StorageType, map: StorageBottle) -> Ref<Storage> {
         allocate(vm, |_| Storage {
             realm,

@@ -68,6 +68,7 @@ public:
 
     // ^DOM::EventTarget
     virtual bool dispatch_event(DOM::Event&) override;
+    bool dispatch_event_with_legacy_target_override(DOM::Event&);
 
     // ^WindowOrWorkerGlobalScopeMixin
     virtual DOM::EventTarget& this_impl() override { return *this; }
@@ -176,7 +177,11 @@ public:
     void set_last_activation_timestamp(HighResolutionTime::DOMHighResTimeStamp timestamp) { m_last_activation_timestamp = timestamp; }
 
     void notify_about_user_activation();
-    static void run_activation_notification_steps(DOM::Document&);
+    enum class NotifyPageClient {
+        No,
+        Yes,
+    };
+    static void run_activation_notification_steps(DOM::Document&, NotifyPageClient = NotifyPageClient::Yes);
     void consume_user_activation();
 
     void set_has_history_action_activation(bool value) { m_has_history_action_activation = value; }
@@ -201,8 +206,6 @@ public:
 
     [[nodiscard]] Vector<Utf16FlyString> supported_property_names() const override;
     [[nodiscard]] virtual bool is_supported_property_name(Utf16FlyString const&) const override;
-
-    bool find(Utf16View string);
 
     static void for_each_active(Function<IterationDecision(Window&)> callback);
 

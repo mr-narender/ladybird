@@ -27,7 +27,7 @@ use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::object::{
     CacheableGetPropertyMetadata, CacheableGetPropertyMetadataType, CacheableSetPropertyMetadata,
-    CacheableSetPropertyMetadataType, Object, PropertyLookupPhase, accessor_this_value,
+    CacheableSetPropertyMetadataType, Object, PropertyLookupPhase, SetResult, accessor_this_value,
 };
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
@@ -622,8 +622,8 @@ pub(crate) fn get_after_property_cache_miss_as<A: AccessorCalls>(
         property_absence_is_cacheable: !property_name.is_number()
             && base_obj.is_cacheable_for_absence_of(vm, property_name),
         // NB: An entry for a value an accessor keeps on the receiver loads it from the object the access is on. The
-        //     probes of keyed accesses take no entries of a prototype chain, and miss the check for the prototype
-        //     chain without a prototype.
+        //     probes of keyed accesses take an entry of a prototype chain without a prototype for one of an own
+        //     property, and would miss the check for the prototype chain.
         receiver_values_are_cacheable: cache_key == 0 && this_is_base && this_value == Value::from_object(base_obj),
         ..Default::default()
     };
@@ -831,7 +831,7 @@ pub(crate) fn put_on_cache_miss(
         .prototype()
         .and_then(|prototype| prototype.shape().prototype_chain_validity());
     let mut metadata = CacheableSetPropertyMetadata::default();
-    let succeeded = object.internal_set(
+    let result = object.internal_set(
         vm,
         name,
         value,
@@ -839,16 +839,19 @@ pub(crate) fn put_on_cache_miss(
         (this_value.is_object() && this_value.as_object() == object).then_some(&mut metadata),
         PropertyLookupPhase::OwnProperty,
     )?;
-    if !succeeded {
+    if !result.succeeded() {
         if strict == Strict::No {
             return Ok(None);
         }
         if base.is_object() {
-            return vm.throw_completion(
-                ErrorKind::TypeError,
-                ErrorType::ReferenceNullishSetProperty,
-                &[name, &base],
-            );
+            let error_type = match result {
+                SetResult::RefusedByProxyTrap => ErrorType::ReferenceSetRefusedByProxyTrap,
+                SetResult::RefusedForGetterOnlyProperty => ErrorType::ReferenceSetGetterOnlyProperty,
+                SetResult::RefusedForNonExtensibleObject => ErrorType::ReferenceSetNonExtensibleObject,
+                SetResult::RefusedForReadOnlyProperty => ErrorType::ReferenceSetReadOnlyProperty,
+                SetResult::Refused | SetResult::Succeeded => ErrorType::ReferenceNullishSetProperty,
+            };
+            return vm.throw_completion(ErrorKind::TypeError, error_type, &[name, &this_value]);
         }
         return vm.throw_completion(
             ErrorKind::TypeError,

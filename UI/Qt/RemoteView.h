@@ -405,13 +405,15 @@ public:
     decltype(Hub::View::on_enter_tooltip_area) on_enter_tooltip_area;
     decltype(Hub::View::on_leave_tooltip_area) on_leave_tooltip_area;
     decltype(Hub::View::on_content_blocking_change) on_content_blocking_change;
-    Function<void(Utf16String, IPC::Reply<>)> on_request_alert;
+    Function<void(URL::Origin, Utf16String, IPC::Reply<>)> on_request_alert;
+    decltype(Hub::View::on_withdraw_dialog) on_withdraw_dialog;
+    decltype(Hub::View::on_withdraw_date_picker) on_withdraw_date_picker;
+    decltype(Hub::View::on_withdraw_file_picker) on_withdraw_file_picker;
     decltype(Hub::View::on_request_before_unload) on_request_before_unload;
-    Function<void(Utf16String, IPC::Reply<bool>)> on_request_confirm;
-    Function<void(Utf16String, Utf16String, IPC::Reply<Optional<Utf16String>>)> on_request_prompt;
+    Function<void(URL::Origin, Utf16String, IPC::Reply<bool>)> on_request_confirm;
+    Function<void(URL::Origin, Utf16String, Utf16String, IPC::Reply<Optional<Utf16String>>)> on_request_prompt;
     decltype(Hub::View::on_request_set_prompt_text) on_request_set_prompt_text;
-    Function<void(u64, URL::URL, bool, IPC::Reply<Optional<Utf16String>, Utf16String>)> on_request_authentication;
-    decltype(Hub::View::on_cancel_authentication_request) on_cancel_authentication_request;
+    Function<void(URL::URL, bool, IPC::Reply<Optional<Utf16String>, Utf16String>)> on_request_authentication;
     decltype(Hub::View::on_page_cover_change) on_page_cover_change;
     decltype(Hub::View::on_before_browser_initiated_navigation) on_before_browser_initiated_navigation;
     Function<void(URL::URL const&, URL::Origin const&, String const& application_name, Function<void(bool)>)> on_request_external_url_confirmation;
@@ -434,13 +436,10 @@ public:
     Function<void(Utf16String, Utf16String, Utf16String, Utf16String, IPC::Reply<Optional<Utf16String>>)> on_request_date_picker;
     decltype(Hub::View::on_request_permission) on_request_permission;
     Function<void(WebView::PermissionPromptRequest const&)> on_cancel_permission_prompt;
-    decltype(Hub::View::on_request_paste_confirmation) on_request_paste_confirmation;
-    decltype(Hub::View::on_cancel_paste_confirmation) on_cancel_paste_confirmation;
+    Function<void(IPC::Reply<bool>)> on_request_paste_confirmation;
     // Has the user choose a monitor or a window to share with the document of the origin in the browser's own picker,
-    // and calls back with what the user chose, or with nothing once the user cancels. A choice that is withdrawn gets no
-    // answer.
-    Function<void(u64 choice_id, ScreenCapture::SelectionOptions, URL::Origin const& origin_of_asking_document, Function<void(Optional<WebView::DisplayCaptureChoice>)> on_answer)> on_request_display_capture_choice;
-    decltype(Hub::View::on_withdraw_display_capture_choice) on_withdraw_display_capture_choice;
+    // and replies with what the user chose, or with nothing once the user cancels.
+    Function<void(ScreenCapture::SelectionOptions, URL::Origin const& origin_of_asking_document, IPC::Reply<Optional<WebView::DisplayCaptureChoice>>)> on_request_display_capture_choice;
     decltype(Hub::View::on_request_passkey_choice) on_request_passkey_choice;
     decltype(Hub::View::on_request_security_key_prompt) on_request_security_key_prompt;
     decltype(Hub::View::on_update_phone_prompt) on_update_phone_prompt;
@@ -451,8 +450,8 @@ public:
     Function<void(Hub::ViewState const& previous_state)> on_state_change;
     Function<void(Web::HTML::FileFilter, Web::HTML::AllowMultipleFiles, IPC::Reply<Vector<Web::HTML::SelectedFile>>)> on_request_file_picker;
     decltype(Hub::View::on_show_validation_message) on_show_validation_message;
-    Function<void(u64, Gfx::IntRect, float, Vector<Web::HTML::SelectItem>, IPC::Reply<Optional<u32>>)> on_request_select_dropdown;
-    decltype(Hub::View::on_close_select_dropdown) on_close_select_dropdown;
+    Function<void(Gfx::IntRect, float, Vector<Web::HTML::SelectItem>, IPC::Reply<Optional<u32>>)> on_request_select_dropdown;
+    decltype(Hub::View::on_update_select_dropdown) on_update_select_dropdown;
     decltype(Hub::View::on_finish_handling_key_event) on_finish_handling_key_event;
     decltype(Hub::View::on_finish_handling_mouse_event) on_finish_handling_mouse_event;
     decltype(Hub::View::on_picture_in_picture_control_activated) on_picture_in_picture_control_activated;

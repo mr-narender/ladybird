@@ -37,6 +37,7 @@
 #include <LibUnicode/TimeZone.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/CSS/StyleScope.h>
+#include <LibWeb/Compositor/CompositorConnection.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
@@ -51,7 +52,7 @@
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/RemoteImageCodecPlugin.h>
 #include <LibWeb/WebAudio/AudioServerConnection.h>
-#include <LibWeb/WebRTC/WebRTCAgent.h>
+#include <LibWeb/WebRTC/HelperConnection.h>
 #include <LibWebCommon/WebView/Utilities.h>
 #include <Services/RendererSandbox.h>
 #include <WebContent/ConnectionFromClient.h>
@@ -293,14 +294,14 @@ NEVER_INLINE NO_STACK_PROTECTOR static ErrorOr<ProcessState> initialize_process(
 
     if (!echo_server_port_string_view.is_empty()) {
         if (auto maybe_echo_server_port = echo_server_port_string_view.to_number<u16>(); maybe_echo_server_port.has_value())
-            Web::Internals::Internals::set_echo_server_port(maybe_echo_server_port.value());
+            Web::Internals::set_echo_server_port(maybe_echo_server_port.value());
         else
             VERIFY_NOT_REACHED();
     }
 
     if (!https_echo_server_port_string_view.is_empty()) {
         if (auto maybe_https_echo_server_port = https_echo_server_port_string_view.to_number<u16>(); maybe_https_echo_server_port.has_value())
-            Web::Internals::Internals::set_https_echo_server_port(maybe_https_echo_server_port.value());
+            Web::Internals::set_https_echo_server_port(maybe_https_echo_server_port.value());
         else
             VERIFY_NOT_REACHED();
     }
@@ -366,7 +367,13 @@ NEVER_INLINE NO_STACK_PROTECTOR static ErrorOr<ProcessState> initialize_process(
     // Many processes never decode an image, so the Browser connects this one to a decoder when it first has one to decode.
     Web::Platform::ImageCodecPlugin::install(*new Web::Platform::RemoteImageCodecPlugin(
         [webcontent_client] { return webcontent_client->connect_to_image_decoder(); },
-        [webcontent_client] { webcontent_client->async_did_release_image_decoder(); }));
+        [webcontent_client] { webcontent_client->async_did_release_image_decoder(); },
+        [webcontent_client](auto on_answer) {
+            if (auto* compositor = webcontent_client->compositor_process_connection())
+                compositor->ask_whether_image_decoder_is_in_use(move(on_answer));
+            else
+                on_answer(false);
+        }));
 
     MediaClient::Client::set_server_connector([webcontent_client](auto client) {
         webcontent_client->async_request_media_server_connection(client);
@@ -388,7 +395,7 @@ NEVER_INLINE NO_STACK_PROTECTOR static ErrorOr<ProcessState> initialize_process(
         webcontent_client->async_request_screen_capture_server_connection(client);
     });
     // The sandbox keeps this process from spawning the WebRTC helper, so the Browser launches one for it.
-    Web::WebRTC::WebRTCAgent::set_helper_launcher([webcontent_client](auto client) {
+    Web::WebRTC::HelperConnection::set_launcher([webcontent_client](auto client) {
         webcontent_client->async_request_webrtc_client_connection(client);
     });
 

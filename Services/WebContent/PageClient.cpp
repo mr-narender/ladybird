@@ -38,10 +38,11 @@
 #include <LibWeb/DOM/MutationType.h>
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/DOM/NodeList.h>
+#include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
-#include <LibWeb/Geolocation/GeolocationCoordinates.h>
+#include <LibWeb/Geolocation/GeolocationPositionResult.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
@@ -65,8 +66,8 @@
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/Streams/ReadableStreamDefaultReader.h>
+#include <LibWeb/WebDriver/Actions.h>
 #include <LibWeb/WebDriver/BiDi/BiDi.h>
-#include <LibWeb/WebDriver/InputState.h>
 #include <LibWeb/WebDriver/UserPrompt.h>
 #include <LibWebCommon/Geolocation/GeolocationPositionErrorCode.h>
 #include <LibWebCommon/HTML/NavigationParamsDescriptor.h>
@@ -108,19 +109,28 @@ static Web::Geolocation::GeolocationPositionErrorCode geolocation_position_error
     }
 }
 
-static Optional<Web::Geolocation::CoordinatesData> geolocation_coordinates_from_ipc(WebView::GeolocationPositionData const& position)
+// Empty if there is neither an error nor a position.
+static Optional<Web::Geolocation::GeolocationPositionResult> geolocation_result_from_ipc(WebView::GeolocationPositionData const& position, Optional<u16> error_code)
 {
+    if (error_code.has_value())
+        return Web::Geolocation::GeolocationPositionResult { .is_error = true, .error_code = geolocation_position_error_code_from_ipc(*error_code) };
     if (!position.latitude.has_value() || !position.longitude.has_value() || !position.accuracy.has_value())
         return {};
 
-    return Web::Geolocation::CoordinatesData {
-        .accuracy = *position.accuracy,
-        .latitude = *position.latitude,
-        .longitude = *position.longitude,
-        .altitude = position.altitude,
-        .altitude_accuracy = position.altitude_accuracy,
-        .heading = position.heading,
-        .speed = position.speed,
+    return Web::Geolocation::GeolocationPositionResult {
+        .coordinates = {
+            .accuracy = *position.accuracy,
+            .latitude = *position.latitude,
+            .longitude = *position.longitude,
+            .has_altitude = position.altitude.has_value(),
+            .altitude = position.altitude.value_or(0),
+            .has_altitude_accuracy = position.altitude_accuracy.has_value(),
+            .altitude_accuracy = position.altitude_accuracy.value_or(0),
+            .has_heading = position.heading.has_value(),
+            .heading = position.heading.value_or(0),
+            .has_speed = position.speed.has_value(),
+            .speed = position.speed.value_or(0),
+        },
     };
 }
 
@@ -150,7 +160,7 @@ static bool layout_read_by_serialization_is_up_to_date(Web::DOM::Node const& tar
         auto* element = as_if<Web::DOM::Element>(node);
         if (!element || !element->is_navigable_container())
             return Web::TraversalDecision::Continue;
-        auto const* content_document = static_cast<Web::HTML::NavigableContainer const*>(element)->content_document_without_origin_check();
+        auto const* content_document = Web::HTML::content_document_without_origin_check(static_cast<Web::HTML::NavigableContainer const&>(*element));
         if (content_document && !layout_read_by_serialization_is_up_to_date(*content_document)) {
             up_to_date = false;
             return Web::TraversalDecision::Break;
@@ -199,12 +209,17 @@ PageClient::PageClient(PageHost& owner, Web::PageId id, Optional<Web::HTML::Cros
     m_page->cursor().set_send([&client = client(), id = m_id](Gfx::Cursor const& cursor) {
         client.async_did_request_cursor_change(id, cursor);
     });
-    m_page->hover_link().set_send([&client = client(), id = m_id](Optional<URL::URL> const& url) {
-        if (url.has_value())
-            client.async_did_hover_link(id, *url);
-        else
-            client.async_did_unhover_link(id);
-    });
+    auto show_hovered_link = [](void* connection, u64 page_id, void const* raw_url) {
+        auto& client = *static_cast<ConnectionFromClient*>(connection);
+        if (!raw_url) {
+            client.async_did_unhover_link(Web::PageId { page_id });
+            return;
+        }
+        URL::URL url;
+        url.set_from_rust(*static_cast<URL::FFI::RustUrl const*>(raw_url));
+        client.async_did_hover_link(Web::PageId { page_id }, url);
+    };
+    m_page->set_hover_link_client(&client(), show_hovered_link, m_id.value());
 
     m_frame_timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(0), [this] {
         if (m_is_closed)
@@ -1073,15 +1088,16 @@ void PageClient::report_first_paints()
 {
     if (m_has_reported_first_contentful_paint || !page().is_extension_popup() || !page().has_local_traversable())
         return;
-    auto document = page().local_traversable()->active_document();
+    auto traversable = page().local_traversable();
+    auto document = traversable->active_document();
     if (!document)
         return;
     if (document->has_reported_first_contentful_paint()) {
         m_has_reported_first_contentful_paint = true;
-        client().async_did_first_paint(m_id, document->id(), true);
+        client().async_did_first_paint(m_id, document->id(), true, traversable->generation_of_current_content());
     } else if (!m_has_reported_first_paint && document->has_reported_first_paint()) {
         m_has_reported_first_paint = true;
-        client().async_did_first_paint(m_id, document->id(), false);
+        client().async_did_first_paint(m_id, document->id(), false, traversable->generation_of_current_content());
     }
 }
 
@@ -1406,7 +1422,8 @@ void PageClient::publish_accessibility_tree(bool whole_tree_requested)
         m_last_accessibility_publish_document_id = document->unique_id();
     };
 
-    auto change = document->build_accessibility_tree_change(m_accessibility_change_tracker, whole_tree_requested);
+    // The UI has the tree of the document it was last sent, which is not this one's when the page shows another.
+    auto change = document->build_accessibility_tree_change(whole_tree_requested || m_last_accessibility_publish_document_id != document->unique_id());
     if (change.is_whole_tree) {
         auto tree = WebView::EncodedAccessibilityTree::encode(change.nodes);
         change.nodes = {};
@@ -1499,37 +1516,27 @@ void PageClient::page_did_request_media_context_menu(Web::HTML::CrossProcessId l
 
 void PageClient::set_geolocation_emulated_position(WebView::GeolocationPositionData const& position, Optional<u16> error_code)
 {
-    if (error_code.has_value())
-        page().set_emulated_position_data(geolocation_position_error_code_from_ipc(*error_code));
-    else if (auto coordinates = geolocation_coordinates_from_ipc(position); coordinates.has_value())
-        page().set_emulated_position_data(*coordinates);
-    else
-        page().set_emulated_position_data(Empty {});
+    auto data = geolocation_result_from_ipc(position, error_code);
+    page().set_emulated_position_data(data.has_value() ? &data.value() : nullptr);
 }
 
-static Web::Page::GeolocationPositionResult geolocation_result_from_ipc(WebView::GeolocationPositionData const& position, Optional<u16> error_code)
+static void receive_geolocation_position(Web::Page& page, u64 request_id, WebView::GeolocationPositionData const& position, Optional<u16> error_code)
 {
-    if (error_code.has_value())
-        return geolocation_position_error_code_from_ipc(*error_code);
-    if (auto coordinates = geolocation_coordinates_from_ipc(position); coordinates.has_value())
-        return *coordinates;
-    return Web::Geolocation::GeolocationPositionErrorCode::PositionUnavailable;
+    page.receive_geolocation_position(request_id, geolocation_result_from_ipc(position, error_code).value_or({ .is_error = true, .error_code = Web::Geolocation::GeolocationPositionErrorCode::PositionUnavailable }));
 }
 
 void PageClient::geolocation_position_response(u64 request_id, WebView::GeolocationPositionData const& position, Optional<u16> error_code)
 {
-    page().receive_geolocation_position(request_id, geolocation_result_from_ipc(position, error_code));
+    receive_geolocation_position(page(), request_id, position, error_code);
 }
 
-void PageClient::page_did_request_geolocation_position(u64 request_id, Web::HTML::CrossProcessId requesting_document_id, Web::Page::GeolocationPositionCallback callback)
+void PageClient::page_did_request_geolocation_position(u64 request_id, Web::HTML::CrossProcessId requesting_document_id)
 {
-    client().async_did_request_geolocation_position(m_id, request_id, requesting_document_id, m_requests.track([callback = GC::Root { callback }](IPC::ReplyOr<Messages::WebContentClient::DidRequestGeolocationPositionResponse> reply) {
-        if (reply.is_error()) {
-            if (reply.error() != IPC::ReplyError::Cancelled)
-                callback->function()(Web::Geolocation::GeolocationPositionErrorCode::PositionUnavailable);
-            return;
-        }
-        callback->function()(geolocation_result_from_ipc(reply.value().position(), reply.value().error_code()));
+    client().async_did_request_geolocation_position(m_id, request_id, requesting_document_id, m_geolocation_request.track([page = GC::Root { page() }, request_id](IPC::ReplyOr<Messages::WebContentClient::DidRequestGeolocationPositionResponse> reply) {
+        if (!reply.is_error())
+            receive_geolocation_position(*page, request_id, reply.value().position(), reply.value().error_code());
+        else if (reply.error() != IPC::ReplyError::Cancelled)
+            receive_geolocation_position(*page, request_id, {}, {});
     }));
 }
 
@@ -1577,50 +1584,51 @@ void PageClient::page_did_handle_notification_click(u64 notification_id, bool in
     client().async_did_handle_notification_click(m_id, notification_id, into_focus);
 }
 
-IPC::ReplyScope& PageClient::web_authentication_requests_for(Web::HTML::CrossProcessId document_id)
+template<typename Result>
+IPC::ReplyCallback<Result> PageClient::track_web_authentication_request(u64 request_id, Web::HTML::CrossProcessId document_id, GC::Ref<GC::Function<void(Result const&)>> callback)
 {
-    for (auto& ceremonies : m_web_authentication_ceremonies) {
-        if (ceremonies->document_id == document_id)
-            return ceremonies->requests;
-    }
-    auto ceremonies = make<DocumentCeremonies>();
-    ceremonies->document_id = document_id;
-    m_web_authentication_ceremonies.append(move(ceremonies));
-    return m_web_authentication_ceremonies.last()->requests;
+    auto request = make<WebAuthenticationRequest>();
+    request->id = request_id;
+    request->document_id = document_id;
+    auto on_reply = request->scope.track([this, request_id, callback = GC::Root { callback }](IPC::ReplyOr<Result> reply) {
+        m_web_authentication_requests.remove_first_matching([&](auto const& request) { return request->id == request_id; });
+        callback->function()(reply.value_or(Web::WebAuthentication::AuthenticatorError::NotAllowed));
+    });
+    m_web_authentication_requests.append(move(request));
+    return on_reply;
 }
 
 u64 PageClient::page_did_request_make_credential(Web::HTML::CrossProcessId document_id, Web::WebAuthentication::MakeCredentialRequest const& request, MakeCredentialCallback callback)
 {
     auto request_id = m_next_web_authentication_request_id++;
-    client().async_did_request_make_credential(m_id, request_id, document_id, request, web_authentication_requests_for(document_id).track([this, request_id, callback = GC::Root { callback }](IPC::ReplyOr<Web::WebAuthentication::MakeCredentialResult> reply) {
-        if (reply.is_error() && reply.error() == IPC::ReplyError::Cancelled)
-            page_did_cancel_web_authentication_request(request_id);
-        callback->function()(reply.value_or(Web::WebAuthentication::AuthenticatorError::NotAllowed));
-    }));
+    client().async_did_request_make_credential(m_id, document_id, request, track_web_authentication_request(request_id, document_id, callback));
     return request_id;
 }
 
 u64 PageClient::page_did_request_get_assertion(Web::HTML::CrossProcessId document_id, Web::WebAuthentication::GetAssertionRequest const& request, GetAssertionCallback callback)
 {
     auto request_id = m_next_web_authentication_request_id++;
-    client().async_did_request_get_assertion(m_id, request_id, document_id, request, web_authentication_requests_for(document_id).track([this, request_id, callback = GC::Root { callback }](IPC::ReplyOr<Web::WebAuthentication::GetAssertionResult> reply) {
-        if (reply.is_error() && reply.error() == IPC::ReplyError::Cancelled)
-            page_did_cancel_web_authentication_request(request_id);
-        callback->function()(reply.value_or(Web::WebAuthentication::AuthenticatorError::NotAllowed));
-    }));
+    client().async_did_request_get_assertion(m_id, document_id, request, track_web_authentication_request(request_id, document_id, callback));
     return request_id;
 }
 
 void PageClient::page_did_cancel_web_authentication_requests_of_document(Web::HTML::CrossProcessId document_id)
 {
-    auto index = m_web_authentication_ceremonies.find_first_index_if([&](auto& ceremonies) { return ceremonies->document_id == document_id; });
-    if (index.has_value())
-        m_web_authentication_ceremonies.take(*index)->requests.cancel_all();
+    for (;;) {
+        auto index = m_web_authentication_requests.find_first_index_if([&](auto const& request) { return request->document_id == document_id; });
+        if (!index.has_value())
+            return;
+        m_web_authentication_requests.take(*index)->scope.cancel_all();
+    }
 }
 
 void PageClient::page_did_cancel_web_authentication_request(u64 request_id)
 {
-    client().async_did_cancel_web_authentication_request(m_id, request_id);
+    auto index = m_web_authentication_requests.find_first_index_if([&](auto const& request) { return request->id == request_id; });
+    if (!index.has_value())
+        return;
+    // NB: The page hears of the end of the request once it has run the abort steps that got us here.
+    Core::deferred_invoke([request = m_web_authentication_requests.take(*index)] { request->scope.cancel_all(); });
 }
 
 void PageClient::page_did_focus_web_authentication_field(Web::HTML::CrossProcessId document_id)
@@ -1887,9 +1895,9 @@ Optional<Web::Permissions::PermissionSnapshot> PageClient::page_did_advance_perm
     return response->take_snapshot();
 }
 
-void PageClient::page_did_cancel_geolocation_position_request(u64 request_id)
+void PageClient::page_did_cancel_geolocation_position_request()
 {
-    client().async_did_cancel_geolocation_position_request(m_id, request_id);
+    m_geolocation_request.cancel_all();
 }
 
 void PageClient::page_did_start_geolocation_position_watch(u64 request_id, Web::HTML::CrossProcessId requesting_document_id)
@@ -1902,9 +1910,9 @@ void PageClient::page_did_stop_geolocation_position_watch(u64 request_id)
     client().async_did_stop_geolocation_position_watch(m_id, request_id);
 }
 
-void PageClient::page_did_request_alert(Utf16String const& message, GC::Ref<GC::Function<void()>> callback)
+void PageClient::page_did_request_alert(Web::HTML::CrossProcessId document_id, Utf16String const& message, GC::Ref<GC::Function<void()>> callback)
 {
-    client().async_did_request_alert(m_id, message, m_requests.track([callback = GC::Root { callback }](IPC::ReplyOr<void>) {
+    client().async_did_request_alert(m_id, document_id, message, m_requests.track([callback = GC::Root { callback }](IPC::ReplyOr<void>) {
         callback->function()();
     }));
 
@@ -1922,9 +1930,9 @@ void PageClient::page_did_request_before_unload(Web::HTML::CrossProcessId check_
         m_webdriver->page_did_open_dialog({});
 }
 
-void PageClient::page_did_request_confirm(Utf16String const& message, GC::Ref<GC::Function<void(bool)>> callback)
+void PageClient::page_did_request_confirm(Web::HTML::CrossProcessId document_id, Utf16String const& message, GC::Ref<GC::Function<void(bool)>> callback)
 {
-    client().async_did_request_confirm(m_id, message, m_requests.track([callback = GC::Root { callback }](IPC::ReplyOr<bool> reply) {
+    client().async_did_request_confirm(m_id, document_id, message, m_requests.track([callback = GC::Root { callback }](IPC::ReplyOr<bool> reply) {
         callback->function()(reply.value_or(false));
     }));
 
@@ -1932,9 +1940,9 @@ void PageClient::page_did_request_confirm(Utf16String const& message, GC::Ref<GC
         m_webdriver->page_did_open_dialog({});
 }
 
-void PageClient::page_did_request_prompt(Utf16String const& message, Utf16String const& default_, GC::Ref<GC::Function<void(Optional<Utf16String>)>> callback)
+void PageClient::page_did_request_prompt(Web::HTML::CrossProcessId document_id, Utf16String const& message, Utf16String const& default_, GC::Ref<GC::Function<void(Optional<Utf16String>)>> callback)
 {
-    client().async_did_request_prompt(m_id, message, default_, m_requests.track([callback = GC::Root { callback }](IPC::ReplyOr<Optional<Utf16String>> reply) {
+    client().async_did_request_prompt(m_id, document_id, message, default_, m_requests.track([callback = GC::Root { callback }](IPC::ReplyOr<Optional<Utf16String>> reply) {
         callback->function()(reply.value_or({}));
     }));
 
@@ -2229,6 +2237,8 @@ void PageClient::page_did_close()
     // FIXME: Rename this IPC call
     client().async_did_close_browsing_context(m_id);
     m_requests.cancel_all();
+    m_geolocation_request.cancel_all();
+    m_select_dropdown_request.cancel_all();
 
     page().drop_retired_page_compositor_context();
 
@@ -2538,7 +2548,7 @@ void PageClient::page_did_show_validation_message(Web::HTML::CrossProcessId loca
 
 void PageClient::page_did_close_select_dropdown()
 {
-    client().async_did_close_select_dropdown(m_id);
+    m_select_dropdown_request.cancel_all();
 }
 
 void PageClient::page_did_request_select_dropdown(Web::HTML::CrossProcessId local_root_id, Web::DevicePixelRect select_rect, Web::CSSPixels item_font_size, Vector<Web::HTML::SelectItem> items, GC::Ptr<GC::Function<void(Optional<u32>)>> callback)
@@ -2548,7 +2558,8 @@ void PageClient::page_did_request_select_dropdown(Web::HTML::CrossProcessId loca
         client().async_did_update_select_dropdown(m_id, local_root_id, select_rect.to_type<int>(), font_size, items);
         return;
     }
-    client().async_did_request_select_dropdown(m_id, local_root_id, select_rect.to_type<int>(), font_size, items, m_requests.track([callback = GC::Root { callback }](IPC::ReplyOr<Optional<u32>> reply) {
+    m_select_dropdown_request.cancel_all();
+    client().async_did_request_select_dropdown(m_id, local_root_id, select_rect.to_type<int>(), font_size, items, m_select_dropdown_request.track([callback = GC::Root { callback }](IPC::ReplyOr<Optional<u32>> reply) {
         callback->function()(reply.value_or({}));
     }));
 }
@@ -2806,7 +2817,7 @@ void PageClient::page_did_mutate_dom(Utf16FlyString const& type, Web::DOM::Node 
         };
     } else if (type == Web::DOM::MutationType::characterData) {
         auto const& character_data = as<Web::DOM::CharacterData>(target);
-        mutation = WebView::CharacterDataMutation { character_data.data().to_utf8_but_should_be_ported_to_utf16() };
+        mutation = WebView::CharacterDataMutation { Web::DOM::data_of(character_data).to_utf8_but_should_be_ported_to_utf16() };
     } else if (type == Web::DOM::MutationType::childList) {
         Vector<Web::UniqueNodeID> added;
         added.ensure_capacity(added_nodes.length());
@@ -2888,16 +2899,15 @@ GC::Ptr<GC::Function<void(Web::WebDriver::Response)>> PageClient::prepare_webdri
         return nullptr;
     }
     auto envelope = move(payload).as_object();
-    auto top = navigable->top_level_traversable();
-    auto result = Web::WebDriver::restore_input_state(*top, *envelope.get("__webdriver_input_state"sv));
+    auto result = Web::WebDriver::restore_input_state(page(), *envelope.get("__webdriver_input_state"sv));
     if (result.is_error()) {
         reply(result.release_error());
         return nullptr;
     }
     payload = *envelope.get("__webdriver_input_payload"sv);
-    return GC::create_function(heap(), GC::captures(move(reply), top), [](auto& reply, auto& top, Web::WebDriver::Response response) {
+    return GC::create_function(heap(), GC::captures(move(reply), GC::Ref { *this }), [](auto& reply, auto& page_client, Web::WebDriver::Response response) {
         JsonObject envelope;
-        envelope.set("__webdriver_input_state"sv, Web::WebDriver::serialize_input_state(Web::WebDriver::get_input_state(*top)));
+        envelope.set("__webdriver_input_state"sv, Web::WebDriver::serialize_input_state(page_client->page()));
         if (response.is_error()) {
             auto error = response.release_error();
             JsonObject serialized_error;
@@ -2932,7 +2942,7 @@ void PageClient::set_webdriver_session_config(Web::WebDriver::UserPromptHandler 
 
 ErrorOr<void> PageClient::connect_to_web_ui(IPC::ChannelEnd<WebUIServerEndpoint> const& end)
 {
-    auto active_document = page().local_traversable()->active_document();
+    auto active_document = page().local_top_level_document();
     if (!active_document || !active_document->window())
         return {};
 
@@ -3079,7 +3089,7 @@ Optional<Web::HTML::ConsoleInputCompletion> PageClient::complete_js_console_inpu
 
 void PageClient::run_javascript(StringView js_source)
 {
-    auto active_document = page().local_traversable()->active_document();
+    auto active_document = page().local_top_level_document();
 
     if (!active_document)
         return;
@@ -3114,7 +3124,7 @@ Vector<Web::CSS::StyleSheetIdentifier> PageClient::list_style_sheets() const
 {
     Vector<Web::CSS::StyleSheetIdentifier> results;
 
-    auto document = page().local_traversable()->active_document();
+    auto document = page().local_top_level_document();
     if (document)
         results = Web::CSS::style_sheet_identifiers_of(*document);
 

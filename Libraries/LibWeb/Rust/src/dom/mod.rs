@@ -8,6 +8,7 @@
 //! objects, which include them from the generated header LibWeb/DOM/RustFFI.h.
 
 pub mod adopt;
+pub mod anchor_name_map;
 pub mod attr;
 pub mod attributes;
 pub mod bindings;
@@ -24,6 +25,7 @@ pub mod document_highlights;
 pub mod document_load_event_delayer;
 #[cfg(not(test))]
 pub mod document_loading;
+pub mod document_shadow_roots;
 pub mod editability;
 pub mod element;
 pub mod element_core;
@@ -33,10 +35,12 @@ pub mod element_kind_facts;
 pub mod element_objects;
 pub mod element_steps;
 pub mod element_tree_positions;
+pub mod entry_node;
 pub mod event;
 pub mod event_handlers;
 pub mod event_listeners;
 pub mod event_target;
+pub mod find_in_page;
 pub mod fullscreen;
 pub mod highlight_states;
 pub mod highlight_styles;
@@ -46,6 +50,7 @@ pub mod id_map;
 pub mod insert;
 pub mod intersection_observation;
 pub mod language;
+pub(crate) mod layout_invalidation;
 pub mod links;
 pub mod move_node;
 pub mod mutation_observers;
@@ -70,6 +75,7 @@ pub mod remove;
 pub mod render_state_testing;
 pub mod replace;
 pub mod rooted_nodes;
+pub mod selectionchange_event_dispatching;
 pub(crate) mod selector_query;
 pub mod shadow_root;
 pub mod slots;

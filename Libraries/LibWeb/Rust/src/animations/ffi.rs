@@ -782,7 +782,7 @@ unsafe fn set_effect_keyframes(effect: &EffectHandle, keyframes: *const c_void) 
         return false;
     }
     let keyframes = keyframes.cast::<KeyframeSet>();
-    let current = effect.borrow().keyframes().map_or(std::ptr::null(), Arc::as_ptr);
+    let current = effect.borrow().given_keyframes().map_or(std::ptr::null(), Arc::as_ptr);
     if std::ptr::eq(current, keyframes) {
         return false;
     }
@@ -2806,7 +2806,7 @@ pub fn element_node_document(element: NonNull<c_void>) -> NonNull<c_void> {
 
 /// Whether the host's `DOM::Document` `document`, which something the caller holds keeps alive, is an active document.
 /// https://html.spec.whatwg.org/multipage/document-sequences.html#active-document
-pub(super) fn document_is_active(document: NonNull<c_void>) -> bool {
+pub(crate) fn document_is_active(document: NonNull<c_void>) -> bool {
     // SAFETY: Guaranteed by the caller, and the host only reads the document.
     unsafe { ladybird_animations_document_is_active(document) }
 }

@@ -20,7 +20,8 @@ use liburl_rust::FfiOrigin;
 use liburl_rust::origin::Origin;
 use libweb_rust::NativeMediaList;
 use libweb_rust::computed_style_read::computed_style_declarations;
-use libweb_rust::dom::bindings::HookException;
+use libweb_rust::dom::bindings::{HookException, OnMainThreadByContract};
+use libweb_rust::dom::find_in_page;
 
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::conversions::{CppInterface, UsvString};
@@ -427,6 +428,13 @@ pub(crate) fn device_pixel_ratio_of(window: &CppWindow) -> f64 {
     unsafe { web_html_window_metric(window.as_ptr(), WindowMetric::DevicePixelRatio) }
 }
 
+/// The scrollX and the scrollY of the window.
+pub(crate) fn scroll_offset_of(window: &CppWindow) -> (f64, f64) {
+    // SAFETY: The Window is live.
+    let metric = |metric| unsafe { web_html_window_metric(window.as_ptr(), metric) };
+    (metric(WindowMetric::ScrollX), metric(WindowMetric::ScrollY))
+}
+
 #[inline(always)]
 fn integer_metric(this: &DomEventTarget, which: WindowMetric) -> WebIdlResult<i32> {
     // NB: LibWeb answers an integer metric as a double that holds it exactly.
@@ -550,7 +558,6 @@ unsafe extern "C" {
         default: usize,
         result: *mut usize,
     ) -> bool;
-    fn web_html_window_find(window: *mut c_void, string: usize) -> bool;
     fn web_html_window_open(
         exception: *mut HookException,
         window: *mut c_void,
@@ -960,8 +967,14 @@ pub(crate) fn cancel_idle_callback(
 
 /// AD-HOC: Window.find(), which other browsers implement.
 pub(crate) fn find(this: &DomEventTarget, _: &BrandedCallContext<'_>, string: Utf16String) -> WebIdlResult<bool> {
-    // SAFETY: The Window is live, and the string is lent for the call.
-    Ok(unsafe { web_html_window_find(window_cell(this), string.raw_identity()) })
+    // SAFETY: The Window is live, and its attributes and operations run on the main thread.
+    let (document, cx) = unsafe {
+        (
+            CppWindow::from_raw(window_cell(this)).associated_document(),
+            OnMainThreadByContract::new(),
+        )
+    };
+    Ok(find_in_page::window_find(cx, document.cell(), &string.to_utf16()))
 }
 
 /// https://html.spec.whatwg.org/multipage/obsolete.html#dom-window-captureevents

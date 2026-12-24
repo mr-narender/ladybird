@@ -7,7 +7,6 @@
 //! What the drag-and-drop processing model asks of the nodes it drags and drops onto, see
 //! Bindings/Rust/src/html/drag_and_drop.rs. https://html.spec.whatwg.org/multipage/dnd.html#drag-and-drop-processing-model
 
-use crate::dom::bindings::cell_of;
 use crate::dom::editability;
 use crate::dom::element_core::INPUT_TYPE_STATE_TEXT;
 use crate::dom::node::NodeCell;
@@ -20,8 +19,6 @@ use crate::html::presentational_hints::{attribute, attribute_in_no_namespace};
 use crate::stage::MainThread;
 use crate::stage::OnMainThread;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
 /// The first element, going up the ancestor chain, starting at `node`, that has the IDL attribute draggable set to true.
 /// https://html.spec.whatwg.org/multipage/dnd.html#drag-and-drop-processing-model
 pub(crate) fn first_draggable_inclusive_ancestor(main_thread: &MainThread<'_>, node: NodeRef) -> Option<NodeRef> {
@@ -32,25 +29,9 @@ pub(crate) fn first_draggable_inclusive_ancestor(main_thread: &MainThread<'_>, n
 }
 
 /// See first_draggable_inclusive_ancestor().
-///
-/// # Safety
-///
-/// The returned node is only guaranteed to stay alive until the caller next calls into C++, which any entry point that
-/// takes a call context may do, so the caller must root it, as wrapping it does, before then.
-pub unsafe fn draggable_inclusive_ancestor(cx: impl OnMainThread, node: &NodeCell) -> Option<&NodeCell> {
+pub fn draggable_inclusive_ancestor(cx: impl OnMainThread, node: &NodeCell) -> Option<NodeRef> {
     let (main_thread, this) = crate::dom::bindings::main_thread_and_node(cx, node);
-    first_draggable_inclusive_ancestor(&main_thread, this).map(|element| cell_of(node, element))
-}
-
-/// See first_draggable_inclusive_ancestor().
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_first_draggable_inclusive_ancestor(node: &NodeCell) -> Option<&NodeCell> {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { draggable_inclusive_ancestor(crate::dom::bindings::OnMainThreadByContract::new(), node) }
+    first_draggable_inclusive_ancestor(&main_thread, this)
 }
 
 /// Step 7.2 of the drag-and-drop processing model for one of the dragged nodes: the URLs it adds to urls.
@@ -101,14 +82,7 @@ pub fn is_text_drop_target(cx: impl OnMainThread, node: &NodeCell) -> bool {
 }
 
 /// `node` if it is an element, or else its first ancestor that is one.
-///
-/// # Safety
-///
-/// The returned node is only guaranteed to stay alive until the caller next calls into C++, which any entry point that
-/// takes a call context may do, so the caller must root it, as wrapping it does, before then.
-pub unsafe fn inclusive_ancestor_element(cx: impl OnMainThread, node: &NodeCell) -> Option<&NodeCell> {
+pub fn inclusive_ancestor_element(cx: impl OnMainThread, node: &NodeCell) -> Option<NodeRef> {
     let (_, this) = crate::dom::bindings::main_thread_and_node(cx, node);
-    core::iter::successors(Some(this), |node| node.parent())
-        .find(|node| node.is_element())
-        .map(|element| cell_of(node, element))
+    core::iter::successors(Some(this), |node| node.parent()).find(|node| node.is_element())
 }

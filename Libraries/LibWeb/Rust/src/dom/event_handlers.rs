@@ -18,6 +18,7 @@
 //! IDL attributes are of that world: they are in an event handler map of the target for that world, apart from the
 //! main world's, which content attributes set.
 
+use crate::dom::entry_node::EntryEventTarget;
 use crate::stage::OnMainThread;
 use core::cell::Cell;
 use core::cell::UnsafeCell;
@@ -26,10 +27,12 @@ use core::ptr::NonNull;
 
 use ak::Utf16FlyString;
 use ak::Utf16String;
+use ak::Utf16StringUnits;
 use ak::fly_string_raw;
 use libgc_api::Trace;
 use smallvec::SmallVec;
 
+use super::attributes::changed_attribute_value;
 use super::dispatch;
 use super::event_listeners::EventListenerMember;
 use super::event_listeners::EventListenerRef;
@@ -40,10 +43,9 @@ use super::event_target::EventTargetRef;
 use super::node::heap_region_base;
 use super::node_class::NodeClassId;
 use super::node_ref::NodeRef;
+use super::qualified_name::QualifiedNameImpl;
 use super::trace::member_cell_address;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// A field that holds a cell that is neither a node nor an event target, such as a WebIDL::CallbackType or a
 /// Bindings::WrapperWorld, or null, laid out as C++'s GC::Member: a compressed cell pointer in 32 bits, with 0 for null.
@@ -818,6 +820,27 @@ pub fn is_event_handler_content_attribute(local_name: &Utf16FlyString) -> bool {
     .is_some()
 }
 
+/// The attribute change steps for the event handler content attributes that every element supports.
+pub(crate) fn global_event_handler_attribute_change_steps(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    name: &QualifiedNameImpl,
+) {
+    if name.namespace().is_some()
+        || !matches!(name.local_name().units(), Utf16StringUnits::Ascii(units) if units.starts_with(b"on"))
+    {
+        return;
+    }
+    let value = changed_attribute_value(main_thread, element, name, |value| value.raw());
+    element_event_handler_attribute_changed(
+        main_thread,
+        element,
+        EventHandlerContentAttributes::Global,
+        name.local_name().raw_identity(),
+        value,
+    );
+}
+
 /// https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-attributes:concept-element-attributes-change-ext
 pub(crate) fn element_event_handler_attribute_changed(
     main_thread: &mut MainThread<'_>,
@@ -955,8 +978,7 @@ pub unsafe fn current_event_handler_for_event(
     world: Option<NonNull<c_void>>,
 ) -> CurrentEventHandlerValue {
     let main_thread = MainThread::of(cx);
-    // SAFETY: The event is live.
-    let event = unsafe { super::event::EventRef::from_cell(event, &main_thread) };
+    let event = super::event::EventRef::from_cell(event, &main_thread);
     // SAFETY: The event is live, which keeps its current target alive.
     let Some(event_target) = (unsafe { event.core().current_target() }) else {
         return CurrentEventHandlerValue::Null;
@@ -1003,46 +1025,10 @@ pub unsafe fn set_uncompiled_event_handler_value(handler: &UncompiledEventHandle
     }
 }
 
-/// The attribute change steps of the event handler content attributes of GlobalEventHandlers of `element`, given the
-/// attribute without a namespace whose local name is the string whose raw word is `local_name`, whose value is now the
-/// string whose raw word is `value`, or none, for C++.
-/// https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-attributes:concept-element-attributes-change-ext
-///
-/// # Safety
-///
-/// The element must be live, the caller must hold references to the strings, and the call must be made on the main
-/// thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_event_handler_attribute_changed(
-    element: &super::node::NodeCell,
-    local_name: usize,
-    value: usize,
-    has_value: bool,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
-    element_event_handler_attribute_changed(
-        &mut main_thread,
-        element,
-        EventHandlerContentAttributes::Global,
-        local_name,
-        has_value.then_some(value),
-    );
-}
-
 /// Erases all event listeners and handlers of `event_target`, for C++.
 /// https://html.spec.whatwg.org/multipage/webappapis.html#erase-all-event-listeners-and-handlers
-///
-/// # Safety
-///
-/// The target must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_erase_all_event_listeners_and_handlers(
-    event_target: &super::event_target::EventTargetCell,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The target is live.
-    let event_target = unsafe { EventTargetRef::from_cell(event_target, &main_thread) };
+pub extern "C" fn rust_dom_erase_all_event_listeners_and_handlers(event_target: EntryEventTarget<'_>) {
+    let (mut main_thread, event_target) = event_target.enter();
     erase_all_event_listeners_and_handlers(&mut main_thread, event_target);
 }

@@ -12,6 +12,7 @@
 //! The a and area elements keep their url and their relList DOMTokenList in a payload. The SVG and MathML a elements,
 //! which are rare, keep their url in the rare extras of the node, as their classes have no payload that Rust defines.
 
+use crate::dom::entry_node::EntryNode;
 use core::cell::Cell;
 use core::cell::OnceCell;
 use core::cell::UnsafeCell;
@@ -26,6 +27,7 @@ use liburl_rust::url::ExcludeFragment;
 use liburl_rust::url::UrlInput;
 use smallvec::SmallVec;
 
+use crate::dom::attributes::changed_attribute_value;
 use crate::dom::attributes::set_an_attribute_value;
 use crate::dom::element::Element;
 use crate::dom::element_objects::PayloadClass;
@@ -34,7 +36,6 @@ use crate::dom::element_objects::payload_class;
 use crate::dom::event::EventRef;
 use crate::dom::hooks;
 use crate::dom::hooks::TokenListAttribute;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_interface::string_replace_all;
 use crate::dom::node_ref::NodeRef;
@@ -47,7 +48,9 @@ use crate::dom::strings::BorrowedString;
 use crate::dom::strings::StringField;
 use crate::dom::trace::WrappableMember;
 use crate::dom::tree::for_each_shadow_including_descendant;
-use crate::html::body::changed_attribute_value;
+use crate::html::focus::is_html_element_focusable;
+use crate::html::focus::meets_focusable_area_rendering_requirements;
+use crate::html::hover_link::update_hover_link;
 use crate::html::microsyntaxes::code_units;
 use crate::html::microsyntaxes::parse_list_of_floating_point_numbers;
 use crate::html::presentational_hints::attribute;
@@ -60,12 +63,10 @@ use crate::render_state::BegunRead;
 use crate::render_state::DocumentHost;
 use crate::stage::MainThread;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
 /// The raw word of the interned string of the href attribute.
-const HREF: usize = ak::fly_string_raw!("href");
+const HREF: BorrowedString<'static> = BorrowedString::constant("href");
 /// The raw word of the interned string of the xlink prefix.
-const XLINK: usize = ak::fly_string_raw!("xlink");
+const XLINK: BorrowedString<'static> = BorrowedString::constant("xlink");
 /// https://infra.spec.whatwg.org/#xlink-namespace
 pub(crate) const XLINK_NAMESPACE: &str = "http://www.w3.org/1999/xlink";
 
@@ -231,7 +232,7 @@ fn dom_string_with_prefix(prefix: u8, string: &str) -> ak::Utf16String {
 }
 
 /// The element of `element`, a node that is an element.
-fn as_element<'a>(main_thread: &'a MainThread<'_>, element: NodeRef) -> Element<'a> {
+pub(crate) fn as_element<'a>(main_thread: &'a MainThread<'_>, element: NodeRef) -> Element<'a> {
     element
         .read(main_thread)
         .as_element()
@@ -320,7 +321,7 @@ fn set_the_url(main_thread: &mut MainThread<'_>, element: NodeRef) {
 
     // NB: Whether the element matches :local-link can follow its url.
     if invalidates_style && state.get() != old_url.as_ref() {
-        hooks::hyperlink_state_changed(main_thread, element, false);
+        hooks::hyperlink_state_changed(main_thread, element);
     }
 }
 
@@ -363,15 +364,15 @@ fn update_href(main_thread: &mut MainThread<'_>, element: NodeRef) {
                 element,
                 HREF,
                 serialized,
-                XLINK,
-                crate::namespace::XLINK.raw_identity(),
+                Some(XLINK),
+                Some(BorrowedString::of(&crate::namespace::XLINK)),
             );
             return;
         }
     }
     // To update href for an HTMLAnchorElement or HTMLAreaElement element, set the element's href content attribute's
     // value to the element's url, serialized.
-    set_an_attribute_value(main_thread, element, HREF, serialized, 0, 0);
+    set_an_attribute_value(main_thread, element, HREF, serialized, None, None);
 }
 
 /// The steps for a change to the attribute of `element` that its url comes from: its url is null until it is set again,
@@ -383,7 +384,8 @@ pub(crate) fn href_attribute_changed(main_thread: &mut MainThread<'_>, element: 
         drop(state.replace(None));
         state.invalidates_style_after_url_change.set(false);
     }
-    hooks::hyperlink_state_changed(main_thread, element, true);
+    update_hover_link(main_thread, element);
+    hooks::hyperlink_state_changed(main_thread, element);
 }
 
 /// Runs `steps` with the url of `element`, an element that creates hyperlinks, once it is reinitialized, unless it is
@@ -423,7 +425,7 @@ pub(crate) fn href(main_thread: &mut MainThread<'_>, element: NodeRef) -> ak::Ut
 /// https://html.spec.whatwg.org/multipage/links.html#dom-hyperlink-href
 pub(crate) fn set_href(main_thread: &mut MainThread<'_>, element: NodeRef, value: ak::Utf16String) {
     // The href attribute's setter must set this element's href content attribute's value to the given value.
-    set_an_attribute_value(main_thread, element, HREF, value, 0, 0);
+    set_an_attribute_value(main_thread, element, HREF, value, None, None);
 }
 
 /// https://html.spec.whatwg.org/multipage/links.html#dom-hyperlink-origin
@@ -837,7 +839,9 @@ pub(crate) fn attribute_change_steps(
     if element.class_id() == NodeClassId::HTMLAreaElement
         && (local_name == ak::fly_string_raw!("coords") || local_name == ak::fly_string_raw!("shape"))
     {
-        hooks::area_shape_changed(main_thread, element);
+        if element.document_core().focused_area() == Some(element) {
+            hooks::repaint_images_associated_with_area(main_thread, element);
+        }
         element
             .read(main_thread)
             .document_core()
@@ -854,6 +858,13 @@ pub(crate) fn creates_a_hyperlink(main_thread: &MainThread<'_>, element: NodeRef
         element.class_id(),
         NodeClassId::HTMLAnchorElement | NodeClassId::HTMLAreaElement | NodeClassId::MathMLAnchorElement
     ) && has_href_attribute(main_thread, element)
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute:the-a-element
+pub(crate) fn is_anchor_focusable(main_thread: &mut MainThread<'_>, anchor: NodeRef) -> bool {
+    // a elements that have an href attribute
+    is_html_element_focusable(main_thread, anchor)
+        || (has_href_attribute(main_thread, anchor) && meets_focusable_area_rendering_requirements(main_thread, anchor))
 }
 
 /// Whether `element`, an element that creates hyperlinks, has activation behavior: an a, area or MathML a element has
@@ -1041,20 +1052,13 @@ fn publish_image_map_areas_of_map(
 
 /// Publishes the areas of the image map the img element `img` is associated with onto `node`, the row of its box,
 /// where it is associated with one. A row starts out with no areas.
-///
-/// # Safety
-///
-/// The img element must be live and have a box, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_publish_associated_image_map_areas(
+pub extern "C" fn rust_html_publish_associated_image_map_areas(
     host: &DocumentHost,
     node: NodeSlotId,
-    img: &NodeCell,
+    img: EntryNode<'_>,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let img = unsafe { NodeRef::from_cell(img, &main_thread) };
+    let (main_thread, img) = img.enter();
     if let Some(map) = crate::html::image::associated_map_element(&main_thread, img) {
         publish_image_map_areas_of_map(&main_thread, host, node, Some(map));
     }
@@ -1086,14 +1090,11 @@ pub(crate) fn row_of_box(
 /// thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_publish_image_map_areas_if_needed(
-    document: &NodeCell,
+    document: EntryNode<'_>,
     host: &DocumentHost,
     read: &BegunRead,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (main_thread, document) = document.enter();
     publish_image_map_areas_if_needed(&main_thread, document, host, read);
 }
 
@@ -1127,16 +1128,9 @@ pub(crate) fn publish_image_map_areas_if_needed(
 /// The href of `element`, an element that creates hyperlinks, as the href IDL attribute returns it, as a reference to
 /// the string that passes to the caller.
 /// https://html.spec.whatwg.org/multipage/links.html#dom-hyperlink-href
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_hyperlink_href(element: &NodeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+pub extern "C" fn rust_html_hyperlink_href(element: EntryNode<'_>) -> usize {
+    let (mut main_thread, element) = element.enter();
     href(&mut main_thread, element).into_raw()
 }
 
@@ -1149,32 +1143,14 @@ pub unsafe extern "C" fn rust_html_hyperlink_href(element: &NodeCell) -> usize {
 /// The element must be live, `on_url` must not change the element, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_hyperlink_lend_url(
-    element: &NodeCell,
+    element: EntryNode<'_>,
     context: *mut c_void,
     on_url: unsafe extern "C" fn(context: *mut c_void, url: *const c_void),
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = element.enter();
     if let Some(url) = reinitialized_url(&mut main_thread, element) {
         let url = liburl_rust::RustUrl::from_url(url);
         // SAFETY: The URL lives for the call, and the callback leaves the element as it is.
         unsafe { on_url(context, (&raw const url).cast()) };
     }
-}
-
-/// Runs the steps for a change to the href attribute of `element`, an SVG a or MathML a element, whose C++ classes have
-/// attribute change steps of their own.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_hyperlink_href_attribute_changed(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    href_attribute_changed(&mut main_thread, element);
 }

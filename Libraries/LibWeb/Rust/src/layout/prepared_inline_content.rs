@@ -142,6 +142,10 @@ impl PreparedItem {
         self.node
     }
 
+    pub(super) fn font_index(&self) -> u16 {
+        self.font_index
+    }
+
     pub(super) fn at_offset(&self, offset_in_node: u32) -> Self {
         Self {
             offset_in_node,
@@ -231,6 +235,10 @@ impl InlineBoxEvent {
 
     pub(super) fn position(&self) -> u32 {
         self.position & !Self::LEAVES_BEFORE_ITEM
+    }
+
+    pub(super) fn item_index(&self) -> usize {
+        (self.position() >> 1) as usize
     }
 
     /// Whether the box ended before the item at this position began, instead of with that item.

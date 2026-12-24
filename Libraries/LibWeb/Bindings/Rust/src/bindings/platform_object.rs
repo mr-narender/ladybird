@@ -25,11 +25,11 @@ use libjs_rust::api::{
     JS_HOST_CLASS_MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS, JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE,
     JS_HOST_CLASS_NOT_ELIGIBLE_FOR_OWN_PROPERTY_ENUMERATION_FAST_PATH, JS_HOST_CLASS_OBJECT,
     JS_HOST_CLASS_REQUIRES_SLOW_ADD_OWN_PROPERTY, JSCompletion, JSHostClass, JSHostObjectHooks, JSObject,
-    JSPropertyDescriptor, JSPropertyKey, JSSetCacheMetadata, JSValue, JSValueSink, Must, Object, PrimitiveString,
-    PropertyDescriptor, PropertyKey, PropertyLookupPhase, RawNativeFunctionResult, Realm, ThrowCompletionOr, Value, Vm,
-    append_to_sink_of_hook, completion_into_abi, host_class_of, lookup_phase_lent_to_hook, object_from_abi,
-    property_descriptor_for_hook, property_descriptor_lent_to_hook, property_key_lent_to_hook,
-    set_cache_metadata_lent_to_hook, wrappable_of,
+    JSPropertyDescriptor, JSPropertyKey, JSSetCacheMetadata, JSValue, JSValueSink, Must, NonSymbolPropertyKey, Object,
+    PrimitiveString, PropertyDescriptor, PropertyKey, PropertyLookupPhase, RawNativeFunctionResult, Realm, SetResult,
+    ThrowCompletionOr, Value, Vm, append_to_sink_of_hook, completion_into_abi, host_class_of,
+    lookup_phase_lent_to_hook, object_from_abi, property_descriptor_for_hook, property_descriptor_lent_to_hook,
+    property_key_lent_to_hook, set_cache_metadata_lent_to_hook, wrappable_of,
 };
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::node_class::NodeClassId;
@@ -304,9 +304,7 @@ fn form_or_select_item(vm: &Vm, wrapper: Gc<Object>, index: u32) -> Option<NonNu
         // The supported property indices at any instant are the indices supported by the object returned by the elements
         // attribute at that instant.
         return with_call_context(vm, wrapper.shape().realm(), |cx| {
-            // SAFETY: Only the address of the element is kept, which item_value() wraps before anything calls into C++.
-            unsafe { dom_bindings::form_element_item(cx, form.cell(), index) }
-                .map(|element| NonNull::from(element).cast())
+            dom_bindings::form_element_item(cx, form.cell(), index).map(|element| NonNull::from(element.cell()).cast())
         });
     }
 
@@ -314,8 +312,7 @@ fn form_or_select_item(vm: &Vm, wrapper: Gc<Object>, index: u32) -> Option<NonNu
     // instant are the indices supported by the object returned by the options attribute at that instant.
     let select = DomNode::of_wrapper(&wrapper, NodeClassId::HTMLSelectElement)?;
     with_call_context(vm, wrapper.shape().realm(), |cx| {
-        // SAFETY: Only the address of the option is kept, which item_value() wraps before anything calls into C++.
-        unsafe { dom_bindings::select_item(cx, select.cell(), index) }.map(|option| NonNull::from(option).cast())
+        dom_bindings::select_item(cx, select.cell(), index).map(|option| NonNull::from(option.cell()).cast())
     })
 }
 
@@ -458,8 +455,7 @@ enum NameIsSupported {
     Yes,
 }
 
-/// https://webidl.spec.whatwg.org/#dfn-named-property-visibility
-/// The wrapper must be a legacy platform object or the wrapper of a [Global] interface.
+// https://webidl.spec.whatwg.org/#dfn-named-property-visibility
 fn is_named_property_exposed_on_object(
     vm: &Vm,
     info: &LegacyPlatformObjectInfo,
@@ -500,8 +496,13 @@ fn is_named_property_exposed_on_object(
     }
 
     // 2. If O has an own property named P, then return false.
-    // NOTE: This has to be done manually instead of using Object::has_own_property, as that would use the overridden
-    //       internal_get_own_property.
+    // NB: Check indexed and ordinary properties directly to avoid recursively looking up the named property.
+    if info.supports_indexed_properties
+        && property_key.is_number()
+        && is_supported_property_index(info, wrapper, property_key.as_number())
+    {
+        return Ok(false);
+    }
     if wrapper.ordinary_get_own_property(vm, property_key).must().is_some() {
         return Ok(false);
     }
@@ -1083,7 +1084,7 @@ fn legacy_platform_object_set_steps(
     property_key: &PropertyKey,
     value: Value,
     receiver: Value,
-) -> ThrowCompletionOr<bool> {
+) -> ThrowCompletionOr<SetResult> {
     let info = legacy_platform_object_info_of(wrapper);
 
     // 1. If O and Receiver are the same object, then:
@@ -1094,7 +1095,7 @@ fn legacy_platform_object_set_steps(
             invoke_indexed_property_setter(info, wrapper, property_key, value)?;
 
             // 2. Return true.
-            return Ok(true);
+            return Ok(SetResult::Succeeded);
         }
 
         // 2. If O implements an interface with a named property setter and P is a String, then:
@@ -1105,7 +1106,7 @@ fn legacy_platform_object_set_steps(
             invoke_named_property_setter(info, wrapper, &property_key_to_utf16_fly_string(property_key), value)?;
 
             // 2. Return true.
-            return Ok(true);
+            return Ok(SetResult::Succeeded);
         }
     }
 
@@ -1338,6 +1339,9 @@ unsafe extern "C" fn legacy_platform_object_own_property_keys(
     // SAFETY: The runtime passes the sink of the call.
     let append_to_keys = |key: Value| unsafe { append_to_sink_of_hook(keys, key) };
 
+    let mut index_count = 0;
+    let mut named_keys = std::collections::HashSet::new();
+
     // 2. If O supports indexed properties, then for each index of O’s supported property indices, in ascending
     //    numerical order, append ! ToString(index) to keys.
     if info.supports_indexed_properties {
@@ -1349,20 +1353,28 @@ unsafe extern "C" fn legacy_platform_object_own_property_keys(
                 vm,
                 u64::from(index),
             )));
+            index_count += 1;
         }
     }
+
+    // AD-HOC: Prototype traps can change the supported indices or create ordinary properties during step 3.
+    let index_already_appended = |key: &PropertyKey| key.is_number() && key.as_number() < index_count;
 
     // 3. If O supports named properties, then for each P of O’s supported property names that is visible according to
     //    the named property visibility algorithm, append P to keys.
     if info.supports_named_properties {
         let mut thrown = None;
         for_each_supported_property_name(info, wrapper, |named_property| {
-            let property_key = PropertyKey::from(named_property.clone());
+            let property_key = NonSymbolPropertyKey::from(named_property.clone());
             match is_named_property_exposed_on_object(vm, info, wrapper, &property_key, NameIsSupported::Yes) {
-                Ok(true) => append_to_keys(Value::from_string(PrimitiveString::create_from_fly_string(
-                    vm,
-                    named_property,
-                ))),
+                Ok(true) => {
+                    if !index_already_appended(&property_key) && named_keys.insert(property_key) {
+                        append_to_keys(Value::from_string(PrimitiveString::create_from_fly_string(
+                            vm,
+                            named_property,
+                        )));
+                    }
+                }
                 Ok(false) => {}
                 Err(throw) => {
                     thrown = Some(throw);
@@ -1380,17 +1392,24 @@ unsafe extern "C" fn legacy_platform_object_own_property_keys(
     //    append P to keys.
     // 5. For each P of O’s own property keys that is a Symbol, in ascending chronological order of property creation,
     //    append P to keys.
-    // NB: OrdinaryOwnPropertyKeys lists every String key before any Symbol key, but puts array indices first, in
-    //     ascending numeric order, rather than in order of creation.
+    // NB: OrdinaryOwnPropertyKeys lists array indices first, then other strings, then symbols.
     let own_keys = match wrapper.ordinary_own_property_keys(vm) {
         Ok(own_keys) => own_keys,
         Err(throw) => return completion_into_abi::<()>(Err(throw)),
     };
     for index in 0..own_keys.len() {
-        append_to_keys(own_keys.get(index).expect("the index is in bounds"));
+        let key = own_keys.get(index).expect("the index is in bounds");
+        if key.is_string() && (index_count != 0 || !named_keys.is_empty()) {
+            let property_key = PropertyKey::from_value(vm, key).must();
+            if index_already_appended(&property_key) || named_keys.contains(&property_key) {
+                continue;
+            }
+        }
+        append_to_keys(key);
     }
 
-    // FIXME: 6. Assert: keys has no duplicate items.
+    // 6. Assert: keys has no duplicate items.
+    // NB: OrdinaryOwnPropertyKeys is already unique, so only overlaps with earlier steps need filtering.
 
     // 7. Return keys.
     completion_into_abi(Ok(()))

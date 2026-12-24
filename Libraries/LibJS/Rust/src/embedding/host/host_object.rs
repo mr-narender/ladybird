@@ -27,7 +27,7 @@ use crate::embedding::hooks::lend_property_key_to_abi;
 use crate::embedding::host::class_table::{
     bool_completion_from_hook, completion_without_result_from_hook, copy_host_class_flags_into_object,
     get_cache_metadata_into_abi, host_class_from_abi, lend_object_to_hook, lookup_phase_into_abi,
-    optional_object_completion_from_hook, set_cache_metadata_into_abi,
+    optional_object_completion_from_hook, set_cache_metadata_into_abi, set_result_completion_from_hook,
 };
 use crate::embedding::host::host_array::{HostArray, as_host_array};
 use crate::embedding::host::host_function::{HostFunction, as_host_function};
@@ -54,7 +54,8 @@ use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error_data::ErrorData;
 use crate::runtime::object::{
     CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, MayInterfereWithIndexedPropertyAccess,
-    ORDINARY_OBJECT_METHODS, Object, ObjectMethods, PropertyLookupPhase, allocate_object_in_allocator_of_subclass,
+    ORDINARY_OBJECT_METHODS, Object, ObjectMethods, PropertyLookupPhase, SetResult,
+    allocate_object_in_allocator_of_subclass,
 };
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::property_key::PropertyKey;
@@ -87,6 +88,19 @@ impl Deref for HostObject {
 fn host_objects_answer_for_names(table: &'static JSHostClass) -> bool {
     let hooks = table.host_object_hooks();
     hooks.get_own_property.is_some() || hooks.get.is_some()
+}
+
+/// Whether the lookups of an array index on the objects of a host class table may find what their indexed storage does
+/// not say: the table has a hook for their own properties, [[HasProperty]], [[Get]], their indexed values or their
+/// prototype. Like the objects of the engine's exotic classes that do, they are created with the flag that tells the
+/// fast paths of indexed property access to use their internal methods.
+fn host_objects_answer_for_indices(table: &'static JSHostClass) -> bool {
+    let hooks = table.host_object_hooks();
+    hooks.get_own_property.is_some()
+        || hooks.has_property.is_some()
+        || hooks.get.is_some()
+        || hooks.get_indexed_value.is_some()
+        || hooks.get_prototype_of.is_some()
 }
 
 /// The internal methods of the objects of a host class table: those of an ordinary object, with each method that the
@@ -393,10 +407,10 @@ fn set_through_hook(
     receiver: Value,
     cacheable_metadata: Option<&mut CacheableSetPropertyMetadata>,
     phase: PropertyLookupPhase,
-) -> ThrowCompletionOr<bool> {
+) -> ThrowCompletionOr<SetResult> {
     let hook = hooks_of(object).set.expect("the class has a [[Set]] hook");
     // SAFETY: As for [[Get]].
-    bool_completion_from_hook(unsafe {
+    set_result_completion_from_hook(unsafe {
         hook(
             lend_object_to_hook(object),
             lend_property_key_to_abi(key),
@@ -614,9 +628,14 @@ impl HostObject {
         //               was asserted once, when the allocator of the table was created (see
         //               runtime_class_and_allocator_of_host_class()), so neither the object nor its allocation walks the
         //               chain of the class's parents again.
+        let may_interfere_with_indexed_property_access = if host_objects_answer_for_indices(table) {
+            MayInterfereWithIndexedPropertyAccess::Yes
+        } else {
+            MayInterfereWithIndexedPropertyAccess::No
+        };
         // SAFETY: The class extends HostObject, which extends Object.
         let base =
-            unsafe { Object::new_with_shape_of_object_class(class, shape, MayInterfereWithIndexedPropertyAccess::No) };
+            unsafe { Object::new_with_shape_of_object_class(class, shape, may_interfere_with_indexed_property_access) };
         copy_host_class_flags_into_object(vm, table, &base);
         let host_object = HostObject {
             base,

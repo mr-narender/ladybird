@@ -40,24 +40,21 @@ static void queue_form_control_paint_facts(HTML::HTMLInputElement const& input)
 
 void push_form_control_paint_facts(HTML::HTMLInputElement& input)
 {
-    using enum HTML::HTMLInputElement::TypeAttributeState;
-    if (input.has_layout_box() && first_is_one_of(input.type_state(), Checkbox, RadioButton))
+    using enum HTML::InputTypeState;
+    if (input.has_layout_box() && first_is_one_of(HTML::input_type_state(input), Checkbox, RadioButton))
         queue_form_control_paint_facts(input);
 }
 
 static void queue_canvas_paint_facts(HTML::HTMLCanvasElement const& canvas)
 {
     // NB: The output bitmap of an ImageBitmapRenderingContext is painted as the image of the canvas.
-    using ContextMode = HTML::HTMLCanvasElement::ContextMode;
-    auto context_mode = canvas.context_mode();
+    using ContextMode = HTML::CanvasContextMode;
+    auto context_mode = HTML::canvas_context_mode(canvas);
     if (context_mode == ContextMode::BitmapRenderer) {
         Layout::RustFFI::FfiReplacedImagePaintFacts image_facts {};
-        image_facts.natural.width = CSSPixels(canvas.width());
-        image_facts.natural.height = CSSPixels(canvas.height());
-        if (auto const* frame = canvas.bitmap_renderer_frame()) {
-            image_facts.content.kind = Layout::RustFFI::FfiImageContentKind::Raster;
-            image_facts.content.frame = frame;
-        }
+        image_facts.natural.width = CSSPixels(DOM::RustFFI::rust_html_canvas_width(&canvas));
+        image_facts.natural.height = CSSPixels(DOM::RustFFI::rust_html_canvas_height(&canvas));
+        image_facts.frame = HTML::canvas_bitmap_renderer_frame(canvas);
         queue_element_paint_facts(canvas, [&](auto* host, u32 element) {
             Layout::RustFFI::render_state_set_element_image_paint_facts(host, element, image_facts);
         });
@@ -66,11 +63,11 @@ static void queue_canvas_paint_facts(HTML::HTMLCanvasElement const& canvas)
 
     Layout::RustFFI::FfiCanvasPaintFacts facts {};
     facts.has_context = context_mode != ContextMode::None && context_mode != ContextMode::Placeholder;
-    if (auto content_size = canvas.canvas_surface_content_size(); content_size.has_value()) {
+    if (auto content_size = HTML::canvas_surface_content_size(canvas); content_size.has_value()) {
         facts.has_content = true;
         facts.content_width = content_size->width();
         facts.content_height = content_size->height();
-        facts.canvas_id = canvas.canvas_id().value().value();
+        facts.canvas_id = HTML::compositor_canvas_id(canvas).value().value();
     }
     // Where the facts changed, the canvas's paint cache goes with them.
     queue_element_paint_facts(canvas, [&](auto* host, u32 element) {
@@ -86,7 +83,7 @@ void push_canvas_paint_facts(HTML::HTMLCanvasElement const& canvas)
 
 static Optional<u64> composited_context_id_for_navigable_container(HTML::NavigableContainer const& navigable_container)
 {
-    auto content_navigable = navigable_container.content_navigable();
+    auto content_navigable = HTML::content_navigable(navigable_container);
     if (!content_navigable || content_navigable->has_been_destroyed())
         return {};
     Optional<Web::CompositorContextId> context_id;
@@ -96,7 +93,7 @@ static Optional<u64> composited_context_id_for_navigable_container(HTML::Navigab
     } else {
         auto const& local_navigable = as<HTML::LocalNavigable>(*content_navigable);
         if (local_navigable.has_compositor_context()) {
-            auto const* hosted_document = navigable_container.content_document_without_origin_check();
+            auto const* hosted_document = HTML::content_document_without_origin_check(navigable_container);
             if (!hosted_document || !hosted_document->is_render_blocked())
                 context_id = local_navigable.compositor_context().id();
         }
@@ -109,7 +106,7 @@ static Optional<u64> composited_context_id_for_navigable_container(HTML::Navigab
 bool reconcile_navigable_container_paint_facts(Layout::BegunRead const& read, DOM::Document const& document)
 {
     bool has_composited_context = false;
-    for (auto navigable_container : HTML::NavigableContainer::all_instances()) {
+    for (auto navigable_container : HTML::all_navigable_containers()) {
         if (&navigable_container->document() != &document)
             continue;
         auto const* layout_node = navigable_container->layout_node(read);
