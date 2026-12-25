@@ -847,7 +847,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     // Test results must not depend on the languages of the machine running the tests.
     auto platform_languages = m_web_content_options.is_test_mode == IsTestMode::Yes ? Vector<String> {} : platform_preferred_languages();
 
-    m_settings = make<Settings>(Settings::create(LexicalPath::join(profile().paths().config, "Settings.json"sv).string(), move(platform_languages)));
+    m_settings = adopt_own(*new Settings(Settings::create(LexicalPath::join(profile().paths().config, "Settings.json"sv).string(), platform_languages)));
     // A browser that crashed left a report that was recovered before the settings were read.
     if (m_settings->crash_report_sending() == CrashReportSending::NeverSend)
         CrashReportOutbox::the().discard_all();
@@ -1810,12 +1810,7 @@ void Application::send_content_blockers(WebContentClient& client)
 
 HashTable<String> Application::sites_without_content_blocking() const
 {
-    HashTable<String> sites;
-    for (auto const& site : m_settings->content_blocker_disabled_sites()) {
-        if (auto host = Web::canonical_content_blocking_host(site); host.has_value())
-            sites.set(host.release_value());
-    }
-    return sites;
+    return m_settings->content_blocker_disabled_sites();
 }
 
 void Application::start_content_blocker_list_update(ContentBlockerListUpdateTrigger trigger, Optional<StringView> requested_identifier)
@@ -1992,7 +1987,7 @@ ErrorOr<void> Application::import_local_content_blocker_list(String name, String
     if (contents.bytes().size() > maximum_content_blocker_list_size)
         return Error::from_string_literal("Content blocker list exceeds 64 MiB");
 
-    auto identifier = m_settings->add_content_blocker_list(move(name));
+    auto identifier = m_settings->add_local_content_blocker_list(name);
     auto result = save_content_blocker_list(content_blocker_list_path(identifier), contents.bytes());
     if (result.is_error()) {
         m_settings->remove_content_blocker_list(identifier);
@@ -2953,6 +2948,8 @@ static void notify_devtools_of_storage_change(StorageJar& jar, StorageChange con
     });
 }
 
+static constexpr auto video_decoder_capabilities_startup_delay = AK::Duration::from_seconds(1);
+
 ErrorOr<void> Application::launch_services()
 {
     m_default_session = BrowsingSession::create(IsPrivate::No);
@@ -3167,6 +3164,15 @@ ErrorOr<void> Application::launch_services()
         });
     }
 
+    // The first page to play media should not have to wait for this, and the first frames, which are painted once the GPU
+    // is known, should not have to compete with it.
+    m_video_decoder_capabilities_startup_timer = Core::Timer::create_single_shot(video_decoder_capabilities_startup_delay, [this] {
+        update_video_decoder_capabilities();
+    });
+    when_compositor_gpu_device_is_known([this](auto const&) {
+        m_video_decoder_capabilities_startup_timer->start();
+    });
+
     if (m_browser_options.devtools_port.has_value()) {
         // Defer launching devtools until the entire application is initialized.
         Core::deferred_invoke([this]() {
@@ -3305,6 +3311,11 @@ void Application::reevaluate_platform_features()
 {
     m_platform_feature_decisions = PlatformFeatureDecisions::evaluate(m_system_facts, m_feature_overrides, m_feature_runtime_failures);
     SupportUI::platform_features_changed();
+
+    // The features decide which decoders a VideoDecoderServer hosts. They change when the facts arrive after the startup
+    // deadline, by when others have been used, and when a feature fails at runtime.
+    if (m_video_decoder_capabilities.has_value())
+        update_video_decoder_capabilities();
 }
 
 JsonArray Application::platform_features_json(Optional<FeatureProcess> process) const
@@ -3449,6 +3460,9 @@ void Application::compositor_reported_gpu_device(CompositorGpuDevice device)
     auto callbacks = move(m_callbacks_awaiting_compositor_gpu_device);
     for (auto& callback : callbacks)
         callback(device);
+
+    if (m_video_decoder_capabilities.has_value())
+        update_video_decoder_capabilities();
 }
 
 void Application::when_compositor_gpu_device_is_known(CompositorGpuDeviceCallback callback)
@@ -3458,6 +3472,86 @@ void Application::when_compositor_gpu_device_is_known(CompositorGpuDeviceCallbac
         return;
     }
     m_callbacks_awaiting_compositor_gpu_device.append(move(callback));
+}
+
+Optional<ByteBuffer> Application::video_decoder_capabilities() const
+{
+    return m_video_decoder_capabilities.map([](auto const& known) { return known.capabilities; });
+}
+
+Application::VideoDecoderEnvironment Application::video_decoder_environment() const
+{
+    return { *m_compositor_gpu_device, platform_features_for(FeatureProcess::VideoDecoderServer).to_byte_string() };
+}
+
+void Application::request_video_decoder_capabilities(IPC::Reply<Optional<ByteBuffer>> reply)
+{
+    m_video_decoder_capabilities_requests.append(move(reply));
+    update_video_decoder_capabilities();
+}
+
+void Application::update_video_decoder_capabilities()
+{
+    when_compositor_gpu_device_is_known([this](auto const&) {
+        when_platform_features_are_current([this] {
+            if (Core::EventLoop::current().was_exit_requested())
+                return;
+
+            auto environment = video_decoder_environment();
+            if (m_video_decoder_capabilities.has_value()) {
+                if (m_video_decoder_capabilities->environment == environment) {
+                    answer_video_decoder_capabilities_requests();
+                    return;
+                }
+                // What a server could decode on another GPU or with other features is not known to hold for these, so
+                // the MediaServers forget it at once, and their questions wait for the new answer.
+                set_video_decoder_capabilities({});
+            }
+
+            if (exchange(m_is_querying_video_decoder_capabilities, true))
+                return;
+            auto result = query_video_decoder_capabilities(environment.gpu_device.identity, environment.gpu_device.render_node, [this, environment](IPC::ReplyOr<ByteBuffer> reply) {
+                m_is_querying_video_decoder_capabilities = false;
+                // The GPU or the features may have changed in the meantime. An answer for the old ones is not kept, and
+                // the requests wait for a server that answers for the current ones.
+                if (environment != video_decoder_environment()) {
+                    update_video_decoder_capabilities();
+                    return;
+                }
+                // A server that was lost is replaced only for a request that waits, for as long as new ones are launched.
+                auto server_was_lost = reply.is_error() && reply.error() == IPC::ReplyError::PeerDisconnected;
+                if (server_was_lost && !m_video_decoder_capabilities_requests.is_empty()) {
+                    update_video_decoder_capabilities();
+                    return;
+                }
+                if (!reply.is_error())
+                    set_video_decoder_capabilities(VideoDecoderCapabilities { environment, reply.release_value() });
+                answer_video_decoder_capabilities_requests();
+            });
+            if (result.is_error()) {
+                warnln("Unable to ask a VideoDecoderServer what it can decode: {}", result.error());
+                m_is_querying_video_decoder_capabilities = false;
+                answer_video_decoder_capabilities_requests();
+            }
+        });
+    });
+}
+
+void Application::set_video_decoder_capabilities(Optional<VideoDecoderCapabilities> capabilities)
+{
+    m_video_decoder_capabilities = move(capabilities);
+    m_process_manager->for_each_process([&](Process& process) {
+        if (process.type() != ProcessType::MediaServer)
+            return;
+        if (auto media_server = process.client<MediaClient::MediaServerControllerClient>())
+            media_server->async_set_video_decoder_capabilities(video_decoder_capabilities());
+    });
+}
+
+void Application::answer_video_decoder_capabilities_requests()
+{
+    for (auto const& reply : exchange(m_video_decoder_capabilities_requests, {}))
+        reply(video_decoder_capabilities());
 }
 
 void Application::platform_scrollbar_track_press_behavior_changed()
@@ -3669,7 +3763,7 @@ ErrorOr<void> Application::launch_request_server()
     ReportSubmission::set_post_function(post_report_through_request_server);
 
     if (m_browser_options.dns_settings.has_value())
-        m_settings->set_dns_settings(m_browser_options.dns_settings.value(), true);
+        m_settings->set_dns_settings_of_command_line(m_browser_options.dns_settings.value());
 
     return {};
 }
@@ -4126,44 +4220,10 @@ void Application::process_did_exit(Process&& process, Optional<int> exit_status)
     CrashReportOutbox::the().reports_changed();
 }
 
-static bool download_path_is_available(LexicalPath const& path)
-{
-    if (FileSystem::exists(path.string()))
-        return false;
-
-    for (auto const& download : Application::the().file_downloader().downloads()) {
-        if (FileDownloader::status_is_active(download.status) && download.destination.string() == path.string())
-            return false;
-    }
-
-    return true;
-}
-
-static LexicalPath unique_download_path(ByteString const& downloads_directory, String const& file)
-{
-    auto destination = LexicalPath::join(downloads_directory, file);
-    if (download_path_is_available(destination))
-        return destination;
-
-    auto file_bytes = file.to_byte_string();
-    for (u64 index = 1;; ++index) {
-        auto candidate_filename = Web::numbered_download_filename(file_bytes, index);
-        auto candidate = LexicalPath::join(downloads_directory, candidate_filename.view());
-        if (download_path_is_available(candidate))
-            return candidate;
-    }
-}
-
 ErrorOr<LexicalPath> Application::default_path_for_downloaded_file(ByteString const& file) const
 {
-    auto downloads_directory = Core::StandardPaths::downloads_directory();
-
-    if (!FileSystem::is_directory(downloads_directory)) {
-        dbgln("Unable to find download folder, please ensure {} is a directory or use the XDG_DOWNLOAD_DIR environment variable to set a new download directory", downloads_directory);
-        return Error::from_errno(ENOENT);
-    }
-
-    return unique_download_path(downloads_directory, Web::sanitize_suggested_download_filename(file));
+    auto downloads_directory = TRY(ensure_downloads_directory());
+    return m_file_downloader.free_destination(downloads_directory, Web::sanitize_suggested_download_filename(file));
 }
 
 NonnullRefPtr<Core::Promise<LexicalPath>> Application::path_for_downloaded_file(ByteString const& file) const
@@ -4176,12 +4236,12 @@ NonnullRefPtr<Core::Promise<LexicalPath>> Application::path_for_downloaded_file(
     }
 
     // NB: Suggest an absolute path whose name is free in the downloads directory, so that accepting the suggestion does
-    //     not replace an existing file, and so that the dialog opens in the directory that was checked.
-    auto suggested_file = Web::sanitize_suggested_download_filename(file).to_byte_string();
-    if (auto download_path = default_path_for_downloaded_file(file); !download_path.is_error()) {
-        if (auto absolute_path = FileSystem::absolute_path(download_path.value().string()); !absolute_path.is_error())
-            suggested_file = absolute_path.release_value();
-    }
+    //     not replace an existing file, and so that the dialog opens in the directory that was checked. A missing
+    //     directory is not created for a suggestion, as the user may cancel or choose another one.
+    auto suggested_filename = Web::sanitize_suggested_download_filename(file);
+    auto suggested_file = suggested_filename.to_byte_string();
+    if (auto downloads_directory = existing_downloads_directory(); !downloads_directory.is_error())
+        suggested_file = m_file_downloader.free_destination(downloads_directory.value(), suggested_filename).string();
 
     return ask_user_for_download_path(suggested_file)->map<LexicalPath>([](auto& download_path) {
         return LexicalPath { download_path };

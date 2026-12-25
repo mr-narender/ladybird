@@ -975,7 +975,12 @@ Optional<u64> window_id_of(ViewImplementation const& view)
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/onCreated
 void view_did_open(ViewImplementation& view)
 {
-    // NB: The view is not done being made yet, so it tells whether it is a tab once the event loop runs.
+    // NB: The UI can report the tab, and send clicks for it, before the event loop gets to a deferred call.
+    if (has_ui()) {
+        place_opened_tab(view.make_weak_ptr());
+        return;
+    }
+    // NB: Without a UI, the tab gets its place at once, and extensions hear of it, so whatever opens it finishes first.
     Core::deferred_invoke([weak_view = view.make_weak_ptr()] {
         if (!weak_view)
             return;
@@ -1740,16 +1745,12 @@ static void handle_request(WebContentPage& page, Extension const& extension, Can
         auto const& settings = Application::settings();
         auto default_engine = settings.search_engine_settings().engine;
         JsonArray engines;
-        auto append = [&](SearchEngine const& engine) {
+        for (auto const& engine : settings.search_engines()) {
             JsonObject object;
             object.set("name"sv, engine.name);
             object.set("isDefault"sv, default_engine.has_value() && default_engine->name == engine.name);
             engines.must_append(move(object));
-        };
-        for (auto const& engine : builtin_search_engines())
-            append(engine);
-        for (auto const& engine : settings.custom_search_engines())
-            append(engine);
+        }
         resolve(engines.serialized());
         return;
     }

@@ -6,9 +6,12 @@
 
 //! Context lifecycle, frame scheduling, and input routing for the compositor.
 
+pub mod animated_image;
+mod animated_images;
 mod canvas_captures;
 mod canvas_stillness;
 mod drag_images;
+pub mod image_decoders;
 mod input;
 pub mod messages;
 mod placeholder_canvases;
@@ -53,6 +56,8 @@ pub struct CompositorCore {
     raster: RasterHost,
     video_sinks: Rc<VideoSinks>,
     still_images: still_images::StillImages,
+    animated_images: animated_images::AnimatedImages,
+    image_decoders: image_decoders::ImageDecoders,
     has_gpu: bool,
     contexts: HashMap<CompositorContextId, RefCell<ContextState>>,
     presenting: HashMap<CompositorContextId, RefCell<ContextPresenting>>,
@@ -193,6 +198,8 @@ impl CompositorCore {
             raster,
             video_sinks,
             still_images: still_images::StillImages::default(),
+            animated_images: animated_images::AnimatedImages::default(),
+            image_decoders: image_decoders::ImageDecoders::default(),
             has_gpu,
             contexts: HashMap::new(),
             presenting: HashMap::new(),
@@ -291,6 +298,7 @@ impl CompositorCore {
         if let Some(client) = client {
             self.context_no_longer_draws_still_images(client, context_id);
         }
+        self.forget_animated_images_in_view_of(context_id);
         self.remote_layers.borrow_mut().context_destroyed(context_id);
         self.forget_hidden_root_context(context_id);
         self.host
@@ -328,12 +336,6 @@ impl CompositorCore {
 
         let context = self.context_if_present(context_id).expect("context exists");
         !context.borrow().presents_to_client() && parent_context_id != context_id
-    }
-
-    pub fn context_is_effectively_visible(&self, context_id: CompositorContextId) -> bool {
-        let _entered = self.enter();
-
-        self.context_if_present(context_id).is_some() && self.context_is_effectively_visible_inner(context_id)
     }
 
     pub fn parent_context(&self, context_id: CompositorContextId) -> Option<CompositorContextId> {
@@ -703,14 +705,6 @@ impl CompositorCore {
         self.finish_entry(now);
     }
 
-    // A video sink or an image frame that the context draws has new pixels.
-    pub fn context_content_changed(&self, context_id: CompositorContextId, now: MonotonicTime) {
-        let _entered = self.enter();
-
-        self.present_changed_live_content(context_id, now);
-        self.finish_entry(now);
-    }
-
     pub fn paint_screenshot(
         &self,
         context_id: CompositorContextId,
@@ -765,6 +759,7 @@ impl CompositorCore {
 
     fn keep_only_drawn_resources_inner(&self, context_id: CompositorContextId, keep_described_fonts: bool) {
         self.update_still_images_drawn_by(context_id);
+        self.update_animated_images_in_view_of(context_id);
         let Some(context) = self.context_if_present(context_id) else {
             return;
         };
@@ -823,16 +818,11 @@ impl CompositorCore {
 
     // Ends the fling of a context that is hidden, whether or not it was visible. Answers whether the context became
     // visible.
-    pub fn set_visibility(
-        &self,
-        context_id: CompositorContextId,
-        visibility: ContextVisibility,
-        now: MonotonicTime,
-    ) -> bool {
+    pub fn set_visibility(&self, context_id: CompositorContextId, visibility: ContextVisibility, now: MonotonicTime) {
         let _entered = self.enter();
 
         let Some(context) = self.context_if_present(context_id) else {
-            return false;
+            return;
         };
         if visibility == ContextVisibility::Hidden {
             let event = context.borrow_mut().end_scroll_fling();
@@ -848,9 +838,9 @@ impl CompositorCore {
         }
         if became_visible {
             self.resume_presentation_after_becoming_visible(context_id, now);
+            self.update_animated_images_later();
         }
         self.finish_entry(now);
-        became_visible
     }
 
     pub fn timer_fired(&self, number: u64, now: MonotonicTime) {
@@ -867,6 +857,7 @@ impl CompositorCore {
             Some(Timer::CanvasFrameIsDueForCapture) => self.capture_due_canvas_frames(now),
             Some(Timer::UnpaintedVideoSinksAreDueForUpdate) => self.unpainted_video_sinks_are_due_for_update(now),
             Some(Timer::StillImagesAreDue) => self.still_images_are_due(),
+            Some(Timer::AnimatedImagesAreDue) => self.update_animated_images(now),
             None => {}
         }
         self.finish_entry(now);

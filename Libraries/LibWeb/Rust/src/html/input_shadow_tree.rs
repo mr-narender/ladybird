@@ -12,6 +12,7 @@
 //! The element keeps the parts of the tree of a text input in its payload, see html/html_input_element.rs, and the other
 //! parts of these trees in its InputExtras.
 
+use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::dom::shadow_root::create_user_agent_shadow_root;
 use crate::dom::shadow_root::remove_shadow_root;
 use libgc_api::Trace;
@@ -375,7 +376,7 @@ pub(crate) fn show_value_set_by_script(main_thread: &mut MainThread<'_>, input: 
         return;
     }
     // AD-HOC: Changing the value may change which validity pseudo-classes match.
-    hooks::invalidate_style_after_validity_change(main_thread, input);
+    invalidate_after_validity_change(main_thread, input);
 
     let value = text_control_core(&input).value();
     set_value_text(main_thread, input, &value);
@@ -642,7 +643,8 @@ fn create_text_input_shadow_tree(main_thread: &mut MainThread<'_>, input: NodeRe
     let element = styled_div(
         main_thread,
         input,
-        "display: flex; height: 100%; align-items: center; white-space: pre; border: none; flex: 1; min-width: 0;",
+        "display: flex; height: 100%; align-items: center; white-space: pre; border: none; flex: 1; \
+         min-inline-size: 0;",
     );
     append(main_thread, shadow_root, element);
 
@@ -651,7 +653,7 @@ fn create_text_input_shadow_tree(main_thread: &mut MainThread<'_>, input: NodeRe
         text_container = styled_div(
             main_thread,
             input,
-            "display: flex; align-items: center; flex: 1; min-width: 0;",
+            "display: flex; align-items: center; flex: 1; min-inline-size: 0;",
         );
         append(main_thread, element, text_container);
     }
@@ -681,7 +683,7 @@ fn create_text_input_shadow_tree(main_thread: &mut MainThread<'_>, input: NodeRe
         let inner_text = styled_div(
             main_thread,
             input,
-            "width: 100%; min-height: 1lh; overflow: auto; scrollbar-width: none; text-overflow: clip; \
+            "inline-size: 100%; min-height: 1lh; overflow: auto; scrollbar-width: none; text-overflow: clip; \
                  white-space: pre;",
         );
         set_part(&parts.inner_text_element, Some(inner_text));

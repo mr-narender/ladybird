@@ -50,7 +50,7 @@
 #include <LibWeb/MediaClient/Client.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
-#include <LibWeb/Platform/RemoteImageCodecPlugin.h>
+#include <LibWeb/Platform/ImageDecoder.h>
 #include <LibWeb/WebAudio/AudioServerConnection.h>
 #include <LibWeb/WebRTC/HelperConnection.h>
 #include <LibWebCommon/WebView/Utilities.h>
@@ -310,7 +310,7 @@ NEVER_INLINE NO_STACK_PROTECTOR static ErrorOr<ProcessState> initialize_process(
 
     Web::HTML::Window::set_enable_test_mode(enable_test_mode);
     Web::HTML::Window::set_internals_object_exposed(expose_internals_object);
-    Web::HTML::WindowOrWorkerGlobalScopeMixin::set_experimental_interfaces_exposed(expose_experimental_interfaces);
+    Web::HTML::set_experimental_interfaces_exposed(expose_experimental_interfaces);
 
     Web::Bindings::set_collect_garbage_on_every_allocation_in_new_agents(collect_garbage_on_every_allocation);
     Web::Bindings::initialize_agent(Web::HTML::AgentType::SimilarOriginWindow);
@@ -364,16 +364,15 @@ NEVER_INLINE NO_STACK_PROTECTOR static ErrorOr<ProcessState> initialize_process(
         if (auto result = connect_to_resource_loader(heap, end, client_id, top_level_site); result.is_error())
             dbgln("Failed to connect to resource loader: {}", result.error());
     };
-    // Many processes never decode an image, so the Browser connects this one to a decoder when it first has one to decode.
-    Web::Platform::ImageCodecPlugin::install(*new Web::Platform::RemoteImageCodecPlugin(
-        [webcontent_client] { return webcontent_client->connect_to_image_decoder(); },
-        [webcontent_client] { webcontent_client->async_did_release_image_decoder(); },
-        [webcontent_client](auto on_answer) {
+    Web::Platform::set_image_decoder_host({
+        .connect = [webcontent_client](auto end) { webcontent_client->async_request_image_decoder_connection(end); },
+        .release = [webcontent_client] { webcontent_client->async_did_release_image_decoder(); },
+        .ask_whether_frame_client_is_in_use = [webcontent_client](auto on_answer) {
             if (auto* compositor = webcontent_client->compositor_process_connection())
                 compositor->ask_whether_image_decoder_is_in_use(move(on_answer));
             else
-                on_answer(false);
-        }));
+                on_answer(false); },
+    });
 
     MediaClient::Client::set_server_connector([webcontent_client](auto client) {
         webcontent_client->async_request_media_server_connection(client);

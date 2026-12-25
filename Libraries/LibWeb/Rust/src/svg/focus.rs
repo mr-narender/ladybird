@@ -7,26 +7,26 @@
 use super::box_kinds::is_in_never_rendered_subtree;
 use crate::dom::cssom_view::document_element;
 use crate::dom::element::as_element;
-use crate::dom::entry_node::EntryNode;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::html::focus::{is_focusable_by_tabindex, meets_focusable_area_rendering_requirements};
 use crate::html::hyperlink::xlink_href_value;
-use crate::html::presentational_hints::attribute;
+use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::stage::MainThread;
 
 fn forms_link(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
     let class_id = element.class_id();
     let element = as_element(main_thread, element);
     if class_id == NodeClassId::SVGAElement {
-        return attribute(element, ak::fly_string_raw!("href")).is_some() || xlink_href_value(element).is_some();
+        return attribute_in_no_namespace(element, ak::fly_string_raw!("href")).is_some()
+            || xlink_href_value(element).is_some();
     }
     (class_id == NodeClassId::HTMLAnchorElement || class_id == NodeClassId::HTMLAreaElement)
-        && attribute(element, ak::fly_string_raw!("href")).is_some()
+        && attribute_in_no_namespace(element, ak::fly_string_raw!("href")).is_some()
 }
 
 /// https://svgwg.org/svg2-draft/interact.html#Focus
-fn is_focusable(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+pub(crate) fn is_focusable(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
     // The following SVG elements are focusable in an interactive document. [...] For the purpose of the HTML focus
     // model, interactive user agents must treat them as focusable areas whose tabindex focus flag should be set:
     // - the document root element
@@ -56,11 +56,4 @@ fn is_focusable(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
             .take_while(|ancestor| ancestor.is_element())
             .any(|ancestor| forms_link(main_thread, ancestor));
     is_valid_link && meets_focusable_area_rendering_requirements(main_thread, element)
-}
-
-/// Whether `element`, an SVG element, is focusable.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_svg_is_focusable(element: EntryNode<'_>) -> bool {
-    let (mut main_thread, element) = element.enter();
-    is_focusable(&mut main_thread, element)
 }

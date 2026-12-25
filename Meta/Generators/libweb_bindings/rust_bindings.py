@@ -113,8 +113,6 @@ from Generators.libweb_bindings.security_checks import cross_origin_functions
 from Generators.libweb_bindings.security_checks import window_member_is_cross_origin_accessible
 from Generators.libweb_bindings.wrappers import has_unforgeable_members
 from Generators.libweb_bindings.wrappers import interface_and_inherited_interfaces
-from Generators.libweb_bindings.wrappers import wrapper_host_class_flags
-from Generators.libweb_bindings.wrappers import wrapper_host_class_hooks
 from Generators.libweb_bindings.wrappers import wrapper_name
 from Utils.utils import title_case_to_snake_case
 from Utils.webidl_parser import Attribute
@@ -269,13 +267,8 @@ def direct_getter_fields(
     """The implementation describes the field. The interface determines how to check and unwrap the receiver."""
     value = checked_direct_getter_field(interface, member, context)
     if is_implemented_in_rust(interface):
-        inheriting = inheriting_interfaces(interface, context)
-        subclasses = " && ".join(
-            f"<{rust_interface_path(other)} as "
-            f"Inherits<{rust_interface_path(context.interfaces[other.parent_name])}>>::PARENT_IS_AT_START"
-            for other in inheriting
-        )
-        descriptor = f"rust_direct_getter::<Implementation>({value}, {subclasses or 'false'})"
+        subclasses = "true" if inheriting_interfaces(interface, context) else "false"
+        descriptor = f"rust_direct_getter::<Implementation>({value}, {subclasses})"
     else:
         node_class = node_class_name(interface, context)
         if node_class is not None:
@@ -496,17 +489,7 @@ def write_rust_wrapper_host_class(out: TextIO, context: GenerationContext, inter
         )
         hooks = f"(&raw const {hooks_name}).cast()"
         flags = "PLATFORM_OBJECT_HOST_CLASS_FLAGS | JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE"
-        if interface.name == "HTMLAllCollection":
-            flags += " | JS_HOST_CLASS_IS_HTMLDDA"
-    elif interface.name == "Location":
-        documentation = """/// The wrappers are exotic objects with the internal methods of Location, which hold the Location in their host data.
-"""
-        hooks = f"(&raw const {wrapper_host_class_hooks(context, interface)}).cast()"
-        flags = " | ".join(rust_host_class_flag(flag) for flag in wrapper_host_class_flags(context, interface))
     elif not supports_indexed_properties:
-        documentation = """/// The wrappers are platform objects with ordinary internal methods, whose implementation is a cell in their host data.
-/// The hooks preserve the wrappers outside the main world, which their implementation does not keep alive.
-"""
         # https://webidl.spec.whatwg.org/#js-DOMException-specialness
         if any(ancestor.name == "DOMException" for ancestor in context.inheritance_stack(interface)):
             hooks = "(&raw const web_bindings_dom_exception_wrapper_hooks).cast()"
@@ -536,9 +519,7 @@ def write_rust_wrapper_host_class(out: TextIO, context: GenerationContext, inter
         hooks = "(&raw const web_bindings_indexed_legacy_platform_object_hooks).cast()"
         flags = "PLATFORM_OBJECT_HOST_CLASS_FLAGS | JS_HOST_CLASS_NOT_CACHEABLE_FOR_INDEXED_PROPERTY_ABSENCE"
 
-    write_rust_host_class(
-        out, wrapper_class, interface.name, parent_host_class, hooks, info_fields, flags, documentation
-    )
+    write_rust_host_class(out, wrapper_class, interface, parent_host_class, hooks, info_fields, flags, documentation)
     if rust_members(interface).pair_iterator is not None:
         out.write(
             f"""/// The class of the default iterator objects of {interface.name}, whose cells the Rust bindings create.
@@ -560,7 +541,7 @@ pub(crate) static {async_iterator_class}: JSHostClass =
 def write_rust_host_class(
     out: TextIO,
     name: str,
-    class_name: str,
+    interface: Interface,
     parent: Optional[str],
     hooks: str,
     info_fields: Optional[List[Tuple[str, str]]],
@@ -569,10 +550,13 @@ def write_rust_host_class(
 ) -> None:
     """A static host class of kind JS_HOST_CLASS_OBJECT, whose user data is its LegacyPlatformObjectInfo if it has one."""
     parent = f"Some({parent})" if parent is not None else "None"
+    host_class = f'JSHostClass::new(JS_HOST_CLASS_OBJECT, "{interface.name}", {parent}, {hooks}, {flags})'
+    if is_implemented_in_rust(interface):
+        host_class = f"wrapper_host_class::<{rust_interface_path(interface)}>({host_class})"
     if info_fields is None:
         out.write(
             f"""{documentation}pub(crate) static {name}: JSHostClass =
-    JSHostClass::new(JS_HOST_CLASS_OBJECT, "{class_name}", {parent}, {hooks}, {flags});
+    {host_class};
 
 """
         )
@@ -586,7 +570,7 @@ def write_rust_host_class(
 
 {documentation}pub(crate) static {name}: JSHostClass = JSHostClass {{
     user_data: (&raw const {info}).cast(),
-    ..JSHostClass::new(JS_HOST_CLASS_OBJECT, "{class_name}", {parent}, {hooks}, {flags})
+    ..{host_class}
 }};
 
 """
@@ -1309,7 +1293,7 @@ RUST_BINDINGS_IMPORTS = """    #![allow(unused_imports)]
         window_proxy_cell, window_proxy_from_object, window_proxy_to_js,
     };
     use crate::bindings::interface::{
-        Inherits, Interface, Ref, Wrapped, cell_class, construct_arguments, construct_cpp_wrapper, construct_wrapper, create_dictionary_object,
+        Inherits, Interface, Receiver, Ref, Wrapped, cell_class, construct_arguments, construct_cpp_wrapper, construct_wrapper, create_dictionary_object,
         define_attribute, define_cached_attribute, define_constants, define_direct_getter_attribute,
         rust_direct_getter,
         define_indexed_properties_iterator, define_unforgeable_operation,
@@ -1318,7 +1302,7 @@ RUST_BINDINGS_IMPORTS = """    #![allow(unused_imports)]
         navigator_compatibility_mode_is, NavigatorCompatibilityMode, SecurityCheckType, prototype_from_new_target, realm_exposes_experimental_member, realm_is_secure_context,
         realm_is_window, set_dictionary_member, set_interface_prototype_object_prototype, this_cpp_object, this_object,
         this_object_of_host_class,
-        to_interface, wrapper_entry_point_arguments,
+        to_interface,
     };
     use crate::bindings::async_iterable::{
         AsyncIterable, AsyncIterationKind, DefaultAsyncIterator, DefaultAsyncIteratorClasses, async_iterator_next,
@@ -1497,11 +1481,8 @@ def write_host_entry(
     function: str,
     steps: str,
 ) -> None:
-    """The row of host_member!() that defines the entry of a member, its record and its native function, see
-    bindings/host_member.rs. The native function checks the this value as the record says (see node_adapter() and
-    host_class_adapter()) and calls the entry. The entry finds what the member runs on in the wrapper and runs `steps`,
-    all that the native function of the member would run after the check of the this value, with the exceptions of the
-    implementation and the check of the completion in the realm of the native function."""
+    """Define the member's entry, record and native function. The native function checks the receiver before
+    calling the entry. The entry runs `steps` and checks the completion in the realm of the native function."""
     receiver = host_receiver(interface, context)
     assert receiver is not None
     entry = f"{function.removesuffix('_function')}_entry"
@@ -1672,8 +1653,22 @@ def write_rust_interface(
 
 """
     )
+    if parent is not None and is_implemented_in_rust(parent):
+        out.write(
+            f"""    const _: () = {{
+        fn require_inline_parent<T: crate::bindings::interface::InlineParent<{rust_interface_path(parent)}>>() {{}}
+        let _ = require_inline_parent::<Implementation>;
+    }};
+"""
+        )
     if is_event_interface(interface, context):
-        write_event_interface(out, context, interface)
+        out.write(
+            """    const _: () = {
+        fn require_event<T: crate::dom::event::EventInterface>() {}
+        let _ = require_event::<Implementation>;
+    };
+"""
+        )
     write_this_implementation(out, context, interface)
 
     defined_property_names: List[str] = []
@@ -2223,6 +2218,12 @@ def delete_value_entry_point(interface: Interface) -> str:
     return rust_entry_point_name(interface, "delete_value")
 
 
+def legacy_property_receiver(interface: Interface, context: GenerationContext) -> str:
+    if inheriting_interfaces(interface, context):
+        return "Receiver::<Implementation>::of_wrapper(wrapper)"
+    return "implementation_of::<Implementation>(wrapper)"
+
+
 def write_rust_item_value(
     out: TextIO, context: GenerationContext, interface: Interface, indexed_property_getter: RustIndexedPropertyGetter
 ) -> None:
@@ -2231,9 +2232,6 @@ def write_rust_item_value(
     https://webidl.spec.whatwg.org/#legacy-platform-object-getownproperty"""
     getter = indexed_property_getter.operation
     return_type = getter.operation.return_type
-    implementation = "implementation_of::<Implementation>(wrapper)"
-    if inheriting_interfaces(interface, context):
-        implementation = "receiver_of(wrapper)"
     what = f"the indexed property getter of {interface.name}"
     conversion = rust_to_js_value(return_type.without_nullable(), "value", "&cx", context, what)
     if return_type.nullable:
@@ -2253,15 +2251,9 @@ def write_rust_item_value(
         }};"""
     out.write(
         f"""
-    /// The value of the indexed property of the wrapper, if the index is a supported property index.
-    ///
-    /// # Safety
-    ///
-    /// The wrapper must be a live wrapper of the interface in the given VM.
-    pub(crate) unsafe fn {item_value_entry_point(interface)}(vm: &Vm, wrapper: Gc<Object>, index: u32) -> Option<Value> {{
-        let realm = wrapper.shape().realm();
-        let implementation = {implementation};
-        let cx = CallContext::new(vm, realm);
+    pub(crate) fn {item_value_entry_point(interface)}(vm: &Vm, wrapper: Gc<Object>, index: u32) -> Option<Value> {{
+        let implementation = {legacy_property_receiver(interface, context)};
+        let cx = CallContext::new(vm, wrapper.shape().realm());
         {value_steps}
         Some({conversion}.expect("converting an object to a JS value does not throw"))
     }}
@@ -2300,29 +2292,18 @@ def write_rust_indexed_property_setter(
         calls = [with_ce_reactions(call) for call in calls]
     out.writelines(
         f"""
-    /// The steps of the indexed property setter, which the internal methods of the wrapper run.
-    ///
-    /// # Safety
-    ///
-    /// The wrapper must be a live wrapper of the interface.
-    pub(crate) unsafe extern "C" fn {entry_point}(
-        wrapper: *mut c_void,
+    pub(crate) fn {entry_point}(
+        vm: &Vm,
+        wrapper: Gc<Object>,
         index: u32,
-        value: u64,
-    ) -> RawNativeFunctionResult {{
-        // SAFETY: The caller passes a live wrapper.
-        let (vm, realm, wrapper) = unsafe {{ wrapper_entry_point_arguments(wrapper) }};
-        // SAFETY: The caller passes the raw bits of a value.
-        let value = unsafe {{ Value::from_raw(value) }};
-        let steps = || -> ThrowCompletionOr<Value> {{
-            let implementation = implementation_of::<Implementation>(wrapper);
-            let cx = CallContext::new(vm, realm);
-            let value = {conversion}?;
-            {call}
-                .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
-            Ok(Value::UNDEFINED)
-        }};
-        RawNativeFunctionResult::from_completion(steps())
+        value: Value,
+    ) -> ThrowCompletionOr<()> {{
+        let implementation = {legacy_property_receiver(interface, context)};
+        let cx = CallContext::new(vm, wrapper.shape().realm());
+        let value = {conversion}?;
+        {call}
+            .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
+        Ok(())
     }}
 """
         for call, entry_point in zip(calls, indexed_property_setter_entry_points(interface))
@@ -2344,71 +2325,43 @@ def write_rust_named_properties(
         return_type = return_type.without_nullable()
         getter_result = "Ok(Some(value))"
     conversion = rust_to_js_value(return_type, "value", "&cx", context, what)
-    implementation = "implementation_of::<Implementation>(wrapper)"
-    if inheriting_interfaces(interface, context):
-        implementation = "receiver_of(wrapper)"
     out.write(
         f"""
-    /// The value of the named property of the wrapper, if the name is a supported property name.
-    ///
-    /// # Safety
-    ///
-    /// The wrapper must be a live wrapper of the interface, and the name a live AK::Utf16FlyString.
-    pub(crate) unsafe extern "C" fn {named_item_value_entry_point(interface)}(
-        wrapper: *mut c_void,
-        name: usize,
-        out_value: &mut u64,
-    ) -> bool {{
-        // SAFETY: The caller passes a live wrapper.
-        let (vm, realm, wrapper) = unsafe {{ wrapper_entry_point_arguments(wrapper) }};
-        // SAFETY: The caller passes a live fly string.
-        let name = Utf16String::from(unsafe {{ Utf16FlyString::from_raw_borrowed(name) }});
-        let implementation = {implementation};
-        let cx = CallContext::new(vm, realm);
+    pub(crate) fn {named_item_value_entry_point(interface)}(
+        vm: &Vm,
+        wrapper: Gc<Object>,
+        name: &Utf16FlyString,
+    ) -> Option<Value> {{
+        let name = Utf16String::from(name);
+        let implementation = {legacy_property_receiver(interface, context)};
+        let cx = CallContext::new(vm, wrapper.shape().realm());
         let {getter_result} = cx.with_brand(|cx| Implementation::{getter.method}(&implementation, cx, name)) else {{
-            return false;
+            return None;
         }};
         let value = {conversion}.expect("converting a named property value to a JS value does not throw");
-        *out_value = value.to_raw();
-        true
+        Some(value)
     }}
 
-    /// Calls `append` with each of the supported property names of the wrapper, an AK::Utf16FlyString whose reference
-    /// it transfers.
-    ///
-    /// # Safety
-    ///
-    /// The wrapper must be a live wrapper of the interface, and `append` must accept `names`.
-    pub(crate) unsafe extern "C" fn {supported_property_names_entry_point(interface)}(
-        wrapper: *mut c_void,
-        names: *mut c_void,
-        append: unsafe extern "C" fn(*mut c_void, usize),
+    pub(crate) fn {supported_property_names_entry_point(interface)}(
+        vm: &Vm,
+        wrapper: Gc<Object>,
+        names: &mut Vec<Utf16FlyString>,
     ) {{
-        // SAFETY: The caller passes a live wrapper.
-        let (vm, realm, wrapper) = unsafe {{ wrapper_entry_point_arguments(wrapper) }};
-        let implementation = {implementation};
-        let cx = CallContext::new(vm, realm);
+        let implementation = {legacy_property_receiver(interface, context)};
+        let cx = CallContext::new(vm, wrapper.shape().realm());
         for name in cx.with_brand(|cx| Implementation::supported_property_names(&implementation, cx)) {{
-            // SAFETY: The caller's append takes the reference that into_raw() gives up.
-            unsafe {{ append(names, Utf16FlyString::from_utf16_string(&name).into_raw()) }};
+            names.push(Utf16FlyString::from_utf16_string(&name));
         }}
     }}
 
-    /// Whether the name is a supported property name of the wrapper.
-    ///
-    /// # Safety
-    ///
-    /// The wrapper must be a live wrapper of the interface, and the name a live AK::Utf16FlyString.
-    pub(crate) unsafe extern "C" fn {is_supported_property_name_entry_point(interface)}(
-        wrapper: *mut c_void,
-        name: usize,
+    pub(crate) fn {is_supported_property_name_entry_point(interface)}(
+        vm: &Vm,
+        wrapper: Gc<Object>,
+        name: &Utf16FlyString,
     ) -> bool {{
-        // SAFETY: The caller passes a live wrapper.
-        let (vm, realm, wrapper) = unsafe {{ wrapper_entry_point_arguments(wrapper) }};
-        // SAFETY: The caller passes a live fly string.
-        let name = Utf16String::from(unsafe {{ Utf16FlyString::from_raw_borrowed(name) }});
-        let implementation = {implementation};
-        let cx = CallContext::new(vm, realm);
+        let name = Utf16String::from(name);
+        let implementation = {legacy_property_receiver(interface, context)};
+        let cx = CallContext::new(vm, wrapper.shape().realm());
         cx.with_brand(|cx| Implementation::is_supported_property_name(&implementation, cx, &name))
     }}
 """
@@ -2433,31 +2386,19 @@ def write_rust_named_properties(
                 call = with_ce_reactions(call)
             out.write(
                 f"""
-    /// Sets the named property of the wrapper, https://webidl.spec.whatwg.org/#invoke-named-setter
-    ///
-    /// # Safety
-    ///
-    /// The wrapper must be a live wrapper of the interface, and the name a live AK::Utf16FlyString.
-    pub(crate) unsafe extern "C" fn {entry_point}(
-        wrapper: *mut c_void,
-        name: usize,
-        value: u64,
-    ) -> RawNativeFunctionResult {{
-        // SAFETY: The caller passes a live wrapper.
-        let (vm, realm, wrapper) = unsafe {{ wrapper_entry_point_arguments(wrapper) }};
-        // SAFETY: The caller passes a live fly string.
-        let name = Utf16String::from(unsafe {{ Utf16FlyString::from_raw_borrowed(name) }});
-        // SAFETY: The caller passes a live value.
-        let value = unsafe {{ Value::from_raw(value) }};
-        let implementation = implementation_of::<Implementation>(wrapper);
-        let cx = CallContext::new(vm, realm);
-        let steps = || -> ThrowCompletionOr<Value> {{
-            let idl_value = {value_conversion}?;
-            {call}
-                .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
-            Ok(Value::UNDEFINED)
-        }};
-        RawNativeFunctionResult::from_completion(steps())
+    pub(crate) fn {entry_point}(
+        vm: &Vm,
+        wrapper: Gc<Object>,
+        name: &Utf16FlyString,
+        value: Value,
+    ) -> ThrowCompletionOr<()> {{
+        let name = Utf16String::from(name);
+        let implementation = {legacy_property_receiver(interface, context)};
+        let cx = CallContext::new(vm, wrapper.shape().realm());
+        let idl_value = {value_conversion}?;
+        {call}
+            .map_err(|exception| exception.throw_in_current_realm(cx.vm()))?;
+        Ok(())
     }}
 """
             )
@@ -2468,26 +2409,17 @@ def write_rust_named_properties(
             call = with_ce_reactions(call)
         out.write(
             f"""
-    /// Deletes the named property of the wrapper, https://webidl.spec.whatwg.org/#legacy-platform-object-delete, whose
-    /// steps never indicate that the deletion failed.
-    ///
-    /// # Safety
-    ///
-    /// The wrapper must be a live wrapper of the interface, and the name a live AK::Utf16FlyString.
-    pub(crate) unsafe extern "C" fn {delete_value_entry_point(interface)}(
-        wrapper: *mut c_void,
-        name: usize,
-    ) -> RawNativeFunctionResult {{
-        // SAFETY: The caller passes a live wrapper.
-        let (vm, realm, wrapper) = unsafe {{ wrapper_entry_point_arguments(wrapper) }};
-        // SAFETY: The caller passes a live fly string.
-        let name = Utf16String::from(unsafe {{ Utf16FlyString::from_raw_borrowed(name) }});
-        let implementation = implementation_of::<Implementation>(wrapper);
-        let cx = CallContext::new(vm, realm);
-        let result = {call}
-            .map(|()| Value::UNDEFINED)
-            .map_err(|exception| exception.throw_in_current_realm(cx.vm()));
-        RawNativeFunctionResult::from_completion(result)
+    pub(crate) fn {delete_value_entry_point(interface)}(
+        vm: &Vm,
+        wrapper: Gc<Object>,
+        name: &Utf16FlyString,
+    ) -> ThrowCompletionOr<bool> {{
+        let name = Utf16String::from(name);
+        let implementation = {legacy_property_receiver(interface, context)};
+        let cx = CallContext::new(vm, wrapper.shape().realm());
+        {call}
+            .map(|()| true)
+            .map_err(|exception| exception.throw_in_current_realm(cx.vm()))
     }}
 """
         )
@@ -2615,147 +2547,32 @@ def write_rust_static_operation(
     out.write("    }\n")
 
 
-def write_event_interface(out: TextIO, context: GenerationContext, interface: Interface) -> None:
-    """Check that the native event projects to its declared base."""
-    parent = context.interfaces.get(interface.parent_name)
-    if parent is not None:
-        parent_path = rust_interface_path(parent)
-        out.write(
-            f"""    const _: () = assert!(
-        <Implementation as Inherits<{parent_path}>>::PARENT_IS_AT_START
-            && Wrapped::<Implementation>::IMPLEMENTATION_OFFSET_IN_CELL
-                == Wrapped::<{parent_path}>::IMPLEMENTATION_OFFSET_IN_CELL
-    );
-
-"""
-        )
-    out.write(
-        """    const _: () = {
-        fn require_event<T: crate::dom::event::EventInterface>() {}
-        let _ = require_event::<Implementation>;
-    };
-"""
-    )
-
-
 def write_this_implementation(out: TextIO, context: GenerationContext, interface: Interface) -> None:
-    """The function that finds what an attribute or an operation of the interface runs on. For an interface that
-    others inherit from, that is an object of any of them, which the implementation of each reaches the inherited
-    part of through Inherits."""
-    inheriting = inheriting_interfaces(interface, context)
+    """The object that an attribute or an operation runs on, and the context it runs in."""
+    receiver = "Ref<Implementation>"
+    implementation = "let implementation = implementation_of(object);"
+    if inheriting_interfaces(interface, context):
+        if is_event_interface(interface, context):
+            projection = "crate::dom::event::event_of_wrapper"
+        else:
+            receiver = "Receiver<Implementation>"
+            projection = "Receiver::of_checked_wrapper"
+        implementation = f"""// SAFETY: this_object checked the wrapper against the interface.
+        let implementation = unsafe {{ {projection}(object) }};"""
+    security_check = ""
     if interface.name == "Location":
-        out.write(
-            """
-    /// The Location that a member runs on, which passed the security check, and the context it runs in.
-    fn this_implementation<'vm>(
-        vm: &'vm Vm,
-        identifier: &str,
-        check_type: SecurityCheckType,
-    ) -> ThrowCompletionOr<(Ref<Implementation>, CallContext<'vm>)> {
-        let (object, realm) = this_object(vm, Implementation::wrapper_class(), Implementation::NAME, identifier, check_type)?;
-        crate::bindings::interface::perform_a_security_check(vm, Value::from_object(object), identifier, check_type)?;
-        Ok((implementation_of(object), CallContext::new(vm, realm)))
-    }
-"""
-        )
-        return
-
-    if not inheriting:
-        out.write(
-            """
-    /// The object that an attribute or an operation runs on, and the context it runs in.
-    fn this_implementation<'vm>(
-        vm: &'vm Vm,
-        identifier: &str,
-        check_type: SecurityCheckType,
-    ) -> ThrowCompletionOr<(Ref<Implementation>, CallContext<'vm>)> {
-        let (object, realm) = this_object(vm, Implementation::wrapper_class(), Implementation::NAME, identifier, check_type)?;
-        Ok((implementation_of(object), CallContext::new(vm, realm)))
-    }
-"""
-        )
-        return
-
-    if is_event_interface(interface, context):
-        out.write(
-            """
-    /// The object that an attribute or an operation runs on, and the context it runs in.
-    fn this_implementation<'vm>(
-        vm: &'vm Vm,
-        identifier: &str,
-        check_type: SecurityCheckType,
-    ) -> ThrowCompletionOr<(Ref<Implementation>, CallContext<'vm>)> {
-        let (object, realm) = this_object(vm, Implementation::wrapper_class(), Implementation::NAME, identifier, check_type)?;
-        // SAFETY: The object is a wrapper of an object of the interface or of one that inherits from it.
-        let event = unsafe { crate::dom::event::event_of_wrapper(object) };
-        Ok((event, CallContext::new(vm, realm)))
-    }
-"""
-        )
-        return
-
-    variants = f"        {interface.name}(Ref<Implementation>),\n"
-    arms = f"""                Self::{interface.name}(object) => {{
-                    let object: &Implementation = object;
-                    object
-                }}
-"""
-    choices = f"""        if let Some(object) = implementation_if::<Implementation>(object) {{
-            return Receiver::{interface.name}(object);
-        }}
-"""
-    for other in inheriting:
-        path = rust_interface_path(other)
-        variants += f"        {other.name}(Ref<{path}>),\n"
-        # NB: An interface reaches the part of an interface it does not inherit from directly through the ones between.
-        steps = f"                    let object: &{path} = object;\n"
-        ancestor = other
-        while ancestor.name != interface.name:
-            next_ancestor = context.interfaces[ancestor.parent_name]
-            next_path = "Implementation" if next_ancestor.name == interface.name else rust_interface_path(next_ancestor)
-            step = f"<{rust_interface_path(ancestor)} as Inherits<{next_path}>>::parent(object)"
-            # NB: The last step is the value of the arm.
-            if next_ancestor.name == interface.name:
-                steps += f"                    {step}\n"
-            else:
-                steps += f"                    let object = {step};\n"
-            ancestor = next_ancestor
-        arms += f"""                Self::{other.name}(object) => {{
-{steps}                }}
-"""
-        choices += f"""        if let Some(object) = implementation_if::<{path}>(object) {{
-            return Receiver::{other.name}(object);
-        }}
-"""
+        security_check = """
+        crate::bindings::interface::perform_a_security_check(vm, Value::from_object(object), identifier, check_type)?;"""
     out.write(
         f"""
-    /// The object that an attribute or an operation of the interface runs on: an object of the interface, or of an
-    /// interface that inherits from it.
-    enum Receiver {{
-{variants}    }}
-
-    impl core::ops::Deref for Receiver {{
-        type Target = Implementation;
-
-        fn deref(&self) -> &Implementation {{
-            match self {{
-{arms}            }}
-        }}
-    }}
-
-    /// The object that a wrapper of the interface wraps.
-    fn receiver_of(object: Gc<Object>) -> Receiver {{
-{choices}        unreachable!("a wrapper of the interface wraps an object of it or of an interface that inherits from it")
-    }}
-
-    /// The object that an attribute or an operation runs on, and the context it runs in.
     fn this_implementation<'vm>(
         vm: &'vm Vm,
         identifier: &str,
         check_type: SecurityCheckType,
-    ) -> ThrowCompletionOr<(Receiver, CallContext<'vm>)> {{
-        let (object, realm) = this_object(vm, Implementation::wrapper_class(), Implementation::NAME, identifier, check_type)?;
-        Ok((receiver_of(object), CallContext::new(vm, realm)))
+    ) -> ThrowCompletionOr<({receiver}, CallContext<'vm>)> {{
+        let (object, realm) = this_object(vm, Implementation::wrapper_class(), Implementation::NAME, identifier, check_type)?;{security_check}
+        {implementation}
+        Ok((implementation, CallContext::new(vm, realm)))
     }}
 """
     )
@@ -2828,7 +2645,7 @@ def inherited_attribute_getter_call(context: GenerationContext, interface: Inter
 
 def write_css_property_accessors(out: TextIO) -> None:
     """The getter and the setter of the accessors of CSSStyleProperties, one for each CSS property, which behave as a
-    [CEReactions, LegacyNullToEmptyString] attribute of type CSSOMString does:
+    [CEReactions, LegacyNullToEmptyString] attribute of type DOMString does:
     https://drafts.csswg.org/cssom/#dom-cssstyleproperties-camel_cased_attribute"""
     out.write(
         """

@@ -91,7 +91,7 @@
 #include <LibWeb/PictureInPicture/PictureInPictureController.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/FontPlugin.h>
-#include <LibWeb/Platform/RemoteImageCodecPlugin.h>
+#include <LibWeb/Platform/ImageDecoder.h>
 #include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/Selection/Selection.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
@@ -604,11 +604,8 @@ void ConnectionFromClient::connect_to_web_ui(Web::PageId page_id, IPC::ChannelEn
 
 void ConnectionFromClient::disconnect_from_image_decoder()
 {
-    auto disconnect = [] {
-        static_cast<Web::Platform::RemoteImageCodecPlugin&>(Web::Platform::ImageCodecPlugin::the()).disconnect_client();
-    };
-    disconnect();
-    WebWorker::post_to_worker_threads(disconnect);
+    Web::Platform::disconnect_image_decoder();
+    WebWorker::post_to_worker_threads(Web::Platform::disconnect_image_decoder);
 }
 
 void ConnectionFromClient::connect_to_compositor_process(IPC::ChannelEnd<CompositorWebContentClientEndpoint> end, IPC::ChannelEnd<RenderClockClientEndpoint> render_clock_end, u64 last_keyboard_dispatch_id)
@@ -656,13 +653,6 @@ void ConnectionFromClient::connect_to_request_server(IPC::ChannelEnd<RequestClie
 {
     if (on_request_server_connection)
         on_request_server_connection(end, client_id, top_level_site);
-}
-
-ErrorOr<NonnullRefPtr<ImageDecoderClient::Client>> ConnectionFromClient::connect_to_image_decoder()
-{
-    auto channel = TRY(IPC::open_channel<ImageDecoderClient::Client>());
-    async_request_image_decoder_connection(channel.peer_end);
-    return channel.connection;
 }
 
 TestConnection* ConnectionFromClient::test_connection()
@@ -1602,22 +1592,20 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
 
     if (request == "dump-local-storage") {
         if (auto document = page->page().local_top_level_document()) {
-            auto storage_or_error = document->window()->local_storage();
-            if (storage_or_error.is_error())
-                dbgln("Failed to retrieve local storage: {}", storage_or_error.release_error());
+            if (auto storage = document->window()->local_storage())
+                storage->dump();
             else
-                storage_or_error.release_value()->dump();
+                dbgln("Failed to retrieve local storage");
         }
         return;
     }
 
     if (request == "dump-session-storage") {
         if (auto document = page->page().local_top_level_document()) {
-            auto storage_or_error = document->window()->session_storage();
-            if (storage_or_error.is_error())
-                dbgln("Failed to retrieve session storage: {}", storage_or_error.release_error());
+            if (auto storage = document->window()->session_storage())
+                storage->dump();
             else
-                storage_or_error.release_value()->dump();
+                dbgln("Failed to retrieve session storage");
         }
         return;
     }
@@ -1643,10 +1631,8 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
 void ConnectionFromClient::get_source(Web::PageId page_id)
 {
     if (auto page = this->page(page_id); page.has_value()) {
-        if (auto doc = page->page().local_top_level_document()) {
-            auto html = Web::highlight_source(doc->url(), doc->base_url(), doc->source().to_utf8(), Syntax::Language::HTML);
-            async_did_get_highlighted_source(page_id, move(html));
-        }
+        if (auto doc = page->page().local_top_level_document())
+            async_did_get_highlighted_source(page_id, Web::highlight_source(*doc));
     }
 }
 
@@ -1672,20 +1658,20 @@ void ConnectionFromClient::inspect_storage(Web::PageId page_id, Web::StorageAPI:
         return;
     }
 
-    Web::WebIDL::ExceptionOr<GC::Ref<Web::HTML::Storage>> storage_or_error = [&]() -> Web::WebIDL::ExceptionOr<GC::Ref<Web::HTML::Storage>> {
+    auto storage = [&] {
         if (storage_endpoint == Web::StorageAPI::StorageEndpointType::LocalStorage)
             return document->window()->local_storage();
         VERIFY(storage_endpoint == Web::StorageAPI::StorageEndpointType::SessionStorage);
         return document->window()->session_storage();
     }();
 
-    if (storage_or_error.is_error()) {
+    if (!storage) {
         reply(JsonArray {});
         return;
     }
 
     JsonArray storage_items;
-    storage_or_error.value()->for_each_item([&](auto const& name, auto const& value) {
+    storage->for_each_item([&](auto const& name, auto const& value) {
         JsonObject item;
         item.set("name"sv, name.to_utf8());
         item.set("value"sv, value.to_utf8());

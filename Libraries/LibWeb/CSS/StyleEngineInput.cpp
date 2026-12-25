@@ -180,6 +180,12 @@ void republish_presentational_hints(DOM::Element& element)
     record_element_declarations_changed(element, ElementDeclarationKind::SvgPresentationAttribute, true, true);
 }
 
+void StyleEngineFFI::web_css_republish_active_link_color_hint(DOM::Node const* element)
+{
+    if (element->document().active_link_color().has_value())
+        republish_presentational_hints(const_cast<DOM::Element&>(as<DOM::Element>(*element)));
+}
+
 // Whether the element has hints to publish that come from beside its own presentational attributes.
 static bool element_has_presentational_hints_from_context(DOM::Element const& element, bool is_link)
 {
@@ -303,7 +309,7 @@ static void publish_element_replaced_content_input(DOM::Element& element, StyleE
     }
     if (auto const* video = as_if<HTML::HTMLVideoElement>(element)) {
         SizeWithAspectRatio natural_size;
-        if (auto size = video->natural_element_size(); size.has_value()) {
+        if (auto size = HTML::natural_video_element_size(*video); size.has_value()) {
             if (size->is_empty())
                 natural_size = { 0, 0, {} };
             else
@@ -421,8 +427,6 @@ void StyleEngineFFI::web_css_element_arrival_facts(DOM::Node const* element_node
     };
     set(FfiStateFact::Target, element.is_target());
     set(FfiStateFact::PictureInPicture, element.is_picture_in_picture_element());
-    if (asks & ARRIVAL_ASKS_FOCUS_VISIBLE)
-        set(FfiStateFact::FocusVisible, element.should_indicate_focus());
     if (asks & ARRIVAL_ASKS_LOCAL_LINK)
         set(FfiStateFact::LocalLink, element.matches_local_link_pseudo_class());
     if (asks & ARRIVAL_ASKS_MEDIA_STATES) {
@@ -534,19 +538,6 @@ Layout::RustFFI::DocumentHost const* style_engine_host_for_identified(DOM::Eleme
 {
     auto* style_engine = style_engine_for_identified(element);
     return style_engine ? style_engine->host() : nullptr;
-}
-
-void record_element_emptiness_changed(DOM::Element& element, DOM::Node const& changing_child, bool counted_before, bool counts_after)
-{
-    if (counted_before == counts_after || element.style_node_id() == no_style_node)
-        return;
-    // The engine reads an element's element children from its tree, so what it holds here is whether the element has
-    // text: an element child that comes or goes beside the text leaves it as it is.
-    for (GC::Ptr<DOM::Node const> child = element.first_child(); child; child = child->next_sibling()) {
-        if (GC::Ptr<DOM::Text const> text = as_if<DOM::Text>(*child); text && child.ptr() != &changing_child && !DOM::data_of(*text).is_empty())
-            return;
-    }
-    StyleEngineFFI::style_engine_record_element_emptiness(&element, !counts_after);
 }
 
 // An element can arrive with a style attribute already written, so this is published on arrival as
@@ -777,12 +768,13 @@ void defer_validity_states(DOM::Element& element)
         style_engine->defer_element_validity_states(element);
 }
 
-void record_element_id_changed(DOM::Element& element, Optional<Utf16FlyString> const& new_value)
+void StyleEngineFFI::web_css_record_element_id_changed(DOM::Node const* node)
 {
+    auto& element = const_cast<DOM::Element&>(as<DOM::Element>(*node));
     auto* style_engine = style_engine_for_identified(element);
     if (!style_engine) {
-        if (new_value.has_value())
-            StyleEngineFFI::style_engine_record_waiting_element_name_changed(&element, new_value->raw_identity(), false);
+        if (element.id().has_value())
+            StyleEngineFFI::style_engine_record_waiting_element_name_changed(&element, element.id()->raw_identity(), false);
         return;
     }
 

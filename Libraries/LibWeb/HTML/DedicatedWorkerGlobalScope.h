@@ -19,9 +19,7 @@ class WEB_API DedicatedWorkerGlobalScope
 public:
     virtual ~DedicatedWorkerGlobalScope() override;
 
-    GC::Ref<MessagePort> internal_port() const { return *m_internal_port; }
-
-    void close();
+    GC::Ref<GC::ForeignCell> dedicated_worker_state() const { return m_dedicated_worker_state; }
 
     // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#concept-AnimationFrameProvider-supported
     bool is_supported() const;
@@ -38,12 +36,8 @@ private:
 
     virtual void visit_edges(Cell::Visitor&) override;
 
-    void start_rendering_update_timer();
-    void run_scheduled_rendering_update();
-    void run_rendering_update();
-
-    GC::Ptr<Platform::Timer> m_rendering_update_timer;
-    bool m_rendering_update_is_scheduled { false };
+    // The DedicatedWorkerGlobalScope of Bindings/Rust/src/html/dedicated_worker_global_scope.rs.
+    GC::Ref<GC::ForeignCell> m_dedicated_worker_state;
 };
 
 }

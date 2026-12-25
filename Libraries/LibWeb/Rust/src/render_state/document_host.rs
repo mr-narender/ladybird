@@ -142,6 +142,10 @@ pub struct DocumentHost {
     adopts_lane_transitions: Cell<bool>,
     /// Whether the frame in flight waits for a test to release it.
     frame_held_for_testing: Cell<bool>,
+    /// Whether a read that waits for the frame in flight has it run the layout round it has not begun.
+    keeps_unbegun_round: Cell<bool>,
+    /// Whether a box of the document other than its viewport was ever scrolled.
+    may_have_scrolled_boxes: Cell<bool>,
     /// The root and the sealed document computation inputs of the last style update the host took or let fly,
     /// which the hover of a lane takes its own transactions with.
     style_inputs: RefCell<Option<(StyleNodeID, Arc<SealedStyleInputs>)>>,
@@ -199,6 +203,13 @@ enum FlownStyle {
     Draining,
 }
 
+/// Whether a frame in flight that the host waits for skips the layout round it has not begun.
+#[derive(Clone, Copy)]
+enum SkipsUnbegunRound {
+    Yes,
+    No,
+}
+
 impl DocumentHost {
     fn new() -> Self {
         let shared = SharedWithHost::new();
@@ -249,6 +260,8 @@ impl DocumentHost {
             lane_transitions: RefCell::default(),
             adopts_lane_transitions: Cell::default(),
             frame_held_for_testing: Cell::default(),
+            keeps_unbegun_round: Cell::default(),
+            may_have_scrolled_boxes: Cell::default(),
             style_inputs: RefCell::default(),
             hover_target: Cell::default(),
             hover_events_owed: Cell::default(),
@@ -579,6 +592,7 @@ impl DocumentHost {
         self.streamed.set(false);
         let (flight, held_for_testing) = flight(self.document, self.seed.take(), self.lend_marks());
         self.frame_held_for_testing.set(held_for_testing);
+        self.keeps_unbegun_round.set(false);
         let previous = self.away.borrow_mut().replace(flight);
         assert!(previous.is_none(), "one frame of a document flies at a time");
         self.note_frame_wait();
@@ -589,7 +603,19 @@ impl DocumentHost {
     #[inline]
     fn take_frame_in(&self, read: impl RenderWait) {
         if self.away.borrow().is_some() {
-            self.land(read.into_forced_read());
+            let skips_unbegun_round = if self.keeps_unbegun_round.get() {
+                SkipsUnbegunRound::No
+            } else {
+                SkipsUnbegunRound::Yes
+            };
+            self.land(read.into_forced_read(), skips_unbegun_round);
+        }
+    }
+
+    /// Takes the frame in flight in, where one flies, waiting for the whole of it, its layout round included.
+    fn take_whole_frame_in(&self, read: impl RenderWait) {
+        if self.away.borrow().is_some() {
+            self.land(read.into_forced_read(), SkipsUnbegunRound::No);
         }
     }
 
@@ -725,7 +751,7 @@ impl DocumentHost {
 
     /// Lands the frame in flight, waiting for it, spending `read`: the style update that flew with it waits to be
     /// drained.
-    fn land(&self, read: ForcedRead) {
+    fn land(&self, read: ForcedRead, skips_unbegun_round: SkipsUnbegunRound) {
         if let Some(flight) = self.away.take() {
             // A frame the Render thread has not begun the host takes back and runs itself, rather than waiting for
             // the thread to wake for it.
@@ -736,9 +762,15 @@ impl DocumentHost {
             }
             let landing = match reclaimed {
                 Some(job) => super::on_render_side(self.away_tree_depth.get(), move || {
-                    job(&crate::stage_thread::StopWord::said())
+                    job(&match skips_unbegun_round {
+                        SkipsUnbegunRound::Yes => crate::stage_thread::StopWord::said(),
+                        SkipsUnbegunRound::No => crate::stage_thread::StopWord::default(),
+                    })
                 }),
-                None => flight.join(read),
+                None => match skips_unbegun_round {
+                    SkipsUnbegunRound::Yes => flight.join(read),
+                    SkipsUnbegunRound::No => flight.join_whole(read),
+                },
             };
             self.landed(landing);
         }
@@ -1676,6 +1708,14 @@ impl DocumentHost {
         self.compositor_animations.take()
     }
 
+    pub(crate) fn note_scrolled_box(&self) {
+        self.may_have_scrolled_boxes.set(true);
+    }
+
+    pub(crate) fn keep_unbegun_round(&self) {
+        self.keeps_unbegun_round.set(true);
+    }
+
     pub(crate) fn note_scrolled_since_layout_update(&self) {
         if self
             .known_arena_facts()
@@ -1826,6 +1866,41 @@ pub extern "C" fn document_host_read_scope_view(host: &DocumentHost) -> FfiReadS
 #[unsafe(no_mangle)]
 pub extern "C" fn document_host_frame_flies(host: &DocumentHost) -> bool {
     host.frame_flies()
+}
+
+/// Whether a box of `host`'s document other than its viewport was ever scrolled.
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_may_have_scrolled_boxes(host: &DocumentHost) -> bool {
+    host.may_have_scrolled_boxes.get()
+}
+
+/// Whether `host` wrote anything since its last job or frame that may have style to update.
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_wrote_style(host: &DocumentHost) -> bool {
+    host.engine_memo().has_unpublished_writes() || host.changes.has_style_writes()
+}
+
+/// Whether a write `host` queued since its last job or frame may leave the layout of its document out of date.
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_queued_writes_may_stale_layout(host: &DocumentHost) -> bool {
+    host.changes.moves().arena_facts
+}
+
+/// Has every read that waits for the frame of `host`'s document in flight run the layout round it has not begun.
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_keep_unbegun_round(host: &DocumentHost) {
+    host.keep_unbegun_round();
+}
+
+/// Takes the frame of `host`'s document in flight in, where one flies, once the whole of it has run: a read that waits
+/// for it otherwise has it skip the layout round it has not begun.
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_take_whole_frame_in(host: &DocumentHost, read: &BegunRead) {
+    assert!(
+        read.reaches(host),
+        "a begun read reaches only the render state of its own document"
+    );
+    host.take_whole_frame_in(read);
 }
 
 /// Sets the writes `host` queued aside, for the host to read its document's render state as the frame that flew last

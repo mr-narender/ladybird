@@ -222,19 +222,11 @@ public:
     // NOTE: This is intended for the JS bindings.
     u16 node_type() const { return (u16)m_core.node_type; }
 
-    bool is_editable() const;
-    bool is_editing_host() const;
-    bool is_editable_or_editing_host() const { return is_editable() || is_editing_host(); }
-    // NB: A false answer settles is_editable_or_editing_host() without asking what kind of node this is.
-    bool may_be_editable_or_editing_host() const;
-    GC::Ptr<Node> editing_host();
+    bool is_editable_or_editing_host() const;
 
     bool has_spelling_markers() const { return m_core.flags & RustFFI::NODE_HAS_SPELLING_MARKERS; }
 
     bool in_editable_subtree() const { return m_core.flags & RustFFI::NODE_IN_EDITABLE_SUBTREE; }
-    bool recompute_editable_subtree_flag();
-    void recompute_editable_subtree_flags_and_repaint();
-    // Brings the editing-host and empty-text stamps of the boxes in the subtree to the nodes' editability.
 
     bool is_html_element() const { return fast_is<HTML::HTMLElement>(); }
     bool is_html_html_element() const { return fast_is<HTML::HTMLHtmlElement>(); }
@@ -248,8 +240,6 @@ public:
     bool is_html_style_element() const { return fast_is<HTML::HTMLStyleElement>(); }
     bool is_html_iframe_element() const { return fast_is<HTML::HTMLIFrameElement>(); }
     bool is_html_textarea_element() const { return fast_is<HTML::HTMLTextAreaElement>(); }
-    bool is_html_frameset_element() const { return fast_is<HTML::HTMLFrameSetElement>(); }
-    bool is_html_li_element() const { return fast_is<HTML::HTMLLIElement>(); }
     bool is_html_menu_element() const { return fast_is<HTML::HTMLMenuElement>(); }
     bool is_html_olist_element() const { return fast_is<HTML::HTMLOListElement>(); }
     bool is_html_ulist_element() const { return fast_is<HTML::HTMLUListElement>(); }
@@ -289,7 +279,6 @@ public:
     WebIDL::ExceptionOr<GC::Ref<Node>> replace_child(GC::Ref<Node> node, GC::Ref<Node> child);
 
     WebIDL::ExceptionOr<GC::Ref<Node>> clone_node(GC::Ptr<Document> document = nullptr, bool subtree = false, GC::Ptr<Node> parent = nullptr, GC::Ptr<HTML::CustomElementRegistry> fallback_registry = nullptr) const;
-    WebIDL::ExceptionOr<GC::Ref<Node>> clone_single_node(Document&) const;
 
     // NOTE: This is intended for the JS bindings.
     bool has_child_nodes() const { return has_children(); }
@@ -339,7 +328,6 @@ public:
     bool is_closed_shadow_hidden_from(Node const& other) const { return RustFFI::rust_dom_is_closed_shadow_hidden_from(this, &other); }
 
     bool is_connected() const { return m_core.flags & RustFFI::NODE_IS_CONNECTED; }
-    void set_is_connected(bool is_connected) { set_core_flag(RustFFI::NODE_IS_CONNECTED, is_connected); }
 
     bool is_tracked_by_style_engine() const;
 
@@ -363,8 +351,6 @@ public:
     bool has_assigned_slot() const { return m_core.cpp_flags.has_assigned_slot; }
 
     bool inside_blocking_wheel_event_handler() const { return m_core.cpp_flags.inside_blocking_wheel_event_handler; }
-    bool update_inside_blocking_wheel_event_handler_state();
-    void update_inside_blocking_wheel_event_handler_state_for_subtree();
 
     Node* parent_node() { return parent(); }
     Node const* parent_node() const { return parent(); }
@@ -374,29 +360,7 @@ public:
     GC::Ptr<Element> parent_element();
     GC::Ptr<Element const> parent_element() const;
 
-    MUST_UPCALL virtual void inserted();
-    virtual void post_connection();
-    using IsSubtreeRoot = RustFFI::IsSubtreeRoot;
-    MUST_UPCALL virtual void removed_from(IsSubtreeRoot, Node* old_ancestor, Node& old_root);
-    MUST_UPCALL virtual void moved_from(IsSubtreeRoot, GC::Ptr<Node> old_ancestor);
-
-    struct ChildrenChangedMetadata {
-        enum class Type {
-            Inserted,
-            Removal,
-            AllChildrenRemoved,
-            Mutation,
-        };
-        Type type {};
-        GC::Ref<Node> node;
-        // For a removal, the sibling that was before the removed node, if any.
-        GC::Ptr<Node> old_previous_sibling {};
-    };
-    // FIXME: It would be good if we could always provide this metadata for use in optimizations.
-    virtual void children_changed(ChildrenChangedMetadata const&) { }
-
     virtual void adopted_from(Document&) { }
-    virtual WebIDL::ExceptionOr<void> cloned(Node&, bool) const { return {}; }
 
     Layout::Node const* layout_node(Layout::BegunRead const& read) const;
     Layout::Node* layout_node(Layout::BegunRead const& read);
@@ -424,7 +388,6 @@ public:
 
     // Does what a removal does to the layout nodes of this subtree that stay until the parent's layout is rebuilt,
     // while the StyleNodeIDs they are found through are still current.
-    void detach_remaining_layout_nodes_for_removal();
 
     // The layout tree update marks live in the layout arena, keyed by the node's identity in the style mirror. A node
     // the style mirror has not named holds none.
@@ -598,14 +561,6 @@ private:
     RustFFI::NodeCore& tree_node_links() { return m_core; }
     RustFFI::NodeCore const& tree_node_links() const { return m_core; }
 
-    bool schedule_list_item_renumber_for_removal();
-    void report_removal_to_style_engine();
-    void update_layout_tree_for_removal(Node& parent);
-
-    bool begin_move(Node& old_parent, Node& old_parent_root, Node& new_parent);
-    void after_move_link(Node& old_parent_root, Node& new_parent, GC::Ptr<Node> old_flat_tree_parent);
-    void end_move(Node& old_parent, Node& new_parent, GC::Ptr<Node> old_previous_sibling);
-
     mutable OwnPtr<RareData> m_rare_data;
 };
 
@@ -680,64 +635,17 @@ struct CellConstructionHook<T> {
         using namespace Web;
         using namespace Web::DOM::RustFFI;
         using DOM::Node;
-        using IsSubtreeRoot = Node::IsSubtreeRoot;
         // NB: libweb_rust adds the steps of a form-associated element to those of each form-associated class.
         u16 steps = 0;
-        if (!IsOneOf<decltype(&T::inserted), void (Node::*)(), void (DOM::Element::*)()>)
-            steps |= NODE_CLASS_HAS_INSERTION_STEPS;
-        if (!IsOneOf<decltype(&T::removed_from), void (Node::*)(IsSubtreeRoot, Node*, Node&), void (DOM::Element::*)(IsSubtreeRoot, Node*, Node&)>)
-            steps |= NODE_CLASS_HAS_REMOVING_STEPS;
-        if (!IsOneOf<decltype(&T::moved_from), void (Node::*)(IsSubtreeRoot, GC::Ptr<Node>), void (DOM::Element::*)(IsSubtreeRoot, GC::Ptr<Node>)>)
-            steps |= NODE_CLASS_HAS_MOVING_STEPS;
-        if (!IsSame<decltype(&T::post_connection), void (Node::*)()>)
-            steps |= NODE_CLASS_HAS_POST_CONNECTION_STEPS;
         if constexpr (IsBaseOf<DOM::Element, T>) {
-            using AttributeChanged = void (DOM::Element::*)(Utf16FlyString const&, Optional<Utf16String> const&, Optional<Utf16String> const&, Optional<Utf16FlyString> const&);
-            if (!IsSame<decltype(&T::attribute_changed), AttributeChanged>)
-                steps |= NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS;
             if (!IsSame<decltype(&T::box_kind), CSS::ElementBoxKind (DOM::Element::*)() const>)
                 steps |= NODE_CLASS_HAS_BOX_KIND;
-            if (!IsSame<decltype(&T::is_focusable), bool (DOM::Element::*)() const>)
-                steps |= NODE_CLASS_HAS_FOCUSABILITY;
-            if (!IsSame<decltype(&T::did_receive_focus), void (DOM::Element::*)()>
-                || !IsSame<decltype(&T::did_lose_focus), void (DOM::Element::*)()>)
-                steps |= NODE_CLASS_HAS_FOCUS_CHANGE_STEPS;
         }
         if (!IsSame<decltype(&T::has_activation_behavior), bool (DOM::EventTarget::*)() const>)
             steps |= NODE_CLASS_HAS_ACTIVATION_BEHAVIOR;
-        if (!IsOneOf<decltype(&T::children_changed), void (Node::*)(Node::ChildrenChangedMetadata const&), void (DOM::Element::*)(Node::ChildrenChangedMetadata const&)>)
-            steps |= NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS;
         if (!IsSame<decltype(&T::adopted_from), void (Node::*)(DOM::Document&)>)
             steps |= NODE_CLASS_HAS_ADOPTING_STEPS;
         return steps;
-    }
-
-    // The subtree name filter bits (see DOM::Element::name_filter_bit()) of the local names that the attribute change
-    // steps of T act on for an attribute without a namespace, beyond those of every element.
-    // libweb_rust runs the steps of T in C++ only for a name whose bit is set, see Rust/src/dom/attributes.rs. A class
-    // whose override of attribute_changed() acts on a few names lists all of them in its public
-    // own_attribute_change_step_names, next to the override. Every other class has all the bits, so its steps run for
-    // every name.
-    static constexpr u64 attribute_change_name_mask()
-    {
-        using namespace Web;
-        if constexpr (requires { T::own_attribute_change_step_names; }) {
-            using AttributeChanged = void (DOM::Element::*)(Utf16FlyString const&, Optional<Utf16String> const&, Optional<Utf16String> const&, Optional<Utf16FlyString> const&);
-            using OwnAttributeChanged = void (T::*)(Utf16FlyString const&, Optional<Utf16String> const&, Optional<Utf16String> const&, Optional<Utf16FlyString> const&);
-            // NB: The list holds the names of the override of T alone, so a class that inherits the list cannot use it,
-            //     and the override's base class must have no attribute change steps whose names the list leaves out.
-            static_assert(IsSame<decltype(&T::attribute_changed), OwnAttributeChanged>,
-                "Only a class that overrides attribute_changed() can list the names its attribute change steps act on");
-            static_assert(IsSame<decltype(&T::Base::attribute_changed), AttributeChanged>,
-                "Only a class whose base class has no attribute change steps of its own can list the names its own act on");
-            constexpr auto names = T::own_attribute_change_step_names;
-            u64 mask = 0;
-            for (size_t i = 0; i < names.size(); ++i)
-                mask |= 1ull << (names.data()[i].hash() % 64);
-            return mask;
-        } else {
-            return NumericLimits<u64>::max();
-        }
     }
 
     // Whether T adds nothing to L, the class whose prefix lays it out, that C++ runs as it makes, traces, clones,
@@ -759,8 +667,7 @@ struct CellConstructionHook<T> {
             && IsSame<decltype(&T::visit_edges), decltype(&L::visit_edges)>
             && IsSame<decltype(&T::finalize), decltype(&L::finalize)>
             && IsSame<decltype(&T::external_memory_size), decltype(&L::external_memory_size)>
-            && keeps_initialize_element
-            && IsSame<decltype(&T::cloned), decltype(&L::cloned)>;
+            && keeps_initialize_element;
     }
 
     // The RustFFI::NODE_OBJECT_* bits of T, a class of nodes with a payload after the prefix of L, its layout class:

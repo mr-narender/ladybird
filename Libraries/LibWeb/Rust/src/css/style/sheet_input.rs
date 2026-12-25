@@ -151,11 +151,16 @@ pub(super) unsafe fn node(cell: &NodeCell) -> NodeRef {
     NodeRef::from_cell(cell, &unsafe { main_thread() })
 }
 
-pub(super) fn flush_deferred_style_change_event(document: NodeRef) {
+pub(crate) fn flush_deferred_style_change_event(document: NodeRef) {
     if document.document_core().may_have_deferred_style_change_event() {
         // SAFETY: The document is live.
         unsafe { web_css_flush_deferred_style_change_event(document.cell()) };
     }
+}
+
+pub(crate) fn take_in_pending_style_arrivals(document: NodeRef) {
+    // SAFETY: The document is live.
+    unsafe { web_css_take_in_pending_style_arrivals(document.cell()) };
 }
 
 pub(crate) fn flush_style_engine(document: NodeRef) {
@@ -352,8 +357,7 @@ fn compile_rules_into(
 ) {
     // An implicit scope is named by its root's identity, which a root still waiting to arrive takes first.
     if crate::css::rule::read::rule_list_has_implicit_scope(sheet.rules()) {
-        // SAFETY: The document is live.
-        unsafe { web_css_take_in_pending_style_arrivals(document.cell()) };
+        take_in_pending_style_arrivals(document);
     }
     let compilation = CompilationHost {
         implicit_scope_root: &implicit_scope_root,
@@ -635,18 +639,21 @@ pub(super) fn record_stylesheet_attached(
     // this either. A sheet in a style sheet list is announced by the list, which does this for itself.
     // A sheet's rules belong to the sheet, not to an attachment. Compiling them again when the same sheet is adopted
     // into a second scope, or moved from one to another, would give it two copies of every rule.
-    if !first_attachment || sheet.shares_compiled_style_sheet() {
+    if !first_attachment {
         return;
     }
-    compile_rules_into(
-        host,
-        document,
-        sheet_id,
-        sheet,
-        0,
-        NativeCompilationPurpose::Rules,
-        MayNameLayers::Yes,
-    );
+    // NB: The rules of a sheet that shares its program were compiled as it began to share it.
+    if !sheet.shares_compiled_style_sheet() {
+        compile_rules_into(
+            host,
+            document,
+            sheet_id,
+            sheet,
+            0,
+            NativeCompilationPurpose::Rules,
+            MayNameLayers::Yes,
+        );
+    }
 
     // OPTIMIZATION: Until a document's first style update, the render owner has nothing else to do for it, so it takes
     //               each sheet's rules in as the sheet arrives, beside the parser, rather than the first style update

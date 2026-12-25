@@ -29,6 +29,7 @@ use core::ptr::NonNull;
 
 use libgc_api::capi::{self, CellTypeInfo, GCVisitor};
 use libgc_api::cell::{self, Allocator, RustCell};
+use libgc_api::visitor::EdgeStores;
 use libgc_api::{Trace, Visitor};
 
 use super::attr::AttrCore;
@@ -62,6 +63,7 @@ use super::prefix::prefix_of;
 use super::qualified_name::QualifiedNameImpl;
 use super::shadow_root;
 use super::slots::ShadowRootCore;
+use super::trace::configure_write_barriers;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -158,6 +160,8 @@ unsafe fn allocator_of<T: NodeObject>() -> Allocator {
     unsafe {
         let allocator = Allocator::new(T::TYPE_INFO, T::NAME, core::ptr::from_ref(T::TYPE_INFO).cast());
         capi::gc_allocator_set_traced_on_owner_thread_only(allocator.as_raw());
+        // NB: The fields of a node dirty it as the memory they hold outside the heap changes.
+        configure_write_barriers(&allocator, T::edge_stores());
         allocator
     }
 }
@@ -480,6 +484,10 @@ macro_rules! node_object {
                 $(self.$field.trace(visitor);)+
                 visit_slot_edges(self.node(), visitor);
             }
+
+            fn edge_stores() -> EdgeStores {
+                EdgeStores::of_parts([$(EdgeStores::of_field(|object: &Self| &object.$field)),+])
+            }
         }
 
         // SAFETY: The object is #[repr(C)], starts with the header of its cell, which its WrappablePrefix lays out, and
@@ -721,13 +729,14 @@ impl Drop for ShadowRootObject {
 }
 
 /// The copy of `node` that "clone a single node" makes given `document`, where `node` is of a class whose objects Rust
-/// defines, or none for a node of any other class. The node is no element, and its class runs no cloning steps, which
-/// NodeObjects.cpp asserts, so the copy is also what steps 2 and 3 of "clone a node" make of it.
+/// defines, or none for a node of any other class. The node is no element, and its class runs no cloning steps, so the
+/// copy is also what steps 2 and 3 of "clone a node" make of it.
 /// https://dom.spec.whatwg.org/#clone-a-single-node
 pub(super) fn clone_single_node(main_thread: &mut MainThread<'_>, document: NodeRef, node: NodeRef) -> Option<NodeRef> {
-    // 3. Otherwise, set copy to a node that implements the same interfaces as node, and fulfills these additional
-    //    requirements, switching on the interface node implements:
-    // 6. Set copy's node document to document.
+    // 4. Otherwise, set copy to the result of creating a node that implements the same interfaces as node, given
+    //    document.
+    // 5. Fulfill these additional requirements, switching on the interface node implements:
+    // 8. Set copy's node document to document.
     // NB: Each copy is made with document as its node document.
     let copy = match node.class_id() {
         // -> DocumentType
@@ -782,7 +791,8 @@ pub(super) fn clone_single_node(main_thread: &mut MainThread<'_>, document: Node
         NodeClassId::DocumentFragment => create_document_fragment(main_thread, document),
         _ => return None,
     };
-    // 7. Return copy.
+
+    // 9. Return copy.
     Some(copy)
 }
 

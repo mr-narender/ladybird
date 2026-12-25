@@ -110,7 +110,6 @@ enum class WrapperWorldType : u8 {
 };
 
 enum class AudioContextLatencyCategory : u8;
-enum class CanPlayTypeResult : u8;
 enum class CanvasColorType : u8;
 enum class CanvasFillRule : u8;
 enum class CanvasDirection : u8;
@@ -178,7 +177,6 @@ namespace Web::ContentSecurityPolicy {
 
 class Policy;
 class PolicyList;
-class Violation;
 
 }
 
@@ -336,7 +334,6 @@ class DocumentFragment;
 class DocumentLoadEventDelayer;
 class DocumentObserver;
 class DocumentType;
-class DOMEventListener;
 class DOMTokenList;
 class Element;
 class Event;
@@ -354,7 +351,6 @@ class PseudoElement;
 class Range;
 class ShadowRoot;
 class StaticRange;
-class SubtreeInsertionScope;
 class SyntheticPseudoElement;
 class Text;
 class XMLDocument;
@@ -553,7 +549,6 @@ class LocalNavigable;
 class LocalTraversableNavigable;
 class Location;
 class MediaError;
-class MediaStreamPlayback;
 class MessagePort;
 class Navigable;
 class NavigableContainer;
@@ -722,7 +717,6 @@ namespace Web::ServiceWorker {
 struct CacheStorageRequest;
 
 class ServiceWorker;
-class ServiceWorkerRegistration;
 
 using ServiceWorkerState = Bindings::ServiceWorkerState;
 using ServiceWorkerUpdateViaCache = Bindings::ServiceWorkerUpdateViaCache;
@@ -851,14 +845,5 @@ class FormData;
 class XMLHttpRequest;
 
 struct FormDataEntry;
-
-}
-
-namespace Web::TrustedTypes {
-
-class TrustedHTML;
-class TrustedScript;
-class TrustedScriptURL;
-class TrustedTypePolicy;
 
 }

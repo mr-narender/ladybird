@@ -80,10 +80,15 @@ pub use super::event::EventCell;
 use super::event::EventCore;
 pub use super::event::EventRef;
 use super::event_handlers::erase_all_event_listeners_and_handlers;
+pub use super::event_listeners::EventListenerRef;
 pub use super::event_listeners::ListenerCallback;
+use super::event_listeners::append_event_listener as append_event_listener_to_list;
 use super::event_listeners::callback_object_identity;
 use super::event_listeners::contains_matching_event_listener;
 use super::event_listeners::default_passive_value_of_type;
+use super::event_listeners::event_listener_at as event_listener_in_list;
+use super::event_listeners::has_event_listener_of_type_in;
+use super::event_listeners::remove_an_event_listener as remove_an_event_listener_from_list;
 use super::event_listeners::remove_matching_event_listener;
 use super::event_target::EVENT_TARGET_IS_WINDOW;
 pub use super::event_target::EventTargetCell;
@@ -203,9 +208,11 @@ use super::tree::for_each_shadow_including_inclusive_descendant;
 use super::tree::shadow_including_inclusive_descendants;
 pub use super::xml_serialization::XmlSerializationException;
 use super::xml_serialization::serialize_to_string as xml_serialization_serialize_to_string;
+use crate::css::state_invalidation::invalidate_after_validity_change;
+pub use crate::dom::hooks::MediaStep;
 pub use crate::dom::trace::InterfaceObjectRef;
 use crate::html::accessibility_testing;
-use crate::html::accessible_name::{self, ShouldComputeRole};
+use crate::html::accessible_name;
 use crate::html::all_collection;
 use crate::html::aria_attributes;
 use crate::html::aria_role;
@@ -215,6 +222,7 @@ use crate::html::autocomplete as html_autocomplete;
 use crate::html::button;
 pub use crate::html::close_watcher::CloseWatcherException;
 pub use crate::html::close_watcher::CloseWatcherId;
+pub use crate::html::close_watcher::CloseWatcherManager;
 pub use crate::html::close_watcher::CloseWatcherScriptOps;
 pub use crate::html::close_watcher::close_for_script as close_watcher_close;
 pub use crate::html::close_watcher::destroy_for_script as close_watcher_destroy;
@@ -264,6 +272,7 @@ use crate::html::html_or_svg_element;
 use crate::html::html_text_area_element;
 use crate::html::html_track_element;
 pub use crate::html::html_track_element::TrackElementAttribute;
+pub use crate::html::html_video_element::VideoFrameCallbackMetadata;
 use crate::html::hyperlink;
 use crate::html::image_button;
 use crate::html::inner_text;
@@ -279,8 +288,13 @@ pub use crate::html::key_input::produces_keypress;
 use crate::html::label;
 use crate::html::legend;
 use crate::html::marquee;
-pub use crate::html::media::{HAVE_ENOUGH_DATA, MediaException};
+pub use crate::html::media::{HAVE_ENOUGH_DATA, HAVE_NOTHING, MediaException, MediaProviderKind, MediaStreamPlayback};
+pub use crate::html::media_data::{
+    MEDIA_ERR_SRC_NOT_SUPPORTED, MediaElementOps, MediaSourceFailureSteps, RemoteFetchData, TimeMarchesOnReason,
+    register_media_element_ops,
+};
 use crate::html::named_properties;
+use crate::html::navigable::{self as html_navigable, NavigableRef, NavigateParams, SecurityError};
 use crate::html::option;
 pub use crate::html::option::OptionMember;
 use crate::html::options_collection;
@@ -359,7 +373,7 @@ pub fn event_target_of_node(node: &NodeCell) -> &EventTargetCell {
     unsafe { &*core::ptr::from_ref(node).cast() }
 }
 
-/// Dispatches `event`, which triggers no activation, to `target`, and answers false if its canceled flag is set.
+/// Dispatches `event` to `target`, and answers false if its canceled flag is set.
 /// https://dom.spec.whatwg.org/#concept-event-dispatch
 ///
 /// Runs script.
@@ -367,6 +381,29 @@ pub fn dispatch_event(cx: impl OnMainThread, event: &EventCell, target: &EventTa
     let mut main_thread = main_thread(cx);
     let event = EventRef::from_cell(event, &main_thread);
     super::dispatch::dispatch_event_at(&mut main_thread, event, event_target(cx, target)).not_canceled
+}
+
+/// Dispatches `event` to `target`, and returns the legacyOutputDidListenersThrowFlag.
+/// https://dom.spec.whatwg.org/#concept-event-dispatch
+///
+/// Runs script.
+pub fn dispatch_event_with_legacy_output_did_listeners_throw_flag(
+    cx: impl OnMainThread,
+    event: &EventCell,
+    target: &EventTargetCell,
+) -> bool {
+    let mut main_thread = main_thread(cx);
+    let event = EventRef::from_cell(event, &main_thread);
+    let target = event_target(cx, target);
+    let mut legacy_output_did_listeners_throw = false;
+    super::dispatch::dispatch_event(
+        &mut main_thread,
+        event,
+        target,
+        target,
+        &mut legacy_output_did_listeners_throw,
+    );
+    legacy_output_did_listeners_throw
 }
 
 /// Whether a target on the path `event`, which is not being dispatched, would take from the node `target` has a listener
@@ -471,6 +508,11 @@ pub unsafe fn wrappable_is_event_target(wrappable: NonNull<c_void>) -> bool {
     prefix.class_id().is_a(NodeClassId::Node) || unsafe { prefix.is_event_target_that_is_no_node() }
 }
 
+#[inline(always)]
+pub fn event_target_as_node(cx: impl OnMainThread, this: &EventTargetCell) -> Option<NodeRef> {
+    event_target(cx, this).as_node()
+}
+
 /// Whether the event target is a node.
 #[inline(always)]
 pub fn event_target_is_node(cx: impl OnMainThread, this: &EventTargetCell) -> bool {
@@ -511,11 +553,11 @@ pub fn relevant_window(cx: impl OnMainThread, this: &EventTargetCell) -> Option<
     Some(NonNull::from(window.cell()))
 }
 
-/// Whether the event target's core has the flag, one of the EVENT_TARGET_* flags.
+/// Whether the event target's core has any of the flags, which are EVENT_TARGET_* flags.
 #[inline(always)]
-pub fn event_target_has_flag(cx: impl OnMainThread, this: &EventTargetCell, flag: u8) -> bool {
+pub fn event_target_has_flag(cx: impl OnMainThread, this: &EventTargetCell, flags: u8) -> bool {
     let target = event_target(cx, this);
-    target.core().flags() & flag != 0
+    target.core().flags() & flags != 0
 }
 
 /// Steps 4 and 5 of adding an event listener whose type is `event_type`, whose callback is the JS object `callback`,
@@ -547,20 +589,48 @@ pub unsafe fn event_listener_to_append(
     Some(passive.unwrap_or_else(|| default_passive_value_of_type(type_raw, target)))
 }
 
+/// Appends the listener, which the event target's event listener list has no match for.
+/// https://dom.spec.whatwg.org/#add-an-event-listener
+#[inline(always)]
+pub fn append_event_listener(cx: impl OnMainThread, this: &EventTargetCell, listener: EventListenerRef) {
+    append_event_listener_to_list(&mut main_thread(cx), event_target(cx, this), listener);
+}
+
+/// Whether the event target's event listener list has a listener of the type.
+pub fn has_event_listener(cx: impl OnMainThread, this: &EventTargetCell, event_type: &ak::Utf16FlyString) -> bool {
+    has_event_listener_of_type_in(event_target(cx, this), &[event_type.raw_identity()])
+}
+
+/// Whether the event target's event listener list is not empty.
+pub fn has_event_listeners(cx: impl OnMainThread, this: &EventTargetCell) -> bool {
+    let target = event_target(cx, this);
+    target.core().capture_listener_types() | target.core().bubble_listener_types() != 0
+}
+
+/// https://dom.spec.whatwg.org/#remove-an-event-listener
+pub fn remove_an_event_listener(cx: impl OnMainThread, this: &EventTargetCell, listener: EventListenerRef) {
+    remove_an_event_listener_from_list(&mut main_thread(cx), event_target(cx, this), listener);
+}
+
+/// The listener at `index` in the event listener list of the event target, which has more than `index` listeners.
+pub fn event_listener_at(cx: impl OnMainThread, this: &EventTargetCell, index: usize) -> EventListenerRef {
+    event_listener_in_list(event_target(cx, this), index)
+}
+
 /// Step 2 of the removeEventListener() steps: if the event target's event listener list contains an event listener
-/// whose type is `event_type`, whose callback is the JS object `callback`, or null, and whose capture is `capture`,
-/// then removes an event listener with the target and that event listener.
+/// whose type is `event_type`, whose callback is the JS object `callback`, and whose capture is `capture`, then removes
+/// an event listener with the target and that event listener.
 /// https://dom.spec.whatwg.org/#dom-eventtarget-removeeventlistener
 ///
 /// # Safety
 ///
-/// `callback`, where it is not none, must be a live callback object.
+/// `callback` must be a live callback object.
 #[inline(always)]
 pub unsafe fn remove_event_listener(
     cx: impl OnMainThread,
     this: &EventTargetCell,
     event_type: &ak::Utf16FlyString,
-    callback: Option<NonNull<c_void>>,
+    callback: NonNull<c_void>,
     capture: bool,
 ) {
     let mut main_thread = main_thread(cx);
@@ -569,7 +639,7 @@ pub unsafe fn remove_event_listener(
         &mut main_thread,
         target,
         event_type.raw_identity(),
-        callback.map(callback_object_identity),
+        callback_object_identity(callback),
         capture,
     );
 }
@@ -1094,7 +1164,7 @@ pub fn set_custom_validity_error_message(cx: impl OnMainThread, this: &NodeCell,
 
 pub fn invalidate_style_after_validity_change(cx: impl OnMainThread, this: &NodeCell) {
     let (mut main_thread, element) = main_thread_and_node(cx, this);
-    hooks::invalidate_style_after_validity_change(&mut main_thread, element);
+    invalidate_after_validity_change(&mut main_thread, element);
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-cva-setcustomvalidity
@@ -1376,6 +1446,12 @@ pub fn text_area_text_length(cx: impl OnMainThread, this: &NodeCell) -> u32 {
     html_text_area_element::text_length(text_area)
 }
 
+/// https://html.spec.whatwg.org/multipage/webappapis.html#concept-n-noscript
+pub fn is_scripting_disabled(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    let (mut main_thread, node) = main_thread_and_node(cx, this);
+    hooks::scripting_is_disabled(&mut main_thread, node)
+}
+
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fae-form
 #[inline(always)]
 pub fn form_associated_element_form(cx: impl OnMainThread, this: &NodeCell) -> Option<NodeRef> {
@@ -1544,7 +1620,7 @@ pub fn computed_role(cx: impl OnMainThread, this: &NodeCell) -> Option<&'static 
 /// https://www.w3.org/TR/accname-1.2/#mapping_additional_nd_name
 pub fn accessible_name(cx: impl OnMainThread, this: &NodeCell) -> ak::Utf16String {
     let (mut main_thread, node) = main_thread_and_node(cx, this);
-    accessible_name::accessible_name(&mut main_thread, node, ShouldComputeRole::Yes).0
+    accessible_name::accessible_name(&mut main_thread, node).0
 }
 
 /// The aria-level of the element `this` or its default semantics for it, as it serializes: its integer value, or the
@@ -3664,6 +3740,30 @@ pub fn nonce(cx: impl OnMainThread, this: &NodeCell) -> ak::Utf16String {
     html_or_svg_element::nonce(node(cx, this))
 }
 
+/// The [[CryptographicNonce]] of the script element, where the element is nonceable.
+/// https://w3c.github.io/webappsec-csp/#is-element-nonceable
+pub fn cryptographic_nonce_if_nonceable(cx: impl OnMainThread, this: &NodeCell) -> Option<ak::Utf16String> {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    script::cryptographic_nonce_if_nonceable(&mut main_thread, element)
+}
+
+/// https://html.spec.whatwg.org/multipage/scripting.html#parser-inserted
+pub fn script_element_is_parser_inserted(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    script::is_parser_inserted(&mut main_thread, element)
+}
+
+/// Whether the element is in a shadow tree whose content is that of the user agent, which the shadow tree of a use
+/// element is not, as it holds clones of content of the document.
+pub fn is_in_shadow_tree_with_user_agent_content(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    super::queries::containing_shadow_root(node(cx, this)).is_some_and(|shadow_root| {
+        shadow_root.is_user_agent_internal_shadow_root()
+            && shadow_root
+                .host()
+                .is_none_or(|host| !host.class_id().is_a(NodeClassId::SVGUseElement))
+    })
+}
+
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#dom-noncedelement-nonce
 pub fn set_nonce(cx: impl OnMainThread, this: &NodeCell, value: ak::Utf16String) {
     let (mut main_thread, element) = main_thread_and_node(cx, this);
@@ -4462,6 +4562,11 @@ pub fn fullscreen_element(cx: impl OnMainThread, this: &NodeCell) -> Option<Node
     (candidate.root() == this_node.root()).then_some(candidate)
 }
 
+/// The Picture-in-Picture element of the node document of `this`, which is not retargeted against anything.
+pub fn picture_in_picture_element_of_document(cx: impl OnMainThread, this: &NodeCell) -> Option<NodeRef> {
+    node(cx, this).document().document_core().picture_in_picture_element()
+}
+
 /// https://w3c.github.io/picture-in-picture/#dom-documentorshadowroot-pictureinpictureelement
 pub fn picture_in_picture_element(cx: impl OnMainThread, this: &NodeCell) -> Option<NodeRef> {
     let this_node = node(cx, this);
@@ -4721,6 +4826,41 @@ pub unsafe fn begin_upgrading_an_element(
 /// The custom element registry of `element`, or null.
 pub fn custom_element_registry_of_element(cx: impl OnMainThread, element: &NodeCell) -> RawCustomElementRegistry {
     custom_element_registry::look_up_a_custom_element_registry(node(cx, element)).into()
+}
+
+/// Navigates `navigable` to `url` using `source_document`. Can run script.
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+pub fn navigate(
+    cx: impl OnMainThread,
+    navigable: NavigableRef,
+    url: &liburl_rust::Url,
+    source_document: &NodeCell,
+    params: &NavigateParams,
+) -> Result<(), SecurityError> {
+    let (mut main_thread, source_document) = main_thread_and_node(cx, source_document);
+    html_navigable::navigate(&mut main_thread, navigable, url, Some(source_document), params)
+}
+
+/// Runs "the end" for `document`, which the user agent acts as if it had stopped parsing. Can run script.
+/// https://html.spec.whatwg.org/multipage/parsing.html#the-end
+pub fn run_the_end_without_an_html_parser(_cx: impl OnMainThread, document: &NodeCell) {
+    the_end::run_the_end_without_an_html_parser(document);
+}
+
+/// Runs the focusing steps for `new_focus_target`, without a fallback target, focus trigger or options.
+/// https://html.spec.whatwg.org/multipage/interaction.html#focusing-steps
+pub fn run_focusing_steps(cx: impl OnMainThread, new_focus_target: &NodeCell) {
+    let (mut main_thread, new_focus_target) = main_thread_and_node(cx, new_focus_target);
+    html_focus::run_focusing_steps_for(&mut main_thread, new_focus_target);
+}
+
+/// The custom element registry of `document`, or null.
+pub fn custom_element_registry_of_document(cx: impl OnMainThread, document: &NodeCell) -> RawCustomElementRegistry {
+    node(cx, document)
+        .document_core()
+        .custom_element_registry()
+        .get()
+        .into()
 }
 
 /// The custom element definition of `element`, or null.
@@ -5378,6 +5518,20 @@ pub fn window_named_element(cx: impl OnMainThread, document: &NodeCell, name: &a
     }
 }
 
+/// Whether an element is among the named objects of the window whose associated Document is the document with the name.
+/// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-nameditem-filter
+pub fn window_has_named_element(cx: impl OnMainThread, document: &NodeCell, name: &ak::Utf16FlyString) -> bool {
+    let (main_thread, document) = main_thread_and_node(cx, document);
+    named_properties::window_has_named_element(&main_thread, document, name)
+}
+
+/// The names that elements contribute to the supported property names of the window whose associated Document is the
+/// document. https://html.spec.whatwg.org/multipage/nav-history-apis.html#named-access-on-the-window-object
+pub fn window_named_element_names(cx: impl OnMainThread, document: &NodeCell) -> Vec<ak::Utf16FlyString> {
+    let (main_thread, document) = main_thread_and_node(cx, document);
+    named_properties::window_named_element_names(&main_thread, document)
+}
+
 /// The supported property names of the document.
 /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem
 pub fn document_supported_property_names(cx: impl OnMainThread, document: &NodeCell) -> Vec<ak::Utf16FlyString> {
@@ -5526,6 +5680,11 @@ pub fn media_current_src(cx: impl OnMainThread, this: &NodeCell) -> ak::Utf16Str
     media_core_of(cx, this).current_src.to_utf16_string()
 }
 
+/// https://html.spec.whatwg.org/multipage/media.html#dom-navigator-canplaytype
+pub fn media_can_play_type(r#type: ak::Utf16StringUnits<'_>) -> libmedia_rust::media_support::MediaSupport {
+    crate::html::media::can_play_type(r#type)
+}
+
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-networkstate
 #[inline(always)]
 pub fn media_network_state(cx: impl OnMainThread, this: &NodeCell) -> u16 {
@@ -5550,19 +5709,98 @@ pub enum MediaFlag {
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-muted
     Muted,
     IsPlayingAudio,
+    HasEnabledPreferredAudioTrack,
+    HasSelectedPreferredVideoTrack,
+    PlaysMediaStream,
+    /// https://html.spec.whatwg.org/multipage/media.html#show-poster-flag
+    ShowPoster,
 }
 
-/// Whether the flag `flag` of `this`, a media element, is set.
+impl MediaFlag {
+    fn bit(self) -> u32 {
+        match self {
+            MediaFlag::Seeking => crate::html::media::MEDIA_SEEKING,
+            MediaFlag::Paused => crate::html::media::MEDIA_PAUSED,
+            MediaFlag::Ended => crate::html::media::MEDIA_ENDED,
+            MediaFlag::Muted => crate::html::media::MEDIA_MUTED,
+            MediaFlag::IsPlayingAudio => crate::html::media::MEDIA_IS_PLAYING_AUDIO,
+            MediaFlag::HasEnabledPreferredAudioTrack => crate::html::media::MEDIA_HAS_ENABLED_PREFERRED_AUDIO_TRACK,
+            MediaFlag::HasSelectedPreferredVideoTrack => crate::html::media::MEDIA_HAS_SELECTED_PREFERRED_VIDEO_TRACK,
+            MediaFlag::PlaysMediaStream => crate::html::media::MEDIA_PLAYS_MEDIA_STREAM,
+            MediaFlag::ShowPoster => crate::html::media::MEDIA_SHOW_POSTER,
+        }
+    }
+}
+
 #[inline(always)]
 pub fn media_flag(cx: impl OnMainThread, this: &NodeCell, flag: MediaFlag) -> bool {
-    let flag = match flag {
-        MediaFlag::Seeking => crate::html::media::MEDIA_SEEKING,
-        MediaFlag::Paused => crate::html::media::MEDIA_PAUSED,
-        MediaFlag::Ended => crate::html::media::MEDIA_ENDED,
-        MediaFlag::Muted => crate::html::media::MEDIA_MUTED,
-        MediaFlag::IsPlayingAudio => crate::html::media::MEDIA_IS_PLAYING_AUDIO,
-    };
-    media_core_of(cx, this).has(flag)
+    media_core_of(cx, this).has(flag.bit())
+}
+
+pub fn set_media_flag(cx: impl OnMainThread, this: &NodeCell, flag: MediaFlag, value: bool) {
+    media_core_of(cx, this).set(flag.bit(), value);
+}
+
+/// The objects of a media element.
+#[derive(Clone, Copy)]
+pub enum MediaObject {
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-error
+    Error,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-audiotracks
+    AudioTracks,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-videotracks
+    VideoTracks,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-texttracks
+    TextTracks,
+    /// https://w3c.github.io/media-source/#mediasource-attach
+    AttachedMediaSource,
+}
+
+/// The live cell of the object `object` of `this`, a media element, if it has one.
+#[inline(always)]
+pub fn media_object(cx: impl OnMainThread, this: &NodeCell, object: MediaObject) -> Option<NonNull<c_void>> {
+    let core = media_core_of(cx, this);
+    match object {
+        MediaObject::Error => core.error.get(),
+        MediaObject::AudioTracks => core.audio_tracks.get(),
+        MediaObject::VideoTracks => core.video_tracks.get(),
+        MediaObject::TextTracks => core.text_tracks.get(),
+        MediaObject::AttachedMediaSource => core.attached_media_source.get(),
+    }
+}
+
+/// The live cell of the video track that the playback of `this`, a media element, shows, if any.
+pub fn media_selected_video_track(cx: impl OnMainThread, this: &NodeCell) -> Option<NonNull<c_void>> {
+    media_core_of(cx, this).state.get()?.selected_video_track.get()
+}
+
+pub fn set_media_selected_video_track(cx: impl OnMainThread, this: &NodeCell, video_track: Option<InterfaceObjectRef>) {
+    let selected_video_track = &media_core_of(cx, this).state.ensure().selected_video_track;
+    match video_track {
+        Some(video_track) => selected_video_track.set(video_track.cell()),
+        None => selected_video_track.clear(),
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#dom-media-srcobject
+#[inline(always)]
+pub fn media_src_object(cx: impl OnMainThread, this: &NodeCell) -> Option<(MediaProviderKind, NonNull<c_void>)> {
+    // The srcObject IDL attribute, on getting, must return the element's assigned media provider object, if any, or
+    // null otherwise.
+    let core = media_core_of(cx, this);
+    let object = core.assigned_media_provider_object.get()?;
+    Some((core.assigned_media_provider_object_kind.get(), object))
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#dom-media-srcobject
+pub fn set_media_src_object(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    kind: MediaProviderKind,
+    object: Option<InterfaceObjectRef>,
+) -> MediaException {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media::set_src_object(&mut main_thread, element, kind, object)
 }
 
 pub fn set_media_ready_state(cx: impl OnMainThread, this: &NodeCell, ready_state: u8) {
@@ -5580,9 +5818,12 @@ pub fn set_media_seeking(cx: impl OnMainThread, this: &NodeCell, seeking: bool) 
     crate::html::media::set_seeking(&mut main_thread, element, seeking);
 }
 
-/// The numbers of a media element that its duration, defaultPlaybackRate, playbackRate and volume attributes return.
 #[derive(Clone, Copy)]
 pub enum MediaNumber {
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-currenttime
+    CurrentTime,
+    /// https://html.spec.whatwg.org/multipage/media.html#current-playback-position
+    CurrentPlaybackPosition,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-duration
     Duration,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-defaultplaybackrate
@@ -5591,6 +5832,8 @@ pub enum MediaNumber {
     PlaybackRate,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-volume
     Volume,
+    /// https://html.spec.whatwg.org/multipage/media.html#timeline-offset
+    TimelineOffset,
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-buffered
@@ -5608,21 +5851,175 @@ pub fn media_seekable_range(cx: impl OnMainThread, this: &NodeCell) -> Option<(f
 /// The number `number` of `this`, a media element.
 #[inline(always)]
 pub fn media_number(cx: impl OnMainThread, this: &NodeCell, number: MediaNumber) -> f64 {
-    let core = media_core_of(cx, this);
+    use crate::html::media;
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    let core = media::media_core(&element);
     match number {
+        MediaNumber::CurrentTime => media::current_time(&mut main_thread, element),
+        MediaNumber::CurrentPlaybackPosition => media::current_playback_position(&mut main_thread, element),
         MediaNumber::Duration => core.duration.get(),
         // NB: A media element whose assigned media provider object is a MediaStream always plays at the rate 1.0.
         //     https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
-        MediaNumber::DefaultPlaybackRate if core.has(crate::html::media::MEDIA_HAS_MEDIA_STREAM_PROVIDER) => 1.0,
+        MediaNumber::DefaultPlaybackRate if core.has_media_stream_provider() => 1.0,
         MediaNumber::DefaultPlaybackRate => core.default_playback_rate.get(),
         MediaNumber::PlaybackRate => core.effective_playback_rate(),
         MediaNumber::Volume => core.volume.get(),
+        MediaNumber::TimelineOffset => core.timeline_offset.get(),
     }
 }
 
-/// The steps of a media element that its setters and its load(), fastSeek() and pause() methods run.
+/// Queues a timeupdate event at `this`, a media element, as the time marches on steps do.
+/// https://html.spec.whatwg.org/multipage/media.html#time-marches-on
+pub fn queue_media_time_update_event_if_due(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media::queue_time_update_event_if_due(&mut main_thread, element);
+}
+
+/// Runs the step `step` of `this`, a media element, and answers what it asks, or false.
+pub fn media_step(cx: impl OnMainThread, this: &NodeCell, step: MediaStep) -> bool {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media::step(&mut main_thread, element, step)
+}
+
+/// Updates what `this`, a media element, represents where it is a video element.
+pub fn update_video_representation(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media::update_representation(&mut main_thread, element);
+}
+
+/// Sets the natural size of the video of `this`, a media element, where it is a video element.
+pub fn set_intrinsic_video_dimensions(cx: impl OnMainThread, this: &NodeCell, dimensions: Option<(u32, u32)>) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    if element.class_id() == NodeClassId::HTMLVideoElement {
+        crate::html::html_video_element::set_intrinsic_video_dimensions(&mut main_thread, element, dimensions);
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#dom-video-videowidth
+pub fn video_width(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    crate::html::html_video_element::video_width(node(cx, this))
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#dom-video-videoheight
+pub fn video_height(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    crate::html::html_video_element::video_height(node(cx, this))
+}
+
+/// Ends the algorithm that determines the poster frame of `this`, a video element, which then has none.
+pub fn clear_video_poster_frame(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, video) = main_thread_and_node(cx, this);
+    crate::html::html_video_element::set_poster_frame(&mut main_thread, video, None);
+}
+
+/// The live cell of the PictureInPictureWindow of `this`, a video element, if it has one.
+pub fn video_picture_in_picture_window(cx: impl OnMainThread, this: &NodeCell) -> Option<NonNull<c_void>> {
+    crate::html::html_video_element::picture_in_picture_window(node(cx, this))
+}
+
+/// Adds `promise`, a live WebIDL::Promise, to the pending promises of requestPictureInPicture() of `this`, a video
+/// element.
+pub fn append_pending_picture_in_picture_promise(cx: impl OnMainThread, this: &NodeCell, promise: NonNull<c_void>) {
+    crate::html::html_video_element::append_pending_picture_in_picture_promise(node(cx, this), promise);
+}
+
+/// https://wicg.github.io/video-rvfc/#dom-htmlvideoelement-requestvideoframecallback
+pub fn request_video_frame_callback(cx: impl OnMainThread, this: &NodeCell, callback: NonNull<c_void>) -> u32 {
+    let (mut main_thread, video) = main_thread_and_node(cx, this);
+    crate::html::html_video_element::request_video_frame_callback(&mut main_thread, video, callback)
+}
+
+/// https://wicg.github.io/video-rvfc/#dom-htmlvideoelement-cancelvideoframecallback
+pub fn cancel_video_frame_callback(cx: impl OnMainThread, this: &NodeCell, handle: u32) {
+    let (mut main_thread, video) = main_thread_and_node(cx, this);
+    crate::html::html_video_element::cancel_video_frame_callback(&mut main_thread, video, handle);
+}
+
+/// Whether a callback that `this`, a video element, runs is at the index, and its live WebIDL::CallbackType, or none if
+/// it was canceled.
+#[allow(clippy::option_option)]
+pub fn running_video_frame_request_callback(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    index: usize,
+) -> Option<Option<NonNull<c_void>>> {
+    crate::html::html_video_element::running_video_frame_request_callback(node(cx, this), index)
+}
+
+/// Runs the steps for a change of the enabled audio tracks or the selected video track of `this`, a media element.
+pub fn stop_suspending_media_download_after_a_track_change(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media_data::stop_suspending_the_download_after_a_track_change(&mut main_thread, element);
+}
+
+pub fn on_media_stream_active_change(cx: impl OnMainThread, this: &NodeCell, active: bool) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media_data::on_media_stream_active_change(&mut main_thread, element, active);
+}
+
+/// https://w3c.github.io/media-source/#buffer-monitoring
+pub fn update_media_ready_state(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media_data::update_ready_state(&mut main_thread, element);
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#durationChange
+pub fn set_media_duration(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    duration: f64,
+    playback_position_before_the_change: f64,
+) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media::set_duration(
+        &mut main_thread,
+        element,
+        duration,
+        Some(playback_position_before_the_change),
+    );
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#media-data-processing-steps-list
+pub fn update_media_stream_ready_state(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media_data::update_media_stream_ready_state(&mut main_thread, element);
+}
+
+/// Queues a media element task given `this` to run `steps`, which is kept until its document can run it.
+/// https://html.spec.whatwg.org/multipage/media.html#queue-a-media-element-task
+pub fn queue_a_media_element_task_kept_until_runnable(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    steps: impl FnOnce(&NodeCell) + 'static,
+) {
+    use crate::html::event_loop::task::{TaskRetention, queue_a_media_element_task};
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    queue_a_media_element_task(
+        &mut main_thread,
+        element,
+        TaskRetention::KeptUntilRunnable,
+        move |_, element| steps(element.cell()),
+    );
+}
+
+/// Appends `promise` to the list of pending play promises of `this`, a media element.
+/// https://html.spec.whatwg.org/multipage/media.html#list-of-pending-play-promises
+///
+/// # Safety
+///
+/// `promise` must be a live WebIDL::Promise.
+pub unsafe fn append_media_pending_play_promise(cx: impl OnMainThread, this: &NodeCell, promise: NonNull<c_void>) {
+    crate::html::media::append_pending_play_promise(node(cx, this), promise);
+}
+
+/// The steps of a media element that its setters and its load(), fastSeek(), play() and pause() methods run.
 #[derive(Clone, Copy)]
 pub enum MediaSteps {
+    /// https://html.spec.whatwg.org/multipage/media.html#internal-play-steps
+    InternalPlaySteps,
+    /// https://html.spec.whatwg.org/multipage/media.html#internal-pause-steps
+    InternalPauseSteps,
+    /// https://html.spec.whatwg.org/multipage/media.html#pending-text-track-change-notification-flag
+    TextTrackModeChanged,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-load
     Load,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-currenttime
@@ -5646,7 +6043,10 @@ pub fn media_steps(cx: impl OnMainThread, this: &NodeCell, steps: MediaSteps, va
     use crate::html::media;
     let (mut main_thread, element) = main_thread_and_node(cx, this);
     match steps {
-        MediaSteps::Load => return media::load(&mut main_thread, element, true),
+        MediaSteps::InternalPlaySteps => media::play_element(&mut main_thread, element),
+        MediaSteps::InternalPauseSteps => media::pause_element(&mut main_thread, element),
+        MediaSteps::TextTrackModeChanged => media::text_track_mode_changed(&mut main_thread, element),
+        MediaSteps::Load => return media::load(&mut main_thread, element),
         MediaSteps::SetCurrentTime => media::set_current_time(&mut main_thread, element, value),
         MediaSteps::FastSeek => media::fast_seek(&mut main_thread, element, value),
         MediaSteps::SetDefaultPlaybackRate => media::set_default_playback_rate(&mut main_thread, element, value),
@@ -5656,4 +6056,72 @@ pub fn media_steps(cx: impl OnMainThread, this: &NodeCell, steps: MediaSteps, va
         MediaSteps::Pause => media::pause(&mut main_thread, element),
     }
     MediaException::None
+}
+
+/// The fetch of the media resource of `this`, a media element, where its resource fetch algorithm runs in its remote
+/// mode.
+pub fn media_remote_fetch_data(cx: impl OnMainThread, this: &NodeCell) -> Option<std::rc::Rc<RemoteFetchData>> {
+    crate::html::media_data::remote_fetch_data(&node(cx, this))
+}
+
+/// Whether `fetch_generation` names the latest fetch of the media resource of `this`, a media element.
+pub fn media_is_current_fetch_generation(cx: impl OnMainThread, this: &NodeCell, fetch_generation: u32) -> bool {
+    crate::html::media_data::is_current_fetch_generation(&node(cx, this), fetch_generation)
+}
+
+/// Runs the steps that a failure of the resource fetch algorithm of `this`, a media element, returns to, with `message`
+/// for the MediaError.
+pub fn media_resource_fetch_failed(cx: impl OnMainThread, this: &NodeCell, message: ak::Utf16String) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media_data::resource_fetch_failed(&mut main_thread, element, message);
+}
+
+/// Queues the steps for where the fetch of the media resource of `this`, a media element, was interrupted.
+pub fn queue_media_interrupted_fetch_steps(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media_data::queue_interrupted_fetch_steps(&mut main_thread, element);
+}
+
+/// The steps of updateMedia for `this`, a media element.
+/// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-resource
+pub fn update_media(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    first_byte: u64,
+    response_is_cors_cross_origin: bool,
+    media_data: &[u8],
+) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media_data::update_media(
+        &mut main_thread,
+        element,
+        first_byte,
+        response_is_cors_cross_origin,
+        media_data,
+    );
+}
+
+/// The steps of processEndOfMedia for `this`, a media element.
+/// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-resource
+pub fn process_end_of_remote_media(cx: impl OnMainThread, this: &NodeCell, first_byte: u64, response_is_partial: bool) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media_data::process_end_of_remote_media(&mut main_thread, element, first_byte, response_is_partial);
+}
+
+/// Queues the media data processing steps that the end of stream algorithm of the MediaSource attached to `this`, a
+/// media element, runs.
+/// https://w3c.github.io/media-source/#end-of-stream-algorithm
+pub fn queue_media_source_failure_steps(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    failure_steps: MediaSourceFailureSteps,
+) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media_data::queue_media_source_failure_steps(&mut main_thread, element, failure_steps);
+}
+
+/// Runs the steps for where the metadata of the MediaSource attached to `this`, a media element, is known.
+pub fn media_source_metadata_available(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media_data::metadata_parsed(&mut main_thread, element, false);
 }

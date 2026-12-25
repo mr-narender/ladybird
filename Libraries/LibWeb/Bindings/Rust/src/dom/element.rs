@@ -12,7 +12,7 @@ use libweb_rust::dom::bindings::OnMainThreadByContract;
 
 use ak::{Utf16FlyString, Utf16String, Utf16StringUnits};
 use libjs_rust::api::{Gc, MarkedVec, Object, Trace, Utf16View};
-use libweb_rust::dom::cssom_view::{ElementScroll, LayoutMetric, element_scroll};
+use libweb_rust::dom::cssom_view::{self, ElementScroll, LayoutMetric, ScrollLayoutUpdate, element_scroll};
 
 use super::document::CppDocument;
 pub(crate) use super::document_or_shadow_root::{
@@ -136,6 +136,10 @@ impl CppElement {
         attributes::element_local_name(self.on_main_thread(), self.cell())
     }
 
+    pub(crate) fn namespace_uri(&self) -> Option<Utf16FlyString> {
+        attributes::element_namespace(self.on_main_thread(), self.cell())
+    }
+
     pub(crate) fn get_attribute_ns(
         &self,
         namespace: Option<&Utf16FlyString>,
@@ -177,6 +181,15 @@ impl CppElement {
     pub(crate) fn get_attribute(&self, name: &Utf16FlyString) -> Option<Utf16String> {
         // SAFETY: The element is live, and this runs on the main thread.
         unsafe { attributes::element_get_attribute_by_fly_name(self.cell(), name) }
+    }
+
+    /// Whether the shadow-including root of the element is the document.
+    /// https://dom.spec.whatwg.org/#concept-shadow-including-root
+    pub(crate) fn shadow_including_root_is(&self, document: &CppDocument) -> bool {
+        core::ptr::eq(
+            dom_bindings::get_root_node(self.on_main_thread(), self.cell(), true).cell(),
+            document.cell(),
+        )
     }
 
     /// https://dom.spec.whatwg.org/#concept-node-document
@@ -745,7 +758,6 @@ enum ElementObject {
 
 unsafe extern "C" {
     fn web_dom_element_object(element: *mut c_void, which: ElementObject) -> *mut c_void;
-    fn web_dom_element_check_visibility(element: *mut c_void, flags: u8) -> bool;
 }
 
 /// The object of the element, which is the cell of an interface implemented in Rust.
@@ -907,16 +919,21 @@ pub(crate) fn insert_adjacent_text(
 /// https://drafts.csswg.org/cssom-view/#dom-element-checkvisibility
 pub(crate) fn check_visibility(
     this: &DomNode,
-    _: &BrandedCallContext<'_>,
+    cx: &BrandedCallContext<'_>,
     options: CheckVisibilityOptions,
 ) -> WebIdlResult<bool> {
-    let flags = u8::from(options.check_opacity)
-        | (u8::from(options.check_visibility_css) << 1)
-        | (u8::from(options.content_visibility_auto) << 2)
-        | (u8::from(options.opacity_property) << 3)
-        | (u8::from(options.visibility_property) << 4);
-    // SAFETY: The node is a live element.
-    Ok(unsafe { web_dom_element_check_visibility(this.as_ptr(), flags) })
+    let options = libweb_rust::dom::element_visibility::CheckVisibilityOptions {
+        check_opacity: options.check_opacity,
+        check_visibility_css: options.check_visibility_css,
+        content_visibility_auto: options.content_visibility_auto,
+        opacity_property: options.opacity_property,
+        visibility_property: options.visibility_property,
+    };
+    Ok(libweb_rust::dom::element_visibility::check_visibility(
+        cx,
+        this.cell(),
+        options,
+    ))
 }
 
 fn scroll_with_options(
@@ -977,12 +994,12 @@ pub(crate) fn scroll_into_view(
     let (behavior, block, inline, container) = match arg {
         BooleanOrScrollIntoViewOptions::Boolean(align_to_top) => (
             ScrollBehavior::Auto,
-            if align_to_top {
+            Some(if align_to_top {
                 ScrollLogicalPosition::Start
             } else {
                 ScrollLogicalPosition::End
-            },
-            ScrollLogicalPosition::Nearest,
+            }),
+            Some(ScrollLogicalPosition::Nearest),
             ScrollIntoViewContainer::All,
         ),
         BooleanOrScrollIntoViewOptions::ScrollIntoViewOptions(options) => (
@@ -998,11 +1015,27 @@ pub(crate) fn scroll_into_view(
         ScrollLogicalPosition::End => ScrollIntoViewAlignment::End,
         ScrollLogicalPosition::Nearest => ScrollIntoViewAlignment::Nearest,
     };
+    // INTEROP: Where the options leave block or inline out, the element's scroll-snap-align in that axis decides it,
+    //          as in other engines, and otherwise block is "start" and inline is "nearest".
+    let (snap_block, snap_inline) = if block.is_none() || inline.is_none() {
+        cssom_view::update_layout_for_scroll(this.on_main_thread(), this.cell(), ScrollLayoutUpdate::ScrollIntoView);
+        cssom_view::scroll_snap_align_positions(this.on_main_thread(), this.cell())
+    } else {
+        (None, None)
+    };
+    let block = block
+        .map(alignment)
+        .or(snap_block)
+        .unwrap_or(ScrollIntoViewAlignment::Start);
+    let inline = inline
+        .map(alignment)
+        .or(snap_inline)
+        .unwrap_or(ScrollIntoViewAlignment::Nearest);
     scroll_element_into_view(
         this.cell(),
         behavior.into(),
-        alignment(block),
-        alignment(inline),
+        block,
+        inline,
         matches!(container, ScrollIntoViewContainer::Nearest),
         Some(promise),
         ScrollIntoViewMode::Always,

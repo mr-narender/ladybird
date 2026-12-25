@@ -192,7 +192,7 @@ BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_browsi
         as<WindowEnvironmentSettingsObject>(relevant_settings_object(*window)).cross_origin_isolated_capability());
 
     // 15. Let document be a new Document, with:
-    auto document = HTML::HTMLDocument::create(page, *window);
+    auto document = DOM::Document::create<HTMLDocument>(page, *window);
 
     // Non-standard
     window->set_associated_document(*document);
@@ -242,8 +242,19 @@ BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_browsi
 
     // 17. Set document's internal ancestor origin objects list to the result of running the internal ancestor origin
     //     objects list creation steps given document and iframeReferrerPolicy.
-    document->set_internal_ancestor_origin_objects_list(document->internal_ancestor_origin_objects_list_creation_steps(iframe_referrer_policy, embedder));
-    document->set_internal_ancestor_origin_objects_list_iframe_referrer_policy(iframe_referrer_policy);
+    // NB: embedder's node document is document's container document.
+    if (embedder) {
+        auto& container_document = embedder->document();
+        VERIFY(container_document.is_fully_active());
+
+        // AD-HOC: A document that was not created in a browsing context, such as the document of an SVG image, has no
+        //         list. We treat it as a document without ancestors.
+        document->set_container_document_origins(DOM::ContainerDocumentOrigins {
+            .origin = container_document.origin(),
+            .internal_ancestor_origin_objects_list = container_document.internal_ancestor_origin_objects_list().value_or({}),
+        });
+    }
+    document->set_internal_ancestor_origin_objects_list(DOM::internal_ancestor_origin_objects_list_creation_steps(document->origin(), document->container_document_origins(), iframe_referrer_policy));
 
     // 18. Set document's ancestor origins list to the result of running the ancestor origins list creation steps given document.
     document->set_ancestor_origins_list(document->ancestor_origins_list_creation_steps());

@@ -15,6 +15,7 @@
 //! that differs from the raw value, in its TextAreaCore, along with the value before the first user edit that no change
 //! event has committed yet, and the parts of the shadow tree that shows the value.
 
+use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::dom::dispatch::{CHANGE, EVENT_INIT_BUBBLES, fire_an_event};
 use crate::dom::entry_node::EntryNode;
 use crate::dom::shadow_root::create_user_agent_shadow_root;
@@ -38,7 +39,6 @@ use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
 use crate::dom::element_steps::ChildrenChangeKind;
 use crate::dom::hooks;
-use crate::dom::hooks::FocusStep;
 use crate::dom::layout_invalidation::LayoutUpdateReason;
 use crate::dom::layout_invalidation::set_needs_layout_update;
 use crate::dom::layout_invalidation::set_needs_repaint;
@@ -59,6 +59,7 @@ use crate::html::constraint_validation::VALIDITY_STOP_AT_FIRST;
 use crate::html::constraint_validation::VALIDITY_TOO_LONG;
 use crate::html::constraint_validation::VALIDITY_TOO_SHORT;
 use crate::html::constraint_validation::VALIDITY_VALUE_MISSING;
+use crate::html::focus::{FocusTrigger, last_focus_trigger, meets_focusable_area_rendering_requirements};
 use crate::html::form_controls::is_disabled_form_control;
 use crate::html::form_controls::non_negative_attribute;
 use crate::html::html_element::set_attribute_value;
@@ -421,7 +422,7 @@ fn replace_value(
         return false;
     }
     // AD-HOC: Changing the value may change which validity pseudo-classes match.
-    hooks::invalidate_style_after_validity_change(main_thread, text_area);
+    invalidate_after_validity_change(main_thread, text_area);
     show_value(main_thread, text_area);
     text_area_step(
         main_thread,
@@ -522,7 +523,7 @@ pub(crate) fn reset_algorithm(main_thread: &mut MainThread<'_>, text_area: NodeR
     set_raw_value(main_thread, text_area, value, CarriageReturns::Possible);
 
     // AD-HOC: Resetting may change the value and the user validity, affecting which validity pseudo-classes match.
-    hooks::invalidate_style_after_validity_change(main_thread, text_area);
+    invalidate_after_validity_change(main_thread, text_area);
     show_value(main_thread, text_area);
 }
 
@@ -579,19 +580,13 @@ fn text_area_step(_: &mut MainThread<'_>, text_area: NodeRef, step: TextAreaStep
 /// https://html.spec.whatwg.org/multipage/semantics-other.html#concept-element-disabled
 pub(crate) fn is_focusable(main_thread: &mut MainThread<'_>, text_area: NodeRef) -> bool {
     !is_disabled_form_control(main_thread, text_area)
-        && hooks::focus_step(
-            main_thread,
-            text_area,
-            FocusStep::MeetsFocusableAreaRenderingRequirements,
-        )
-        .0
+        && meets_focusable_area_rendering_requirements(main_thread, text_area)
 }
 
 pub(crate) fn focus_change_steps(main_thread: &mut MainThread<'_>, text_area: NodeRef, has_focus: bool) {
     if has_focus {
         let document = text_area.document();
-        let given_by_user = hooks::focus_step(main_thread, document, FocusStep::FocusWasGivenByPointer).0
-            || hooks::focus_step(main_thread, document, FocusStep::FocusWasGivenByKeyboard).0;
+        let given_by_user = matches!(last_focus_trigger(document), FocusTrigger::Click | FocusTrigger::Key);
         web_authentication_field_received_focus(main_thread, text_area, given_by_user);
 
         if text_node(&text_area).is_none() {
@@ -823,6 +818,7 @@ pub(crate) fn children_changed_steps(
     text_area: NodeRef,
     _: ChildrenChangeKind,
     _: Option<NodeRef>,
+    _: Option<NodeRef>,
 ) {
     // The children changed steps for textarea elements must, if the element's dirty value flag is false,
     // set the element's raw value to its child text content.
@@ -885,7 +881,7 @@ pub(crate) fn attribute_change_steps(
     // AD-HOC: A change to any of these attributes can change whether the element satisfies its constraints, and
     //         therefore which validity pseudo-classes match.
     if matches!(local_name, b"required" | b"maxlength" | b"minlength") {
-        hooks::invalidate_style_after_validity_change(main_thread, text_area);
+        invalidate_after_validity_change(main_thread, text_area);
     }
 }
 

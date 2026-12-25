@@ -37,7 +37,7 @@ Core::AnonymousBuffer share_encoded_data(ReadonlyBytes encoded_data)
     return buffer.release_value();
 }
 
-NonnullRefPtr<Core::Promise<DecodedImage>> Client::decode_image(Core::AnonymousBuffer encoded_data, Function<ErrorOr<void>(DecodedImage&)> on_resolved, Function<void(Error&)> on_rejected, Optional<Gfx::IntSize> ideal_size, Optional<ByteString> mime_type, Optional<u64> still_frame_byte_limit)
+NonnullRefPtr<Core::Promise<DecodedImage>> Client::decode_image(Core::AnonymousBuffer encoded_data, Function<ErrorOr<void>(DecodedImage&)> on_resolved, Function<void(Error&)> on_rejected, Optional<Gfx::IntSize> ideal_size)
 {
     verify_event_loop();
     auto promise = Core::Promise<DecodedImage>::construct();
@@ -51,8 +51,7 @@ NonnullRefPtr<Core::Promise<DecodedImage>> Client::decode_image(Core::AnonymousB
         return promise;
     }
 
-    auto may_leave_out_frame = still_frame_byte_limit.has_value() ? MayLeaveOutFrame::Yes : MayLeaveOutFrame::No;
-    async_decode_image(move(encoded_data), ideal_size, mime_type, still_frame_byte_limit, m_decodes.track([this, promise, may_leave_out_frame](IPC::ReplyOr<ImageDecoder::ImageResult> response) {
+    async_decode_image(move(encoded_data), ideal_size, {}, m_decodes.track([promise](IPC::ReplyOr<ImageDecoder::ImageResult> response) {
         if (response.is_error()) {
             promise->reject(Error::from_string_literal("ImageDecoder disconnected"));
             return;
@@ -63,82 +62,16 @@ NonnullRefPtr<Core::Promise<DecodedImage>> Client::decode_image(Core::AnonymousB
             promise->reject(Error::from_string_literal("Image decoding failed or aborted"));
             return;
         }
-        finish_decode(*promise, move(result.get<ImageDecoder::ImageData>()), may_leave_out_frame);
+
+        // The decoder parses untrusted data, so its replies are checked rather than trusted.
+        auto& image = result.get<ImageDecoder::ImageData>();
+        if (image.first_frame.has_value() && !image.frame_durations.is_empty())
+            promise->resolve(move(image));
+        else
+            promise->reject(Error::from_string_literal("Malformed image decoder reply"));
     }));
 
     return promise;
-}
-
-ErrorOr<DecodedFirstFrame> Client::decode_first_frame_synchronously(Core::AnonymousBuffer encoded_data, Optional<ByteString> mime_type)
-{
-    verify_event_loop();
-    if (!encoded_data.is_valid())
-        return Error::from_string_literal("No encoded data");
-
-    auto response_or_error = try_decode_first_frame_synchronously(move(encoded_data), move(mime_type));
-    if (response_or_error.is_error())
-        return Error::from_string_literal("ImageDecoder disconnected");
-    auto response = response_or_error.release_value();
-
-    // NB: The decoder parses untrusted data, so its reply is checked rather than trusted.
-    auto bitmaps = response.take_bitmaps().bitmaps;
-    if (bitmaps.size() != 1 || !bitmaps[0])
-        return Error::from_string_literal("Image decoding failed");
-    return DecodedFirstFrame { bitmaps[0].release_nonnull(), response.take_color_profile(), response.take_gain_map() };
-}
-
-void Client::finish_decode(Core::Promise<DecodedImage>& promise, ImageDecoder::ImageData data, MayLeaveOutFrame may_leave_out_frame)
-{
-    verify_event_loop();
-    auto& [is_animated, loop_count, bitmap_sequence, durations, scale, color_space, gain_map, natural_size, can_decode_at_reduced_sizes] = data;
-    auto& bitmaps = bitmap_sequence.bitmaps;
-    auto reject = [&](StringView message) {
-        promise.reject(Error::from_string_view(message));
-    };
-
-    if (may_leave_out_frame == MayLeaveOutFrame::Yes && bitmaps.is_empty() && !is_animated) {
-        if (natural_size.is_empty() || Gfx::Bitmap::size_would_overflow(Gfx::BitmapFormat::BGRA8888, natural_size)) {
-            reject("Malformed image decoder reply"sv);
-            return;
-        }
-        DecodedImage image;
-        image.natural_size = natural_size;
-        image.can_decode_at_reduced_sizes = can_decode_at_reduced_sizes;
-        promise.resolve(move(image));
-        return;
-    }
-
-    // The decoder parses untrusted data, so its replies are checked rather than trusted. Every frame has a duration, also
-    // those of an animated image, of which only the first is sent.
-    auto has_expected_frames = is_animated ? bitmaps.size() == 1 && durations.size() > 1 : durations.size() == bitmaps.size();
-    if (bitmaps.is_empty() || !has_expected_frames) {
-        reject("Malformed image decoder reply"sv);
-        return;
-    }
-
-    DecodedImage image;
-    image.is_animated = is_animated;
-    image.loop_count = loop_count;
-    image.scale = scale;
-    image.frames.ensure_capacity(bitmaps.size());
-    image.color_space = move(color_space);
-    if (!is_animated && bitmaps.size() == 1)
-        image.gain_map = move(gain_map);
-    image.natural_size = natural_size;
-    image.can_decode_at_reduced_sizes = can_decode_at_reduced_sizes;
-
-    for (size_t i = 0; i < bitmaps.size(); ++i) {
-        if (!bitmaps[i]) {
-            reject("Invalid bitmap"sv);
-            return;
-        }
-
-        image.frames.empend(bitmaps[i].release_nonnull(), durations[i]);
-    }
-
-    if (is_animated)
-        image.all_durations = move(durations);
-    promise.resolve(move(image));
 }
 
 void Client::verify_event_loop() const

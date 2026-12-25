@@ -52,6 +52,7 @@ unsafe extern "C" {
         flush_deferred_geometry_transaction: bool,
     );
     fn web_css_is_in_style_stabilization_epoch(document: &NodeCell) -> bool;
+    pub(crate) fn web_css_record_element_id_changed(element: &NodeCell);
 }
 
 /// How a take-in treats the children of an element that arrives in a display:none subtree. They have no boxes, and their
@@ -93,7 +94,7 @@ pub(crate) struct Arrivals {
 
 impl Arrivals {
     /// libweb_rust reads from the document whether a connecting node that waits to arrive with its parent element needs
-    /// an arrival of its own recorded, see Node::inserted().
+    /// an arrival of its own recorded, see dom::node::insertion_steps().
     fn publish(&self, document: NodeRef) {
         document.document_core().set_rust_style_flag(
             DOCUMENT_STYLE_NOTES_ARRIVALS_WITHOUT_WAITING_CHILDREN,
@@ -874,20 +875,23 @@ pub unsafe extern "C" fn style_engine_pending_arrivals_cannot_affect_chain(
 }
 
 /// Notes that `node`, a connected element or Text node without an identity, waits to arrive.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_node_connected(node: EntryNode<'_>) {
-    let (main_thread, node) = node.enter();
+pub(crate) fn record_connected_node_waits_to_arrive(main_thread: &MainThread<'_>, node: NodeRef) {
     if let Some(host) = tracking_host(&node)
         && node.style_node_id().is_none()
     {
-        record_node_connected(&main_thread, host, node);
+        record_node_connected(main_thread, host, node);
     }
 }
 
-/// Notes that the subtree under `root`, which connects, waits to arrive.
+/// See [`record_subtree_connecting`], for C++.
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_record_subtree_connecting(root: EntryNode<'_>) {
     let (_, root) = root.enter();
+    record_subtree_connecting(root);
+}
+
+/// Notes that the subtree under `root`, which connects, waits to arrive.
+pub(crate) fn record_subtree_connecting(root: NodeRef) {
     if let Some(parent) = root.parent()
         && let Some(host) = tracking_host(&parent)
     {
@@ -916,7 +920,7 @@ fn record_waiting_element_change(element: NodeRef, reaches_anchor: impl FnOnce(&
 ///
 /// # Safety
 ///
-/// As for [`style_engine_record_node_connected`], and `name` must be the raw identity of a live `AK::Utf16FlyString`.
+/// `name` must be the raw identity of a live `AK::Utf16FlyString`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn style_engine_record_waiting_element_name_changed(
     element: EntryNode<'_>,
@@ -931,15 +935,13 @@ pub unsafe extern "C" fn style_engine_record_waiting_element_name_changed(
 }
 
 /// Notes that the classes of `element` changed.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_waiting_element_classes_changed(element: EntryNode<'_>) {
-    let (main_thread, element) = element.enter();
+pub(crate) fn record_waiting_element_classes_changed(main_thread: &MainThread<'_>, element: NodeRef) {
     let folds = element.document_core().in_quirks_mode();
     record_waiting_element_change(element, |keys| {
         keys.reached_by_any_arrival
             || (!keys.names.is_empty()
                 && element
-                    .read(&main_thread)
+                    .read(main_thread)
                     .as_element()
                     .expect("the node is an element")
                     .classes()
@@ -953,13 +955,6 @@ pub(super) fn record_waiting_element_state_changed(element: NodeRef, fact: u8) {
     record_waiting_element_change(element, |keys| {
         keys.reached_by_any_arrival || keys.states.contains(&fact)
     });
-}
-
-/// Records that `element` is now `:empty` as `is_empty` says.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_element_emptiness(element: EntryNode<'_>, is_empty: bool) {
-    let (_main_thread, element) = element.enter();
-    super::dom_inputs::record_element_emptiness(element, is_empty);
 }
 
 /// What changed of an element that the style engine publishes facts from.
@@ -987,7 +982,14 @@ pub enum ElementInputChange {
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_record_element_input_changed(element: EntryNode<'_>, change: ElementInputChange) {
     let (mut main_thread, element) = element.enter();
-    let main_thread = &mut main_thread;
+    record_element_input_changed(&mut main_thread, element, change);
+}
+
+pub(crate) fn record_element_input_changed(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    change: ElementInputChange,
+) {
     match change {
         ElementInputChange::Language => language_inputs::invalidate_style_after_language_change(main_thread, element),
         ElementInputChange::DirAttribute => {

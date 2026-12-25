@@ -69,13 +69,16 @@ pub static NATIVE_FUNCTION_METHODS: ObjectMethods = ObjectMethods {
 
 define_cell!(NativeFunction, Object, extends: [FunctionObject, Object], methods: NATIVE_FUNCTION_METHODS);
 
-// SAFETY: The realm is the only cell a NativeFunction adds to its FunctionObject; the names are strings.
-unsafe impl Trace for NativeFunction {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.base.trace(visitor);
-        self.realm.trace(visitor);
-    }
-}
+// SAFETY: The realm is the only cell a NativeFunction adds to its FunctionObject; the names are strings, and the Object
+//         traces the inline storage.
+libgc_api::trace_fields!(unsafe NativeFunction {
+    base,
+    realm;
+    untraced: inline_named_storage,
+    name,
+    initial_name,
+    raw_native_function_index,
+});
 
 impl Deref for NativeFunction {
     type Target = FunctionObject;
@@ -847,11 +850,7 @@ define_cell!(
 );
 
 // SAFETY: The index is a number; everything else is the NativeFunction's.
-unsafe impl Trace for RawNativeFunction {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.base.trace(visitor);
-    }
-}
+libgc_api::trace_fields!(unsafe RawNativeFunction { base });
 
 impl Deref for RawNativeFunction {
     type Target = NativeFunction;
@@ -984,11 +983,7 @@ define_cell!(
 );
 
 // SAFETY: The offsets are numbers; everything else is the RawNativeFunction's.
-unsafe impl Trace for DirectGetterFunction {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.base.trace(visitor);
-    }
-}
+libgc_api::trace_fields!(unsafe DirectGetterFunction { base; untraced: descriptor });
 
 impl Deref for DirectGetterFunction {
     type Target = RawNativeFunction;

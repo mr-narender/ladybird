@@ -187,8 +187,6 @@ ViewImplementation::ViewImplementation(IsPrivate is_private)
         if (on_tab_indicator_change)
             on_tab_indicator_change(indicator, visible);
     };
-
-    ExtensionTabs::view_did_open(*this);
 }
 
 ViewImplementation::~ViewImplementation()
@@ -557,6 +555,13 @@ void ViewImplementation::did_change_active_document(Badge<CanonicalTraversable>)
         on_find_in_page(0, {});
 }
 
+// A Back or Forward press applies to the tab, so it goes on to the document that an earlier press led to.
+void ViewImplementation::did_traverse_to_another_document(Badge<CanonicalTraversable>, Web::HTML::CrossProcessId previous_document_id)
+{
+    if (m_history_input_document_id == previous_document_id)
+        m_history_input_document_id = traversable().active_document().id();
+}
+
 void ViewImplementation::update_displayed_url()
 {
     auto displayed_url = url();
@@ -864,7 +869,7 @@ DiscardBlockers ViewImplementation::discard_blockers(DiscardReason reason, Monot
         if (m_changed_favicon_while_hidden)
             blockers |= DiscardBlockers::ChangedFaviconWhileHidden;
         if (auto origin = permission_origin(); !origin.is_opaque()) {
-            if (session().permission_manager->effective_state(Web::Permissions::PermissionName::Notifications, origin) == Web::Permissions::EffectiveState::Granted)
+            if (session().permission_manager->site_permission(Web::Permissions::PermissionName::Notifications, origin).effective_state == Web::Permissions::EffectiveState::Granted)
                 blockers |= DiscardBlockers::MayShowNotifications;
         } else {
             // NB: A file: page's grant goes away with the page, so it would not even come back with the tab.
@@ -1431,6 +1436,13 @@ void ViewImplementation::did_commit_history_step()
     update_navigation_action_state();
 }
 
+void ViewImplementation::did_resume_history_traversal(size_t previous_step_index)
+{
+    // A press made before the page went on with the traversal counts from the step it reached.
+    if (m_history_input_step_index == previous_step_index)
+        m_history_input_step_index = traversable().effective_current_session_history_step_index();
+}
+
 void ViewImplementation::did_finish_history_traversal(Web::HTML::CrossProcessId operation_id)
 {
     m_history_input_step_index = traversable().effective_current_session_history_step_index();
@@ -1739,7 +1751,7 @@ void ViewImplementation::enqueue_input_event(Web::InputEvent event)
     // prevented the default event behavior, at which point we either discard or handle that event, and then try to
     // process the next one.
     Web::set_input_event_id(event, m_next_input_event_id++);
-    m_pending_input_events.append({ move(event), page() });
+    m_pending_input_events.append({ .event = move(event), .endpoint = page(), .tab_page = page() });
 
     auto& pending = m_pending_input_events.last();
     if (gives_user_activation) {
@@ -1759,10 +1771,11 @@ void ViewImplementation::enqueue_input_event(Web::InputEvent event)
 
     pending.history_delta = history_traversal_delta(pending.event);
     if (pending.history_delta) {
-        pending.shortcut_document = traversable().active_document();
+        auto document_id = traversable().active_document().id();
         auto step_index = traversable().effective_current_session_history_step_index();
-        if (step_index != m_history_input_step_index) {
+        if (document_id != m_history_input_document_id || step_index != m_history_input_step_index) {
             m_first_history_input_id = Web::input_event_id(pending.event);
+            m_history_input_document_id = document_id;
             m_history_input_step_index = step_index;
         }
     } else if (key && key->type == Web::KeyEvent::Type::KeyDown && Application::has_extension_registry() && !Application::extension_registry().extensions().is_empty()) {
@@ -1774,6 +1787,9 @@ void ViewImplementation::enqueue_input_event(Web::InputEvent event)
 // Input waits for the compositor to finish scrolling for a key, so later input cannot overtake it.
 void ViewImplementation::send_queued_input_events()
 {
+    // A page whose process is gone still displays the tab until another page takes its place.
+    drop_input_events_if([](auto const& pending) { return !pending.endpoint->is_open(); }, FinishDroppedInput::Yes);
+
     bool awaiting_scroll_change = false;
     bool has_earlier_pinch_yet_to_zoom = false;
     for (size_t index = 0; index < m_pending_input_events.size(); ++index) {
@@ -2129,7 +2145,9 @@ void ViewImplementation::did_finish_handling_input_event(Badge<WebContentPage>, 
 void ViewImplementation::finish_input_event(PendingInputEvent const& pending, Web::EventResult event_result)
 {
     auto traverse = [&] {
-        if (pending.endpoint->is_open() && page().is_open() && pending.shortcut_document.ptr() == &traversable().active_document()
+        // A frame can cancel a press and be removed before it answers, so its press is dropped.
+        auto lost_answer = !pending.endpoint->is_open() && pending.endpoint != pending.tab_page;
+        if (!lost_answer && page().is_open() && m_history_input_document_id == traversable().active_document().id()
             && Web::input_event_id(pending.event) >= m_first_history_input_id
             && m_history_input_step_index == traversable().effective_current_session_history_step_index())
             traverse_the_history_by_delta_impl(pending.history_delta, nullptr);
@@ -2271,17 +2289,23 @@ bool ViewImplementation::take_input_to_open_link_in_new_tab(Badge<WebContentPage
 
 void ViewImplementation::did_lose_input_event_endpoint(Badge<WebContentPage>, WebContentPage& page, WebContentProcessLost process_lost)
 {
+    drop_input_events_if([&](auto const& pending) { return pending.endpoint.ptr() == &page; },
+        process_lost == WebContentProcessLost::Yes ? FinishDroppedInput::No : FinishDroppedInput::Yes);
+    send_queued_input_events();
+}
+
+void ViewImplementation::drop_input_events_if(Function<bool(PendingInputEvent const&)> const& should_drop, FinishDroppedInput finish_dropped_input)
+{
     Vector<PendingInputEvent> dropped;
     m_pending_input_events.remove_all_matching([&](PendingInputEvent& pending) {
-        if (pending.endpoint.ptr() != &page)
+        if (!should_drop(pending))
             return false;
         auto event_id = Web::input_event_id(pending.event);
         m_inputs_to_open_links_in_new_tabs.remove_all_matching([&](auto const& input) { return input.event_id == event_id; });
-        if (process_lost == WebContentProcessLost::No && (pending.event.has<Web::KeyEvent>() || pending.event.has<Web::MouseEvent>()))
+        if (finish_dropped_input == FinishDroppedInput::Yes && (pending.event.has<Web::KeyEvent>() || pending.event.has<Web::MouseEvent>()))
             dropped.append(move(pending));
         return true;
     });
-    send_queued_input_events();
     if (dropped.is_empty())
         return;
 
@@ -2598,14 +2622,13 @@ NonnullRefPtr<Core::Promise<ByteString>> ViewImplementation::selected_text()
     return promise;
 }
 
-NonnullRefPtr<Core::Promise<Optional<String>>> ViewImplementation::selected_text_with_whitespace_collapsed()
+// The selected text with its white space collapsed, or none where nothing is left.
+static Optional<String> selection_with_whitespace_collapsed(StringView selection)
 {
-    return selected_text()->map<Optional<String>>([](auto& selection) -> Optional<String> {
-        auto collapsed_selection = MUST(Web::Infra::strip_and_collapse_whitespace(selection));
-        if (collapsed_selection.is_empty())
-            return {};
-        return collapsed_selection;
-    });
+    auto collapsed_selection = MUST(Web::Infra::strip_and_collapse_whitespace(selection));
+    if (collapsed_selection.is_empty())
+        return {};
+    return collapsed_selection;
 }
 
 NonnullRefPtr<Core::Promise<Optional<DictionaryLookup>>> ViewImplementation::request_dictionary_lookup(Optional<Web::DevicePixelPoint> position)
@@ -4440,6 +4463,11 @@ void ViewImplementation::update_zoom()
 
 void ViewImplementation::apply_zoom_for_current_host()
 {
+    // A popup can fill its entire size limit in CSS pixels. Applying the browser's page zoom would put part of it
+    // outside the viewport, even at the end of its own scroll range.
+    if (is_extension_popup())
+        return;
+
     auto zoom_level = Application::settings().zoom_for_host(current_host_for_settings(), m_is_private);
     m_zoom_level_of_host = zoom_level;
     if (zoom_level == m_zoom_level)
@@ -4494,6 +4522,7 @@ ErrorOr<void> ViewImplementation::initialize_tab(Web::HTML::VisibilityState syst
 
     if (m_window_handle.is_empty()) {
         m_window_handle = generate_random_uuid();
+        ExtensionTabs::view_did_open(*this);
         if (is_exposed_to_webdriver()) {
             Application::the().notify_webdriver_window_created(m_window_handle);
 
@@ -5433,7 +5462,7 @@ JsonValue ViewImplementation::webdriver_session_history() const
     serialized.set("currentURL"sv, url().serialize());
     serialized.set("displayedURL"sv, m_displayed_url.serialize());
     serialized.set("title"sv, m_title.to_utf8());
-    serialized.set("webContentProcessID"sv, page().client().pid());
+    serialized.set("webContentProcessID"sv, page().is_open() ? JsonValue { page().client().pid() } : JsonValue {});
     serialized.set("backButtonEnabled"sv, m_can_navigate_back);
     serialized.set("forwardButtonEnabled"sv, m_can_navigate_forward);
     serialized.set("crashOverlayActive"sv, crash_overlay_active());
@@ -6038,7 +6067,7 @@ Vector<SitePermissionRow> ViewImplementation::site_permission_rows() const
 
     Vector<SitePermissionRow> rows;
     for (auto name : Web::Permissions::PERMISSION_NAMES) {
-        auto decision = manager.decision(name, origin);
+        auto decision = manager.site_permission(name, origin).decision;
         rows.append({
             .name = name,
             .decision = decision,
@@ -6382,6 +6411,9 @@ NonnullRefPtr<Core::Promise<LexicalPath>> ViewImplementation::take_screenshot(Sc
         break;
     }
 
+    if (!page().is_open())
+        return Core::Promise<LexicalPath>::rejected(Error::from_string_literal("The page has no process to paint a screenshot"));
+
     auto promise = Core::Promise<LexicalPath>::construct();
     m_pending_screenshot = promise;
     page().async_take_document_screenshot(request_screenshot_of_page(), type == ScreenshotType::Visible);
@@ -6407,6 +6439,11 @@ NonnullRefPtr<Core::Promise<LexicalPath>> ViewImplementation::take_dom_node_scre
         // For simplicity, only allow taking one screenshot at a time for now. Revisit if we need
         // to allow spamming screenshot requests for some reason.
         promise->reject(Error::from_string_literal("A screenshot request is already in progress"));
+        return promise;
+    }
+
+    if (!page().is_open()) {
+        promise->reject(Error::from_string_literal("The page has no process to paint a screenshot"));
         return promise;
     }
 
@@ -6813,13 +6850,14 @@ void ViewImplementation::did_request_page_context_menu(Badge<WebContentPage>, We
             if (!weak_this || request_id != weak_this->m_context_menu_request_id)
                 return;
 
-            auto open_menu = [weak_this, request_id, content_position, for_input_events_target, lookup, makes_link_to_highlight](Optional<String> selected_text, Web::PageId selection_page) {
+            auto open_menu = [weak_this, request_id, content_position, for_input_events_target, lookup, makes_link_to_highlight](bool has_selection, Optional<String> selected_text, Web::PageId selection_page) {
                 if (!weak_this || request_id != weak_this->m_context_menu_request_id)
                     return;
 
                 ContextMenuRequest request;
                 request.kind = ContextMenuKind::Page;
                 request.is_editable = for_input_events_target == Web::ContextMenuForInputEventsTarget::Yes;
+                request.has_selection = has_selection;
                 request.selected_text = selected_text;
                 request.dictionary_lookup = lookup;
                 if (lookup.has_value() && weak_this->on_request_dictionary_lookup)
@@ -6833,19 +6871,19 @@ void ViewImplementation::did_request_page_context_menu(Badge<WebContentPage>, We
             };
 
             if (lookup.has_value()) {
-                open_menu(lookup->text, lookup_page);
+                open_menu(true, lookup->text, lookup_page);
                 return;
             }
 
             auto selection_page = weak_this->focused_navigable_host().id();
-            weak_this->selected_text_with_whitespace_collapsed()->when_resolved([open_menu = move(open_menu), selection_page](auto& selected_text) mutable {
-                open_menu(selected_text, selection_page);
+            weak_this->selected_text()->when_resolved([open_menu = move(open_menu), selection_page](auto& selection) mutable {
+                open_menu(!selection.is_empty(), selection_with_whitespace_collapsed(selection), selection_page);
             });
         });
     });
 }
 
-void ViewImplementation::did_request_link_context_menu(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, WebContentPage::NavigationFromPage navigation, Optional<ByteString> download_filename, Optional<u64> text_fragment_generation_id)
+void ViewImplementation::did_request_link_context_menu(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, WebContentPage::NavigationFromPage navigation, Optional<ByteString> download_filename, Utf16String const& selected_text, Optional<u64> text_fragment_generation_id)
 {
     auto request_id = ++m_context_menu_request_id;
     request_text_fragment_url(text_fragment_generation_id);
@@ -6858,21 +6896,12 @@ void ViewImplementation::did_request_link_context_menu(Badge<WebContentPage>, We
     ContextMenuRequest request;
     request.kind = ContextMenuKind::Link;
     request.makes_link_to_highlight = text_fragment_generation_id.has_value();
-    // NB: Extensions see the text that is selected in a link too, while the menu of the link itself does not offer it.
-    //     The menu waits for it only if an extension may show an item for it, and only from the page that asked for the
-    //     menu, which holds the link.
-    if (!ExtensionMenus::shows_selection_items(*this) || &focused_navigable_host() != &requesting_page) {
-        send_context_menu_request(move(request), content_position);
-        return;
-    }
-    auto open_menu = [weak_this = make_weak_ptr(), request_id, request = move(request), content_position, selection_page = requesting_page.id()](Optional<String> selected_text) mutable {
-        if (!weak_this || request_id != weak_this->m_context_menu_request_id)
-            return;
-        weak_this->send_context_menu_request(move(request), content_position, selected_text, selection_page);
-    };
-    selected_text_with_whitespace_collapsed()
-        ->when_resolved([open_menu](auto& selected_text) mutable { open_menu(selected_text); })
-        .when_rejected([open_menu](auto&) mutable { open_menu({}); });
+    // The page that asked for the menu sends the text that is selected where the menu was asked for, if any.
+    auto selection = selected_text.to_utf8();
+    auto collapsed_selection = selection_with_whitespace_collapsed(selection);
+    request.has_selection = !selection.is_empty();
+    request.selected_text = collapsed_selection;
+    send_context_menu_request(move(request), content_position, collapsed_selection, requesting_page.id());
 }
 
 static void choose_download_destination(BrowsingSession& session, ByteString const& suggested_filename, Function<void(WebContentPage::ChosenDownloadDestination)> on_chosen)

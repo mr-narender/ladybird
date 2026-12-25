@@ -113,8 +113,9 @@ IN_ONE_LIBRARY = {
         "a dependency of libweb_bindings_rust alone, whose archive LibWeb's library links",
     ),
     "libweb_css_syntax": (
-        {"libweb_css_parser", "libweb_rust", "ua_stylesheet_compiler"},
-        "used by the CSS parser, the LibWeb unit tests and the standalone user agent style sheet compiler",
+        {"libweb_bindings_rust", "libweb_css_parser", "libweb_rust", "ua_stylesheet_compiler"},
+        "a dependency of libweb_bindings_rust and of the CSS parser, which is one library with it, whose archive LibWeb's "
+        "library links, of the LibWeb unit tests, and of the standalone user agent style sheet compiler",
     ),
     "libweb_css_parser": (
         {"libweb_rust", "ua_stylesheet_compiler"},
@@ -248,6 +249,7 @@ RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/html/custom_element_reactions.rs:CUSTOM_ELEMENT_REACTIONS_STACK": "the custom element reactions stack, which only the main thread, which owns the DOM, reads and writes, as its token proves",
     f"{RENDER_STATE_CRATE}/src/css/style/sheet_input.rs:SHEET_FONTS_CHANGE_HANDLER": "the handler of the Rust bindings for a change of the fonts of a sheet, which the font computer of the first document installs and which never changes after; only the main thread, which owns the sheets of documents, calls through it",
     f"{RENDER_STATE_CRATE}/src/html/file_input.rs:OPS": "the table of the file list operations of the Rust bindings, which they register before any element exists and never change after; only the main thread, which runs the steps of every element, calls through it",
+    f"{RENDER_STATE_CRATE}/src/html/media_data.rs:OPS": "the table of the media element operations of the Rust bindings, which they register before any element exists and never change after; only the main thread, which runs the steps of every element, calls through it",
     f"{RENDER_STATE_CRATE}/src/html/form_submission.rs:OPS": "the table of the entry list operations of the Rust bindings, which they register before any form exists and never change after; only the main thread, which constructs every entry list, calls through it",
     f"{RENDER_STATE_CRATE}/src/dom/hooks.rs:HOOKS": "the table of the DOM's C++ callbacks, which C++ registers before any node exists and never changes after; only the main thread, which owns the DOM, calls through it",
     f"{RENDER_STATE_CRATE}/src/dom/node_objects.rs:TEXT_TYPE_INFO": "the immutable type info LibGC allocates and dispatches every Text node with",
@@ -268,6 +270,7 @@ RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/html/available_images.rs:NEXT_CACHE_TOUCH_SERIAL": "the serial of the last use of an entry of a list of available images, which only the main thread, whose documents own the lists, reads and writes",
     f"{RENDER_STATE_CRATE}/src/html/key_input.rs:HANDLES_KEY_PRESS_OR_PASTE_OF_USER": "whether a key press or a paste of the user is being handled, which only the main thread, which handles all input and runs every script of a document, reads and writes",
     f"{RENDER_STATE_CRATE}/src/html/bitmap_image.rs:IMAGES": "the raster images whose frames the main thread keeps, which only the main thread, whose cells own them and whose timer and draws reach them, reads and writes",
+    f"{RENDER_STATE_CRATE}/src/image_decoder.rs:IMAGE_DECODER": "the connection of the agent on the thread to its image decoder, which only the threads that run script have: they alone ask for decodes, and hear of them on their own event loops",
     f"{RENDER_STATE_CRATE}/src/html/navigable_container.rs:NAVIGABLE_CONTAINERS": "the navigable containers, which only the main thread, which makes and finalizes every element, reads and writes",
     f"{RENDER_STATE_CRATE}/src/html/parser.rs:PARSER_ALLOCATOR": "the allocator of HTML parsers, which only the main thread, which makes every parser, makes and reads, as its token proves",
     f"{RENDER_STATE_CRATE}/src/html/parser.rs:PARSER_TYPE_INFO": "the immutable type info LibGC allocates and dispatches every HTML parser with",

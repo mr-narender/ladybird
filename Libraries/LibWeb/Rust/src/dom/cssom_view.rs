@@ -18,6 +18,7 @@ use libgc_api::Trace;
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels, FfiCssPixelPoint};
 use crate::css::style::scope_sheets::layout_node_arena_host;
 use core::ffi::c_void;
+use core::ops::ControlFlow;
 use core::ptr::NonNull;
 
 use libcompositing_rust::scrolling::scroll_snap_selection::SnapSelectionStrategy;
@@ -36,9 +37,11 @@ use crate::dom::range::{RangeCell, range_boundary_points, range_contains_node};
 use crate::dom::rare_extras::{ensure_rare_extras, rare_extras};
 use crate::html::input_shadow_tree;
 pub use crate::html::key_input::KeyScroll;
+use crate::html::scroll_into_view::ScrollIntoViewAlignment;
 use crate::layout::FfiCssPixelRect;
 use crate::layout::layout_changes::set_element_scroll_offset;
-use crate::layout::node_data::{NodeKind, NodeSlotId};
+use crate::layout::node_data::{NodeFlag, NodeKind, NodeSlotId};
+use crate::layout::node_facts::NodeShape as _;
 use crate::layout::script_entries::{TextRange, text_range_rects};
 use crate::layout::used_values::FfiCssPixelSize;
 use crate::painting::ffi::render_state_has_paintable_row;
@@ -151,12 +154,14 @@ pub(crate) fn principal_box(rows: &impl PaintRead, slot: NodeSlotId) -> NodeSlot
     }
 }
 
-/// Whether the box in `slot` or one of its ancestors is sticky positioned, which moves the box by an offset that depends
-/// on the scroll position.
-fn has_sticky_positioned_inclusive_ancestor(rows: &impl PaintRead, slot: NodeSlotId) -> bool {
+/// Whether the box in `slot` or one of its ancestors is sticky positioned or shifted with the scroll of its default
+/// anchor, either of which moves the box by an offset that depends on the scroll position.
+fn has_sticky_or_anchor_scroll_shifted_inclusive_ancestor(rows: &impl PaintRead, slot: NodeSlotId) -> bool {
+    let compensates_for_scroll =
+        NodeFlag::CompensatesForHorizontalScroll as u32 | NodeFlag::CompensatesForVerticalScroll as u32;
     let mut node = slot;
     while let Some(row) = rows.node(node) {
-        if row.style().is_some_and(style_queries::is_sticky_position) {
+        if row.flags() & compensates_for_scroll != 0 || row.style().is_some_and(style_queries::is_sticky_position) {
             return true;
         }
         node = row.parent();
@@ -492,15 +497,16 @@ fn offset_position(main_thread: &mut MainThread<'_>, element: NodeRef, metric: L
     let offset_parent_layout_node =
         offset_parent.and_then(|offset_parent| layout_node(main_thread, host, offset_parent));
 
-    // NB: Sticky positioning moves a box by an offset that depends on the scroll position and is resolved after layout,
-    //     so it is added to the box's position separately, through the mapping of the viewport.
-    let needs_sticky_offsets = host.read_rows(forced_read(), false, |rows| {
-        has_sticky_positioned_inclusive_ancestor(rows, principal)
+    // NB: Sticky positioning and anchor scroll shifts move a box by an offset that depends on the scroll position and is
+    //     resolved after layout, so it is added to the box's position separately, through the mapping of the viewport.
+    let needs_scroll_dependent_offsets = host.read_rows(forced_read(), false, |rows| {
+        has_sticky_or_anchor_scroll_shifted_inclusive_ancestor(rows, principal)
             || offset_parent_layout_node.is_some_and(|slot| {
-                rows.paintable_row_is_populated(slot) && has_sticky_positioned_inclusive_ancestor(rows, slot)
+                rows.paintable_row_is_populated(slot)
+                    && has_sticky_or_anchor_scroll_shifted_inclusive_ancestor(rows, slot)
             })
     });
-    let viewport_mapping = needs_sticky_offsets.then(|| {
+    let viewport_mapping = needs_scroll_dependent_offsets.then(|| {
         if !facts.is_rendered {
             return ResolvedViewportMapping::unmapped();
         }
@@ -509,14 +515,14 @@ fn offset_position(main_thread: &mut MainThread<'_>, element: NodeRef, metric: L
     });
 
     host.read_rows(forced_read(), false, |rows| {
-        let sticky_offset_of = |slot| {
-            if !needs_sticky_offsets || !has_sticky_positioned_inclusive_ancestor(rows, slot) {
+        let scroll_dependent_offset_of = |slot| {
+            if !needs_scroll_dependent_offsets || !has_sticky_or_anchor_scroll_shifted_inclusive_ancestor(rows, slot) {
                 return CssPixels::default();
             }
             let offset = viewport_mapping
                 .as_ref()
                 .map_or_else(CssPixelPoint::default, |mapping| {
-                    mapping.mapping().sticky_offset(rows, slot)
+                    mapping.mapping().sticky_and_anchor_scroll_offset(rows, slot)
                 });
             coordinate_of(offset)
         };
@@ -525,7 +531,7 @@ fn offset_position(main_thread: &mut MainThread<'_>, element: NodeRef, metric: L
         // INTEROP: The result is rounded to the nearest integer rather than truncated, as browsers do.
         let border_edge_of_element =
             coordinate_of(paintable_geometry::first_fragment_border_box_rect(rows, principal).location())
-                + sticky_offset_of(principal);
+                + scroll_dependent_offset_of(principal);
 
         let Some(offset_parent_slot) = offset_parent_layout_node.filter(|&slot| rows.paintable_row_is_populated(slot))
         else {
@@ -544,7 +550,7 @@ fn offset_position(main_thread: &mut MainThread<'_>, element: NodeRef, metric: L
                 CssPixels::default()
             } else {
                 coordinate_of(paintable_geometry::first_fragment_padding_box_rect(rows, offset_parent_slot).location())
-                    + sticky_offset_of(offset_parent_slot)
+                    + scroll_dependent_offset_of(offset_parent_slot)
             };
         unscaled(border_edge_of_element - padding_edge_of_offset_parent, effective_zoom)
             .round()
@@ -1020,7 +1026,7 @@ pub unsafe extern "C" fn rust_dom_element_layout_metric(element: &NodeCell, metr
 fn query_client_rects<R: Default>(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
-    query: impl FnOnce(&crate::painting::paint_read::PaintSource<'_>, NodeSlotId, &ViewportMapping<'_>, CssPixelPoint) -> R,
+    query: impl Fn(&crate::painting::paint_read::PaintSource<'_>, NodeSlotId, &ViewportMapping<'_>, CssPixelPoint) -> R,
 ) -> R {
     // NOTE: Ensure that layout is up-to-date before looking at metrics.
     let facts = hooks::prepare_geometry_read(main_thread, element, GeometryRead::ClientRects);
@@ -1050,22 +1056,33 @@ fn query_client_rects<R: Default>(
     let viewport_scroll_offset_is_zero = facts.viewport_x == 0 && facts.viewport_y == 0;
     let visual_contexts_need_update =
         facts.has_layout_root && host.paint_preparation().visual_contexts_need_update.get();
-    let (principal, needs_no_visual_context_update) = host.read_rows(forced_read(), false, |rows| {
+    // OPTIMIZATION: If the rects need no mapping, read them from the rows we already have.
+    let principal = match host.read_rows(forced_read(), false, |rows| {
         let principal = principal_box(rows, element_box);
-        let needs_no_visual_context_update = visual_contexts_need_update
-            && client_rects::can_compute_client_rects_without_visual_context_update(
+        if !facts.is_rendered
+            || (visual_contexts_need_update
+                && client_rects::can_compute_client_rects_without_visual_context_update(
+                    rows,
+                    principal,
+                    viewport_scroll_offset_is_zero,
+                ))
+        {
+            return ControlFlow::Break(query(
                 rows,
                 principal,
-                viewport_scroll_offset_is_zero,
-            );
-        (principal, needs_no_visual_context_update)
-    });
-    let viewport_mapping = if needs_no_visual_context_update || !facts.is_rendered {
-        ResolvedViewportMapping::unmapped()
-    } else {
-        let read = host.begun_read_of_script_call(forced_read());
-        resolved_viewport_mapping(main_thread, host, read, facts.device_pixels_per_css_pixel as f32)
+                &ViewportMapping::default(),
+                CssPixelPoint::default(),
+            ));
+        }
+        ControlFlow::Continue(principal)
+    }) {
+        ControlFlow::Break(rects) => return rects,
+        ControlFlow::Continue(principal) => principal,
     };
+
+    // NB: Resolving the viewport mapping can publish new rows.
+    let read = host.begun_read_of_script_call(forced_read());
+    let viewport_mapping = resolved_viewport_mapping(main_thread, host, read, facts.device_pixels_per_css_pixel as f32);
     host.read_rows(forced_read(), false, |rows| {
         query(rows, principal, &viewport_mapping.mapping(), CssPixelPoint::default())
     })
@@ -1478,7 +1495,7 @@ pub fn resizer_pointer_event(
         Some(action) => action.element.get(),
         None => {
             let rows = host_of(&main_thread, document).map(|host| host.fresh_rows(forced_read()));
-            rows.and_then(|rows| crate::dom::box_description::dom_node_of_row(&mut main_thread, document, &rows, slot))
+            rows.and_then(|rows| crate::dom::box_description::dom_node_of_row(&main_thread, document, &rows, slot))
         }
     };
     let Some(element) = element.filter(|element| element.is_connected()) else {
@@ -2285,9 +2302,9 @@ impl<'a> ScrollBox<'a> {
 
     /// The element the box is the box of, if any.
     pub fn element(self) -> Option<NonNull<NodeCell>> {
-        let (mut main_thread, document, host) = self.main_thread_document_and_host();
+        let (main_thread, document, host) = self.main_thread_document_and_host();
         let rows = host.fresh_rows(forced_read());
-        let node = crate::dom::box_description::dom_node_of_row(&mut main_thread, document, &rows, self.slot)?;
+        let node = crate::dom::box_description::dom_node_of_row(&main_thread, document, &rows, self.slot)?;
         node.is_element().then(|| NonNull::from(node.cell()))
     }
 
@@ -2578,6 +2595,43 @@ pub fn update_layout_for_scroll(cx: impl OnMainThread, document: &NodeCell, upda
 pub fn has_layout_box(cx: impl OnMainThread, node: &NodeCell) -> bool {
     let (main_thread, node) = crate::dom::bindings::main_thread_and_node(cx, node);
     node.read(&main_thread).core().has_layout_box()
+}
+
+/// The positions that the scroll-snap-align of `element` asks for in its block and inline axes, where it has one.
+// INTEROP: A scrollIntoView() call that leaves block or inline out aligns the element by its scroll-snap-align in that
+//          axis, as other engines do, even when its scroll container does not snap.
+pub fn scroll_snap_align_positions(
+    cx: impl OnMainThread,
+    element: &NodeCell,
+) -> (Option<ScrollIntoViewAlignment>, Option<ScrollIntoViewAlignment>) {
+    let (main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
+    snap_align_positions(&main_thread, element)
+}
+
+/// https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-align
+pub(crate) fn snap_align_positions(
+    main_thread: &MainThread<'_>,
+    element: NodeRef,
+) -> (Option<ScrollIntoViewAlignment>, Option<ScrollIntoViewAlignment>) {
+    use crate::css::css_enums::scroll_snap_align;
+    let Some(style) = element
+        .read(main_thread)
+        .as_element()
+        .and_then(|element| element.installed_style())
+    else {
+        return (None, None);
+    };
+    let position = |align: u8| match align {
+        scroll_snap_align::START => Some(ScrollIntoViewAlignment::Start),
+        scroll_snap_align::CENTER => Some(ScrollIntoViewAlignment::Center),
+        scroll_snap_align::END => Some(ScrollIntoViewAlignment::End),
+        _ => None,
+    };
+    let misc = style.computed_values().misc_interaction();
+    (
+        position(misc.scroll_snap_align_block),
+        position(misc.scroll_snap_align_inline),
+    )
 }
 
 /// Whether the layout of `document` is up to date and not being updated, so that a snap position can be selected.

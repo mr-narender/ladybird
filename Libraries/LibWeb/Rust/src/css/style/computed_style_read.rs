@@ -17,7 +17,7 @@ use super::engine_calls::{
     style_engine_answer_pseudo_element_record_demand, style_engine_element_custom_property_data,
     style_engine_pseudo_element_custom_property_data,
 };
-use super::pipeline::Record;
+use super::pipeline::{Record, are_displayed};
 use super::publication::pseudo_kind;
 use super::reaction_application::FfiStyleUpdateMode;
 use crate::animations::timeline_source::{referenced_element, row_of};
@@ -61,7 +61,8 @@ const NO_PSEUDO_ELEMENT: u8 = u8::MAX;
 
 unsafe extern "C" {
     /// Brings the style of `element`, or of its pseudo-element `pseudo_element`, up to date for a read of it.
-    fn web_css_update_style_for_element(element: &NodeCell, pseudo_element: u8, mode: FfiStyleUpdateMode);
+    /// Answers whether it has a style then.
+    fn web_css_update_style_for_element(element: &NodeCell, pseudo_element: u8, mode: FfiStyleUpdateMode) -> bool;
     /// Has each of the `count` elements hold the style the engine answers for its synthetic pseudo-element
     /// `pseudo_element`, in order.
     fn web_css_install_pseudo_element_styles_for_cssom(
@@ -72,6 +73,8 @@ unsafe extern "C" {
     /// The style `element` holds for its pseudo-element `pseudo_element`, or null.
     fn web_css_installed_pseudo_element_style(element: &NodeCell, pseudo_element: u8) -> *const c_void;
     fn web_css_layout_is_up_to_date(document: &NodeCell) -> bool;
+    fn web_css_prepare_to_take_frame_in(element: &NodeCell);
+    fn web_css_prepare_to_disconnect(node: &NodeCell);
     fn web_css_update_view_transition_pseudo_element_styles(document: &NodeCell);
     /// Whether the style of the element or pseudo-element, or one it inherits from, depends on the size of a query
     /// container that layout or a style update has yet to settle.
@@ -79,6 +82,20 @@ unsafe extern "C" {
     fn web_css_custom_property_registry(document: &NodeCell) -> *const c_void;
     /// Moves whenever the style of anything in `document` may have.
     fn web_css_style_change_generation(document: &NodeCell) -> u64;
+}
+
+/// Lets the event loop take the layout in flight of the document of `node` in, where it has to before something else
+/// does.
+pub(crate) fn prepare_to_take_frame_in(node: NodeRef) {
+    // SAFETY: The node is live.
+    unsafe { web_css_prepare_to_take_frame_in(node.cell()) };
+}
+
+/// Lets the event loop observe the intersections of the layout in flight of the document of `node` before `node` leaves the
+/// tree, or its children do.
+pub(crate) fn prepare_to_disconnect(node: NodeRef) {
+    // SAFETY: The node is live.
+    unsafe { web_css_prepare_to_disconnect(node.cell()) };
 }
 
 /// The computed value of the longhand `property` in the style of `record`, a logical one as the physical one it maps to,
@@ -153,11 +170,9 @@ fn is_in_display_none_subtree(record: &Record) -> bool {
     FfiStyleRecordView::of_record(record).dependency_flags & IN_DISPLAY_NONE_SUBTREE != 0
 }
 
-/// Whether the node, or a node its style descends from, is display: none beneath any animation.
-pub(crate) fn has_inclusive_ancestor_with_display_none_ignoring_animations(
-    main_thread: &MainThread<'_>,
-    node: NodeRef,
-) -> bool {
+/// Whether the node, or a node its style descends from, is display: none both beneath its animations and with them. One
+/// that a transition of display still displays hides nothing.
+pub(crate) fn has_inclusive_ancestor_hidden_by_display_none(main_thread: &MainThread<'_>, node: NodeRef) -> bool {
     // NB: A slottable is below the slot it is assigned to, which is not among its ancestors in the DOM.
     let mut ancestor = Some(node);
     while let Some(node) = ancestor {
@@ -167,7 +182,7 @@ pub(crate) fn has_inclusive_ancestor_with_display_none_ignoring_animations(
         };
         if element
             .installed_style()
-            .is_some_and(display_is_none_ignoring_animations)
+            .is_some_and(|record| display_is_none_ignoring_animations(record) && !are_displayed(&record.payloads))
         {
             return true;
         }
@@ -183,11 +198,25 @@ pub(crate) fn has_inclusive_ancestor_with_display_none_ignoring_animations(
     false
 }
 
-/// See [`has_inclusive_ancestor_with_display_none_ignoring_animations`].
+/// Updates the style of `element`, and answers whether it has one, which it does not beneath a display: none element.
+pub(crate) fn update_style_stopping_at_display_none(_: &mut MainThread<'_>, element: NodeRef) -> bool {
+    // SAFETY: The element is live.
+    unsafe {
+        web_css_update_style_for_element(element.cell(), NO_PSEUDO_ELEMENT, FfiStyleUpdateMode::StopAtDisplayNone)
+    }
+}
+
+/// Whether the style of `element`, or one it inherits from, depends on a query container size that is not settled yet.
+pub(crate) fn container_query_style_awaits_layout(_: &MainThread<'_>, element: NodeRef) -> bool {
+    // SAFETY: The element is live.
+    unsafe { web_css_container_query_style_awaits_layout(element.cell(), NO_PSEUDO_ELEMENT) }
+}
+
+/// See [`has_inclusive_ancestor_hidden_by_display_none`].
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_css_has_inclusive_ancestor_with_display_none_ignoring_animations(node: EntryNode<'_>) -> bool {
+pub extern "C" fn rust_css_has_inclusive_ancestor_hidden_by_display_none(node: EntryNode<'_>) -> bool {
     let (main_thread, node) = node.enter();
-    has_inclusive_ancestor_with_display_none_ignoring_animations(&main_thread, node)
+    has_inclusive_ancestor_hidden_by_display_none(&main_thread, node)
 }
 
 /// What a read knows of the box of the element it brings the style up to date of.
@@ -278,7 +307,7 @@ impl AbstractElement {
         // SAFETY: The document is live.
         let layout_is_up_to_date = || unsafe { web_css_layout_is_up_to_date(self.element.document().cell()) };
         (box_of_read == BoxOfRead::Absent || !layout_is_up_to_date())
-            && has_inclusive_ancestor_with_display_none_ignoring_animations(main_thread, self.element)
+            && has_inclusive_ancestor_hidden_by_display_none(main_thread, self.element)
     }
 
     fn update_style(self, _: &mut MainThread<'_>, mode: FfiStyleUpdateMode) {
@@ -521,6 +550,8 @@ impl AbstractElement {
             return None;
         }
 
+        // NB: Looking the row up takes a frame in flight in.
+        prepare_to_take_frame_in(self.element);
         let mut row = self.row(main_thread);
 
         // Ensure styles are up to date first so we can decide whether this property's computed value actually depends on
@@ -1237,13 +1268,17 @@ mod ffi_test_stubs {
     use super::*;
 
     #[unsafe(no_mangle)]
-    extern "C" fn web_css_update_style_for_element(_: &NodeCell, _: u8, _: FfiStyleUpdateMode) {}
+    extern "C" fn web_css_update_style_for_element(_: &NodeCell, _: u8, _: FfiStyleUpdateMode) -> bool {
+        true
+    }
     #[unsafe(no_mangle)]
     extern "C" fn web_css_install_pseudo_element_styles_for_cssom(_: *const *const NodeCell, _: usize, _: u8) {}
     #[unsafe(no_mangle)]
     extern "C" fn web_css_installed_pseudo_element_style(_: &NodeCell, _: u8) -> *const c_void {
         std::ptr::null()
     }
+    #[unsafe(no_mangle)]
+    extern "C" fn web_css_prepare_to_take_frame_in(_: &NodeCell) {}
     #[unsafe(no_mangle)]
     extern "C" fn web_css_layout_is_up_to_date(_: &NodeCell) -> bool {
         true

@@ -248,20 +248,6 @@ OwnersOfVisualContextNodes describe_owners_of_visual_context_nodes(DOM::Document
     return { .structural_epoch = structural_epoch, .owners = move(context.owners) };
 }
 
-Utf16String display_list_dump_changes(Optional<StringView> previous_jsonl, StringView jsonl)
-{
-    Utf16String changes;
-    Layout::RustFFI::painting_dump_changes(
-        previous_jsonl.has_value() ? reinterpret_cast<u8 const*>(previous_jsonl->characters_without_null_termination()) : nullptr,
-        previous_jsonl.has_value() ? previous_jsonl->length() : 0,
-        previous_jsonl.has_value(),
-        reinterpret_cast<u8 const*>(jsonl.characters_without_null_termination()),
-        jsonl.length(),
-        &changes,
-        [](void* context, u8 const* bytes, size_t byte_count) { *static_cast<Utf16String*>(context) = Utf16String::from_utf8_without_validation(StringView { bytes, byte_count }); });
-    return changes;
-}
-
 static void append_bytes_to_string_builder(void* context, u8 const* bytes, size_t byte_count)
 {
     static_cast<StringBuilder*>(context)->append(StringView { bytes, byte_count });
@@ -277,7 +263,7 @@ void dump_stacking_context_tree(Layout::BegunRead const& read, StringBuilder& bu
         .append_text = [](void* context_pointer, u8 const* bytes, size_t byte_count) { static_cast<DumpContext*>(context_pointer)->builder.append(StringView { bytes, byte_count }); },
     };
     Layout::RustFFI::render_state_dump_stacking_context_tree(
-        &document, document_host(document), &read, viewport_row_slot(read, document), callbacks);
+        &document, document_host(document), &read, callbacks);
 }
 
 static void push_bytes_to_dump_sink(void* sink, ReadonlyBytes bytes)
@@ -556,11 +542,11 @@ Optional<DisplayListRecording> start_rust_display_list_recording(Layout::BegunRe
     if (committed.has_value()) {
         recording.in_flight = true;
         committed->presenter->lend_seal(committed->sealed, [&](Layout::RustFFI::FfiSeal const& seal) {
-            Layout::RustFFI::render_state_commit_recorded_frame(&document, host, &read, viewport, inputs, document.text_fragment_ranges(), rendering_update_timestamp(document), &seal);
+            Layout::RustFFI::render_state_commit_recorded_frame(&document, host, &read, viewport, inputs, rendering_update_timestamp(document), &seal);
         });
         return recording;
     }
-    if (Layout::RustFFI::render_state_record_display_list(&document, host, &read, viewport, inputs, document.text_fragment_ranges()) == Layout::RustFFI::FfiRecordingStart::NothingToRecord)
+    if (Layout::RustFFI::render_state_record_display_list(&document, host, &read, viewport, inputs) == Layout::RustFFI::FfiRecordingStart::NothingToRecord)
         return {};
     return recording;
 }
@@ -576,7 +562,7 @@ Optional<ElementSnapshot> snapshot_element(Layout::BegunRead const& read, DOM::D
     RecordingPublishContext publish_context { host, read };
     CSSPixelSize size;
     CSSPixelPoint point_in_raster;
-    auto snapshot = document.page().compositor_host().snapshot_element(document, *host, read, viewport_row_slot(read, document), storage.inputs, document.text_fragment_ranges(), committed_row_slot(layout_node), recording_publish_callbacks(publish_context), maximum_size, point_in_viewport, size, point_in_raster);
+    auto snapshot = document.page().compositor_host().snapshot_element(document, *host, read, viewport_row_slot(read, document), storage.inputs, committed_row_slot(layout_node), recording_publish_callbacks(publish_context), maximum_size, point_in_viewport, size, point_in_raster);
     if (!snapshot.has_value())
         return {};
     return ElementSnapshot {

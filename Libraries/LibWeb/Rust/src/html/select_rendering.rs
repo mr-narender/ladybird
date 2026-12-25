@@ -13,6 +13,7 @@
 //! its options in place, through a slot that is assigned its option, optgroup and hr children manually, and gives
 //! each option a shadow tree of its own that shows its label.
 
+use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::dom::dispatch::{CHANGE, EVENT_INIT_BUBBLES, EVENT_INIT_COMPOSED, INPUT, fire_an_event};
 use crate::dom::entry_node::EntryNode;
 use crate::dom::entry_node::LentNode;
@@ -156,6 +157,20 @@ fn create_shadow_tree_if_needed(main_thread: &mut MainThread<'_>, select: NodeRe
     populate_shadow_tree(main_thread, select);
 }
 
+fn inner_text_style(chevron_space: i32) -> String {
+    format!(
+        "flex: 1; min-inline-size: 0; overflow-inline: clip; text-overflow: inherit; \
+         margin-inline-end: {chevron_space}px;"
+    )
+}
+
+fn chevron_style(display: &str) -> ak::Utf16String {
+    ak::Utf16String::from_utf8(&format!(
+        "display: {display}; position: absolute; inset-inline-end: 0; inset-block-start: calc(50% - 8px); \
+         width: 16px; height: 16px;"
+    ))
+}
+
 fn populate_shadow_tree(main_thread: &mut MainThread<'_>, select: NodeRef) {
     let shadow_root = select
         .shadow_root()
@@ -172,17 +187,14 @@ fn populate_shadow_tree(main_thread: &mut MainThread<'_>, select: NodeRef) {
         main_thread,
         select,
         shadow_root,
-        "display: flex; align-items: center; height: 100%; position: relative;",
+        "display: flex; align-items: center; block-size: 100%; position: relative; text-overflow: inherit;",
     );
 
     let inner_text = append_div(
         main_thread,
         select,
         border,
-        &format!(
-            "flex: 1; min-width: 0; overflow: clip; text-overflow: inherit; margin-inline-end: \
-             {CHEVRON_ICON_INLINE_SPACE}px;"
-        ),
+        &inner_text_style(CHEVRON_ICON_INLINE_SPACE),
     );
     set_member(&core.inner_text_element, Some(inner_text));
 
@@ -190,7 +202,7 @@ fn populate_shadow_tree(main_thread: &mut MainThread<'_>, select: NodeRef) {
         main_thread,
         select,
         inner_text,
-        "overflow: clip; text-overflow: inherit;",
+        "contain: inline-size; overflow-inline: clip; text-overflow: inherit;",
     );
     set_member(&core.selected_label_element, Some(selected_label));
 
@@ -202,7 +214,7 @@ fn populate_shadow_tree(main_thread: &mut MainThread<'_>, select: NodeRef) {
         main_thread,
         select,
         inner_text,
-        "float: inline-start; block-size: 0; overflow: clip; visibility: hidden;",
+        "float: inline-start; block-size: 0; overflow: clip; visibility: hidden; text-indent: 0;",
     );
     set_member(&core.label_sizer_element, Some(label_sizer));
     // NB: Updating the text of a label sizer row allocates, which can move the options, so the list is rooted.
@@ -222,13 +234,17 @@ fn populate_shadow_tree(main_thread: &mut MainThread<'_>, select: NodeRef) {
         main_thread,
         chevron_icon,
         const { BorrowedString::constant("style") },
-        ak::Utf16String::from_utf8(
-            "display: block; position: absolute; inset-inline-end: 0; top: calc(50% - 8px); width: 16px; height: 16px;",
-        ),
+        chevron_style("block"),
     );
     set_member(&core.chevron_icon_element, Some(chevron_icon));
 
     let chevron_svg = create_element(main_thread, select, CreatedElementName::Svg);
+    set_attribute_value(
+        main_thread,
+        chevron_svg,
+        const { BorrowedString::constant("style") },
+        ak::Utf16String::from_utf8("display: block;"),
+    );
     set_attribute_value(
         main_thread,
         chevron_svg,
@@ -329,27 +345,22 @@ pub(crate) fn computed_properties_changed(main_thread: &mut MainThread<'_>, sele
         return;
     }
     select::set_flag(select, SELECT_CHEVRON_ICON_HIDDEN, appearance_is_none);
-    let (display, margin) = if appearance_is_none {
-        ("none", "0".to_owned())
+    let (display, space) = if appearance_is_none {
+        ("none", 0)
     } else {
-        ("block", format!("{CHEVRON_ICON_INLINE_SPACE}px"))
+        ("block", CHEVRON_ICON_INLINE_SPACE)
     };
     set_attribute_value(
         main_thread,
         chevron_icon,
         const { BorrowedString::constant("style") },
-        ak::Utf16String::from_utf8(&format!(
-            "display: {display}; position: absolute; inset-inline-end: 0; top: calc(50% - 8px); width: 16px; \
-             height: 16px;"
-        )),
+        chevron_style(display),
     );
     set_attribute_value(
         main_thread,
         inner_text,
         const { BorrowedString::constant("style") },
-        ak::Utf16String::from_utf8(&format!(
-            "flex: 1; min-width: 0; overflow: clip; text-overflow: inherit; margin-inline-end: {margin};"
-        )),
+        ak::Utf16String::from_utf8(&inner_text_style(space)),
     );
 }
 
@@ -395,6 +406,7 @@ pub(crate) fn size_or_multiple_attribute_changed(
         set_member(member, None);
     }
     select::set_flag(select, SELECT_CHEVRON_ICON_HIDDEN, false);
+    select::set_flag(select, SELECT_LIST_BOX_UPDATE_QUEUED, false);
     // NB: Removing the shadow root of an option allocates, which can move the options, so the list is rooted.
     with_rooted_nodes(main_thread, |main_thread, options| {
         for option in select::list_of_options(select) {
@@ -522,8 +534,6 @@ fn create_list_box_shadow_tree(main_thread: &mut MainThread<'_>, select: NodeRef
     update_list_box(main_thread, select);
 }
 
-/// Has the open drop-down box of `select` show its options again, and its list box build its rows again, before the
-/// next task, where it has either.
 pub(crate) fn options_did_change(main_thread: &mut MainThread<'_>, select: NodeRef) {
     // An open picker shows the options as they are once the changes made before the next task are done.
     if select::has_flag(select, SELECT_IS_OPEN)
@@ -534,15 +544,13 @@ pub(crate) fn options_did_change(main_thread: &mut MainThread<'_>, select: NodeR
         hooks::select_step(main_thread, select, SelectStep::QueuePickerUpdate, None);
     }
 
-    // NB: The rows are built again once for any number of changes made to the options before the next task, so that
-    //     inserting the options of a long list one by one does not build its rows over and over.
     if element_of(&select_core(&select).list_box_element).is_none()
         || select::has_flag(select, SELECT_LIST_BOX_UPDATE_QUEUED)
     {
         return;
     }
     select::set_flag(select, SELECT_LIST_BOX_UPDATE_QUEUED, true);
-    hooks::select_step(main_thread, select, SelectStep::QueueListBoxUpdate, None);
+    crate::css::style::arrival_walk::defer_list_box_update(main_thread, select);
 }
 
 fn index_of(index: u32) -> Option<usize> {
@@ -555,9 +563,16 @@ fn list_box_index(index: Option<usize>) -> u32 {
         .unwrap_or(NO_LIST_BOX_INDEX)
 }
 
+pub(crate) fn update_list_box_if_needed(main_thread: &mut MainThread<'_>, select: NodeRef) {
+    if select::has_flag(select, SELECT_LIST_BOX_UPDATE_QUEUED) {
+        update_list_box(main_thread, select);
+    }
+}
+
 /// Builds the rows of the list box of `select` again.
 fn update_list_box(main_thread: &mut MainThread<'_>, select: NodeRef) {
     let core = select_core(&select);
+    select::set_flag(select, SELECT_LIST_BOX_UPDATE_QUEUED, false);
     let list_box = element_of(&core.list_box_element).expect("the select element has a list box");
 
     let rows = select::display_size(main_thread, select).max(1);
@@ -642,7 +657,7 @@ fn send_select_update_notifications(main_thread: &mut MainThread<'_>, select: No
     // 1. Set the select element's user validity to true.
     // AD-HOC: Setting the user validity changes which of the :user-valid and :user-invalid pseudo-classes match.
     select::set_flag(select, SELECT_USER_VALIDITY, true);
-    hooks::invalidate_style_after_validity_change(main_thread, select);
+    invalidate_after_validity_change(main_thread, select);
 
     // 2. Run update a select's selectedcontent given element.
     crate::html::selected_content::update_a_selects_selectedcontent(main_thread, select);
@@ -995,9 +1010,7 @@ fn handle_list_box_mousedown(
     if element_of(&core.list_box_element).is_none() {
         return;
     }
-    if select::has_flag(select, SELECT_LIST_BOX_UPDATE_QUEUED) {
-        update_list_box(main_thread, select);
-    }
+    update_list_box_if_needed(main_thread, select);
 
     let Some(index) = core.list_box_options.position(option) else {
         return;
@@ -1059,8 +1072,8 @@ fn type_ahead(main_thread: &mut MainThread<'_>, select: NodeRef, code_point: u32
         return false;
     }
     // A keydown listener can replace the options before its default action runs.
-    if list_box && select::has_flag(select, SELECT_LIST_BOX_UPDATE_QUEUED) {
-        update_list_box(main_thread, select);
+    if list_box {
+        update_list_box_if_needed(main_thread, select);
     }
     with_rooted_nodes(main_thread, |main_thread, options| {
         if list_box {
@@ -1137,9 +1150,12 @@ fn handle_list_box_key(main_thread: &mut MainThread<'_>, select: NodeRef, key: L
     let core = select_core(&select);
     if !select::renders_as_list_box(main_thread, select)
         || element_of(&core.list_box_element).is_none()
-        || core.list_box_options.is_empty()
         || !is_mutable(main_thread, select)
     {
+        return false;
+    }
+    update_list_box_if_needed(main_thread, select);
+    if core.list_box_options.is_empty() {
         return false;
     }
 
@@ -1287,16 +1303,6 @@ pub extern "C" fn rust_html_select_list_box_mousedown(
     handle_list_box_mousedown(&mut main_thread, select, target, button, modifiers);
 }
 
-/// Builds the rows of the list box of `select` again, as the task that SelectStep::QueueListBoxUpdate queues.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_select_update_list_box(select: EntryNode<'_>) {
-    let (mut main_thread, select) = select.enter();
-    select::set_flag(select, SELECT_LIST_BOX_UPDATE_QUEUED, false);
-    if element_of(&select_core(&select).list_box_element).is_some() {
-        update_list_box(&mut main_thread, select);
-    }
-}
-
 /// Sends the items of the open drop-down box of `select` again, as the task that SelectStep::QueuePickerUpdate queues.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_html_select_update_picker(select: EntryNode<'_>) {
@@ -1313,18 +1319,12 @@ pub extern "C" fn rust_html_select_update_picker(select: EntryNode<'_>) {
     request_the_picker(&mut main_thread, select);
 }
 
-/// Has the rendering of the select elements of `option` show its label, as text below one of its descendants changed.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_option_label_may_have_changed(option: EntryNode<'_>) {
-    let (mut main_thread, option) = option.enter();
-    option::update_selection_label(&mut main_thread, option);
-}
-
 /// The children changed steps of select elements.
 pub(crate) fn children_changed_steps(
     main_thread: &mut MainThread<'_>,
     select: NodeRef,
     kind: ChildrenChangeKind,
+    _: Option<NodeRef>,
     _: Option<NodeRef>,
 ) {
     // NB: A change to the data of a child of the select changes no option or optgroup child. The children changed steps

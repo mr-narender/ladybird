@@ -33,7 +33,7 @@
 #include <LibWeb/MediaClient/Client.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/Platform/ImageCodecPlugin.h>
+#include <LibWeb/Platform/ImageDecoder.h>
 
 // The Paint stage presents frames, and only the connection hands it the poster it presents them through, and the
 // screenshots it asks for after them.
@@ -360,8 +360,7 @@ void CompositorConnection::hand_poster_to_paint_thread()
 // the main thread is busy.
 void CompositorConnection::ensure_image_decoder_channel()
 {
-    auto& image_codec = Platform::ImageCodecPlugin::the();
-    if (m_image_decoder_channel_client_generation == image_codec.client_generation())
+    if (m_image_decoder_channel_generation == Platform::image_decoder_generation())
         return;
 
     auto channel_or_error = IPC::create_channel<ImageDecoderServerEndpoint, ImageDecoderClientEndpoint>();
@@ -370,9 +369,9 @@ void CompositorConnection::ensure_image_decoder_channel()
         return;
     }
     auto channel = channel_or_error.release_value();
-    image_codec.connect_frame_client(move(channel.first));
+    Platform::connect_frame_client_to_image_decoder(channel.first);
     async_connect_to_image_decoder(channel.second);
-    m_image_decoder_channel_client_generation = image_codec.client_generation();
+    m_image_decoder_channel_generation = Platform::image_decoder_generation();
 }
 
 AnimatedImageState CompositorConnection::animated_image_state_for_testing(EncodedImage const& image)
@@ -386,7 +385,7 @@ AnimatedImageState CompositorConnection::animated_image_state_for_testing(Encode
         did_lose_compositor();
         return {};
     }
-    return { .is_animating = response->is_animating(), .frame_index = response->frame_index(), .shown_frame_index = response->shown_frame_index(), .loops_completed = response->loops_completed(), .is_open_in_decoder = response->is_open_in_decoder() };
+    return { .is_animating = response->is_animating(), .frame_index = response->frame_index(), .shown_frame_index = response->shown_frame_index(), .loops_completed = response->loops_completed(), .is_open_in_decoder = response->is_open_in_decoder(), .shown_frame_size = response->shown_frame_size() };
 }
 
 void CompositorConnection::add_video_sink(Compositing::VideoSinkHandle video_sink_handle, NonnullRefPtr<Compositing::VideoFramePresentationPage> presentation_page)
@@ -486,13 +485,13 @@ Optional<Snapshot> CompositorConnection::snapshot_image(Layout::RustFFI::FfiImag
     return Snapshot { *this, token };
 }
 
-Optional<Snapshot> CompositorConnection::snapshot_element(DOM::Document const& document, Layout::RustFFI::DocumentHost const& document_host, Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId viewport, Layout::RustFFI::FfiRecordingInputs const& inputs, ReadonlySpan<GC::Ref<DOM::Range>> text_fragment_ranges, Compositing::RustFFI::NodeSlotId element, Layout::RustFFI::FfiRecordingPublishCallbacks const& publish, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport, CSSPixelSize& size, CSSPixelPoint& point_in_raster)
+Optional<Snapshot> CompositorConnection::snapshot_element(DOM::Document const& document, Layout::RustFFI::DocumentHost const& document_host, Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId viewport, Layout::RustFFI::FfiRecordingInputs const& inputs, Compositing::RustFFI::NodeSlotId element, Layout::RustFFI::FfiRecordingPublishCallbacks const& publish, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport, CSSPixelSize& size, CSSPixelPoint& point_in_raster)
 {
     if (!can_send_message_to_compositor())
         return {};
 
     auto token = m_next_rasterization_token++;
-    if (!did_rasterize(Layout::RustFFI::render_state_snapshot_element(m_poster->to_ffi_with_one_reference(), token, &document, &document_host, &read, viewport, inputs, text_fragment_ranges, element, publish, maximum_size.has_value() ? &*maximum_size : nullptr, point_in_viewport.has_value() ? &*point_in_viewport : nullptr, &size, &point_in_raster)))
+    if (!did_rasterize(Layout::RustFFI::render_state_snapshot_element(m_poster->to_ffi_with_one_reference(), token, &document, &document_host, &read, viewport, inputs, element, publish, maximum_size.has_value() ? &*maximum_size : nullptr, point_in_viewport.has_value() ? &*point_in_viewport : nullptr, &size, &point_in_raster)))
         return {};
     return Snapshot { *this, token };
 }
@@ -803,7 +802,7 @@ void CompositorConnection::animated_content_moved_under_pointer(Web::CompositorC
 void CompositorConnection::request_image_decoder_channel()
 {
     // NB: The channel the compositor had, if any, is gone.
-    m_image_decoder_channel_client_generation = {};
+    m_image_decoder_channel_generation = {};
     ensure_image_decoder_channel();
 }
 
@@ -1044,14 +1043,33 @@ extern "C" WEB_API bool web_compositor_stage_rasterization(void* poster, u64 tok
     return message_poster.try_post(encoded_message);
 }
 
-extern "C" WEB_API Web::Compositor::EncodedImage* web_encoded_image_create(i32 natural_width, i32 natural_height, bool can_decode_at_reduced_sizes, Core::AnonymousBuffer const& encoded_data, u64* id);
+extern "C" WEB_API Web::Compositor::EncodedImage* web_encoded_image_create(i32 natural_width, i32 natural_height, bool can_decode_at_reduced_sizes, Core::Handle::NativeType encoded_data, u64 encoded_data_size, u64* id);
+extern "C" WEB_API Web::Compositor::EncodedImage* web_encoded_image_create_animated(Gfx::DecodedImageFrame const* first_frame, ReadonlySpan<u32> frame_durations_in_milliseconds, u32 loop_count, Core::Handle::NativeType encoded_data, u64 encoded_data_size, u64* id);
 extern "C" WEB_API void web_encoded_image_destroy(Web::Compositor::EncodedImage*);
+extern "C" WEB_API Core::Handle::NativeType web_encoded_image_encoded_data(Web::Compositor::EncodedImage const*);
 extern "C" WEB_API void web_encoded_image_set_pixels(Web::Compositor::EncodedImage*, Gfx::DecodedImageFrame const*);
 extern "C" WEB_API void web_encoded_image_set_is_animating(Web::Compositor::EncodedImage*, bool);
 
-extern "C" WEB_API Web::Compositor::EncodedImage* web_encoded_image_create(i32 natural_width, i32 natural_height, bool can_decode_at_reduced_sizes, Core::AnonymousBuffer const& encoded_data, u64* id)
+static Core::AnonymousBuffer adopt_encoded_data(Core::Handle::NativeType memory, u64 size)
 {
-    auto* image = new Web::Compositor::EncodedImage({ natural_width, natural_height }, can_decode_at_reduced_sizes, encoded_data);
+    return MUST(Core::AnonymousBuffer::create_from_handle(Core::Handle::adopt(memory), size));
+}
+
+extern "C" WEB_API Web::Compositor::EncodedImage* web_encoded_image_create(i32 natural_width, i32 natural_height, bool can_decode_at_reduced_sizes, Core::Handle::NativeType encoded_data, u64 encoded_data_size, u64* id)
+{
+    auto* image = new Web::Compositor::EncodedImage({ natural_width, natural_height }, can_decode_at_reduced_sizes, adopt_encoded_data(encoded_data, encoded_data_size));
+    *id = image->id();
+    return image;
+}
+
+extern "C" WEB_API Web::Compositor::EncodedImage* web_encoded_image_create_animated(Gfx::DecodedImageFrame const* first_frame, ReadonlySpan<u32> frame_durations_in_milliseconds, u32 loop_count, Core::Handle::NativeType encoded_data, u64 encoded_data_size, u64* id)
+{
+    Compositing::ImageAnimation animation {
+        .frame_durations_in_milliseconds = Vector<u32> { frame_durations_in_milliseconds },
+        .loop_count = loop_count,
+        .start_time = {},
+    };
+    auto* image = new Web::Compositor::EncodedImage(*first_frame, move(animation), adopt_encoded_data(encoded_data, encoded_data_size));
     *id = image->id();
     return image;
 }
@@ -1059,6 +1077,11 @@ extern "C" WEB_API Web::Compositor::EncodedImage* web_encoded_image_create(i32 n
 extern "C" WEB_API void web_encoded_image_destroy(Web::Compositor::EncodedImage* image)
 {
     delete image;
+}
+
+extern "C" WEB_API Core::Handle::NativeType web_encoded_image_encoded_data(Web::Compositor::EncodedImage const* image)
+{
+    return image->encoded_data().handle().native();
 }
 
 extern "C" WEB_API void web_encoded_image_set_pixels(Web::Compositor::EncodedImage* image, Gfx::DecodedImageFrame const* frame)

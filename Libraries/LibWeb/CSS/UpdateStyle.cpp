@@ -10,6 +10,7 @@
 #include <AK/HashTable.h>
 #include <AK/ScopeGuard.h>
 #include <LibWeb/Animations/AnimationEffect.h>
+#include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/CustomPropertyData.h>
 #include <LibWeb/CSS/FontComputer.h>
@@ -26,6 +27,7 @@
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
+#include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
@@ -235,7 +237,7 @@ void StyleEngineFFI::web_css_sample_undisplayed_animations_for_read(StyleReactio
         auto const& style = abstract_element.installed_style();
         if (!style || (!style_computer.has_animations_to_compose(abstract_element) && !style.view().animated_overlay && !abstract_element.custom_property_data_is_animation_overlay()))
             return;
-        if (StyleEngineFFI::rust_css_has_inclusive_ancestor_with_display_none_ignoring_animations(element))
+        if (StyleEngineFFI::rust_css_has_inclusive_ancestor_hidden_by_display_none(element))
             Animations::AnimationUpdateContext::sample_installed_style(abstract_element);
     };
     sample(DOM::AbstractElement { *element });
@@ -462,8 +464,22 @@ void StyleEngineFFI::web_css_install_styles(StyleReactionApplication* applicatio
         if (has_flag(main_effects, CSS::MainEffects::ClearHiddenDescendants)) {
             VERIFY(element_effects.cleared_descendants_begin <= element_effects.cleared_descendants_end);
             VERIFY(element_effects.cleared_descendants_end <= all_cleared_descendants.size());
+            // The descendants of an element that its animations display over a record that is not displayed, as a
+            // transition of display does until it ends, keep their boxes, and the styles that their transitions start from.
+            auto const display_none_after = *element->display_none_state();
+            bool const keeps_descendant_styles = !display_none_after.display_is_none;
+            // apply_display_none_change() cancels the animations below where the element's own display: none came or went.
+            bool const own_display_none_changed = display_none_before.has_value()
+                && display_none_before->display_ignoring_animations_is_none != display_none_after.display_ignoring_animations_is_none;
+            if (!keeps_descendant_styles && !own_display_none_changed)
+                element->cancel_animations_of_hidden_flat_tree_descendants();
             for (auto style_node : all_cleared_descendants.slice(element_effects.cleared_descendants_begin, element_effects.cleared_descendants_end - element_effects.cleared_descendants_begin)) {
-                if (auto* descendant = element_for(style_node))
+                auto* descendant = element_for(style_node);
+                if (!descendant)
+                    continue;
+                if (keeps_descendant_styles)
+                    StyleEngineFFI::style_engine_keep_descendant_style(style_computer.style_engine().host(), &read, style_node, descendant->installed_style().record_pointer());
+                else
                     descendant->clear_computed_style_below_display_none(read);
             }
         }
@@ -694,8 +710,15 @@ static Optional<StyleUpdateInputs> let_style_update_fly(Layout::BegunRead const&
     if (!document.browsing_context() || document.created_for_appropriate_template_contents())
         return {};
     auto* root = document.document_element();
-    if (!root || root->style_node_id() == 0)
+    if (!root)
         return {};
+    // NB: The elements of a document that was never styled wait to arrive in the style engine, its root among them.
+    if (root->style_node_id() == 0) {
+        StyleEngineFFI::style_engine_take_in_and_publish_pending_style_arrivals(document.style_computer().style_engine().host(), &document, StyleEngineFFI::HiddenChildArrivals::MayWait, &read);
+        document.update_highlight_style_observability();
+        if (root->style_node_id() == 0)
+            return {};
+    }
     auto container_layout = lay_out_container_for_style_update(document);
     auto& style_computer = document.style_computer();
     style_computer.begin_style_update();
@@ -899,7 +922,7 @@ static bool update_style_for_element(Layout::BegunRead const& read, DOM::Documen
     // A read of an element in a display:none subtree may be answered by the children waiting to arrive there.
     auto const& read_element = abstract_element.element();
     auto read_may_need_waiting_children = document.descendant_style_arrival_pending()
-        && StyleEngineFFI::rust_css_has_inclusive_ancestor_with_display_none_ignoring_animations(&read_element);
+        && StyleEngineFFI::rust_css_has_inclusive_ancestor_hidden_by_display_none(&read_element);
     StyleEngineFFI::style_engine_take_in_and_publish_pending_style_arrivals(document.style_computer().style_engine().host(), &document, read_may_need_waiting_children ? StyleEngineFFI::HiddenChildArrivals::TakeIn : StyleEngineFFI::HiddenChildArrivals::MayWait, &read);
     document.update_highlight_style_observability();
     StyleUpdateScope style_update_scope { document.style_computer() };
@@ -982,7 +1005,7 @@ static bool update_style_for_element(Layout::BegunRead const& read, DOM::Documen
         auto const& style = abstract_element.installed_style();
         // NB: An element moved below a display:none element holds the record it had where it stood.
         if (style && !has_flag(style.dependency_flags(), StyleRecordDependencyFlag::InDisplayNoneSubtree)
-            && !StyleEngineFFI::rust_css_has_inclusive_ancestor_with_display_none_ignoring_animations(&abstract_element.element()))
+            && !StyleEngineFFI::rust_css_has_inclusive_ancestor_hidden_by_display_none(&abstract_element.element()))
             return true;
     }
 
@@ -1020,12 +1043,13 @@ static DOM::AbstractElement abstract_element_from_rust(DOM::Node const* element,
     return { originating_element, static_cast<PseudoElement>(pseudo_element) };
 }
 
-void StyleEngineFFI::web_css_update_style_for_element(DOM::Node const* element, u8 pseudo_element, FfiStyleUpdateMode mode)
+bool StyleEngineFFI::web_css_update_style_for_element(DOM::Node const* element, u8 pseudo_element, FfiStyleUpdateMode mode)
 {
     static_assert(to_underlying(FfiStyleUpdateMode::Normal) == to_underlying(StyleUpdateMode::Normal));
     static_assert(to_underlying(FfiStyleUpdateMode::OnlyIfNeeded) == to_underlying(StyleUpdateMode::OnlyIfNeeded));
+    static_assert(to_underlying(FfiStyleUpdateMode::StopAtDisplayNone) == to_underlying(StyleUpdateMode::StopAtDisplayNone));
     auto abstract_element = abstract_element_from_rust(element, pseudo_element);
-    abstract_element.document().update_style_for_element(abstract_element, static_cast<StyleUpdateMode>(mode));
+    return abstract_element.document().update_style_for_element(abstract_element, static_cast<StyleUpdateMode>(mode));
 }
 
 // Install the style engine's record for a synthetic pseudo-element a CSSOM read asks for, settled against its
@@ -1066,6 +1090,26 @@ void StyleEngineFFI::web_css_install_pseudo_element_styles_for_cssom(DOM::Node c
 void const* StyleEngineFFI::web_css_installed_pseudo_element_style(DOM::Node const* element, u8 pseudo_element)
 {
     return abstract_element_from_rust(element, pseudo_element).installed_style().record_pointer();
+}
+
+void StyleEngineFFI::web_css_prepare_to_disconnect(DOM::Node const* node)
+{
+    HTML::main_thread_event_loop().prepare_to_disconnect(const_cast<DOM::Node&>(*node));
+}
+
+void StyleEngineFFI::web_css_prepare_to_take_frame_in(DOM::Node const* element)
+{
+    auto& document = const_cast<DOM::Document&>(element->document());
+    auto& event_loop = HTML::main_thread_event_loop();
+    event_loop.observe_intersections_in_layout_in_flight_of(document);
+    // NB: A read that waits for the frame in flight has it skip a layout it has not begun, which the rendering update
+    //     then runs itself, along with the style script writes after the read. The transitions that starts are the next
+    //     update's, so where there may be any, the layout runs now for the update to go on from as it flew.
+    if (!event_loop.running_rendering_task() && event_loop.has_rendering_update_in_flight_of(document) && event_loop.lays_out_rendering_update_in_flight()
+        && document.layout_node_arena_if_created() && document.style_computer().style_engine().css_transitions_may_observe_style_changes()) {
+        Layout::ForcedReadScope read { document };
+        Layout::RustFFI::document_host_take_whole_frame_in(document.layout_node_arena_if_created()->host(), read);
+    }
 }
 
 bool StyleEngineFFI::web_css_layout_is_up_to_date(DOM::Node const* document)
@@ -1128,16 +1172,21 @@ void Document::drain_style_update_that_flew(Layout::BegunRead const& read)
     set_aside_effects_needing_animated_style_update();
     bool needed_beside = exchange(m_needs_animated_style_update, false);
     bool forced_beside = exchange(m_force_throttled_animation_style_update, false);
+    auto css_animations_begin = Animations::RustFFI::animations_document_set_css_animations_begin(m_animations, Animations::RustFFI::CssAnimationsBegin::WithTheUpdate);
     CSS::update_style(read, *this, CSS::FlownStyleUpdate { m_flown_style_update_inputs.release_value() });
+    Animations::RustFFI::animations_document_set_css_animations_begin(m_animations, css_animations_begin);
     restore_effects_needing_animated_style_update();
     m_needs_animated_style_update |= needed_beside;
     m_force_throttled_animation_style_update |= forced_beside;
+    HTML::main_thread_event_loop().did_drain_style_update_beside_rendering_update(*this);
 }
 
 void Document::update_style()
 {
+    HTML::main_thread_event_loop().observe_intersections_in_layout_in_flight_of(*this);
     Layout::ForcedReadScope read { style_computer().style_engine().render_document() };
     drain_flown_style_update(read);
+    note_style_read_between_rendering_updates();
     auto const stopped_passes = [&] { return style_update_statistics().style_update_pass_guard_hits; };
     auto stopped_before = stopped_passes();
     CSS::update_style(read, *this);
@@ -1155,6 +1204,17 @@ void Document::update_style()
         if (stopped_passes() == exchange(stopped_before, stopped_passes()))
             break;
     }
+}
+
+bool Document::can_keep_style_for_geometry_read(Layout::BegunRead const& read)
+{
+    if (!browsing_context() || created_for_appropriate_template_contents() || !CSS::embedding_document_chain_has_no_pending_style_or_layout_work(*this))
+        return false;
+
+    // NB: As in update_style(), account for fonts resolved against older tables before checking for style work.
+    auto& engine = style_computer().style_engine();
+    engine.take_in_fonts_resolved_against_older_tables();
+    return !has_style_work(read) && !CSS::StyleEngineFFI::style_engine_self_check_is_enabled(engine.host());
 }
 
 bool Document::has_style_work(Layout::BegunRead const& read) const
@@ -1179,10 +1239,12 @@ bool Document::update_style_for_element(AbstractElement const& abstract_element)
 
 bool Document::update_style_for_element(AbstractElement const& abstract_element, StyleUpdateMode mode)
 {
+    HTML::main_thread_event_loop().observe_intersections_in_layout_in_flight_of(*this);
     Layout::ForcedReadScope read { style_computer().style_engine().render_document() };
     drain_flown_style_update(read);
     update_highlight_style_observability();
     flush_throttled_animation_style_update_for_node(abstract_element.element());
+    note_style_read_between_rendering_updates();
     auto result = CSS::update_style_for_element(read, *this, abstract_element, mode);
     if (CSS::web_css_request_wanted_pending_faces())
         result = CSS::update_style_for_element(read, *this, abstract_element, mode);

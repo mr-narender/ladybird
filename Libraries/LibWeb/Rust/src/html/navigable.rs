@@ -13,6 +13,7 @@ use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
+use ak::Utf16String;
 use libgc_api::Trace;
 use libgc_api::capi::GCVisitor;
 use liburl_rust::{
@@ -28,14 +29,14 @@ use crate::crypto::crypto::generate_random_uuid;
 use crate::dom::bindings::main_thread_and_node as main_thread_and_node_of_call;
 use crate::dom::node::NodeCell;
 use crate::dom::node_core::NodeMember;
-use crate::dom::node_ref::{NodeRef, RawNodeRef, RawNullableNodeRef};
+use crate::dom::node_ref::{NodeRef, NullableNodeRef, RawNodeRef, RawNullableNodeRef};
 use crate::dom::trace::WrappableMember;
 use crate::stage::{MainThread, OnMainThread};
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
 /// Receives a URL::FFI::FfiOrigin or URL::FFI::RustUrl that C++ lends for the call.
-type ReceiveLentValue = unsafe extern "C" fn(context: *mut c_void, value: *const c_void);
+pub(super) type ReceiveLentValue = unsafe extern "C" fn(context: *mut c_void, value: *const c_void);
 
 unsafe extern "C" {
     /// The core of `navigable`, which lives as long as the navigable.
@@ -47,6 +48,14 @@ unsafe extern "C" {
     fn web_html_inform_the_navigation_api_about_child_navigable_destruction(navigable: RawLocalNavigableRef);
     /// The active document of `navigable`, or null.
     fn web_html_local_navigable_active_document(navigable: RawLocalNavigableRef) -> RawNullableNodeRef;
+    fn web_html_navigable_inform_the_navigation_api_about_aborting_navigation(navigable: RawLocalNavigableRef);
+    /// The first return value of applying the rules for choosing a navigable, or null. `name` is the raw word of a string.
+    fn web_html_local_navigable_choose_a_navigable(
+        navigable: RawLocalNavigableRef,
+        name: usize,
+        no_opener: bool,
+        activate_tab: ActivateTab,
+    ) -> RawNullableNavigableRef;
     /// The active HTML::WindowProxy of `navigable`, or null.
     fn web_html_navigable_active_window_proxy(navigable: RawNavigableRef) -> *mut c_void;
     fn web_html_navigable_delays_the_load_event_of_its_container(navigable: RawNavigableRef) -> bool;
@@ -85,6 +94,14 @@ pub enum UserNavigationInvolvement {
     None,
 }
 
+/// Laid out as HTML::ActivateTab.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivateTab {
+    Yes,
+    No,
+}
+
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#navigationhistorybehavior
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +130,7 @@ pub struct NavigateParams {
     pub navigation_id: usize,
     /// The ReferrerPolicy::ReferrerPolicy.
     pub referrer_policy: usize,
+    pub source_element: NullableNodeRef,
     pub history_handling: NavigationHistoryBehavior,
     pub user_involvement: UserNavigationInvolvement,
     pub is_initial_insertion: bool,
@@ -130,6 +148,7 @@ impl Default for NavigateParams {
             srcdoc: 0,
             navigation_id: 0,
             referrer_policy: 0,
+            source_element: None.into(),
             history_handling: NavigationHistoryBehavior::Auto,
             user_involvement: UserNavigationInvolvement::None,
             is_initial_insertion: false,
@@ -167,7 +186,7 @@ pub struct NavigationSnapshots {
 
 /// navigate throws a "SecurityError" DOMException.
 #[derive(Debug)]
-pub(super) struct SecurityError;
+pub struct SecurityError;
 
 /// An HTML::Navigable, held on the stack, which keeps it alive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,6 +276,10 @@ impl NavigableRef {
         Self(cell)
     }
 
+    pub fn as_ptr(self) -> *mut c_void {
+        self.0.as_ptr()
+    }
+
     fn core(&self) -> &NavigableCore {
         // SAFETY: The navigable is live, and keeps its core.
         unsafe { web_html_navigable_core(*self).as_ref() }
@@ -268,8 +291,17 @@ impl NavigableRef {
     }
 
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-parent
-    fn parent(self) -> Option<NavigableRef> {
+    pub fn parent(self) -> Option<NavigableRef> {
         self.core().parent.get()
+    }
+
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-container
+    pub fn container(self) -> Option<NodeRef> {
+        // SAFETY: The navigable keeps its container alive.
+        self.core()
+            .container
+            .get()
+            .map(|container| unsafe { NodeRef::from_pointer(container) })
     }
 
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-container
@@ -305,6 +337,20 @@ impl NavigableRef {
         self.inclusive_ancestors().any(NavigableRef::has_been_destroyed)
     }
 
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-top
+    pub fn top_level_traversable(self) -> NavigableRef {
+        // 1. Let navigable be inputNavigable.
+        let mut navigable = self;
+
+        // 2. While navigable's parent is not null, set navigable to navigable's parent.
+        while let Some(parent) = navigable.parent() {
+            navigable = parent;
+        }
+
+        // 3. Return navigable.
+        navigable
+    }
+
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#top-level-traversable
     pub(super) fn is_top_level_traversable(self) -> bool {
         // A top-level traversable is a traversable navigable with a null parent.
@@ -317,13 +363,13 @@ impl NavigableRef {
         receive_from(|context| unsafe { web_html_navigable_active_document_url(self, context, receive_url) })
     }
 
-    fn active_document_origin(self) -> Option<Origin> {
+    pub fn active_document_origin(self) -> Option<Origin> {
         // SAFETY: The navigable is live.
         receive_from(|context| unsafe { web_html_navigable_active_document_origin(self, context, receive_origin) })
     }
 
     /// The active HTML::WindowProxy of the navigable, or null.
-    pub(super) fn active_window_proxy(self) -> *mut c_void {
+    pub fn active_window_proxy(self) -> *mut c_void {
         // SAFETY: The navigable is live.
         unsafe { web_html_navigable_active_window_proxy(self) }
     }
@@ -346,10 +392,31 @@ impl LocalNavigableRef {
         unsafe { web_html_local_navigable_active_document(self) }.into()
     }
 
+    /// The first return value of applying the rules for choosing a navigable given `name`, the navigable and `no_opener`.
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
+    pub(super) fn choose_a_navigable(
+        self,
+        _: &mut MainThread<'_>,
+        name: &Utf16String,
+        no_opener: bool,
+        activate_tab: ActivateTab,
+    ) -> Option<NavigableRef> {
+        // SAFETY: The navigable is live, and the name lives for the call.
+        unsafe { web_html_local_navigable_choose_a_navigable(self, name.raw_identity(), no_opener, activate_tab) }
+            .into()
+    }
+
     /// Clears the "is delaying load events" flag of the navigable.
     pub(super) fn stop_delaying_load_events(self) {
         // SAFETY: The navigable is live.
         unsafe { web_html_local_navigable_stop_delaying_load_events(self) };
+    }
+
+    /// Can run script.
+    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#inform-the-navigation-api-about-aborting-navigation
+    pub(super) fn inform_the_navigation_api_about_aborting_navigation(self, _: &mut MainThread<'_>) {
+        // SAFETY: The navigable is live.
+        unsafe { web_html_navigable_inform_the_navigation_api_about_aborting_navigation(self) };
     }
 
     /// Can run script.
@@ -365,13 +432,13 @@ unsafe extern "C" fn receive_url(context: *mut c_void, url: *const c_void) {
     unsafe { *context.cast::<Option<Url>>() = Some((*url.cast::<RustUrl>()).to_url()) };
 }
 
-unsafe extern "C" fn receive_origin(context: *mut c_void, origin: *const c_void) {
+pub(super) unsafe extern "C" fn receive_origin(context: *mut c_void, origin: *const c_void) {
     // SAFETY: The context is the result slot of receive_from(), and C++ lends a valid origin for the call.
     unsafe { *context.cast::<Option<Origin>>() = Some((*origin.cast::<FfiOrigin>()).to_origin()) };
 }
 
 /// The value that `query` passes to receive_url() or receive_origin(), which it calls with the context it is given.
-fn receive_from<T>(query: impl FnOnce(*mut c_void)) -> Option<T> {
+pub(super) fn receive_from<T>(query: impl FnOnce(*mut c_void)) -> Option<T> {
     let mut value = None;
     query((&raw mut value).cast());
     value
@@ -435,8 +502,15 @@ pub fn is_document_too_deeply_nested_to_load(cx: impl OnMainThread, document: &N
     node_navigable(document).is_some_and(|navigable| is_too_deeply_nested_to_load(*navigable, url, true))
 }
 
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#snapshotting-source-snapshot-params
+pub fn snapshot_source_snapshot_params(cx: impl OnMainThread, source_document: &NodeCell) -> SourceSnapshotParams {
+    let (_, source_document) = main_thread_and_node_of_call(cx, source_document);
+    // SAFETY: The document is live.
+    unsafe { web_html_snapshot_source_snapshot_params(Some(source_document).into()) }
+}
+
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#allowed-to-navigate
-fn allowed_by_sandboxing_to_navigate(
+pub fn allowed_by_sandboxing_to_navigate(
     source: NavigableRef,
     target: NavigableRef,
     source_snapshot_params: &SourceSnapshotParams,
@@ -489,7 +563,7 @@ fn allowed_by_sandboxing_to_navigate(
 
 /// Can run script.
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-pub(super) fn navigate(
+pub(crate) fn navigate(
     _: &mut MainThread<'_>,
     navigable: NavigableRef,
     url: &Url,

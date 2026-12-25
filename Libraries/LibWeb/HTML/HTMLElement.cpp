@@ -7,7 +7,6 @@
  */
 
 #include <LibWeb/CSS/ComputedValues.h>
-#include <LibWeb/DOM/ContentVisibility.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentFragment.h>
 #include <LibWeb/DOM/ShadowRoot.h>
@@ -203,7 +202,7 @@ Utf16String get_the_text_steps(HTMLElement& element)
 
     // INTEROP: Skipped contents of a content-visibility: hidden element have no rendered text, though they are not
     //          being rendered, in other engines too.
-    if (DOM::is_in_content_visibility_hidden_skipped_contents(element))
+    if (DOM::RustFFI::rust_dom_is_in_content_visibility_hidden_skipped_contents(&element))
         return {};
 
     if (!element.has_layout_box())
@@ -324,11 +323,11 @@ bool show_validation_message(HTMLElement& element)
 {
     auto* validation_anchor = const_cast<DOM::Node*>(DOM::RustFFI::rust_html_face_validation_anchor(&element));
     auto& anchor = validation_anchor ? as<HTMLElement>(*validation_anchor) : element;
-    if (!anchor.check_visibility({}))
+    if (!DOM::RustFFI::rust_dom_check_visibility(&anchor))
         return false;
     DOM::RustFFI::rust_html_run_focusing_steps(&anchor, nullptr, DOM::RustFFI::FocusTrigger::Other, DOM::RustFFI::ScrollIntoViewOnFocus::Yes, DOM::RustFFI::RequestedFocusVisibility::Unspecified);
     // A focus handler can hide the anchor. Keep the focus decision, and omit the prompt for the hidden field.
-    if (!anchor.check_visibility({}))
+    if (!DOM::RustFFI::rust_dom_check_visibility(&anchor))
         return true;
     DOM::web_dom_scroll_into_view(&anchor, nullptr, Bindings::ScrollBehavior::Instant, Bindings::ScrollLogicalPosition::Nearest, Bindings::ScrollLogicalPosition::Nearest);
 

@@ -57,6 +57,7 @@ pub(crate) fn font_metrics_of(font: &crate::css::computed_value_types::FontValue
         ],
         font.line_height_used().to_double(),
     )
+    .with_ideographic_advance(font.ideographic_advance())
 }
 
 /// The context for a value of `document` that is not of an element.
@@ -2111,6 +2112,7 @@ impl DriveZoom {
             cap_height: metrics.cap_height * factor,
             zero_advance: metrics.zero_advance * factor,
             line_height: metrics.line_height * factor,
+            ideographic_advance: metrics.ideographic_advance * factor,
         };
         let mut context = *context;
         let own_zoom = self.own_zoom();
@@ -4818,7 +4820,7 @@ fn in_display_none_subtree_for_animations(
             .or_else(|| style_engine.parent_or_shadow_host(node)),
         false => Some(node),
     };
-    start.is_some_and(|start| style_engine.has_inclusive_ancestor_with_display_none_ignoring_animations(start))
+    start.is_some_and(|start| style_engine.has_inclusive_ancestor_hidden_by_display_none(start))
 }
 
 /// The animation plan the record an element or pseudo-element holds decides, where applying it

@@ -33,7 +33,6 @@
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/Compositor/RenderClock.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
-#include <LibWeb/ContentSecurityPolicy/Violation.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentFragment.h>
 #include <LibWeb/DOM/DocumentLoading.h>
@@ -997,7 +996,6 @@ ReplicatedNavigableState LocalNavigable::replicated_state() const
         .active_document_url = m_active_document->url(),
         .active_document_origin = m_active_document->origin(),
         .active_document_sandboxing_flag_set = m_active_document->active_sandboxing_flag_set(),
-        .active_document_iframe_referrer_policy = m_active_document->internal_ancestor_origin_objects_list_iframe_referrer_policy(),
         .active_document_is_fully_active = m_active_document->is_fully_active(),
         .active_window_has_sticky_activation = active_window_has_sticky_activation(),
         .top_level_creation_url = settings.top_level_creation_url.value(),
@@ -1318,7 +1316,7 @@ Optional<LocalNavigable::NavigationParkedForPopulation> LocalNavigable::take_nav
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
-LocalNavigable::ChosenNavigable LocalNavigable::choose_a_navigable(Utf16View name, TokenizedFeature::NoOpener no_opener, ActivateTab activate_tab, Optional<TokenizedFeature::Map const&> window_features)
+LocalNavigable::ChosenNavigable LocalNavigable::choose_a_navigable(Utf16View name, TokenizedFeature::NoOpener no_opener, ActivateTab activate_tab, WebViewHints const& hints)
 {
     // 1. Let chosen be null.
     GC::Ptr<Navigable> chosen;
@@ -1362,8 +1360,6 @@ LocalNavigable::ChosenNavigable LocalNavigable::choose_a_navigable(Utf16View nam
         // NB: The UI process runs the "create a new top-level traversable" branch below for the traversable it creates,
         //     and returns windowType. The renderer runs it too, for its page of the traversable.
         auto request_new_web_view = [&] {
-            TokenizedFeature::Map empty_window_features;
-            auto hints = web_view_hints_from_tokenised_features(window_features.has_value() ? *window_features : empty_window_features);
             return page().client().page_did_request_new_web_view(activate_tab, hints, id(), Utf16String::from_utf16(name), no_opener, active_document()->base_url());
         };
 
@@ -1786,7 +1782,7 @@ static void populate_navigation_error_document(GC::Ref<DOM::Document> document, 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document
     // 2. Make document unsalvageable given entry's document state's document and "navigation-failure".
     // AD-HOC: Run once the document is created, for this step and for the HTTP error page alike.
-    document->make_unsalvageable("navigation-failure"_utf16);
+    document->make_unsalvageable("navigation-failure"sv);
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#process-a-navigate-response
@@ -2267,9 +2263,7 @@ bool LocalNavigable::take_text_directive_user_activation()
     auto document = active_document();
     if (!document)
         return false;
-    auto text_directive_user_activation = document->text_directive_user_activation();
-    document->set_text_directive_user_activation(false);
-    return text_directive_user_activation;
+    return DOM::RustFFI::rust_html_take_text_directive_user_activation(document.ptr());
 }
 
 void LocalNavigable::navigation_ended(Utf16String const& navigation_id)
@@ -2339,7 +2333,7 @@ void LocalNavigable::navigate_to_a_fragment(URL::URL const& url, HistoryHandling
     if (!has_fragment_directive && source_element) {
         // AD-HOC: A trusted in-page link dismisses the current indication without changing the
         //         directive state's identity in session history.
-        active_document()->dismiss_text_fragment_indication();
+        DOM::RustFFI::rust_html_dismiss_text_fragment_indication(active_document().ptr());
     }
 
     save_persisted_state_to_active_session_history_entry();
@@ -2421,19 +2415,19 @@ void LocalNavigable::navigate_to_a_fragment(URL::URL const& url, HistoryHandling
         // AD-HOC: A same-document navigation can run from a parser-inserted script before the
         //         directive's target has been parsed. In that case, use the parser-aware retry lifecycle
         //         also used for a newly-created Document.
-        active_document()->try_to_scroll_to_the_fragment(allow_text_directive_scroll);
+        DOM::RustFFI::rust_html_try_to_scroll_to_the_fragment(active_document().ptr(), allow_text_directive_scroll);
     } else {
-        active_document()->scroll_to_the_fragment(allow_text_directive_scroll);
+        DOM::RustFFI::rust_html_scroll_to_the_fragment(active_document().ptr(), allow_text_directive_scroll);
         // https://wicg.github.io/scroll-to-text-fragment/#invoking-text-directives
         // 20. Set navigable's active document's pending text directives to null.
-        auto const text_fragment_was_found = !active_document()->text_fragment_ranges().is_empty();
-        active_document()->clear_pending_text_directives();
+        auto const text_fragment_was_found = DOM::RustFFI::rust_html_has_text_fragment_ranges(active_document().ptr());
+        DOM::RustFFI::rust_html_clear_pending_text_directives(active_document().ptr());
 
         // https://wicg.github.io/scroll-to-text-fragment/#scroll-on-navigation
         // If a UA chooses not to scroll automatically, it must scroll a fallback element-id into
         // view, if provided, regardless of whether a text fragment was matched.
         if (!text_fragment_was_found || !allow_text_directive_scroll)
-            active_document()->scroll_to_the_fragment();
+            DOM::RustFFI::rust_html_scroll_to_the_fragment(active_document().ptr(), false);
     }
 
     // Append the following session history synchronous navigation steps involving navigable to its traversable:
@@ -2554,6 +2548,8 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
     }
     auto new_document_id = page().client().allocate_cross_process_id();
     auto environment_id = reuse_window ? window_settings.id : page().client().derive_environment_id(new_document_id).value_or_lazy_evaluated([] { return EnvironmentId::generate(); });
+    // NB: The new document has the same container document as the one it replaces.
+    auto const& container_document_origins = displayed_document->container_document_origins();
     DocumentInitialization initialization {
         .document_id = new_document_id,
         .creation_url = displayed_document->url(),
@@ -2561,6 +2557,8 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
         .sandboxing_flags = final_sandbox_flags,
         .opener_policy = coop,
         .permissions_policy = create_a_permissions_policy_from_a_response(new_document_origin, *response->header_list()),
+        .internal_ancestor_origin_objects_list = DOM::internal_ancestor_origin_objects_list_creation_steps(new_document_origin, container_document_origins, target_snapshot_params.iframe_element_referrer_policy),
+        .container_document_origins = container_document_origins,
         .window = window_initialization.release_value(),
         .environment_id = move(environment_id),
         // NB: The navigation params have no reserved environment, so only a reused window has an active service worker.
@@ -2577,7 +2575,6 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
         move(initialization),
         Fetch::Infrastructure::ResponseView::create(active_window()->relevant_settings_object(), response),
         policy_container,
-        target_snapshot_params.iframe_element_referrer_policy,
         Bindings::NavigationTimingType::Navigate,
         displayed_document->about_base_url());
     if (reuse_window)
@@ -2624,7 +2621,7 @@ void LocalNavigable::navigate_to_a_javascript_url(NonnullRefPtr<Fetch::Infrastru
     // 5. If the result of should navigation request of type be blocked by Content Security Policy? given request and cspNavigationType is "Blocked", then return.
     // NB: This can change request's URL, as the require-trusted-types-for pre-navigation check passes the script source
     //     through the default policy.
-    if (ContentSecurityPolicy::should_navigation_request_of_type_be_blocked_by_content_security_policy(request, csp_navigation_type, page()) == ContentSecurityPolicy::Directives::Directive::Result::Blocked) {
+    if (ContentSecurityPolicy::navigation_request_is_blocked(request, csp_navigation_type, page())) {
         finish_loading_without_navigation();
         return;
     }
@@ -3107,6 +3104,9 @@ void LocalNavigable::set_viewport_size(CSSPixelSize size, InvalidateDisplayList 
     if (m_viewport_size == size && invalidate_display_list == InvalidateDisplayList::No)
         return;
 
+    if (auto document = active_document())
+        main_thread_event_loop().observe_intersections_in_layout_in_flight_of(*document);
+
     auto previous_viewport_size = m_viewport_size;
     m_viewport_size = size;
 
@@ -3377,6 +3377,8 @@ bool web_navigable_scrolling_pseudo_element_scroll_offset(DOM::Document&, Web::A
 
 void LocalNavigable::adopt_pending_async_scroll_offsets(Compositing::AsyncScrollUpdateFreshness freshness)
 {
+    if (auto document = active_document())
+        main_thread_event_loop().observe_intersections_in_layout_in_flight_of(*document);
     take_async_scroll_updates(*this, freshness, [&](FfiAsyncScrollUpdates const* updates) {
         if (updates)
             web_navigable_scrolling_adopt_async_scroll_updates(scrolling(), scroll_facts(*this), *updates);
@@ -3476,7 +3478,7 @@ void LocalNavigable::re_snap_scroll_containers_after_layout_change(Layout::Begun
         auto const* snap_container = document->layout_node_arena().node_if_live(read, snap_container_slot);
         if (!snap_container)
             continue;
-        any_snap_container_deferred |= web_navigable_scrolling_re_snap(scrolling(), *document, snap_container_slot.index, document->focused_area().ptr(), document->target_element());
+        any_snap_container_deferred |= web_navigable_scrolling_re_snap(scrolling(), *document, snap_container_slot.index, document->focused_area().ptr(), document->target_element().ptr());
     }
 
     // A deferred snap container re-snaps once the scroll that owns it completes and settlement runs this again.
@@ -4275,6 +4277,9 @@ bool LocalNavigable::take_recording_in_flight_in(TakeIn take_in)
     auto landing = take_landing();
     // A frame whose recording renders SVG images waits for the main thread to render them, and flies again with them.
     while (landing == Layout::RustFFI::FfiRecordingLanding::NeedsVectorImages) {
+        // NB: Rendering them reads the document's rows, which takes a layout in flight in.
+        main_thread_event_loop().observe_intersections_in_layout_in_flight_of(document);
+        VERIFY(m_recording_in_flight);
         {
             Layout::ForcedReadScope read { *document };
             Painting::render_vector_images(read, *document);
@@ -4516,6 +4521,8 @@ void LocalNavigable::fail_screenshot_frame(Page& page, Compositing::ScreenshotRe
 
 void LocalNavigable::reset_zoom()
 {
+    if (auto document = active_document())
+        main_thread_event_loop().observe_intersections_in_layout_in_flight_of(*document);
     web_navigable_scrolling_zoom_visual_viewport(scrolling(), VisualViewportZoom::Reset, {}, 0);
 }
 

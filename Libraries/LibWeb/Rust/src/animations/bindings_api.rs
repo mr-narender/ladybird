@@ -700,6 +700,7 @@ impl TimelineRecordRef {
     /// As script observes it.
     #[must_use]
     pub fn current_time_for_observation(&self) -> Option<TimeValue> {
+        super::timeline_host::prepare_to_take_frame_in(&self.0);
         super::timeline_host::current_time_for_observation(&self.0)
     }
 
@@ -1306,6 +1307,12 @@ impl EffectRecordRef {
 }
 
 impl TimelineRecordRef {
+    /// Whether script sees the timeline as the timeline of its animations.
+    #[must_use]
+    pub fn is_exposed_to_script(&self) -> bool {
+        self.0.is_exposed_to_script()
+    }
+
     /// The current time of the timeline, or none where it is inactive.
     #[must_use]
     pub fn current_time(&self) -> Option<TimeValue> {

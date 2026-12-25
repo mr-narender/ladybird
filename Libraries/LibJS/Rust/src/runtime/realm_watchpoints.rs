@@ -64,10 +64,12 @@
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use libgc_api::Trace;
+
 use crate::gc::root::MarkedVec;
-use crate::gc::visitor::{Trace, Visitor};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
+use crate::layout::member::RecordedCell;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::SYMBOL_SPECIES_GETTER;
@@ -153,7 +155,17 @@ fn watch_array_iterator_next(vm: &Vm, realm: Gc<Realm>) -> Option<Gc<WatchpointS
         .watch_slot_for_replacements(vm, property.property_offset?)?;
     let set = WatchpointSet::create(vm);
     replacement_watchpoint_set.add_dependent_set(vm, set);
+    realm.storage.array_iterator_builtin_next.set(Some(next));
     Some(set)
+}
+
+/// The builtin `next` method that array iterators of the realm have, as array_iterators_have_builtin_next() told.
+pub fn array_iterator_builtin_next(realm: Gc<Realm>) -> Gc<FunctionObject> {
+    realm
+        .storage
+        .array_iterator_builtin_next
+        .get()
+        .expect("array_iterators_have_builtin_next() was true")
 }
 
 /// The set that stays valid while array iterators of the realm have no `return` method, if they have none.
@@ -187,21 +199,12 @@ fn watch_array_iterator_return(vm: &Vm, realm: Gc<Realm>) -> Option<Gc<Watchpoin
 }
 
 /// What a realm knows of a condition on its intrinsics that it watches from when a fast path first asks about it.
-#[derive(Default)]
+#[derive(Default, Trace)]
 pub struct WatchedCondition {
     /// The set that stays valid while the condition holds, since the realm last found it to hold.
-    set: Cell<Option<Gc<WatchpointSet>>>,
+    set: RecordedCell<Option<Gc<WatchpointSet>>>,
     /// Whether the condition stopped holding, after which the realm does not watch it anymore.
     stopped_holding: Cell<bool>,
-}
-
-// SAFETY: Visits the one cell a watched condition holds.
-unsafe impl Trace for WatchedCondition {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        // NB: The set is visited in place, in the storage of its realm's cell, so that a collection that moves it
-        //     rewrites it here rather than keeping it where it is.
-        self.set.trace(visitor);
-    }
 }
 
 impl WatchedCondition {
@@ -709,21 +712,12 @@ pub fn note_first_indexed_property_of_prototype() {
 
 /// What a realm knows of whether its %Array.prototype% and %Object.prototype% have no indexed properties (see
 /// `default_array_prototype_chain_has_no_indexed_properties()`).
-#[derive(Default)]
+#[derive(Default, Trace)]
 pub struct DefaultArrayPrototypeChain {
     /// The validity of the prototype chain of %Array.prototype% when the realm last found that the condition holds.
-    validity: Cell<Option<Gc<WatchpointSet>>>,
+    validity: RecordedCell<Option<Gc<WatchpointSet>>>,
     /// `PROTOTYPE_FIRST_INDEXED_PROPERTY_COUNT` when the realm last found that the condition holds.
     first_indexed_property_count: Cell<u64>,
-}
-
-// SAFETY: Visits the one cell the state holds.
-unsafe impl Trace for DefaultArrayPrototypeChain {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        // NB: The set is visited in place, in the storage of its realm's cell, so that a collection that moves it
-        //     rewrites it here rather than keeping it where it is.
-        self.validity.trace(visitor);
-    }
 }
 
 /// Whether %Array.prototype% of the realm inherits from its %Object.prototype%, which has no prototype, and neither has

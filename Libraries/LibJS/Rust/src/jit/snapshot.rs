@@ -60,7 +60,6 @@ use crate::runtime::module_namespace_object::ModuleNamespaceObject;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::object::attributes_for;
 use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
-use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::realm_watchpoints;
 use crate::runtime::reflect_object::ReflectObject;
@@ -71,6 +70,7 @@ use crate::runtime::shared_function_instance_data::FunctionKind;
 use crate::runtime::shared_function_instance_data::ThisMode;
 use crate::runtime::source_text_module::SourceTextModule;
 use crate::runtime::typed_array::typed_array_constructor_kind;
+use crate::runtime::value::{inherits_has_instance_from, own_prototype_data_property};
 
 /// Candidates with at most this many bytecode instructions are always inlined, without counting against the inlining
 /// budget.
@@ -765,30 +765,37 @@ impl SnapshotBuilder<'_> {
     }
 
     /// How `instanceof` with `value` on its right-hand side runs, if `value` is a function that inherits the
-    /// `@@hasInstance` of `%Function.prototype%` of `realm`, which is neither writable nor configurable: its shape, which
-    /// tells that while the function keeps it, and where its `prototype` property is.
+    /// `@@hasInstance` of `%Function.prototype%` of `realm`, which is neither writable nor configurable: its shape, where
+    /// its `prototype` property is, and what tells that the objects it inherits through still have no `@@hasInstance`.
     fn ordinary_has_instance(&mut self, value: Value, realm: Gc<Realm>) -> Option<OrdinaryHasInstanceSnapshot> {
         if !value.is_function() || value.as_function().downcast::<BoundFunction>().is_some() {
             return None;
         }
         let function = value.as_object();
         let shape = function.shape();
-        let has_instance = PropertyKey::from(self.vm.well_known_symbols().has_instance);
-        if !function.has_ordinary_get_own_property_for(&has_instance)
-            || shape.prototype() != Some(realm.function_prototype())
-            || shape.lookup(&has_instance).is_some()
-        {
+        let function_prototype = realm.function_prototype();
+        if !inherits_has_instance_from(self.vm, function, function_prototype) {
             return None;
         }
-        // NB: ECMAScript functions create their prototype property lazily, but one in their shape is the one they have.
-        let prototype = shape.lookup(&NAMES.prototype)?;
-        if function.get_direct(prototype.offset).is_accessor() {
-            return None;
-        }
+        // NB: The shape of the function tells its prototype. A function that does not inherit from %Function.prototype%
+        //     directly, like a derived class, finds the method past the objects in between only while they and their
+        //     prototypes stay as they are, which the prototype chain validity of the first of them tells.
+        let prototype_chain_validity = match shape.prototype() {
+            Some(prototype) if prototype == function_prototype => None,
+            Some(prototype) => Some(
+                prototype
+                    .shape()
+                    .prototype_chain_validity()
+                    .filter(|validity| validity.is_valid())?,
+            ),
+            None => return None,
+        };
+        let (prototype_offset, _) = own_prototype_data_property(function)?;
         Some(OrdinaryHasInstanceSnapshot {
             shape: self.cell(shape),
             dictionary_generation: shape.is_dictionary().then(|| shape.dictionary_generation()),
-            prototype_offset: prototype.offset,
+            prototype_chain_validity: self.optional_cell(prototype_chain_validity),
+            prototype_offset,
         })
     }
 

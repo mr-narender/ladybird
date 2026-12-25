@@ -30,9 +30,7 @@
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/EventLoop/Task.h>
 #include <LibWeb/HTML/TagNames.h>
-#include <LibWeb/HTML/TokenizedFeatures.h>
 #include <LibWeb/HTML/UserNavigationInvolvement.h>
-#include <LibWeb/TrustedTypes/TrustedHTML.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
@@ -88,17 +86,6 @@ enum class CustomElementState : u8 {
     Custom,
 };
 
-// https://drafts.csswg.org/css-contain/#proximity-to-the-viewport
-// An element that has content-visibility: auto is in one of three states when it comes to its proximity to the viewport:
-enum class ProximityToTheViewport : u8 {
-    // - The element is close to the viewport:
-    CloseToTheViewport,
-    // - The element is far away from the viewport:
-    FarAwayFromTheViewport,
-    // - The element’s proximity to the viewport is not determined:
-    NotDetermined,
-};
-
 enum class FullscreenRequester : u8 {
     Bindings,
     WebDriver,
@@ -140,23 +127,9 @@ public:
     Optional<Utf16String> get_attribute_ns(Optional<Utf16FlyString> const& namespace_, Utf16FlyString const& name) const;
     Utf16String get_attribute_value(Utf16FlyString const& local_name, Optional<Utf16FlyString> const& namespace_ = {}) const;
 
-    Utf16String get_an_elements_target(Optional<Utf16String> target = {}) const;
-    HTML::TokenizedFeature::NoOpener get_an_elements_noopener(URL::URL const& url, Utf16View target);
-    bool link_types_include(Utf16View) const;
-
-    bool cannot_navigate() const;
-
     bool creates_a_hyperlink() const;
     Utf16String hyperlink_href() const;
-    // NB: Laid out as the Rust side's InNewTopLevelTraversable.
-    enum class InNewTopLevelTraversable : u8 {
-        No,
-        InForeground,
-        InBackground,
-    };
-    void follow_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML::UserNavigationInvolvement = HTML::UserNavigationInvolvement::None, InNewTopLevelTraversable = InNewTopLevelTraversable::No);
     ReferrerPolicy::ReferrerPolicy hyperlink_referrer_policy() const;
-    void download_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML::UserNavigationInvolvement = HTML::UserNavigationInvolvement::None);
 
     Optional<Utf16String> lang() const;
 
@@ -220,11 +193,8 @@ public:
     // Appends the hints the element's attributes map to, as its class maps them, in order.
     void append_presentational_hints(Vector<CSS::PresentationalHint>&) const;
 
-    enum class AttributeValueChanged : bool {
-        No,
-        Yes,
-    };
-    void run_attribute_change_steps(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_, AttributeValueChanged);
+    void class_list_attribute_changed();
+    void set_inline_style_declarations_from_text(Utf16View text, bool text_is_value);
     void tell_style_engine_of_attribute_change(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_);
 
     // Whether an element's display is none, with its animations and ignoring them.
@@ -239,11 +209,15 @@ public:
     // Terminates or resumes the animations of a subtree whose display, ignoring animations, left or entered none since
     // `before`, and clears the styles of a subtree that became display:none.
     void apply_display_none_change(DisplayNoneState before);
+    // Terminates the animations of what is below the element in the flat tree, which its animations display no more.
+    void cancel_animations_of_hidden_flat_tree_descendants();
+    void play_or_cancel_animations_after_display_property_change();
     // Terminates or resumes the animations of the element and of what is below it in the flat tree.
     void play_or_cancel_animations_of_flat_tree_subtree();
     // As above, for a subtree that may have entered the flat tree, whose animations a record that did not move has yet
     // to plan.
     void settle_animations_of_flat_tree_subtree(Layout::BegunRead const&, Function<void(Element&)> const& compose_element);
+    void clear_styles();
     // Clears the style of a descendant of a display:none element, which has no box: a CSSOM read or the subtree's
     // reveal materializes it again. The style of an SVG element visible content can reference is computed again.
     void clear_computed_style_below_display_none(Layout::BegunRead const& read);
@@ -422,7 +396,6 @@ public:
     bool is_focused() const;
 
     bool is_being_activated() const { return has_element_state_flag(RustFFI::ELEMENT_STATE_BEING_ACTIVATED); }
-    void set_being_activated(bool);
 
     bool is_target() const;
     bool is_document_element() const;
@@ -511,10 +484,8 @@ public:
 
     bool is_void_element() const;
 
-    virtual void did_receive_focus();
-    virtual void did_lose_focus();
-    bool should_indicate_focus() const;
-    virtual bool is_focusable() const override;
+    // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
+    bool is_focusable() const;
 
     // https://html.spec.whatwg.org/multipage/links.html#api-for-hyperlink-elements:extract-an-origin
     virtual Optional<URL::Origin> extract_an_origin() const override;
@@ -552,19 +523,11 @@ public:
     // https://dom.spec.whatwg.org/#concept-element-is-value
     Optional<Utf16FlyString> is_value() const;
 
-    // https://drafts.csswg.org/cssom-view/#dictdef-checkvisibilityoptions
-    struct CheckVisibilityOptions {
-        bool check_opacity { false };
-        bool check_visibility_css { false };
-        bool content_visibility_auto { false };
-        bool opacity_property { false };
-        bool visibility_property { false };
-    };
-
-    bool check_visibility(CheckVisibilityOptions const&);
-
     // Whether an intersection observer of any document observes the element.
     bool is_intersection_observation_target() const;
+    // Whether an intersection observer was made with this element as its root.
+    bool is_intersection_observer_root() const { return m_is_intersection_observer_root; }
+    void set_is_intersection_observer_root() { m_is_intersection_observer_root = true; }
 
     // The intersection observers that observe the element, a cell of the Rust implementation of IntersectionObserver,
     // or null.
@@ -601,52 +564,30 @@ public:
     // NB: libweb_rust keeps this, see Rust/src/dom/top_layer.rs.
     bool rendered_in_top_layer() const { return m_element_core.extra_flags & RustFFI::ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER; }
 
-    ProximityToTheViewport proximity_to_the_viewport() const;
-    void determine_proximity_to_the_viewport(Layout::BegunRead const& read);
-
-    // https://w3c.github.io/paint-timing/#set-of-elements-with-rendered-text
-    bool is_relevant_to_the_user();
-
-    // https://drafts.csswg.org/css-contain-2/#skips-its-contents
-    bool skips_its_contents();
-
+    Optional<Utf16String> link_href() const;
     bool matches_link_pseudo_class() const;
     bool matches_visited_pseudo_class() const;
     bool matches_local_link_pseudo_class() const;
 
-    void schedule_list_item_renumber_for_list_owner();
     bool list_item_renumber_affects_rendered_content() const;
     bool after_pseudo_element_style_depends_on_list_item_counter() const;
-
-    bool captured_in_a_view_transition() const;
-    void set_captured_in_a_view_transition(bool);
 
     // https://drafts.csswg.org/css-images-4/#element-not-rendered
     bool not_rendered(Layout::BegunRead const& read) const;
 
-    bool meets_focusable_area_rendering_requirements() const;
-
     // https://drafts.csswg.org/css-view-transitions-1/#document-scoped-view-transition-name
     Optional<Utf16FlyString> document_scoped_view_transition_name();
-
-    void set_had_duplicate_attribute_during_tokenization(Badge<HTML::HTMLParser>);
-    bool had_duplicate_attribute_during_tokenization() const;
 
     // https://html.spec.whatwg.org/multipage/dom.html#block-rendering
     void block_rendering();
     // https://html.spec.whatwg.org/multipage/dom.html#unblock-rendering
     void unblock_rendering();
-    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#potentially-render-blocking
-    bool is_potentially_render_blocking();
 
     virtual void initialize_element() { }
 
     // Whether the element holds a style node whose initial features the style engine has not been told yet.
     bool initial_style_features_pending() const { return has_element_core_flag(RustFFI::ELEMENT_INITIAL_STYLE_FEATURES_PENDING); }
     void set_initial_style_features_pending(bool value) { set_element_core_flag(RustFFI::ELEMENT_INITIAL_STYLE_FEATURES_PENDING, value); }
-
-    // Unregisters the anchor names this element registered in the tree scope `tree_root` is the root of.
-    void unregister_anchor_names_before_leaving_tree_scope(Badge<Node>, Node& tree_root);
 
     // The state the element's class keeps in its core, which libweb_rust reads and writes, see
     // Rust/src/dom/element_core.rs.
@@ -672,22 +613,11 @@ protected:
     bool has_element_state_flag(u8 flag) const { return m_element_core.state_flags & flag; }
     void set_element_state_flag(u8 flag, bool value) { m_element_core.state_flags = static_cast<u8>(value ? (m_element_core.state_flags | flag) : (m_element_core.state_flags & ~flag)); }
 
-    virtual void inserted() override;
-    virtual void removed_from(IsSubtreeRoot, Node* old_ancestor, Node& old_root) override;
-    virtual void moved_from(IsSubtreeRoot, GC::Ptr<Node> old_ancestor) override;
-
-    virtual void children_changed(ChildrenChangedMetadata const&) override;
-
-    // https://dom.spec.whatwg.org/#concept-element-attributes-change-ext
-    MUST_UPCALL virtual void attribute_changed(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_);
-
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void finalize() override;
     virtual size_t external_memory_size() const override;
 
     CustomElementState custom_element_state() const { return m_custom_element_state; }
-
-    void play_or_cancel_animations_after_display_property_change();
 
     struct RareData;
 
@@ -793,10 +723,7 @@ private:
     bool m_is_style_query_container : 1 { false };
     bool m_is_size_query_container : 1 { false };
     bool m_style_uses_tree_counting_function : 1 { false };
-    bool m_has_name : 1 { false };
-    // Whether the style attribute was set while the element was not connected, so that whether Content Security
-    // Policy blocks it is decided when the element is inserted.
-    bool m_style_attribute_awaits_content_security_policy_check : 1 { false };
+    bool m_is_intersection_observer_root : 1 { false };
 
     // https://dom.spec.whatwg.org/#concept-element-custom-element-state
     CustomElementState m_custom_element_state { CustomElementState::Undefined };
@@ -851,7 +778,6 @@ inline bool Element::has_class(Utf16FlyString const& class_name, CaseSensitivity
 // The callbacks of the attribute algorithms in libweb_rust (see Rust/src/dom/attributes.rs), which DOM::Node registers
 // with the other DOM hooks.
 struct RustAttributeHooks {
-    static void attribute_changed(Node*, QualifiedName::Impl*, size_t old_value, size_t new_value, u8 steps);
     static void synchronize_style_attribute(Node*);
     static bool trusted_types_compliant_attribute_value(RustFFI::HookException*, Node*, QualifiedName::Impl*, size_t value, size_t* verified_value);
 };

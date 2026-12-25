@@ -20,10 +20,6 @@ set(SOURCES
     Compositor/NavigablePresenter.cpp
     Compositor/RenderClock.cpp
     ContentSecurityPolicy/BlockingAlgorithms.cpp
-    ContentSecurityPolicy/Directives/HTMLIntegration.cpp
-    ContentSecurityPolicy/Directives/KeywordTrustedTypes.cpp
-    ContentSecurityPolicy/SecurityPolicyViolationEvent.cpp
-    ContentSecurityPolicy/Violation.cpp
     CookieStore/CookieStore.cpp
     Crypto/Crypto.cpp
     Crypto/CryptoKey.cpp
@@ -72,11 +68,9 @@ set(SOURCES
     CSS/StyleValues/LengthStyleValue.cpp
     CSS/StyleValues/StyleValue.cpp
     CSS/Supports.cpp
-    CSS/SyntaxHighlighter/SyntaxHighlighter.cpp
     CSS/URL.cpp
     CSS/UpdateStyle.cpp
     DOM/AbortController.cpp
-    DOM/AbortSignal.cpp
     DOM/AbstractElement.cpp
     DOM/AbstractRange.cpp
     DOM/AccessibilityTree.cpp
@@ -89,7 +83,6 @@ set(SOURCES
     DOM/DocumentLoadEventDelayer.cpp
     DOM/DocumentLoading.cpp
     DOM/DocumentObserver.cpp
-    DOM/DOMEventListener.cpp
     DOM/DOMImplementation.cpp
     DOM/DOMTokenList.cpp
     DOM/Element.cpp
@@ -112,9 +105,7 @@ set(SOURCES
     DOM/Range.cpp
     DOM/RootedNodeList.cpp
     DOM/StaticRange.cpp
-    DOM/SubtreeInsertionScope.cpp
     DOM/Utils.cpp
-    DOM/XMLDocument.cpp
     DOMURL/DOMURL.cpp
     Dump.cpp
     Editing/EditingHistory.cpp
@@ -148,6 +139,7 @@ set(SOURCES
     Geometry/DOMRect.cpp
     Geometry/DOMRectReadOnly.cpp
     HighResolutionTime/TimeOrigin.cpp
+    HTML/AudioTrackList.cpp
     HTML/AutoplaySettings.cpp
     HTML/BarProp.cpp
     HTML/BeforeUnloadEvent.cpp
@@ -187,7 +179,6 @@ set(SOURCES
     HTML/History.cpp
     HTML/HistoryExecutor.cpp
     HTML/HTMLCanvasElement.cpp
-    HTML/HTMLDocument.cpp
     HTML/HTMLElement.cpp
     HTML/HTMLEmbedElement.cpp
     HTML/HTMLIFrameElement.cpp
@@ -209,8 +200,6 @@ set(SOURCES
     HTML/LocalTraversableNavigable.cpp
     HTML/Location.cpp
     HTML/MediaError.cpp
-    HTML/MediaStreamPlayback.cpp
-    HTML/MediaTrackBase.cpp
     HTML/MessageEvent.cpp
     HTML/MessagePort.cpp
     HTML/Navigable.cpp
@@ -266,17 +255,14 @@ set(SOURCES
     HTML/StructuredSerialize.cpp
     HTML/StructuredSerializeRustIntegration.cpp
     HTML/SubmitEvent.cpp
-    HTML/SyntaxHighlighter/SyntaxHighlighter.cpp
     HTML/TextTrack.cpp
     HTML/TextTrackList.cpp
     HTML/TimeRanges.cpp
     HTML/ToggleEvent.cpp
-    HTML/TokenizedFeatures.cpp
     HTML/TrackEvent.cpp
     HTML/UserNavigationInvolvement.cpp
-    HTML/UniversalGlobalScope.cpp
+    HTML/VideoTrackList.cpp
     HTML/VisibilityStateEntry.cpp
-    HTML/WebViewHints.cpp
     HTML/Window.cpp
     HTML/WindowOrWorkerGlobalScope.cpp
     HTML/WindowProxy.cpp
@@ -288,7 +274,6 @@ set(SOURCES
     IndexedDB/IndexedDBClient.cpp
     IndexedDB/Inspection.cpp
     IndexedDB/RustIntegration.cpp
-    Infra/JSON.cpp
     Internals/Internals.cpp
     Internals/WebUI.cpp
     IntersectionObserver/IntersectionObserver.cpp
@@ -305,8 +290,6 @@ set(SOURCES
     MediaClient/RemoteAudioEncoder.cpp
     MediaClient/RemoteLiveAudioSource.cpp
     MediaClient/RemoteLivePictureSource.cpp
-    MediaClient/RemoteLiveSource.cpp
-    MediaClient/RemoteMediaStream.cpp
     MediaClient/RemotePlaybackManager.cpp
     MediaClient/RemoteVideoEncoder.cpp
     MediaClient/StreamFormatTracker.cpp
@@ -349,8 +332,7 @@ set(SOURCES
     PointerLock/PointerLock.cpp
     Platform/EventLoopPlugin.cpp
     Platform/FontPlugin.cpp
-    Platform/ImageCodecPlugin.cpp
-    Platform/RemoteImageCodecPlugin.cpp
+    Platform/ImageDecoder.cpp
     Platform/ThreadPoolWork.cpp
     Platform/Timer.cpp
     RequestIdleCallback/IdleDeadline.cpp
@@ -369,12 +351,6 @@ set(SOURCES
     SVG/SVGGeometryElement.cpp
     SVG/SVGLength.cpp
     SVG/SVGResourceDocument.cpp
-    TrustedTypes/InjectionSink.cpp
-    TrustedTypes/RequireTrustedTypesForDirective.cpp
-    TrustedTypes/TrustedHTML.cpp
-    TrustedTypes/TrustedScript.cpp
-    TrustedTypes/TrustedScriptURL.cpp
-    TrustedTypes/TrustedTypePolicy.cpp
     UIEvents/InputEvent.cpp
     UIEvents/InputTypes.cpp
     UIEvents/KeyboardEvent.cpp
@@ -468,7 +444,7 @@ target_sources(LibWeb PRIVATE $<TARGET_OBJECTS:LibJSObjects>)
 target_compile_definitions(LibWeb PRIVATE LibJS_EXPORTS)
 target_link_libraries(LibWeb PUBLIC LibCompositing LibFetch LibWebCommon LibJSHeaders)
 
-target_link_libraries(LibWeb PRIVATE LibCore LibCrypto LibHTTP LibGfx LibIPC LibRegex LibSyntax LibTextCodec LibUnicode LibAudio LibCamera LibMedia LibMediaCodecs LibXML LibURL LibRequests LibGC LibImageDecoderClient LibThreading)
+target_link_libraries(LibWeb PRIVATE LibCore LibCrypto LibHTTP LibGfx LibIPC LibRegex LibTextCodec LibUnicode LibAudio LibCamera LibMedia LibMediaCodecs LibXML LibURL LibRequests LibGC LibThreading)
 
 # libweb_rust writes the prefix of a node, and the id of its class in the cell header, before C++ constructs the node
 # over them with a constructor that leaves them as they are (see DOM::RustMadePrefix and GC::Cell's
@@ -560,6 +536,7 @@ generate_rust_ffi_headers(
         DOM/ProcessingInstruction.h
         DOM/ShadowRoot.h
         DOM/Text.h
+        DOM/XMLDocument.h
         HTML/FormAssociatedTextControlElement.h
         HTML/HTMLAnchorElement.h
         HTML/HTMLAreaElement.h
@@ -576,6 +553,7 @@ generate_rust_ffi_headers(
         HTML/HTMLDialogElement.h
         HTML/HTMLDirectoryElement.h
         HTML/HTMLDivElement.h
+        HTML/HTMLDocument.h
         HTML/HTMLEmbedElement.h
         HTML/HTMLElement.h
         HTML/HTMLFieldSetElement.h
@@ -596,6 +574,7 @@ generate_rust_ffi_headers(
         HTML/HTMLLinkElement.h
         HTML/HTMLMapElement.h
         HTML/HTMLMarqueeElement.h
+        HTML/HTMLMediaElement.h
         HTML/HTMLMenuElement.h
         HTML/HTMLMetaElement.h
         HTML/HTMLMeterElement.h
@@ -632,6 +611,7 @@ generate_rust_ffi_headers(
         HTML/HTMLTrackElement.h
         HTML/HTMLUListElement.h
         HTML/HTMLUnknownElement.h
+        HTML/HTMLVideoElement.h
         HTML/NavigableContainer.h
         MathML/MathMLAnchorElement.h
         MathML/MathMLElement.h
@@ -713,10 +693,11 @@ target_link_libraries(libweb_bindings_rust INTERFACE LibGfx LibGC LibUnicode)
 # The copy of libgfx_rust in the archive calls HarfBuzz, which it leaves to its users to link.
 target_link_libraries(libweb_bindings_rust INTERFACE $<LINK_ONLY:harfbuzz>)
 test_rust_crate(MANIFEST_PATH Bindings/Rust/Cargo.toml CRATE_NAME libweb_bindings_rust)
-test_rust_crate(MANIFEST_PATH CSS/Syntax/Rust/Cargo.toml CRATE_NAME libweb_css_syntax)
-test_rust_crate(MANIFEST_PATH CSS/Parser/Rust/Cargo.toml CRATE_NAME libweb_css_parser)
-test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libweb_rust)
-test_rust_crate(MANIFEST_PATH WebAudio/Rust/Cargo.toml CRATE_NAME libweb_webaudio)
+test_rust_crate(MANIFEST_PATH CSS/Syntax/Rust/Cargo.toml CRATE_NAME libweb_css_syntax IN libweb_bindings_rust)
+test_rust_crate(MANIFEST_PATH CSS/Parser/Rust/Cargo.toml CRATE_NAME libweb_css_parser IN libweb_bindings_rust)
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libweb_rust IN libweb_bindings_rust)
+test_rust_crate(MANIFEST_PATH WebAudio/Rust/Cargo.toml CRATE_NAME libweb_webaudio IN libweb_bindings_rust)
+test_rust_crate(MANIFEST_PATH HTML/Parser/Rust/Cargo.toml CRATE_NAME libweb_html_tokenizer IN libweb_bindings_rust)
 
 target_link_libraries(LibWeb PRIVATE libweb_bindings_rust)
 get_target_property(_libweb_rust_lib libweb_bindings_rust IMPORTED_LOCATION)

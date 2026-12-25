@@ -517,6 +517,7 @@ impl Animation {
         Ok(self
             .record
             .timeline()
+            .filter(libweb_rust::web_animations::TimelineRecordRef::is_exposed_to_script)
             .map(|timeline| timeline_object_of_record(cx.vm(), &timeline)))
     }
 
@@ -1083,19 +1084,6 @@ pub unsafe extern "C" fn web_animation_object_settings_object(animation: *const 
     existing_animation_object(&animation).map_or(core::ptr::null_mut(), |object| {
         settings_object_of_realm(Vm::of_this_thread(), object.realm).as_ptr()
     })
-}
-
-/// The bytes of the object of the animation and of the object of its associated effect, or zero where the animation has
-/// no object.
-///
-/// # Safety
-///
-/// `animation` must be an animation the host holds a reference to.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_animation_object_memory_size(animation: *const c_void) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let animation = unsafe { AnimationRecordRef::retained_from_host(animation) };
-    existing_animation_object(&animation).map_or(0, Animation::memory_size)
 }
 
 /// Performs what a procedure asked of the object of the animation `effect` names, where it has one: settles one of its

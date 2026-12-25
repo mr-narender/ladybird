@@ -296,14 +296,18 @@ pub struct TypedArraySnapshot {
 }
 
 /// A function whose `@@hasInstance` is `%Function.prototype%`'s, for as long
-/// as it has `shape` (which has no `@@hasInstance` property, and has
-/// `%Function.prototype%` as its prototype), with its `prototype` data
+/// as it has `shape` (which has no `@@hasInstance` property) and the objects
+/// between it and `%Function.prototype%` have none, with its `prototype` data
 /// property at `prototype_offset`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OrdinaryHasInstanceSnapshot {
     pub shape: CellId,
     /// For dictionary shapes, the generation the shape must still have.
     pub dictionary_generation: Option<u32>,
+    /// The `WatchpointSet` cell that is valid while the objects the function
+    /// inherits through, up to `%Function.prototype%`, stay as they are. A
+    /// function whose prototype is `%Function.prototype%` has none.
+    pub prototype_chain_validity: Option<CellId>,
     pub prototype_offset: u32,
 }
 
@@ -1364,7 +1368,7 @@ intrinsics! {
     /// `String.prototype.indexOf`.
     StringPrototypeIndexOf: helper(String; [String, START] => Int32);
     /// `String.prototype.toLowerCase`.
-    StringPrototypeToLowerCase: helper(String; [] => String);
+    StringPrototypeToLowerCase: helper(String; [] => Value);
     /// `String.prototype.toUpperCase`.
     StringPrototypeToUpperCase: like(StringPrototypeToLowerCase);
     /// `String.prototype.lastIndexOf`.
@@ -1384,11 +1388,11 @@ intrinsics! {
     /// `String.prototype.substr`.
     StringPrototypeSubstr: like(StringPrototypeSlice);
     /// `String.prototype.trim`.
-    StringPrototypeTrim: like(StringPrototypeToLowerCase);
+    StringPrototypeTrim: helper(String; [] => String);
     /// `String.prototype.trimStart`.
-    StringPrototypeTrimStart: like(StringPrototypeToLowerCase);
+    StringPrototypeTrimStart: like(StringPrototypeTrim);
     /// `String.prototype.trimEnd`.
-    StringPrototypeTrimEnd: like(StringPrototypeToLowerCase);
+    StringPrototypeTrimEnd: like(StringPrototypeTrim);
     /// `String.prototype.valueOf`, and `String.prototype.toString`, which
     /// takes the same steps: returns its `this` value where it is a string.
     StringPrototypeValueOf: returns_this;
@@ -1410,7 +1414,7 @@ intrinsics! {
     /// `String.prototype.toLocaleLowerCase`.
     // NB: Without locales, the builtins map the case for the default
     //     locale.
-    StringPrototypeToLocaleLowerCase: helper(String; [] => String, facts(extra_arguments_are_observable));
+    StringPrototypeToLocaleLowerCase: helper(String; [] => Value, facts(extra_arguments_are_observable));
     /// `String.prototype.toLocaleUpperCase`.
     StringPrototypeToLocaleUpperCase: like(StringPrototypeToLocaleLowerCase);
     /// `String.prototype.match`.
@@ -1963,7 +1967,7 @@ pub struct RuntimeInfo {
     /// `u64 asm_helper_strictly_equals(u64 encoded_lhs, u64 encoded_rhs)`, returning 0 or 1.
     pub strictly_equals: u64,
     /// `u64 libjs_jit_primitive_to_string(VM*, u64 primitive)`:
-    /// `String(primitive)`.
+    /// `String(primitive)`, or the empty value on overflow.
     pub primitive_to_string: u64,
     /// The runtime helpers of the intrinsics JIT code calls through them
     /// (see `Intrinsic::helper_call()`).

@@ -243,6 +243,7 @@ public:
     void did_stop_loading(Badge<CanonicalTraversable>, bool stopped_navigation);
     void did_change_ongoing_navigation(Badge<CanonicalNavigable>);
     void did_change_active_document(Badge<CanonicalTraversable>);
+    void did_traverse_to_another_document(Badge<CanonicalTraversable>, Web::HTML::CrossProcessId previous_document_id);
 
     void set_text_fragment_indication_visibility(Badge<WebContentPage>, bool);
     // The URL of the tab's active document.
@@ -509,7 +510,6 @@ public:
     void delete_indexed_database_record(String const& host, String const& name, DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete);
 
     NonnullRefPtr<Core::Promise<ByteString>> selected_text();
-    NonnullRefPtr<Core::Promise<Optional<String>>> selected_text_with_whitespace_collapsed();
     bool look_up_selected_text_at(Gfx::IntPoint widget_position);
     void select_all();
     void undo();
@@ -915,7 +915,7 @@ public:
     void did_request_writing_suggestion(Badge<WebContentPage>, Utf16String text, u32 caret_offset, IPC::Reply<Optional<Web::WritingSuggestion>>);
     void did_request_text_replacement(Badge<WebContentPage>, Utf16String text, IPC::Reply<Optional<Web::TextReplacement>>);
     void reset_spell_checking();
-    void did_request_link_context_menu(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, WebContentPage::NavigationFromPage, Optional<ByteString> download_filename, Optional<u64> text_fragment_generation_id);
+    void did_request_link_context_menu(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, WebContentPage::NavigationFromPage, Optional<ByteString> download_filename, Utf16String const& selected_text, Optional<u64> text_fragment_generation_id);
     void did_request_image_context_menu(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, WebContentPage::NavigationFromPage, bool image_can_be_copied, Optional<WebContentPage::NavigationFromPage> link_navigation, Optional<ByteString> link_download_filename, Optional<String> image_mime_type, Web::HTML::ResourceRequestSettings const&);
     void did_request_media_context_menu(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, Web::MediaContextMenu, Optional<WebContentPage::NavigationFromPage>, Web::HTML::ResourceRequestSettings const&);
 
@@ -975,6 +975,7 @@ protected:
     void did_apply_top_level_history_traversal_step(Web::HTML::CrossProcessId operation_id);
     void did_finish_history_traversal(Web::HTML::CrossProcessId operation_id);
     void did_commit_history_step();
+    void did_resume_history_traversal(size_t previous_step_index);
 
     virtual Web::Clipboard::SystemClipboardItem clipboard_item() const;
     virtual void read_clipboard_item(Function<void(Web::Clipboard::SystemClipboardItem)>) const;
@@ -1212,6 +1213,9 @@ protected:
         // navigable. A lost page never finishes the events it held.
         NonnullRefPtr<WebContentPage> endpoint;
 
+        // The view's own page when the event was delivered.
+        NonnullRefPtr<WebContentPage> tab_page;
+
         // Set once a page forwarded the event to a child frame another process hosts.
         bool forwarded_to_child_frame { false };
 
@@ -1259,6 +1263,11 @@ protected:
     Optional<ClipboardWrite> m_last_clipboard_write_by_a_page;
     void finish_input_event(PendingInputEvent const&, Web::EventResult);
     void send_queued_input_events();
+    enum class FinishDroppedInput : bool {
+        No,
+        Yes,
+    };
+    void drop_input_events_if(Function<bool(PendingInputEvent const&)> const& should_drop, FinishDroppedInput);
     void send_input_event(size_t index);
     bool may_scroll_for_key_event_in_compositor(size_t index) const;
     Optional<size_t> index_of_input_in_flight_giving_user_activation_to(WebContentPage const&) const;
@@ -1271,6 +1280,7 @@ protected:
     Vector<InputToOpenLinkInNewTab> m_inputs_to_open_links_in_new_tabs;
     u64 m_next_input_event_id { 1 };
     u64 m_first_history_input_id { 1 };
+    Optional<Web::HTML::CrossProcessId> m_history_input_document_id;
     size_t m_history_input_step_index { 0 };
     bool m_debugger_is_attached { false };
     bool m_debugger_paused { false };

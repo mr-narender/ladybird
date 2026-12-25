@@ -29,6 +29,7 @@ use super::slots::NodeListField;
 use super::strings::FlyStringField;
 use super::strings::OptionalStringField;
 use super::strings::StringField;
+use super::subtree_insertion_scope::SubtreeInsertionScopeField;
 use super::trace::WrappableMember;
 use super::visual_viewport::VisualViewportState;
 use super::weak_cells::WeakCoreListField;
@@ -652,6 +653,9 @@ pub enum DocumentLifecycleFlag {
     IsCompletelyLoaded = 1 << 0,
     /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
     HasBeenDestroyed = 1 << 1,
+    /// Whether the salvageable state of the document is false.
+    /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#concept-document-salvageable
+    IsUnsalvageable = 1 << 2,
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#documentreadystate
@@ -764,6 +768,8 @@ pub struct DocumentCore {
     lifecycle_flags: Cell<u8>,
     /// https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event
     pub(super) has_scheduled_selectionchange_event: Cell<bool>,
+    /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#target-element
+    target_element: NodeMember,
     /// https://html.spec.whatwg.org/multipage/semantics.html#pragma-set-default-language
     pragma_set_default_language: OptionalStringField,
     /// The language the Content-Language header of the response the document was created from gave, which C++ sets as
@@ -815,6 +821,9 @@ pub struct DocumentCore {
     shadow_roots: ShadowRootLists,
     /// The anchor names of the document tree, see anchor_name_map.rs.
     anchor_names: AnchorNameMapField,
+    /// The scope that serves the insertion steps running in the document, see subtree_insertion_scope.rs.
+    #[gc(untraced = "the scope lives on the stack")]
+    subtree_insertion_scope: SubtreeInsertionScopeField,
     /// The visual viewport of the document, see visual_viewport.rs.
     visual_viewport: VisualViewportState,
 }
@@ -830,7 +839,7 @@ const _: () = assert!(
 );
 // NB: The unload counter, the depth of document.write() calls, the open flags, the visibility state, the lifecycle flags
 //     and the number of things delaying the load event take what was padding.
-const _: () = assert!(size_of::<DocumentCore>() == 440);
+const _: () = assert!(size_of::<DocumentCore>() == 448);
 
 impl DocumentCore {
     pub(super) const CURRENT_SCRIPT_OFFSET: usize = core::mem::offset_of!(DocumentCore, current_script);
@@ -887,6 +896,7 @@ impl DocumentCore {
             visibility_state: Cell::new(DOCUMENT_VISIBILITY_STATE_HIDDEN),
             lifecycle_flags: Cell::new(0),
             has_scheduled_selectionchange_event: Cell::new(false),
+            target_element: NodeMember::null(),
             pragma_set_default_language: OptionalStringField::none(),
             http_content_language: OptionalStringField::none(),
             style_sheet_set_generation: Cell::new(0),
@@ -907,6 +917,7 @@ impl DocumentCore {
             adopted_style_sheets: WrappableMember::null(),
             shadow_roots: ShadowRootLists::default(),
             anchor_names: AnchorNameMapField::empty(),
+            subtree_insertion_scope: SubtreeInsertionScopeField::null(),
             visual_viewport: VisualViewportState::new(),
         }
     }
@@ -1027,6 +1038,11 @@ impl DocumentCore {
     #[inline(always)]
     pub(crate) fn selection_cell(&self) -> Option<NonNull<core::ffi::c_void>> {
         self.selection.0.get()
+    }
+
+    #[inline(always)]
+    pub(super) fn subtree_insertion_scope(&self) -> &SubtreeInsertionScopeField {
+        &self.subtree_insertion_scope
     }
 
     /// The links of the document that a hover of the render clock reports.
@@ -1170,10 +1186,28 @@ impl DocumentCore {
         self.unload_counter.get()
     }
 
+    pub(crate) fn increment_unload_counter(&self) {
+        self.unload_counter.set(self.unload_counter.get() + 1);
+    }
+
+    pub(crate) fn decrement_unload_counter(&self) {
+        self.unload_counter.set(self.unload_counter.get() - 1);
+    }
+
     /// How deeply calls of document.write() on the document nest.
     #[inline(always)]
     pub(crate) fn document_write_depth(&self) -> &Cell<u8> {
         &self.document_write_depth
+    }
+
+    /// https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
+    pub(crate) fn visibility_state(&self) -> u8 {
+        self.visibility_state.get()
+    }
+
+    /// Sets only the value, see update_the_visibility_state().
+    pub(crate) fn set_visibility_state(&self, visibility_state: u8) {
+        self.visibility_state.set(visibility_state);
     }
 
     /// https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
@@ -1185,6 +1219,10 @@ impl DocumentCore {
     #[inline(always)]
     pub(crate) fn has_lifecycle_flag(&self, flag: DocumentLifecycleFlag) -> bool {
         self.lifecycle_flags.get() & flag as u8 != 0
+    }
+
+    pub(crate) fn set_lifecycle_flag(&self, flag: DocumentLifecycleFlag) {
+        self.lifecycle_flags.set(self.lifecycle_flags.get() | flag as u8);
     }
 
     #[inline(always)]
@@ -1475,6 +1513,19 @@ impl DocumentCore {
         self.active_editing_host.set(host.map(NodeRef::pointer));
     }
 
+    /// The target element of the document, if it has one.
+    #[inline(always)]
+    pub(crate) fn target_element(&self) -> Option<NodeRef> {
+        // SAFETY: The document keeps its target element alive.
+        unsafe { NodeRef::from_member(&self.target_element) }
+    }
+
+    /// Sets the target element of the document, without the steps of html::fragment_scrolling::set_target_element().
+    #[inline(always)]
+    pub(crate) fn set_target_element(&self, element: Option<NodeRef>) {
+        self.target_element.set(element.map(NodeRef::pointer));
+    }
+
     pub(crate) fn reset_cursor_blink_cycle(&self) {
         self.cursor_blink_cycle_start_time_ns
             .set(ak::time::MonotonicTime::now().nanoseconds());
@@ -1631,6 +1682,8 @@ impl CppNodeFlags {
 
 /// Whether an element or Text node holds an assigned slot, see NodeRef::set_assigned_slot().
 pub(crate) const CPP_NODE_HAS_ASSIGNED_SLOT: u8 = 1 << 2;
+/// Whether the node is inside a blocking wheel event handler, see blocking_wheel_handlers.rs.
+pub(crate) const CPP_NODE_INSIDE_BLOCKING_WHEEL_EVENT_HANDLER: u8 = 1 << 3;
 /// Whether the node and its subtree wait to arrive in the style engine, see DOM::Node::style_arrival_pending().
 pub(crate) const CPP_NODE_STYLE_ARRIVAL_PENDING: u8 = 1 << 4;
 /// Whether a shadow-including descendant waits to arrive, see DOM::Node::descendant_style_arrival_pending().
@@ -1644,7 +1697,7 @@ pub(crate) const CPP_NODE_CHILD_STYLE_ARRIVALS_WAIT: u8 = 1 << 6;
 /// Whether the node is connected.
 /// https://dom.spec.whatwg.org/#connected
 pub const NODE_IS_CONNECTED: u8 = 1 << 0;
-/// Whether the node is in an editable subtree, as Node::recompute_editable_subtree_flag() works it out.
+/// Whether the node is in an editable subtree, see editability.rs.
 pub const NODE_IN_EDITABLE_SUBTREE: u8 = 1 << 1;
 /// Whether the node's registered observer list, see mutation_observers.rs, holds any registered observer,
 /// transient or not.
@@ -2061,7 +2114,7 @@ impl NodeCore {
     /// Sets the node document of the node, an Attr node, for which that is all setting it does.
     #[inline(always)]
     pub(super) fn set_document_of_attr(&self, document: NodePointer) {
-        self.document.0.set(document.compressed());
+        self.document.set(document);
     }
 }
 

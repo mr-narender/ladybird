@@ -310,7 +310,7 @@ fn update_presentation_attribute_style(
 }
 
 /// The part of the attribute change steps that runs before the style engine hears of the change.
-pub(crate) fn attribute_change_steps_before_cxx(
+pub(crate) fn attribute_change_steps_before_base(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     name: &QualifiedNameImpl,
@@ -488,6 +488,7 @@ pub(crate) fn children_changed_steps(
     element: NodeRef,
     _kind: ChildrenChangeKind,
     _removed_child: Option<NodeRef>,
+    _: Option<NodeRef>,
 ) {
     use_element::svg_element_changed(main_thread, element);
     note_paint_resource_description_may_have_changed(element);
@@ -525,7 +526,7 @@ fn describes_paint_resource(node: NodeRef) -> bool {
     })
 }
 
-fn note_paint_resources_changed(document: NodeRef) {
+pub(crate) fn note_paint_resources_changed(document: NodeRef) {
     // SAFETY: The document is live.
     unsafe { web_svg_note_paint_resources_changed(document) };
 }

@@ -20,7 +20,6 @@ use crate::dom::element_core::{
     INPUT_TYPE_STATE_RESET_BUTTON, INPUT_TYPE_STATE_SUBMIT_BUTTON,
 };
 use crate::dom::element_steps;
-use crate::dom::hooks::{self, FocusStep};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
@@ -86,7 +85,7 @@ pub fn is_element_keyboard_interactable(cx: impl OnMainThread, element: &NodeCel
     // A keyboard-interactable element is any element that has a focusable area, is a body element, or is the document
     // element.
     let (mut main_thread, element) = main_thread_and_node(cx, element);
-    hooks::focus_step(&mut main_thread, element, FocusStep::IsFocusable).0
+    focus::is_focusable(&mut main_thread, element)
         || element.class_id() == NodeClassId::HTMLBodyElement
         || element.parent().is_some_and(NodeRef::is_document)
 }
@@ -279,7 +278,15 @@ pub fn clear_a_resettable_element(cx: impl OnMainThread, element: &NodeCell) {
     focus::run_unfocusing_steps(&mut main_thread, element);
 }
 
-/// Sets the text insertion caret of the element, whose text the keys that follow are for.
+/// Whether the element is the focused area of its document. Unlike the active element, which falls back to the body,
+/// this is only an element that has focus.
+pub fn has_focus(cx: impl OnMainThread, element: &NodeCell) -> bool {
+    let (_, element) = main_thread_and_node(cx, element);
+    focus::focused_area(element.document()) == Some(element)
+}
+
+/// Sets the text insertion caret of the element, whose text the keys that follow are for, when it did not have focus
+/// before Element Send Keys focused it. An element that had focus keeps its caret and selection.
 /// https://w3c.github.io/webdriver/#dfn-element-send-keys
 pub fn set_the_text_insertion_caret(cx: impl OnMainThread, element: &NodeCell) {
     let (mut main_thread, element) = main_thread_and_node(cx, element);
@@ -299,10 +306,8 @@ pub fn set_the_text_insertion_caret(cx: impl OnMainThread, element: &NodeCell) {
     }
 
     // 1. If element does not currently have focus, let current text length be the length of element's API value.
-    let current_text_length = (focus::focused_area(element.document()) != Some(element)).then(|| {
-        let length = text_control::relevant_value_length(&mut main_thread, element);
-        u32::try_from(length).unwrap_or(u32::MAX)
-    });
+    let length = text_control::relevant_value_length(&mut main_thread, element);
+    let current_text_length = Some(u32::try_from(length).unwrap_or(u32::MAX));
 
     // 2. Set the text insertion caret using set selection range using current text length for both the start and end
     //    parameters.

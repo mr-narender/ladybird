@@ -13,26 +13,25 @@
 //! of the class it derives from, but for those that it lists here itself.
 
 use crate::dom::entry_node::EntryNode;
-use crate::dom::entry_node::LentNode;
 use core::ffi::c_void;
 
 use smallvec::SmallVec;
 
 use super::clone::CloneError;
 use super::clone::Cloning;
+use super::element;
 use super::element::Element;
 use super::element_objects::PayloadClass;
 use super::event::EventRef;
 use super::hooks;
 use super::hooks::IsSubtreeRoot;
+use super::node;
 use super::node::NodeCell;
 use super::node_class::NODE_CLASS_HAS_ACTIVATION_BEHAVIOR;
 use super::node_class::NODE_CLASS_HAS_ADOPTING_STEPS;
 use super::node_class::NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS;
 use super::node_class::NODE_CLASS_HAS_BOX_KIND;
 use super::node_class::NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS;
-use super::node_class::NODE_CLASS_HAS_FOCUS_CHANGE_STEPS;
-use super::node_class::NODE_CLASS_HAS_FOCUSABILITY;
 use super::node_class::NODE_CLASS_HAS_ID_OR_CLASS_CHANGE_STEPS;
 use super::node_class::NODE_CLASS_HAS_INSERTION_STEPS;
 use super::node_class::NODE_CLASS_HAS_MOVING_STEPS;
@@ -74,6 +73,7 @@ use crate::html::html_image_element;
 use crate::html::html_input_element;
 use crate::html::html_text_area_element;
 use crate::html::html_track_element;
+use crate::html::html_video_element;
 use crate::html::hyperlink;
 use crate::html::iframe;
 use crate::html::image;
@@ -87,6 +87,7 @@ use crate::html::legend;
 use crate::html::link;
 use crate::html::map;
 use crate::html::marquee;
+use crate::html::media;
 use crate::html::meta;
 use crate::html::navigable_container;
 use crate::html::object;
@@ -138,15 +139,15 @@ pub(crate) type RemovingStep = fn(&mut MainThread<'_>, NodeRef, IsSubtreeRoot, N
 pub(crate) type MovingStep = fn(&mut MainThread<'_>, NodeRef, IsSubtreeRoot, NodeRef);
 
 /// The children changed steps of a class, which run after those of every node and every element, with the node whose
-/// children changed, the kind of the change, and the child that was removed where the change removed one child.
+/// children changed, the kind of the change, and the child that was removed and its old previous sibling where the change
+/// removed one child.
 /// https://dom.spec.whatwg.org/#concept-node-children-changed-ext
-pub(crate) type ChildrenChangedStep = fn(&mut MainThread<'_>, NodeRef, ChildrenChangeKind, Option<NodeRef>);
+pub(crate) type ChildrenChangedStep =
+    fn(&mut MainThread<'_>, NodeRef, ChildrenChangeKind, Option<NodeRef>, Option<NodeRef>);
 
-/// The kind of a change to the children of a node, laid out as C++'s DOM::Node::ChildrenChangedMetadata::Type, whose
-/// values Node.cpp asserts are these.
-#[repr(u8)]
+/// The kind of a change to the children of a node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChildrenChangeKind {
+pub(crate) enum ChildrenChangeKind {
     /// A child was inserted.
     Inserted,
     /// A child was removed.
@@ -173,7 +174,7 @@ pub(crate) type LegacyActivationStep = fn(&mut MainThread<'_>, NodeRef);
 /// reach it.
 pub(crate) type CreationStep = fn(&mut MainThread<'_>, NodeRef);
 
-/// The cloning steps of a class, which run after those of C++ for every element, with the node, the copy, subtree, the
+/// The cloning steps of a class, which run after those of every element, with the node, the copy, subtree, the
 /// clone they are part of, and the list of nodes the clone roots, which they leave as they found it unless they fail.
 /// https://dom.spec.whatwg.org/#concept-node-clone-ext
 pub(crate) type CloningStep =
@@ -223,13 +224,11 @@ pub(crate) struct ElementSteps {
     /// The box an element of a class that Rust has none for asks for is the one its C++ class works out, or else the
     /// one its computed display decides.
     pub(crate) box_kind: Option<BoxKindStep>,
-    /// The attribute change steps of a class that Rust has none for are those of its C++ class, which the C++
-    /// attribute change steps of every element run.
     pub(crate) attribute_change_steps: Option<AttributeChangeStep>,
-    /// Whether the attribute change steps of the class run before the C++ attribute change steps of every element,
+    /// Whether the attribute change steps of the class run before the attribute change steps of every element,
     /// which tell the style engine of the change, as the steps decide state that the style engine reads then. Those of
     /// other classes run after them.
-    pub(crate) attribute_change_steps_precede_cxx: bool,
+    pub(crate) attribute_change_steps_precede_base: bool,
     /// Whether the steps only act on a parent or ancestor of the element.
     pub(crate) attribute_change_steps_need_parent: bool,
     /// Whether the class's own attribute change steps do nothing for id and class.
@@ -239,11 +238,9 @@ pub(crate) struct ElementSteps {
     pub(crate) insertion_steps: Option<InsertionStep>,
     pub(crate) removing_steps: Option<RemovingStep>,
     pub(crate) moving_steps: Option<MovingStep>,
-    /// The post-connection steps of a class, which its C++ class forwards to, see RUST_FORWARDED_STEPS. Those of a class
-    /// that Rust has none for are those of its C++ class.
+    /// The post-connection steps of a class.
     pub(crate) post_connection_steps: Option<InsertionStep>,
-    /// The children changed steps of a class, which its C++ class forwards to, see RUST_FORWARDED_STEPS. Those of a class
-    /// that Rust has none for are those of its C++ class.
+    /// The children changed steps of a class, which run after those of every element.
     pub(crate) children_changed_steps: Option<ChildrenChangedStep>,
     /// The activation behavior of a class, which the dispatch runs itself, and whose C++ class says it has some, see
     /// RUST_FORWARDED_STEPS. That of a class that Rust has none for is that of its C++ class.
@@ -256,8 +253,7 @@ pub(crate) struct ElementSteps {
     /// The adopting steps of a class, which its C++ class forwards to, see RUST_FORWARDED_STEPS. Those of a class that
     /// Rust has none for are those of its C++ class.
     pub(crate) adopting_steps: Option<AdoptingStep>,
-    /// The cloning steps of a class, which the clone runs itself. Those of a class that Rust has none for are those of
-    /// its C++ class.
+    /// The cloning steps of a class.
     pub(crate) cloning_steps: Option<CloningStep>,
     /// The creation steps of a class, which Rust runs as it makes an element of the class. C++ has none for a class
     /// whose objects Rust defines.
@@ -289,7 +285,7 @@ impl ElementSteps {
         presentational_hints: None,
         box_kind: None,
         attribute_change_steps: None,
-        attribute_change_steps_precede_cxx: false,
+        attribute_change_steps_precede_base: false,
         attribute_change_steps_need_parent: false,
         attribute_change_steps_ignore_id_and_class: false,
         insertion_steps: None,
@@ -327,12 +323,12 @@ impl ElementSteps {
         }
     }
 
-    /// These steps, with `attribute_change_steps` as the attribute change steps, which run before the C++ attribute
-    /// change steps of every element, see attribute_change_steps_precede_cxx.
-    const fn with_attribute_change_steps_before_cxx(self, attribute_change_steps: AttributeChangeStep) -> Self {
+    /// These steps, with `attribute_change_steps` as the attribute change steps, which run before the attribute
+    /// change steps of every element, see attribute_change_steps_precede_base.
+    const fn with_attribute_change_steps_before_base(self, attribute_change_steps: AttributeChangeStep) -> Self {
         Self {
             attribute_change_steps: Some(attribute_change_steps),
-            attribute_change_steps_precede_cxx: true,
+            attribute_change_steps_precede_base: true,
             ..self
         }
     }
@@ -721,11 +717,27 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
     ),
     (
         NodeClassId::HTMLAudioElement,
-        ElementSteps::box_kind(ElementBoxKind::Audio),
+        ElementSteps::box_kind(ElementBoxKind::Audio)
+            .with_payload(&media::AUDIO_PAYLOAD)
+            .with_creation_steps(media::creation_steps)
+            .with_finalizer(media::finalize)
+            .with_removing_steps(media::removing_steps)
+            .with_adopting_steps(media::adopting_steps)
+            .with_children_changed_steps(media::children_changed_steps)
+            .with_attribute_change_steps(media::attribute_change_steps)
+            .with_focusability(meets_focusable_area_rendering_requirements),
     ),
     (
         NodeClassId::HTMLVideoElement,
-        ElementSteps::box_kind(ElementBoxKind::Video),
+        ElementSteps::box_kind(ElementBoxKind::Video)
+            .with_payload(&html_video_element::PAYLOAD)
+            .with_creation_steps(media::creation_steps)
+            .with_finalizer(media::finalize)
+            .with_removing_steps(media::removing_steps)
+            .with_adopting_steps(html_video_element::adopting_steps)
+            .with_children_changed_steps(media::children_changed_steps)
+            .with_attribute_change_steps(html_video_element::attribute_change_steps)
+            .with_focusability(meets_focusable_area_rendering_requirements),
     ),
     (
         NodeClassId::HTMLMetaElement,
@@ -895,7 +907,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
                 radio_button_group::legacy_pre_activation_behavior,
                 radio_button_group::legacy_canceled_activation_behavior,
             )
-            .with_attribute_change_steps_before_cxx(input_attributes::attribute_change_steps)
+            .with_attribute_change_steps_before_base(input_attributes::attribute_change_steps)
             .ignoring_id_and_class()
             .with_reset_algorithm(input_state::reset_algorithm)
             .with_clear_algorithm(input_state::clear_algorithm)
@@ -1031,7 +1043,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
     (
         NodeClassId::SVGSVGElement,
         svg_element(BoxKindStep::Is(ElementBoxKind::SvgSvg))
-            .with_attribute_change_steps_before_cxx(svg::svg_svg_element::attribute_change_steps)
+            .with_attribute_change_steps_before_base(svg::svg_svg_element::attribute_change_steps)
             .with_insertion_steps(svg::animation::svg_insertion_steps)
             .with_moving_steps(svg::animation::svg_moving_steps)
             .with_adopting_steps(svg::animation::svg_adopting_steps)
@@ -1177,39 +1189,6 @@ pub(super) const RUST_CLASS_STEPS: [u16; NODE_CLASS_ID_COUNT] = {
         if steps.box_kind.is_some() {
             bits[index] |= NODE_CLASS_HAS_BOX_KIND;
         }
-        if steps.attribute_change_steps.is_some() {
-            bits[index] |= NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS;
-            if !steps.attribute_change_steps_need_parent {
-                bits[index] |= NODE_CLASS_HAS_PARENTLESS_ATTRIBUTE_CHANGE_STEPS;
-            }
-            if !steps.attribute_change_steps_ignore_id_and_class {
-                bits[index] |= NODE_CLASS_HAS_ID_OR_CLASS_CHANGE_STEPS;
-            }
-        }
-        if NodeClassId::from_index(index).is_a(NodeClassId::SVGElement) {
-            bits[index] |= NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS
-                | NODE_CLASS_HAS_PARENTLESS_ATTRIBUTE_CHANGE_STEPS
-                | NODE_CLASS_HAS_ID_OR_CLASS_CHANGE_STEPS;
-        }
-        index += 1;
-    }
-    bits
-};
-
-/// The NODE_CLASS_HAS_* bits of the steps that Rust has for each class whose C++ class forwards to them, by class id.
-/// The C++ class of each class with such steps forwards to them from its overrides of inserted(), removed_from(),
-/// moved_from(), post_connection(), children_changed() and adopted_from(), after those of its base class, so they run
-/// where the steps of a C++ class run. That of each
-/// class with activation behavior in Rust says it has some from its override of has_activation_behavior(), which the
-/// dispatch then runs itself. The classes whose steps C++ has bits for are thus those that have them in either
-/// language.
-// OPTIMIZATION: The callbacks that run the tree steps of every node reach the steps of a class through its vtable,
-//               which they load anyway, so the nodes of the classes without tree steps in Rust run no code for them.
-const RUST_FORWARDED_STEPS: [u16; NODE_CLASS_ID_COUNT] = {
-    let mut bits = [0; NODE_CLASS_ID_COUNT];
-    let mut index = 0;
-    while index < NODE_CLASS_ID_COUNT {
-        let steps = &ELEMENT_STEPS_BY_CLASS[index];
         if steps.insertion_steps.is_some() {
             bits[index] |= NODE_CLASS_HAS_INSERTION_STEPS;
         }
@@ -1225,24 +1204,49 @@ const RUST_FORWARDED_STEPS: [u16; NODE_CLASS_ID_COUNT] = {
         if steps.children_changed_steps.is_some() {
             bits[index] |= NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS;
         }
-        if steps.activation_behavior.is_some() {
-            bits[index] |= NODE_CLASS_HAS_ACTIVATION_BEHAVIOR;
-        }
-        if steps.adopting_steps.is_some() {
-            bits[index] |= NODE_CLASS_HAS_ADOPTING_STEPS;
-        }
-        if steps.is_focusable.is_some() {
-            bits[index] |= NODE_CLASS_HAS_FOCUSABILITY;
-        }
-        if steps.focus_change_steps.is_some() {
-            bits[index] |= NODE_CLASS_HAS_FOCUS_CHANGE_STEPS;
+        if steps.attribute_change_steps.is_some() {
+            bits[index] |= NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS;
+            if !steps.attribute_change_steps_need_parent {
+                bits[index] |= NODE_CLASS_HAS_PARENTLESS_ATTRIBUTE_CHANGE_STEPS;
+            }
+            if !steps.attribute_change_steps_ignore_id_and_class {
+                bits[index] |= NODE_CLASS_HAS_ID_OR_CLASS_CHANGE_STEPS;
+            }
         }
         if NodeClassId::from_index(index).is_a(NodeClassId::SVGElement) {
             bits[index] |= NODE_CLASS_HAS_INSERTION_STEPS
                 | NODE_CLASS_HAS_REMOVING_STEPS
                 | NODE_CLASS_HAS_MOVING_STEPS
                 | NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS
-                | NODE_CLASS_HAS_ADOPTING_STEPS;
+                | NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS
+                | NODE_CLASS_HAS_PARENTLESS_ATTRIBUTE_CHANGE_STEPS
+                | NODE_CLASS_HAS_ID_OR_CLASS_CHANGE_STEPS;
+        }
+        index += 1;
+    }
+    bits
+};
+
+/// The NODE_CLASS_HAS_* bits of the steps that Rust has for each class whose C++ class forwards to them, by class id.
+/// The C++ class of each class with such steps forwards to them from its override of adopted_from(), after those of its
+/// base class, so they run where the steps of a C++ class run.
+/// That of each class with activation behavior in Rust says it has some from its override of has_activation_behavior(),
+/// which the dispatch then runs itself. The classes whose steps C++ has bits for are thus those that have them in either
+/// language.
+// OPTIMIZATION: Only the classes with such steps override the virtual functions, so the nodes of others run no code.
+const RUST_FORWARDED_STEPS: [u16; NODE_CLASS_ID_COUNT] = {
+    let mut bits = [0; NODE_CLASS_ID_COUNT];
+    let mut index = 0;
+    while index < NODE_CLASS_ID_COUNT {
+        let steps = &ELEMENT_STEPS_BY_CLASS[index];
+        if steps.activation_behavior.is_some() {
+            bits[index] |= NODE_CLASS_HAS_ACTIVATION_BEHAVIOR;
+        }
+        if steps.adopting_steps.is_some() {
+            bits[index] |= NODE_CLASS_HAS_ADOPTING_STEPS;
+        }
+        if NodeClassId::from_index(index).is_a(NodeClassId::SVGElement) {
+            bits[index] |= NODE_CLASS_HAS_ADOPTING_STEPS;
         }
         index += 1;
     }
@@ -1250,7 +1254,7 @@ const RUST_FORWARDED_STEPS: [u16; NODE_CLASS_ID_COUNT] = {
 };
 
 #[inline(always)]
-fn element_steps(class: NodeClassId) -> &'static ElementSteps {
+pub(crate) fn element_steps(class: NodeClassId) -> &'static ElementSteps {
     &ELEMENT_STEPS[class.index()]
 }
 
@@ -1358,9 +1362,9 @@ pub extern "C" fn rust_dom_has_activation_behavior(element: EntryNode<'_>) -> bo
 /// value where `value_changed` says so. The caller has checked that the class has attribute change steps, or that the
 /// element is a form-associated custom element.
 #[inline(always)]
-/// Runs the attribute change steps that Rust has for the class of `element` where they run before the C++ attribute
-/// change steps of every element, see attribute_change_steps_precede_cxx.
-pub(super) fn run_attribute_change_steps_before_cxx(
+/// Runs the attribute change steps that Rust has for the class of `element` where they run before the attribute
+/// change steps of every element, see attribute_change_steps_precede_base.
+pub(super) fn run_attribute_change_steps_before_base(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     name: &QualifiedNameImpl,
@@ -1369,12 +1373,12 @@ pub(super) fn run_attribute_change_steps_before_cxx(
 ) {
     let steps = element_steps(element.class_id());
     if let Some(attribute_change_steps) = steps.attribute_change_steps
-        && steps.attribute_change_steps_precede_cxx
+        && steps.attribute_change_steps_precede_base
     {
         attribute_change_steps(main_thread, element, name, old_value, value_changed);
     }
     if element.class_id().is_a(NodeClassId::SVGElement) {
-        svg::svg_element::attribute_change_steps_before_cxx(main_thread, element, name, value_changed);
+        svg::svg_element::attribute_change_steps_before_base(main_thread, element, name, value_changed);
     }
 }
 
@@ -1390,7 +1394,7 @@ pub(super) fn run_attribute_change_steps(
     }
     let steps = element_steps(element.class_id());
     if let Some(attribute_change_steps) = steps.attribute_change_steps
-        && !steps.attribute_change_steps_precede_cxx
+        && !steps.attribute_change_steps_precede_base
     {
         attribute_change_steps(main_thread, element, name, old_value, value_changed);
     }
@@ -1405,26 +1409,6 @@ pub(super) fn run_attribute_change_steps(
     }
 }
 
-/// The override of DOM::EventTarget::is_focusable() in the C++ class of `element`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_is_class_focusable(element: EntryNode<'_>) -> bool {
-    let (mut main_thread, element) = element.enter();
-    let is_focusable = element_steps(element.class_id())
-        .is_focusable
-        .expect("only the C++ class of a class whose focusability Rust decides forwards to it");
-    is_focusable(&mut main_thread, element)
-}
-
-/// The overrides of DOM::Element::did_receive_focus() and did_lose_focus() in the C++ class of `element`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_run_class_focus_change_steps(element: EntryNode<'_>, has_focus: bool) {
-    let (mut main_thread, element) = element.enter();
-    let focus_change_steps = element_steps(element.class_id())
-        .focus_change_steps
-        .expect("only the C++ class of a class with focus change steps in Rust forwards to them");
-    focus_change_steps(&mut main_thread, element, has_focus);
-}
-
 /// Runs the steps that Rust has for the class of `element`, if any, once the computed properties of `element` changed.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_dom_run_class_computed_properties_change_steps(element: EntryNode<'_>) {
@@ -1434,84 +1418,103 @@ pub extern "C" fn rust_dom_run_class_computed_properties_change_steps(element: E
     }
 }
 
-/// Runs the insertion steps that Rust has for the class of `node`, for the override of DOM::Node::inserted() in its
-/// C++ class, after those of its base class.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_run_class_insertion_steps(node: EntryNode<'_>) {
-    let (mut main_thread, node) = node.enter();
+/// Runs the insertion steps with `node`: those of every node, those of every element, and those of its class.
+///
+/// Can run script, allocate and change the tree.
+pub(super) fn run_insertion_steps(
+    main_thread: &mut MainThread<'_>,
+    node: NodeRef,
+    subtree_insertion_root: Option<NodeRef>,
+) {
+    node::insertion_steps(main_thread, node, subtree_insertion_root);
+    if !node.is_element() {
+        return;
+    }
+    element::insertion_steps(main_thread, node);
     if node.class_id().is_a(NodeClassId::SVGElement) {
-        svg::svg_element::insertion_steps(&mut main_thread, node);
+        svg::svg_element::insertion_steps(main_thread, node);
     }
     if let Some(insertion_steps) = element_steps(node.class_id()).insertion_steps {
-        insertion_steps(&mut main_thread, node);
+        insertion_steps(main_thread, node);
     }
 }
 
-/// Runs the removing steps that Rust has for the class of `node`, with `is_subtree_root`, `old_ancestor` and
-/// `old_root`, for the override of DOM::Node::removed_from() in its C++ class, after those of its base class.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_run_class_removing_steps(
-    node: EntryNode<'_>,
+/// Runs the removing steps with `node`: those of every node, those of every element, and those of its class.
+///
+/// Can run script, allocate and change the tree.
+pub(super) fn run_removing_steps(
+    main_thread: &mut MainThread<'_>,
+    node: NodeRef,
     is_subtree_root: IsSubtreeRoot,
-    old_ancestor: &NodeCell,
-    old_root: &NodeCell,
+    old_ancestor: NodeRef,
+    old_root: NodeRef,
 ) {
-    let (mut main_thread, node) = node.enter();
-    let old_ancestor = NodeRef::from_cell(old_ancestor, &main_thread);
-    let old_root = NodeRef::from_cell(old_root, &main_thread);
+    node::removing_steps(main_thread, node, old_ancestor, old_root);
+    if !node.is_element() {
+        return;
+    }
+    element::removing_steps(main_thread, node, is_subtree_root, old_ancestor, old_root);
     if node.class_id().is_a(NodeClassId::SVGElement) {
-        svg::svg_element::removing_steps(&mut main_thread, node, is_subtree_root, old_ancestor, old_root);
+        svg::svg_element::removing_steps(main_thread, node, is_subtree_root, old_ancestor, old_root);
     }
     if let Some(removing_steps) = element_steps(node.class_id()).removing_steps {
-        removing_steps(&mut main_thread, node, is_subtree_root, old_ancestor, old_root);
+        removing_steps(main_thread, node, is_subtree_root, old_ancestor, old_root);
     }
 }
 
-/// Runs the moving steps that Rust has for the class of `node`, with `is_subtree_root` and `old_ancestor`, for the
-/// override of DOM::Node::moved_from() in its C++ class, after those of its base class.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_run_class_moving_steps(
-    node: EntryNode<'_>,
+/// Runs the moving steps with `node`: those of every node, those of every element, and those of its class.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+pub(super) fn run_moving_steps(
+    main_thread: &mut MainThread<'_>,
+    node: NodeRef,
     is_subtree_root: IsSubtreeRoot,
-    old_ancestor: &NodeCell,
+    old_ancestor: NodeRef,
+    subtree_root: NodeRef,
 ) {
-    let (mut main_thread, node) = node.enter();
-    let old_ancestor = NodeRef::from_cell(old_ancestor, &main_thread);
+    node::moving_steps(main_thread, node);
+    if !node.is_element() {
+        return;
+    }
+    element::moving_steps(main_thread, node, is_subtree_root, old_ancestor, subtree_root);
     if node.class_id().is_a(NodeClassId::SVGElement) {
-        svg::svg_element::moving_steps(&mut main_thread, node, is_subtree_root, old_ancestor);
+        svg::svg_element::moving_steps(main_thread, node, is_subtree_root, old_ancestor);
     }
     if let Some(moving_steps) = element_steps(node.class_id()).moving_steps {
-        moving_steps(&mut main_thread, node, is_subtree_root, old_ancestor);
+        moving_steps(main_thread, node, is_subtree_root, old_ancestor);
     }
 }
 
-/// Runs the post-connection steps that Rust has for the class of `node`, for the override of
-/// DOM::Node::post_connection() in its C++ class, after those of its base class.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_run_class_post_connection_steps(node: EntryNode<'_>) {
-    let (mut main_thread, node) = node.enter();
-    let post_connection_steps = element_steps(node.class_id())
-        .post_connection_steps
-        .expect("only the C++ class of a class with post-connection steps in Rust forwards to them");
-    post_connection_steps(&mut main_thread, node);
+/// Runs the post-connection steps with `node`.
+/// https://dom.spec.whatwg.org/#concept-node-post-connection-ext
+///
+/// Can run script, allocate and change the tree.
+pub(super) fn run_post_connection_steps(main_thread: &mut MainThread<'_>, node: NodeRef) {
+    if let Some(post_connection_steps) = element_steps(node.class_id()).post_connection_steps {
+        post_connection_steps(main_thread, node);
+    }
 }
 
-/// Runs the children changed steps that Rust has for the class of `node`, for the override of
-/// DOM::Node::children_changed() in its C++ class, after those of its base class, with `kind`, the kind of the change,
-/// and `removed_child`, the child that was removed where the change removed one child.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_run_class_children_changed_steps(
-    node: EntryNode<'_>,
+/// Runs the children changed steps with `node`: those of every element, and those of its class.
+/// https://dom.spec.whatwg.org/#concept-node-children-changed-ext
+///
+/// Can run script, allocate and change the tree.
+pub(super) fn run_children_changed_steps(
+    main_thread: &mut MainThread<'_>,
+    node: NodeRef,
     kind: ChildrenChangeKind,
-    removed_child: Option<&LentNode>,
+    removed_child: Option<NodeRef>,
+    old_previous_sibling: Option<NodeRef>,
 ) {
-    let (mut main_thread, node) = node.enter();
-    let removed_child = removed_child.map(|child| child.hold(&main_thread));
+    if !node.is_element() {
+        return;
+    }
+    element::children_changed_steps(main_thread, node);
     if node.class_id().is_a(NodeClassId::SVGElement) {
-        svg::svg_element::children_changed_steps(&mut main_thread, node, kind, removed_child);
+        svg::svg_element::children_changed_steps(main_thread, node, kind, removed_child, old_previous_sibling);
     }
     if let Some(children_changed_steps) = element_steps(node.class_id()).children_changed_steps {
-        children_changed_steps(&mut main_thread, node, kind, removed_child);
+        children_changed_steps(main_thread, node, kind, removed_child, old_previous_sibling);
     }
 }
 

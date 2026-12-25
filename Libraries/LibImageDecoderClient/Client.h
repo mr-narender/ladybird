@@ -10,38 +10,12 @@
 #include <ImageDecoder/ImageDecoderServerEndpoint.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Promise.h>
-#include <LibGfx/ColorSpace.h>
-#include <LibGfx/GainMap.h>
 #include <LibIPC/ConnectionToServer.h>
 #include <LibIPC/ReplyScope.h>
 
 namespace ImageDecoderClient {
 
-struct Frame {
-    NonnullRefPtr<Gfx::Bitmap> bitmap;
-    u32 duration { 0 };
-};
-
-struct DecodedImage {
-    bool is_animated { false };
-    Gfx::FloatPoint scale { 1, 1 };
-    u32 loop_count { 0 };
-    // Only the first of an animated image. Empty for a still image that reached the limit from which its frame is left out.
-    Vector<Frame> frames;
-    // The durations of all frames of an animated image.
-    Vector<u32> all_durations;
-    Gfx::ColorSpace color_space;
-    Optional<Gfx::GainMap> gain_map {};
-    // The size of the image, which its frames have unless it can be decoded at reduced sizes.
-    Gfx::IntSize natural_size;
-    bool can_decode_at_reduced_sizes { false };
-};
-
-struct DecodedFirstFrame {
-    NonnullRefPtr<Gfx::Bitmap> bitmap;
-    Gfx::ColorSpace color_space;
-    Optional<Gfx::GainMap> gain_map {};
-};
+using DecodedImage = ImageDecoder::ImageData;
 
 // A copy of the bytes of an image file for the decoder, which is not valid if there are none or no memory for them. The
 // decoder rejects such a buffer.
@@ -55,24 +29,14 @@ class Client final
 public:
     Client(NonnullOwnPtr<IPC::Transport>);
 
-    NonnullRefPtr<Core::Promise<DecodedImage>> decode_image(Core::AnonymousBuffer encoded_data, Function<ErrorOr<void>(DecodedImage&)> on_resolved, Function<void(Error&)> on_rejected, Optional<Gfx::IntSize> ideal_size = {}, Optional<ByteString> mime_type = {}, Optional<u64> still_frame_byte_limit = {});
-
-    ErrorOr<DecodedFirstFrame> decode_first_frame_synchronously(Core::AnonymousBuffer encoded_data, Optional<ByteString> mime_type = {});
-
-    // Whether no decode waits on this connection.
-    bool is_idle() const { return m_decodes.is_empty(); }
+    // The decoded image always has its first frame.
+    NonnullRefPtr<Core::Promise<DecodedImage>> decode_image(Core::AnonymousBuffer encoded_data, Function<ErrorOr<void>(DecodedImage&)> on_resolved, Function<void(Error&)> on_rejected, Optional<Gfx::IntSize> ideal_size = {});
 
     Function<void()> on_death;
 
 private:
     void verify_event_loop() const;
     virtual void die() override;
-
-    enum class MayLeaveOutFrame : u8 {
-        No,
-        Yes,
-    };
-    void finish_decode(Core::Promise<DecodedImage>&, ImageDecoder::ImageData, MayLeaveOutFrame);
 
     Core::EventLoop* m_creation_event_loop { &Core::EventLoop::current() };
     IPC::ReplyScope m_decodes;

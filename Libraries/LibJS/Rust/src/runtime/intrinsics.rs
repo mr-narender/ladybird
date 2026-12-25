@@ -18,7 +18,7 @@ use crate::interpreter::runtime_functions::unimplemented_runtime_function;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::host_class::JSHostClass;
-use crate::layout::member::{Member, NullableMember};
+use crate::layout::member::NullableMember;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::construct;
 use crate::runtime::accessor::Accessor;
@@ -183,9 +183,9 @@ pub(crate) static PARSE_INT_FUNCTION: crate::layout_forward::RawNativeFunctionPo
 /// `Intrinsics::shape_for_new_host_object_answering_for_names()`).
 #[derive(Trace)]
 struct HostClassRootShape {
-    #[gc(untraced = "the address of a host class table, which is static")]
+    /// The address of a host class table, which is static.
     host_class: usize,
-    root: Member<Shape>,
+    root: Gc<Shape>,
 }
 
 /// Declares the intrinsics' slots, which all start out empty.
@@ -1638,13 +1638,12 @@ impl Intrinsics {
             .borrow()
             .iter()
             .find(|root_shape| root_shape.host_class == host_class)
-            .map(|root_shape| root_shape.root.get());
+            .map(|root_shape| root_shape.root);
         let root = known_root.unwrap_or_else(|| {
             let root = Shape::create(vm, self.realm);
-            self.host_class_root_shapes.borrow_mut(vm).push(HostClassRootShape {
-                host_class,
-                root: Member::new(root),
-            });
+            self.host_class_root_shapes
+                .borrow_mut(vm)
+                .push(HostClassRootShape { host_class, root });
             root
         });
         match prototype {

@@ -43,7 +43,9 @@ use crate::dom::rooted_nodes::{RootedNodes, with_rooted_nodes};
 use crate::dom::tree::shadow_including_inclusive_descendants;
 use crate::dom::{slots, top_layer};
 use crate::html::custom_states::with_custom_states;
-use crate::html::{directionality, frameset, html_element, html_image_element, input_shadow_tree, table};
+use crate::html::{
+    directionality, frameset, html_element, html_image_element, input_shadow_tree, select, select_rendering, table,
+};
 use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
 use crate::stage::MainThread;
 
@@ -72,10 +74,9 @@ pub const SIZE_CONTAINER_DEPENDENT: u8 = 1 << 1;
 
 pub const ARRIVAL_ASKS_SYNCHRONIZE_ATTRIBUTES: u8 = 1 << 0;
 pub const ARRIVAL_ASKS_LOCAL_LINK: u8 = 1 << 1;
-pub const ARRIVAL_ASKS_FOCUS_VISIBLE: u8 = 1 << 2;
-pub const ARRIVAL_ASKS_MEDIA_STATES: u8 = 1 << 3;
-pub const ARRIVAL_ASKS_NOTE_LOCAL_LINK_WITHHELD: u8 = 1 << 4;
-pub const ARRIVAL_ASKS_NOTE_VALIDITY_WITHHELD: u8 = 1 << 5;
+pub const ARRIVAL_ASKS_MEDIA_STATES: u8 = 1 << 2;
+pub const ARRIVAL_ASKS_NOTE_LOCAL_LINK_WITHHELD: u8 = 1 << 3;
+pub const ARRIVAL_ASKS_NOTE_VALIDITY_WITHHELD: u8 = 1 << 4;
 
 pub const ARRIVAL_ANSWERS_NOSCRIPT_WITHOUT_BOX: u16 = 1 << 0;
 pub const ARRIVAL_ANSWERS_HINTS_FROM_CONTEXT: u16 = 1 << 1;
@@ -105,6 +106,8 @@ pub(crate) struct InitialFeatures {
     /// Preparation also holds changes to elements with installed styles. Reads of
     /// those styles must wait for them even if the host's selector state did not move.
     pub(super) pending_placeholder_styles: Cell<bool>,
+    /// Whether the rows of a list box wait to be built again, which can move layout.
+    pending_list_box_updates: Cell<bool>,
     /// The language tag last interned, its atom and the atom generation it was interned in.
     last_language: RefCell<(Vec<u16>, StyleAtomID, u64)>,
 }
@@ -681,8 +684,21 @@ pub(crate) fn defer_placeholder_style(input: NodeRef) -> bool {
     true
 }
 
+pub(crate) fn defer_list_box_update(main_thread: &MainThread<'_>, element: NodeRef) {
+    if let Some(host) = identified_host(&element) {
+        let memo = host.engine_memo();
+        memo.arrivals
+            .request_frame_for_first_recorded_input(host, element.document(), true);
+        memo.initial_features.pending_list_box_updates.set(true);
+        note_element_awaiting_preparation(main_thread, host, element);
+    }
+}
+
 fn needs_preparation_for_style_computation(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
     let class = element.class_id();
+    if class.is_a(NodeClassId::HTMLSelectElement) {
+        return select::has_flag(element, select::SELECT_LIST_BOX_UPDATE_QUEUED);
+    }
     if class.is_a(NodeClassId::SVGUseElement) {
         return crate::svg::use_element::needs_preparation_for_style_computation(element);
     }
@@ -1123,6 +1139,12 @@ pub extern "C" fn style_engine_has_elements_awaiting_initial_style_work(host: &D
     !host.engine_memo().initial_features.is_empty()
 }
 
+/// Whether the next style update of the document of `host` builds the rows of a list box again.
+#[unsafe(no_mangle)]
+pub extern "C" fn style_engine_has_pending_list_box_updates(host: &DocumentHost) -> bool {
+    host.engine_memo().initial_features.pending_list_box_updates.get()
+}
+
 /// Has the element whose identity is `style_node`, which needs it, prepared for its style computation.
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_note_element_awaiting_preparation(host: &DocumentHost, style_node: u32) {
@@ -1133,7 +1155,7 @@ pub extern "C" fn style_engine_note_element_awaiting_preparation(host: &Document
     }
 }
 
-/// Prepares input placeholders and hands `append` each remaining identity awaiting preparation.
+/// Prepares input placeholders and the rows of list boxes, and hands `append` each other identity awaiting preparation.
 ///
 /// # Safety
 ///
@@ -1146,14 +1168,20 @@ pub unsafe extern "C" fn style_engine_take_elements_awaiting_preparation(
 ) {
     let memo = host.engine_memo();
     memo.initial_features.pending_placeholder_styles.set(false);
+    memo.initial_features.pending_list_box_updates.set(false);
     for node in memo.initial_features.take_awaiting_preparation() {
         if let Some(element) = memo.style_nodes.node(node)
-            && element.class_id().is_a(NodeClassId::HTMLInputElement)
+            && (element.class_id().is_a(NodeClassId::HTMLInputElement)
+                || element.class_id().is_a(NodeClassId::HTMLSelectElement))
         {
             if element.is_connected() {
                 // SAFETY: Guaranteed by the caller.
                 let mut main_thread = unsafe { main_thread() };
-                input_shadow_tree::prepare_placeholder_for_style(&mut main_thread, element);
+                if element.class_id().is_a(NodeClassId::HTMLSelectElement) {
+                    select_rendering::update_list_box_if_needed(&mut main_thread, element);
+                } else {
+                    input_shadow_tree::prepare_placeholder_for_style(&mut main_thread, element);
+                }
             }
             continue;
         }
@@ -1176,13 +1204,6 @@ pub(super) fn cancel_deferred_element_initial_features(host: &DocumentHost, elem
 /// Has `shadow_root`, which connected, retake its place: a scope's root bounds a sheet attached to the scope, and an
 /// empty shadow tree has no child whose relations would ask for it. Its host's shadow tree takes the place of the
 /// host's children in the flat tree, so children that waited below the host arrive.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_shadow_root_connected(shadow_root: EntryNode<'_>) {
-    let (_, shadow_root) = shadow_root.enter();
-    record_shadow_root_connected(shadow_root);
-}
-
-/// See [`style_engine_record_shadow_root_connected`].
 pub(crate) fn record_shadow_root_connected(shadow_root: NodeRef) {
     if !shadow_root.is_connected() {
         return;

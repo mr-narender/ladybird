@@ -121,6 +121,7 @@ use crate::html::form_owner::is_listed;
 use crate::html::fragment_fast_path;
 use crate::html::fragment_fast_path::newline_then_spaces_length;
 use crate::html::fragment_fast_path::newline_then_spaces_string;
+use crate::html::fragment_scrolling::schedule_text_fragment_search_after_parser_progress;
 use crate::html::html_element::the_html_element;
 use crate::html::link;
 use crate::html::presentational_hints::attribute;
@@ -171,8 +172,6 @@ pub enum EncodingConfidence {
 }
 
 unsafe extern "C" {
-    /// Lets `document` know that its parser made progress.
-    fn web_html_parser_did_run(document: &NodeCell);
     fn web_html_parser_perform_a_microtask_checkpoint_if_the_javascript_execution_context_stack_is_empty();
     fn web_html_parser_perform_pre_progress_microtask_checkpoint();
     /// Runs rust_html_parser_run_resume_check() for the parser from a deferred invocation.
@@ -194,8 +193,6 @@ unsafe extern "C" {
     // of elements.
     /// Sets up the C++ state of `element`, a media element that the parser just created.
     fn web_html_parser_did_create_media_element(element: &NodeCell);
-    /// Records that the token of `element`, which the parser made from it, had a duplicate attribute.
-    fn web_html_parser_set_had_duplicate_attribute(element: &NodeCell);
 }
 
 /// What the functions of DOCUMENT_TREE_HOST know of the run of tree construction that calls them.
@@ -592,14 +589,12 @@ fn create_an_element_for_the_token(host: &mut HostParser<'_>, token: ElementForT
         if parser.scripting_mode != ParserScriptingMode::Fragment {
             script::set_force_async(main_thread, element, false);
         }
+        if had_duplicate_attribute {
+            script::set_had_duplicate_attribute_during_tokenization(main_thread, element);
+        }
         if parser.parsing_fragment && parser.scripting_mode != ParserScriptingMode::Fragment {
             script::set_already_started(main_thread, element, true);
         }
-    }
-
-    if had_duplicate_attribute {
-        // SAFETY: The element is live.
-        unsafe { web_html_parser_set_had_duplicate_attribute(element.cell()) };
     }
 
     // FIXME: 20. If element has an xmlns attribute in the XMLNS namespace whose value is not exactly the same as the
@@ -1651,8 +1646,7 @@ impl HtmlParser {
         }
 
         if self.document().document_core().parser() == Some(NonNull::from(self)) {
-            // SAFETY: The document is live.
-            unsafe { web_html_parser_did_run(self.document().cell()) };
+            schedule_text_fragment_search_after_parser_progress(&mut run.main_thread, self.document());
         }
     }
 

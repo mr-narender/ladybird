@@ -2091,6 +2091,25 @@ impl<'pass> GridFormattingContext<'pass> {
                 self.layout_input.as_ref().unwrap().containing_block_constraints,
             ))
         };
+        // NB: A grid with size containment and an explicit intrinsic inner height takes that as its height when it
+        //     has no definite one, within its minimum and maximum sizes, so its rows repeat to fill it.
+        let contained_height = || {
+            let facts = NodeFacts::new(&self.run.pass, self.run.box_);
+            facts
+                .node_has_size_containment()
+                .then(|| facts.explicit_intrinsic_inner_height())
+                .flatten()
+        };
+        let (available, maximum_size) = if !axis.is_column()
+            && !matches!(available, AvailableSize::Definite(_))
+            && let Some(height) = contained_height()
+        {
+            let height = maximum_size.map_or(height, |maximum| height.min(maximum));
+            let height = minimum_size().map_or(height, |minimum| height.max(minimum));
+            (AvailableSize::Definite(height), Some(height))
+        } else {
+            (available, maximum_size)
+        };
         // NB: A maximum size smaller than the minimum size is floored by it.
         //     https://drafts.csswg.org/css-sizing-3/#max-size-properties
         let maximum_size = match (maximum_size, available) {
@@ -3043,6 +3062,10 @@ impl<'pass> GridFormattingContext<'pass> {
                 let item = self.items[index];
                 let style = self.item_style(item);
                 self.item_inline_size_follows_row_size(item)
+                    // NB: The lines of an item in an orthogonal flow wrap to its row, which is now sized.
+                    || (self.item_establishes_orthogonal_flow(item)
+                        && self.item_facts(item).children_are_inline()
+                        && self.fixed_track_span_size(item, Axis::Row).is_none())
                     || ((style.height().contains_percentage()
                         || style.min_height().contains_percentage()
                         || style.max_height().contains_percentage())
@@ -3053,18 +3076,21 @@ impl<'pass> GridFormattingContext<'pass> {
             .collect()
     }
 
-    /// Whether the automatic sizes of a non-replaced item with a preferred aspect ratio are stretched in the row axis
-    /// when the columns are sized again, so that its inline size contributions follow its row through the ratio.
+    /// Whether the automatic sizes of an item with a preferred aspect ratio are stretched in the row axis when the
+    /// columns are sized again, so that its inline size contributions follow its row through the ratio.
     fn item_inline_size_follows_row_size(&self, item: GridItem) -> bool {
         let facts = self.item_facts(item);
+        // NB: Normal alignment stretches a non-replaced item, but not a replaced one, which only an explicit stretch
+        //     stretches.
+        let stretches = match self.item_alignment(item, Axis::Row).position {
+            SelfPosition::Stretch => true,
+            SelfPosition::Normal => !facts.is_replaced_box(),
+            _ => false,
+        };
         facts.has_preferred_aspect_ratio()
-            && !facts.is_replaced_box()
+            && stretches
             && self.item_preferred_size(item, Axis::Column).is_auto()
             && self.item_preferred_size(item, Axis::Row).is_auto()
-            && matches!(
-                self.item_alignment(item, Axis::Row).position,
-                SelfPosition::Normal | SelfPosition::Stretch
-            )
             && (self.grid_item_is_subgridded(item, Axis::Row) || !self.item_has_auto_margin_in_rows(item))
     }
 
@@ -3088,8 +3114,16 @@ impl<'pass> GridFormattingContext<'pass> {
         //
         // NB: So the block-axis constraints of a subgrid with subgridded rows don't limit its inline size through its
         //     preferred aspect ratio either.
+        // NB: A stretched replaced item keeps to its block axis limits too, which replaced element sizing applies to
+        //     its used size.
         let limits = if self.grid_item_is_subgridded(item, Axis::Row) {
             None
+        } else if self.item_facts(item).is_replaced_box() {
+            self.sizing().transferred_inline_size_limits_of_any_box(
+                sizing_context::SizedBox::new(item.box_, &cells),
+                self.item_available_space(item),
+                self.intrinsic_contribution_constraints(item, axis),
+            )
         } else {
             self.sizing().transferred_inline_size_limits(
                 sizing_context::SizedBox::new(item.box_, &cells),
@@ -3224,7 +3258,7 @@ impl<'pass> GridFormattingContext<'pass> {
         self.initialize_gaps_for_axis(Axis::Column, available_inline_size);
         self.resolve_item_metrics(Axis::Column);
         self.run_track_sizing(Axis::Column);
-        self.resolve_item_metrics(Axis::Column);
+        self.resolve_percentage_inline_edges();
         self.resolve_item_sizes(Axis::Column);
         self.distribute_column_space_for_row_sizing();
         self.resolve_item_metrics(Axis::Row);
@@ -3435,12 +3469,8 @@ impl<'pass> GridFormattingContext<'pass> {
             self.column_content_size_with_row_size(item, axis, size)
         } else {
             let area_space = AvailableSpace {
-                inline_size: AvailableSize::definite(clamp_to_max_dimension_value(
-                    self.containing_block_size(item, Axis::Column),
-                )),
-                block_size: AvailableSize::definite(clamp_to_max_dimension_value(
-                    self.containing_block_size(item, Axis::Row),
-                )),
+                inline_size: AvailableSize::definite(self.containing_block_size(item, Axis::Column)),
+                block_size: AvailableSize::definite(self.containing_block_size(item, Axis::Row)),
             };
             self.sizing().calculate_inner_size_for_property(
                 sizing_context::SizedBox::new(item.box_, &self.cells_of(item)),
@@ -4357,7 +4387,9 @@ impl<'pass> GridFormattingContext<'pass> {
                 context.items = items;
                 context.resolve_item_metrics(axis_along_parent_columns);
                 context.run_track_sizing(axis_along_parent_columns);
-                context.resolve_item_metrics(axis_along_parent_columns);
+                if axis_along_parent_columns.is_column() {
+                    context.resolve_percentage_inline_edges();
+                }
                 context.resolve_item_sizes(axis_along_parent_columns);
                 if axis_along_parent_columns.is_column() {
                     context.distribute_column_space_for_row_sizing();
@@ -4822,7 +4854,7 @@ impl<'pass> GridFormattingContext<'pass> {
             .map(|size| CssPixels::default().max(size - self.subgrid_edge_extra_margins_of(item, Axis::Row)))
         {
             constraints.percentage_basis_block_size = Some(rows);
-            available.block_size = AvailableSize::definite(clamp_to_max_dimension_value(rows));
+            available.block_size = AvailableSize::definite(rows);
         }
         let size_for = |property| {
             self.sizing()
@@ -5014,11 +5046,23 @@ impl<'pass> GridFormattingContext<'pass> {
         self.store_interleaved_tracks(axis, &tracks);
     }
 
-    fn resolve_item_metrics(&mut self, axis: Axis) {
+    fn resolve_item_metrics(&self, axis: Axis) {
         self.resolve_metrics_of_items_where(axis, |_| true);
     }
 
-    fn resolve_metrics_of_items_where(&mut self, axis: Axis, filter: impl Fn(GridItem) -> bool) {
+    // Only percentage margins and padding depend on the new column widths. Even vertical
+    // edges resolve against the inline size, so sizing rows needs no second pass.
+    fn resolve_percentage_inline_edges(&self) {
+        self.resolve_metrics_of_items_where(Axis::Column, |item| {
+            let style = self.item_style(item);
+            style.margin_left().contains_percentage()
+                || style.margin_right().contains_percentage()
+                || style.padding_left().contains_percentage()
+                || style.padding_right().contains_percentage()
+        });
+    }
+
+    fn resolve_metrics_of_items_where(&self, axis: Axis, filter: impl Fn(GridItem) -> bool) {
         for item_index in 0..self.items.len() {
             if filter(self.items[item_index]) {
                 self.resolve_metrics_of_item(item_index, axis);
@@ -5026,7 +5070,7 @@ impl<'pass> GridFormattingContext<'pass> {
         }
     }
 
-    fn resolve_metrics_of_item(&mut self, item_index: usize, axis: Axis) {
+    fn resolve_metrics_of_item(&self, item_index: usize, axis: Axis) {
         let item = self.items[item_index];
         let style = self.item_style(item);
         let inline_basis = self.containing_block_size(item, Axis::Column);
@@ -5382,8 +5426,8 @@ impl<'pass> GridFormattingContext<'pass> {
     fn resolve_table_wrapper_inline_size(&self, item: GridItem, containing_for_wrapper: CssPixels) -> ItemAlignment {
         let containing_block = self.containing_block_size(item, Axis::Row);
         let available = AvailableSpace {
-            inline_size: AvailableSize::definite(clamp_to_max_dimension_value(containing_for_wrapper)),
-            block_size: AvailableSize::definite(clamp_to_max_dimension_value(containing_block)),
+            inline_size: AvailableSize::definite(containing_for_wrapper),
+            block_size: AvailableSize::definite(containing_block),
         };
         let mut constraints = self.container_constraints();
         constraints.percentage_basis_inline_size = Some(containing_for_wrapper);
@@ -5629,8 +5673,8 @@ impl<'pass> GridFormattingContext<'pass> {
             containing_inline
         };
         let mut available = AvailableSpace {
-            inline_size: AvailableSize::definite(clamp_to_max_dimension_value(available_inline)),
-            block_size: AvailableSize::definite(clamp_to_max_dimension_value(containing_block)),
+            inline_size: AvailableSize::definite(available_inline),
+            block_size: AvailableSize::definite(containing_block),
         };
         // NB: An item is laid out with an indefinite block size in the block axis of a grid lanes container that is its
         //     stacking axis, unless the grid container's block size is definite. An item in an orthogonal flow is
@@ -5697,9 +5741,7 @@ impl<'pass> GridFormattingContext<'pass> {
         let replaced_column_available = AvailableSpace {
             block_size: constraints
                 .percentage_basis_block_size
-                .map_or(AvailableSize::Indefinite, |basis| {
-                    AvailableSize::definite(clamp_to_max_dimension_value(basis))
-                }),
+                .map_or(AvailableSize::Indefinite, AvailableSize::definite),
             ..available
         };
         let mut transferred_block_size = None;
@@ -5795,8 +5837,7 @@ impl<'pass> GridFormattingContext<'pass> {
             // NB: A definite available size is what the item's percentage size resolves against.
             let mut available = available;
             if !is_stacking_axis {
-                let basis =
-                    AvailableSize::definite(clamp_to_max_dimension_value(self.percentage_basis_size(item, axis)));
+                let basis = AvailableSize::definite(self.percentage_basis_size(item, axis));
                 if axis.is_column() {
                     available.inline_size = basis;
                 } else if matches!(available.block_size, AvailableSize::Definite(_)) {
@@ -6020,8 +6061,7 @@ impl<'pass> GridFormattingContext<'pass> {
             .axis_tracks(axis)
             .iter()
             .fold(CssPixels::default(), |sum, track| sum + track.base_size);
-        // NB: The tracks can add up to a saturated size, which is not a definite available size.
-        let minimum = self.resolved_gap(axis, AvailableSize::definite(clamp_to_max_dimension_value(container)));
+        let minimum = self.resolved_gap(axis, AvailableSize::definite(container));
         *axis.select(
             &mut self.resolved_column_gutter_size,
             &mut self.resolved_row_gutter_size,
@@ -6086,13 +6126,10 @@ impl<'pass> GridFormattingContext<'pass> {
     }
 
     fn rerun_rows_with_container_block_size(&mut self, block_size: CssPixels) {
-        // NB: The rows of the first run can add up to a saturated size, which is not a definite available size.
-        let block_size = clamp_to_max_dimension_value(block_size);
         self.available_space.as_mut().unwrap().block_size = AvailableSize::definite(block_size);
         self.initialize_gaps_for_axis(Axis::Row, AvailableSize::definite(block_size));
         self.resolve_item_metrics(Axis::Row);
         self.run_track_sizing(Axis::Row);
-        self.resolve_item_metrics(Axis::Row);
         self.resolve_item_sizes(Axis::Row);
     }
 
@@ -6338,11 +6375,7 @@ impl<'pass> GridFormattingContext<'pass> {
             self.run
                 .percentage_block_insets_of_root_children_have_definite_basis(&self.container_cells),
         );
-        formatting_context::ChildRunShape {
-            node: item.box_,
-            key: fc_run_cache::LayoutRequest::new(&self.run.pass, plan.fc_type, plan.input, cells),
-            root_containing_block: plan.root_containing_block,
-        }
+        plan.into_shape(&self.run.pass, item.box_, cells)
     }
 
     fn layout_items(&mut self, run: &FormattingContextRun<'pass>) {
@@ -7514,11 +7547,10 @@ impl<'pass> GridFormattingContext<'pass> {
         self.resolve_item_metrics(Axis::Column);
         self.run_track_sizing(Axis::Column);
         if !self.items_with_column_contributions_depending_on_row_sizes().is_empty() {
-            self.resolve_item_metrics(Axis::Column);
+            self.resolve_percentage_inline_edges();
             self.resolve_item_sizes(Axis::Column);
             self.resolve_item_metrics(Axis::Row);
             self.run_track_sizing(Axis::Row);
-            self.resolve_item_metrics(Axis::Row);
             self.resolve_item_sizes(Axis::Row);
             self.re_resolve_columns_with_row_sizes();
         }
@@ -7549,21 +7581,13 @@ impl<'pass> GridFormattingContext<'pass> {
             self.run_grid_lanes_track_sizing_and_placement(lanes);
             return grid_style;
         }
-        // Do the first pass of resolving grid items box metrics to compute values that are independent of a track
-        // width
         self.resolve_item_metrics(Axis::Column);
         self.run_track_sizing(Axis::Column);
-        // Do the second pass of resolving box metrics to compute values that depend on a track width
-        self.resolve_item_metrics(Axis::Column);
-        // Once the sizes of column tracks, which determine the widths of the grid areas forming the containing
-        // blocks for grid items, ara calculated, it becomes possible to determine the final widths of the grid
-        // items.
+        self.resolve_percentage_inline_edges();
         self.resolve_item_sizes(Axis::Column);
 
         self.distribute_column_space_for_row_sizing();
 
-        // Do the first pass of resolving grid items box metrics to compute values that are independent of a track
-        // height
         self.resolve_item_metrics(Axis::Row);
         if will_lay_out_items {
             self.offer_runs_of_items_measured_in_their_rows(RowMeasurementsAhead::RowTrackSizingAndItemBlockSizes);
@@ -7572,7 +7596,6 @@ impl<'pass> GridFormattingContext<'pass> {
         // A caller measuring the grid only needs the sizes of the tracks. Resolve the sizes
         // that depend on the row heights when we're going to lay out the items in those rows.
         if will_lay_out_items {
-            self.resolve_item_metrics(Axis::Row);
             self.resolve_item_sizes(Axis::Row);
         }
         grid_style

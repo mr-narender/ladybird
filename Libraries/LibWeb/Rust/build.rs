@@ -204,32 +204,18 @@ struct NodeClass {
 /// A step of a class of elements that Rust has, which its shell forwards to from its override of the C++ virtual
 /// function that runs the step, after that of its base class, or for activation behavior, which the dispatch in
 /// libweb_rust runs itself, which the shell says it has. DOM/NodeClasses.json names those of a shell after its kind, as
-/// in ["shell", "insertion steps"].
+/// in ["shell", "adopting steps"].
 #[derive(Clone, Copy, PartialEq)]
 enum ForwardedStep {
-    Insertion,
-    Removing,
-    Moving,
-    PostConnection,
-    ChildrenChanged,
     Adopting,
     ActivationBehavior,
-    Focusability,
-    FocusChange,
 }
 
 impl ForwardedStep {
     fn from_name(name: &str) -> Option<Self> {
         match name {
-            "insertion steps" => Some(Self::Insertion),
-            "removing steps" => Some(Self::Removing),
-            "moving steps" => Some(Self::Moving),
-            "post-connection steps" => Some(Self::PostConnection),
-            "children changed steps" => Some(Self::ChildrenChanged),
             "adopting steps" => Some(Self::Adopting),
             "activation behavior" => Some(Self::ActivationBehavior),
-            "focusability" => Some(Self::Focusability),
-            "focus change steps" => Some(Self::FocusChange),
             _ => None,
         }
     }
@@ -237,56 +223,14 @@ impl ForwardedStep {
     /// The name of the step's NODE_CLASS_HAS_* bit in libweb_rust.
     fn bit(self) -> &'static str {
         match self {
-            Self::Insertion => "NODE_CLASS_HAS_INSERTION_STEPS",
-            Self::Removing => "NODE_CLASS_HAS_REMOVING_STEPS",
-            Self::Moving => "NODE_CLASS_HAS_MOVING_STEPS",
-            Self::PostConnection => "NODE_CLASS_HAS_POST_CONNECTION_STEPS",
-            Self::ChildrenChanged => "NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS",
             Self::Adopting => "NODE_CLASS_HAS_ADOPTING_STEPS",
             Self::ActivationBehavior => "NODE_CLASS_HAS_ACTIVATION_BEHAVIOR",
-            Self::Focusability => "NODE_CLASS_HAS_FOCUSABILITY",
-            Self::FocusChange => "NODE_CLASS_HAS_FOCUS_CHANGE_STEPS",
         }
     }
 
     /// The override of the step's C++ virtual function in a shell, which forwards to the step in Rust.
     fn forwarder(self) -> &'static str {
         match self {
-            Self::Insertion => {
-                "    virtual void inserted() override\n    \
-                 {\n        \
-                 Base::inserted();\n        \
-                 DOM::RustFFI::rust_dom_run_class_insertion_steps(this);\n    \
-                 }\n"
-            }
-            Self::Removing => {
-                "    virtual void removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor, Node& old_root) override\n    \
-                 {\n        \
-                 Base::removed_from(is_subtree_root, old_ancestor, old_root);\n        \
-                 DOM::RustFFI::rust_dom_run_class_removing_steps(this, is_subtree_root, old_ancestor, &old_root);\n    \
-                 }\n"
-            }
-            Self::Moving => {
-                "    virtual void moved_from(IsSubtreeRoot is_subtree_root, GC::Ptr<Node> old_ancestor) override\n    \
-                 {\n        \
-                 Base::moved_from(is_subtree_root, old_ancestor);\n        \
-                 DOM::RustFFI::rust_dom_run_class_moving_steps(this, is_subtree_root, old_ancestor.ptr());\n    \
-                 }\n"
-            }
-            Self::PostConnection => {
-                "    virtual void post_connection() override\n    \
-                 {\n        \
-                 Base::post_connection();\n        \
-                 DOM::RustFFI::rust_dom_run_class_post_connection_steps(this);\n    \
-                 }\n"
-            }
-            Self::ChildrenChanged => {
-                "    virtual void children_changed(ChildrenChangedMetadata const& metadata) override\n    \
-                 {\n        \
-                 Base::children_changed(metadata);\n        \
-                 DOM::RustFFI::rust_dom_run_class_children_changed_steps(this, static_cast<DOM::RustFFI::ChildrenChangeKind>(metadata.type), metadata.type == ChildrenChangedMetadata::Type::Removal ? metadata.node.ptr() : nullptr);\n    \
-                 }\n"
-            }
             Self::Adopting => {
                 "    virtual void adopted_from(DOM::Document& old_document) override\n    \
                  {\n        \
@@ -300,22 +244,6 @@ impl ForwardedStep {
                 "    virtual bool has_activation_behavior() const override\n    \
                  {\n        \
                  return DOM::RustFFI::rust_dom_has_activation_behavior(this);\n    \
-                 }\n"
-            }
-            Self::Focusability => {
-                "    virtual bool is_focusable() const override\n    \
-                 {\n        \
-                 return DOM::RustFFI::rust_dom_is_class_focusable(this);\n    \
-                 }\n"
-            }
-            Self::FocusChange => {
-                "    virtual void did_receive_focus() override\n    \
-                 {\n        \
-                 DOM::RustFFI::rust_dom_run_class_focus_change_steps(this, true);\n    \
-                 }\n\n    \
-                 virtual void did_lose_focus() override\n    \
-                 {\n        \
-                 DOM::RustFFI::rust_dom_run_class_focus_change_steps(this, false);\n    \
                  }\n"
             }
         }
@@ -620,8 +548,9 @@ fn generate_node_classes(manifest_dir: &Path, out_dir: &Path) -> Result<(), Box<
 // from another class of elements has the payload of that class, which C++ constructs over the prefix libweb_rust made,
 // see DOM::RustMadePrefix. DOM/ElementObjects.cpp checks that each is one or the other.
 //
-// A shell that is no element is always made whole, with the vtable pointers DOM/NodeObjects.cpp takes from a probe. It
-// has none of the members that Rust keeps after its base class, which C++ has no use for.
+// A shell that is no element is made whole too, with the vtable pointers DOM/NodeObjects.cpp takes from a probe, and has
+// none of the members that Rust keeps after its base class, which C++ has no use for. The exception is a shell that
+// derives from DOM::Document, which has the payload of that class and inherits its constructor.
 fn generate_node_shells(classes: &[NodeClass], out_dir: &Path) -> Result<(), Box<dyn Error>> {
     for (index, class) in classes.iter().enumerate() {
         let Some(interface) = class.shell else {
@@ -634,10 +563,13 @@ fn generate_node_shells(classes: &[NodeClass], out_dir: &Path) -> Result<(), Box
             ShellInterface::NonIdl => "WEB_NON_IDL_WRAPPABLE",
         };
         let is_element = class.rust_owned;
-        let base_has_no_payload = !is_element
-            || class
+        let is_document = base.name == "Document";
+        let base_has_no_payload = match is_element {
+            true => class
                 .parent
-                .is_some_and(|parent| is_memberless_element_class(classes, parent));
+                .is_some_and(|parent| is_memberless_element_class(classes, parent)),
+            false => !is_document,
+        };
         let constructor_argument = if base_has_no_payload {
             "DOM::VtableProbe probe"
         } else {
@@ -678,6 +610,16 @@ fn generate_node_shells(classes: &[NodeClass], out_dir: &Path) -> Result<(), Box
             true => "    friend struct DOM::RustElementObjectHooks;\n",
             false => "    friend struct DOM::RustNodeObjectHooks;\n",
         };
+        let constructor = if is_document {
+            format!("    using {base_class}::{base_name};\n")
+        } else {
+            format!(
+                "    explicit {name}({constructor_argument})\n        \
+                 : {base_class}({constructor_argument_name})\n    \
+                 {{\n    \
+                 }}\n"
+            )
+        };
         let header = format!(
             "// Generated by Rust/build.rs from DOM/NodeClasses.json, which lists {name} as a shell.\n\n\
              #pragma once\n\n\
@@ -686,11 +628,8 @@ fn generate_node_shells(classes: &[NodeClass], out_dir: &Path) -> Result<(), Box
              class {name}{final_specifier} : public {base_class} {{\n    \
              {wrappable}({name}, {base_class});\n\
              {friend}\n\
-             {constructor_access}:\n    \
-             explicit {name}({constructor_argument})\n        \
-             : {base_class}({constructor_argument_name})\n    \
-             {{\n    \
-             }}\n\
+             {constructor_access}:\n\
+             {constructor}\
              {payload_constructor}    \
              virtual ~{name}() override = default;\n\
              {forwarders}\
@@ -766,12 +705,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "Parser".to_string(),
         "FFI".to_string(),
     ]);
-    css_config.export.include = vec![
-        "CssNumberType".to_string(),
-        "CssSyntaxToken".to_string(),
-        "CssTokenType".to_string(),
-        "FfiUtf16View".to_string(),
-    ];
+    css_config.export.include = vec!["CssNumberType".to_string(), "FfiUtf16View".to_string()];
 
     generate_ffi_header(
         css_config,
@@ -815,6 +749,8 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "DocumentFragmentCore".to_string(),
         "DocumentCore".to_string(),
         "DocumentLifecycleFlag".to_string(),
+        "DocumentLifecycleOperation".to_string(),
+        "DocumentLifecycleQuery".to_string(),
         "DocumentLoadingFlag".to_string(),
         "ElementCore".to_string(),
         "EventTargetCore".to_string(),
@@ -843,7 +779,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "ElementObjectHooks".to_string(),
         "EventCore".to_string(),
         "UserInputEventType".to_string(),
-        "InsertionKind".to_string(),
         "RangeCore".to_string(),
         "RootedNodeListCore".to_string(),
         "SlotCore".to_string(),
@@ -874,6 +809,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         ("NodeRef", "GC::Ref<Web::DOM::Node>"),
         ("NullableNodeRef", "GC::Ptr<Web::DOM::Node>"),
         ("RustUrl", "URL::FFI::RustUrl"),
+        ("FfiOrigin", "URL::FFI::FfiOrigin"),
         // NB: A function that crosses to C++ takes and returns a cell as a raw pointer, never as a GC::Ref or GC::Ptr,
         //     which MSVC returns through a hidden pointer where Rust expects a pointer back.
         ("RawNodeRef", "Web::DOM::Node*"),
@@ -881,7 +817,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         ("RawEventRef", "Web::DOM::Event*"),
         ("RawEventTargetRef", "Web::DOM::EventTarget*"),
         ("RawNullableEventTargetRef", "Web::DOM::EventTarget*"),
-        ("RawEventListenerRef", "Web::DOM::DOMEventListener*"),
         ("NodeMember", "GC::Member<Web::DOM::Node>"),
         ("DocumentMember", "GC::Member<Web::DOM::Document>"),
         ("ElementMember", "GC::Member<Web::DOM::Element>"),
@@ -894,6 +829,16 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             "GC::Member<Web::HTML::CustomElementRegistry>",
         ),
         ("HtmlParserMember", "GC::Member<Web::HTML::HTMLParser>"),
+        ("MediaErrorMember", "GC::Member<Web::HTML::MediaError>"),
+        ("AudioTrackListMember", "GC::Member<Web::HTML::AudioTrackList>"),
+        ("VideoTrackListMember", "GC::Member<Web::HTML::VideoTrackList>"),
+        ("TextTrackListMember", "GC::Member<Web::HTML::TextTrackList>"),
+        ("MediaProviderMember", "GC::Member<Web::Bindings::RustInterfaceCell>"),
+        (
+            "MediaSourceMember",
+            "GC::Member<Web::MediaSourceExtensions::MediaSource>",
+        ),
+        ("DocumentObserverMember", "GC::Member<Web::DOM::DocumentObserver>"),
         ("NavigableMember", "GC::Member<Web::HTML::Navigable>"),
         ("NavigableRef", "GC::Ref<Web::HTML::Navigable>"),
         ("RawNavigableRef", "Web::HTML::Navigable*"),
@@ -903,9 +848,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         ("EventRef", "GC::Ref<Web::DOM::Event>"),
         ("EventTargetCell", "Web::DOM::EventTarget"),
         ("EventTargetRef", "GC::Ref<Web::DOM::EventTarget>"),
-        ("EventListenerCell", "Web::DOM::DOMEventListener"),
-        ("EventListenerRef", "GC::Ref<Web::DOM::DOMEventListener>"),
-        ("EventListenerMember", "GC::Member<Web::DOM::DOMEventListener>"),
         ("MutationObserverCell", "Web::DOM::MutationObserver"),
         ("MutationObserverMember", "GC::Member<Web::DOM::MutationObserver>"),
         ("NullableEventTargetRef", "GC::Ptr<Web::DOM::EventTarget>"),
@@ -919,6 +861,8 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         // NB: C++ only checks whether the field is null.
         ("EndStateField", "void const*"),
         ("HoverLinksField", "void const*"),
+        // NB: Only Rust reads the field.
+        ("SubtreeInsertionScopeField", "void const*"),
         ("StyleNodeField", "Web::CSS::StyleNodeID"),
         ("TreeScopeField", "Web::CSS::TreeScopeID"),
         ("StyleEngineHostField", "Web::Layout::RustFFI::DocumentHost*"),
@@ -947,7 +891,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         // NB: The cell of the pointers of a navigable, which the bindings make.
         ("EventHandlerRef", "GC::ForeignCell*"),
         ("RangeCell", "Web::DOM::AbstractRange"),
-        ("RangeRef", "GC::Ref<Web::DOM::Range>"),
         ("RangeMember", "GC::Member<Web::DOM::Range>"),
         // NB: HTMLCollection and NodeList share this base, whose start is theirs.
         ("CollectionCell", "Web::Bindings::RustInterfaceCell"),
@@ -958,6 +901,10 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         ("DeclarationBlock", "Web::CSS::Parser::ValueParserFFI::DeclarationBlock"),
         // NB: What a sheet's rules define, which its engine state keeps, as the style engine header declares it.
         ("StyleRuleCache", "Web::CSS::StyleEngineFFI::StyleRuleCache"),
+        // NB: The state of a media element that only Rust reads.
+        ("MediaElementStateField", "void*"),
+        // NB: The MediaPresentation of a media element, a struct of HTMLMediaElement.cpp.
+        ("MediaPresentationField", "void*"),
         // NB: The style sheets of a document or shadow root, which only Rust reads.
         ("StyleScopeField", "void*"),
         // NB: The anchor names of a document or shadow root, which only Rust reads.
@@ -992,7 +939,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
     expose_css_pixel_types_as_web_types(&mut dom_config);
     declare_style_record_groups_of_computed_values_header(&mut dom_config);
     dom_config.after_includes.get_or_insert_with(String::new).push_str(
-        "\nnamespace Web { class EventHandler; }\nnamespace Web::DOM { class AbstractRange; class DOMEventListener; class Document; class Element; class Event; class EventTarget; class MutationObserver; class Node; class ShadowRoot; enum class ScrollIntoViewMode : uint8_t; }\nnamespace Web::Bindings { class RustInterfaceCell; enum class ScrollBehavior : uint8_t; enum class ScrollLogicalPosition : uint8_t; }\nnamespace Web::HTML { class CustomElementDefinition; class CustomElementRegistry; class LocalNavigable; class Navigable; class Window; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; struct BegunRead; struct FfiNaturalSize; struct FfiSnapAreaIdentity; }\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; }\nnamespace Web::CSS::StyleEngineFFI { struct StyleRuleCache; }",
+        "\nnamespace Web { class EventHandler; }\nnamespace Web::DOM { class AbstractRange; class Document; class DocumentObserver; class Element; class Event; class EventTarget; class MutationObserver; class Node; class ShadowRoot; enum class ScrollIntoViewMode : uint8_t; }\nnamespace Web::Bindings { class RustInterfaceCell; enum class ScrollBehavior : uint8_t; enum class ScrollLogicalPosition : uint8_t; }\nnamespace Web::HTML { class AudioTrackList; class CustomElementDefinition; class CustomElementRegistry; class LocalNavigable; class MediaError; class Navigable; class TextTrackList; class VideoTrackList; class Window; }\nnamespace Web::MediaSourceExtensions { class MediaSource; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; struct BegunRead; struct FfiNaturalSize; struct FfiSnapAreaIdentity; }\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; }\nnamespace Web::CSS::StyleEngineFFI { struct StyleRuleCache; }",
     );
     generate_ffi_header_strict(
         dom_config,
@@ -1000,6 +947,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/dom/anchor_name_map.rs"),
             manifest_dir.join("src/dom/document.rs"),
             manifest_dir.join("src/dom/document_shadow_roots.rs"),
+            manifest_dir.join("src/dom/editability.rs"),
             manifest_dir.join("src/dom/element.rs"),
             manifest_dir.join("src/dom/element_core.rs"),
             manifest_dir.join("src/dom/element_factory.rs"),
@@ -1009,8 +957,10 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/dom/layout_invalidation.rs"),
             manifest_dir.join("src/dom/element_kind_facts.rs"),
             manifest_dir.join("src/dom/element_steps.rs"),
+            manifest_dir.join("src/dom/element_visibility.rs"),
             manifest_dir.join("src/dom/attr.rs"),
             manifest_dir.join("src/dom/attributes.rs"),
+            manifest_dir.join("src/dom/blocking_wheel_handlers.rs"),
             manifest_dir.join("src/dom/character_data.rs"),
             manifest_dir.join("src/dom/cssom_view.rs"),
             manifest_dir.join("src/css/scroll_state.rs"),
@@ -1025,7 +975,9 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/dom/hooks.rs"),
             manifest_dir.join("src/dom/insert.rs"),
             manifest_dir.join("src/dom/steps.rs"),
+            manifest_dir.join("src/dom/subtree_insertion_scope.rs"),
             manifest_dir.join("src/dom/links.rs"),
+            manifest_dir.join("src/dom/list_item_renumbering.rs"),
             manifest_dir.join("src/dom/mutation_observers.rs"),
             manifest_dir.join("src/dom/node_class.rs"),
             manifest_dir.join("src/dom/node_core.rs"),
@@ -1068,6 +1020,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/html/accessibility_data.rs"),
             manifest_dir.join("src/html/accessibility_tree.rs"),
             manifest_dir.join("src/html/document_accessibility.rs"),
+            manifest_dir.join("src/html/document_lifecycle.rs"),
             manifest_dir.join("src/html/accessible_name.rs"),
             manifest_dir.join("src/html/named_properties.rs"),
             manifest_dir.join("src/dom/document_load_event_delayer.rs"),
@@ -1105,6 +1058,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/html/details.rs"),
             manifest_dir.join("src/html/dialog.rs"),
             manifest_dir.join("src/html/focus.rs"),
+            manifest_dir.join("src/html/fragment_scrolling.rs"),
             manifest_dir.join("src/html/form_controls.rs"),
             manifest_dir.join("src/svg/focus.rs"),
             manifest_dir.join("src/svg/svg_element.rs"),
@@ -1126,6 +1080,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/html/inertness.rs"),
             manifest_dir.join("src/html/label.rs"),
             manifest_dir.join("src/html/marquee.rs"),
+            manifest_dir.join("src/html/html_video_element.rs"),
             manifest_dir.join("src/html/media.rs"),
             manifest_dir.join("src/html/media_data.rs"),
             manifest_dir.join("src/html/media_statistics.rs"),
@@ -1920,6 +1875,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
     for name in [
         "web_animation_document_animations",
         "web_animation_document_clock",
+        "web_animation_prepare_to_take_frame_in",
         "web_animation_find_scroll_timeline_boxes",
         "web_animation_scroll_timeline_source",
     ] {
@@ -2083,17 +2039,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             .rename
             .insert(name.to_string(), cpp_name.to_string());
     }
-    // A recording reads the ranges of the document's text fragment directives, which C++ hands over as their cells.
-    layout_config.export.exclude.push("RangeCell".to_string());
-    layout_config
-        .export
-        .rename
-        .insert("RangeCell".to_string(), "Web::DOM::AbstractRange".to_string());
-    layout_config.export.exclude.push("RangeRef".to_string());
-    layout_config
-        .export
-        .rename
-        .insert("RangeRef".to_string(), "GC::Ref<Web::DOM::Range>".to_string());
     // A shape element whose geometry the DOM measures crosses as the cell C++ allocates it.
     layout_config.includes.push("LibGC/Ptr.h".to_string());
     layout_config.export.exclude.push("NodeRef".to_string());

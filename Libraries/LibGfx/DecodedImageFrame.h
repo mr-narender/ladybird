@@ -62,20 +62,23 @@ public:
     using IdentityDestructionObserver = void (*)(SharedIdentity const&);
     static void set_identity_destruction_observer(IdentityDestructionObserver);
 
-    static ErrorOr<DecodedImageFrame> create(Bitmap const&, ColorSpace = {}, Optional<GainMap> = {});
+    static ErrorOr<DecodedImageFrame> create(Bitmap const&, ColorSpace = {});
+    // Decodes a frame that Rust encoded for IPC, and takes over its attachments.
+    static ErrorOr<DecodedImageFrame> receive_from_rust(ReadonlyBytes, ReadonlySpan<IPC::RawAttachment>);
     static ErrorOr<DecodedImageFrame> create_over_shared_memory(Core::AnonymousBuffer shared_memory, size_t offset_of_pixels, IntSize, BitmapFormat, AlphaType, ColorSpace = {});
 #ifdef AK_OS_MACOS
     static ErrorOr<DecodedImageFrame> create_over_iosurface(Core::IOSurfaceHandle, IntSize, BitmapFormat, AlphaType, ColorSpace = {});
 #endif
 
     // For the same pixels decoded again, which caches keyed by the id of a frame may still hold.
-    static ErrorOr<DecodedImageFrame> create_with_id(u64 id, Bitmap const&, ColorSpace = {}, Optional<GainMap> = {});
+    DecodedImageFrame with_id(u64 id) const;
 
     // An id that no frame has, for an image that is drawn with other frames over time.
     // NB: Defined out of line, as each library that this was inlined into could count for itself.
     static u64 allocate_id();
 
     DecodedImageFrame with_pixels_reinterpreted_in(ColorSpace) const;
+    DecodedImageFrame without_gain_map() const;
 
     DecodedGainMap const* gain_map() const { return m_identity->gain_map(); }
     ColorSpace const& color_space() const { return m_color_space; }
@@ -118,8 +121,6 @@ private:
     template<typename T>
     friend ErrorOr<T> IPC::decode(IPC::Decoder&);
 
-    static ErrorOr<DecodedImageFrame> create_base_frame(Bitmap const&, ColorSpace);
-    ErrorOr<void> set_gain_map(Optional<GainMap> const&);
     void set_gain_map(NonnullRefPtr<DecodedGainMap const>);
 
 #ifdef AK_OS_MACOS

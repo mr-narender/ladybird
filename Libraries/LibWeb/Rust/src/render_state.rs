@@ -25,7 +25,10 @@ mod wait;
 
 pub use clock::hover::{FfiHoverPlanInputs, FfiPageCursor, StandardCursor};
 pub(crate) use clock::hover::{HoverPlan, resolve_predefined_cursor, standard_cursor_for_css_cursor};
-pub(crate) use clock::hover::{inject_pointer_left_for_testing, inject_pointer_rest_for_testing};
+pub(crate) use clock::hover::{
+    inject_pointer_for_testing, inject_pointer_left_for_testing, inject_pointer_rest_for_testing,
+    move_pointer_for_testing,
+};
 pub(crate) use clock::{ClockPlan, CommittedContent, CommittedFrame, LaneDelivery, SampledFrame};
 pub(crate) use clock::{
     FfiClockLaneState, FfiScrollOffset, clock_lane_is_coming_for_testing, clock_lane_state_for_testing,
@@ -190,6 +193,7 @@ impl RenderState {
                 has_size_containers_needing_evaluation_after_layout: engine
                     .has_size_containers_needing_evaluation_after_layout(),
                 may_have_styles_decided_by_size_containers: engine.may_have_styles_decided_by_size_containers(),
+                may_have_elements_remembering_size: engine.may_have_elements_remembering_size(),
             },
             arena: ArenaFacts {
                 layout_is_up_to_date_unless_built: arena.layout_is_up_to_date(false),
@@ -350,6 +354,7 @@ pub(crate) struct EngineFacts {
     pub(crate) has_deferred_element_style_inputs: bool,
     pub(crate) has_size_containers_needing_evaluation_after_layout: bool,
     pub(crate) may_have_styles_decided_by_size_containers: bool,
+    pub(crate) may_have_elements_remembering_size: bool,
 }
 
 /// What the arena answers of itself as a job or a frame leaves it, which a write to the engine or the arena may move (see
@@ -628,6 +633,16 @@ impl ChangeQueue {
     /// Whether no write waits, queued or set aside, not counting the held style writes.
     fn is_empty(&self) -> bool {
         self.queued.borrow().is_empty() && self.set_aside.borrow().is_empty()
+    }
+
+    /// Whether a write that may move the facts of the engine waits, queued or held.
+    fn has_style_writes(&self) -> bool {
+        self.moves().engine_facts
+            || self
+                .held_style
+                .borrow()
+                .iter()
+                .any(|change| change.moves().engine_facts)
     }
 
     /// How many writes are queued, not counting those held or set aside.

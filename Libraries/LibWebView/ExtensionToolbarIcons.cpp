@@ -47,12 +47,7 @@ Optional<Gfx::ShareableBitmap> ExtensionToolbarIcons::icon_of(Extension const& e
             did_finish(load_serial, {});
             return;
         }
-        Optional<ByteString> mime_type;
-        for (auto const& header : resource->response_headers) {
-            if (header.name.equals_ignoring_ascii_case("Content-Type"sv))
-                mime_type = header.value;
-        }
-        decode(load_serial, move(resource->data), move(mime_type));
+        decode(load_serial, move(resource->data));
     });
     return {};
 }
@@ -65,7 +60,7 @@ void ExtensionToolbarIcons::keep_only(Vector<u64> const& load_serials)
     release_decoder_if_idle();
 }
 
-void ExtensionToolbarIcons::decode(u64 load_serial, ByteBuffer data, Optional<ByteString> mime_type)
+void ExtensionToolbarIcons::decode(u64 load_serial, ByteBuffer data)
 {
     if (!m_decoder) {
         auto decoder = [] -> ErrorOr<NonnullRefPtr<ImageDecoderClient::Client>> {
@@ -95,11 +90,7 @@ void ExtensionToolbarIcons::decode(u64 load_serial, ByteBuffer data, Optional<By
     }
 
     auto on_resolved = [this, load_serial](ImageDecoderClient::DecodedImage& image) -> ErrorOr<void> {
-        if (image.frames.is_empty()) {
-            did_finish(load_serial, {});
-            return {};
-        }
-        auto bitmap = image.frames.first().bitmap;
+        auto bitmap = image.first_frame->bitmap_sharing_pixels();
         if (bitmap->width() > MAXIMUM_ICON_SIZE || bitmap->height() > MAXIMUM_ICON_SIZE) {
             did_finish(load_serial, {});
             return {};
@@ -118,7 +109,7 @@ void ExtensionToolbarIcons::decode(u64 load_serial, ByteBuffer data, Optional<By
     if (auto icon = m_icons.find(load_serial); icon != m_icons.end())
         icon->value.is_decoding = true;
     // FIXME: Render SVG icons, which the image decoder cannot decode, so that such an extension gets the generic icon.
-    (void)m_decoder->decode_image(ImageDecoderClient::share_encoded_data(data), move(on_resolved), move(on_rejected), IDEAL_ICON_SIZE, move(mime_type));
+    (void)m_decoder->decode_image(ImageDecoderClient::share_encoded_data(data), move(on_resolved), move(on_rejected), IDEAL_ICON_SIZE);
 }
 
 void ExtensionToolbarIcons::did_finish(u64 load_serial, Optional<Gfx::ShareableBitmap> bitmap)

@@ -14,6 +14,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/FileWatcher.h>
 #include <LibCore/GeolocationProvider.h>
+#include <LibCore/Platform/ProcessResourceUsage.h>
 #include <LibCore/Process.h>
 #include <LibCore/Socket.h>
 #include <LibCore/System.h>
@@ -21,6 +22,7 @@
 #include <LibHTTP/HeaderList.h>
 #include <LibIPC/Encoder.h>
 #include <LibIPC/Transport.h>
+#include <LibThreading/Thread.h>
 #include <LibURL/ExtensionScheme.h>
 #include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
@@ -625,6 +627,9 @@ Hub::UIInfo Application::current_ui_info() const
 
 [[maybe_unused]] static bool user_wants_to_replace_unresponsive_browser()
 {
+    // Qt keeps the cursor theme that it finds when the pointer first enters a window, so read the settings before that.
+    SystemAppearance::the();
+
     QMessageBox dialog;
     dialog.setIcon(QMessageBox::Warning);
     dialog.setText(QObject::tr(BROWSER_NAME " is already running, but it is not responding."));
@@ -803,7 +808,7 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
     auto state = initial_state.release_value();
     m_hub_connection->did_initialize();
 
-    m_settings = make<WebView::Settings>(WebView::Settings::create_from_json(TRY(JsonValue::from_string(state.settings_json))));
+    m_settings = adopt_own(*new WebView::Settings(WebView::Settings::create_from_json(state.settings_json)));
     create_session_store(state.data_directory, state.persists_sessions);
     create_history_store(state.data_directory, state.uses_sql_database);
     m_bookmark_store = make<BookmarkStore>(BookmarkStore::create(LexicalPath::join(state.config_directory, "Bookmarks.json"sv).string(), *m_favicon_store));
@@ -928,8 +933,32 @@ Vector<WebView::ProcessSnapshot> Application::process_snapshots()
     snapshot.pid = statistics.pid;
     snapshot.type = WebView::ProcessType::UI;
     snapshot.cpu_percent = statistics.cpu_percent;
-    snapshot.memory_usage_bytes = statistics.memory_usage_bytes;
+    // NB: Where the statistics count memory that this process has freed, leave that out as the Hub does for its
+    //     processes, with the same times. That walks every page of this process, so it is measured off the main
+    //     thread for the next time.
+    static constexpr auto measurement_interval = AK::Duration::from_seconds(2);
+    static constexpr auto measurement_lifetime = AK::Duration::from_seconds(6);
+    auto measurement_age = m_ui_memory_in_use->measured_at.map([](auto time) { return MonotonicTime::now() - time; });
+    auto is_measured = measurement_age.has_value() && (*measurement_age <= measurement_lifetime || m_ui_memory_in_use->is_pending);
+    snapshot.memory_usage_bytes = is_measured ? m_ui_memory_in_use->bytes.value_or(statistics.memory_usage_bytes) : statistics.memory_usage_bytes;
     snapshots.append(move(snapshot));
+
+    auto is_due = !measurement_age.has_value() || *measurement_age > measurement_interval;
+    if (Core::Platform::attributed_memory_counts_freed_memory && is_due && !m_ui_memory_in_use->is_pending) {
+        auto thread = Threading::Thread::construct("Memory use"sv, [pid = statistics.pid, memory = m_ui_memory_in_use, event_loop = Core::EventLoop::current_weak()] mutable -> intptr_t {
+            auto bytes = Core::Platform::attributed_memory_in_use_bytes(pid);
+            event_loop->deferred_invoke([bytes, memory = move(memory)] {
+                memory->bytes = bytes;
+                memory->measured_at = MonotonicTime::now();
+                memory->is_pending = false;
+            });
+            return 0;
+        });
+        if (!thread->try_start().is_error()) {
+            thread->detach();
+            m_ui_memory_in_use->is_pending = true;
+        }
+    }
     return snapshots;
 }
 
@@ -1161,11 +1190,12 @@ void Application::show_process_manager()
 
 void Application::initialize_platform_actions(PageOptions const& options)
 {
-    if (auto* hub = HubConnection::the_if_connected())
-        hub->set_settings_from_hub(m_settings->serialize_json());
-    m_settings->on_persist = [](JsonValue const& settings) {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->send_settings_changes(settings);
+    m_settings->on_persist = [this] {
+        auto* hub = HubConnection::the_if_connected();
+        if (!hub)
+            return;
+        if (auto changes = m_settings->take_changes_for_hub(); changes.has_value())
+            hub->async_update_settings(changes->id, move(changes->json));
     };
     m_settings->on_private_force_dark_change = [](String const& host, Optional<bool> enabled) {
         if (auto* hub = HubConnection::the_if_connected())
@@ -1229,9 +1259,7 @@ void Application::will_create_event_loop(Main::Arguments& arguments)
     // NB: Qt names the application after its executable by default, but accessibility tools and window managers know
     //     it by this name.
     QCoreApplication::setApplicationName(QStringLiteral("Ladybird"));
-    auto qt_version = WebView::version_number_from(StringView { qVersion(), strlen(qVersion()) });
-    auto ui_toolkit = qt_version.is_empty() ? "Qt"_string : MUST(String::formatted("Qt {}", qt_version));
-    WebView::set_ui_toolkit_for_reports(move(ui_toolkit), ak_string_from_qstring(QGuiApplication::platformName()));
+    WebView::set_ui_toolkit_for_reports("Qt"_string, MUST(String::from_utf8(StringView { qVersion(), strlen(qVersion()) })), ak_string_from_qstring(QGuiApplication::platformName()));
 #if defined(AK_OS_MACOS)
     // NB: Qt owns its converters, and deletes them along with the QApplication.
     new PNGMimeConverter;
@@ -2685,11 +2713,14 @@ void Application::open_navigation_in_new_window(Web::HTML::PreparedNavigationDes
 
 void Application::ask_user_for_download_path(ByteString const& file, IPC::Reply<Optional<ByteString>> reply) const
 {
-    // NB: The suggestion is either an absolute path in the downloads directory or a bare file name.
+    // NB: The suggestion is either an absolute path in the downloads directory or, if there is no such directory, a bare
+    //     file name. A dialog given a directory that does not exist suggests the name of that directory for the file.
     auto suggested_path = LexicalPath { file };
     auto directory = suggested_path.is_absolute()
         ? qstring_from_ak_string(suggested_path.dirname())
         : QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+    if (!QDir { directory }.exists())
+        directory = QDir::homePath();
 
     auto* dialog = new QFileDialog(nullptr, "Select save location", directory);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
@@ -2832,7 +2863,7 @@ void Application::display_update_check_result(WebView::UpdateCheckResult::Kind k
 #if defined(AK_OS_LINUX)
 void Application::watch_for_replaced_installation()
 {
-    if (!WebView::install_method_traits(WebView::describe_current_system().install_method).is_native_package)
+    if (!WebView::is_installed_as_native_package())
         return;
     // /proc/self/exe stays the file that this process runs, even once another one took its place at its path.
     auto running = Core::System::stat("/proc/self/exe"sv);
@@ -2945,7 +2976,7 @@ void Application::show_update_popover(BrowserWindow& window)
 
     auto text = qformatted("You're on {}.", current_version);
     MessagePopover::Action primary { "Download", open_url(move(release_page)) };
-    if (WebView::install_method_traits(offer.install_method).repository.has_value()) {
+    if (WebView::updates_from_repository(offer.install_method)) {
         text = qformatted("You're on {}. Your system's software updater installs it.", current_version);
         primary = release_notes.release_value();
     }

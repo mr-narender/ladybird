@@ -11,19 +11,6 @@
 
 namespace Web::CSS::Invalidation {
 
-// Only :focus-within needs this walk. The style engine moves :hover with the elements that hold it.
-bool descendants_hold_a_propagating_state_source(DOM::Node& node)
-{
-    auto source = node.document().focused_area();
-    return source && source.ptr() != &node && StyleEngineFFI::style_engine_subtree_holds_focus_within_source(&node, source.ptr());
-}
-
-bool holds_a_propagating_state_source(DOM::Node& node)
-{
-    auto source = node.document().focused_area();
-    return source && StyleEngineFFI::style_engine_subtree_holds_focus_within_source(&node, source.ptr());
-}
-
 static void republish_focus_within(GC::Ptr<DOM::Node> from)
 {
     if (from)
@@ -41,33 +28,6 @@ void invalidate_style_after_subtree_place_changed(DOM::Node& subtree, GC::Ptr<DO
     if (!source || !StyleEngineFFI::style_engine_subtree_holds_focus_within_source(&subtree, source.ptr()))
         return;
     republish_focus_within(source);
-    republish_focus_within(old_parent);
-}
-
-// The same for a subtree that has just joined a connected parent from a tree of its own, before any of its nodes is
-// connected.
-void invalidate_style_after_subtree_connecting(DOM::Node& subtree)
-{
-    auto source = subtree.document().focused_area();
-    if (!source)
-        return;
-    // OPTIMIZATION: A connected source cannot be in the disconnected subtree. A slot in the subtree
-    //               can only take the source if its host is outside the subtree.
-    if (source->is_connected() && !subtree.is_connected() && !subtree.root().is_shadow_root())
-        return;
-    if (StyleEngineFFI::style_engine_subtree_holds_focus_within_source(&subtree, source.ptr()))
-        republish_focus_within(source);
-}
-
-// A slot leaving takes the flat tree chain of the elements assigned to it along, though they stay where they are, so
-// that the source stands in no chain through the subtree by the time the subtree has left.
-void invalidate_style_after_subtree_holding_a_state_source_left(DOM::Node& subtree, GC::Ptr<DOM::Node> old_parent)
-{
-    auto source = subtree.document().focused_area();
-    if (!source)
-        return;
-    republish_focus_within(source);
-    republish_focus_within(&subtree);
     republish_focus_within(old_parent);
 }
 

@@ -74,7 +74,7 @@ pub use crate::layout::host_class::{
     JSSetCacheMetadata, JSStringSink, JSVM, JSValue, JSValueSink,
 };
 pub use crate::layout::host_object::{JS_HOST_OBJECT_HOST_DATA_OFFSET, JS_HOST_OBJECT_WRAPPABLE_OFFSET};
-pub use crate::layout::member::Member;
+pub use crate::layout::member::{Member, NullableMember};
 pub use crate::layout::value::Value;
 pub use crate::layout_forward::{RawNativeFunctionPointer, RawNativeFunctionResult};
 pub use crate::parser_error::ParserError;
@@ -171,6 +171,7 @@ pub use crate::standard_output;
 pub use crate::terminal::escape_for_terminal;
 pub use crate::token::TokenCategory;
 pub use crate::tokenize::{SourceToken, tokenize};
+pub use crate::unicode::intl::parse_unicode_locale_id;
 pub use crate::utf16::{
     Utf16Display, Utf16StringBuilder, Utf16View, to_well_formed, utf16_formatted, utf16_from_wtf8,
     utf16_string_external_memory_size,

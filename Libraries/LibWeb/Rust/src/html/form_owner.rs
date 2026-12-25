@@ -20,7 +20,6 @@
 //!     vector of the listed elements on the form.
 
 use crate::dom::entry_node::EntryNode;
-use crate::dom::entry_node::LentNode;
 use core::cell::Cell;
 use core::ptr::NonNull;
 
@@ -41,13 +40,14 @@ use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_ref::NodeRef;
-use crate::dom::node_ref::RawNodeRef;
-use crate::dom::node_ref::RawNullableNodeRef;
 use crate::dom::queries::is_before;
+use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
 use crate::dom::rare_extras::ensure_rare_extras;
 use crate::dom::rare_extras::rare_extras;
 use crate::dom::slots::NodeListField;
 use crate::dom::strings::units_hash;
+use crate::dom::subtree_insertion_scope::nearest_inclusive_form_ancestor_of_parent_of_inserted_subtree;
+use crate::dom::subtree_insertion_scope::parent_of_inserted_subtree;
 use crate::html::custom_element_reactions::enqueue_a_form_associated_callback_reaction;
 use crate::html::form_controls::is_submit_button;
 use crate::html::form_controls::update_face_disabled_state;
@@ -425,13 +425,6 @@ fn has_form_attribute(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
         .is_some_and(|element| has_attribute(element, ak::fly_string_raw!("form")))
 }
 
-unsafe extern "C" {
-    /// The parent of the subtree of `document` whose insertion steps are running, if any are.
-    fn web_dom_subtree_insertion_parent(document: RawNodeRef) -> RawNullableNodeRef;
-    /// The nearest inclusive ancestor of that parent that is a form element, if it has one.
-    fn web_dom_nearest_inclusive_form_ancestor_of_subtree_insertion_parent(document: RawNodeRef) -> RawNullableNodeRef;
-}
-
 /// The parent of a subtree whose insertion steps are running, and the nearest inclusive ancestor of it that is a form
 /// element, if it has one.
 #[derive(Clone, Copy)]
@@ -610,12 +603,20 @@ fn removing_steps(main_thread: &mut MainThread<'_>, element: NodeRef) {
 }
 
 /// The moving steps for form-associated elements.
-fn moving_steps(main_thread: &mut MainThread<'_>, element: NodeRef) {
-    if form_owner_is_in_another_tree(element) {
+/// https://html.spec.whatwg.org/multipage/infrastructure.html#html-moving-steps
+fn moving_steps(main_thread: &mut MainThread<'_>, element: NodeRef, subtree_root: NodeRef) {
+    let is_parser_inserted =
+        association(element).is_some_and(|association| association.has_flag(FORM_ASSOCIATION_PARSER_INSERTED));
+    let form_owner_moved_along =
+        form_owner(element).filter(|&form| is_shadow_including_inclusive_descendant_of(form, subtree_root));
+
+    let Some(form) = form_owner_moved_along.filter(|_| is_parser_inserted) else {
         reset_form_owner(main_thread, element);
-    } else if let Some(form) = form_owner(element)
-        && is_submit_button(main_thread, element)
-    {
+        return;
+    };
+
+    // NB: The element may have become or stopped being the first submit button of its form.
+    if is_submit_button(main_thread, element) {
         crate::html::form::default_button_state_maybe_changed(main_thread, form, None, false);
     }
 }
@@ -676,29 +677,21 @@ pub unsafe extern "C" fn rust_html_form_associated_elements(
 }
 
 /// Moves the form-associated elements in the inclusive subtree of `root`, which a move took to another place, to their
-/// new places in the associated elements of their forms, for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_reposition_associated_elements_after_move(root: EntryNode<'_>) {
-    let (mut main_thread, root) = root.enter();
+/// new places in the associated elements of their forms.
+pub(crate) fn reposition_associated_elements_after_move(main_thread: &mut MainThread<'_>, root: NodeRef) {
     for (form, moved_elements) in associated_elements_by_form(root) {
-        reposition_moved_associated_elements(&mut main_thread, form, &moved_elements);
+        reposition_moved_associated_elements(main_thread, form, &moved_elements);
     }
 }
 
 pub(crate) fn form_associated_element_was_inserted(main_thread: &mut MainThread<'_>, element: NodeRef) {
     let document = element.document();
-    // SAFETY: The document is live.
-    let subtree_insertion =
-        Option::<NodeRef>::from(unsafe { web_dom_subtree_insertion_parent(document) }).map(|parent| {
-            SubtreeInsertion {
-                parent,
-                // SAFETY: As above.
-                nearest_inclusive_form_ancestor_of_parent: unsafe {
-                    web_dom_nearest_inclusive_form_ancestor_of_subtree_insertion_parent(document)
-                }
-                .into(),
-            }
-        });
+    let subtree_insertion = parent_of_inserted_subtree(document).map(|parent| SubtreeInsertion {
+        parent,
+        nearest_inclusive_form_ancestor_of_parent: nearest_inclusive_form_ancestor_of_parent_of_inserted_subtree(
+            document,
+        ),
+    });
     insertion_steps(main_thread, element, subtree_insertion);
     update_face_disabled_state(main_thread, element);
 }
@@ -708,8 +701,12 @@ pub(crate) fn form_associated_element_was_removed(main_thread: &mut MainThread<'
     update_face_disabled_state(main_thread, element);
 }
 
-pub(crate) fn form_associated_element_was_moved(main_thread: &mut MainThread<'_>, element: NodeRef) {
-    moving_steps(main_thread, element);
+pub(crate) fn form_associated_element_was_moved(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    subtree_root: NodeRef,
+) {
+    moving_steps(main_thread, element, subtree_root);
     update_face_disabled_state(main_thread, element);
 }
 
@@ -740,7 +737,7 @@ pub(crate) fn form_attribute_changed(main_thread: &mut MainThread<'_>, element: 
     reset_form_owner(main_thread, element);
 }
 
-/// Resets the form owners of the elements with a form attribute of `document`, whose elements' IDs changed, for C++.
+/// Resets the form owners of the elements with a form attribute of `document`, whose elements' IDs changed.
 ///
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#association-of-controls-and-forms:category-listed-4
 /// When a listed form-associated element has a form attribute and the ID of any of the elements in the tree changes,
@@ -749,26 +746,22 @@ pub(crate) fn form_attribute_changed(main_thread: &mut MainThread<'_>, element: 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#association-of-controls-and-forms:category-listed-5
 /// When a listed form-associated element has a form attribute and an element with an ID is inserted into or removed
 /// from the Document, then the user agent must reset the form owner of that form-associated element.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_reset_form_owners_of_elements_with_form_attribute(document: EntryNode<'_>) {
-    let (mut main_thread, document) = document.enter();
-    reset_form_owners_of_elements_with_form_attribute(&mut main_thread, document, |_| true);
+pub(crate) fn reset_form_owners_after_id_change(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    reset_form_owners_of_elements_with_form_attribute(main_thread, document, |_| true);
 }
 
 /// Resets the form owners of the elements with a form attribute of `document` after `subtree` moved: all of them where
-/// `moved_ids` is set, and otherwise those in `subtree` where its root changed, for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_reset_form_owners_after_subtree_move(
-    document: EntryNode<'_>,
-    subtree: &LentNode,
+/// `moved_ids` is set, and otherwise those in `subtree` where its root changed.
+pub(crate) fn reset_form_owners_after_subtree_move(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    subtree: NodeRef,
     root_changed: bool,
     moved_ids: bool,
 ) {
-    let (mut main_thread, document) = document.enter();
-    let subtree = subtree.hold(&main_thread);
     // NB: An ID-less control can gain a form owner when it enters a different tree scope. Descendants in a nested
     //     shadow tree keep their scope, so only ordinary descendants need this additional reset.
-    reset_form_owners_of_elements_with_form_attribute(&mut main_thread, document, |element| {
+    reset_form_owners_of_elements_with_form_attribute(main_thread, document, |element| {
         moved_ids || (root_changed && subtree.is_inclusive_ancestor_of(element))
     });
 }

@@ -234,7 +234,7 @@ fn fullscreen_an_element(main_thread: &mut MainThread<'_>, element: NodeRef, req
             popover::FocusPreviousElement::No,
             popover::FireEvents::No,
             popover::ThrowExceptions::No,
-            popover::IgnoreDomState::No,
+            popover::IgnorePopoverAttribute::No,
             None,
         );
     }
@@ -461,7 +461,7 @@ fn fully_exit_fullscreen(main_thread: &mut MainThread<'_>, document: NodeRef) {
 
 /// The fullscreen part of the removing steps of `removed_node`, an element.
 /// https://fullscreen.spec.whatwg.org/#removing-steps
-fn removing_steps(main_thread: &mut MainThread<'_>, removed_node: NodeRef) {
+pub(super) fn removing_steps(main_thread: &mut MainThread<'_>, removed_node: NodeRef) {
     // 1. Let document be removedNode’s node document.
     let document = removed_node.document();
 
@@ -496,8 +496,10 @@ fn removing_steps(main_thread: &mut MainThread<'_>, removed_node: NodeRef) {
                 }
 
                 // 3. If document’s top layer contains node, remove from the top layer immediately given node.
+                // AD-HOC: The spec leaves the fullscreen flag of node set here, since exiting fullscreen only unsets it
+                //         for elements in the top layer. We unfullscreen node instead, which unsets its flag, too.
                 if top_layer::is_in_top_layer(node) {
-                    top_layer::remove_an_element_from_the_top_layer_immediately(main_thread, node);
+                    unfullscreen_an_element(main_thread, node);
                 }
             }
         });
@@ -687,12 +689,4 @@ pub extern "C" fn rust_dom_run_the_fullscreen_steps(document: EntryNode<'_>) {
 pub extern "C" fn rust_dom_fully_exit_fullscreen(document: EntryNode<'_>) {
     let (mut main_thread, document) = document.enter();
     fully_exit_fullscreen(&mut main_thread, document);
-}
-
-/// Runs the fullscreen part of the removing steps of `element`.
-/// https://fullscreen.spec.whatwg.org/#removing-steps
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_fullscreen_removing_steps(element: EntryNode<'_>) {
-    let (mut main_thread, element) = element.enter();
-    removing_steps(&mut main_thread, element);
 }

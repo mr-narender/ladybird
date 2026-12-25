@@ -462,6 +462,7 @@ pub struct ContextState {
     caret_blink_cycle_start_time_ns: Option<i64>,
     input_trace: InputTraceRecorder,
     visibility: ContextVisibility,
+    released_surfaces_while_hidden: bool,
 
     pub display_id: Option<u64>,
     pub display_refresh_rate: f64,
@@ -583,6 +584,7 @@ impl ContextState {
             caret_blink_cycle_start_time_ns: Default::default(),
             input_trace: Default::default(),
             visibility: ContextVisibility::Visible,
+            released_surfaces_while_hidden: false,
             display_id: None,
             display_refresh_rate: 60.0,
             display_high_dynamic_range_headroom: None,
@@ -618,6 +620,10 @@ impl ContextState {
     }
     pub fn visual_context_tree(&self) -> Option<Arc<VisualContextTree>> {
         self.scene.visual_context_tree().clone()
+    }
+    /// The part of the layout viewport, in its device pixels, that frames show through the visual viewport.
+    pub fn part_of_layout_viewport_frames_show(&self) -> Option<IntRect> {
+        self.scene.part_of_layout_viewport_frames_show(self.viewport_rect())
     }
     pub fn raster_scale_of_frames(&self) -> i32 {
         self.scene.raster_scale_of_frames()
@@ -785,6 +791,12 @@ impl ContextState {
     }
     pub fn visibility(&self) -> ContextVisibility {
         self.visibility
+    }
+    pub fn released_surfaces_while_hidden(&self) -> bool {
+        self.released_surfaces_while_hidden
+    }
+    pub fn did_release_surfaces_while_hidden(&mut self) {
+        self.released_surfaces_while_hidden = true;
     }
     fn has_active_smooth_scroll_animations(&self) -> bool {
         !self.smooth_scroll_animations.is_empty()

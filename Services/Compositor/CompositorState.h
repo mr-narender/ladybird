@@ -14,7 +14,6 @@
 #include <AK/Optional.h>
 #include <AK/OwnPtr.h>
 #include <AK/RefCounted.h>
-#include <Compositor/AnimatedImage.h>
 #include <Compositor/CompositorCoreRustFFI.h>
 #include <Compositor/ContextRasterTargets.h>
 #include <Compositor/Direct3DCompletionFence.h>
@@ -35,6 +34,7 @@
 #include <LibIPC/RawMessage.h>
 #include <LibIPC/Reply.h>
 
+class ImageDecoderClientEndpoint;
 class VideoPresentationClientEndpoint;
 
 namespace Compositor {
@@ -72,18 +72,14 @@ public:
     Optional<Gfx::FloatRect> drag_image_for_testing(ConnectionFromWebContent&, Web::CompositorContextId, Gfx::IntPoint pixel, Optional<Gfx::Color>& pixel_color);
     // Hands the logic in Rust the end of the client's video presentation channel that shows its videos.
     void connect_video_presentation(WebContentClientId, IPC::ChannelEnd<VideoPresentationClientEndpoint> const&);
+    // The logic in Rust asks the client's image decoder for the images that the client registers.
+    void connect_image_decoder(WebContentClientId, IPC::ChannelEnd<ImageDecoderClientEndpoint> const&);
     void register_animated_image(ConnectionFromWebContent&, Compositing::EncodedImageResource const&);
-    void unregister_animated_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId);
-    void set_image_animation_start_time(ConnectionFromWebContent&, Compositing::ImageFrameResourceId, Optional<MonotonicTime>);
-    void animated_image_frames_decoded(ConnectionFromWebContent&, Compositing::ImageFrameResourceId, Vector<NonnullRefPtr<Gfx::Bitmap>>);
-    // The client's image decoder is gone, or another one took its place.
-    void image_decoder_changed(ConnectionFromWebContent&, bool last_one_had_answered);
 
     // The logic in Rust decides when the still images of a client are decoded, and when their pixels go again.
-    void register_still_image(ConnectionFromWebContent&, Compositing::EncodedImageResource const&, Optional<u8> reduction_denominator_of_pixels);
-    void unregister_still_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId);
-    void still_image_was_decoded(ConnectionFromWebContent&, Compositing::ImageFrameResourceId, Compositing::RegisteredImageFrame&, Optional<Gfx::DecodedImageFrame>);
-    AnimatedImage const* animated_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId) const;
+    // Answers false for an image with pixels of another one.
+    [[nodiscard]] bool register_still_image(ConnectionFromWebContent&, Compositing::EncodedImageResource const&);
+    void unregister_encoded_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId);
     // The messages of WebContent and of a presentation that the scroll and input logic takes undecoded.
     IPC::RawMessage::OutcomeInRust handle_message_from_web_content(WebContentClientId, IPC::RawMessage&);
     // Hands a message that is prepared on another thread over to that thread as it arrives, payload and all.
@@ -236,16 +232,6 @@ private:
     HashMap<u64, PendingScreenshot> m_pending_screenshots;
     bool m_screenshot_check_is_scheduled { false };
     u64 m_next_pending_screenshot_id { 1 };
-
-    AnimatedImage* animated_image_mutable(ConnectionFromWebContent&, Compositing::ImageFrameResourceId);
-    template<typename Callback>
-    void for_each_context_drawing_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId, Callback);
-    bool animated_image_is_drawn(ConnectionFromWebContent*, Compositing::ImageFrameResourceId);
-    void show_animated_image_frame(ConnectionFromWebContent*, Compositing::ImageFrameResourceId, Gfx::DecodedImageFrame const&);
-    void update_animated_images();
-    void schedule_animated_image_update(AK::Duration delay);
-    HashMap<ConnectionFromWebContent*, HashMap<u64, NonnullOwnPtr<AnimatedImage>>> m_animated_images;
-    RefPtr<Core::Timer> m_animated_image_update_timer;
 
     RefPtr<Compositing::RegisteredImageFrame> registered_image_frame_of(WebContentClientId, Compositing::ImageFrameResourceId) const;
 

@@ -136,6 +136,7 @@ public:
     void note_element_awaiting_preparation_for_style_computation(DOM::Element&);
     // Whether any element waits to have its initial features published, or to be prepared for style computation.
     [[nodiscard]] bool has_elements_awaiting_initial_style_work() const { return StyleEngineFFI::style_engine_has_elements_awaiting_initial_style_work(host()); }
+    [[nodiscard]] bool has_pending_list_box_updates() const { return StyleEngineFFI::style_engine_has_pending_list_box_updates(host()); }
     Vector<StyleNodeID> take_elements_awaiting_preparation_for_style_computation();
 
     // Which longhand properties one of an element's own declarations covers, their canonical
@@ -320,9 +321,6 @@ public:
     void set_element_custom_property_data(Layout::BegunRead const& read, DOM::Element const&, CustomPropertyData const*, IsAnimationOverlay);
     void note_element_custom_property_environments(Layout::BegunRead const& read, DOM::Element const&, CustomPropertyData const&, IsAnimationOverlay);
     void republish_element_custom_property_environments(Layout::BegunRead const& read, DOM::Document&);
-
-    // Enumerates the engine's counters. Returns false once index is past the last counter.
-    bool counter(Layout::BegunRead const& read, size_t index, StringView& out_name, u64& out_value) const;
 
     // The render state that owns the engine, which the document's layout node arena shares.
     [[nodiscard]] Layout::RenderDocument& render_document() { return *m_render_document; }

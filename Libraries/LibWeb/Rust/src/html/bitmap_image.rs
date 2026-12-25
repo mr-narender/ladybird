@@ -10,8 +10,7 @@
 //! https://html.spec.whatwg.org/multipage/images.html#img-req-data
 //!
 //! The cell of decoded image data that the image's clients and requests hold, see html::decoded_image, owns a
-//! BitmapImage here. The decodes themselves are C++'s, which the policy here reaches through the web_html_bitmap_image_*
-//! hooks.
+//! BitmapImage here.
 
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
@@ -21,15 +20,14 @@ use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
+use libcore_rust::anonymous_buffer::AnonymousBuffer;
 use libgfx_rust::image_frame::ImageFrameHandle;
 
 use super::decoded_image::{DecodedImageKind, ImageClients, facts_of};
+use crate::image_decoder;
 use crate::painting::drawn_image::EncodedImageHandle;
 
 unsafe extern "C" {
-    /// Decodes the first frame of the Web::Compositor::EncodedImage at its full size while the caller waits, and returns it, with
-    /// the id `id` unless that is 0, allocated with new for the caller to take over, or null if it could not be had.
-    fn web_html_bitmap_image_decode_synchronously(image: *const c_void, id: u64) -> *mut c_void;
     /// Has the compositor of the element's page decode the Web::Compositor::EncodedImage, at 1/`reduction_denominator` of its
     /// natural size unless a display list draws it, and then runs `steps` with `decoded` or, if the image cannot be decoded,
     /// with `failed`, cells that it keeps alive until then.
@@ -219,14 +217,10 @@ impl BitmapImage {
 
         // NB: The pixels are those of the discarded frame, if there was one, so the frame keeps its id, by which caches may
         //     still hold it.
-        // SAFETY: The image is live for the call.
-        let raw = unsafe { web_html_bitmap_image_decode_synchronously(still_image.as_raw(), self.frame_id.get()) };
-        if raw.is_null() {
+        let Some(frame) = self.decode_synchronously(still_image) else {
             self.did_fail_to_decode_again();
             return core::ptr::null();
-        }
-        // SAFETY: C++ allocated the frame with new for this to take over.
-        let frame = unsafe { ImageFrameHandle::adopt(raw) };
+        };
         self.frame_id.set(frame.id());
         self.failed_attempts_to_decode_again.set(0);
         self.set_frame(Some(frame));
@@ -237,6 +231,16 @@ impl BitmapImage {
             self.clients.notify_later();
         }
         self.frame_if_any()
+    }
+
+    /// The first frame of the still image at its full size, under the id of the last frame the image had, if any.
+    fn decode_synchronously(&self, still_image: &EncodedImageHandle) -> Option<ImageFrameHandle> {
+        let frame = image_decoder::decode_first_frame_synchronously(still_image.encoded_data())
+            .inspect_err(|error| ak::dbgln!("Could not decode an image again: {error}"))
+            .ok()?;
+        // NB: The decoder parses untrusted data, so a frame of another size than the image's is not trusted.
+        ImageFrameHandle::receive_with_id(frame, self.frame_id.get())
+            .filter(|frame| (frame.width(), frame.height()) == self.natural_size)
     }
 
     /// Whether the image has a frame, or can have it decoded again.
@@ -478,50 +482,32 @@ pub unsafe fn bitmap_image_of<'a>(image_data: NonNull<c_void>) -> Option<&'a Bit
     (facts.kind == DecodedImageKind::Bitmap).then(|| unsafe { &*facts.content.cast::<BitmapImage>() })
 }
 
-/// Makes the image of decoded image data with the clients, which shows `frame`, the first of the `frame_count` frames the
-/// decoder gave, of an image of the natural size. The frame is null for a still image that is yet to be decoded. It is, or
-/// is to be unless something tells how large the image is drawn, the image at 1/`reduction_denominator` of its size.
+/// Makes the image of decoded image data with the clients, which shows `frame`, of an image of the natural size. There is none
+/// for a still image that is yet to be decoded. It is, or is to be unless something tells how large the image is drawn, the
+/// image at 1/`reduction_denominator` of its size.
 ///
-/// The image keeps the encoded data, a C++ Core::AnonymousBuffer of `encoded_data_size` bytes, where it can discard its frame
-/// and decode it again, which it does at its full size. `is_drawn_as_still_image` tells whether the display lists that draw
-/// such an image name it as a still image, which the compositor has decoded itself, rather than its frame.
-///
-/// # Safety
-///
-/// The frame must be null or live, the encoded data must be live, and the call must be made on the main thread.
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn create(
+/// The image keeps the encoded data where it can discard its frame and decode it again, which it does at its full size.
+/// `is_drawn_as_still_image` tells whether the display lists that draw such an image name it as a still image, which the
+/// compositor has decoded itself, rather than its frame.
+pub fn create(
     clients: Rc<ImageClients>,
-    frame: *const c_void,
-    frame_count: usize,
+    frame: Option<ImageFrameHandle>,
     natural_size: (i32, i32),
     can_decode_at_reduced_sizes: bool,
     reduction_denominator: u8,
     is_drawn_as_still_image: bool,
-    encoded_data: NonNull<c_void>,
-    encoded_data_size: usize,
+    encoded_data: AnonymousBuffer,
 ) -> Rc<BitmapImage> {
-    // SAFETY: Guaranteed by the caller.
-    let frame = (!frame.is_null()).then(|| unsafe { ImageFrameHandle::retain(frame) });
-
-    // NB: Only the first frame is kept, so only an image that has just the one can be decoded again. A reduced frame
-    //     keeps the encoded data however small the image is, as only that data has the image's pixels at full size,
-    //     e.g. for a small image decoded for a smaller viewport.
+    // NB: A reduced frame keeps the encoded data however small the image is, as only that data has the image's pixels at full
+    //     size, e.g. for a small image decoded for a smaller viewport.
     let natural_size_in_bytes = usize::try_from(natural_size.0).unwrap_or(0)
         * usize::try_from(natural_size.1).unwrap_or(0)
         * core::mem::size_of::<u32>();
     let frame_is_reduced = reduction_denominator != 1;
-    let keeps_encoded_data = frame_count == 1
-        && (frame.is_none() || frame_is_reduced || natural_size_in_bytes >= MINIMUM_DISCARDABLE_FRAME_SIZE);
-    // SAFETY: Guaranteed by the caller.
-    let still_image = keeps_encoded_data.then(|| unsafe {
-        EncodedImageHandle::new(
-            natural_size,
-            can_decode_at_reduced_sizes,
-            encoded_data,
-            encoded_data_size,
-        )
-    });
+    let keeps_encoded_data =
+        frame.is_none() || frame_is_reduced || natural_size_in_bytes >= MINIMUM_DISCARDABLE_FRAME_SIZE;
+    let still_image =
+        keeps_encoded_data.then(|| EncodedImageHandle::new(natural_size, can_decode_at_reduced_sizes, encoded_data));
 
     let image = Rc::new_cyclic(|this| BitmapImage {
         clients,

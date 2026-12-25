@@ -11,7 +11,7 @@
 //! The entries of an entry list hold Files, which the Rust bindings own along with FormData, so an entry list here is
 //! an [`EntryList`] that they implement, see Bindings/Rust/src/html/form_submission.rs, and create through the
 //! operations that they register. The values that C++ keeps for input and textarea elements and for
-//! form-associated custom elements are read through hooks, as are the target navigable and the navigation itself.
+//! form-associated custom elements are read through hooks, as is the navigation itself.
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -60,7 +60,9 @@ use crate::html::form_controls::is_disabled_form_control;
 use crate::html::form_controls::is_submit_button;
 use crate::html::form_owner::form_owner;
 use crate::html::form_owner::is_form_associated_custom_element;
-use crate::html::navigable::{LocalNavigableRef, NavigableRef, UserNavigationInvolvement};
+use crate::html::hyperlink::{get_an_elements_noopener, get_an_elements_target, link_types_include};
+use crate::html::navigable::{ActivateTab, LocalNavigableRef, NavigableRef, UserNavigationInvolvement};
+use crate::html::navigable_container::node_navigable;
 use crate::html::option;
 use crate::html::option::first_ancestor_of_class;
 use crate::html::presentational_hints::attribute;
@@ -452,24 +454,6 @@ pub(crate) fn pick_an_encoding(main_thread: &mut MainThread<'_>, form: NodeRef) 
     get_an_encoding(&encoding, true).unwrap_or_else(utf_8)
 }
 
-/// Whether the link types of `form` include `link_type`.
-/// https://html.spec.whatwg.org/multipage/links.html#linkTypes
-fn link_types_include(main_thread: &MainThread<'_>, form: NodeRef, link_type: &str) -> bool {
-    let Some(rel) = attribute(as_element(main_thread, form), ak::fly_string_raw!("rel")) else {
-        return false;
-    };
-    rel.to_utf16_string()
-        .to_utf16()
-        .split(|&unit| is_ascii_whitespace(unit))
-        .any(|token| {
-            token.len() == link_type.len()
-                && token
-                    .iter()
-                    .zip(link_type.bytes())
-                    .all(|(&unit, byte)| u8::try_from(unit).is_ok_and(|unit| unit.eq_ignore_ascii_case(&byte)))
-        })
-}
-
 /// The steps of the form submission algorithm that follow working out the action, and the behaviors that they jump to.
 struct Submission<'a> {
     form: NodeRef,
@@ -522,13 +506,17 @@ pub(crate) fn submit_entry_list(
         .flatten();
 
     // 20. Let target be the result of getting an element's target given submitter's form owner and formTarget.
+    let target = get_an_elements_target(main_thread, form, form_target);
+
     // 21. Let noopener be the result of getting an element's noopener with form, parsed action, and target.
+    let noopener = get_an_elements_noopener(main_thread, form, &parsed_action, &target);
+
     // 22. Let targetNavigable be the first return value of applying the rules for choosing a navigable given target,
     //     form's node navigable, and noopener.
     // 23. If targetNavigable is null, then return.
-    // NB: C++ takes steps 20 to 22.
-    let Some(target_navigable) =
-        hooks::choose_a_navigable_for_form(main_thread, form, form_document, form_target.as_ref(), &parsed_action)
+    let Some(target_navigable) = node_navigable(form_document)
+        .expect("a form that can navigate has a node navigable")
+        .choose_a_navigable(main_thread, &target, noopener, ActivateTab::Yes)
     else {
         return;
     };

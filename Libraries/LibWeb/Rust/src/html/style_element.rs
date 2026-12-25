@@ -11,6 +11,8 @@
 //! instances, see svg/use_element.rs.
 
 use crate::dom::entry_node::EntryNode;
+use crate::dom::hooks;
+use crate::dom::hooks::InlineType;
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -47,6 +49,7 @@ use crate::editing::document_editing::WeakNode;
 use crate::html::event_loop::task::TaskSource;
 use crate::html::event_loop::task::queue_an_element_task;
 use crate::html::link::HeldSheet;
+use crate::html::link::is_potentially_render_blocking;
 use crate::html::presentational_hints::attribute;
 use crate::html::script;
 use crate::stage::MainThread;
@@ -54,10 +57,6 @@ use crate::svg::use_element::ensure_svg_style_state;
 use crate::svg::use_element::svg_style_state;
 
 unsafe extern "C" {
-    /// Whether the Should element's inline behavior be blocked by Content Security Policy? algorithm returns "Blocked"
-    /// for `element`, "style" and `source_text`.
-    fn web_html_style_element_inline_behavior_is_blocked_by_csp(element: NonNull<NodeCell>, source_text: usize)
-    -> bool;
     /// The NativeStyleSheet of a new CSS style sheet parsed from `text` in the node document of `element`, whose
     /// reference to the state of the sheet passes to the caller.
     fn web_html_style_element_parse_a_style_sheet(element: NonNull<NodeCell>, text: usize) -> NonNull<c_void>;
@@ -191,12 +190,12 @@ impl StyleCore {
     }
 }
 
-pub(super) fn is_render_blocking(element: NodeRef) -> bool {
+pub(crate) fn is_render_blocking(element: NodeRef) -> bool {
     // SAFETY: The element is live.
     unsafe { script::web_dom_element_is_render_blocking(element.cell().into()) }
 }
 
-pub(super) fn unblock_rendering(element: NodeRef) {
+pub(crate) fn unblock_rendering(element: NodeRef) {
     // SAFETY: The element is live.
     unsafe { script::web_dom_element_unblock_rendering(element.cell().into()) };
 }
@@ -313,11 +312,9 @@ fn create_the_associated_css_style_sheet(
     //          one updates, as they do not in other browsers: such script has its own policy. Once script of the main
     //          world changes the element, the block is checked again.
     let child_text = child_text_content(main_thread, element);
-    // SAFETY: The element is live, and the string lives for the calls.
+    // SAFETY: The call has no preconditions.
     if !unsafe { script::web_html_script_element_running_script_is_of_other_world() }
-        && unsafe {
-            web_html_style_element_inline_behavior_is_blocked_by_csp(element.cell().into(), child_text.raw_identity())
-        }
+        && hooks::inline_behavior_is_blocked(main_thread, element, InlineType::Style, child_text.raw_identity())
     {
         record_deferred_detachment();
         return false;
@@ -388,11 +385,8 @@ fn create_the_associated_css_style_sheet(
     // 8. If element's media attribute's value matches the environment and element is potentially render-blocking, then
     //    block rendering on element.
     let mut keep_render_blocking = false;
-    // SAFETY: The element is live.
-    if core.has(STYLE_SHEET_MEDIA_MATCHES_ENVIRONMENT)
-        && unsafe { script::web_dom_element_is_potentially_render_blocking(element.cell().into()) }
-    {
-        // SAFETY: As above.
+    if core.has(STYLE_SHEET_MEDIA_MATCHES_ENVIRONMENT) && is_potentially_render_blocking(main_thread, element) {
+        // SAFETY: The element is live.
         unsafe { script::web_dom_element_block_rendering(element.cell().into()) };
         keep_render_blocking = true;
     }
@@ -607,6 +601,7 @@ pub(crate) fn children_changed_steps(
     element: NodeRef,
     _kind: ChildrenChangeKind,
     _removed_child: Option<NodeRef>,
+    _: Option<NodeRef>,
 ) {
     update_a_style_block_for_dynamic_change(main_thread, element);
 }
@@ -675,12 +670,9 @@ pub extern "C" fn rust_html_style_element_finished_loading_critical_subresources
     finished_loading_critical_subresources(&mut main_thread, element, core, any_failed);
 }
 
-/// Whether `element`, an HTML style element, is implicitly potentially render-blocking.
 /// https://html.spec.whatwg.org/multipage/semantics.html#the-style-element
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_style_is_implicitly_potentially_render_blocking(element: EntryNode<'_>) -> bool {
-    let (mut main_thread, element) = element.enter();
+pub(super) fn is_implicitly_potentially_render_blocking(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
     // A style element is implicitly potentially render-blocking if the element was created by its node document's
     // parser.
-    style_core(&mut main_thread, element).parser_document() == Some(element.document())
+    style_core(main_thread, element).parser_document() == Some(element.document())
 }
