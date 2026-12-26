@@ -85,21 +85,6 @@ TEST_CASE(dtd_defaulted_namespace_prefix_must_be_an_ncname)
     EXPECT(parses("<!DOCTYPE svg [<!ATTLIST svg xmlns:a CDATA \"urn:a\">]><svg a:b=\"\"/>"sv));
 }
 
-TEST_CASE(dtd_defaulted_name_errors_reach_the_listener_before_the_element)
-{
-    struct Listener final : XML::Listener {
-        size_t elements_started { 0 };
-        size_t errors { 0 };
-        virtual void element_start(Utf16FlyString const&, Vector<XML::ListenerAttribute> const&) override { elements_started++; }
-        virtual void error(XML::ParseError const&) override { errors++; }
-    } listener;
-
-    XML::Parser parser("<!DOCTYPE svg [<!ATTLIST svg a::b CDATA \"\">]><svg xmlns:a=\"urn:a\"><g/></svg>"sv);
-    EXPECT(parser.parse_with_listener(listener).is_error());
-    EXPECT_EQ(listener.errors, 1u);
-    EXPECT_EQ(listener.elements_started, 0u);
-}
-
 TEST_CASE(dtd_defaulted_namespace_declaration_must_respect_reserved_bindings)
 {
     // The XML namespace name belongs to the xml prefix alone.
@@ -119,4 +104,11 @@ TEST_CASE(dtd_defaulted_namespace_declaration_must_respect_reserved_bindings)
     EXPECT(parses("<!DOCTYPE svg [<!ATTLIST svg xmlns CDATA \"urn:x\">]><svg/>"sv));
     // Declaring the xml prefix with its own namespace name is allowed.
     EXPECT(parses("<svg xmlns:xml=\"http://www.w3.org/XML/1998/namespace\" xml:lang=\"e\"/>"sv));
+}
+
+TEST_CASE(default_namespace_is_no_binding_of_the_xmlns_prefix)
+{
+    EXPECT(!parses("<xmlns:a xmlns=\"urn:x\"/>"sv));
+    EXPECT(!parses("<b xmlns=\"urn:x\"><xmlns:a/></b>"sv));
+    EXPECT_EQ(first_error("<xmlns:a xmlns=\"urn:x\"/>"sv), "Namespace prefix xmlns on a is not defined"sv);
 }

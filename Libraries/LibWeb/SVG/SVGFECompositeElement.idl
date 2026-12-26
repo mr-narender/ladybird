@@ -12,7 +12,7 @@ interface SVGFECompositeElement : SVGElement {
 
     readonly attribute SVGAnimatedString in1;
     readonly attribute SVGAnimatedString in2;
-    [ImplementedAs=operator_for_bindings] readonly attribute SVGAnimatedEnumeration operator;
+    readonly attribute SVGAnimatedEnumeration operator;
     readonly attribute SVGAnimatedNumber k2;
     readonly attribute SVGAnimatedNumber k3;
     readonly attribute SVGAnimatedNumber k1;

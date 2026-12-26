@@ -8,7 +8,7 @@ interface SVGFEMorphologyElement : SVGElement {
     const unsigned short SVG_MORPHOLOGY_OPERATOR_DILATE = 2;
 
     readonly attribute SVGAnimatedString in1;
-    [ImplementedAs=operator_for_bindings] readonly attribute SVGAnimatedEnumeration operator;
+    readonly attribute SVGAnimatedEnumeration operator;
     readonly attribute SVGAnimatedNumber radiusX;
     readonly attribute SVGAnimatedNumber radiusY;
 };

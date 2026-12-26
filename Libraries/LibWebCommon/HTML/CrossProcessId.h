@@ -9,8 +9,10 @@
 #include <AK/Assertions.h>
 #include <AK/Format.h>
 #include <AK/HashFunctions.h>
+#include <AK/NumericLimits.h>
 #include <AK/Traits.h>
 #include <AK/Types.h>
+#include <LibGC/HoldsNoCellEdges.h>
 #include <LibIPC/Forward.h>
 #include <LibWebCommon/Export.h>
 
@@ -18,6 +20,13 @@ namespace Web::HTML {
 
 class CrossProcessId {
 public:
+    // The Hub allocates the IDs of the objects it creates from its own namespace, and gives each renderer process a
+    // namespace of its own, from the first renderer namespace on.
+    static constexpr u64 hub_namespace_id = 1;
+    static constexpr u64 first_renderer_namespace_id = 2;
+    // A page that never talks to the Hub allocates IDs from this namespace.
+    static constexpr u64 in_process_namespace_id = NumericLimits<u64>::max();
+
     u64 namespace_id { 0 };
     u64 local_id { 0 };
 
@@ -71,3 +80,5 @@ struct AK::Formatter<Web::HTML::CrossProcessId> : Formatter<FormatString> {
         return Formatter<FormatString>::format(builder, "{}:{}"sv, id.namespace_id, id.local_id);
     }
 };
+
+GC_UNTRACED_CAPTURE(Web::HTML::CrossProcessId);

@@ -11,12 +11,7 @@
 
 namespace Web::Painting {
 
-class DocumentPaintState;
-class HitTestDisplayList;
-enum class CaretLineDirection : u8;
-enum class CaretLineEdge : u8;
-enum class CaretPositionMode : u8;
-struct CaretPosition;
-struct HitTestResult;
+enum class HitTestItemsAdoption : u8;
+struct DisplayListRecording;
 
 }

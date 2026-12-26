@@ -1,6 +1,5 @@
 // https://html.spec.whatwg.org/multipage/webappapis.html#timerhandler
-// FIXME: The TimerHandler union is missing TrustedScript;
-typedef (DOMString or Function) TimerHandler;
+typedef (DOMString or Function or TrustedScript) TimerHandler;
 
 // FIXME: Support VoidFunction in the IDL parser
 callback VoidFunction = undefined ();
@@ -27,8 +26,8 @@ interface mixin WindowOrWorkerGlobalScope {
     undefined queueMicrotask(VoidFunction callback);
 
     // ImageBitmap
-    [CreatesPromise] Promise<ImageBitmap> createImageBitmap(ImageBitmapSource image, optional ImageBitmapOptions options = {});
-    [CreatesPromise] Promise<ImageBitmap> createImageBitmap(ImageBitmapSource image, long sx, long sy, long sw, long sh, optional ImageBitmapOptions options = {});
+    [CreatesPromise, ImplementedAs=create_image_bitmap] Promise<ImageBitmap> createImageBitmap(ImageBitmapSource image, optional ImageBitmapOptions options = {});
+    [CreatesPromise, ImplementedAs=create_image_bitmap_with_source_rectangle] Promise<ImageBitmap> createImageBitmap(ImageBitmapSource image, long sx, long sy, long sw, long sh, optional ImageBitmapOptions options = {});
 
     // structured cloning
     any structuredClone(any value, optional StructuredSerializeOptions options = {});

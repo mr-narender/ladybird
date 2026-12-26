@@ -7,1288 +7,311 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Base64.h>
-#include <AK/Debug.h>
 #include <AK/Math.h>
-#include <LibCompositing/DisplayList/DisplayListResourceStorage.h>
 #include <LibGC/Heap.h>
-#include <LibGC/RootHashTable.h>
-#include <LibGfx/Bitmap.h>
-#include <LibUnicode/CharacterTypes.h>
-#include <LibUnicode/Segmenter.h>
+#include <LibURL/Parser.h>
 #include <LibWeb/CSS/ComputedValues.h>
-#include <LibWeb/CSS/VisualViewport.h>
-#include <LibWeb/Clipboard/ClipboardEvent.h>
+#include <LibWeb/CSS/StyleComputer.h>
+#include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Range.h>
-#include <LibWeb/DOM/Text.h>
-#include <LibWeb/Editing/EditingHistory.h>
-#include <LibWeb/Editing/Internal/Algorithms.h>
-#include <LibWeb/GraphemeEdgeTracker.h>
-#include <LibWeb/HTML/CloseWatcherManager.h>
-#include <LibWeb/HTML/DataTransfer.h>
-#include <LibWeb/HTML/DragDataStore.h>
+#include <LibWeb/FileAPI/BlobURLStore.h>
+#include <LibWeb/Gamepad/NavigatorGamepad.h>
+#include <LibWeb/HTML/DecodedImageData.h>
+#include <LibWeb/HTML/EventLoop/ClockPlan.h>
+#include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
-#include <LibWeb/HTML/Focus.h>
-#include <LibWeb/HTML/FormAssociatedElement.h>
-#include <LibWeb/HTML/HTMLAnchorElement.h>
-#include <LibWeb/HTML/HTMLAreaElement.h>
 #include <LibWeb/HTML/HTMLButtonElement.h>
-#include <LibWeb/HTML/HTMLDialogElement.h>
-#include <LibWeb/HTML/HTMLHtmlElement.h>
-#include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/HTMLSelectElement.h>
 #include <LibWeb/HTML/HTMLSummaryElement.h>
-#include <LibWeb/HTML/HTMLTextAreaElement.h>
 #include <LibWeb/HTML/HTMLVideoElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
-#include <LibWeb/HTML/LocalTraversableNavigable.h>
-#include <LibWeb/HTML/Navigator.h>
-#include <LibWeb/HTML/PaintConfig.h>
+#include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
-#include <LibWeb/Layout/TextNode.h>
-#include <LibWeb/Layout/Viewport.h>
-#include <LibWeb/Page/AutoScrollHandler.h>
-#include <LibWeb/Page/DragAndDropEventHandler.h>
+#include <LibWeb/Layout/LayoutRustFFI.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Page/EventHandler.h>
-#include <LibWeb/Page/MiddleButtonScrollHandler.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWeb/Page/PageState.h>
 #include <LibWeb/Painting/BoxViews.h>
-#include <LibWeb/Painting/ChromeWidget.h>
-#include <LibWeb/Painting/HitTestDisplayList.h>
 #include <LibWeb/Painting/ScrollSnap.h>
-#include <LibWeb/Painting/Scrollbar.h>
+#include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/Selection/Selection.h>
 #include <LibWeb/UIEvents/EventNames.h>
 #include <LibWeb/UIEvents/InputEvent.h>
-#include <LibWeb/UIEvents/InputTypes.h>
 #include <LibWeb/UIEvents/KeyboardEvent.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
-#include <LibWeb/UIEvents/PointerEvent.h>
-#include <LibWeb/UIEvents/TextEvent.h>
-#include <LibWeb/UIEvents/WheelEvent.h>
 #include <LibWebCommon/Clipboard/SystemClipboard.h>
-#include <LibWebCommon/Infra/Strings.h>
 #include <LibWebCommon/UIEvents/MouseButton.h>
-
-#include <SDL3/SDL_events.h>
-#include <SDL3/SDL_joystick.h>
 
 namespace Web {
 
-#define FIRE(expression)                                                          \
-    if (auto event_result = (expression); event_result == EventResult::Cancelled) \
-        return event_result;
-
-static GC::Ptr<DOM::Node> associated_descendant_editing_host(DOM::Node& node)
+static EventResult from_rust(DOM::RustFFI::EventResult result)
 {
-    if (node.is_editing_host())
-        return node;
-    if (node.is_editable()) {
-        auto editing_host = node.editing_host();
-        return editing_host && editing_host->is_editing_host() ? editing_host : nullptr;
-    }
-
-    Optional<CSSPixelRect> hit_node_rect;
-    if (auto const* layout_node = node.layout_node(); layout_node && Painting::has_committed_box(*layout_node))
-        hit_node_rect = Painting::absolute_rect(*layout_node);
-
-    for (auto* ancestor = &node; ancestor; ancestor = ancestor->parent_or_shadow_host()) {
-        GC::Ptr<DOM::Node> editing_host;
-        bool has_multiple_editing_hosts = false;
-        ancestor->for_each_in_subtree([&](GC::Ref<DOM::Node> descendant) {
-            if (!descendant->is_editing_host())
-                return TraversalDecision::Continue;
-            if (editing_host) {
-                has_multiple_editing_hosts = true;
-                return TraversalDecision::Break;
-            }
-            editing_host = descendant;
-            return TraversalDecision::Continue;
-        });
-
-        if (editing_host && !has_multiple_editing_hosts) {
-            if (ancestor == &node)
-                return editing_host;
-            auto const* editing_host_layout_node = editing_host->layout_node();
-            if (hit_node_rect.has_value() && editing_host_layout_node && Painting::has_committed_box(*editing_host_layout_node)
-                && hit_node_rect->intersects(Painting::absolute_rect(*editing_host_layout_node)))
-                return editing_host;
-        }
-
-        if (ancestor != &node && ancestor->is_focusable())
-            break;
-    }
-
-    return nullptr;
-}
-
-static GC::Ptr<DOM::Node> first_editable_leaf_descendant(DOM::Node& root)
-{
-    GC::Ptr<DOM::Node> result;
-    root.for_each_in_subtree([&](GC::Ref<DOM::Node> descendant) {
-        if (descendant->is_uninteresting_whitespace_node())
-            return TraversalDecision::Continue;
-        if (!descendant->is_editable())
-            return TraversalDecision::Continue;
-
-        bool has_editable_descendant = false;
-        descendant->for_each_in_subtree([&](GC::Ref<DOM::Node> child) {
-            if (child.ptr() == descendant.ptr())
-                return TraversalDecision::Continue;
-            if (child->is_uninteresting_whitespace_node())
-                return TraversalDecision::Continue;
-            if (!child->is_editable())
-                return TraversalDecision::Continue;
-            has_editable_descendant = true;
-            return TraversalDecision::Break;
-        });
-        if (has_editable_descendant)
-            return TraversalDecision::Continue;
-
-        result = descendant;
-        return TraversalDecision::Break;
-    });
-    return result;
-}
-
-static Optional<Painting::CaretPosition> caret_position_from_editable_hit_node(DOM::Node& hit_node)
-{
-    GC::Ptr<DOM::Node> boundary_node;
-    if (hit_node.is_editable_or_editing_host())
-        boundary_node = hit_node;
-    else if (auto editing_host = associated_descendant_editing_host(hit_node)) {
-        boundary_node = first_editable_leaf_descendant(*editing_host);
-        if (!boundary_node)
-            boundary_node = editing_host;
-    } else {
-        return {};
-    }
-
-    auto* layout_node = boundary_node->unsafe_layout_node();
-    if (!layout_node || !Painting::has_committed_box(*layout_node))
-        layout_node = hit_node.unsafe_layout_node();
-    if (!layout_node || !Painting::has_committed_box(*layout_node))
-        return {};
-
-    return Painting::CaretPosition {
-        .paintable = Painting::committed_row_slot(*layout_node),
-        .arena = layout_node->node_arena(),
-        .boundary = { *boundary_node, 0 },
-    };
-}
-
-static bool should_use_caret_position_from_editable_hit_node(Optional<Painting::CaretPosition> const& caret_position, DOM::Node& hit_node, DOM::Node& editing_host)
-{
-    if (!hit_node.is_inclusive_descendant_of(editing_host))
-        return true;
-    if (!caret_position.has_value())
-        return true;
-    if (!caret_position->boundary.node->is_inclusive_descendant_of(editing_host))
-        return true;
-    if (caret_position->boundary.node.ptr() == &editing_host && first_editable_leaf_descendant(editing_host))
-        return true;
-    return false;
+    return static_cast<EventResult>(to_underlying(result));
 }
 
 EventHandler::EventHandler(Badge<HTML::LocalNavigable>, HTML::LocalNavigable& navigable)
     : m_navigable(navigable)
-    , m_drag_and_drop_event_handler(make<DragAndDropEventHandler>())
 {
 }
 
 EventHandler::~EventHandler() = default;
 
-Layout::Node* EventHandler::Target::layout_node() const
+void EventHandler::visit_edges(GC::Cell::Visitor& visitor) const
 {
-    return Painting::layout_node_for_committed_slot(*arena, hit_node);
-}
-
-void EventHandler::visit_edges(JS::Cell::Visitor& visitor) const
-{
-    if (m_mouse_selection_target)
-        visitor.visit(m_mouse_selection_target->as_cell());
-    visitor.visit(m_selection_origin);
     visitor.visit(m_navigable);
-    m_drag_and_drop_event_handler->visit_edges(visitor);
-    if (m_auto_scroll_handler)
-        m_auto_scroll_handler->visit_edges(visitor);
-    if (m_middle_button_scroll_handler)
-        m_middle_button_scroll_handler->visit_edges(visitor);
+    visitor.visit(m_pointers);
 }
 
-static CSS::UserSelect user_select_used_value_for_caret_position(Painting::CaretPosition const& caret_position)
+GC::ForeignCell& EventHandler::pointers()
 {
-    if (auto* layout_node = caret_position.boundary.node->layout_node())
-        return layout_node->user_select_used_value();
-    if (auto* layout_node = caret_position.layout_node())
-        return layout_node->user_select_used_value();
-    return CSS::UserSelect::Auto;
+    if (!m_pointers)
+        m_pointers = web_page_pointers_create(m_navigable->active_document().ptr());
+    return *m_pointers;
 }
 
-// An event over content another process hosts is that process's to handle, at the position in the content's viewport.
-// It is recorded for a caller that can forward it, and dropped for one that cannot.
-static Optional<EventResult> dispatch_event_to_nested_navigable(Layout::Node const& layout_node, GC::Ptr<DOM::Node> node, CSSPixelPoint viewport_position, Optional<RemoteInputEventTarget>* remote_target, Function<EventResult(EventHandler&, CSSPixelPoint)> dispatch)
+MouseContext EventHandler::mouse_context() const
 {
-    if (!node)
-        return {};
-
-    if (Painting::is_navigable_container_viewport_paintable(layout_node)) {
-        auto position = Painting::transform_to_local_coordinates(layout_node, viewport_position) - Painting::absolute_rect(layout_node).location();
-        if (auto content_navigable = as_if<HTML::NavigableContainer>(*node)->content_navigable()) {
-            if (auto* local_navigable = as_if<HTML::LocalNavigable>(*content_navigable))
-                return dispatch(local_navigable->event_handler(), position);
-            if (!remote_target)
-                return EventResult::Dropped;
-            *remote_target = RemoteInputEventTarget { content_navigable->id(), position };
-            return EventResult::Handled;
-        }
-        return EventResult::Dropped;
-    }
-
-    return {};
-}
-
-static bool parent_element_for_event_dispatch(Layout::Node& target_layout_node, GC::Ptr<DOM::Node>& node, Layout::Node*& layout_node)
-{
-    layout_node = &target_layout_node;
-    if (target_layout_node.is_generated_for_backdrop_pseudo_element()
-        || target_layout_node.is_generated_for_after_pseudo_element()
-        || target_layout_node.is_generated_for_before_pseudo_element()) {
-        node = target_layout_node.pseudo_element_generator();
-        if (auto* generator_layout_node = node->layout_node())
-            layout_node = generator_layout_node;
-    }
-
-    auto* current_ancestor_node = node.ptr();
-    do {
-        auto const* form_associated_element = as_if<HTML::FormAssociatedElement>(current_ancestor_node);
-        if (form_associated_element && !form_associated_element->enabled()) {
-            return false;
-        }
-    } while ((current_ancestor_node = current_ancestor_node->parent()));
-
-    while (layout_node && node && !node->is_element()) {
-        auto* dom_node = layout_node->is_anonymous() ? nullptr : layout_node->dom_node();
-        if (dom_node && dom_node != node.ptr()) {
-            node = dom_node;
-            continue;
-        }
-        if (!layout_node->parent())
-            break;
-        layout_node = layout_node->parent();
-    }
-    return node && layout_node;
-}
-
-static void set_page_cursor(Page& page, Gfx::Cursor cursor)
-{
-    // FIXME: This check is only approximate. ImageCursors from the same CursorStyleValue share bitmaps, but may
-    //        repaint them. So comparing them does not tell you if they are the same image. Also, the image may
-    //        change even if the hovered node does not.
-    if (page.current_cursor() != cursor) {
-        page.client().page_did_request_cursor_change(cursor);
-        page.set_current_cursor(cursor);
-    }
-}
-
-EventResult EventHandler::handle_mousedown(CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, u32 button, u32 buttons, u32 modifiers, int click_count, Optional<Web::ScrollbarDraggedByCompositor> const& scrollbar_dragged_by_compositor, Optional<RemoteInputEventTarget>* remote_target)
-{
-    if (should_ignore_device_input_event())
-        return EventResult::Dropped;
-
-    auto document = m_navigable->active_document();
-    if (!document)
-        return EventResult::Dropped;
-    if (!document->is_fully_active())
-        return EventResult::Dropped;
-
-    auto viewport_position = document->visual_viewport()->map_to_layout_viewport(visual_viewport_position);
-
-    document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseDown);
-
-    if (!has_committed_root_box())
-        return EventResult::Dropped;
-
-    Optional<Target> target;
-    RefPtr<Painting::ChromeWidget> chrome_widget;
-    GC::Ptr<DOM::Node> node;
-    if (auto result = target_for_mouse_position(visual_viewport_position); result.has_value()) {
-        target = move(*result);
-        chrome_widget = target->chrome_widget;
-        node = target->dom_node();
-    } else {
-        return EventResult::Dropped;
-    }
-
-    auto* target_layout_node = target->layout_node();
-    if (!target_layout_node)
-        return EventResult::Dropped;
-
-    if (!node)
-        return EventResult::Dropped;
-
-    // The compositor already scrolls for this press, so its scrollbar takes it whatever is hit here by now.
-    if (scrollbar_dragged_by_compositor.has_value()) {
-        auto scrollbar = m_navigable->scrollbar_dragged_by_compositor(*scrollbar_dragged_by_compositor);
-        if (!scrollbar)
-            return EventResult::Dropped;
-        scrollbar->begin_drag_driven_by_compositor();
-        chrome_widget = scrollbar;
-    }
-
-    if (button == UIEvents::MouseButton::Primary) {
-        clear_mousedown_tracking();
-        m_navigable->page().set_mouse_event_tracking_navigable({}, *m_navigable);
-    }
-
-    m_mousedown_click_count = click_count;
-
-    if (!scrollbar_dragged_by_compositor.has_value()) {
-        auto dispath_result = dispatch_event_to_nested_navigable(*target_layout_node, node, visual_viewport_position, remote_target, [=](EventHandler& event_handler, CSSPixelPoint position) -> EventResult {
-            return event_handler.handle_mousedown(position, screen_position, button, buttons, modifiers, click_count, {}, remote_target);
-        });
-        if (dispath_result.has_value())
-            return *dispath_result;
-    }
-
-    m_navigable->page().set_focused_navigable(m_navigable);
-
-    // NB: Search for the first parent of the hit target that's an element.
-    //
-    // https://www.w3.org/TR/uievents/#event-type-click
-    // The click event type MUST be dispatched on the topmost event target indicated by the pointer.
-    //
-    // https://www.w3.org/TR/uievents/#topmost-event-target
-    // The topmost event target MUST be the element highest in the rendering order which is capable of being an
-    // event target.
-    Layout::Node* layout_node = nullptr;
-    if (!parent_element_for_event_dispatch(*target_layout_node, node, layout_node))
-        return EventResult::Dropped;
-
-    m_mousedown_target = node;
-    if (m_last_mousedown_target.ptr().ptr() != node.ptr() && !document->focused_area())
-        document->page().invalidate_compositor_keyboard_scroll_state_for_document(*document);
-    m_last_mousedown_target = node;
-    m_mousedown_visual_viewport_position = visual_viewport_position;
-
-    auto coordinates = compute_mouse_event_coordinates(visual_viewport_position, viewport_position, *layout_node);
-    auto dispatch_result = dispatch_a_pointer_event_for_a_device_that_supports_hover(PointerEventType::PointerDown, *node, chrome_widget, coordinates, screen_position, {}, button, buttons, modifiers, click_count);
-
-    bool is_context_menu_trigger = button == UIEvents::MouseButton::Secondary;
-#if defined(AK_OS_MACOS)
-    is_context_menu_trigger |= button == UIEvents::MouseButton::Primary && (modifiers & UIEvents::KeyModifier::Mod_Ctrl) != 0;
-#endif
-
-    // FIXME: The spec allows this to be fired following mousedown or mouseup. The native behavior on Windows is to
-    //        do so in mouseup, so we should make this configurable by the UI.
-    // NB: The contextmenu event is dispatched even if the page cancelled the pointerdown or mousedown event,
-    //     matching other engines. The page can still suppress the native context menu by cancelling the
-    //     contextmenu event itself.
-    if (is_context_menu_trigger && dispatch_result != PointerEventDispatchResult::SwallowedByChromeWidget)
-        maybe_show_context_menu(*node, coordinates, screen_position, viewport_position, buttons, modifiers);
-
-    if (dispatch_result != PointerEventDispatchResult::RunDefaultActions)
-        return EventResult::Cancelled;
-
-    if (!is_context_menu_trigger)
-        m_mousedown_target_is_drag_candidate = button == UIEvents::MouseButton::Primary;
-
-    // NB: Dispatching an event may have disturbed the world.
-    if (m_navigable->active_document() != document)
-        return EventResult::Accepted;
-    document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseDown);
-    if (!has_committed_root_box())
-        return EventResult::Accepted;
-
-    if (!chrome_widget)
-        run_mousedown_default_actions(*document, visual_viewport_position, button, modifiers, click_count);
-
-    return EventResult::Handled;
-}
-
-EventResult EventHandler::handle_mousemove(CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, u32 buttons, u32 modifiers, Optional<RemoteInputEventTarget>* remote_target)
-{
-    record_last_known_mouse_position(visual_viewport_position, screen_position, buttons, modifiers);
-
-    if (should_ignore_device_input_event()) {
-        if (m_mousedown_target_is_drag_candidate)
-            return handle_drag_and_drop_event(DragEvent::Type::DragMove, visual_viewport_position, screen_position, UIEvents::MouseButton::Primary, buttons, modifiers, {});
-        return EventResult::Dropped;
-    }
-
-    auto document = m_navigable->active_document();
-    if (!document)
-        return EventResult::Dropped;
-    if (!document->is_fully_active())
-        return EventResult::Dropped;
-
-    auto viewport_position = document->visual_viewport()->map_to_layout_viewport(visual_viewport_position);
-    document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseMove);
-
-    if (!has_committed_root_box())
-        return EventResult::Dropped;
-
-    ArmedScopeGuard update_caret_hit_test_debug_overlay = [&] {
-        if (!m_navigable->should_show_caret_hit_test_debug_overlay())
-            return;
-        if (m_navigable->active_document() != document)
-            return;
-        if (!document->is_fully_active())
-            return;
-
-        document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseMove);
-        if (!has_committed_root_box())
-            return;
-
-        auto caret_position = document->caret_position_from_point(visual_viewport_position);
-        if (caret_position.has_value()) {
-            document->set_caret_hit_test_debug_rect(caret_position->debug_rect);
-            auto layout_node_description = "(gone)"_string;
-            if (auto const* layout_node = caret_position->layout_node())
-                layout_node_description = layout_node->debug_description();
-            dbgln("Caret hit test: point=({}, {}) boundary=({}, {}) layout_node={} debug_rect={}",
-                visual_viewport_position.x(),
-                visual_viewport_position.y(),
-                caret_position->boundary.node->debug_description(),
-                caret_position->boundary.offset,
-                layout_node_description,
-                caret_position->debug_rect);
-        } else {
-            document->set_caret_hit_test_debug_rect({});
-            dbgln("Caret hit test: point=({}, {}) no caret position", visual_viewport_position.x(), visual_viewport_position.y());
-        }
-    };
-
-    if (m_mousedown_target_is_drag_candidate) {
-        static constexpr CSSPixels DRAG_THRESHOLD = 5;
-        auto delta = visual_viewport_position - *m_mousedown_visual_viewport_position;
-
-        if (delta.x().abs() >= DRAG_THRESHOLD || delta.y().abs() >= DRAG_THRESHOLD) {
-            auto result = handle_drag_and_drop_event(DragEvent::Type::DragStart, visual_viewport_position, screen_position, UIEvents::MouseButton::Primary, buttons, modifiers, {});
-#if defined(AK_OS_MACOS)
-            bool should_start_selection_from_preserved_mousedown = m_mousedown_preserved_selection && result != EventResult::Handled;
-#endif
-
-            if (result == EventResult::Handled) {
-                set_page_cursor(m_navigable->page(), Gfx::StandardCursor::Drag);
-                stop_updating_selection();
-
-                return EventResult::Handled;
-            }
-
-            if (result == EventResult::Cancelled)
-                m_mousedown_target_is_drag_candidate = false;
-
-            // NB: Dispatching an event may have disturbed the world.
-            if (m_navigable->active_document() != document)
-                return EventResult::Accepted;
-            document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseMove);
-            if (!has_committed_root_box())
-                return EventResult::Accepted;
-
-#if defined(AK_OS_MACOS)
-            if (should_start_selection_from_preserved_mousedown)
-                start_selection_from_preserved_mousedown(*document);
-#endif
-        }
-    }
-
-    Optional<Target> target;
-    RefPtr<Painting::ChromeWidget> chrome_widget;
-    GC::Ptr<DOM::Node> node;
-    Optional<int> start_index;
-    bool hit_text_fragment = false;
-
-    if (auto result = target_for_mouse_position(visual_viewport_position); result.has_value()) {
-        target = move(*result);
-        chrome_widget = target->chrome_widget;
-        node = target->dom_node();
-        start_index = target->index_in_node;
-        hit_text_fragment = target->is_text_fragment;
-    }
-
-    ArmedScopeGuard clear_cursor = [&] {
-        update_cursor(nullptr, nullptr, nullptr);
-    };
-
-    if (target.has_value()) {
-        if (!node)
-            return EventResult::Dropped;
-
-        auto* target_layout_node = target->layout_node();
-        if (!target_layout_node)
-            return EventResult::Dropped;
-
-        auto dispath_result = dispatch_event_to_nested_navigable(*target_layout_node, node, visual_viewport_position, remote_target, [&](EventHandler& event_handler, CSSPixelPoint position) {
-            return event_handler.handle_mousemove(position, screen_position, buttons, modifiers, remote_target);
-        });
-        if (dispath_result.has_value()) {
-            clear_cursor.disarm();
-            return *dispath_result;
-        }
-
-        // NB: Search for the first parent of the hit target that's an element.
-        //
-        // https://www.w3.org/TR/uievents/#event-type-click
-        // The click event type MUST be dispatched on the topmost event target indicated by the pointer.
-        //
-        // https://www.w3.org/TR/uievents/#topmost-event-target
-        // The topmost event target MUST be the element highest in the rendering order which is capable of being an
-        // event target.
-        Layout::Node* layout_node = nullptr;
-        bool found_parent_element = parent_element_for_event_dispatch(*target_layout_node, node, layout_node);
-
-        if (found_parent_element) {
-            update_cursor(target_layout_node, *node, chrome_widget, hit_text_fragment);
-            clear_cursor.disarm();
-
-            auto coordinates = compute_mouse_event_coordinates(visual_viewport_position, viewport_position, *layout_node);
-            auto movement = compute_mouse_event_movement(screen_position);
-            m_mousemove_previous_screen_position = screen_position;
-
-            if (dispatch_a_pointer_event_for_a_device_that_supports_hover(PointerEventType::PointerMove, *node, chrome_widget, coordinates, screen_position, movement, UIEvents::MouseButton::Primary, buttons, modifiers) != PointerEventDispatchResult::RunDefaultActions)
-                return EventResult::Cancelled;
-        }
-    } else if (m_mousedown_target) {
-        // NOTE: In some implementation environments, such as a browser, mousemove events can continue to fire if the
-        //       user began a drag operation (e.g., a mouse button is pressed) and the pointing device has left the
-        //       boundary of the user agent.
-        auto coordinates = compute_mouse_event_coordinates(visual_viewport_position, viewport_position, *document->layout_node());
-        auto movement = compute_mouse_event_movement(screen_position);
-        m_mousemove_previous_screen_position = screen_position;
-
-        if (dispatch_a_pointer_event_for_a_device_that_supports_hover(PointerEventType::PointerMove, document->html_element(), nullptr, coordinates, screen_position, movement, UIEvents::MouseButton::Primary, buttons, modifiers) != PointerEventDispatchResult::RunDefaultActions)
-            return EventResult::Cancelled;
-    }
-
-    // NB: Dispatching an event may have disturbed the world.
-    if (m_navigable->active_document() != document)
-        return EventResult::Accepted;
-
-    if (!m_middle_button_scroll_handler && !is_handling_mouse_selection())
-        return EventResult::Handled;
-
-    document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseMove);
-    if (!has_committed_root_box())
-        return EventResult::Accepted;
-
-    if (m_middle_button_scroll_handler)
-        m_middle_button_scroll_handler->update_mouse_position(visual_viewport_position);
-
-    update_mouse_selection(visual_viewport_position);
-    return EventResult::Handled;
-}
-
-static GC::Ptr<DOM::Node> target_for_click_event(DOM::Node* mouse_down_target, DOM::Node& mouse_up_target)
-{
-    if (!mouse_down_target || !mouse_down_target->is_connected() || &mouse_down_target->document() != &mouse_up_target.document())
-        return nullptr;
-
-    if (mouse_down_target == &mouse_up_target)
-        return mouse_down_target;
-
-    // https://www.w3.org/TR/pointerevents3/#event-dispatch
-    // INTEROP: Blink, WebKit, and Gecko find the nearest common inclusive ancestor in the flat tree.
-    GC::RootHashTable<DOM::Node*> ancestors;
-    for (auto* ancestor = mouse_down_target; ancestor; ancestor = ancestor->flat_tree_parent())
-        ancestors.set(ancestor);
-
-    for (auto* ancestor = &mouse_up_target; ancestor; ancestor = ancestor->flat_tree_parent()) {
-        if (ancestors.contains(ancestor))
-            return ancestor;
-    }
-
-    return nullptr;
-}
-
-EventResult EventHandler::handle_mouseup(CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, u32 button, u32 buttons, u32 modifiers, Optional<RemoteInputEventTarget>* remote_target)
-{
-    auto middle_button_autoscrolled = m_middle_button_scroll_handler && m_middle_button_scroll_handler->mouse_has_moved_beyond_dead_zone();
-
-    ScopeGuard clear_mousedown_tracking_and_stop_selection([&] {
-        clear_mousedown_tracking();
-        stop_updating_selection();
-
-        if (middle_button_autoscrolled && button == UIEvents::MouseButton::Middle)
-            m_middle_button_scroll_handler = nullptr;
-    });
-
-    if (should_ignore_device_input_event()) {
-        if (m_mousedown_target_is_drag_candidate) {
-            auto result = handle_drag_and_drop_event(DragEvent::Type::Drop, visual_viewport_position, screen_position, button, buttons, modifiers, {});
-            if (result == EventResult::Dropped && should_ignore_device_input_event())
-                return cancel_drag_and_drop_event(visual_viewport_position, screen_position, button, buttons, modifiers);
-            set_page_cursor(m_navigable->page(), Gfx::StandardCursor::Arrow);
-            return result;
-        }
-
-        return EventResult::Dropped;
-    }
-
-    auto document = m_navigable->active_document();
-    if (!document)
-        return EventResult::Dropped;
-    if (!document->is_fully_active())
-        return EventResult::Dropped;
-
-    auto viewport_position = document->visual_viewport()->map_to_layout_viewport(visual_viewport_position);
-    document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseUp);
-
-    if (!has_committed_root_box())
-        return EventResult::Dropped;
-
-    Optional<Target> target;
-    RefPtr<Painting::ChromeWidget> chrome_widget;
-    GC::Ptr<DOM::Node> node;
-    if (auto result = target_for_mouse_position(visual_viewport_position); result.has_value()) {
-        target = move(*result);
-        chrome_widget = target->chrome_widget;
-        node = target->dom_node();
-    }
-
-    auto click_count = m_mousedown_click_count;
-    if (click_count <= 0)
-        return EventResult::Dropped;
-
-    if (!target.has_value()) {
-        VERIFY(!chrome_widget);
-
-        // NB: Always fire a mouseup event if we've fired a mousedown event. Otherwise, web pages will not have a
-        //     chance to end a drag that went outside the window.
-        if (m_mousedown_target) {
-            auto coordinates = compute_mouse_event_coordinates(visual_viewport_position, viewport_position, *document->layout_node());
-            dispatch_a_pointer_event_for_a_device_that_supports_hover(PointerEventType::PointerUp, document->html_element(), nullptr, coordinates, screen_position, {}, button, buttons, modifiers, click_count);
-            return EventResult::Handled;
-        }
-
-        return EventResult::Dropped;
-    }
-
-    auto* target_layout_node = target->layout_node();
-    if (!target_layout_node)
-        return EventResult::Dropped;
-
-    if (!node)
-        return EventResult::Dropped;
-
-    auto dispath_result = dispatch_event_to_nested_navigable(*target_layout_node, node, visual_viewport_position, remote_target, [&](EventHandler& event_handler, CSSPixelPoint position) {
-        return event_handler.handle_mouseup(position, screen_position, button, buttons, modifiers, remote_target);
-    });
-    if (dispath_result.has_value())
-        return *dispath_result;
-
-    // NB: Search for the first parent of the hit target that's an element.
-    //
-    // https://www.w3.org/TR/uievents/#event-type-click
-    // The click event type MUST be dispatched on the topmost event target indicated by the pointer.
-    //
-    // https://www.w3.org/TR/uievents/#topmost-event-target
-    // The topmost event target MUST be the element highest in the rendering order which is capable of being an
-    // event target.
-    Layout::Node* layout_node = nullptr;
-    if (!parent_element_for_event_dispatch(*target_layout_node, node, layout_node))
-        return EventResult::Dropped;
-
-    auto coordinates = compute_mouse_event_coordinates(visual_viewport_position, viewport_position, *layout_node);
-    [[maybe_unused]] auto dispatch_result = dispatch_a_pointer_event_for_a_device_that_supports_hover(PointerEventType::PointerUp, *node, chrome_widget, coordinates, screen_position, {}, button, buttons, modifiers, click_count);
-
-#if defined(AK_OS_MACOS)
-    // INTEROP: Blink, WebKit, and Gecko defer changing a selection clicked for a possible drag until an uncancelled
-    //          mouseup. Blink and WebKit clear non-editable selections, while Gecko collapses them to a caret.
-    if (m_mousedown_preserved_selection && dispatch_result == PointerEventDispatchResult::RunDefaultActions)
-        finish_selection_from_preserved_mousedown(*document, visual_viewport_position);
-#endif
-
-    // NB: If the middle button was used to scroll, suppress click and activation behavior.
-    auto click_target = target_for_click_event(m_mousedown_target, *node);
-    if (click_target && !middle_button_autoscrolled) {
-        // NB: Mouseup listeners may have invalidated layout. Click offsets are relative to the click target,
-        //     which may differ from the mouseup target.
-        document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseUp);
-        if (auto* click_layout_node = click_target->layout_node())
-            coordinates = compute_mouse_event_coordinates(visual_viewport_position, viewport_position, *click_layout_node);
-
-        // https://www.w3.org/TR/pointerevents3/#event-dispatch
-        // Dispatch event to target following the [UIEVENTS] spec.
-        if (fire_click_events(*click_target, coordinates, screen_position, button, buttons, modifiers, click_count)
-            && !chrome_widget) {
-            // NB: Event dispatches above may have run JS that invalidated layout.
-            document->update_layout(DOM::UpdateLayoutReason::EventHandlerRunActivationBehavior);
-
-            if (button == UIEvents::MouseButton::Middle && maybe_request_paste_for_middle_click(*document, visual_viewport_position))
-                return EventResult::Handled;
-
-            // FIXME: Currently cannot spawn a new top-level browsing context for new tab operations, because the
-            //        new top-level browsing context would be in another process. To fix this, there needs to be
-            //        some way to be able to communicate with browsing contexts in remote WebContent processes, and
-            //        then step 8 of this algorithm needs to be implemented in LocalNavigable::choose_a_navigable:
-            //        https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
-            run_activation_behavior(*click_target, button, modifiers);
-        }
-    }
-
-    return EventResult::Handled;
-}
-
-// https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsetx
-static CSSPixelPoint compute_mouse_event_offset(CSSPixelPoint position, Layout::Node const& layout_node)
-{
-    // If the event’s dispatch flag is set,
-    // FIXME: Is this guaranteed to be dispatched?
-
-    // return the x-coordinate of the position where the event occurred,
-    // ignoring the transforms that apply to the element and its ancestors,
-    CSSPixelPoint offset_position = position;
-    offset_position = Painting::inverse_transform_point(layout_node, position);
-
-    // relative to the origin of the padding edge of the target node
-    auto const top_left_of_layout_node = Painting::box_type_agnostic_position(layout_node);
-    auto offset = offset_position - top_left_of_layout_node;
-
-    // and terminate these steps.
-    return offset;
-}
-
-struct VisualViewportPanAxes {
-    bool x { false };
-    bool y { false };
-
-    bool is_empty() const { return !x && !y; }
-};
-
-static VisualViewportPanAxes visual_viewport_pan_axes_for_scroll_step(DOM::Document& document, double delta_x, double delta_y)
-{
-    auto visual_viewport = document.visual_viewport();
-    auto maximum_offset_left = document.viewport_rect().width().to_double() - visual_viewport->width();
-    auto maximum_offset_top = document.viewport_rect().height().to_double() - visual_viewport->height();
+    auto& page = m_navigable->page();
     return {
-        .x = (delta_x < 0 && visual_viewport->offset_left() > 0) || (delta_x > 0 && visual_viewport->offset_left() < maximum_offset_left),
-        .y = (delta_y < 0 && visual_viewport->offset_top() > 0) || (delta_y > 0 && visual_viewport->offset_top() < maximum_offset_top),
+        .page_id = page.client().id().value(),
+        .page_client = &page.client(),
+        .hover_link = &page.hover_link(),
+        .page_cursor = HTML::ffi_page_cursor(page.cursor()),
+        .input_event_id = m_handling_input_event_id,
+        .locked_movement = page.locked_pointer_movement(),
+        .handles_outdated_input = m_handling_outdated_input,
+        .is_local_root = m_navigable->is_local_root(),
+        .has_user_scroll_in_flight = m_navigable->has_scrolling_work(HTML::ScrollingWork::HasUserScrollInFlight),
     };
 }
 
-static Layout::Node* scrolling_box_for_scroll_step(Layout::Node& target, CSSPixelPoint delta)
+MouseState EventHandler::mouse_state() const
 {
-    auto* scrolling_box = Painting::scrolling_box_for_scroll_step_in_containing_block_chain(target, delta);
-    if (!scrolling_box)
-        return nullptr;
-
-    // The viewport is scrolled by the default action itself rather than by the chain above, so it comes last.
-    if (scrolling_box->is_viewport() && !visual_viewport_pan_axes_for_scroll_step(target.document(), delta.x().to_double(), delta.y().to_double()).is_empty())
-        return nullptr;
-    return scrolling_box;
+    MouseState state;
+    if (m_pointers)
+        web_page_pointers_mouse_state(*m_pointers, state);
+    return state;
 }
 
-EventResult EventHandler::handle_mousewheel(CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, u32 button, u32 buttons, u32 modifiers, double wheel_delta_x, double wheel_delta_y, Web::WheelDeltaPrecision wheel_delta_precision, Web::ScrollGesturePhase scroll_gesture_phase, bool async_scroll_performed_default_action, Optional<AsyncScrollOperation>* async_scroll_operation, Optional<RemoteInputEventTarget>* remote_target)
+GC::Ptr<HTML::LocalNavigable> EventHandler::local_navigable_with_compositor_context(Page& page, Web::CompositorContextId context_id)
 {
-    record_last_known_mouse_position(visual_viewport_position, screen_position, buttons, modifiers);
-
-    if (should_ignore_device_input_event())
-        return EventResult::Dropped;
-
-    auto document = m_navigable->active_document();
-    if (!document)
-        return EventResult::Dropped;
-    if (!document->is_fully_active())
-        return EventResult::Dropped;
-
-    auto now = MonotonicTime::now();
-    auto gesture_position = visual_viewport_position.to_type<float>();
-    bool wheel_event_has_delta = wheel_delta_x != 0 || wheel_delta_y != 0;
-    bool continues_latched_gesture = m_wheel_scroll_latch.has_value()
-        && m_wheel_scroll_latch->gesture.is_continued_by(gesture_position, scroll_gesture_phase, modifiers, now, Compositing::wheel_gesture_position_slop_in_css_pixels);
-    if (continues_latched_gesture)
-        m_wheel_scroll_latch->gesture.advance_to(scroll_gesture_phase, now);
-    else
-        m_wheel_scroll_latch.clear();
-
-    // A wheel step is routed against the offsets the compositor holds now, which a step it just took may
-    // have moved ahead of any rendering update.
-    m_navigable->adopt_pending_async_scroll_offsets(Compositing::AsyncScrollUpdateFreshness::FromCompositor);
-
-    auto visual_viewport = document->visual_viewport();
-    auto can_attempt_async_scroll = m_navigable->has_compositor_context();
-
-    // Hands the wheel input to the compositor, which scrolls from the offsets it holds now; the operation it starts
-    // for the input is the one a caller follows.
-    auto enqueue_async_scroll = [&](Gfx::FloatPoint delta_in_device_pixels) {
-        auto viewport_rect = m_navigable->page().css_to_device_rect(m_navigable->viewport_rect()).to_type<int>();
-        auto device_position = m_navigable->page().css_to_device_point(visual_viewport_position);
-        auto async_scroll_position = Gfx::FloatPoint { static_cast<float>(device_position.x().value()), static_cast<float>(device_position.y().value()) };
-        auto operation_tracking = async_scroll_operation
-            ? Compositing::AsyncScrollOperationTracking::Yes
-            : Compositing::AsyncScrollOperationTracking::No;
-        auto enqueue_result = m_navigable->compositor_context().async_scroll_by(
-            document->unique_id(), async_scroll_position, delta_in_device_pixels, viewport_rect, wheel_delta_precision, scroll_gesture_phase, modifiers, operation_tracking);
-        if (enqueue_result.operation_id.has_value() && async_scroll_operation)
-            *async_scroll_operation = AsyncScrollOperation { m_navigable, *enqueue_result.operation_id };
-        dbgln_if(COMPOSITOR_DEBUG, "[Compositor] {} wheel async scroll at {},{} with device delta {},{}",
-            enqueue_result.accepted ? "Enqueued"sv : "Could not enqueue"sv,
-            async_scroll_position.x(), async_scroll_position.y(),
-            delta_in_device_pixels.x(), delta_in_device_pixels.y());
-        return enqueue_result.accepted;
-    };
-
-    // The end of a gesture is reported to the compositor before the gesture settles here, so that a snap scroll
-    // the compositor starts for it is the scroll the settlement finds in flight rather than one of its own.
-    if (scroll_gesture_phase == Web::ScrollGesturePhase::Ended && !async_scroll_performed_default_action && can_attempt_async_scroll
-        && visual_viewport->scale() == 1.0 && enqueue_async_scroll({})) {
-        async_scroll_performed_default_action = true;
-        m_navigable->adopt_pending_async_scroll_offsets(Compositing::AsyncScrollUpdateFreshness::FromCompositor);
+    for (auto& navigable : HTML::all_local_navigables()) {
+        if (&navigable.page() == &page && navigable.has_compositor_context() && navigable.compositor_context().id() == context_id)
+            return navigable;
     }
-
-    m_navigable->note_user_scroll_gesture_phase(scroll_gesture_phase);
-
-    // Wheel activity marks the scroll gesture as still in progress even when it no longer moves any scrolling box.
-    m_navigable->defer_user_scroll_settlement();
-    m_navigable->note_user_scroll_input_intent(wheel_delta_precision == Web::WheelDeltaPrecision::Discrete
-            ? Compositing::SnapSelectionStrategy::Type::Direction
-            : Compositing::SnapSelectionStrategy::Type::EndPosition);
-
-    document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseWheel);
-
-    if (!has_committed_root_box())
-        return EventResult::Dropped;
-
-    if (modifiers & UIEvents::KeyModifier::Mod_Shift)
-        swap(wheel_delta_x, wheel_delta_y);
-
-    Optional<Target> hit_test_target;
-    GC::Ptr<DOM::Node> wheel_event_target_node;
-    Layout::Node* wheel_event_target_layout_node = nullptr;
-    auto latch_gesture_to_wheel_event_target = [&](Target const& target, Layout::Node* target_layout_node) {
-        if (!wheel_event_has_delta || !target.dom_node())
-            return;
-        m_wheel_scroll_latch = WheelScrollLatch {
-            .gesture = Compositing::WheelGestureIdentity::started_by(gesture_position, scroll_gesture_phase, modifiers, now),
-            .wheel_event_target = target.dom_node(),
-            .wheel_event_target_pseudo_element = target_layout_node ? target_layout_node->generated_for_pseudo_element() : Optional<CSS::PseudoElement> {},
-        };
-    };
-    if (continues_latched_gesture) {
-        wheel_event_target_layout_node = validated_wheel_scroll_latch_target_layout_node(*document);
-        if (wheel_event_target_layout_node)
-            wheel_event_target_node = m_wheel_scroll_latch->wheel_event_target.ptr();
-        else
-            continues_latched_gesture = false;
-    }
-    if (!wheel_event_target_layout_node) {
-        hit_test_target = target_for_mouse_position(visual_viewport_position);
-        if (hit_test_target.has_value()) {
-            wheel_event_target_layout_node = hit_test_target->layout_node();
-            wheel_event_target_node = hit_test_target->dom_node();
-            latch_gesture_to_wheel_event_target(*hit_test_target, wheel_event_target_layout_node);
-        }
-    }
-
-    CSSPixelPoint wheel_step_delta { CSSPixels::nearest_value_for(wheel_delta_x), CSSPixels::nearest_value_for(wheel_delta_y) };
-    bool is_discrete_step = wheel_delta_precision == Web::WheelDeltaPrecision::Discrete;
-    bool wheel_step_may_snap = is_discrete_step || scroll_gesture_phase == Web::ScrollGesturePhase::Momentum;
-
-    auto snap_wheel_step_in = [&](Layout::Node& scrolling_box) -> bool {
-        if (!wheel_step_may_snap)
-            return false;
-        if (is_discrete_step)
-            return m_navigable->perform_a_snapped_relative_user_scroll(scrolling_box, wheel_step_delta, Compositing::SnapSelectionStrategy::Type::Direction, HTML::LocalNavigable::SnapStepAccumulation::UntilGestureSettles);
-        return m_navigable->perform_a_snapped_momentum_scroll(scrolling_box, wheel_step_delta);
-    };
-
-    if (can_attempt_async_scroll && async_scroll_performed_default_action) {
-        dbgln_if(COMPOSITOR_DEBUG, "[Compositor] Not attempting wheel async scroll: default action already performed");
-    } else if (can_attempt_async_scroll && visual_viewport->scale() != 1.0) {
-        dbgln_if(COMPOSITOR_DEBUG, "[Compositor] Not attempting wheel async scroll: visual viewport is scaled");
-    } else if (can_attempt_async_scroll) {
-        if (wheel_event_target_layout_node) {
-            auto device_pixels_per_css_pixel = static_cast<float>(m_navigable->page().client().device_pixels_per_css_pixel());
-            auto async_scroll_delta_in_device_pixels = Gfx::FloatPoint { static_cast<float>(wheel_delta_x), static_cast<float>(wheel_delta_y) }.scaled(device_pixels_per_css_pixel);
-            async_scroll_performed_default_action = enqueue_async_scroll(async_scroll_delta_in_device_pixels);
-        } else {
-            dbgln_if(COMPOSITOR_DEBUG, "[Compositor] Not attempting wheel async scroll: no paintable target");
-        }
-    }
-
-    if (!wheel_event_target_layout_node)
-        return EventResult::Dropped;
-
-    auto scroll_viewport_by_wheel_delta = [&](DOM::Document& document, Painting::WheelScrollableAxes viewport_scrollable_axes) -> EventResult {
-        auto visual_viewport_pan_axes = visual_viewport_pan_axes_for_scroll_step(document, wheel_delta_x, wheel_delta_y);
-        auto viewport_wheel_delta_x = viewport_scrollable_axes.horizontal || visual_viewport_pan_axes.x ? wheel_delta_x : 0;
-        auto viewport_wheel_delta_y = viewport_scrollable_axes.vertical || visual_viewport_pan_axes.y ? wheel_delta_y : 0;
-        if (viewport_wheel_delta_x == 0 && viewport_wheel_delta_y == 0)
-            return EventResult::Accepted;
-
-        auto viewport_scroll_position_before = CSSPixelPoint { CSSPixels(document.visual_viewport()->page_left()), CSSPixels(document.visual_viewport()->page_top()) };
-        m_navigable->scroll_viewport_by_delta({ CSSPixels::nearest_value_for(viewport_wheel_delta_x), CSSPixels::nearest_value_for(viewport_wheel_delta_y) }, Bindings::ScrollBehavior::Instant, Painting::ScrollKind::Relative);
-        auto viewport_scroll_position_after = CSSPixelPoint { CSSPixels(document.visual_viewport()->page_left()), CSSPixels(document.visual_viewport()->page_top()) };
-        return viewport_scroll_position_before != viewport_scroll_position_after ? EventResult::Handled : EventResult::Accepted;
-    };
-
-    auto latch_gesture_to_scrolling_box = [&](Layout::Node& scrolling_box) {
-        if (m_wheel_scroll_latch.has_value())
-            m_wheel_scroll_latch->scrolling_box = Painting::async_scroll_node_stable_id(scrolling_box);
-    };
-
-    // The latched scrolling box takes every step of the gesture and drops what it cannot scroll by, so that neither an
-    // ancestor of it nor the navigable around this one scrolls by the rest.
-    auto scroll_latched_wheel_scrolling_box = [&](DOM::Document& document, Layout::Node& scrolling_box, Painting::WheelScrollableAxes scrollable_axes) {
-        if (scrolling_box.is_viewport()) {
-            if (visual_viewport_pan_axes_for_scroll_step(document, wheel_delta_x, wheel_delta_y).is_empty() && snap_wheel_step_in(scrolling_box))
-                return;
-            (void)scroll_viewport_by_wheel_delta(document, scrollable_axes);
-            return;
-        }
-        if (snap_wheel_step_in(scrolling_box))
-            return;
-        (void)Painting::scroll_by(scrolling_box, scrollable_axes.horizontal ? wheel_delta_x : 0, scrollable_axes.vertical ? wheel_delta_y : 0);
-    };
-
-    auto perform_wheel_default_action = [&]() -> EventResult {
-        // Listeners ran: layout may have changed, and the target or the latched scrolling box may be gone.
-        auto document = m_navigable->active_document();
-        if (!document || !document->is_fully_active())
-            return EventResult::Dropped;
-        document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseWheel);
-        if (!has_committed_root_box())
-            return EventResult::Dropped;
-
-        if (auto* latched_scrolling_box = validated_latched_wheel_scrolling_box()) {
-            auto scrollable_axes = Painting::wheel_scrollable_axes(*latched_scrolling_box);
-            if (scrollable_axes.horizontal || scrollable_axes.vertical) {
-                scroll_latched_wheel_scrolling_box(*document, *latched_scrolling_box, scrollable_axes);
-                return EventResult::Handled;
-            }
-            m_wheel_scroll_latch.clear();
-        }
-
-        // No scrolling box has taken the gesture on this thread yet, e.g. because the compositor scrolled its earlier
-        // steps, so the walk from the target latches whichever box it moves.
-        auto* walk_start = validated_wheel_scroll_latch_target_layout_node(*document);
-        if (!walk_start) {
-            if (auto fresh_hit_test_target = target_for_mouse_position(visual_viewport_position); fresh_hit_test_target.has_value()) {
-                walk_start = fresh_hit_test_target->layout_node();
-                latch_gesture_to_wheel_event_target(*fresh_hit_test_target, walk_start);
-            }
-        }
-        if (walk_start) {
-            Layout::Node* scrolled_box = nullptr;
-            if (auto* snap_container = wheel_step_may_snap ? scrolling_box_for_scroll_step(*walk_start, wheel_step_delta) : nullptr; snap_container && snap_wheel_step_in(*snap_container))
-                scrolled_box = snap_container;
-            else
-                scrolled_box = Painting::wheel_scroll_along_containing_block_chain(*walk_start, wheel_delta_x, wheel_delta_y);
-            if (scrolled_box) {
-                latch_gesture_to_scrolling_box(*scrolled_box);
-                return EventResult::Handled;
-            }
-        }
-
-        auto viewport_scroll_result = scroll_viewport_by_wheel_delta(*document, Painting::wheel_scrollable_axes(*document->layout_node()));
-        if (viewport_scroll_result == EventResult::Handled)
-            latch_gesture_to_scrolling_box(*document->layout_node());
-        return viewport_scroll_result;
-    };
-
-    auto handled_event = EventResult::Dropped;
-
-    if (wheel_event_target_node) {
-        // A gesture this navigable latched to a scrolling box of its own is not offered to a nested navigable again.
-        bool offer_to_nested_navigable = !continues_latched_gesture || m_wheel_scroll_latch->gesture_handed_to_nested_navigable;
-        if (offer_to_nested_navigable) {
-            if (auto result = dispatch_event_to_nested_navigable(*wheel_event_target_layout_node, wheel_event_target_node, visual_viewport_position, remote_target, [screen_position, button, buttons, modifiers, wheel_delta_x, wheel_delta_y, wheel_delta_precision, scroll_gesture_phase, async_scroll_performed_default_action, async_scroll_operation, remote_target](EventHandler& event_handler, CSSPixelPoint position) -> EventResult {
-                    return event_handler.handle_mousewheel(position, screen_position, button, buttons, modifiers, wheel_delta_x, wheel_delta_y, wheel_delta_precision, scroll_gesture_phase, async_scroll_performed_default_action, async_scroll_operation, remote_target);
-                });
-                result.has_value()) {
-                if (result.value() == EventResult::Handled) {
-                    if (m_wheel_scroll_latch.has_value())
-                        m_wheel_scroll_latch->gesture_handed_to_nested_navigable = true;
-                    return EventResult::Handled;
-                }
-                if (result.value() == EventResult::Cancelled) {
-                    m_wheel_scroll_latch.clear();
-                    return EventResult::Cancelled;
-                }
-                // The nested navigable declined the event, and its listeners may have changed this document.
-                if (continues_latched_gesture) {
-                    document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseWheel);
-                    wheel_event_target_layout_node = has_committed_root_box() ? validated_wheel_scroll_latch_target_layout_node(*document) : nullptr;
-                } else {
-                    wheel_event_target_layout_node = hit_test_target->layout_node();
-                }
-                if (!wheel_event_target_layout_node)
-                    return EventResult::Dropped;
-            }
-        }
-
-        auto is_cancelable = async_scroll_performed_default_action ? UIEvents::WheelEventIsCancelable::No : UIEvents::WheelEventIsCancelable::Yes;
-        auto dispatch_result = dispatch_wheel_event(*wheel_event_target_layout_node, visual_viewport_position, screen_position, button, buttons, modifiers, wheel_delta_x, wheel_delta_y, is_cancelable == UIEvents::WheelEventIsCancelable::Yes);
-        // A listener that cancels the event scrolls by itself, so the next event is targeted afresh.
-        if (dispatch_result == EventResult::Cancelled)
-            m_wheel_scroll_latch.clear();
-        if (dispatch_result == EventResult::Accepted) {
-            if (async_scroll_performed_default_action)
-                handled_event = EventResult::Handled;
-            else
-                handled_event = perform_wheel_default_action();
-        } else if (dispatch_result == EventResult::Cancelled && async_scroll_performed_default_action) {
-            handled_event = EventResult::Handled;
-        } else if (dispatch_result == EventResult::Cancelled) {
-            handled_event = EventResult::Cancelled;
-        } else
-            handled_event = dispatch_result;
-    } else if (!async_scroll_performed_default_action) {
-        handled_event = perform_wheel_default_action();
-    }
-
-    return handled_event;
-}
-
-EventResult EventHandler::dispatch_wheel_event(Layout::Node& hit_layout_node, CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, u32 button, u32 buttons, u32 modifiers, double wheel_delta_x, double wheel_delta_y, bool is_cancelable)
-{
-    auto document = m_navigable->active_document();
-    if (!document || !document->is_fully_active())
-        return EventResult::Dropped;
-
-    auto* event_dispatch_layout_node = static_cast<Layout::Node*>(Layout::RustFFI::layout_arena_paintable_event_dispatch_node_shell(
-        hit_layout_node.arena_handle(), Painting::committed_row_slot(hit_layout_node)));
-    GC::Ptr<DOM::Node> node = event_dispatch_layout_node ? event_dispatch_layout_node->dom_node() : nullptr;
-    if (!node)
-        return EventResult::Dropped;
-
-    // NB: Search for the first parent of the hit target that's an element.
-    Layout::Node* layout_node = nullptr;
-    if (!parent_element_for_event_dispatch(hit_layout_node, node, layout_node))
-        return EventResult::Dropped;
-
-    auto viewport_position = document->visual_viewport()->map_to_layout_viewport(visual_viewport_position);
-    auto page_offset = compute_mouse_event_page_offset(viewport_position);
-    auto const* offset_layout_node = Painting::has_committed_box(*layout_node) ? layout_node : &hit_layout_node;
-    auto scroll_offset = document->navigable()->viewport_scroll_offset();
-    auto offset = compute_mouse_event_offset(visual_viewport_position.translated(scroll_offset), *offset_layout_node);
-    auto cancelability = is_cancelable ? UIEvents::WheelEventIsCancelable::Yes : UIEvents::WheelEventIsCancelable::No;
-    auto event = UIEvents::WheelEvent::create_from_platform_event(HTML::relevant_global_object(*node), m_navigable->active_window_proxy(), UIEvents::EventNames::wheel, screen_position, page_offset, viewport_position, offset, wheel_delta_x, wheel_delta_y, button, buttons, modifiers, cancelability).release_value_but_fixme_should_propagate_errors();
-    return node->dispatch_event(event) ? EventResult::Accepted : EventResult::Cancelled;
-}
-
-EventResult EventHandler::dispatch_synthetic_pinch_wheel_event(CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, u32 modifiers, double wheel_delta_y)
-{
-    auto document = m_navigable->active_document();
-    if (!document || !document->is_fully_active())
-        return EventResult::Dropped;
-
-    document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseWheel);
-
-    if (!has_committed_root_box())
-        return EventResult::Dropped;
-
-    auto target = target_for_mouse_position(visual_viewport_position);
-    if (!target.has_value())
-        return EventResult::Dropped;
-
-    auto* target_layout_node = target->layout_node();
-    auto target_dom_node = target->dom_node();
-    if (!target_layout_node || !target_dom_node)
-        return EventResult::Dropped;
-
-    if (auto result = dispatch_event_to_nested_navigable(*target_layout_node, target_dom_node, visual_viewport_position, nullptr, [screen_position, modifiers, wheel_delta_y](EventHandler& event_handler, CSSPixelPoint position) -> EventResult {
-            return event_handler.dispatch_synthetic_pinch_wheel_event(position, screen_position, modifiers, wheel_delta_y);
-        });
-        result.has_value()) {
-        if (result.value() == EventResult::Handled || result.value() == EventResult::Cancelled)
-            return result.value();
-        target_layout_node = target->layout_node();
-        if (!target_layout_node)
-            return EventResult::Dropped;
-    }
-
-    modifiers |= UIEvents::KeyModifier::Mod_Ctrl;
-    return dispatch_wheel_event(*target_layout_node, visual_viewport_position, screen_position, UIEvents::MouseButton::None, UIEvents::MouseButton::None, modifiers, 0, wheel_delta_y, true);
-}
-
-EventResult EventHandler::handle_mouseleave()
-{
-    if (should_ignore_device_input_event()) {
-        if (m_mousedown_target_is_drag_candidate)
-            return cancel_drag_and_drop_event(m_last_known_mouse_visual_viewport_position.value_or({}), m_last_known_mouse_screen_position, UIEvents::MouseButton::Primary, UIEvents::MouseButton::Primary, 0);
-
-        return EventResult::Dropped;
-    }
-
-    if (!m_navigable->active_document())
-        return EventResult::Dropped;
-    if (!m_navigable->active_document()->is_fully_active())
-        return EventResult::Dropped;
-
-    m_navigable->active_document()->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseMove);
-
-    if (!has_committed_root_box())
-        return EventResult::Dropped;
-
-    update_hovered_chrome_widget(nullptr);
-    update_cursor(nullptr, nullptr, nullptr);
-    m_last_known_mouse_visual_viewport_position.clear();
-
-    if (!m_mousedown_target)
-        track_the_effective_position_of_the_legacy_mouse_pointer(nullptr);
-
-    return EventResult::Handled;
-}
-
-void EventHandler::update_hover_after_scroll()
-{
-    if (!m_last_known_mouse_visual_viewport_position.has_value())
-        return;
-    if (m_mousedown_target)
-        return;
-
-    update_hover_after_scroll(*m_last_known_mouse_visual_viewport_position, m_last_known_mouse_screen_position, UIEvents::MouseButton::None, m_last_known_mouse_buttons, m_last_known_mouse_modifiers);
-}
-
-void EventHandler::update_hover_after_scroll(CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers)
-{
-    auto document = m_navigable->active_document();
-    if (!document || !document->is_fully_active())
-        return;
-
-    auto viewport_position = document->visual_viewport()->map_to_layout_viewport(visual_viewport_position);
-    document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseMove);
-
-    if (!has_committed_root_box())
-        return;
-
-    Optional<Target> target;
-    RefPtr<Painting::ChromeWidget> chrome_widget;
-    GC::Ptr<DOM::Node> node;
-    bool hit_text_fragment = false;
-    if (auto result = target_for_mouse_position(visual_viewport_position); result.has_value()) {
-        target = move(*result);
-        chrome_widget = target->chrome_widget;
-        node = target->dom_node();
-        hit_text_fragment = target->is_text_fragment;
-    }
-
-    ArmedScopeGuard clear_hover = [&] {
-        update_hovered_chrome_widget(nullptr);
-        update_cursor(nullptr, nullptr, nullptr);
-        track_the_effective_position_of_the_legacy_mouse_pointer(nullptr);
-    };
-
-    if (!target.has_value())
-        return;
-
-    if (!node)
-        return;
-
-    auto* target_layout_node = target->layout_node();
-    if (!target_layout_node)
-        return;
-
-    auto dispatch_result = dispatch_event_to_nested_navigable(*target_layout_node, node, visual_viewport_position, nullptr, [&](EventHandler& event_handler, CSSPixelPoint position) {
-        event_handler.update_hover_after_scroll(position, screen_position, button, buttons, modifiers);
-        return EventResult::Handled;
-    });
-    if (dispatch_result.has_value()) {
-        clear_hover.disarm();
-        return;
-    }
-
-    Layout::Node* layout_node = nullptr;
-    if (!parent_element_for_event_dispatch(*target_layout_node, node, layout_node))
-        return;
-
-    update_hovered_chrome_widget(chrome_widget);
-    update_cursor(target_layout_node, *node, chrome_widget, hit_text_fragment);
-
-    auto coordinates = compute_mouse_event_coordinates(visual_viewport_position, viewport_position, *layout_node);
-    track_the_effective_position_of_the_legacy_mouse_pointer(node, DOM::HoverEventData {
-                                                                       .screen_position = screen_position,
-                                                                       .page_offset = coordinates.page_offset,
-                                                                       .viewport_position = coordinates.viewport_position,
-                                                                       .offset = coordinates.offset,
-                                                                       .movement = {},
-                                                                       .button = button,
-                                                                       .buttons = buttons,
-                                                                       .modifiers = modifiers,
-                                                                   });
-    clear_hover.disarm();
-}
-
-// https://w3c.github.io/uievents/#unicode-character-categories
-static bool produces_character_value(u32 code_point)
-{
-    // A subset of the General Category values that are defined for each Unicode code point. This subset contains all
-    // the Letter (Ll, Lm, Lo, Lt, Lu), Number (Nd, Nl, No), Punctuation (Pc, Pd, Pe, Pf, Pi, Po, Ps) and Symbol (Sc,
-    // Sk, Sm, So) category values.
-    return Unicode::code_point_has_letter_general_category(code_point)
-        || Unicode::code_point_has_number_general_category(code_point)
-        || Unicode::code_point_has_punctuation_general_category(code_point)
-        || Unicode::code_point_has_symbol_general_category(code_point);
-}
-
-// https://github.com/w3c/uievents/issues/183#issuecomment-448091687
-static constexpr bool is_enter_key_or_interoperable_enter_key_combo(UIEvents::KeyCode key, u32 modifiers)
-{
-    if (key != UIEvents::KeyCode::Key_Return)
-        return false;
-    if (!modifiers)
-        return true;
-    if (modifiers & (UIEvents::KeyModifier::Mod_Shift | UIEvents::KeyModifier::Mod_Ctrl))
-        return true;
-    return false;
-}
-
-static bool should_ignore_keydown_event(u32 code_point, u32 modifiers, bool should_insert_text)
-{
-    if (code_point == 0 || code_point == 27)
-        return true;
-
-    if (modifiers & UIEvents::KeyModifier::Mod_Super)
-        return true;
-
-    if ((modifiers & UIEvents::KeyModifier::Mod_Ctrl) && !(modifiers & UIEvents::KeyModifier::Mod_Alt))
-        return true;
-
-    if ((modifiers & UIEvents::KeyModifier::Mod_Alt) && !should_insert_text)
-        return true;
-
-    return false;
-}
-
-static Optional<Utf16FlyString> input_type_for_delete_key(UIEvents::KeyCode key)
-{
-    if (key == UIEvents::KeyCode::Key_Backspace)
-        return UIEvents::InputTypes::deleteContentBackward;
-    if (key == UIEvents::KeyCode::Key_Delete)
-        return UIEvents::InputTypes::deleteContentForward;
     return {};
 }
 
-GC::Ptr<DOM::Node> EventHandler::scroll_target_for_key_input() const
+// Input of the mouse. Bindings/Rust/src/page/pointers/mouse_input.rs dispatches its events and runs its default actions.
+EventResult EventHandler::handle_mouse_input(MouseInput input, Optional<RemoteInputEventTarget>* remote_target, Optional<Web::ScrollbarDraggedByCompositor> const& scrollbar_dragged_by_compositor)
+{
+    auto& page = m_navigable->page();
+    input.page_has_middle_button_scroll = page.middle_button_scrolling_navigable() != nullptr;
+    input.page_enables_middle_button_scroll = page.enable_autoscroll();
+    input.page_enables_primary_paste = page.enable_primary_paste();
+    input.page_shows_caret_hit_test_overlay = m_navigable->should_show_caret_hit_test_debug_overlay();
+    input.is_on_dragged_scrollbar = scrollbar_dragged_by_compositor.has_value();
+    if (scrollbar_dragged_by_compositor.has_value()) {
+        // Only the process that owns the context of the document can tell which scroller the compositor names.
+        auto navigable = local_navigable_with_compositor_context(page, scrollbar_dragged_by_compositor->context_id);
+        if (auto document = navigable ? navigable->active_document() : nullptr) {
+            Layout::ForcedReadScope read { *document };
+            document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseDown);
+            input.scrollbar_document = document;
+            input.scrollbar_scroller = navigable->element_whose_scrollbar_is_dragged_by_compositor(read, *scrollbar_dragged_by_compositor);
+            if (input.scrollbar_scroller)
+                web_page_record_input_routing(document.ptr(), m_handling_input_event_id, InputTraceStage::WebContent, InputRoutingDecision::ScrollbarDragDrivenByCompositor, &scrollbar_dragged_by_compositor->scroller_stable_node_id, nullptr);
+        }
+    }
+
+    PointerInputOutcome outcome {};
+    auto result = from_rust(web_page_pointers_handle_mouse_input(pointers(), mouse_context(), input, outcome));
+    return finish_pointer_input(result, outcome, input.button, input.modifiers, remote_target);
+}
+
+// Does what the input of a pointer left to do here.
+EventResult EventHandler::finish_pointer_input(EventResult result, PointerInputOutcome const& outcome, u32 button, u32 modifiers, Optional<RemoteInputEventTarget>* remote_target)
+{
+    auto& page = m_navigable->page();
+    if (auto remote_container = outcome.remote_container) {
+        if (!remote_target)
+            return EventResult::Dropped;
+        *remote_target = RemoteInputEventTarget { HTML::content_navigable(as<HTML::NavigableContainer>(*remote_container))->id(), outcome.position_in_remote_container };
+    }
+    // NB: The nodes and documents may be in a document nested in that of this event handler.
+    if (auto document = outcome.middle_button_scroll_document) {
+        if (auto navigable = document->navigable())
+            page.set_middle_button_scrolling_navigable({}, navigable, m_handling_input_event_id);
+    }
+    if (outcome.requests_primary_paste)
+        page.client().page_did_request_primary_paste();
+    if (auto activated_link = outcome.activated_link) {
+        if (auto navigable = activated_link->document().navigable())
+            navigable->event_handler().run_activation_behavior(*activated_link, button, modifiers);
+    }
+    if (auto document = outcome.context_menu.document) {
+        if (auto navigable = document->navigable())
+            navigable->event_handler().show_context_menu(outcome.context_menu, modifiers);
+    }
+    return result;
+}
+
+void web_page_record_input_routing(DOM::Document* document, u64 input_event_id, InputTraceStage stage, InputRoutingDecision decision, AsyncScrollNodeStableID const* scroller, DOM::Node const* target)
+{
+    auto& input_trace = document->page().input_trace();
+    if (!input_trace.is_recording())
+        return;
+    input_trace.record({
+        .input_event_id = input_event_id,
+        .stage = stage,
+        .decision = decision,
+        .scroller = scroller ? Optional<AsyncScrollNodeStableID> { *scroller } : OptionalNone {},
+        .dom_target = target ? target->unique_id() : Optional<UniqueNodeID> {},
+    });
+}
+
+EventResult EventHandler::handle_mousewheel(WheelInput const& input, AsyncScrollOperation* async_scroll_operation, Optional<RemoteInputEventTarget>* remote_target)
+{
+    PointerInputOutcome outcome {};
+    auto result = from_rust(web_page_pointers_handle_wheel(pointers(), mouse_context(), input, async_scroll_operation, remote_target ? &outcome : nullptr));
+    return finish_pointer_input(result, outcome, input.button, input.modifiers, remote_target);
+}
+
+void EventHandler::update_hover_from_embedder(Optional<CSSPixelPoint> position, CSSPixelPoint screen_position, unsigned buttons, unsigned modifiers)
+{
+    if (!position.has_value()) {
+        (void)handle_mouse_input({ .type = MouseInput::Type::Leave });
+        return;
+    }
+    MouseInput mouse { .visual_viewport_position = *position, .screen_position = screen_position, .buttons = buttons, .modifiers = modifiers };
+    web_page_pointers_record_mouse_position(pointers(), mouse, m_handling_outdated_input);
+    note_hover_may_be_stale();
+}
+
+void EventHandler::did_change_browser_zoom(double previous_device_pixels_per_css_pixel)
+{
+    if (m_pointers)
+        web_page_pointers_did_change_browser_zoom(*m_pointers, previous_device_pixels_per_css_pixel, m_navigable->page().client().device_pixels_per_css_pixel(), m_navigable->is_top_level_traversable());
+}
+
+void EventHandler::update_hover_at_last_known_mouse_position()
+{
+    if (m_pointers)
+        web_page_pointers_update_hover(*m_pointers, mouse_context(), { .cause = HoverUpdate::Cause::ContentMoved });
+}
+
+void EventHandler::update_hover_at(CSSPixelPoint visual_viewport_position, GC::Ptr<DOM::Node> hover_target)
+{
+    // A hit test of the host's own finds what the screen shows where it samples the compositor's animations at the
+    // frame time the compositor reported last. The hover the pointer rests on clears the time as it reads it.
+    auto sample_time = hover_target ? Optional<i64> {} : m_visual_animation_sample_time_nanoseconds;
+    web_page_pointers_update_hover(pointers(), mouse_context(), {
+                                                                    .cause = HoverUpdate::Cause::PointerMoved,
+                                                                    .visual_viewport_position = visual_viewport_position,
+                                                                    .hover_target = hover_target,
+                                                                    .has_visual_animation_sample_time = sample_time.has_value(),
+                                                                    .visual_animation_sample_time_nanoseconds = sample_time.value_or(0),
+                                                                });
+}
+
+// AD-HOC: The hover and the cursor follow what is under the pointer while it rests. A frame may move what is there,
+//         and a style a rendering update applies may change the `cursor` of what is there. Blink, WebKit and Gecko
+//         hover again after a layout, and Blink resolves the cursor again once a style change moved a box's cursor.
+//         The event loop follows the pointer once a frame shows the change, between two tasks or as the next rendering
+//         update begins, where it reads the frame's hit-test list.
+void EventHandler::update_hover_after_rendering_update()
 {
     auto document = m_navigable->active_document();
-    if (!document)
-        return nullptr;
-    if (auto focused_area = document->focused_area())
-        return focused_area;
-    // Clicking a non-focusable scroll container still makes it the target of subsequent scroll keys.
-    auto last_mousedown_target = m_last_mousedown_target.ptr();
-    if (last_mousedown_target && last_mousedown_target->is_connected() && &last_mousedown_target->document() == document.ptr())
-        return last_mousedown_target;
-    return nullptr;
+    if (document && document->take_cursor_may_be_stale())
+        note_hover_may_be_stale();
+}
+
+void EventHandler::note_frame_landed(FramePlacement frame_placement)
+{
+    if (frame_placement == FramePlacement::Changed)
+        note_hover_may_be_stale();
+}
+
+void EventHandler::note_hover_may_be_stale()
+{
+    // The next move hovers where the pointer is, where none has said yet.
+    if (!mouse_state().has_position)
+        return;
+    HTML::main_thread_event_loop().note_hover_may_be_stale(*m_navigable);
+}
+
+void EventHandler::note_animated_content_moved_under_pointer(i64 frame_time_nanoseconds)
+{
+    if (!mouse_state().has_position)
+        return;
+    note_hover_may_be_stale();
+    m_visual_animation_sample_time_nanoseconds = frame_time_nanoseconds;
+}
+
+bool EventHandler::update_hover_where_the_pointer_rests(HTML::HoverUpdatePoint hover_update_point)
+{
+    // https://w3c.github.io/pointerlock/#dfn-pointer-lock-state
+    // There will be no dispatching of events that require the concept of a mouse cursor: namely, mouseenter,
+    // mouseleave, mouseover, mouseout, drag, and drop.
+    // NB: Nor does a cursor or a hovered link follow what moves under a locked pointer. The hover catches up once the
+    //     lock ends, see Page::did_unlock_pointer().
+    if (PointerLock::pointer_lock_target(m_navigable->page())) {
+        m_visual_animation_sample_time_nanoseconds.clear();
+        return false;
+    }
+    auto document = m_navigable->active_document();
+    if (!document || !mouse_state().has_position)
+        return false;
+    switch (document->known_layout_staleness()) {
+    case DOM::KnownLayoutStaleness::NoneKnown:
+        break;
+    case DOM::KnownLayoutStaleness::LayoutOutOfDate:
+    case DOM::KnownLayoutStaleness::LayoutTreeNeedsBuild:
+        if (hover_update_point == HTML::HoverUpdatePoint::BetweenTasks)
+            return true;
+        break;
+    // NB: The rendering update gets to the top layer change after the hover, and fires the events that come with it,
+    //     such as fullscreenchange. The hover waits for the boxes that are displayed once their handlers ran.
+    case DOM::KnownLayoutStaleness::TopLayerChangePending:
+    case DOM::KnownLayoutStaleness::FlownStyleUpdate:
+    case DOM::KnownLayoutStaleness::FrameInFlight:
+    case DOM::KnownLayoutStaleness::NoLayoutNodeArena:
+        return true;
+    }
+    Layout::ForcedReadScope read { *document };
+    if (hover_update_point == HTML::HoverUpdatePoint::BetweenTasks && (document->style_computer().style_engine().has_pending_transaction(read) || !document->layout_is_up_to_date())) {
+        return true;
+    }
+    if (hover_update_point == HTML::HoverUpdatePoint::RenderingUpdateBegins) {
+        document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseMove);
+        if (document->layout_is_known_stale())
+            return true;
+    }
+    if (hover_update_point == HTML::HoverUpdatePoint::BetweenTasks && !document->hit_test_items_on_screen_are_current(read)) {
+        return true;
+    }
+    auto sample_time = exchange(m_visual_animation_sample_time_nanoseconds, {});
+    if (!document->is_fully_active() || !has_committed_root_box())
+        return false;
+    web_page_pointers_update_hover(*m_pointers, mouse_context(), {
+                                                                     .cause = HoverUpdate::Cause::PointerRests,
+                                                                     .hovered_node = document->hovered_node(),
+                                                                     .has_visual_animation_sample_time = sample_time.has_value(),
+                                                                     .visual_animation_sample_time_nanoseconds = sample_time.value_or(0),
+                                                                 });
+    return false;
 }
 
 // FIXME: Implement scroll by line and by page instead of approximating the behavior of other browsers.
 static constexpr int arrow_key_scroll_distance = 100;
-
-int EventHandler::page_scroll_distance_for_key_input() const
-{
-    auto window = m_navigable->active_document()->window();
-    return window->inner_height() - (window->outer_height() - window->inner_height());
-}
 
 static bool focused_area_activates_on_space(DOM::Node const* focused_area)
 {
@@ -1303,507 +326,130 @@ EventHandler::KeyboardScrollSnapshot EventHandler::keyboard_scroll_snapshot() co
     auto document = m_navigable->active_document();
     if (!document || !document->is_fully_active() || !m_navigable->is_top_level_traversable())
         return {};
+    Layout::ForcedReadScope read { *document };
 
     KeyboardScrollSnapshot snapshot;
-    snapshot.scroll_target = scroll_target_for_key_input();
+    snapshot.scroll_target = m_pointers ? web_page_pointers_scroll_target_of_keys(*m_pointers) : document->focused_area().ptr();
     auto focused_area = document->focused_area();
 
     // Remember the entire composed path even when scrolling is blocked: removing a listener on it can make the
     // next snapshot eligible. These weak dependencies let mutations elsewhere avoid invalidating keyboard routing.
-    auto event = UIEvents::KeyboardEvent::create_from_platform_event(HTML::relevant_global_object(*document), UIEvents::EventNames::keydown, UIEvents::Key_Space, 0, ' ', false);
+    auto event = UIEvents::create_keyboard_event_from_platform_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*document)), UIEvents::EventNames::keydown, UIEvents::Key_Space, 0, ' ', false);
     DOM::EventTarget* event_target = focused_area.ptr();
     if (!event_target)
         event_target = document->body() ?: &document->root();
-    bool has_keyboard_listeners = false;
-    for (; event_target; event_target = event_target->get_parent(*event)) {
+    bool has_blocking_keyboard_listeners = false;
+    auto& origin = *event_target;
+    for (; event_target; event_target = const_cast<DOM::EventTarget*>(DOM::RustFFI::rust_dom_get_the_parent(event.ptr(), event_target, &origin, false))) {
         snapshot.event_path.append(event_target);
-        // Even passive listeners can change focus or install a keypress listener during keydown.
-        has_keyboard_listeners |= event_target->has_event_listener(UIEvents::EventNames::keydown) || event_target->has_event_listener(UIEvents::EventNames::keypress);
+        // NB: A passive listener can't cancel the key's default action, so the compositor scrolls ahead of it. One that
+        //     moves focus or adds a blocking listener only changes what the next key does.
+        has_blocking_keyboard_listeners |= event_target->has_blocking_keyboard_event_listener();
     }
 
     if (document->page().focused_navigable().ptr() != m_navigable.ptr()
         || !document->page().client().has_focus()
-        || !document->has_committed_viewport_box() || document->active_input_events_target()
-        || should_ignore_device_input_event() || has_keyboard_listeners
+        || !document->has_committed_viewport_box() || DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr)
+        || should_ignore_device_input_event() || has_blocking_keyboard_listeners
         || focused_area_activates_on_space(focused_area.ptr()) || is<HTML::NavigableContainer>(focused_area.ptr())
         || is<HTML::HTMLMediaElement>(focused_area.ptr()))
         return snapshot;
 
-    Layout::Node* target = document->layout_node();
-    if (auto scroll_target = snapshot.scroll_target.ptr(); scroll_target && scroll_target->layout_node())
-        target = scroll_target->layout_node();
+    Layout::Node* target = document->layout_node(read);
+    if (auto scroll_target = snapshot.scroll_target.ptr(); scroll_target && scroll_target->layout_node(read))
+        target = scroll_target->layout_node(read);
     if (!target)
         return snapshot;
-    auto* scrolling_box = Painting::first_wheel_scrollable_box_in_containing_block_chain(*target);
-    if (!scrolling_box)
-        scrolling_box = document->layout_node();
-    if (!scrolling_box)
-        return snapshot;
+    Layout::Node* scrolling_box = target;
+    if (!target->is_viewport()) {
+        // The compositor starts a key scroll at the first box a wheel can scroll. If a box around the target keeps the
+        // scrolls of keys to itself, the keys are scrolled by here, where every box in the chain is seen.
+        for (auto delta : { Gfx::FloatPoint { 1, 0 }, Gfx::FloatPoint { 0, 1 } }) {
+            auto const* box_ending_scroll_chain = Painting::box_ending_scroll_chain(*target, delta.x(), delta.y());
+            if (!box_ending_scroll_chain || box_ending_scroll_chain->is_viewport())
+                continue;
+            auto wheel_scrollable_axes = Painting::wheel_scrollable_axes(*box_ending_scroll_chain);
+            if (!wheel_scrollable_axes.horizontal && !wheel_scrollable_axes.vertical)
+                return snapshot;
+        }
+        scrolling_box = Painting::first_wheel_scrollable_box_in_containing_block_chain(*target);
+        if (!scrolling_box)
+            scrolling_box = document->layout_node(read);
+        if (!scrolling_box)
+            return snapshot;
+    }
     snapshot.state = {
         .target = Painting::async_scroll_node_stable_id(*scrolling_box),
-        .page_scroll_distance = static_cast<float>(page_scroll_distance_for_key_input() * document->page().client().device_pixels_per_css_pixel()),
+        .page_scroll_distance = static_cast<float>(HTML::web_navigable_scrolling_viewport_page_step(*document) * document->page().client().device_pixels_per_css_pixel()),
         .arrow_scroll_distance = static_cast<float>(arrow_key_scroll_distance * document->page().client().device_pixels_per_css_pixel()),
     };
     return snapshot;
 }
 
-EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action)
+static DOM::RustFFI::EventResult to_rust(EventResult result)
 {
-    if (!m_navigable->active_document())
-        return EventResult::Dropped;
-    if (!m_navigable->active_document()->is_fully_active())
-        return EventResult::Dropped;
-
-    if (should_ignore_device_input_event() && m_mousedown_target_is_drag_candidate && key == UIEvents::KeyCode::Key_Escape)
-        return cancel_drag_and_drop_event(m_last_known_mouse_visual_viewport_position.value_or({}), m_last_known_mouse_screen_position, UIEvents::MouseButton::Primary, m_last_known_mouse_buttons, modifiers);
-
-    auto handle_delete_key = [&](InputEventsTarget& target) -> Optional<EventResult> {
-        auto input_type = input_type_for_delete_key(key);
-        if (!input_type.has_value())
-            return {};
-
-        auto beforeinput_result = input_event(UIEvents::EventNames::beforeinput, input_type.value(), m_navigable, code_point);
-        if (beforeinput_result == EventResult::Cancelled)
-            return beforeinput_result;
-
-        target.handle_delete(input_type.value());
-        return EventResult::Handled;
-    };
-
-    auto dispatch_result = fire_keyboard_event(UIEvents::EventNames::keydown, m_navigable, key, modifiers, code_point, repeat);
-    if (dispatch_result != EventResult::Accepted)
-        return dispatch_result;
-
-    // https://w3c.github.io/uievents/#event-type-keypress
-    // If supported by a user agent, this event MUST be dispatched when a key is pressed down, if and only if that key
-    // normally produces a character value.
-    // AD-HOC: For web compat and for interop with other engines, we make an exception here for the Enter key. See:
-    //         https://github.com/w3c/uievents/issues/183#issuecomment-448091687 and
-    //         https://github.com/w3c/uievents/issues/266#issuecomment-1887917756
-    if ((produces_character_value(code_point) && !should_ignore_keydown_event(code_point, modifiers, should_insert_text))
-        || is_enter_key_or_interoperable_enter_key_combo(key, modifiers)) {
-        dispatch_result = fire_keyboard_event(UIEvents::EventNames::keypress, m_navigable, key, modifiers, code_point, repeat);
-        if (dispatch_result != EventResult::Accepted)
-            return dispatch_result;
-    }
-
-    // The compositor already performed this key's default action. Do not scroll twice, or insert text if focus has
-    // since moved into an editor. DOM keydown/keypress dispatch above is still required.
-    if (async_scroll_performed_default_action)
-        return EventResult::Handled;
-
-    GC::Ref<DOM::Document> document = *m_navigable->active_document();
-
-    if (!(modifiers & UIEvents::KeyModifier::Mod_Ctrl)) {
-        if (key == UIEvents::KeyCode::Key_Tab) {
-            return modifiers & UIEvents::KeyModifier::Mod_Shift ? focus_previous_element() : focus_next_element();
-        }
-    }
-
-    // https://html.spec.whatwg.org/multipage/interaction.html#close-requests
-    // FIXME: Close requests should queue a global task on the user interaction task source, given `document`'s relevant global object.
-    if (key == UIEvents::KeyCode::Key_Escape) {
-        // NB: Exit autoscroll if active before handling other close requests.
-        if (m_middle_button_scroll_handler) {
-            m_middle_button_scroll_handler = nullptr;
-            return EventResult::Handled;
-        }
-
-        // 1. If document's fullscreen element is not null, then:
-        if (document->fullscreen()) {
-            // 1. Fully exit fullscreen given document's node navigable's top-level traversable's active document.
-            // NB: That document runs the steps in the process holding the top-level traversable, which the chrome
-            //     hands the request to.
-            m_navigable->page().client().page_did_request_fully_exit_fullscreen();
-            // 2. Return.
-            return EventResult::Handled;
-        }
-
-        // 7. Let closedSomething be the result of processing close watchers on document's relevant global object.
-        auto closed_something = document->window()->close_watcher_manager()->process_close_watchers();
-
-        // 8. If closedSomething is true, then return.
-        if (closed_something)
-            return EventResult::Handled;
-
-        // 9. Alternative processing: Otherwise, there was nothing watching for a close request. The user agent may
-        //    instead interpret this interaction as some other action, instead of interpreting it as a close request.
-    }
-
-    // https://w3c.github.io/clipboard-apis/#clipboard-actions
-    // AD-HOC: These editing action shortcut keys are not specified anywhere, but the combinations are universal.
-    if ((modifiers & UIEvents::Mod_PlatformCtrl) != 0 && (modifiers & (UIEvents::Mod_Shift | UIEvents::Mod_Alt)) == 0) {
-        if (key == UIEvents::KeyCode::Key_A) {
-            m_navigable->select_all();
-            return EventResult::Handled;
-        }
-        if (key == UIEvents::KeyCode::Key_C)
-            return perform_copy_action();
-        if (key == UIEvents::KeyCode::Key_X)
-            return perform_cut_action();
-        if (key == UIEvents::KeyCode::Key_V)
-            return perform_paste_action();
-        if (key == UIEvents::KeyCode::Key_Z)
-            return Editing::perform_history_action(*document, Editing::HistoryAction::Undo);
-#if !defined(AK_OS_MACOS)
-        // INTEROP: Chromium redoes on Ctrl+Y on Windows and Linux; on macOS Cmd+Y is not a redo shortcut.
-        if (key == UIEvents::KeyCode::Key_Y)
-            return Editing::perform_history_action(*document, Editing::HistoryAction::Redo);
-#endif
-    }
-    if ((modifiers & UIEvents::Mod_PlatformCtrl) != 0 && (modifiers & UIEvents::Mod_Shift) != 0 && (modifiers & UIEvents::Mod_Alt) == 0
-        && key == UIEvents::KeyCode::Key_Z) {
-        return Editing::perform_history_action(*document, Editing::HistoryAction::Redo);
-    }
-
-    if (auto* target = document->active_input_events_target()) {
-        if (auto delete_result = handle_delete_key(*target); delete_result.has_value())
-            return delete_result.value();
-
-#if defined(AK_OS_MACOS)
-        if ((modifiers & UIEvents::Mod_Super) != 0) {
-            if (key == UIEvents::KeyCode::Key_Left) {
-                key = UIEvents::KeyCode::Key_Home;
-                modifiers &= ~UIEvents::Mod_Super;
-            }
-            if (key == UIEvents::KeyCode::Key_Right) {
-                key = UIEvents::KeyCode::Key_End;
-                modifiers &= ~UIEvents::Mod_Super;
-            }
-            if (key == UIEvents::KeyCode::Key_Up || key == UIEvents::KeyCode::Key_Down) {
-                // On macOS, Command+Up/Down is the editing-host equivalent of document Home/End. Preserve Shift so
-                // the same command extends the selection instead of collapsing it.
-                auto collapse = modifiers & UIEvents::Mod_Shift ? InputEventsTarget::CollapseSelection::No : InputEventsTarget::CollapseSelection::Yes;
-                if (key == UIEvents::KeyCode::Key_Up)
-                    target->move_cursor_to_start_of_document(collapse);
-                else
-                    target->move_cursor_to_end_of_document(collapse);
-                return EventResult::Handled;
-            }
-        }
-#endif
-
-        if (key == UIEvents::KeyCode::Key_Left || key == UIEvents::KeyCode::Key_Right) {
-            auto collapse = modifiers & UIEvents::Mod_Shift ? InputEventsTarget::CollapseSelection::No : InputEventsTarget::CollapseSelection::Yes;
-            if ((modifiers & UIEvents::Mod_PlatformWordJump) == 0) {
-                if (key == UIEvents::KeyCode::Key_Left) {
-                    target->decrement_cursor_position_offset(collapse);
-                } else {
-                    target->increment_cursor_position_offset(collapse);
-                }
-            } else {
-                if (key == UIEvents::KeyCode::Key_Left) {
-                    target->decrement_cursor_position_to_previous_word(collapse);
-                } else {
-                    target->increment_cursor_position_to_next_word(collapse);
-                }
-            }
-            return EventResult::Handled;
-        }
-
-        if (key == UIEvents::KeyCode::Key_Up || key == UIEvents::KeyCode::Key_Down) {
-            auto collapse = modifiers & UIEvents::Mod_Shift ? InputEventsTarget::CollapseSelection::No : InputEventsTarget::CollapseSelection::Yes;
-            if (key == UIEvents::KeyCode::Key_Up) {
-                target->decrement_cursor_position_to_previous_line(collapse);
-            } else {
-                target->increment_cursor_position_to_next_line(collapse);
-            }
-            return EventResult::Handled;
-        }
-
-        if ((key == UIEvents::KeyCode::Key_PageUp || key == UIEvents::KeyCode::Key_PageDown) && (modifiers & UIEvents::Mod_Shift)) {
-            if (key == UIEvents::KeyCode::Key_PageUp)
-                target->move_cursor_to_previous_page(InputEventsTarget::CollapseSelection::No);
-            else
-                target->move_cursor_to_next_page(InputEventsTarget::CollapseSelection::No);
-            return EventResult::Handled;
-        }
-
-        if (key == UIEvents::KeyCode::Key_Home) {
-            auto collapse = modifiers & UIEvents::Mod_Shift ? InputEventsTarget::CollapseSelection::No : InputEventsTarget::CollapseSelection::Yes;
-            auto const modifiers_without_shift_or_keypad = modifiers & ~(UIEvents::Mod_Shift | UIEvents::Mod_Keypad);
-            if (modifiers_without_shift_or_keypad == UIEvents::Mod_None) {
-                if (auto* textarea_element = as_if<HTML::HTMLTextAreaElement>(document->focused_area().ptr())) {
-                    textarea_element->move_cursor_to_start_of_current_line(collapse);
-                    return EventResult::Handled;
-                }
-            }
-            target->move_cursor_to_start(collapse);
-            return EventResult::Handled;
-        }
-
-        if (key == UIEvents::KeyCode::Key_End) {
-            auto collapse = modifiers & UIEvents::Mod_Shift ? InputEventsTarget::CollapseSelection::No : InputEventsTarget::CollapseSelection::Yes;
-            auto const modifiers_without_shift_or_keypad = modifiers & ~(UIEvents::Mod_Shift | UIEvents::Mod_Keypad);
-            if (modifiers_without_shift_or_keypad == UIEvents::Mod_None) {
-                if (auto* textarea_element = as_if<HTML::HTMLTextAreaElement>(document->focused_area().ptr())) {
-                    textarea_element->move_cursor_to_end_of_current_line(collapse);
-                    return EventResult::Handled;
-                }
-            }
-            target->move_cursor_to_end(collapse);
-            return EventResult::Handled;
-        }
-
-        // Ignore Mod_Keypad when determining behavior - it only indicates key location (numpad vs standard).
-        auto const significant_modifiers = modifiers & ~UIEvents::Mod_Keypad;
-        if (key == UIEvents::KeyCode::Key_Return && (significant_modifiers == UIEvents::Mod_None || significant_modifiers == UIEvents::Mod_Shift)) {
-            auto input_type = significant_modifiers == UIEvents::Mod_Shift ? UIEvents::InputTypes::insertLineBreak : UIEvents::InputTypes::insertParagraph;
-
-            // Form controls always use insertLineBreak rather than insertParagraph.
-            if (is<HTML::FormAssociatedTextControlElement>(target)) {
-                input_type = UIEvents::InputTypes::insertLineBreak;
-            }
-            // If the editing host is contenteditable="plaintext-only", we force a line break.
-            // NB: We check the selection's editing host rather than focused_area because with nested
-            //     contenteditable elements, the focused element may differ from where the selection is.
-            else if (auto selection = document->get_selection(); selection && selection->range()) {
-                if (auto editing_host = selection->range()->start_container()->editing_host(); editing_host
-                    && as<HTML::HTMLElement>(*editing_host).content_editable_state() == HTML::ContentEditableState::PlaintextOnly) {
-                    input_type = UIEvents::InputTypes::insertLineBreak;
-                }
-            }
-
-            FIRE(input_event(UIEvents::EventNames::beforeinput, input_type, m_navigable, code_point));
-            FIRE(fire_text_input_event(m_navigable, "\n"_utf16));
-            if (target->handle_return_key(input_type) != EventResult::Handled)
-                target->handle_insert(input_type, Utf16String::from_code_point(code_point));
-
-            return EventResult::Handled;
-        }
-
-        // FIXME: Text editing shortcut keys (copy/paste etc.) should be handled here.
-        if (!should_ignore_keydown_event(code_point, modifiers, should_insert_text)) {
-            FIRE(input_event(UIEvents::EventNames::beforeinput, UIEvents::InputTypes::insertText, m_navigable, code_point));
-            FIRE(fire_text_input_event(m_navigable, Utf16String::from_code_point(code_point)));
-            target->handle_insert(UIEvents::InputTypes::insertText, Utf16String::from_code_point(code_point));
-            return EventResult::Handled;
-        }
-    } else if (auto selection = document->get_selection(); selection && !selection->is_collapsed()) {
-        if (modifiers & UIEvents::Mod_Shift) {
-            if (key == UIEvents::KeyCode::Key_Right) {
-                if (modifiers & UIEvents::Mod_PlatformWordJump)
-                    selection->move_offset_to_next_word(false);
-                else
-                    selection->move_offset_to_next_character(false);
-                return EventResult::Handled;
-            }
-            if (key == UIEvents::KeyCode::Key_Left) {
-                if (modifiers & UIEvents::Mod_PlatformWordJump)
-                    selection->move_offset_to_previous_word(false);
-                else
-                    selection->move_offset_to_previous_character(false);
-                return EventResult::Handled;
-            }
-        }
-    }
-
-    auto page_scroll_distance = page_scroll_distance_for_key_input();
-
-    // The held key keeps the scroll gesture in progress until it is released.
-    auto hold_scroll_gesture_until_key_release = [&](Compositing::SnapSelectionStrategy::Type intent) {
-        m_held_scroll_key = key;
-        if (!m_scroll_key_gesture_hold)
-            m_scroll_key_gesture_hold = make<HTML::UserScrollGestureHold>(*m_navigable);
-        m_navigable->note_user_scroll_input_intent(intent);
-    };
-    auto scroll_container_of_scroll_target_by = [&](double delta_x, double delta_y, Painting::ScrollKind scroll_kind) -> bool {
-        auto scroll_target = scroll_target_for_key_input();
-        if (!scroll_target)
-            return false;
-        document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleKeyDown);
-        auto* scroll_target_layout_node = scroll_target->layout_node();
-        return scroll_target_layout_node
-            && Painting::wheel_scroll_along_containing_block_chain(*scroll_target_layout_node, delta_x, delta_y, scroll_kind) != nullptr;
-    };
-    auto perform_scroll_step_for_key_input = [&](CSSPixelPoint delta, Compositing::SnapSelectionStrategy::Type strategy_type) {
-        document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleKeyDown);
-        Layout::Node* target = nullptr;
-        if (auto scroll_target = scroll_target_for_key_input())
-            target = scroll_target->layout_node();
-        if (!target)
-            target = document->layout_node();
-        if (!target)
-            return false;
-        auto* scrolling_box = scrolling_box_for_scroll_step(*target, delta);
-        if (!scrolling_box)
-            return false;
-        return m_navigable->perform_a_scroll_step_for_key_input(*scrolling_box, delta, strategy_type);
-    };
-    auto scroll_by_for_key_input = [&](CSSPixels delta_x, CSSPixels delta_y, Compositing::SnapSelectionStrategy::Type intent) {
-        hold_scroll_gesture_until_key_release(intent);
-        if (perform_scroll_step_for_key_input({ delta_x, delta_y }, intent))
-            return;
-        m_navigable->scroll_viewport_by_delta({ delta_x, delta_y }, Bindings::ScrollBehavior::Smooth, Painting::ScrollKind::Relative);
-    };
-    auto scroll_to_the_beginning_for_key_input = [&] {
-        hold_scroll_gesture_until_key_release(Compositing::SnapSelectionStrategy::Type::EndPosition);
-        // https://drafts.csswg.org/css-scroll-snap-1/#scroll-types
-        // Scrolling to the beginning or end is an absolute scroll.
-        if (scroll_container_of_scroll_target_by(0, -CSSPixels::max().to_double(), Painting::ScrollKind::Absolute))
-            return;
-        m_navigable->perform_a_scroll_of_the_viewport({ 0, 0 }, Bindings::ScrollBehavior::Auto, HTML::LocalNavigable::ScrollTrigger::UserInput);
-    };
-    auto scroll_to_the_end_for_key_input = [&] {
-        hold_scroll_gesture_until_key_release(Compositing::SnapSelectionStrategy::Type::EndPosition);
-        if (scroll_container_of_scroll_target_by(0, CSSPixels::max().to_double(), Painting::ScrollKind::Absolute))
-            return;
-        m_navigable->scroll_viewport_by_delta({ 0, CSSPixels::max() }, Bindings::ScrollBehavior::Auto, Painting::ScrollKind::Absolute);
-    };
-    auto const modifiers_without_keypad = modifiers & ~UIEvents::Mod_Keypad;
-    switch (key) {
-    case UIEvents::KeyCode::Key_Up:
-    case UIEvents::KeyCode::Key_Down:
-        if (modifiers_without_keypad && modifiers_without_keypad != UIEvents::KeyModifier::Mod_PlatformCtrl)
-            break;
-        if (modifiers_without_keypad) {
-            if (key == UIEvents::KeyCode::Key_Up) {
-                scroll_to_the_beginning_for_key_input();
-            } else {
-                scroll_to_the_end_for_key_input();
-            }
-        } else {
-            scroll_by_for_key_input(0, key == UIEvents::KeyCode::Key_Up ? -arrow_key_scroll_distance : arrow_key_scroll_distance, Compositing::SnapSelectionStrategy::Type::Direction);
-        }
-        return EventResult::Handled;
-    case UIEvents::KeyCode::Key_Left:
-    case UIEvents::KeyCode::Key_Right:
-        if (modifiers_without_keypad)
-            break;
-        scroll_by_for_key_input(key == UIEvents::KeyCode::Key_Left ? -arrow_key_scroll_distance : arrow_key_scroll_distance, 0, Compositing::SnapSelectionStrategy::Type::Direction);
-        return EventResult::Handled;
-    case UIEvents::KeyCode::Key_PageUp:
-    case UIEvents::KeyCode::Key_PageDown:
-        if (modifiers_without_keypad != UIEvents::KeyModifier::Mod_None)
-            break;
-        scroll_by_for_key_input(0, key == UIEvents::KeyCode::Key_PageUp ? -page_scroll_distance : page_scroll_distance, Compositing::SnapSelectionStrategy::Type::EndPositionAndDirection);
-        return EventResult::Handled;
-    case UIEvents::KeyCode::Key_Space: {
-        if ((modifiers_without_keypad & ~UIEvents::KeyModifier::Mod_Shift) != UIEvents::KeyModifier::Mod_None)
-            break;
-        // FIXME: These elements must run their activation behavior instead of merely swallowing the key.
-        if (focused_area_activates_on_space(document->focused_area().ptr()))
-            break;
-        bool scroll_backward = (modifiers_without_keypad & UIEvents::KeyModifier::Mod_Shift) != UIEvents::KeyModifier::Mod_None;
-        scroll_by_for_key_input(0, scroll_backward ? -page_scroll_distance : page_scroll_distance, Compositing::SnapSelectionStrategy::Type::EndPositionAndDirection);
-        return EventResult::Handled;
-    }
-    case UIEvents::KeyCode::Key_Home:
-        scroll_to_the_beginning_for_key_input();
-        return EventResult::Handled;
-    case UIEvents::KeyCode::Key_End:
-        scroll_to_the_end_for_key_input();
-        return EventResult::Handled;
-    default:
-        break;
-    }
-
-    return EventResult::Accepted;
+    return static_cast<DOM::RustFFI::EventResult>(to_underlying(result));
 }
 
-EventResult EventHandler::handle_keyup(UIEvents::KeyCode key, u32 modifiers, u32 code_point, bool repeat)
+static KeyStroke key_stroke_of(Web::KeyEvent const& event)
 {
-    // Keyup events as a result of auto-repeat are not fired.
-    // See: https://w3c.github.io/uievents/#events-keyboard-event-order
-    if (repeat)
+    return {
+        .key = to_underlying(event.key),
+        .modifiers = static_cast<u32>(event.modifiers),
+        .code_point = event.code_point,
+        .physical_key = to_underlying(event.physical_key),
+        .unmodified_key = to_underlying(event.unmodified_key),
+        .repeat = event.repeat,
+        .should_insert_text = event.should_insert_text,
+        .async_scroll_performed_default_action = event.async_scroll_performed_default_action,
+        .native_editing_binding_resolved = event.native_editing_binding_resolved,
+    };
+}
+
+EventResult EventHandler::handle_keydown(Web::KeyEvent const& event, bool was_left_behind_by_compositor)
+{
+    auto document = m_navigable->active_document();
+    if (!document || !document->is_fully_active())
         return EventResult::Dropped;
 
-    if (m_held_scroll_key == key) {
-        m_held_scroll_key.clear();
-        m_scroll_key_gesture_hold = nullptr;
-    }
+    // Using the keyboard means focus is indicated again, even if a click moved it last. A shortcut, with Ctrl, Alt, or
+    // Super held, doesn't count.
+    if (!(event.modifiers & (UIEvents::KeyModifier::Mod_Alt | UIEvents::KeyModifier::Mod_Ctrl | UIEvents::KeyModifier::Mod_Super)))
+        DOM::RustFFI::rust_html_note_keyboard_interaction(document.ptr());
 
-    return fire_keyboard_event(UIEvents::EventNames::keyup, m_navigable, key, modifiers, code_point, false);
+    auto key = key_stroke_of(event);
+    key.async_scroll_performed_default_action |= was_left_behind_by_compositor;
+    return from_rust(web_page_pointers_handle_keydown(pointers(), mouse_context(), key, event.editing_commands.data(), event.editing_commands.size()));
+}
+
+EventResult EventHandler::handle_keyup(Web::KeyEvent const& event)
+{
+    return from_rust(web_page_pointers_handle_keyup(pointers(), key_stroke_of(event)));
 }
 
 EventResult EventHandler::handle_drag_and_drop_event(DragEvent::Type type, CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, u32 button, u32 buttons, u32 modifiers, Vector<HTML::SelectedFile> files)
 {
-    if (!m_navigable->active_document())
-        return EventResult::Dropped;
-    if (!m_navigable->active_document()->is_fully_active())
-        return EventResult::Dropped;
-
-    auto& document = *m_navigable->active_document();
-    auto viewport_position = document.visual_viewport()->map_to_layout_viewport(visual_viewport_position);
-
-    document.update_layout(DOM::UpdateLayoutReason::EventHandlerHandleDragAndDrop);
-
-    if (!has_committed_root_box())
-        return EventResult::Dropped;
-
-    Optional<Target> target;
-    GC::Ptr<DOM::Node> node;
-    if (auto result = target_for_mouse_position(visual_viewport_position); result.has_value()) {
-        target = move(*result);
-        node = target->dom_node();
-    } else {
-        return EventResult::Dropped;
+    // NB: The contents of the files pass to the drag data store, and the names are lent for the call.
+    Vector<DraggedFile> dragged_files;
+    for (auto& file : files) {
+        auto contents = file.take_contents();
+        if (contents.is_error()) {
+            warnln("Unable to read dragged file {}: {}", file.name(), contents.error());
+            continue;
+        }
+        auto* owner = new ByteBuffer(contents.release_value());
+        dragged_files.append({ owner, owner->data(), owner->size(), file.name().raw_identity() });
     }
-
-    if (!node)
-        return EventResult::Dropped;
-
-    auto* target_layout_node = target->layout_node();
-    if (!target_layout_node)
-        return EventResult::Dropped;
-
-    auto dispath_result = dispatch_event_to_nested_navigable(*target_layout_node, node, visual_viewport_position, nullptr, [&](EventHandler& event_handler, CSSPixelPoint position) {
-        return event_handler.handle_drag_and_drop_event(type, position, screen_position, button, buttons, modifiers, move(files));
-    });
-    if (dispath_result.has_value())
-        return *dispath_result;
-
-    auto page_offset = compute_mouse_event_page_offset(viewport_position);
-    auto scroll_offset = document.navigable()->viewport_scroll_offset();
-    auto offset = compute_mouse_event_offset(visual_viewport_position.translated(scroll_offset), *target_layout_node);
-
-    auto was_dragging = should_ignore_device_input_event();
-    ScopeGuard update_keyboard_routing = [&] {
-        if (was_dragging != should_ignore_device_input_event())
-            document.page().invalidate_compositor_keyboard_scroll_state_for_document(document);
-    };
-    switch (type) {
-    case DragEvent::Type::DragStart:
-        return m_drag_and_drop_event_handler->handle_drag_start(HTML::relevant_global_object(document), m_mousedown_target.ptr(), screen_position, page_offset, viewport_position, offset, button, buttons, modifiers, move(files));
-    case DragEvent::Type::DragMove:
-        return m_drag_and_drop_event_handler->handle_drag_move(HTML::relevant_global_object(document), *node, screen_position, page_offset, viewport_position, offset, button, buttons, modifiers);
-    case DragEvent::Type::DragEnd:
-        return m_drag_and_drop_event_handler->handle_drag_leave(HTML::relevant_global_object(document), screen_position, page_offset, viewport_position, offset, button, buttons, modifiers);
-    case DragEvent::Type::Drop:
-        return m_drag_and_drop_event_handler->handle_drop(HTML::relevant_global_object(document), screen_position, page_offset, viewport_position, offset, button, buttons, modifiers);
-    }
-
-    VERIFY_NOT_REACHED();
-}
-
-EventResult EventHandler::cancel_drag_and_drop_event(CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, u32 button, u32 buttons, u32 modifiers)
-{
-    auto document = m_navigable->active_document();
-    if (!document)
-        return EventResult::Dropped;
-    if (!document->is_fully_active())
-        return EventResult::Dropped;
-
-    auto viewport_position = document->visual_viewport()->map_to_layout_viewport(visual_viewport_position);
-    auto page_offset = compute_mouse_event_page_offset(viewport_position);
-    auto was_dragging = should_ignore_device_input_event();
-    auto result = m_drag_and_drop_event_handler->handle_drag_cancel(HTML::relevant_global_object(*document), screen_position, page_offset, viewport_position, {}, button, buttons, modifiers);
-    if (was_dragging != should_ignore_device_input_event())
-        document->page().invalidate_compositor_keyboard_scroll_state_for_document(*document);
-    set_page_cursor(m_navigable->page(), Gfx::StandardCursor::Arrow);
-    clear_mousedown_tracking();
-    stop_updating_selection();
-    return result;
+    MouseInput input { visual_viewport_position, screen_position, button, buttons, modifiers };
+    return from_rust(web_page_pointers_handle_drag_and_drop(pointers(), mouse_context(), type, input, dragged_files.data(), dragged_files.size()));
 }
 
 bool EventHandler::should_ignore_device_input_event() const
 {
-    // From the moment that the user agent is to initiate the drag-and-drop operation, until the end of the drag-and-drop
-    // operation, device input events (e.g. mouse and keyboard events) must be suppressed.
-    return m_drag_and_drop_event_handler->has_ongoing_drag_and_drop_operation();
+    return mouse_state().is_dragging_and_dropping;
 }
 
-EventResult EventHandler::handle_pinch_event(CSSPixelPoint point, u32 modifiers, double scale_delta)
+EventResult EventHandler::handle_pinch_event(CSSPixelPoint point, PinchEvent const& event, Optional<RemoteInputEventTarget>* remote_target)
 {
     auto document = m_navigable->active_document();
     if (!document)
@@ -1811,178 +457,63 @@ EventResult EventHandler::handle_pinch_event(CSSPixelPoint point, u32 modifiers,
     if (!document->is_fully_active())
         return EventResult::Dropped;
 
-    // Pinch activity keeps the scroll gesture in progress even when it no longer moves the visual viewport.
-    m_navigable->defer_user_scroll_settlement();
+    // Pinch activity keeps the scroll gesture in progress even when it no longer moves the visual viewport. Only the
+    // top-level traversable has a visual viewport that a pinch zooms.
+    AsyncScrollNodeStableID visual_viewport_stable_node_id { .node_id = document->unique_id(), .kind = AsyncScrollNodeKind::VisualViewport };
+    if (m_navigable->is_top_level_traversable())
+        HTML::web_navigable_scrolling_extend_user_scroll_gesture_of(m_navigable->scrolling(), visual_viewport_stable_node_id);
 
-    auto scale = 1.0 + scale_delta;
+    auto scale = 1.0 + event.scale_delta;
     if (scale == 1.0)
         return EventResult::Handled;
 
-    auto wheel_delta_y = -100.0 * AK::log(scale);
-    if (dispatch_synthetic_pinch_wheel_event(point, point, modifiers, wheel_delta_y) == EventResult::Cancelled)
-        return EventResult::Cancelled;
+    if (!event.wheel_event_was_dispatched) {
+        auto wheel_delta_y = -100.0 * AK::log(scale);
+        WheelInput input {
+            .visual_viewport_position = point,
+            .screen_position = point,
+            .modifiers = static_cast<u32>(event.modifiers),
+            .delta_y = wheel_delta_y,
+            .tick_120ths_y = Web::wheel_tick_120ths_from_pixel_delta(wheel_delta_y, Web::WheelDeltaPrecision::Precise),
+            .delta_precision = Web::WheelDeltaPrecision::Precise,
+            .performed_default_action = event.async_zoom_performed_default_action,
+        };
+        PointerInputOutcome outcome {};
+        auto result = from_rust(web_page_pointers_handle_pinch(pointers(), mouse_context(), input, outcome));
+        if (finish_pointer_input(result, outcome, input.button, input.modifiers, remote_target) == EventResult::Cancelled)
+            return EventResult::Cancelled;
+        // A frame another process hosts is under the pinch, and dispatches the event there.
+        if (remote_target && remote_target->has_value())
+            return EventResult::Handled;
+    }
+
+    // The compositor process zoomed without waiting to see whether the page cancels the event, and reported the zoom in
+    // the scroll updates it sent ahead of the event.
+    if (event.async_zoom_performed_default_action)
+        return EventResult::Handled;
+
+    // The pinch zooms the visual viewport of the top-level traversable. A frame hosted apart from it leaves the zoom to
+    // the page displaying the tab, which the UI asks once the event is left uncanceled. The page leaves it to the
+    // compositor likewise, whose scale may be newer than ours, and zooms only where the compositor could not.
+    if (!m_navigable->is_top_level_traversable() || !event.wheel_event_was_dispatched)
+        return EventResult::Accepted;
 
     document = m_navigable->active_document();
     if (!document || !document->is_fully_active())
         return EventResult::Dropped;
 
-    auto visual_viewport = document->visual_viewport();
-    auto offset_left_before_zoom = visual_viewport->offset_left();
-    auto offset_top_before_zoom = visual_viewport->offset_top();
-    visual_viewport->zoom(point, scale_delta);
-    if (visual_viewport->offset_left() != offset_left_before_zoom || visual_viewport->offset_top() != offset_top_before_zoom)
-        m_navigable->queue_scrollend_event_after_user_scroll(*visual_viewport, {});
+    HTML::main_thread_event_loop().observe_intersections_in_layout_in_flight_of(*document);
+    HTML::web_navigable_scrolling_zoom_visual_viewport(m_navigable->scrolling(), HTML::VisualViewportZoom::ByPinch, point, event.scale_delta);
     return EventResult::Handled;
 }
 
-// https://w3c.github.io/clipboard-apis/#clipboard-event-target
-static GC::Ptr<DOM::EventTarget> clipboard_event_target(DOM::Document& document)
-{
-    // If the context is editable, the clipboard event target is the element that contains the start of the selection
-    // in document order; otherwise it is the focused node, falling back to the body or document element.
-    if (auto selection = document.get_selection()) {
-        if (auto range = selection->range(); range && range->start_container()->is_editable_or_editing_host())
-            return range->start_container();
-    }
-    if (auto focused_area = document.focused_area())
-        return focused_area;
-    if (auto* body = document.body())
-        return body;
-    return document.document_element();
-}
-
-// https://w3c.github.io/clipboard-apis/#fire-a-clipboard-event
-static bool fire_clipboard_event(DOM::Document& document, Utf16FlyString const& event_name, GC::Ref<HTML::DataTransfer> data_transfer)
-{
-    auto target = clipboard_event_target(document);
-    if (!target)
-        return true;
-
-    Bindings::ClipboardEventInit event_init {};
-    event_init.bubbles = true;
-    event_init.cancelable = true;
-    event_init.composed = true;
-    event_init.clipboard_data = data_transfer;
-
-    auto event = Clipboard::ClipboardEvent::create(event_name, event_init, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(document)));
-    event->set_is_trusted(true);
-    return target->dispatch_event(event);
-}
-
-// https://w3c.github.io/clipboard-apis/#write-content-to-the-clipboard
-static void write_data_transfer_to_clipboard(DOM::Document& document, HTML::DragDataStore const& data_store)
-{
-    Vector<Clipboard::SystemClipboardRepresentation> representations;
-    for (auto const& item : data_store.item_list()) {
-        if (item.kind != HTML::DragDataStoreItem::Kind::Text)
-            continue;
-        if (item.type_string != u"text/plain"sv && item.type_string != u"text/html"sv)
-            continue;
-        auto mime_type = item.type_string == u"text/plain"sv ? "text/plain"_string : "text/html"_string;
-        representations.empend(move(mime_type), item.data.to_byte_string());
-    }
-    if (!representations.is_empty())
-        document.page().client().page_did_insert_clipboard_item({ move(representations) }, "unspecified"sv);
-}
-
-// https://w3c.github.io/clipboard-apis/#the-copy-action
-EventResult EventHandler::perform_copy_action()
-{
-    auto document = m_navigable->active_document();
-    if (!document || !document->is_fully_active())
-        return EventResult::Dropped;
-
-    auto data_store = HTML::DragDataStore::create();
-    data_store->set_mode(HTML::DragDataStore::Mode::ReadWrite);
-    auto data_transfer = HTML::DataTransfer::create(data_store);
-
-    // 2. Fire a clipboard event named copy.
-    bool event_was_not_canceled = fire_clipboard_event(*document, HTML::EventNames::copy, data_transfer);
-    data_store->set_mode(HTML::DragDataStore::Mode::Protected);
-
-    // 3. If the event was not canceled, then:
-    if (event_was_not_canceled) {
-        // 1. Copy the selected contents, if any, to the clipboard. Implementations should create alternate text/html
-        //    and text/plain clipboard formats when content in a web page is selected.
-        auto text = m_navigable->selected_text();
-        auto html = m_navigable->selected_html_for_clipboard();
-        Vector<Clipboard::SystemClipboardRepresentation> representations;
-        if (!html.is_empty())
-            representations.empend("text/html"_string, html.to_byte_string());
-        if (!text.is_empty())
-            representations.empend("text/plain"_string, text.to_byte_string());
-        if (!representations.is_empty())
-            document->page().client().page_did_insert_clipboard_item({ move(representations) }, "unspecified"sv);
-
-        // FIXME: 2. Fire a clipboard event named clipboardchange.
-    }
-    // 4. Else, if the event was canceled, then:
-    else {
-        // 1. Call the write content to the clipboard algorithm, passing on the DataTransferItemList list items, a
-        //    clear-was-called flag and a types-to-clear list.
-        write_data_transfer_to_clipboard(*document, data_store);
-    }
-
-    // 5. Return true from the copy action.
-    return EventResult::Handled;
-}
-
-// https://w3c.github.io/clipboard-apis/#the-cut-action
-EventResult EventHandler::perform_cut_action()
-{
-    auto document = m_navigable->active_document();
-    if (!document || !document->is_fully_active())
-        return EventResult::Dropped;
-
-    auto data_store = HTML::DragDataStore::create();
-    data_store->set_mode(HTML::DragDataStore::Mode::ReadWrite);
-    auto data_transfer = HTML::DataTransfer::create(data_store);
-
-    // 2. Fire a clipboard event named cut.
-    bool event_was_not_canceled = fire_clipboard_event(*document, HTML::EventNames::cut, data_transfer);
-    data_store->set_mode(HTML::DragDataStore::Mode::Protected);
-
-    // 3. If the event was not canceled, then:
-    if (event_was_not_canceled) {
-        // 1. If there is a selection in an editable context where cutting is enabled, then:
-        if (auto* target = document->active_input_events_target()) {
-            auto text = m_navigable->selected_text();
-            auto html = m_navigable->selected_html_for_clipboard();
-            if (!text.is_empty() || !html.is_empty()) {
-                // 1. Copy the selected contents, if any, to the clipboard. Implementations should create alternate
-                //    text/html and text/plain clipboard formats when content in a web page is selected.
-                Vector<Clipboard::SystemClipboardRepresentation> representations;
-                if (!html.is_empty())
-                    representations.empend("text/html"_string, html.to_byte_string());
-                if (!text.is_empty())
-                    representations.empend("text/plain"_string, text.to_byte_string());
-                document->page().client().page_did_insert_clipboard_item({ move(representations) }, "unspecified"sv);
-
-                // 2. Remove the contents of the selection from the document and collapse the selection.
-                // 4. Queue tasks to fire any events that should fire due to the modification.
-                FIRE(input_event(UIEvents::EventNames::beforeinput, UIEvents::InputTypes::deleteByCut, m_navigable, 0));
-                target->handle_delete(UIEvents::InputTypes::deleteByCut);
-
-                // FIXME: 3. Fire a clipboard event named clipboardchange.
-            }
-        }
-        // 2. Else, there is no selection or the context is not editable; do nothing.
-    }
-    // 4. Else, if the event was canceled, then:
-    else {
-        // 1. Call the write content to the clipboard algorithm, passing on the DataTransferItemList list items, a
-        //    clear-was-called flag and a types-to-clear list.
-        write_data_transfer_to_clipboard(*document, data_store);
-
-        // FIXME: 2. Fire a clipboard event named clipboardchange.
-    }
-
-    // 5. Return true from the cut action.
-    return EventResult::Handled;
+extern "C" {
+// Defined in Bindings/Rust/src/clipboard/clipboard_actions.rs.
+DOM::RustFFI::EventResult web_clipboard_perform_paste_action(GC::ForeignCell*, DOM::Document*, Vector<Clipboard::SystemClipboardItem>*, FlatPtr text);
 }
 
 // https://w3c.github.io/clipboard-apis/#paste-action
-EventResult EventHandler::perform_paste_action()
+EventResult EventHandler::perform_paste_action(Clipboard::PasteMode paste_mode)
 {
     auto document = m_navigable->active_document();
     if (!document || !document->is_fully_active())
@@ -1990,101 +521,29 @@ EventResult EventHandler::perform_paste_action()
 
     // NB: The system clipboard lives in the UI process. So, retrieve its contents first — and run the rest of the paste
     //     action once the contents arrive.
-    document->page().request_clipboard_entries(GC::create_function(document->heap(), [document = GC::Ref { *document }](Vector<Clipboard::SystemClipboardItem> items) {
-        auto data_store = HTML::DragDataStore::create();
-
-        auto add_text_item = [&](Utf16FlyString type, Utf16String data) {
-            data_store->add_item({
-                .kind = HTML::DragDataStoreItem::Kind::Text,
-                .type_string = move(type),
-                .data = move(data),
-                .file_data = {},
-                .file_name = {},
-            });
-        };
-
-        auto add_file_item = [&](Utf16FlyString type, Utf16String name, ByteBuffer data) {
-            data_store->add_item({
-                .kind = HTML::DragDataStoreItem::Kind::File,
-                .type_string = move(type),
-                .data = {},
-                .file_data = move(data),
-                .file_name = move(name),
-            });
-        };
-
-        if (!items.is_empty()) {
-            for (auto& representation : items.first().system_clipboard_representations) {
-                auto mime_type = MimeSniff::MimeType::parse(representation.name);
-                if (!mime_type.has_value())
-                    continue;
-
-                auto essence = Utf16FlyString::from_utf8(mime_type->essence());
-
-                representation.data.visit(
-                    [&](ByteString const& text) {
-                        auto data = String::from_utf8_with_replacement_character(text);
-
-                        if (essence.is_one_of("text/plain"sv, "text/html"sv)) {
-                            add_text_item(move(essence), Utf16String::from_utf8_with_replacement_character(text));
-                        } else if (essence == "image/png"sv) {
-                            // AD-HOC: The spec doesn't say what to do here, but other engines add a file named
-                            //         image.png for any PNG inserted via navigator.clipboard. Note that only PNG
-                            //         images are supported via that API.
-                            add_file_item(move(essence), "image.png"_utf16, text.to_byte_buffer());
-                        }
-                    },
-                    [&](HTML::SelectedFile& file) {
-                        add_file_item(move(essence), file.name(), file.take_contents());
-                    });
-            }
-        }
+    document->page().client().page_did_request_clipboard_entries_for_paste(GC::create_function(document->heap(), GC::captures(GC::Ref { *document }, paste_mode), [](auto& document, auto paste_mode, Optional<Vector<Clipboard::SystemClipboardItem>> maybe_system_clipboard_data) {
+        auto system_clipboard_data = maybe_system_clipboard_data.value_or({});
+        for (auto& item : system_clipboard_data)
+            Clipboard::apply_paste_mode(item, paste_mode);
 
         if (auto navigable = document->navigable())
-            navigable->event_handler().perform_paste_action(data_store);
+            navigable->event_handler().perform_paste_action(&system_clipboard_data);
     }));
 
     return EventResult::Handled;
 }
 
 // https://w3c.github.io/clipboard-apis/#paste-action
-// This is the paste action from the point where the content to paste is already in hand, either because async retrieval
-// of the system clipboard's contents above finished, or because the paste arrived through LocalNavigable::paste() —
-// which the UI process hands the content to paste directly.
-EventResult EventHandler::perform_paste_action(NonnullRefPtr<HTML::DragDataStore> const& data_store)
+// This is the paste action from the point where the content to paste is in hand: the system clipboard's contents, which
+// async retrieval of them above or the UI process with its own Paste command hands over, or where that is null, the text
+// that the UI process pastes in their place through LocalNavigable::paste().
+EventResult EventHandler::perform_paste_action(Vector<Clipboard::SystemClipboardItem>* system_clipboard_data, Utf16String const& text)
 {
     auto document = m_navigable->active_document();
     if (!document || !document->is_fully_active())
         return EventResult::Dropped;
 
-    data_store->set_mode(HTML::DragDataStore::Mode::ReadOnly);
-    auto data_transfer = HTML::DataTransfer::create(data_store);
-
-    // 2. Fire a clipboard event named paste.
-    bool event_was_not_canceled = fire_clipboard_event(*document, HTML::EventNames::paste, data_transfer);
-    data_store->set_mode(HTML::DragDataStore::Mode::Protected);
-
-    // 3. If the event was not canceled, then: if there is a selection or cursor in an editable context where
-    //    pasting is enabled, insert the most suitable content found on the clipboard, if any, into the context.
-    auto result = EventResult::Handled;
-    if (event_was_not_canceled) {
-        Optional<Utf16String> html;
-        Utf16View plain_text;
-
-        for (auto const& item : data_store->item_list()) {
-            if (item.type_string == "text/html"sv) {
-                html = item.data;
-            } else if (item.type_string == "text/plain"sv) {
-                plain_text = item.data;
-            } else if (item.type_string.starts_with("image/"sv)) {
-                if (auto base64 = AK::encode_base64(item.file_data); !base64.is_error())
-                    html = Utf16String::formatted("<img src=\"data:{};base64,{}\" />", item.type_string, base64.value());
-            }
-        }
-
-        if (html.has_value() || !plain_text.is_empty())
-            result = insert_pasted_content(plain_text, html.map([](auto const& html) -> Utf16View { return html; }));
-    }
+    auto result = from_rust(web_clipboard_perform_paste_action(&pointers(), document.ptr(), system_clipboard_data, text.raw_identity()));
 
     // The trigger starting a paste can finish before the paste action does — so any input-method state pushed to the UI
     // when the trigger finishes carries the state from before the paste. Notify the client here — where every paste
@@ -2095,1807 +554,346 @@ EventResult EventHandler::perform_paste_action(NonnullRefPtr<HTML::DragDataStore
     return result;
 }
 
-EventResult EventHandler::insert_pasted_content(Utf16View plain_text, Optional<Utf16View> html)
-{
-    auto active_document = m_navigable->active_document();
-    if (!active_document)
-        return EventResult::Dropped;
-    if (!active_document->is_fully_active())
-        return EventResult::Dropped;
-
-    auto* target = active_document->active_input_events_target();
-    if (!target)
-        return EventResult::Dropped;
-
-    // Clipboard text can contain CRLF or lone CR line breaks (e.g. from the system clipboard); normalize them to
-    // newlines like other browsers, so that no raw carriage returns end up in the document.
-    auto normalized_text = Infra::normalize_newlines(plain_text);
-
-    FIRE(input_event(UIEvents::EventNames::beforeinput, UIEvents::InputTypes::insertFromPaste, m_navigable, normalized_text));
-    target->handle_insert_from_clipboard(UIEvents::InputTypes::insertFromPaste, normalized_text, html);
-
-    return EventResult::Handled;
-}
-
-void EventHandler::handle_sdl_input_events()
-{
-    SDL_Event event;
-    while (SDL_PollEvent(&event)) {
-        switch (event.type) {
-        case SDL_EVENT_GAMEPAD_ADDED:
-            handle_gamepad_connected(event.gdevice.which);
-            break;
-        case SDL_EVENT_GAMEPAD_UPDATE_COMPLETE:
-            handle_gamepad_updated(event.gdevice.which);
-            break;
-        case SDL_EVENT_GAMEPAD_REMOVED:
-            handle_gamepad_disconnected(event.gdevice.which);
-            break;
-        default:
-            break;
-        }
-    }
-}
-
-void EventHandler::handle_gamepad_connected(SDL_JoystickID sdl_joystick_id)
-{
-    auto active_document = m_navigable->active_document();
-    if (active_document)
-        active_document->window()->navigator()->handle_gamepad_connected(sdl_joystick_id);
-
-    for (auto const& child_navigable : m_navigable->child_navigables())
-        child_navigable->event_handler().handle_gamepad_connected(sdl_joystick_id);
-}
-
-void EventHandler::handle_gamepad_updated(SDL_JoystickID sdl_joystick_id)
-{
-    auto active_document = m_navigable->active_document();
-    if (active_document)
-        active_document->window()->navigator()->handle_gamepad_updated({}, sdl_joystick_id);
-
-    for (auto const& child_navigable : m_navigable->child_navigables())
-        child_navigable->event_handler().handle_gamepad_updated(sdl_joystick_id);
-}
-
-void EventHandler::handle_gamepad_disconnected(SDL_JoystickID sdl_joystick_id)
-{
-    auto active_document = m_navigable->active_document();
-    if (active_document)
-        active_document->window()->navigator()->handle_gamepad_disconnected({}, sdl_joystick_id);
-
-    for (auto const& child_navigable : m_navigable->child_navigables())
-        child_navigable->event_handler().handle_gamepad_disconnected(sdl_joystick_id);
-}
-
-void EventHandler::process_auto_scroll()
-{
-    if (m_auto_scroll_handler)
-        m_auto_scroll_handler->perform_tick();
-    if (m_middle_button_scroll_handler)
-        m_middle_button_scroll_handler->perform_tick();
-}
-
-static GC::Ptr<DOM::StaticRange> collapsed_delete_target_range_for_input_event(DOM::Document const& document, DOM::Range const& range, Utf16FlyString const& input_type)
-{
-    (void)document;
-    if (!range.start_container()->is_editable_or_editing_host())
-        return nullptr;
-
-    auto* text_node = as_if<DOM::Text>(*range.start_container());
-    if (!text_node)
-        return nullptr;
-
-    auto offset = range.start_offset();
-    if (input_type == UIEvents::InputTypes::deleteContentBackward && offset > 0) {
-        auto start_offset = text_node->grapheme_segmenter().previous_boundary(offset).value_or(offset - 1);
-        return GC::Heap::the().allocate<DOM::StaticRange>(*text_node, start_offset, *text_node, offset);
-    }
-
-    if (input_type == UIEvents::InputTypes::deleteContentForward && offset < text_node->length()) {
-        auto end_offset = text_node->grapheme_segmenter().next_boundary(offset).value_or(offset + 1);
-        return GC::Heap::the().allocate<DOM::StaticRange>(*text_node, offset, *text_node, end_offset);
-    }
-
-    return nullptr;
-}
-
-static GC::RootVector<GC::Ref<DOM::StaticRange>> target_ranges_for_input_event(DOM::Document const& document, Utf16FlyString const& input_type)
-{
-    GC::RootVector<GC::Ref<DOM::StaticRange>> target_ranges;
-    if (auto selection = document.get_selection(); selection) {
-        if (auto range = selection->range()) {
-            if (selection->is_collapsed()) {
-                if (auto delete_target_range = collapsed_delete_target_range_for_input_event(document, *range, input_type)) {
-                    target_ranges.append(*delete_target_range);
-                    return target_ranges;
-                }
-
-                if (input_type != UIEvents::InputTypes::insertText)
-                    return target_ranges;
-            }
-
-            auto static_range = GC::Heap::the().allocate<DOM::StaticRange>(range->start_container(), range->start_offset(), range->end_container(), range->end_offset());
-            target_ranges.append(static_range);
-        }
-    }
-    return target_ranges;
-}
-
-EventResult EventHandler::fire_keyboard_event(Utf16FlyString const& event_name, HTML::LocalNavigable& navigable, UIEvents::KeyCode key, u32 modifiers, u32 code_point, bool repeat)
-{
-    GC::Ptr<DOM::Document> document = navigable.active_document();
-    if (!document)
-        return EventResult::Dropped;
-    if (!document->is_fully_active())
-        return EventResult::Dropped;
-
-    if (GC::Ptr focused_area = document->focused_area()) {
-        if (is<HTML::NavigableContainer>(*focused_area)) {
-            auto& navigable_container = as<HTML::NavigableContainer>(*focused_area);
-            if (auto content_navigable = navigable_container.content_navigable()) {
-                // FIXME: Route keyboard input to a navigable hosted by another process.
-                auto* local_navigable = as_if<HTML::LocalNavigable>(*content_navigable);
-                if (!local_navigable)
-                    return EventResult::Dropped;
-                return fire_keyboard_event(event_name, *local_navigable, key, modifiers, code_point, repeat);
-            }
-        }
-
-        auto event = UIEvents::KeyboardEvent::create_from_platform_event(HTML::relevant_global_object(*document), event_name, key, modifiers, code_point, repeat);
-        return focused_area->dispatch_event(event) ? EventResult::Accepted : EventResult::Cancelled;
-    }
-
-    // FIXME: De-duplicate this. This is just to prevent wasting a KeyboardEvent allocation when recursing into an (i)frame.
-    auto event = UIEvents::KeyboardEvent::create_from_platform_event(HTML::relevant_global_object(*document), event_name, key, modifiers, code_point, repeat);
-
-    GC::Ptr target = document->body() ?: &document->root();
-    return target->dispatch_event(event) ? EventResult::Accepted : EventResult::Cancelled;
-}
-
-// https://w3c.github.io/uievents/#event-type-textInput
-// AD-HOC: The legacy textInput event is deprecated, but all major browsers still fire it between beforeinput and the
-//         actual text insertion, and cancelling it prevents the insertion. React sources its onBeforeInput synthetic
-//         event from textInput whenever the TextEvent interface is exposed, so controlled editors depend on it.
-EventResult EventHandler::fire_text_input_event(HTML::LocalNavigable& navigable, Utf16String const& data)
-{
-    auto document = navigable.active_document();
-    if (!document)
-        return EventResult::Dropped;
-    if (!document->is_fully_active())
-        return EventResult::Dropped;
-
-    if (auto focused_area = document->focused_area()) {
-        if (is<HTML::NavigableContainer>(*focused_area)) {
-            auto& navigable_container = as<HTML::NavigableContainer>(*focused_area);
-            if (auto content_navigable = navigable_container.content_navigable()) {
-                // FIXME: Route text input to a navigable hosted by another process.
-                auto* local_navigable = as_if<HTML::LocalNavigable>(*content_navigable);
-                if (!local_navigable)
-                    return EventResult::Dropped;
-                return fire_text_input_event(*local_navigable, data);
-            }
-        }
-
-        auto event = UIEvents::TextEvent::create(Utf16FlyString { UIEvents::EventNames::textInput }, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*document)));
-        event->init_text_event(UIEvents::EventNames::textInput, true, true, navigable.active_window_proxy(), data);
-        event->set_composed(true);
-        event->set_is_trusted(true);
-        return focused_area->dispatch_event(event) ? EventResult::Accepted : EventResult::Cancelled;
-    }
-
-    return EventResult::Accepted;
-}
-
-EventResult EventHandler::input_event(Utf16FlyString const& event_name, Utf16FlyString const& input_type, HTML::LocalNavigable& navigable, Variant<u32, Utf16String> code_point_or_string)
-{
-    auto document = navigable.active_document();
-    if (!document)
-        return EventResult::Dropped;
-    if (!document->is_fully_active())
-        return EventResult::Dropped;
-
-    UIEvents::InputEventInit input_event_init;
-
-    code_point_or_string.visit(
-        [&](u32 code_point) {
-            if (!is_unicode_control(code_point))
-                input_event_init.data = Utf16String::from_code_point(code_point);
-        },
-        [&](Utf16String const& string) {
-            input_event_init.data = string;
-        });
-
-    input_event_init.input_type = input_type;
-
-    if (auto focused_area = document->focused_area()) {
-        if (is<HTML::NavigableContainer>(*focused_area)) {
-            auto& navigable_container = as<HTML::NavigableContainer>(*focused_area);
-            if (auto content_navigable = navigable_container.content_navigable()) {
-                // FIXME: Route input to a navigable hosted by another process.
-                auto* local_navigable = as_if<HTML::LocalNavigable>(*content_navigable);
-                if (!local_navigable)
-                    return EventResult::Dropped;
-                return input_event(event_name, input_type, *local_navigable, move(code_point_or_string));
-            }
-        }
-
-        auto event = UIEvents::InputEvent::create_from_platform_event(event_name, input_event_init, target_ranges_for_input_event(*document, input_type), HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*document)));
-        return focused_area->dispatch_event(event) ? EventResult::Accepted : EventResult::Cancelled;
-    }
-
-    auto event = UIEvents::InputEvent::create_from_platform_event(event_name, input_event_init, target_ranges_for_input_event(*document, input_type), HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*document)));
-
-    if (auto* body = document->body())
-        return body->dispatch_event(event) ? EventResult::Accepted : EventResult::Cancelled;
-
-    return document->root().dispatch_event(event) ? EventResult::Accepted : EventResult::Cancelled;
-}
-
-EventResult EventHandler::focus_next_element()
-{
-    if (!m_navigable->active_document())
-        return EventResult::Dropped;
-    if (!m_navigable->active_document()->is_fully_active())
-        return EventResult::Dropped;
-
-    auto set_focus_to_first_focusable_element = [&] {
-        auto* element = m_navigable->active_document()->first_child_of_type<DOM::Element>();
-
-        for (; element; element = element->next_element_in_pre_order()) {
-            if (element->is_focusable()) {
-                HTML::run_focusing_steps(element, nullptr, HTML::FocusTrigger::Key);
-                return EventResult::Handled;
-            }
-        }
-
-        return EventResult::Dropped;
-    };
-
-    auto node = m_navigable->active_document()->focused_area();
-    if (!node)
-        return set_focus_to_first_focusable_element();
-
-    for (node = node->next_in_pre_order(); node && !node->is_focusable(); node = node->next_in_pre_order())
-        ;
-
-    if (!node)
-        return set_focus_to_first_focusable_element();
-
-    HTML::run_focusing_steps(node, nullptr, HTML::FocusTrigger::Key);
-    return EventResult::Handled;
-}
-
-EventResult EventHandler::focus_previous_element()
-{
-    if (!m_navigable->active_document())
-        return EventResult::Dropped;
-    if (!m_navigable->active_document()->is_fully_active())
-        return EventResult::Dropped;
-
-    auto set_focus_to_last_focusable_element = [&] {
-        // FIXME: This often returns the HTML element itself, which has no previous sibling.
-        auto* element = m_navigable->active_document()->last_child_of_type<DOM::Element>();
-
-        for (; element; element = element->previous_element_in_pre_order()) {
-            if (element->is_focusable()) {
-                HTML::run_focusing_steps(element, nullptr, HTML::FocusTrigger::Key);
-                return EventResult::Handled;
-            }
-        }
-
-        return EventResult::Dropped;
-    };
-
-    auto node = m_navigable->active_document()->focused_area();
-    if (!node)
-        return set_focus_to_last_focusable_element();
-
-    for (node = node->previous_in_pre_order(); node && !node->is_focusable(); node = node->previous_in_pre_order())
-        ;
-
-    if (!node)
-        return set_focus_to_last_focusable_element();
-
-    HTML::run_focusing_steps(node, nullptr, HTML::FocusTrigger::Key);
-    return EventResult::Handled;
-}
-
-bool EventHandler::fire_click_events(GC::Ref<DOM::Node> node, MouseEventCoordinates const& coordinates, CSSPixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, int click_count)
-{
-    bool run_activation_behavior = false;
-
-    if (button == UIEvents::MouseButton::Primary) {
-        // https://w3c.github.io/pointerevents/#click
-        run_activation_behavior = node->dispatch_event(UIEvents::MouseEvent::create_from_platform_event(HTML::relevant_global_object(*node), m_navigable->active_window_proxy(), UIEvents::EventNames::click, screen_position, coordinates.page_offset, coordinates.viewport_position, coordinates.offset, {}, button, buttons, modifiers, click_count).release_value_but_fixme_should_propagate_errors());
-
-        // https://w3c.github.io/uievents/#event-type-dblclick
-        // This event type MUST be dispatched after the event type click if a click and
-        // double click occur simultaneously, and after the event type mouseup otherwise.
-        if (click_count == 2)
-            node->dispatch_event(UIEvents::MouseEvent::create_from_platform_event(HTML::relevant_global_object(*node), m_navigable->active_window_proxy(), UIEvents::EventNames::dblclick, screen_position, coordinates.page_offset, coordinates.viewport_position, coordinates.offset, {}, button, buttons, modifiers, click_count).release_value_but_fixme_should_propagate_errors());
-    } else {
-        // https://w3c.github.io/pointerevents/#auxclick
-        run_activation_behavior = node->dispatch_event(UIEvents::MouseEvent::create_from_platform_event(HTML::relevant_global_object(*node), m_navigable->active_window_proxy(), UIEvents::EventNames::auxclick, screen_position, coordinates.page_offset, coordinates.viewport_position, coordinates.offset, {}, button, buttons, modifiers, click_count).release_value_but_fixme_should_propagate_errors());
-    }
-
-    return run_activation_behavior;
-}
-
-EventHandler::MouseEventCoordinates EventHandler::compute_mouse_event_coordinates(CSSPixelPoint visual_viewport_position, CSSPixelPoint viewport_position, Layout::Node const& layout_node) const
-{
-    auto page_offset = compute_mouse_event_page_offset(viewport_position);
-    auto scroll_offset = m_navigable->active_document()->navigable()->viewport_scroll_offset();
-    auto offset = compute_mouse_event_offset(visual_viewport_position.translated(scroll_offset), layout_node);
-    return { page_offset, visual_viewport_position, viewport_position, offset };
-}
-
-CSSPixelPoint EventHandler::compute_mouse_event_page_offset(CSSPixelPoint event_client_offset) const
-{
-    // https://w3c.github.io/csswg-drafts/cssom-view/#dom-mouseevent-pagex
-    // FIXME: 1. If the event’s dispatch flag is set, return the horizontal coordinate of the position where the event occurred
-    //           relative to the origin of the initial containing block and terminate these steps.
-
-    // 2. Let offset be the value of the scrollX attribute of the event’s associated Window object, if there is one, or zero otherwise.
-    auto scroll_offset = m_navigable->active_document()->navigable()->viewport_scroll_offset();
-
-    // 3. Return the sum of offset and the value of the event’s clientX attribute.
-    return event_client_offset.translated(scroll_offset);
-}
-
-CSSPixelPoint EventHandler::compute_mouse_event_movement(CSSPixelPoint screen_position) const
-{
-    // https://w3c.github.io/pointerlock/#dom-mouseevent-movementx
-    // The attributes movementX movementY must provide the change in position of the pointer, as if the values of
-    // screenX, screenY, were stored between two subsequent mousemove events eNow and ePrevious and the difference taken
-    // movementX = eNow.screenX-ePrevious.screenX.
-
-    if (!m_mousemove_previous_screen_position.has_value())
-        // When unlocked, the system cursor can exit and re-enter the user agent window. If it does so and the user agent
-        // was not the target of operating system mouse move events then the most recent pointer position will be unknown
-        // to the user agent and movementX/movementY can not be computed and must be set to zero.
-        // FIXME: For this to actually work, m_mousemove_previous_client_offset needs to be cleared when the mouse leaves
-        //        the window.
-        return { 0, 0 };
-
-    return { screen_position.x() - m_mousemove_previous_screen_position.value().x(), screen_position.y() - m_mousemove_previous_screen_position.value().y() };
-}
-
-Layout::Node* EventHandler::validated_wheel_scroll_latch_target_layout_node(DOM::Document& document)
-{
-    if (!m_wheel_scroll_latch.has_value())
-        return nullptr;
-    auto target = m_wheel_scroll_latch->wheel_event_target.ptr();
-    bool target_is_in_document = target && &target->document() == &document && target->is_connected();
-    Layout::Node* layout_node = nullptr;
-    if (target_is_in_document) {
-        auto pseudo_element = m_wheel_scroll_latch->wheel_event_target_pseudo_element;
-        if (!pseudo_element.has_value())
-            layout_node = target->layout_node();
-        else if (auto* element = as_if<DOM::Element>(*target))
-            layout_node = element->pseudo_element_layout_node(*pseudo_element);
-    }
-    if (!layout_node)
-        m_wheel_scroll_latch.clear();
-    return layout_node;
-}
-
-Layout::Node* EventHandler::validated_latched_wheel_scrolling_box()
-{
-    if (!m_wheel_scroll_latch.has_value() || !m_wheel_scroll_latch->scrolling_box.has_value())
-        return nullptr;
-    auto* scrolling_box = m_navigable->layout_node_for_async_scroll_node_stable_id(*m_wheel_scroll_latch->scrolling_box);
-    if (scrolling_box && Painting::has_committed_box(*scrolling_box))
-        return scrolling_box;
-    m_wheel_scroll_latch.clear();
-    return nullptr;
-}
-
-Optional<EventHandler::Target> EventHandler::target_for_mouse_position(CSSPixelPoint position)
+// https://w3c.github.io/input-events/#interface-InputEvent-Attributes
+// "insertReplacementText": insert or replace existing content by means of a spell checker, auto-correct, writing
+// suggestions or similar
+EventResult EventHandler::insert_replacement_text(Utf16String const& text)
 {
     auto document = m_navigable->active_document();
-    if (!document)
-        return {};
+    return document ? from_rust(web_page_insert_replacement_text(*document, text.raw_identity())) : EventResult::Dropped;
+}
 
-    if (auto result = document->hit_test(position); result.has_value()) {
-        return Target {
-            .hit_node = result->hit_node,
-            .arena = result->arena,
-            .chrome_widget = result->chrome_widget,
-            .node = result->dom_node(),
-            .index_in_node = result->index_in_node,
-            .is_text_fragment = result->is_text_fragment,
-        };
+void EventHandler::handle_gamepad_connected(Gamepad::GamepadDescription const& description)
+{
+    auto active_document = m_navigable->active_document();
+    if (active_document)
+        Gamepad::handle_gamepad_connected(*active_document->window(), description);
+
+    for (auto const& child_navigable : m_navigable->child_navigables())
+        child_navigable->event_handler().handle_gamepad_connected(description);
+}
+
+void EventHandler::handle_gamepad_updated(Gamepad::GamepadState const& state)
+{
+    auto active_document = m_navigable->active_document();
+    if (active_document)
+        Gamepad::handle_gamepad_updated(*active_document->window(), state);
+
+    for (auto const& child_navigable : m_navigable->child_navigables())
+        child_navigable->event_handler().handle_gamepad_updated(state);
+}
+
+void EventHandler::handle_gamepad_disconnected(Gamepad::GamepadHandle handle)
+{
+    auto active_document = m_navigable->active_document();
+    if (active_document)
+        Gamepad::handle_gamepad_disconnected(*active_document->window(), handle);
+
+    for (auto const& child_navigable : m_navigable->child_navigables())
+        child_navigable->event_handler().handle_gamepad_disconnected(handle);
+}
+
+void EventHandler::process_auto_scroll(double frame_timestamp)
+{
+    if (!m_navigable->has_scrolling_work(HTML::ScrollingWork::HasAutoScroll) && !m_navigable->has_scrolling_work(HTML::ScrollingWork::HasMiddleButtonScroll))
+        return;
+    web_page_pointers_run_auto_scrolls(pointers(), frame_timestamp);
+}
+
+DOM::RustFFI::EventResult EventHandler::key_input_step(DOM::Node* node, DOM::RustFFI::EventHandlerStep step, u32 modifiers)
+{
+    using Step = DOM::RustFFI::EventHandlerStep;
+    auto& document = as<DOM::Document>(*node);
+    auto navigable = document.navigable();
+    if (!navigable)
+        return DOM::RustFFI::EventResult::Dropped;
+    auto& handler = navigable->event_handler();
+    PointerInputOutcome outcome {};
+    switch (step) {
+    case Step::ShowKeyboardContextMenu:
+        web_page_pointers_open_keyboard_context_menu(handler.pointers(), modifiers, outcome);
+        return to_rust(handler.finish_pointer_input(EventResult::Handled, outcome, 0, modifiers, nullptr));
+    case Step::RequestFullyExitFullscreen:
+        navigable->page().client().page_did_request_fully_exit_fullscreen();
+        return DOM::RustFFI::EventResult::Handled;
+    case Step::IsMiddleButtonScrolling:
+        return navigable->has_scrolling_work(HTML::ScrollingWork::HasMiddleButtonScroll) ? DOM::RustFFI::EventResult::Handled : DOM::RustFFI::EventResult::Accepted;
+    case Step::StopMiddleButtonScroll:
+        handler.stop_middle_button_scroll();
+        return DOM::RustFFI::EventResult::Handled;
+    case Step::Paste:
+        return to_rust(handler.perform_paste_action(Clipboard::PasteMode::AllMimeTypes));
+    case Step::PastePlainText:
+        return to_rust(handler.perform_paste_action(Clipboard::PasteMode::PlainTextOnly));
+    case Step::DismissTextFragmentIndication:
+        if (!DOM::RustFFI::rust_html_has_text_fragment_ranges(&document))
+            return DOM::RustFFI::EventResult::Accepted;
+        DOM::RustFFI::rust_html_dismiss_text_fragment_indication(&document);
+        document.set_needs_repaint(Badge<EventHandler> {});
+        return DOM::RustFFI::EventResult::Handled;
     }
-    return {};
+    VERIFY_NOT_REACHED();
 }
 
 GC::Ptr<DOM::Node> EventHandler::target_node_for_mouse_position(CSSPixelPoint position)
 {
-    auto target = target_for_mouse_position(position);
-    if (!target.has_value())
-        return {};
-
-    return target->dom_node();
+    return web_page_pointers_node_at(pointers(), position);
 }
 
-GC::Ptr<DOM::Node> EventHandler::focus_candidate_for_position(CSSPixelPoint visual_viewport_position) const
+GC::Ptr<DOM::Range> EventHandler::dictionary_lookup_range_at(CSSPixelPoint visual_viewport_position)
 {
-    auto exact_hit = m_navigable->active_document()->hit_test(visual_viewport_position);
-    if (!exact_hit.has_value())
-        return {};
-
-    auto focus_dom_node = exact_hit->dom_node();
-
-    while (focus_dom_node && !focus_dom_node->is_focusable())
-        focus_dom_node = focus_dom_node->parent_or_shadow_host();
-
-    return focus_dom_node;
+    return web_page_pointers_dictionary_lookup_range_at(pointers(), visual_viewport_position);
 }
 
-#if defined(AK_OS_MACOS)
-static bool selection_contains_position(DOM::Document&, Painting::CaretPosition const&);
-#endif
-
-void EventHandler::run_mousedown_default_actions(DOM::Document& document, CSSPixelPoint visual_viewport_position, unsigned button, unsigned modifiers, int click_count)
+void EventHandler::run_activation_behavior(DOM::Node const& node, unsigned button, unsigned modifiers)
 {
-    if (m_middle_button_scroll_handler) {
-        m_middle_button_scroll_handler = nullptr;
-        return;
-    }
-
-    if (button == UIEvents::MouseButton::Middle) {
-        if (!m_navigable->page().enable_autoscroll())
-            return;
-
-        auto hit = document.hit_test(visual_viewport_position);
-        if (!hit.has_value())
-            return;
-
-        for (GC::Ptr<DOM::Node const> node = hit->dom_node(); node; node = node->parent_or_shadow_host_node()) {
-            if (node->is_editable_or_editing_host() || is<HTML::FormAssociatedTextControlElement>(*node))
-                return;
-            if (auto const* element = as_if<DOM::Element>(*node); element && element->creates_a_hyperlink())
-                return;
-        }
-
-        if (auto* hit_layout_node = hit->layout_node()) {
-            if (auto container = MiddleButtonScrollHandler::find_scrollable_ancestor(document, *hit_layout_node))
-                m_middle_button_scroll_handler = make<MiddleButtonScrollHandler>(*container, visual_viewport_position);
-        }
-
-        return;
-    }
-
-    if (button != UIEvents::MouseButton::Primary)
-        return;
-#if defined(AK_OS_MACOS)
-    if (modifiers & UIEvents::KeyModifier::Mod_Ctrl)
-        return;
-#endif
-
-    auto caret_position = prepare_mouse_selection(document, visual_viewport_position);
-    if (!caret_position.has_value())
-        return;
-
-    // https://drafts.csswg.org/css-ui/#valdef-user-select-none
-    // Attempting to start a selection in an element where user-select is none, such as by clicking in it or starting a
-    // drag in it, must not cause a pre-existing selection to become unselected or to be affected in any way.
-    auto user_select = user_select_used_value_for_caret_position(*caret_position);
-    if (user_select == CSS::UserSelect::None)
-        return;
-
-#if defined(AK_OS_MACOS)
-    if (click_count == 1 && !(modifiers & UIEvents::KeyModifier::Mod_Shift) && selection_contains_position(document, *caret_position)) {
-        m_mousedown_preserved_selection = true;
-        return;
-    }
-#endif
-
-    auto selection_started = [&] {
-        if (click_count == 3)
-            return initiate_paragraph_selection(document, *caret_position, user_select);
-        if (click_count == 2)
-            return initiate_word_selection(document, *caret_position, user_select);
-
-        return initiate_character_selection(document, *caret_position, user_select, modifiers & UIEvents::KeyModifier::Mod_Shift);
-    }();
-    if (!selection_started)
-        return;
-    VERIFY(m_selection_mode != SelectionMode::None);
-
-    // NB: Initiating the selection may run script (setting a selection inside an editing host runs the focusing
-    //     steps on it), which may have rebuilt the layout tree and invalidated the caret position's box.
-    if (auto* caret_layout_node = caret_position->layout_node()) {
-        if (auto container = AutoScrollHandler::find_scrollable_ancestor(*caret_layout_node))
-            m_auto_scroll_handler = make<AutoScrollHandler>(m_navigable, *container);
-    }
-}
-
-Optional<Painting::CaretPosition> EventHandler::prepare_mouse_selection(DOM::Document& document, CSSPixelPoint visual_viewport_position)
-{
-    document.update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseDown);
-    if (!has_committed_root_box())
-        return {};
-
-    // https://html.spec.whatwg.org/multipage/interaction.html#data-model:click-focusable-5
-    // When a user activates a click focusable focusable area, the user agent must run the focusing steps on that
-    // focusable area with focus trigger set to "click".
-    // NOTE: Note that focusing is not an activation behavior, i.e. calling the click() method on an element or
-    //       dispatching a synthetic click event on it won't cause the element to get focused.
-    GC::Ptr<DOM::Node> editable_hit_node_before_focus;
-    if (auto hit_before_focus = document.hit_test(visual_viewport_position); hit_before_focus.has_value()) {
-        if (auto* hit_node = hit_before_focus->dom_node())
-            editable_hit_node_before_focus = *hit_node;
-    }
-    auto editing_host_before_focus = editable_hit_node_before_focus ? associated_descendant_editing_host(*editable_hit_node_before_focus) : nullptr;
-
-    auto focus_candidate = editing_host_before_focus;
-    if (!focus_candidate)
-        focus_candidate = focus_candidate_for_position(visual_viewport_position);
-    if (focus_candidate)
-        HTML::run_focusing_steps(focus_candidate, nullptr, HTML::FocusTrigger::Click);
-    else if (auto focused_area = document.focused_area())
-        HTML::run_unfocusing_steps(focused_area);
-
-    // NB: Focusing may have invalidated layout.
-    document.update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseDown);
-    if (!has_committed_root_box())
-        return {};
-
-    // NB: Now we can do selection with a caret-position hit test. The pre-focus hit node is only preferred while it
-    //     is still connected; focus handlers may have replaced it (e.g. an editor placeholder swapped for the real
-    //     editing host), in which case the fresh hit test result points at the replacement.
-    // NB: Text control padding belongs to the host element, while the selectable text lives in its user-agent shadow
-    //     tree. Constrain the hit test to that text so padding clicks snap to its closest caret position.
-    Optional<Painting::CaretPosition> caret_position;
-    if (auto* text_control = as_if<HTML::FormAssociatedTextControlElement>(document.focused_area().ptr()); text_control && editable_hit_node_before_focus) {
-        auto& text_control_element = text_control->text_control_to_html_element();
-        if (text_control_element.is_shadow_including_inclusive_ancestor_of(*editable_hit_node_before_focus)) {
-            if (auto selection_scope = text_control->mouse_selection_scope())
-                caret_position = document.caret_position_from_point_for_selection(visual_viewport_position, selection_scope);
-        }
-    }
-    if (!caret_position.has_value())
-        caret_position = document.caret_position_from_point_for_selection_start(visual_viewport_position);
-    if (editable_hit_node_before_focus && editable_hit_node_before_focus->is_connected() && editing_host_before_focus && should_use_caret_position_from_editable_hit_node(caret_position, *editable_hit_node_before_focus, *editing_host_before_focus)) {
-        if (auto caret_position_from_hit_node = caret_position_from_editable_hit_node(*editable_hit_node_before_focus); caret_position_from_hit_node.has_value())
-            caret_position = caret_position_from_hit_node;
-    }
-    if (!caret_position.has_value())
-        return {};
-
-    return caret_position;
-}
-
-#if defined(AK_OS_MACOS)
-bool EventHandler::select_word_for_dictionary_lookup(CSSPixelPoint visual_viewport_position)
-{
-    auto document = m_navigable->active_document();
-    if (!document)
-        return false;
-
-    document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseDown);
-    if (!has_committed_root_box())
-        return false;
-
-    auto result = target_for_mouse_position(visual_viewport_position);
-    if (!result.has_value())
-        return false;
-
-    auto* target_layout_node = result->layout_node();
-    if (!target_layout_node)
-        return false;
-
-    if (auto dispatch_result = dispatch_event_to_nested_navigable(*target_layout_node, result->dom_node(), visual_viewport_position, nullptr, [](EventHandler& event_handler, CSSPixelPoint position) -> EventResult {
-            return event_handler.select_word_for_dictionary_lookup(position) ? EventResult::Handled : EventResult::Dropped;
-        });
-        dispatch_result.has_value()) {
-        return *dispatch_result == EventResult::Handled;
-    }
-
-    return select_word_at_position(*document, visual_viewport_position);
-}
-
-static bool form_control_selection_contains_position(InputEventsTarget& target, Painting::CaretPosition const& caret_position)
-{
-    auto cell = target.as_cell();
-    if (!is<DOM::Node>(*cell))
-        return false;
-
-    auto& node = as<DOM::Node>(*cell);
-    auto const* form_control = as_if<HTML::FormAssociatedTextControlElement>(node);
-    if (!form_control)
-        return false;
-
-    auto selection_start = form_control->selection_start();
-    auto selection_end = form_control->selection_end();
-    return selection_start != selection_end
-        && caret_position.boundary.offset >= selection_start
-        && caret_position.boundary.offset <= selection_end;
-}
-
-static bool selection_contains_position(DOM::Document& document, Painting::CaretPosition const& caret_position)
-{
-    if (auto* target = document.active_input_events_target(&*caret_position.boundary.node)) {
-        if (form_control_selection_contains_position(*target, caret_position))
-            return true;
-    }
-
-    auto selection = document.get_selection();
-    if (!selection || selection->is_collapsed())
-        return false;
-
-    auto range = selection->range();
-    if (!range)
-        return false;
-
-    auto contains_position = range->is_point_in_range(*caret_position.boundary.node, caret_position.boundary.offset);
-    if (contains_position.is_error())
-        return false;
-
-    return contains_position.value();
-}
-
-bool EventHandler::select_word_at_position(DOM::Document& document, CSSPixelPoint visual_viewport_position)
-{
-    auto caret_position = prepare_mouse_selection(document, visual_viewport_position);
-    if (!caret_position.has_value())
-        return false;
-
-    if (selection_contains_position(document, *caret_position))
-        return true;
-
-    auto user_select = user_select_used_value_for_caret_position(*caret_position);
-    if (user_select == CSS::UserSelect::None)
-        return false;
-
-    if (initiate_word_selection(document, *caret_position, user_select)) {
-        stop_updating_selection();
-        return true;
-    }
-    return false;
-}
-
-void EventHandler::start_selection_from_preserved_mousedown(DOM::Document& document)
-{
-    m_mousedown_preserved_selection = false;
-
-    if (!m_mousedown_visual_viewport_position.has_value())
-        return;
-
-    auto caret_position = prepare_mouse_selection(document, *m_mousedown_visual_viewport_position);
-    if (!caret_position.has_value())
-        return;
-
-    auto user_select = user_select_used_value_for_caret_position(*caret_position);
-    if (user_select == CSS::UserSelect::None)
-        return;
-
-    if (!initiate_character_selection(document, *caret_position, user_select, false))
-        return;
-
-    if (auto* caret_layout_node = caret_position->layout_node()) {
-        if (auto container = AutoScrollHandler::find_scrollable_ancestor(*caret_layout_node))
-            m_auto_scroll_handler = make<AutoScrollHandler>(m_navigable, *container);
-    }
-}
-
-void EventHandler::finish_selection_from_preserved_mousedown(DOM::Document& document, CSSPixelPoint visual_viewport_position)
-{
-    m_mousedown_preserved_selection = false;
-
-    if (!m_mousedown_visual_viewport_position.has_value() || *m_mousedown_visual_viewport_position != visual_viewport_position)
-        return;
-
-    document.update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseUp);
-    if (!has_committed_root_box())
-        return;
-
-    auto caret_position = document.caret_position_from_point_for_selection_start(visual_viewport_position);
-    if (!caret_position.has_value())
-        return;
-
-    if (auto* target = document.active_input_events_target(&*caret_position->boundary.node)) {
-        target->set_selection_anchor(*caret_position->boundary.node, caret_position->boundary.offset, caret_position->affinity);
-    } else if (auto selection = document.get_selection()) {
-        selection->remove_all_ranges();
-        document.set_needs_repaint(Badge<EventHandler> {}, InvalidateDisplayList::PaintCommands);
-    }
-}
-#endif
-
-void EventHandler::run_activation_behavior(GC::Ref<DOM::Node> node, unsigned button, unsigned modifiers)
-{
-    if (auto const* link = node->enclosing_link_element()) {
+    if (auto const* link = node.enclosing_link_element()) {
         GC::Ref<DOM::Document> document = *m_navigable->active_document();
-        auto href = link->href();
+        auto href = link->hyperlink_href();
 
         if (auto url = document->encoding_parse_url(href); url.has_value()) {
+            // The UI process opens the link in a new tab, but navigates to it from this document — as following it
+            // would, so the request carries the page's origin and referrer.
+            auto const& element = *link;
+            auto navigation = [&] {
+                return HTML::prepare_navigation_from_document(*document, url.release_value(), element.hyperlink_referrer_policy());
+            };
             if (button == UIEvents::MouseButton::Primary && (modifiers & UIEvents::Mod_PlatformCtrl) != 0) {
-                m_navigable->page().client().page_did_click_link(*url, link->target().to_byte_string(), modifiers);
+                m_navigable->page().client().page_did_click_link(navigation(), link->get_attribute_value(HTML::AttributeNames::target).to_byte_string(), modifiers);
             } else if (button == UIEvents::MouseButton::Middle) {
-                m_navigable->page().client().page_did_middle_click_link(*url, link->target().to_byte_string(), modifiers);
+                m_navigable->page().client().page_did_middle_click_link(navigation(), link->get_attribute_value(HTML::AttributeNames::target).to_byte_string(), modifiers);
             }
         }
     }
 }
 
-// https://w3c.github.io/uievents/#maybe-show-context-menu
-void EventHandler::maybe_show_context_menu(GC::Ref<DOM::Node> node, MouseEventCoordinates const& coordinates, CSSPixelPoint screen_position, CSSPixelPoint viewport_position, unsigned buttons, unsigned modifiers)
-{
-    // AD-HOC: Allow the user to bypass custom context menus by holding shift, like Firefox.
-    if ((modifiers & UIEvents::Mod_Shift) == 0) {
-        // 1. Let menuevent = create a PointerEvent with "contextmenu", target
-        // 2. If native is valid, then set MouseEvent attributes from native.
-        auto menuevent = UIEvents::MouseEvent::create_from_platform_event(HTML::relevant_global_object(*node), m_navigable->active_window_proxy(), UIEvents::EventNames::contextmenu, screen_position, coordinates.page_offset, coordinates.viewport_position, coordinates.offset, {}, UIEvents::MouseButton::Secondary, buttons, modifiers).release_value_but_fixme_should_propagate_errors();
+// A URL for the blob of a revoked URL that an element loaded, until the browser process holds the blob.
+class BlobURLForContextMenu {
+    AK_MAKE_NONCOPYABLE(BlobURLForContextMenu);
+    AK_MAKE_NONMOVABLE(BlobURLForContextMenu);
 
-        // 3. Let result = dispatch menuevent at target.
-        bool result = node->dispatch_event(menuevent);
-
-        // 4. If result is true, then show the UA context menu.
-        if (!result)
-            return;
+public:
+    BlobURLForContextMenu(DOM::Document& document, URL::URL const& loaded_url)
+        : m_document(document)
+        , m_url(FileAPI::add_url_for_blob_of_revoked_url(document, loaded_url))
+    {
     }
 
-    // AD-HOC: The context menu will consume our mouseup on macOS, and it seems that Chromium allows the mouseup to be
-    //         eaten by the context menu. Doing this prevents us from ignoring the cursor leaving the window when the
-    //         context menu is open.
-    clear_mousedown_tracking();
+    ~BlobURLForContextMenu()
+    {
+        if (m_url.has_value())
+            m_document->page().client().page_did_remove_blob_url_entries(m_document->relevant_settings_object(), { *m_url });
+    }
 
-    GC::Ref<DOM::Document> document = *m_navigable->active_document();
+    Optional<URL::URL> url() const
+    {
+        if (!m_url.has_value())
+            return {};
+        return URL::Parser::basic_parse(m_url->utf16_view());
+    }
+
+private:
+    GC::Ref<DOM::Document> m_document;
+    Optional<Utf16String> m_url;
+};
+
+void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers)
+{
+    auto document = m_navigable->active_document();
+    if (!document)
+        return;
 
     // NB: Event dispatches above may have run JS that invalidated layout.
     document->update_layout(DOM::UpdateLayoutReason::EventHandlerShowContextMenu);
 
-    // AD-HOC: Retarget the user-agent context menu now that layout has potentially changed.
-    //
-    //         We also prioritize the layout node's DOM node. This gives us the parent of a text fragment instead of
-    //         the containing block. It also gives us the <img> element instead of an associated <map> element that
-    //         other events target, matching how Chromium and WebKit behave.
-    //
-    //         Firefox does not do this retargeting, and also opts not to target an <img> element when the cursor is
-    //         above a <map> element.
-    auto hit = document->hit_test(coordinates.visual_viewport_position);
-    if (!hit.has_value())
+    ContextMenuTarget target {};
+    if (!web_page_find_context_menu_target(menu, target))
         return;
-    GC::Ref<DOM::Node> node_under_pointer = *hit->dom_node();
-    GC::Ref<DOM::Node> node_of_box_under_pointer = node_under_pointer;
-    if (auto* dom_node = hit->layout_node()->dom_node())
-        node_of_box_under_pointer = *dom_node;
-    else if (!is<DOM::Element>(*node_under_pointer)) {
-        if (auto* parent_element = node_under_pointer->parent_or_shadow_host_element())
-            node_of_box_under_pointer = *parent_element;
-    }
+    auto [context_menu_node, image_element, link] = target;
 
     auto local_root_id = m_navigable->local_root()->id();
-    auto page_viewport_position = m_navigable->to_page_position(viewport_position);
-    if (auto const* link = node_under_pointer->enclosing_link_element()) {
-        auto href = link->href();
-        auto url = document->encoding_parse_url(href);
-        if (url.has_value()) {
-            m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Link, .target = const_cast<DOM::Element&>(link->hyperlink_element_utils_element()) });
-            m_navigable->page().client().page_did_request_link_context_menu(local_root_id, page_viewport_position, *url, link->target().to_byte_string(), modifiers);
+    auto page_viewport_position = m_navigable->to_page_position(menu.viewport_position);
+    auto text_range_for = [&](ContextMenuText const& text) -> GC::Ptr<DOM::Range> {
+        if (!text.selected_range || !m_navigable->is_top_level_traversable() || !document->selection_is_eligible_for_text_fragment_generation(*text.selected_range))
+            return nullptr;
+        return text.selected_range->clone_range();
+    };
+
+    Optional<URL::URL> link_url;
+    Optional<ByteString> link_download_filename;
+    if (link) {
+        link_url = document->encoding_parse_url(link->hyperlink_href());
+        link_download_filename = link->attribute(HTML::AttributeNames::download).map([](auto const& filename) {
+            return filename.utf16_view().to_utf8_but_should_be_ported_to_utf16().to_byte_string();
+        });
+    }
+
+    Optional<URL::URL> image_url;
+    if (image_element)
+        image_url = image_element->document().encoding_parse_url(HTML::image_current_src(*image_element));
+
+    if (image_url.has_value()) {
+        bool image_can_be_copied = HTML::shown_image_data_of(*image_element) != nullptr;
+
+        // NB: An image inside a link, or under an image map's link, offers both the image and the link.
+        Optional<HTML::PreparedNavigationDescriptor> link_navigation;
+        if (link_url.has_value())
+            link_navigation = HTML::prepare_navigation_from_document(*document, *link_url, link->hyperlink_referrer_policy());
+
+        Optional<String> image_mime_type;
+        Optional<BlobURLForContextMenu> blob_url;
+        if (auto request = HTML::image_current_shared_resource_request(*image_element)) {
+            image_mime_type = request->image_mime_type();
+            blob_url.emplace(image_element->document(), request->url());
+            if (auto url = blob_url->url(); url.has_value())
+                image_url = url.release_value();
         }
+
+        auto navigation = HTML::prepare_navigation_from_document(image_element->document(), image_url.release_value(), ReferrerPolicy::ReferrerPolicy::EmptyString);
+        m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Image, .target = *image_element, .position = page_viewport_position, .link_url = move(link_url), .image_mime_type = image_mime_type });
+        m_navigable->page().did_request_image_context_menu(image_element->unique_id());
+        m_navigable->page().client().page_did_request_image_context_menu(local_root_id, m_navigable->id(), page_viewport_position, move(navigation), "", modifiers, image_can_be_copied, move(link_navigation), move(link_download_filename), move(image_mime_type), HTML::image_request_settings(*image_element));
+    } else if (link) {
+        // A selected range is only offered when the click lands within it.
+        ContextMenuText text;
+        web_page_pointers_select_text_for_context_menu(pointers(), menu, link.ptr(), text);
+        if (link_url.has_value()) {
+            auto navigation = HTML::prepare_navigation_from_document(*document, link_url.release_value(), link->hyperlink_referrer_policy());
+            Utf16String selected_text;
+            if (text.selected_range)
+                selected_text = m_navigable->selected_text();
+            m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Link, .target = *link, .position = page_viewport_position });
+            m_navigable->page().client().page_did_request_link_context_menu(local_root_id, m_navigable->id(), page_viewport_position, move(navigation), link->get_attribute_value(HTML::AttributeNames::target).to_byte_string(), modifiers, move(selected_text), text_range_for(text), move(link_download_filename));
+        }
+    } else if (is<HTML::HTMLMediaElement>(*context_menu_node)) {
+        auto& media_element = as<HTML::HTMLMediaElement>(*context_menu_node);
+        auto* video_element = as_if<HTML::HTMLVideoElement>(*context_menu_node);
+        auto is_video = video_element != nullptr;
+
+        // A media element without a source, or one whose source does not resolve against the document's base
+        // URL, has no URL to open or copy.
+        Optional<URL::URL> media_url;
+        if (auto const& current_src = HTML::media_current_src(media_element); !current_src.is_empty())
+            media_url = media_element.document().encoding_parse_url(current_src);
+
+        Page::MediaContextMenu menu {
+            .media_url = move(media_url),
+            .is_video = is_video,
+            .is_playing = HTML::is_media_potentially_playing(media_element),
+            .is_muted = HTML::is_media_muted(media_element),
+            .has_user_agent_controls = media_element.has_attribute(HTML::AttributeNames::controls),
+            .is_looping = media_element.has_attribute(HTML::AttributeNames::loop),
+            .is_showing_statistics = HTML::is_media_showing_statistics(media_element),
+            .is_fullscreen = is_video && media_element.is_fullscreen_element(),
+            .is_picture_in_picture = media_element.is_picture_in_picture_element(),
+            .can_enter_picture_in_picture = is_video && HTML::can_enter_picture_in_picture(*video_element),
+            .playback_rate = {},
+        };
+        if (HTML::can_change_media_playback_rate(media_element))
+            menu.playback_rate = HTML::media_playback_rate(media_element);
+
+        Optional<BlobURLForContextMenu> blob_url;
+        if (auto fetched_url = HTML::media_fetched_url(media_element); fetched_url.has_value())
+            blob_url.emplace(media_element.document(), *fetched_url);
+
+        auto navigation = menu.media_url.map([&](auto const& current_src) {
+            auto url = blob_url.has_value() ? blob_url->url() : Optional<URL::URL> {};
+            return HTML::prepare_navigation_from_document(media_element.document(), url.value_or(current_src), ReferrerPolicy::ReferrerPolicy::EmptyString);
+        });
+        m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Media, .target = media_element, .position = page_viewport_position, .media = menu });
+        m_navigable->page().did_request_media_context_menu(media_element.unique_id(), local_root_id, m_navigable->id(), page_viewport_position, "", modifiers, menu, move(navigation), { .cors_setting = HTML::media_cors_setting(media_element) });
     } else {
-        // AD-HOC: Skip up the tree to the first ancestor that is not a UA shadow DOM node, and use its context menu.
-        //         Media elements' controls' shadow DOM nodes should not have their own context menu, but rather
-        //         activate their parent media element's menu.
-        auto context_menu_node = node_of_box_under_pointer;
-        while (auto shadow_root = context_menu_node->containing_shadow_root()) {
-            if (!shadow_root->is_user_agent_internal())
-                break;
-            VERIFY(shadow_root->host() != nullptr);
-            context_menu_node = *shadow_root->host();
-        }
+        ContextMenuText text;
+        web_page_pointers_select_text_for_context_menu(pointers(), menu, nullptr, text);
+        Optional<Utf16String> misspelled_word;
+        if (text.misspelled_word)
+            misspelled_word = Utf16String::adopt_raw(text.misspelled_word);
 
-        if (is<HTML::HTMLImageElement>(*context_menu_node)) {
-            auto& image_element = as<HTML::HTMLImageElement>(*context_menu_node);
-            auto image_url = image_element.document().encoding_parse_url(image_element.current_src());
-            if (image_url.has_value()) {
-                Optional<Gfx::Bitmap const*> bitmap;
-                if (auto frame = image_element.current_image_frame(); frame.has_value())
-                    bitmap = &frame->bitmap();
-
-                m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Image, .target = image_element });
-                m_navigable->page().client().page_did_request_image_context_menu(local_root_id, page_viewport_position, *image_url, "", modifiers, bitmap);
-            }
-        } else if (is<HTML::HTMLMediaElement>(*context_menu_node)) {
-            auto& media_element = as<HTML::HTMLMediaElement>(*context_menu_node);
-            auto is_video = is<HTML::HTMLVideoElement>(*context_menu_node);
-
-            Page::MediaContextMenu menu {
-                .media_url = *media_element.document().encoding_parse_url(media_element.current_src()),
-                .is_video = is_video,
-                .is_playing = media_element.potentially_playing(),
-                .is_muted = media_element.muted(),
-                .has_user_agent_controls = media_element.has_attribute(HTML::AttributeNames::controls),
-                .is_looping = media_element.has_attribute(HTML::AttributeNames::loop),
-                .is_fullscreen = is_video && media_element.is_fullscreen_element(),
-            };
-
-            m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Media, .target = media_element });
-            m_navigable->page().did_request_media_context_menu(media_element.unique_id(), local_root_id, page_viewport_position, "", modifiers, menu);
-        } else {
-            select_context_menu_text(document, coordinates.visual_viewport_position);
-
-            auto for_input_events_target = document->active_input_events_target() ? ContextMenuForInputEventsTarget::Yes : ContextMenuForInputEventsTarget::No;
-            m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Page, .target = context_menu_node });
-            m_navigable->page().client().page_did_request_context_menu(local_root_id, page_viewport_position, for_input_events_target);
-        }
+        auto for_input_events_target = DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr) ? ContextMenuForInputEventsTarget::Yes : ContextMenuForInputEventsTarget::No;
+        m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Page, .target = *context_menu_node, .position = page_viewport_position });
+        m_navigable->page().client().page_did_request_context_menu(local_root_id, m_navigable->id(), page_viewport_position, for_input_events_target, move(misspelled_word), text_range_for(text));
     }
 }
 
-static bool is_middle_click_paste_target(DOM::Node const& node)
+SelectionDragForLanes EventHandler::selection_drag_for_lanes() const
 {
-    if (node.is_editable_or_editing_host())
-        return true;
-
-    return node.find_in_shadow_including_ancestry([](DOM::Node const& node) {
-        if (auto const* input_element = as_if<HTML::HTMLInputElement>(node))
-            return input_element->has_selectable_text();
-        return is<HTML::HTMLTextAreaElement>(node);
-    }) != nullptr;
+    SelectionDragForLanes drag;
+    if (m_pointers)
+        web_page_pointers_selection_drag_for_lanes(*m_pointers, drag);
+    return drag;
 }
 
-static DOM::BoundaryPoint choose_caret_boundary_for_selection_focus(Painting::CaretPosition const& caret_position, DOM::BoundaryPoint anchor)
+// https://w3c.github.io/pointerevents/#firing-events-using-the-pointerevent-interface
+EventResult EventHandler::handle_pointer_event(Web::MouseEvent const& input, CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, Optional<RemoteInputEventTarget>& remote_target)
 {
-    // Atomic and replaced boxes expose both DOM edges as possible caret positions. When extending a selection,
-    // use the edge that keeps the new focus on the side of the box away from the existing anchor.
-    if (!caret_position.secondary_boundary.has_value())
-        return caret_position.boundary;
+    auto const* properties = input.pointer_data.ptr();
+    VERIFY(properties && properties->pointer_type != PointerType::Mouse);
+    if (input.type == Web::MouseEvent::Type::MouseWheel)
+        return EventResult::Dropped;
+    if (properties->pointer_id <= UIEvents::mouse_pointer_id)
+        return EventResult::Dropped;
 
-    auto primary_boundary = caret_position.boundary;
-    auto secondary_boundary = caret_position.secondary_boundary.value();
-    if (&anchor.node->shadow_including_root() != &primary_boundary.node->shadow_including_root()
-        || &anchor.node->shadow_including_root() != &secondary_boundary.node->shadow_including_root())
-        return primary_boundary;
-
-    auto anchor_to_primary = DOM::position_of_boundary_point_relative_to_other_boundary_point(anchor, primary_boundary);
-    auto anchor_to_secondary = DOM::position_of_boundary_point_relative_to_other_boundary_point(anchor, secondary_boundary);
-    auto primary_to_secondary = DOM::position_of_boundary_point_relative_to_other_boundary_point(primary_boundary, secondary_boundary);
-
-    if (anchor_to_primary == DOM::RelativeBoundaryPointPosition::Before && anchor_to_secondary == DOM::RelativeBoundaryPointPosition::Before)
-        return primary_to_secondary == DOM::RelativeBoundaryPointPosition::Before ? secondary_boundary : primary_boundary;
-
-    if (anchor_to_primary == DOM::RelativeBoundaryPointPosition::After && anchor_to_secondary == DOM::RelativeBoundaryPointPosition::After)
-        return primary_to_secondary == DOM::RelativeBoundaryPointPosition::Before ? primary_boundary : secondary_boundary;
-
-    return primary_boundary;
-}
-
-bool EventHandler::maybe_request_paste_for_middle_click(DOM::Document& document, CSSPixelPoint visual_viewport_position)
-{
-    auto& page = m_navigable->page();
-    if (!page.enable_primary_paste())
-        return false;
-
-    auto caret_position = document.caret_position_from_point(visual_viewport_position);
-    if (!caret_position.has_value())
-        return false;
-
-    auto hit_node = caret_position->boundary.node;
-    if (!is_middle_click_paste_target(*hit_node))
-        return false;
-
-    if (auto focus_candidate = focus_candidate_for_position(visual_viewport_position))
-        HTML::run_focusing_steps(focus_candidate, nullptr, HTML::FocusTrigger::Click);
-    else if (auto editing_host = hit_node->editing_host())
-        HTML::run_focusing_steps(editing_host, nullptr, HTML::FocusTrigger::Click);
-
-    auto* target = document.active_input_events_target(&*hit_node);
-    if (!target)
-        return false;
-
-    target->set_selection_anchor(*hit_node, caret_position->boundary.offset);
-    page.client().page_did_request_primary_paste();
-    return true;
-}
-
-// https://drafts.csswg.org/css-ui/#propdef-user-select
-static void set_user_selection(GC::Ptr<DOM::Node> anchor_node, size_t anchor_offset, GC::Ptr<DOM::Node> focus_node, size_t focus_offset, GC::Ptr<Selection::Selection> selection, CSS::UserSelect user_select)
-{
-    auto move_focus_before_node = [&](GC::Ref<DOM::Node> node) -> bool {
-        if (!node->parent())
-            return false;
-        focus_node = *node->parent();
-        focus_offset = node->index();
-        return true;
+    PointerInput pointer_input {
+        .properties = properties,
+        .visual_viewport_position = visual_viewport_position,
+        .screen_position = screen_position,
+        .button = to_underlying(input.button),
+        .buttons = to_underlying(input.buttons),
+        .modifiers = static_cast<u32>(input.modifiers),
+        .type = input.type,
     };
-
-    auto move_focus_after_node = [&](GC::Ref<DOM::Node> node) -> bool {
-        if (!node->parent())
-            return false;
-        focus_node = *node->parent();
-        focus_offset = node->index() + 1;
-        return true;
-    };
-
-    // https://drafts.csswg.org/css-ui/#valdef-user-select-contain
-    // NB: This is clamping the focus node to any node with user-select: contain that stands between it and the anchor node.
-    if (focus_node != anchor_node) {
-        // UAs must not allow a selection which is started in this element to be extended outside of this element.
-        auto potential_contain_node = anchor_node;
-
-        // NB: The way we do this is searching up the tree from the anchor, to find 'this element', i.e. its nearest
-        //     contain ancestor. We stop the search early when we reach an element that contains both the anchor and the
-        //     focus node, as this means they are inside the same contain element, or not in a contain element at all.
-        //     This takes care of the "selection trying to escape from a contain" case.
-        while (
-            (!potential_contain_node->is_element() || potential_contain_node->user_select_used_value() != CSS::UserSelect::Contain) && potential_contain_node->parent() && !potential_contain_node->is_inclusive_ancestor_of(*focus_node)) {
-            potential_contain_node = potential_contain_node->parent();
-        }
-
-        if (
-            potential_contain_node->is_element() && potential_contain_node->user_select_used_value() == CSS::UserSelect::Contain && !potential_contain_node->is_inclusive_ancestor_of(*focus_node)) {
-            if (focus_node->is_before(*potential_contain_node)) {
-                focus_offset = 0;
-            } else {
-                focus_offset = potential_contain_node->length();
-            }
-            focus_node = potential_contain_node;
-            // NB: Prevents this from being handled again further down
-            user_select = CSS::UserSelect::Contain;
-        } else {
-            // A selection started outside of this element must not end in this element. If the user attempts to create
-            // such a selection, the UA must instead end the selection range at the element boundary.
-
-            // NB: This branch takes care of the "selection trying to intrude into a contain" case. This is done by
-            //     searching up the tree from the focus node, to see if there is a contain element between it and the
-            //     common ancestor that also includes the anchor. We stop once reaching target_node, which is the common
-            //     ancestor identified in step 1. If target_node wasn't a common ancestor, we would not be here.
-            auto target_node = potential_contain_node;
-            potential_contain_node = focus_node;
-            while (
-                (!potential_contain_node->is_element() || potential_contain_node->user_select_used_value() != CSS::UserSelect::Contain) && potential_contain_node->parent() && potential_contain_node != target_node) {
-                potential_contain_node = potential_contain_node->parent();
-            }
-            if (
-                potential_contain_node->is_element() && potential_contain_node->user_select_used_value() == CSS::UserSelect::Contain && !potential_contain_node->is_inclusive_ancestor_of(*anchor_node)) {
-                if (potential_contain_node->is_before(*anchor_node)) {
-                    if (!move_focus_after_node(*potential_contain_node))
-                        return;
-                } else {
-                    if (!move_focus_before_node(*potential_contain_node))
-                        return;
-                }
-                // NB: Prevents this from being handled again further down
-                user_select = CSS::UserSelect::Contain;
-            }
-        }
-    }
-
-    switch (user_select) {
-    case CSS::UserSelect::None:
-        // https://drafts.csswg.org/css-ui/#valdef-user-select-none
-
-        // The UA must not allow selections to be started in this element.
-        if (anchor_node == focus_node) {
-            return;
-        }
-
-        // A selection started outside of this element must not end in this element. If the user attempts to create such
-        // a selection, the UA must instead end the selection range at the element boundary.
-        while (focus_node->parent() && focus_node->parent()->user_select_used_value() == CSS::UserSelect::None) {
-            focus_node = focus_node->parent();
-        }
-        if (focus_node->is_before(*anchor_node)) {
-            auto none_element = focus_node;
-            if (!move_focus_after_node(*none_element))
-                return;
-        } else {
-            if (!move_focus_before_node(*focus_node))
-                return;
-        }
-        break;
-    case CSS::UserSelect::All:
-        // https://drafts.csswg.org/css-ui/#valdef-user-select-all
-
-        // The content of the element must be selected atomically: If a selection would contain part of the element,
-        // then the selection must contain the entire element including all its descendants. If the element is selected
-        // and the used value of 'user-select' on its parent is 'all', then the parent must be included in the selection,
-        // recursively.
-        while (focus_node->parent() && focus_node->parent()->user_select_used_value() == CSS::UserSelect::All) {
-            if (anchor_node == focus_node) {
-                anchor_node = focus_node->parent();
-            }
-            focus_node = focus_node->parent();
-        }
-
-        if (focus_node == anchor_node) {
-            if (anchor_offset > focus_offset) {
-                anchor_offset = focus_node->length();
-                focus_offset = 0;
-            } else {
-                anchor_offset = 0;
-                focus_offset = focus_node->length();
-            }
-        } else if (focus_node->is_before(*anchor_node)) {
-            focus_offset = 0;
-        } else {
-            focus_offset = focus_node->length();
-        }
-        break;
-    case CSS::UserSelect::Contain:
-        // NB: This is handled at the start of this function
-        break;
-    case CSS::UserSelect::Text:
-        // https://drafts.csswg.org/css-ui/#valdef-user-select-text
-        // The element imposes no constraint on the selection.
-        break;
-    case CSS::UserSelect::Auto:
-        VERIFY_NOT_REACHED();
-        break;
-    }
-
-    (void)selection->set_base_and_extent(*anchor_node, anchor_offset, *focus_node, focus_offset);
+    PointerInputOutcome outcome {};
+    auto result = from_rust(web_page_pointers_handle_input(pointers(), pointer_input, outcome));
+    return finish_pointer_input(result, outcome, pointer_input.button, pointer_input.modifiers, &remote_target);
 }
 
-bool EventHandler::initiate_character_selection(DOM::Document& document, Painting::CaretPosition const& caret_position, CSS::UserSelect user_select, bool shift_held)
+void EventHandler::end_primary_press(Badge<Page>)
 {
-    auto hit_node = caret_position.boundary.node;
-
-    size_t index = caret_position.boundary.offset;
-    if (InputEventsTarget* active_target = document.active_input_events_target(&*hit_node)) {
-        m_mouse_selection_target = active_target;
-
-        if (shift_held)
-            active_target->set_selection_focus(*hit_node, index, caret_position.affinity);
-        else
-            active_target->set_selection_anchor(*hit_node, index, caret_position.affinity);
-    } else {
-        m_mouse_selection_target = nullptr;
-
-        if (auto selection = document.get_selection()) {
-            if (auto anchor_node = selection->anchor_node(); anchor_node && shift_held)
-                set_user_selection(*anchor_node, selection->anchor_offset(), *hit_node, index, selection, user_select);
-            else
-                set_user_selection(*hit_node, index, *hit_node, index, selection, user_select);
-        }
-    }
-
-    m_selection_mode = SelectionMode::Character;
-    return true;
-}
-
-bool EventHandler::initiate_word_selection(DOM::Document& document, Painting::CaretPosition const& caret_position, CSS::UserSelect user_select)
-{
-    if (!is<DOM::Text>(*caret_position.boundary.node))
-        return false;
-
-    auto& hit_node = as<DOM::Text>(*caret_position.boundary.node);
-    auto hit_index = caret_position.boundary.offset;
-    auto const* hit_layout_text_node = as_if<Layout::TextNode>(hit_node.unsafe_layout_node());
-    if (!hit_layout_text_node)
-        return false;
-
-    auto word_range = hit_layout_text_node->word_range_at(hit_index);
-    auto previous_boundary = word_range.start;
-    auto next_boundary = word_range.start + word_range.length;
-
-    m_selection_mode = SelectionMode::Word;
-    m_selection_origin = DOM::Range::create(hit_node, previous_boundary, hit_node, next_boundary);
-
-    if (auto* target = document.active_input_events_target(&hit_node)) {
-        m_mouse_selection_target = target;
-        target->set_selection_anchor(hit_node, previous_boundary);
-        target->set_selection_focus(hit_node, next_boundary);
-    } else if (auto selection = document.get_selection()) {
-        m_mouse_selection_target = nullptr;
-        set_user_selection(hit_node, previous_boundary, hit_node, next_boundary, selection, user_select);
-    }
-
-    m_selection_mode = SelectionMode::Word;
-    return true;
-}
-
-// Find paragraph boundaries for triple-click selection. A paragraph is delimited by block nodes or <br> elements.
-static GC::Ref<DOM::Range> find_paragraph_range(DOM::Text& text_node, WebIDL::UnsignedLong offset)
-{
-    GC::Ptr<DOM::Node> start_node = text_node;
-    WebIDL::UnsignedLong start_offset = offset;
-    GC::Ptr<DOM::Node> end_node = text_node;
-    WebIDL::UnsignedLong end_offset = offset;
-
-    // Walk backwards to find the paragraph start (a block boundary point).
-    if (!Editing::is_block_start_point({ *start_node, start_offset })) {
-        do {
-            if (start_offset == 0) {
-                start_offset = start_node->index();
-                start_node = start_node->parent();
-            } else {
-                --start_offset;
-            }
-        } while (start_node && !Editing::is_block_boundary_point({ *start_node, start_offset }));
-    }
-
-    // Walk forwards to find the paragraph end (a block boundary point).
-    if (!Editing::is_block_end_point({ *end_node, end_offset })) {
-        do {
-            if (end_offset == end_node->length()) {
-                end_offset = end_node->index() + 1;
-                end_node = end_node->parent();
-            } else {
-                ++end_offset;
-            }
-        } while (end_node && !Editing::is_block_boundary_point({ *end_node, end_offset }));
-    }
-
-    // Fallback if we couldn't find boundaries.
-    if (!start_node) {
-        start_node = text_node;
-        start_offset = 0;
-    }
-    if (!end_node) {
-        end_node = text_node;
-        end_offset = text_node.length();
-    }
-
-    return DOM::Range::create(*start_node, start_offset, *end_node, end_offset);
-}
-
-bool EventHandler::initiate_paragraph_selection(DOM::Document& document, Painting::CaretPosition const& caret_position, CSS::UserSelect user_select)
-{
-    if (!is<DOM::Text>(*caret_position.boundary.node))
-        return false;
-
-    auto& hit_node = as<DOM::Text>(*caret_position.boundary.node);
-    size_t hit_index = caret_position.boundary.offset;
-
-    // For input/textarea elements, select the current line (delimited by newlines).
-    if (auto* target = document.active_input_events_target(&hit_node)) {
-        auto text = hit_node.data().utf16_view();
-        auto line_start = find_line_start(text, hit_index);
-        auto line_end = find_line_end(text, hit_index);
-
-        m_selection_mode = SelectionMode::Paragraph;
-        m_selection_origin = DOM::Range::create(hit_node, line_start, hit_node, line_end);
-        m_mouse_selection_target = target;
-        target->set_selection_anchor(hit_node, line_start);
-        target->set_selection_focus(hit_node, line_end);
-    } else if (auto selection = document.get_selection()) {
-        // For regular content, find paragraph boundaries within the containing block.
-        m_selection_origin = find_paragraph_range(hit_node, hit_index);
-
-        m_selection_mode = SelectionMode::Paragraph;
-        m_mouse_selection_target = nullptr;
-
-        set_user_selection(m_selection_origin->start_container(), m_selection_origin->start_offset(), *m_selection_origin->end_container(), m_selection_origin->end_offset(), selection, user_select);
-    }
-
-    m_selection_mode = SelectionMode::Paragraph;
-    return true;
-}
-
-bool EventHandler::select_context_menu_text(DOM::Document& document, CSSPixelPoint visual_viewport_position)
-{
-    auto caret_position = document.caret_position_from_point_for_selection_start(visual_viewport_position);
-    if (!caret_position.has_value())
-        return false;
-
-    auto is_inside_current_selection = [](DOM::Document& document, Painting::CaretPosition const& caret_position) {
-        auto selection = document.get_selection();
-        if (!selection || selection->is_collapsed())
-            return false;
-
-        auto range = selection->range();
-        if (!range)
-            return false;
-
-        auto position = range->compare_point(caret_position.boundary.node, caret_position.boundary.offset);
-        if (position.is_error())
-            return false;
-
-        return position.value() == 0;
-    };
-
-    if (is_inside_current_selection(document, *caret_position))
-        return false;
-
-    auto user_select = user_select_used_value_for_caret_position(*caret_position);
-    if (user_select == CSS::UserSelect::None)
-        return false;
-
-    auto selected_text = select_context_menu_url_token(document, *caret_position, user_select)
-        || initiate_word_selection(document, *caret_position, user_select);
-    if (selected_text)
-        stop_updating_selection();
-    return selected_text;
-}
-
-bool EventHandler::select_context_menu_url_token(DOM::Document& document, Painting::CaretPosition const& caret_position, CSS::UserSelect user_select)
-{
-    auto* hit_node = as_if<DOM::Text>(*caret_position.boundary.node);
-    if (!hit_node)
-        return false;
-
-    if (hit_node->is_password_input())
-        return false;
-
-    auto const& text = hit_node->data();
-    auto length = text.length_in_code_units();
-    auto hit_index = min(caret_position.boundary.offset, length);
-    if (length == 0)
-        return false;
-
-    auto is_url_code_unit = [](char16_t code_unit) {
-        if (code_unit > 0x7f)
-            return false;
-        if (is_ascii_space(code_unit))
-            return false;
-        return !first_is_one_of(code_unit, '"', '\'', '`', '<', '>');
-    };
-
-    auto is_url_leading_punctuation = [](char16_t code_unit) {
-        return first_is_one_of(code_unit, '"', '\'', '`', '(', '[', '{', '<');
-    };
-
-    auto is_url_trailing_punctuation = [](char16_t code_unit) {
-        return first_is_one_of(code_unit, '"', '\'', '`', '.', ',', ';', ':', '!', '?', ')', ']', '}', '>');
-    };
-
-    size_t token_start = hit_index;
-    while (token_start > 0 && is_url_code_unit(text.code_unit_at(token_start - 1)))
-        --token_start;
-
-    size_t token_end = hit_index;
-    while (token_end < length && is_url_code_unit(text.code_unit_at(token_end)))
-        ++token_end;
-
-    while (token_start < token_end && is_url_leading_punctuation(text.code_unit_at(token_start)))
-        ++token_start;
-    while (token_end > token_start && is_url_trailing_punctuation(text.code_unit_at(token_end - 1)))
-        --token_end;
-
-    if (token_start == token_end)
-        return false;
-
-    constexpr auto url_punctuation = Array<u32, 4> { '.', ':', '/', '@' };
-    if (!text.substring_view(token_start, token_end - token_start).contains_any_of(url_punctuation))
-        return false;
-
-    if (auto* target = document.active_input_events_target(hit_node)) {
-        target->set_selection_anchor(*hit_node, token_start);
-        target->set_selection_focus(*hit_node, token_end);
-    } else if (auto selection = document.get_selection()) {
-        set_user_selection(hit_node, token_start, hit_node, token_end, selection, user_select);
-        document.set_needs_repaint(Badge<EventHandler> {}, InvalidateDisplayList::PaintCommands);
-    }
-
-    return true;
-}
-
-void EventHandler::update_mouse_selection(CSSPixelPoint visual_viewport_position)
-{
-    if (m_selection_mode == SelectionMode::None)
-        return;
-
-    auto clamped_position = m_auto_scroll_handler
-        ? m_auto_scroll_handler->process(visual_viewport_position)
-        : visual_viewport_position;
-    apply_mouse_selection(clamped_position);
-}
-
-void EventHandler::apply_mouse_selection(CSSPixelPoint visual_viewport_position)
-{
-    auto& document = *m_navigable->active_document();
-
-    // Selection driven through an input events target (a text control or editing host) is constrained to that
-    // target's scope, so the selection keeps tracking the mouse after it leaves the target.
-    GC::Ptr<DOM::Node const> constraint_scope;
-    if (m_mouse_selection_target)
-        constraint_scope = m_mouse_selection_target->mouse_selection_scope();
-
-    auto caret_position = document.caret_position_from_point_for_selection(visual_viewport_position, constraint_scope);
-    if (!caret_position.has_value())
-        return;
-
-    auto focus_boundary = caret_position->boundary;
-    GC::Ptr<DOM::Node> anchor_node;
-    Optional<size_t> anchor_offset;
-
-    if (auto selection = document.get_selection(); selection && selection->anchor_node()) {
-        focus_boundary = choose_caret_boundary_for_selection_focus(*caret_position, { *selection->anchor_node(), selection->anchor_offset() });
-    }
-
-    GC::Ref<DOM::Node> focus_node = focus_boundary.node;
-    size_t focus_index = focus_boundary.offset;
-
-    // In word selection mode, extend selection by whole words.
-    if (m_selection_mode == SelectionMode::Word && m_selection_origin && is<DOM::Text>(*focus_node)) {
-        auto& hit_text_node = as<DOM::Text>(*focus_node);
-        auto const* text_layout_node = as_if<Layout::TextNode>(hit_text_node.unsafe_layout_node());
-        if (!text_layout_node)
-            return;
-        auto word_range = text_layout_node->word_range_at(focus_index);
-        auto word_start = word_range.start;
-        auto word_end = word_range.start + word_range.length;
-
-        // Determine cursor position relative to anchor.
-        auto position = m_selection_origin->compare_point(*focus_node, focus_index);
-        if (!position.is_error()) {
-            if (position.value() < 0) {
-                // Cursor is before anchor: select from anchor end to current word start.
-                anchor_node = m_selection_origin->end_container();
-                anchor_offset = m_selection_origin->end_offset();
-                focus_index = word_start;
-            } else if (position.value() > 0) {
-                // Cursor is after anchor: select from anchor start to current word end.
-                anchor_node = m_selection_origin->start_container();
-                anchor_offset = m_selection_origin->start_offset();
-                focus_index = word_end;
-            } else {
-                // Cursor is within anchor: keep original word selected.
-                anchor_node = m_selection_origin->start_container();
-                anchor_offset = m_selection_origin->start_offset();
-                focus_index = m_selection_origin->end_offset();
-            }
-        }
-    }
-
-    // In paragraph selection mode, extend selection by whole lines/paragraphs.
-    if (m_selection_mode == SelectionMode::Paragraph && m_selection_origin && is<DOM::Text>(*focus_node)) {
-        auto& focus_text_node = as<DOM::Text>(*focus_node);
-
-        // For input/textarea, find line boundaries using newline characters.
-        // For regular content, find paragraph boundaries using block elements.
-        GC::Ref<DOM::Range> paragraph_range = m_mouse_selection_target
-            ? DOM::Range::create(focus_text_node, find_line_start(focus_text_node.data().utf16_view(), focus_index),
-                  focus_text_node, find_line_end(focus_text_node.data().utf16_view(), focus_index))
-            : find_paragraph_range(focus_text_node, focus_index);
-
-        // Determine cursor position relative to origin.
-        auto position = m_selection_origin->compare_point(*focus_node, focus_index);
-        if (!position.is_error()) {
-            if (position.value() < 0) {
-                // Cursor is before origin: select from origin end to current paragraph start.
-                anchor_node = m_selection_origin->end_container();
-                anchor_offset = m_selection_origin->end_offset();
-                focus_node = *paragraph_range->start_container();
-                focus_index = paragraph_range->start_offset();
-            } else if (position.value() > 0) {
-                // Cursor is after origin: select from origin start to current paragraph end.
-                anchor_node = m_selection_origin->start_container();
-                anchor_offset = m_selection_origin->start_offset();
-                focus_node = *paragraph_range->end_container();
-                focus_index = paragraph_range->end_offset();
-            } else {
-                // Cursor is within origin: keep original paragraph selected.
-                anchor_node = m_selection_origin->start_container();
-                anchor_offset = m_selection_origin->start_offset();
-                focus_node = *m_selection_origin->end_container();
-                focus_index = m_selection_origin->end_offset();
-            }
-        }
-    }
-
-    if (m_mouse_selection_target) {
-        if (anchor_offset.has_value())
-            m_mouse_selection_target->set_selection_anchor(anchor_node ? *anchor_node : *focus_node, anchor_offset.value());
-        // The hit test affinity only applies when the focus is exactly the hit position; word and paragraph selection
-        // modes override the focus with segment boundaries.
-        auto focus_affinity = m_selection_mode == SelectionMode::Character
-                && focus_node == caret_position->boundary.node && focus_index == caret_position->boundary.offset
-            ? caret_position->affinity
-            : TextAffinity::Downstream;
-        m_mouse_selection_target->set_selection_focus(*focus_node, focus_index, focus_affinity);
-    } else {
-        if (auto selection = document.get_selection()) {
-            auto selection_anchor_node = anchor_node ? anchor_node : selection->anchor_node();
-            if (selection_anchor_node) {
-                if (&selection_anchor_node->root() == &focus_node->root()) {
-                    auto selection_anchor_offset = anchor_offset.has_value() ? anchor_offset.value() : selection->anchor_offset();
-                    set_user_selection(*selection_anchor_node, selection_anchor_offset, *focus_node, focus_index, selection, user_select_used_value_for_caret_position(*caret_position));
-                }
-            } else {
-                set_user_selection(*focus_node, focus_index, *focus_node, focus_index, selection, user_select_used_value_for_caret_position(*caret_position));
-            }
-
-            document.set_needs_repaint(Badge<EventHandler> {}, InvalidateDisplayList::PaintCommands);
-        }
-    }
-}
-
-static void set_node_and_ancestors_being_activated(GC::Ptr<DOM::Node>, bool);
-
-void EventHandler::clear_mousedown_tracking()
-{
-    if (m_mousedown_target)
-        set_node_and_ancestors_being_activated(m_mousedown_target.ptr(), false);
-
-    m_mousedown_target = nullptr;
-    m_mousedown_visual_viewport_position = {};
-    m_mousedown_click_count = 0;
-    m_mousedown_target_is_drag_candidate = false;
-#if defined(AK_OS_MACOS)
-    m_mousedown_preserved_selection = false;
-#endif
-}
-
-void EventHandler::stop_updating_selection()
-{
-    m_selection_mode = SelectionMode::None;
-    m_selection_origin = {};
-    m_mouse_selection_target = nullptr;
-
-    m_auto_scroll_handler = nullptr;
+    release_mouse(MouseRelease::PrimaryButtonReleasedElsewhere);
 }
 
 void EventHandler::reset_mouse_input_tracking(Badge<Page>)
 {
-    clear_mousedown_tracking();
-    stop_updating_selection();
-    m_wheel_scroll_latch.clear();
+    release_mouse(MouseRelease::PressEndedElsewhere);
 }
 
-// https://html.spec.whatwg.org/multipage/interactive-elements.html#run-light-dismiss-activities
-static void light_dismiss_activities(UIEvents::PointerEvent const& event, GC::Ref<DOM::Node> const target)
+void EventHandler::release_mouse(MouseRelease release)
 {
-    // To run light dismiss activities, given a PointerEvent event:
-
-    // 1. Run light dismiss open popovers with event.
-    HTML::HTMLElement::light_dismiss_open_popovers(event, target);
-
-    // 2. Run light dismiss open dialogs with event.
-    HTML::HTMLDialogElement::light_dismiss_open_dialogs(event, target);
-}
-
-static void set_node_and_ancestors_being_activated(GC::Ptr<DOM::Node> node, bool activated)
-{
-    for (auto ancestor = node; ancestor; ancestor = ancestor->parent()) {
-        if (auto* element = as_if<DOM::Element>(*ancestor))
-            element->set_being_activated(activated);
-    }
-}
-
-// https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
-EventHandler::PointerEventDispatchResult EventHandler::dispatch_a_pointer_event_for_a_device_that_supports_hover(PointerEventType type, GC::Ptr<DOM::Node> node, RefPtr<Painting::ChromeWidget> chrome_widget, MouseEventCoordinates const& coordinates, CSSPixelPoint screen_position, CSSPixelPoint movement, unsigned button, unsigned buttons, unsigned modifiers, int click_count)
-{
-    auto& document = *m_navigable->active_document();
-    auto& relevant_global_object = HTML::relevant_global_object(document);
-
-    auto pointer_event_name = [&] {
-        switch (type) {
-        case PointerEventType::PointerDown:
-            return UIEvents::EventNames::pointerdown;
-        case PointerEventType::PointerUp:
-            return UIEvents::EventNames::pointerup;
-        case PointerEventType::PointerMove:
-            return UIEvents::EventNames::pointermove;
-        case PointerEventType::PointerCancel:
-            return UIEvents::EventNames::pointercancel;
-        }
-        VERIFY_NOT_REACHED();
-    }();
-    auto pointer_event = MUST(UIEvents::PointerEvent::create_from_platform_event(relevant_global_object, m_navigable->active_window_proxy(), pointer_event_name, screen_position, coordinates.page_offset, coordinates.viewport_position, coordinates.offset, movement, button, buttons, modifiers));
-
-    // FIXME: 1. If the isPrimary property for the pointer event to be dispatched is false then dispatch the
-    //           pointer event and terminate these steps.
-
-    // 2. If the pointer event to be dispatched is a pointerdown, pointerup or pointermove event, or a
-    //    pointerleave event at the window, dispatch compatibility mouse transition events as described in
-    //    "Tracking the effective position of the legacy mouse pointer".
-    if (type == PointerEventType::PointerDown || type == PointerEventType::PointerUp || type == PointerEventType::PointerMove)
-        track_the_effective_position_of_the_legacy_mouse_pointer(node, DOM::HoverEventData {
-                                                                           .screen_position = screen_position,
-                                                                           .page_offset = coordinates.page_offset,
-                                                                           .viewport_position = coordinates.viewport_position,
-                                                                           .offset = coordinates.offset,
-                                                                           .movement = movement,
-                                                                           .button = button,
-                                                                           .buttons = buttons,
-                                                                           .modifiers = modifiers,
-                                                                       });
-
-    // AD-HOC: Update the activated state for the pointed-to element.
-    if (button == UIEvents::MouseButton::Primary && type != PointerEventType::PointerMove) {
-        if (type == PointerEventType::PointerDown)
-            set_node_and_ancestors_being_activated(node, true);
-        else if (m_mousedown_target)
-            set_node_and_ancestors_being_activated(m_mousedown_target.ptr(), false);
-    }
-
-    update_hovered_chrome_widget(chrome_widget);
-
-    // The events above may have changed layout, and chrome widgets are very likely to touch committed boxes.
-    if (chrome_widget || m_captured_chrome_widget)
-        document.update_layout(DOM::UpdateLayoutReason::EventHandlerDispatchChromeWidgetEvent);
-    if (!dispatch_chrome_widget_pointer_event(chrome_widget, pointer_event_name, button, coordinates.visual_viewport_position))
-        return PointerEventDispatchResult::SwallowedByChromeWidget;
-
-    // FIXME: This will be moved to the click event and need to track the targets of the pointerdown and pointerup events.
-    //        https://github.com/w3c/pointerevents/pull/460
-    light_dismiss_activities(pointer_event, *node);
-
-    // 3. Dispatch the pointer event.
-    bool pointer_event_cancelled = !node->dispatch_event(pointer_event);
-
-    // 4. If the pointer event dispatched was pointerdown and event's canceled flag is set, then set the PREVENT MOUSE
-    //    EVENT flag for this pointerType.
-    if (type == PointerEventType::PointerDown && pointer_event_cancelled)
-        m_prevent_mouse_event = true;
-
-    // 5. If the PREVENT MOUSE EVENT flag is not set for this pointerType and the pointer event dispatched was:
-    bool run_default_activation_behavior = false;
-    if (!m_prevent_mouse_event) {
-        GC::Ptr<DOM::EventTarget> mouse_event_target = node;
-        auto mouse_event_name = [&] {
-            switch (type) {
-            // - pointerdown, then fire a mousedown event.
-            case PointerEventType::PointerDown:
-                return UIEvents::EventNames::mousedown;
-            // - pointermove, then fire a mousemove event.
-            case PointerEventType::PointerMove:
-                return UIEvents::EventNames::mousemove;
-            // - pointerup, then fire a mouseup event.
-            case PointerEventType::PointerUp:
-                return UIEvents::EventNames::mouseup;
-            // - pointercancel, then fire a mouseup event at the window.
-            case PointerEventType::PointerCancel:
-                mouse_event_target = node->document().window();
-                return UIEvents::EventNames::mouseup;
-            }
-            VERIFY_NOT_REACHED();
-        }();
-        run_default_activation_behavior = mouse_event_target->dispatch_event(UIEvents::MouseEvent::create_from_platform_event(HTML::relevant_global_object(*node), m_navigable->active_window_proxy(), mouse_event_name, screen_position, coordinates.page_offset, coordinates.viewport_position, coordinates.offset, movement, button, buttons, modifiers, click_count).release_value_but_fixme_should_propagate_errors());
-    }
-
-    // 6. If the pointer event dispatched was pointerup or pointercancel, clear the PREVENT MOUSE EVENT flag for this
-    //    pointerType.
-    if (type == PointerEventType::PointerUp || type == PointerEventType::PointerCancel)
-        m_prevent_mouse_event = false;
-
-    return run_default_activation_behavior ? PointerEventDispatchResult::RunDefaultActions : PointerEventDispatchResult::CancelledByPage;
-}
-
-void EventHandler::track_the_effective_position_of_the_legacy_mouse_pointer(GC::Ptr<DOM::Node> target, Optional<DOM::HoverEventData> hover_event_data)
-{
-    auto& document = *m_navigable->active_document();
-
-    // 1. Let T be the target of the pointerdown, pointerup or pointermove event being dispatched. For the pointerleave
-    //    event, unset T.
-
-    // 2. If T and current effective legacy mouse pointer position are both unset or they are equal, terminate these
-    //    steps.
-    if (m_effective_legacy_mouse_pointer_position == target)
-        return;
-
-    // 3. Dispatch mouseover, mouseout, mouseenter and mouseleave events as per [UIEVENTS] for a mouse moving from the
-    //    current effective legacy mouse pointer position to T. Consider an unset value of either current effective
-    //    legacy mouse pointer position or T as an out-of-window mouse position.
-    // FIXME: This is supposed to only fire legacy events. The pointer events should be fired elsewhere.
-    document.set_hovered_node(target, hover_event_data);
-
-    // 4. Set effective legacy mouse pointer position to T.
-    m_effective_legacy_mouse_pointer_position = target;
-
-    report_hovered_node_to_client(target);
-}
-
-// AD-HOC: Notify the WebView client about hovered text/links.
-void EventHandler::report_hovered_node_to_client(GC::Ptr<DOM::Node> target)
-{
-    auto& page = m_navigable->page();
-
-    HTML::HTMLElement const* hovered_title_element = nullptr;
-    if (target)
-        hovered_title_element = target->enclosing_html_element_with_attribute(HTML::AttributeNames::title);
-    if (hovered_title_element && hovered_title_element->title().has_value()) {
-        page.client().page_did_enter_tooltip_area(hovered_title_element->title()->to_byte_string());
-        page.set_is_in_tooltip_area(true);
-    } else if (page.is_in_tooltip_area()) {
-        page.client().page_did_leave_tooltip_area();
-        page.set_is_in_tooltip_area(false);
-    }
-
-    HTML::HTMLHyperlinkElementUtils const* hovered_link_element = nullptr;
-    if (target)
-        hovered_link_element = target->enclosing_link_element();
-    if (hovered_link_element) {
-        if (auto link_url = target->document().encoding_parse_url(hovered_link_element->href()); link_url.has_value()) {
-            page.client().page_did_hover_link(*link_url);
-            page.set_is_hovering_link(true);
-        }
-    } else if (page.is_hovering_link()) {
-        page.client().page_did_unhover_link();
-        page.set_is_hovering_link(false);
-    }
-
-    // Whatever the client shows now, this handler reported — so the hover is this handler's to end.
-    GC::Ptr<HTML::LocalNavigable> hover_reporting_navigable;
-    if (page.is_hovering_link() || page.is_in_tooltip_area())
-        hover_reporting_navigable = m_navigable;
-    page.set_hover_reporting_navigable({}, hover_reporting_navigable);
+    if (m_pointers)
+        web_page_pointers_release_mouse(*m_pointers, release);
 }
 
 void EventHandler::reset_hover_for_document_replacement(Badge<HTML::LocalNavigable>)
 {
-    // The effective position is a node in the outgoing document. Forget it without dispatching boundary events into
-    // that document: The pointer didn't move; the document under it is going away. And if the link or tooltip the
-    // client shows is this handler's report, it's the outgoing document's too, and stays up until the pointer's next
-    // move. So, report it gone now. Another handler's report stands: The pointer rests in that handler's document, and
-    // this document (an iframe the pointer once passed through, e.g.) is going away underneath it.
-    m_effective_legacy_mouse_pointer_position = nullptr;
-    m_wheel_scroll_latch.clear();
-    if (m_navigable->page().hover_reporting_navigable() == m_navigable)
-        report_hovered_node_to_client(nullptr);
+    if (m_pointers)
+        web_page_pointers_forget_active_document(*m_pointers);
+    // If the link or tooltip the client shows is of the outgoing document, it stays up until the pointer's next move. So,
+    // report it gone now.
+    if (auto document = m_navigable->active_document())
+        DOM::RustFFI::rust_page_end_hover_of_replaced_document(&m_navigable->page().hover_link(), &m_navigable->page().client(), document.ptr());
 }
 
-void EventHandler::record_last_known_mouse_position(CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, unsigned buttons, unsigned modifiers)
+// Shows the image of a cursor value on the page of `document`, see Rust/src/html/cursor.rs.
+bool web_page_show_image_cursor(DOM::Document* document, CSS::ComputedValuesFFI::ComputedCursor const* cursor, u32 index, Compositing::RustFFI::NodeSlotId owner_slot, Compositing::RustFFI::NodeSlotId painted_for_slot)
 {
-    m_last_known_mouse_visual_viewport_position = visual_viewport_position;
-    m_last_known_mouse_screen_position = screen_position;
-    m_last_known_mouse_buttons = buttons;
-    m_last_known_mouse_modifiers = modifiers;
-}
+    Layout::ForcedReadScope read { *document };
+    auto& arena = document->layout_node_arena();
+    auto const* owner = as_if<Layout::NodeWithStyle>(arena.node_if_live(read, owner_slot));
+    auto const* painted_for = as_if<Layout::NodeWithStyle>(arena.node_if_live(read, painted_for_slot));
+    auto const& layout_node = painted_for ? *painted_for : *owner->parent();
 
-bool EventHandler::dispatch_chrome_widget_pointer_event(RefPtr<Painting::ChromeWidget> target, Utf16FlyString const& type, unsigned button, CSSPixelPoint visual_viewport_position)
-{
-    bool allow_default_behavior = true;
-
-    if (m_captured_chrome_widget) {
-        auto action = m_captured_chrome_widget->handle_pointer_event(type, button, visual_viewport_position);
-        if (has_flag(action, Painting::MouseAction::SwallowEvent))
-            allow_default_behavior = false;
-        if (has_flag(action, Painting::MouseAction::CaptureInput))
-            return allow_default_behavior;
-        m_captured_chrome_widget = nullptr;
-    }
-
-    if (target) {
-        auto action = target->handle_pointer_event(type, button, visual_viewport_position);
-        if (has_flag(action, Painting::MouseAction::SwallowEvent))
-            allow_default_behavior = false;
-        if (has_flag(action, Painting::MouseAction::CaptureInput))
-            m_captured_chrome_widget = target;
-    }
-
-    return allow_default_behavior;
-}
-
-void EventHandler::update_hovered_chrome_widget(RefPtr<Painting::ChromeWidget> widget)
-{
-    if (m_hovered_chrome_widget == widget)
-        return;
-    if (m_hovered_chrome_widget)
-        m_hovered_chrome_widget->mouse_leave();
-    m_hovered_chrome_widget = move(widget);
-    if (m_hovered_chrome_widget)
-        m_hovered_chrome_widget->mouse_enter();
-}
-
-static constexpr Gfx::Cursor css_to_gfx_cursor(CSS::CursorPredefined css_cursor)
-{
-    switch (css_cursor) {
-    case CSS::CursorPredefined::Crosshair:
-    case CSS::CursorPredefined::Cell:
-        return Gfx::StandardCursor::Crosshair;
-    case CSS::CursorPredefined::Grab:
-        return Gfx::StandardCursor::OpenHand;
-    case CSS::CursorPredefined::Grabbing:
-        return Gfx::StandardCursor::Drag;
-    case CSS::CursorPredefined::Pointer:
-        return Gfx::StandardCursor::Hand;
-    case CSS::CursorPredefined::Help:
-        return Gfx::StandardCursor::Help;
-    case CSS::CursorPredefined::None:
-        return Gfx::StandardCursor::Hidden;
-    case CSS::CursorPredefined::NotAllowed:
-        return Gfx::StandardCursor::Disallowed;
-    case CSS::CursorPredefined::Text:
-    case CSS::CursorPredefined::VerticalText:
-        return Gfx::StandardCursor::IBeam;
-    case CSS::CursorPredefined::Move:
-    case CSS::CursorPredefined::AllScroll:
-        return Gfx::StandardCursor::Move;
-    case CSS::CursorPredefined::Progress:
-    case CSS::CursorPredefined::Wait:
-        return Gfx::StandardCursor::Wait;
-    case CSS::CursorPredefined::ColResize:
-        return Gfx::StandardCursor::ResizeColumn;
-    case CSS::CursorPredefined::EResize:
-    case CSS::CursorPredefined::WResize:
-    case CSS::CursorPredefined::EwResize:
-        return Gfx::StandardCursor::ResizeHorizontal;
-    case CSS::CursorPredefined::RowResize:
-        return Gfx::StandardCursor::ResizeRow;
-    case CSS::CursorPredefined::NResize:
-    case CSS::CursorPredefined::SResize:
-    case CSS::CursorPredefined::NsResize:
-        return Gfx::StandardCursor::ResizeVertical;
-    case CSS::CursorPredefined::NeResize:
-    case CSS::CursorPredefined::SwResize:
-    case CSS::CursorPredefined::NeswResize:
-        return Gfx::StandardCursor::ResizeDiagonalBLTR;
-    case CSS::CursorPredefined::NwResize:
-    case CSS::CursorPredefined::SeResize:
-    case CSS::CursorPredefined::NwseResize:
-        return Gfx::StandardCursor::ResizeDiagonalTLBR;
-    case CSS::CursorPredefined::ZoomIn:
-    case CSS::CursorPredefined::ZoomOut:
-        return Gfx::StandardCursor::Zoom;
-    case CSS::CursorPredefined::Default:
-        return Gfx::StandardCursor::Arrow;
-    case CSS::CursorPredefined::ContextMenu:
-    case CSS::CursorPredefined::Alias:
-    case CSS::CursorPredefined::Copy:
-    case CSS::CursorPredefined::NoDrop:
-        // FIXME: No corresponding GFX Standard Cursor, fallthrough to None
-    case CSS::CursorPredefined::Auto:
-    default:
-        return Gfx::StandardCursor::None;
-    }
-}
-
-static Gfx::Cursor resolve_cursor(Layout::NodeWithStyle const& layout_node, Layout::NodeWithStyle const* cursor_values_owner, ReadonlySpan<CSS::ComputedValuesFFI::ComputedCursor> cursor_data, Gfx::StandardCursor auto_cursor)
-{
-    ReadonlySpan<RefPtr<CSS::CursorStyleValue const>> cursor_style_values;
-    if (cursor_values_owner)
-        cursor_style_values = cursor_values_owner->cursor_style_values();
-    for (size_t index = 0; index < cursor_data.size(); ++index) {
-        auto const& cursor = cursor_data[index];
-        if (!cursor.is_cursor_value) {
-            auto predefined = static_cast<CSS::CursorPredefined>(cursor.predefined);
-            if (predefined == CSS::CursorPredefined::Auto)
-                return auto_cursor;
-            return css_to_gfx_cursor(predefined);
-        }
-        auto cursor_style_value = index < cursor_style_values.size() ? cursor_style_values[index] : nullptr;
-        if (!cursor_style_value)
-            cursor_style_value = CSS::ComputedValues::InheritedUIValues::cursor_style_value(cursor);
-        VERIFY(cursor_style_value);
-        GC::Ptr<HTML::DecodedImageData> decoded_image_data;
-        if (auto const* observer = cursor_values_owner ? cursor_values_owner->cursor_image_observer(index) : nullptr)
-            decoded_image_data = observer->decoded_image_data();
-        if (auto image_cursor = cursor_style_value->make_image_cursor(layout_node, decoded_image_data); image_cursor.has_value())
-            return image_cursor.release_value();
-    }
-
-    // We should never get here
-    return Gfx::StandardCursor::None;
-}
-
-void EventHandler::update_cursor(Layout::Node const* layout_node, GC::Ptr<DOM::Node> host_element,
-    RefPtr<Painting::ChromeWidget> chrome_widget, bool hit_text_fragment)
-{
-    // AD-HOC: Update the cursor image based on the CSS rules before the steps terminate if the target hasn't changed.
-    auto cursor = [&] -> Gfx::Cursor {
-        if (chrome_widget) {
-            if (auto cursor_override = chrome_widget->cursor(); cursor_override.has_value())
-                return css_to_gfx_cursor(cursor_override.value());
-        }
-
-        if (layout_node) {
-            auto* host_layout_node = host_element ? host_element->layout_node() : nullptr;
-            auto const& node_with_style = as<Layout::NodeWithStyle>(*layout_node);
-            auto const* cursor_values_owner = &node_with_style;
-            auto cursor_data = cursor_values_owner->cursor();
-
-            auto* host_node_with_style = host_layout_node ? as_if<Layout::NodeWithStyle>(*host_layout_node) : nullptr;
-            auto is_selectable_text_fragment = hit_text_fragment
-                && host_layout_node
-                && host_layout_node->user_select_used_value() != CSS::UserSelect::None;
-
-            if (is_selectable_text_fragment || host_element->is_editable_or_editing_host()) {
-                if (host_node_with_style)
-                    return resolve_cursor(*host_node_with_style, cursor_values_owner, cursor_data, Gfx::StandardCursor::IBeam);
-                return resolve_cursor(*node_with_style.parent(), cursor_values_owner, cursor_data, Gfx::StandardCursor::IBeam);
-            }
-            if (host_element && host_element->is_element() && host_node_with_style)
-                return resolve_cursor(*host_node_with_style, cursor_values_owner, cursor_data, Gfx::StandardCursor::Arrow);
-
-            // AD-HOC: Area elements are never rendered, so they have no layout node of their own to resolve a cursor
-            //         from. Resolve the cursor from the area's computed values instead, falling back to the layout
-            //         node of the image that renders the area's image map for image cursors.
-            if (auto const* area_element = as_if<HTML::HTMLAreaElement>(host_element.ptr())) {
-                if (auto area_computed_values = area_element->computed_style(); area_computed_values)
-                    return resolve_cursor(node_with_style, nullptr, area_computed_values->cursor(), Gfx::StandardCursor::Arrow);
-            }
-        }
-
-        return Gfx::StandardCursor::Arrow;
-    }();
-
-    set_page_cursor(m_navigable->page(), cursor);
+    RefPtr<CSS::CursorStyleValue const> cursor_style_value;
+    if (owner && index < owner->cursor_style_values().size())
+        cursor_style_value = owner->cursor_style_values()[index];
+    if (!cursor_style_value)
+        cursor_style_value = CSS::ComputedValues::InheritedUIValues::cursor_style_value(*cursor);
+    VERIFY(cursor_style_value);
+    auto image = Layout::RustFFI::layout_style_cursor_image(arena.host(), owner_slot, index, cursor_style_value->rust_style_value_data());
+    auto image_cursor = cursor_style_value->make_image_cursor(layout_node, image);
+    if (!image_cursor.has_value())
+        return false;
+    document->page().cursor().request(image_cursor.release_value());
+    return true;
 }
 
 bool EventHandler::has_committed_root_box() const
@@ -3904,20 +902,55 @@ bool EventHandler::has_committed_root_box() const
     return document && document->has_committed_viewport_box();
 }
 
-void EventHandler::clear_per_test_input_state(Badge<Internals::Internals>)
+void EventHandler::stop_middle_button_scroll()
 {
-    clear_mousedown_tracking();
-    stop_updating_selection();
+    if (!m_navigable->has_scrolling_work(HTML::ScrollingWork::HasMiddleButtonScroll))
+        return;
+    HTML::web_navigable_scrolling_tear_down(m_navigable->scrolling(), HTML::ScrollingTeardown::MiddleButtonScroll);
+    if (m_navigable->page().middle_button_scrolling_navigable().ptr() == m_navigable.ptr())
+        m_navigable->page().set_middle_button_scrolling_navigable({}, nullptr, 0);
+}
 
-    m_middle_button_scroll_handler = nullptr;
-    m_prevent_mouse_event = false;
-    m_hovered_chrome_widget = nullptr;
-    m_captured_chrome_widget = nullptr;
-    m_effective_legacy_mouse_pointer_position = nullptr;
-    m_drag_and_drop_event_handler->reset();
-    m_mousemove_previous_screen_position.clear();
-    m_wheel_scroll_latch.clear();
+void EventHandler::update_middle_button_scroll(Badge<Page>, CSSPixelPoint screen_position)
+{
+    if (m_navigable->has_scrolling_work(HTML::ScrollingWork::HasMiddleButtonScroll))
+        HTML::web_navigable_scrolling_move_middle_button_scroll_pointer(m_navigable->scrolling(), &screen_position);
+}
+
+// A press anywhere ends a middle button scroll.
+void EventHandler::end_middle_button_scroll_for_press(Badge<Page>)
+{
+    release_mouse(MouseRelease::MiddleButtonScrollEnds);
+    stop_middle_button_scroll();
+}
+
+// So does the release of the middle button that a scroll was dragged with.
+void EventHandler::end_middle_button_scroll_after_release_elsewhere(Badge<Page>, u32 button)
+{
+    if (button == UIEvents::MouseButton::Middle && m_navigable->has_scrolling_work(HTML::ScrollingWork::MiddleButtonScrollLeftDeadZone))
+        stop_middle_button_scroll();
+}
+
+void EventHandler::clear_per_test_input_state()
+{
+    release_mouse(MouseRelease::TestEnded);
+    m_navigable->release_held_scroll_key();
+    stop_middle_button_scroll();
+
+    m_pointers = nullptr;
+    m_visual_animation_sample_time_nanoseconds.clear();
+    if (auto document = m_navigable->active_document()) {
+        if (auto* arena = document->layout_node_arena_if_created())
+            Layout::RustFFI::document_host_forget_pointer_for_testing(arena->host());
+    }
     m_navigable->page().clear_context_menu_request();
+}
+
+void EventHandler::clear_hover_for_next_test()
+{
+    // A test's screenshot can still show its hover after the test is done, so only the reset before the next test
+    // clears it. That reset isn't pointer motion, so it dispatches no boundary events.
+    web_page_pointers_clear_hover_for_next_test(pointers(), mouse_context());
 }
 
 }

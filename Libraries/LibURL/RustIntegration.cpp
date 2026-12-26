@@ -11,6 +11,7 @@
 #include <AK/StringUtils.h>
 #include <AK/Utf8View.h>
 #include <AK/Vector.h>
+#include <LibURL/Origin.h>
 #include <LibURL/Parser.h>
 #include <LibURL/RustFFI.h>
 #include <LibURL/RustIntegration.h>
@@ -167,6 +168,96 @@ Optional<Host> host_from_ffi(FFI::FfiUrlHost const& ffi)
     VERIFY_NOT_REACHED();
 }
 
+static Origin::Tuple tuple_from_ffi(FFI::FfiOriginTuple const& ffi)
+{
+    Optional<u16> port;
+    if (ffi.has_port)
+        port = ffi.port;
+    return { string_from_ffi(ffi.scheme), host_from_ffi(ffi.host).release_value(), port, host_from_ffi(ffi.domain) };
+}
+
+URL url_from_ffi(FFI::RustUrl const& rust_url)
+{
+    URL url;
+    url.set_from_rust(rust_url);
+    return url;
+}
+
+Origin origin_from_ffi(FFI::FfiOrigin const& ffi)
+{
+    if (ffi.is_opaque) {
+        Origin::OpaqueData::Nonce nonce;
+        static_assert(sizeof(nonce) == sizeof(ffi.nonce));
+        __builtin_memcpy(nonce.data(), ffi.nonce, sizeof(ffi.nonce));
+        Optional<Origin::Tuple> precursor;
+        if (ffi.has_precursor)
+            precursor = tuple_from_ffi(ffi.precursor);
+        return Origin { Origin::OpaqueData { nonce, static_cast<Origin::OpaqueData::Type>(ffi.opaque_kind), move(precursor) } };
+    }
+
+    return Origin { tuple_from_ffi(ffi.tuple) };
+}
+
+static FFI::FfiUrlHost host_to_ffi(Optional<Host> const& host, String const& serialization)
+{
+    auto kind = FFI::HostKind::Null;
+    if (host.has_value()) {
+        kind = host->value().visit(
+            [](IPv4Address const&) { return FFI::HostKind::Ipv4; },
+            [](IPv6Address const&) { return FFI::HostKind::Ipv6; },
+            [](String const&) { return FFI::HostKind::Domain; },
+            [](OpaqueHost const&) { return FFI::HostKind::Opaque; });
+    }
+    return {
+        .kind = kind,
+        .ipv4 = {},
+        .ipv6 = {},
+        .string_data = serialization.bytes().data(),
+        .string_length = serialization.bytes().size(),
+    };
+}
+
+// The strings that a lent FFI::FfiOriginTuple borrows.
+struct TupleStrings {
+    String scheme;
+    String host;
+    String domain;
+};
+
+static FFI::FfiOriginTuple tuple_to_ffi(Origin::Tuple const& tuple, TupleStrings& strings)
+{
+    strings.scheme = tuple.scheme.value_or(String {});
+    strings.host = tuple.host.serialize();
+    strings.domain = tuple.domain.map([](Host const& domain) { return domain.serialize(); }).value_or(String {});
+    return {
+        .scheme = string_to_ffi(strings.scheme),
+        .host = host_to_ffi(tuple.host, strings.host),
+        .has_port = tuple.port.has_value(),
+        .port = tuple.port.value_or(0),
+        .domain = host_to_ffi(tuple.domain, strings.domain),
+    };
+}
+
+void lend_origin_to_ffi(Origin const& origin, Function<void(FFI::FfiOrigin const&)> const& callback)
+{
+    FFI::FfiOrigin ffi_origin {};
+    TupleStrings strings;
+
+    if (origin.is_opaque()) {
+        ffi_origin.is_opaque = true;
+        ffi_origin.opaque_kind = static_cast<FFI::OpaqueOriginKind>(origin.opaque_data().type);
+        __builtin_memcpy(ffi_origin.nonce, origin.opaque_data().nonce.data(), sizeof(ffi_origin.nonce));
+        if (auto const& precursor = origin.opaque_data().precursor; precursor.has_value()) {
+            ffi_origin.has_precursor = true;
+            ffi_origin.precursor = tuple_to_ffi(*precursor, strings);
+        }
+    } else {
+        ffi_origin.tuple = tuple_to_ffi(origin.tuple(), strings);
+    }
+
+    callback(ffi_origin);
+}
+
 URLPattern::Impl::~Impl()
 {
     if (rust_url_pattern)
@@ -292,11 +383,11 @@ static void on_parse_host_complete(void* ctx_ptr, FFI::FfiUrlHost const* ffi_res
 
 FFI::RustUrlInput rust_url_input(Utf16View input)
 {
-    return {
-        input.has_ascii_storage() ? reinterpret_cast<u8 const*>(input.ascii_span().data()) : nullptr,
-        input.has_ascii_storage() ? nullptr : reinterpret_cast<u16 const*>(input.utf16_span().data()),
-        input.length_in_code_units(),
-    };
+    if (input.has_ascii_storage())
+        return { input.ascii_bytes().data(), nullptr, nullptr, input.length_in_code_units() };
+    if (input.has_latin1_storage())
+        return { nullptr, input.latin1_span().data(), nullptr, input.length_in_code_units() };
+    return { nullptr, nullptr, reinterpret_cast<u16 const*>(input.utf16_span().data()), input.length_in_code_units() };
 }
 
 static Optional<Host> parse_host_impl(FFI::RustUrlInput input, bool is_opaque)
@@ -315,8 +406,8 @@ static Optional<Host> parse_host_impl(FFI::RustUrlInput input, bool is_opaque)
 
 Optional<Host> parse_host(StringView input, bool is_opaque)
 {
-    auto processed_input = String::from_utf8_with_replacement_character(input, String::WithBOMHandling::No);
-    return parse_host_impl({ processed_input.bytes().data(), nullptr, processed_input.bytes().size() }, is_opaque);
+    auto processed_input = String::from_wtf8_with_replacement_character(input);
+    return parse_host_impl({ processed_input.bytes().data(), nullptr, nullptr, processed_input.bytes().size() }, is_opaque);
 }
 
 Optional<Host> parse_host(Utf16View input, bool is_opaque)

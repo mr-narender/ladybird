@@ -1,0 +1,318 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The Paint thread, and the stage it presents frames on: the poster frames reach the compositor through.
+//!
+//! Presenting a frame takes a [`Presenting`], which only the jobs this module hands the Paint thread are lent, there,
+//! and which alone reaches the poster. The Paint thread runs its jobs one at a time and in the order they were handed to
+//! it, so frames reach the compositor in the order their jobs were handed out, and code that runs anywhere else cannot
+//! present a frame: it has no [`Presenting`] to present with.
+
+use crate::compositor::Poster;
+use crate::compositor::registered_resources::register_fonts_and_images;
+use crate::painting::display_list::chunks::{Chunk, ChunkId};
+use crate::painting::display_list::commands::CompositorContextId;
+use crate::painting::display_list::storage::{PackedChunkSize, packed_size_of_chunks, write_packed_chunks};
+use crate::painting::drawn_image::DrawnImage;
+use crate::painting::presentation::SentDisplayListChunks;
+use crate::render_state::SampledFrame;
+use crate::stage_thread::{InFlight, Relay, Riding, StageThread};
+use libcompositing_rust::ipc_types::compositor_web_content_server::{self, messages::ScreenshotFrameReady};
+use libcompositing_rust::ipc_types::{
+    Compositing_AsyncScrollingMetadata, Compositing_DisplayListProperties, Core_AnonymousBuffer, SharedDisplayList,
+};
+use libgfx_rust::font::FontHandle;
+use libipc_rust::wire::EndpointMessage;
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::marker::PhantomData;
+use std::sync::OnceLock;
+
+unsafe extern "C" {
+    fn web_compositor_create_shared_buffer(size: usize, out: &mut FfiSharedBuffer) -> bool;
+    fn web_compositor_shared_buffer_release(owner: *mut c_void);
+}
+
+/// Shared memory C++ made for a message, which the caller writes and then releases: `Web::Compositor::FfiSharedBuffer`.
+#[repr(C)]
+pub struct FfiSharedBuffer {
+    data: *mut u8,
+    size: usize,
+    /// A descriptor of the memory of its own, which the caller takes over.
+    descriptor: RawDescriptor,
+    owner: *mut c_void,
+}
+
+#[cfg(unix)]
+type RawDescriptor = std::os::fd::RawFd;
+#[cfg(unix)]
+const NO_DESCRIPTOR: RawDescriptor = -1;
+#[cfg(windows)]
+type RawDescriptor = std::os::windows::io::RawHandle;
+#[cfg(windows)]
+const NO_DESCRIPTOR: RawDescriptor = std::ptr::null_mut();
+
+/// Posts messages to the compositor from the thread that holds it.
+pub(crate) struct CompositorPoster(Poster);
+
+impl CompositorPoster {
+    pub(crate) fn new(poster: Poster) -> Self {
+        Self(poster)
+    }
+
+    /// Posts `message`, and answers whether the compositor could still be reached.
+    pub(crate) fn post<M: EndpointMessage<Endpoint = compositor_web_content_server::Endpoint>>(
+        &self,
+        message: M,
+    ) -> bool {
+        self.0.post(message)
+    }
+
+    /// Registers the typefaces of `fonts`, and `images`, with the compositor, ahead of the message that names them, and
+    /// answers whether the compositor could still be reached. The caller holds them until it has posted that message.
+    pub(crate) fn register_fonts_and_images(&self, fonts: &[FontHandle], images: &[DrawnImage]) -> bool {
+        fonts.is_empty() && images.is_empty() || register_fonts_and_images(&self.0, fonts, images)
+    }
+
+    /// The display list that names `chunks_in_paint_order` and carries `new_chunks`, the ones the compositor does not
+    /// keep, with `properties` and `async_scrolling_metadata`, as a message carries it, or none where the chunks cannot
+    /// be placed in shared memory.
+    pub(crate) fn share_display_list(
+        &self,
+        chunks_in_paint_order: Vec<ChunkId>,
+        new_chunks: &[&Chunk],
+        properties: Compositing_DisplayListProperties,
+        async_scrolling_metadata: Option<Compositing_AsyncScrollingMetadata>,
+    ) -> Option<SharedDisplayList> {
+        let packed_chunks = self.shared_buffer_with(packed_size_of_chunks(new_chunks), |destination| {
+            write_packed_chunks(new_chunks, destination);
+        })?;
+        Some(SharedDisplayList {
+            chunks_in_paint_order,
+            packed_chunks,
+            packed_chunk_sizes: new_chunks.iter().map(|chunk| PackedChunkSize::of(chunk)).collect(),
+            properties,
+            async_scrolling_metadata,
+        })
+    }
+
+    /// Shared memory of `size` bytes that `write` fills, as a message carries it, or none where it cannot be made. The
+    /// memory is sealed where the platform supports it, so the receiver cannot be faulted by the file shrinking.
+    fn shared_buffer_with(&self, size: usize, write: impl FnOnce(&mut [u8])) -> Option<Core_AnonymousBuffer> {
+        if size == 0 {
+            return Some(Core_AnonymousBuffer { shared_memory: None });
+        }
+        let mut buffer = FfiSharedBuffer {
+            data: std::ptr::null_mut(),
+            size: 0,
+            descriptor: NO_DESCRIPTOR,
+            owner: std::ptr::null_mut(),
+        };
+        // SAFETY: C++ fills `buffer` where it answers true.
+        if !unsafe { web_compositor_create_shared_buffer(size, &mut buffer) } {
+            return None;
+        }
+        assert_eq!(buffer.size, size);
+        // SAFETY: C++ mapped `size` writable bytes at `data`, which stay mapped until the owner is released.
+        write(unsafe { ak::slice_from_raw_parts_mut(buffer.data, size) });
+        // SAFETY: The owner is released once, after the last write.
+        unsafe { web_compositor_shared_buffer_release(buffer.owner) };
+        #[cfg(unix)]
+        // SAFETY: C++ hands over a descriptor of its own.
+        let descriptor = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(buffer.descriptor) };
+        #[cfg(windows)]
+        // SAFETY: C++ hands over a descriptor of its own.
+        let descriptor = unsafe {
+            <std::os::windows::io::OwnedHandle as std::os::windows::io::FromRawHandle>::from_raw_handle(
+                buffer.descriptor,
+            )
+        };
+        Some(Core_AnonymousBuffer {
+            shared_memory: Some((size as u64, descriptor)),
+        })
+    }
+}
+
+/// The Paint thread, which records display lists from the frames the render states publish, and presents frames.
+struct PaintThread {
+    thread: StageThread,
+    stage: StageCell,
+}
+
+/// The stage, which only the jobs that are lent a [`Presenting`] reach, on the Paint thread.
+struct StageCell(RefCell<PaintStage>);
+
+// SAFETY: The stage is made empty on whichever thread first reaches the Paint thread, and from then on only the Paint
+// thread reaches it, in the jobs it runs one at a time.
+unsafe impl Send for StageCell {}
+unsafe impl Sync for StageCell {}
+
+/// What the Paint thread presents with.
+#[derive(Default)]
+struct PaintStage {
+    /// The poster of the connection to the compositor, while it can be reached.
+    poster: Option<CompositorPoster>,
+    /// What the compositor at the other end of the poster keeps of the display lists sent for each context, which a
+    /// new connection starts without.
+    sent_display_list_chunks: std::collections::HashMap<CompositorContextId, SentDisplayListChunks>,
+    /// A clock tick that runs as a context is destroyed can still hand the Paint thread a frame of it after it was
+    /// forgotten. No context takes the id of a destroyed one, so its frames are dropped.
+    destroyed_context_ids: std::collections::HashSet<CompositorContextId>,
+}
+
+impl PaintStage {
+    fn present_through(&mut self, poster: Option<CompositorPoster>) {
+        self.poster = poster;
+        self.sent_display_list_chunks.clear();
+    }
+}
+
+static PAINT_THREAD: OnceLock<PaintThread> = OnceLock::new();
+
+fn the_paint_thread() -> &'static PaintThread {
+    PAINT_THREAD.get_or_init(|| PaintThread {
+        thread: StageThread::spawn(
+            "Paint",
+            crate::render_state::release_unused_memory_of_style_layout_threads,
+        ),
+        stage: StageCell(RefCell::default()),
+    })
+}
+
+/// The Paint thread, for jobs that present nothing.
+pub(crate) fn paint_thread() -> &'static StageThread {
+    &the_paint_thread().thread
+}
+
+/// What a job on the Paint thread presents with. Only this module makes one, on the Paint thread, for one job at a time.
+/// The raw pointer marker makes it neither [`Send`] nor [`Sync`], so it cannot leave the job it is lent to.
+pub(crate) struct Presenting<'stage> {
+    stage: &'stage mut PaintStage,
+    not_send_or_sync: PhantomData<*const ()>,
+}
+
+impl Presenting<'_> {
+    /// Lends `job` what it presents with. Only a job running on the Paint thread may call this.
+    fn lend<R>(job: impl FnOnce(&mut Presenting) -> R) -> R {
+        let paint_thread = the_paint_thread();
+        debug_assert!(paint_thread.thread.is_current(), "only the Paint thread presents");
+        let mut stage = paint_thread.stage.0.borrow_mut();
+        job(&mut Presenting {
+            stage: &mut stage,
+            not_send_or_sync: PhantomData,
+        })
+    }
+
+    /// The poster frames are presented through, or none while the compositor cannot be reached.
+    pub(crate) fn poster(&self) -> Option<&CompositorPoster> {
+        self.stage.poster.as_ref()
+    }
+
+    /// The poster frames are presented through, with what the compositor keeps of the display lists sent for each
+    /// context, or none while the compositor cannot be reached.
+    pub(crate) fn poster_and_sent_display_list_chunks(
+        &mut self,
+    ) -> Option<(
+        &CompositorPoster,
+        &mut std::collections::HashMap<CompositorContextId, SentDisplayListChunks>,
+    )> {
+        let stage = &mut *self.stage;
+        Some((stage.poster.as_ref()?, &mut stage.sent_display_list_chunks))
+    }
+
+    pub(crate) fn context_was_destroyed(&self, context_id: CompositorContextId) -> bool {
+        self.stage.destroyed_context_ids.contains(&context_id)
+    }
+
+    /// Drops the poster of a compositor that can no longer be reached: the connection learns of that on its own thread,
+    /// and hands over the poster of the next one.
+    pub(crate) fn lose_compositor(&mut self) {
+        self.stage.present_through(None);
+    }
+}
+
+/// Hands `job` to the Paint thread with `frame`, which the render owner sampled: the Paint thread runs it after the jobs
+/// handed to it before, beside whoever holds the ride, and lends it what it presents with. A job that presents is only
+/// ever handed a sampled frame, so the Paint thread presents frames in the order the render owner sampled them.
+pub(crate) fn ride_presenting<T: Send + 'static, R: Send + 'static>(
+    frame: SampledFrame<T>,
+    job: impl FnOnce(SampledFrame<T>, &mut Presenting) -> R + Send + 'static,
+) -> Riding<R> {
+    paint_thread().ride(move || Presenting::lend(|presenting| job(frame, presenting)))
+}
+
+/// Hands `job` on to the Paint thread with `frame`, which the render owner sampled, and `relay`, the relay of the job
+/// submitted to the render owner that sampled it, which lands what `job` answers (see [`ride_presenting`]).
+pub(crate) fn relay_presenting<T: Send + 'static, R: Send + 'static>(
+    relay: Relay<R>,
+    frame: SampledFrame<T>,
+    job: impl FnOnce(SampledFrame<T>, &mut Presenting) -> R + Send + 'static,
+) {
+    relay.hand_on(paint_thread(), move |_| {
+        Presenting::lend(|presenting| job(frame, presenting))
+    });
+}
+
+/// Submits `job` to the Paint thread with `frame`, which the render owner sampled (see [`ride_presenting`]), and answers
+/// the flight of what it answers.
+pub(crate) fn submit_presenting<T: Send + 'static, R: Send + 'static>(
+    frame: SampledFrame<T>,
+    job: impl FnOnce(SampledFrame<T>, &mut Presenting) -> R + Send + 'static,
+) -> InFlight<R> {
+    paint_thread().submit(move |_| Presenting::lend(|presenting| job(frame, presenting)))
+}
+
+/// Has the Paint stage present frames through `poster`, the poster of a new connection to the compositor, from the
+/// frames handed to the Paint thread after this on. Only the connection calls this.
+pub(crate) fn present_through(poster: Poster) {
+    paint_thread().post(move || {
+        Presenting::lend(|presenting| presenting.stage.present_through(Some(CompositorPoster(poster))));
+    });
+}
+
+/// Forgets what the compositor kept of the display lists sent for the context `context_id` names, after the frames
+/// handed to the Paint thread before, and drops the frames of the context handed to it after. Only the compositor host
+/// calls this, as it destroys the context, which declares it. The compositor never gives a destroyed context's id to
+/// another context.
+#[unsafe(no_mangle)]
+pub extern "C" fn paint_stage_forget_destroyed_compositor_context(context_id: u64) {
+    let Some(paint_thread) = PAINT_THREAD.get() else {
+        return;
+    };
+    paint_thread.thread.post(move || {
+        Presenting::lend(|presenting| {
+            let context_id = CompositorContextId(context_id);
+            presenting.stage.sent_display_list_chunks.remove(&context_id);
+            presenting.stage.destroyed_context_ids.insert(context_id);
+        });
+    });
+}
+
+/// Names the frame of a screenshot the Browser asked for to the compositor, after the frames handed to the Paint thread
+/// before it. Only the connection calls this.
+pub(crate) fn name_screenshot_frame(frame: ScreenshotFrameReady) {
+    paint_thread().post(move || {
+        Presenting::lend(|presenting| {
+            if presenting.poster().is_some_and(|poster| !poster.post(frame)) {
+                presenting.lose_compositor();
+            }
+        });
+    });
+}
+
+#[cfg(test)]
+mod ffi_test_stubs {
+    use super::FfiSharedBuffer;
+    use std::ffi::c_void;
+
+    #[unsafe(no_mangle)]
+    extern "C" fn web_compositor_create_shared_buffer(_: usize, _: &mut FfiSharedBuffer) -> bool {
+        false
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn web_compositor_shared_buffer_release(_: *mut c_void) {}
+}

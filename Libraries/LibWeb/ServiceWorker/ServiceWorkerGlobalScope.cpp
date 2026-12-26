@@ -5,12 +5,38 @@
  */
 
 #include <LibGC/Heap.h>
-#include <LibWeb/CookieStore/CookieStore.h>
+#include <LibWeb/Fetch/Fetching/Fetching.h>
+#include <LibWeb/HTML/Scripting/Fetching.h>
+#include <LibWeb/HTML/Scripting/ModuleScript.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/ServiceWorker/EventNames.h>
+#include <LibWeb/ServiceWorker/RustIntegration.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerGlobalScope.h>
 
 namespace Web::ServiceWorker {
+
+extern "C" {
+// Defined in Bindings/Rust/src/service_worker/service_worker_global_scope.rs.
+GC::ForeignCell* web_service_worker_global_scope_create(ServiceWorkerGlobalScope&, GC::ForeignCell& worker_global_scope);
+void web_service_worker_global_scope_set_service_worker(GC::ForeignCell&, FfiServiceWorkerDescriptor const&);
+void web_service_worker_global_scope_set_registration(GC::ForeignCell&, FfiServiceWorkerRegistrationSnapshot const&);
+void web_service_worker_global_scope_service_worker_state_changed(GC::ForeignCell&, u64 id, u8 state);
+void web_service_worker_global_scope_registration_state_changed(GC::ForeignCell&, u8 target, FfiServiceWorkerDescriptor const& source);
+void web_service_worker_global_scope_registration_update_via_cache_changed(GC::ForeignCell&, u8 update_via_cache);
+void web_service_worker_global_scope_prune_script_resource_map(GC::ForeignCell&);
+void web_service_worker_global_scope_set_force_bypass_cache_for_import_scripts(GC::ForeignCell&, bool);
+void web_service_worker_global_scope_set_registration_is_stale(GC::ForeignCell&, bool);
+void web_service_worker_global_scope_set_imported_script_resource(GC::ForeignCell&, URL::FFI::RustUrl const&, Fetch::Infrastructure::ResponseView&, Core::ImmutableBytes const& body);
+void web_service_worker_global_scope_set_module_script_resource(GC::ForeignCell&, Fetch::Infrastructure::ResponseView&, Core::ImmutableBytes const& body);
+void web_service_worker_global_scope_import_scripts_perform_the_fetch_hook(GC::ForeignCell&, Fetch::Infrastructure::Request&, GC::Cell& process_custom_fetch_response);
+void web_service_worker_global_scope_module_scripts_perform_the_fetch_hook(GC::ForeignCell&, Fetch::Infrastructure::Request&, bool is_top_level, GC::Cell& process_custom_fetch_response);
+
+// Defined in Bindings/Rust/src/service_worker/is_async_module.rs.
+bool web_rust_service_worker_is_async_module(HTML::ModuleScript&);
+
+// Called by Bindings/Rust/src/service_worker/service_worker_global_scope.rs.
+HTML::PerformTheFetchHookFunction* web_service_worker_create_import_scripts_perform_the_fetch_hook(GC::ForeignCell&);
+void web_service_worker_run_process_custom_fetch_response(Fetch::Fetching::ProcessResponseConsumeBodyFunction&, Fetch::Infrastructure::ResponseView&, Core::ImmutableBytes const* body);
+}
 
 GC_DEFINE_ALLOCATOR(ServiceWorkerGlobalScope);
 
@@ -19,82 +45,127 @@ ServiceWorkerGlobalScope::~ServiceWorkerGlobalScope() = default;
 ServiceWorkerGlobalScope::ServiceWorkerGlobalScope(GC::Ref<Web::Page> page)
     : HTML::WorkerGlobalScope(page)
 {
+    // NB: Rust reads a ServiceWorkerGlobalScope as the ServiceWorkerGlobalScopePrefix it starts with.
+    static_assert(offsetof(ServiceWorkerGlobalScope, m_core) == offsetof(DOM::RustFFI::ServiceWorkerGlobalScopePrefix, core));
+    static_assert(offsetof(ServiceWorkerGlobalScope, m_core) >= sizeof(HTML::WorkerGlobalScope));
+
+    set_event_target_core_flag(event_target_core_flag);
+    m_core.state = *web_service_worker_global_scope_create(*this, state());
 }
 
 void ServiceWorkerGlobalScope::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
-
-    visitor.visit(m_cookie_store);
+    visitor.visit(m_core.state);
 }
 
-// https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-oninstall
-void ServiceWorkerGlobalScope::set_oninstall(GC::Ptr<WebIDL::CallbackType> value)
+void ServiceWorkerGlobalScope::set_service_worker(ServiceWorkerDescriptor const& service_worker)
 {
-    set_event_handler_attribute(EventNames::install, value);
+    String script_url;
+    web_service_worker_global_scope_set_service_worker(service_worker_state(), descriptor_to_ffi(service_worker, script_url));
 }
 
-// https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-oninstall
-GC::Ptr<WebIDL::CallbackType> ServiceWorkerGlobalScope::oninstall()
+void ServiceWorkerGlobalScope::set_registration(ServiceWorkerRegistrationSnapshot const& registration)
 {
-    return event_handler_attribute(EventNames::install);
+    SerializedRegistrationSnapshotURLs urls;
+    web_service_worker_global_scope_set_registration(service_worker_state(), snapshot_to_ffi(registration, urls));
 }
 
-// https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-onactivate
-void ServiceWorkerGlobalScope::set_onactivate(GC::Ptr<WebIDL::CallbackType> value)
+void ServiceWorkerGlobalScope::service_worker_state_changed(ServiceWorkerDescriptor const& worker)
 {
-    set_event_handler_attribute(EventNames::activate, value);
+    web_service_worker_global_scope_service_worker_state_changed(service_worker_state(), worker.id, to_underlying(worker.state));
 }
 
-// https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-onactivate
-GC::Ptr<WebIDL::CallbackType> ServiceWorkerGlobalScope::onactivate()
+void ServiceWorkerGlobalScope::registration_state_changed(ServiceWorkerRegistrationSlot target, Optional<ServiceWorkerDescriptor> const& source)
 {
-    return event_handler_attribute(EventNames::activate);
+    String script_url;
+    web_service_worker_global_scope_registration_state_changed(service_worker_state(), to_underlying(target), descriptor_to_ffi(source, script_url));
 }
 
-// https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-onfetch
-void ServiceWorkerGlobalScope::set_onfetch(GC::Ptr<WebIDL::CallbackType> value)
+void ServiceWorkerGlobalScope::registration_update_via_cache_changed(ServiceWorkerUpdateViaCache update_via_cache)
 {
-    set_event_handler_attribute(EventNames::fetch, value);
+    web_service_worker_global_scope_registration_update_via_cache_changed(service_worker_state(), to_underlying(update_via_cache));
 }
 
-// https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-onfetch
-GC::Ptr<WebIDL::CallbackType> ServiceWorkerGlobalScope::onfetch()
+void ServiceWorkerGlobalScope::prune_script_resource_map()
 {
-    return event_handler_attribute(EventNames::fetch);
+    web_service_worker_global_scope_prune_script_resource_map(service_worker_state());
 }
 
-// https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-onmessage
-void ServiceWorkerGlobalScope::set_onmessage(GC::Ptr<WebIDL::CallbackType> value)
+void ServiceWorkerGlobalScope::set_force_bypass_cache_for_import_scripts(bool force_bypass_cache_for_import_scripts)
 {
-    set_event_handler_attribute(EventNames::message, value);
+    web_service_worker_global_scope_set_force_bypass_cache_for_import_scripts(service_worker_state(), force_bypass_cache_for_import_scripts);
 }
 
-// https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-onmessage
-GC::Ptr<WebIDL::CallbackType> ServiceWorkerGlobalScope::onmessage()
+void ServiceWorkerGlobalScope::set_registration_is_stale(bool registration_is_stale)
 {
-    return event_handler_attribute(EventNames::message);
+    web_service_worker_global_scope_set_registration_is_stale(service_worker_state(), registration_is_stale);
 }
 
-// https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-onmessageerror
-void ServiceWorkerGlobalScope::set_onmessageerror(GC::Ptr<WebIDL::CallbackType> value)
+void ServiceWorkerGlobalScope::set_imported_script_resources(Vector<ServiceWorkerScriptResource> resources)
 {
-    set_event_handler_attribute(EventNames::messageerror, value);
+    for (auto& resource : resources) {
+        auto response = response_from_script_resource(resource);
+        auto body = Core::ImmutableBytes::adopt(move(resource.body));
+        web_service_worker_global_scope_set_imported_script_resource(service_worker_state(), resource.url.to_rust(), response, body);
+    }
 }
 
-// https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-onmessageerror
-GC::Ptr<WebIDL::CallbackType> ServiceWorkerGlobalScope::onmessageerror()
+ServiceWorkerScriptResource script_resource_from_response(URL::URL url, Fetch::Infrastructure::ResponseView const& response, ReadonlyBytes body)
 {
-    return event_handler_attribute(EventNames::messageerror);
+    auto unsafe_response = response.record()->unsafe_response();
+
+    // A module script's base URL is its response's URL, which a redirect makes another than the script's.
+    Optional<URL::URL> response_url;
+    if (auto url_of_response = unsafe_response->url(); url_of_response.has_value() && *url_of_response != url)
+        response_url = *url_of_response;
+    return ServiceWorkerScriptResource {
+        .url = move(url),
+        .response_url = move(response_url),
+        .status = unsafe_response->status(),
+        .header_list = unsafe_response->header_list()->headers(),
+        .body = MUST(ByteBuffer::copy(body)),
+        .is_cors_cross_origin = response.is_cors_cross_origin(),
+    };
 }
 
-// https://cookiestore.spec.whatwg.org/#ServiceWorkerGlobalScope
-GC::Ref<CookieStore::CookieStore> ServiceWorkerGlobalScope::cookie_store()
+GC::Ref<Fetch::Infrastructure::ResponseView> response_from_script_resource(ServiceWorkerScriptResource const& resource)
 {
-    // The cookieStore getter steps are to return this’s associated CookieStore.
-    if (!m_cookie_store)
-        m_cookie_store = GC::Heap::the().allocate<CookieStore::CookieStore>(page()->client());
-    return *m_cookie_store;
+    auto response = Fetch::Infrastructure::Response::create();
+    response->set_url_list({ resource.response_url.value_or(resource.url) });
+    response->set_status(resource.status);
+    response->set_header_list(HTTP::HeaderList::create(resource.header_list));
+    if (resource.is_cors_cross_origin)
+        return Fetch::Infrastructure::ResponseView::create(Fetch::Infrastructure::OpaqueFilteredResponse::create(response), nullptr);
+    return Fetch::Infrastructure::ResponseView::create(response, nullptr);
+}
+
+bool ServiceWorkerGlobalScope::is_async_module(HTML::ModuleScript& script) const
+{
+    return web_rust_service_worker_is_async_module(script);
+}
+
+HTML::PerformTheFetchHookFunction* web_service_worker_create_import_scripts_perform_the_fetch_hook(GC::ForeignCell& state)
+{
+    return GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { state }), [](auto& state, NonnullRefPtr<Fetch::Infrastructure::Request> request, HTML::TopLevelModule, HTML::ProcessCustomFetchResponse process_custom_fetch_response) {
+        web_service_worker_global_scope_import_scripts_perform_the_fetch_hook(state, request.leak_ref(), process_custom_fetch_response);
+    }).ptr();
+}
+
+HTML::PerformTheFetchHook ServiceWorkerGlobalScope::module_scripts_perform_the_fetch_hook(GC::Ref<Fetch::Infrastructure::ResponseView> script_response, Core::ImmutableBytes const& script_body)
+{
+    web_service_worker_global_scope_set_module_script_resource(service_worker_state(), script_response, script_body);
+    return GC::create_function(heap(), GC::captures(service_worker_state()), [](auto& state, NonnullRefPtr<Fetch::Infrastructure::Request> request, HTML::TopLevelModule top_level, HTML::ProcessCustomFetchResponse process_custom_fetch_response) {
+        web_service_worker_global_scope_module_scripts_perform_the_fetch_hook(state, request.leak_ref(), top_level == HTML::TopLevelModule::Yes, process_custom_fetch_response);
+    });
+}
+
+void web_service_worker_run_process_custom_fetch_response(Fetch::Fetching::ProcessResponseConsumeBodyFunction& process_custom_fetch_response, Fetch::Infrastructure::ResponseView& response, Core::ImmutableBytes const* body)
+{
+    if (body)
+        process_custom_fetch_response.function()(response, *body);
+    else
+        process_custom_fetch_response.function()(response, Empty {});
 }
 
 }

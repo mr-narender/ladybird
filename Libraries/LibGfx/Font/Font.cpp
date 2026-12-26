@@ -6,301 +6,130 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Atomic.h>
-#include <AK/NumericLimits.h>
-#include <AK/TypeCasts.h>
-#include <AK/Utf16String.h>
 #include <LibGfx/Font/Font.h>
-#include <LibGfx/Font/TypefaceSkia.h>
-#include <LibGfx/TextLayout.h>
-#include <RustFFI.h>
 
-#if defined(USE_FONTCONFIG)
-#    include <LibGfx/Font/GlobalFontConfig.h>
-#endif
-
-#include <core/SkFont.h>
-#include <core/SkFontMetrics.h>
-#include <core/SkFontTypes.h>
-
-#include <harfbuzz/hb-ot.h>
 #include <harfbuzz/hb.h>
-
-extern "C" {
-void ladybird_gfx_font_snapshot(void const*, Gfx::FFI::FfiFontSnapshot*);
-u32 ladybird_gfx_font_glyph_id(void const*, u32);
-bool ladybird_gfx_font_contains_glyph(void const*, u32);
-bool ladybird_gfx_font_is_emoji_font(void const*);
-void ladybird_gfx_font_ref(void const*);
-void ladybird_gfx_font_unref(void const*);
-}
 
 namespace Gfx {
 
-static Atomic<u64> s_next_id { 1 };
+// NB: A font lends its lists as the types of C++, and C++ asks for a font with them.
+#define ASSERT_SAME_LAYOUT(CppType, RustType)             \
+    static_assert(sizeof(CppType) == sizeof(RustType));   \
+    static_assert(alignof(CppType) == alignof(RustType)); \
+    static_assert(IsTriviallyCopyable<CppType>)
+#define ASSERT_SAME_FIELD(CppType, RustType, field)                   \
+    static_assert(sizeof(CppType::field) == sizeof(RustType::field)); \
+    static_assert(offsetof(CppType, field) == offsetof(RustType, field))
 
-Font::Font(NonnullRefPtr<Typeface const> typeface, float point_width, float point_height, FontVariationSettings const variations, ShapeFeatures const& features)
-    : m_id(s_next_id.fetch_add(1, AK::MemoryOrder::memory_order_relaxed))
-    , m_typeface(move(typeface))
-    , m_point_width(point_width)
-    , m_point_height(point_height)
-    , m_font_variation_settings(move(variations))
-    , m_shape_features(features)
+ASSERT_SAME_LAYOUT(FontSynthesis, FFI::FfiFontSynthesis);
+ASSERT_SAME_FIELD(FontSynthesis, FFI::FfiFontSynthesis, bold);
+ASSERT_SAME_FIELD(FontSynthesis, FFI::FfiFontSynthesis, oblique_angle);
+ASSERT_SAME_FIELD(FontSynthesis, FFI::FfiFontSynthesis, small_caps);
+ASSERT_SAME_FIELD(FontSynthesis, FFI::FfiFontSynthesis, case_language);
+ASSERT_SAME_FIELD(FontSynthesis, FFI::FfiFontSynthesis, allows_small_caps);
+
+ASSERT_SAME_LAYOUT(ShapeFeature, FFI::FfiShapeFeature);
+ASSERT_SAME_FIELD(ShapeFeature, FFI::FfiShapeFeature, tag);
+ASSERT_SAME_FIELD(ShapeFeature, FFI::FfiShapeFeature, value);
+ASSERT_SAME_FIELD(ShapeFeature, FFI::FfiShapeFeature, set_by_feature_settings);
+ASSERT_SAME_FIELD(ShapeFeature, FFI::FfiShapeFeature, requested_by_font_variant_caps);
+
+ASSERT_SAME_LAYOUT(FontVariationAxis, FFI::FfiVariationAxis);
+ASSERT_SAME_FIELD(FontVariationAxis, FFI::FfiVariationAxis, tag);
+ASSERT_SAME_FIELD(FontVariationAxis, FFI::FfiVariationAxis, value);
+
+ASSERT_SAME_LAYOUT(FontPaletteOverride, FFI::FfiFontPaletteOverride);
+ASSERT_SAME_FIELD(FontPaletteOverride, FFI::FfiFontPaletteOverride, index);
+ASSERT_SAME_FIELD(FontPaletteOverride, FFI::FfiFontPaletteOverride, color);
+
+#undef ASSERT_SAME_FIELD
+#undef ASSERT_SAME_LAYOUT
+
+template<typename T, typename U>
+static ReadonlySpan<T> span_as(ReadonlySpan<U> span)
 {
-    m_pixel_size = m_point_height * (DEFAULT_DPI / POINTS_PER_INCH);
-
-    auto const* sk_typeface = as<TypefaceSkia>(*m_typeface).sk_typeface();
-    SkFont const font { sk_ref_sp(sk_typeface), m_pixel_size };
-
-    SkFontMetrics skMetrics;
-    font.getMetrics(&skMetrics);
-
-    FontPixelMetrics metrics;
-    metrics.x_height = skMetrics.fXHeight;
-    metrics.advance_of_ascii_zero = font.measureText("0", 1, SkTextEncoding::kUTF8);
-    metrics.ascent = -skMetrics.fAscent;
-    metrics.descent = skMetrics.fDescent;
-
-    m_pixel_metrics = metrics;
+    static_assert(sizeof(T) == sizeof(U));
+    return { reinterpret_cast<T const*>(span.data()), span.size() };
 }
 
-float Font::width(Utf16View const& view) const { return measure_text_width(view, *this); }
-
-NonnullRefPtr<Font> Font::invisible_variant() const
+static NonnullRefPtr<Font> make_font(Typeface const& typeface, float point_size, FontVariationSettings const& variations, ShapeFeatures const& shape_features, FontSynthesis synthesis, FontMetricsOverrides const& metrics_overrides, FontPalette const& palette, bool is_invisible)
 {
-    auto font = adopt_ref(*new Font(m_typeface, m_point_width, m_point_height, m_font_variation_settings, m_shape_features));
-    font->m_is_invisible = true;
-    return font;
+    auto fraction_or_nan = [](Optional<float> fraction) { return fraction.value_or(AK::NaN<float>); };
+    FFI::FfiFontRequest request {
+        .point_size = point_size,
+        .is_invisible = is_invisible,
+        .palette_index = palette.index,
+        .synthesis = bit_cast<FFI::FfiFontSynthesis>(synthesis),
+        .metrics_overrides = {
+            .ascent = fraction_or_nan(metrics_overrides.ascent),
+            .descent = fraction_or_nan(metrics_overrides.descent),
+            .line_gap = fraction_or_nan(metrics_overrides.line_gap),
+        },
+        .variations = span_as<FFI::FfiVariationAxis>(variations.axes.span()),
+        .features = span_as<FFI::FfiShapeFeature>(shape_features.span()),
+        .palette_overrides = span_as<FFI::FfiFontPaletteOverride>(palette.overrides.span()),
+    };
+    return adopt_ref(*const_cast<Font*>(FFI::typeface_rust_font(&typeface, &request)));
 }
 
-NonnullRefPtr<Font> Font::with_size(float point_size) const
+NonnullRefPtr<Font> Typeface::font(float point_size, FontVariationSettings const& variations, ShapeFeatures const& shape_features, FontSynthesis synthesis, FontMetricsOverrides const& metrics_overrides, FontPalette const& palette) const
 {
-    if (point_size == m_point_height && point_size == m_point_width)
-        return *const_cast<Font*>(this);
-
-    // FIXME: Should we be discarding m_font_variation_settings and m_shape_features here?
-    return m_typeface->font(point_size);
+    return make_font(*this, point_size, variations, shape_features, synthesis, metrics_overrides, palette, false);
 }
 
-float Font::pixel_size() const
+NonnullRefPtr<Font> Typeface::invisible_font(float point_size, FontVariationSettings const& variations, ShapeFeatures const& shape_features, FontSynthesis synthesis, FontMetricsOverrides const& metrics_overrides, FontPalette const& palette) const
 {
-    return m_pixel_size;
+    return make_font(*this, point_size, variations, shape_features, synthesis, metrics_overrides, palette, true);
 }
 
-float Font::point_size() const
+void Font::ref() const
 {
-    return m_point_height;
+    FFI::font_rust_ref(this);
 }
 
-Font::~Font()
+void Font::unref() const
 {
-    if (m_harfbuzz_font)
-        hb_font_destroy(m_harfbuzz_font);
+    FFI::font_rust_unref(this);
 }
 
-static int scale_for_harfbuzz(float pixel_size)
+FontVariationSettings Font::variation_settings() const
 {
-    auto scaled_pixel_size = static_cast<double>(pixel_size) * text_shaping_resolution;
-    if (__builtin_isnan(scaled_pixel_size))
-        return 0;
-    if (scaled_pixel_size >= NumericLimits<int>::max())
-        return NumericLimits<int>::max();
-    if (scaled_pixel_size <= NumericLimits<int>::min())
-        return NumericLimits<int>::min();
-    return static_cast<int>(scaled_pixel_size);
+    FontVariationSettings settings;
+    settings.axes.append(reinterpret_cast<FontVariationAxis const*>(facts().request.variations.data()), facts().request.variations.size());
+    return settings;
 }
 
-hb_font_t* Font::harfbuzz_font() const
+ReadonlySpan<ShapeFeature> Font::features() const
 {
-    call_once(m_harfbuzz_font_once, [&] {
-        m_harfbuzz_font = hb_font_create(typeface().harfbuzz_typeface());
-        auto harfbuzz_scale = scale_for_harfbuzz(pixel_size());
-        hb_font_set_scale(m_harfbuzz_font, harfbuzz_scale, harfbuzz_scale);
-        // HarfBuzz uses ptem for AAT 'trak' table lookup; use CSS pixels instead of physical points here.
-        hb_font_set_ptem(m_harfbuzz_font, pixel_size());
-
-        auto variations = m_font_variation_settings.axes;
-        if (!variations.is_empty()) {
-            Vector<hb_variation_t> hb_list;
-            hb_list.ensure_capacity(variations.size());
-
-            for (auto const& axis : variations) {
-                hb_list.unchecked_append(hb_variation_t { axis.key.to_u32(), axis.value });
-            }
-
-            hb_font_set_variations(m_harfbuzz_font, hb_list.data(), hb_list.size());
-        }
-        hb_font_make_immutable(m_harfbuzz_font);
-    });
-    return m_harfbuzz_font;
+    return span_as<ShapeFeature>(facts().request.features);
 }
 
-#if defined(USE_FONTCONFIG)
-static Optional<FontHintingStyle> s_hinting_override_for_testing;
-
-static SkFontHinting to_skia_hinting(FontHintingStyle style)
+FontMetricsOverrides Font::metrics_overrides() const
 {
-    switch (style) {
-    case FontHintingStyle::None:
-        return SkFontHinting::kNone;
-    case FontHintingStyle::Slight:
-        return SkFontHinting::kSlight;
-    case FontHintingStyle::Normal:
-        return SkFontHinting::kNormal;
-    case FontHintingStyle::Full:
-        return SkFontHinting::kFull;
-    }
-    VERIFY_NOT_REACHED();
-}
-#endif
-
-void force_hinting_for_testing([[maybe_unused]] Optional<FontHintingStyle> style)
-{
-#if defined(USE_FONTCONFIG)
-    s_hinting_override_for_testing = style;
-#endif
+    auto fraction = [](float fraction) { return __builtin_isnan(fraction) ? Optional<float> {} : fraction; };
+    auto const& overrides = facts().request.metrics_overrides;
+    return { .ascent = fraction(overrides.ascent), .descent = fraction(overrides.descent), .line_gap = fraction(overrides.line_gap) };
 }
 
-#if defined(USE_FONTCONFIG)
-// The scale's bits sit above, bit 0 says the word holds an answer, bits 1 and 2 carry the style
-// and bit 3 the autohinting flag.
-static constexpr u64 hinting_memo_holds_answer = 1;
-
-static u64 encode_hinting_memo(float scale, FontHintingOptions options)
+FontPalette Font::palette() const
 {
-    return (static_cast<u64>(bit_cast<u32>(scale)) << 32)
-        | hinting_memo_holds_answer
-        | (static_cast<u64>(to_underlying(options.style)) << 1)
-        | (static_cast<u64>(options.force_autohinting) << 3);
+    return {
+        .index = facts().request.palette_index,
+        .overrides = Vector<FontPaletteOverride> { span_as<FontPaletteOverride>(facts().request.palette_overrides) },
+    };
 }
 
-FontHintingOptions Font::hinting_options(float scale) const
+Optional<float> Font::horizontal_advance_of_code_point(u32 code_point) const
 {
-    auto memo = m_hinting_memo.load(AK::MemoryOrder::memory_order_relaxed);
-    if ((memo & hinting_memo_holds_answer) != 0 && bit_cast<float>(static_cast<u32>(memo >> 32)) == scale) {
-        return FontHintingOptions {
-            .style = static_cast<FontHintingStyle>((memo >> 1) & 3),
-            .force_autohinting = ((memo >> 3) & 1) != 0,
-        };
-    }
-
-    auto options = GlobalFontConfig::the().hinting_for_font(family(), pixel_size() * scale, weight(), slope());
-    m_hinting_memo.store(encode_hinting_memo(scale, options), AK::MemoryOrder::memory_order_relaxed);
-    return options;
-}
-#endif
-
-SkFont Font::skia_font(float scale) const
-{
-    auto const& sk_typeface = as<TypefaceSkia>(*m_typeface).sk_typeface();
-    auto sk_font = SkFont { sk_ref_sp(sk_typeface), pixel_size() * scale };
-    sk_font.setSubpixel(true);
-
-#if defined(USE_FONTCONFIG)
-    if (s_hinting_override_for_testing.has_value()) {
-        sk_font.setHinting(to_skia_hinting(*s_hinting_override_for_testing));
-    } else {
-        auto options = hinting_options(scale);
-        sk_font.setHinting(to_skia_hinting(options.style));
-        sk_font.setForceAutoHinting(options.force_autohinting);
-    }
-#endif
-
-    return sk_font;
-}
-
-static bool hb_face_has_table(hb_face_t* face, hb_tag_t tag)
-{
-    hb_blob_t* blob = hb_face_reference_table(face, tag);
-    unsigned len = hb_blob_get_length(blob);
-    hb_blob_destroy(blob);
-    return len > 0;
+    hb_codepoint_t glyph_id = 0;
+    if (!hb_font_get_nominal_glyph(harfbuzz_font(), code_point, &glyph_id))
+        return {};
+    return static_cast<float>(hb_font_get_glyph_h_advance(harfbuzz_font(), glyph_id)) / text_shaping_resolution;
 }
 
 bool Font::is_emoji_font() const
 {
-    if (m_is_emoji_font.load(AK::MemoryOrder::memory_order_relaxed) == TriState::Unknown) {
-        // NOTE: This is a heuristic approach to determine if a font is an emoji font.
-        //       AFAIK there is no definitive way to know this from the font data itself.
-
-        // 1. If the family name contains "emoji", it's probably an emoji font.
-        bool name_contains_emoji = family().bytes_as_string_view().contains("emoji"sv);
-
-        // 2. Check for color font tables and absence of regular text glyphs.
-        auto* hb_font = harfbuzz_font();
-        hb_face_t* face = hb_font_get_face(hb_font);
-
-        // hb_ot_color_has_layers() only reports COLRv0 layered glyphs; COLRv1 fonts (e.g. Noto Color Emoji's COLRv1
-        // build) carry a paint graph instead, reported by hb_ot_color_has_paint().
-        bool has_colr = hb_ot_color_has_layers(face) || hb_ot_color_has_paint(face);
-        bool has_svg = hb_ot_color_has_svg(face);
-
-        bool has_sbix = hb_face_has_table(face, HB_TAG('s', 'b', 'i', 'x'));
-        bool has_cbdt = hb_face_has_table(face, HB_TAG('C', 'B', 'D', 'T'));
-        bool has_cblc = hb_face_has_table(face, HB_TAG('C', 'B', 'L', 'C'));
-        bool has_any_color = has_colr || has_svg || has_sbix || (has_cbdt && has_cblc);
-
-        auto looks_like_text = [&]() {
-            hb_codepoint_t uppercase_a_glyph_id = 0;
-            hb_codepoint_t lowercase_a_glyph_id = 0;
-            bool has_uppercase_a = hb_font_get_nominal_glyph(hb_font, 'A', &uppercase_a_glyph_id);
-            bool has_lowercase_a = hb_font_get_nominal_glyph(hb_font, 'a', &lowercase_a_glyph_id);
-            return has_uppercase_a && has_lowercase_a;
-        }();
-
-        auto verdict = (name_contains_emoji && !looks_like_text) || (has_any_color && !looks_like_text) ? TriState::True : TriState::False;
-        m_is_emoji_font.store(verdict, AK::MemoryOrder::memory_order_relaxed);
-        return verdict == TriState::True;
-    }
-
-    return m_is_emoji_font.load(AK::MemoryOrder::memory_order_relaxed) == TriState::True;
+    return FFI::font_rust_is_emoji_font(this);
 }
 
-}
-
-extern "C" void ladybird_gfx_font_snapshot(void const* font, Gfx::FFI::FfiFontSnapshot* out_snapshot)
-{
-    VERIFY(font);
-    VERIFY(out_snapshot);
-    auto const& typed_font = *static_cast<Gfx::Font const*>(font);
-    auto const& metrics = typed_font.pixel_metrics();
-    *out_snapshot = {
-        .id = typed_font.id(),
-        .ascent = metrics.ascent,
-        .descent = metrics.descent,
-        .x_height = metrics.x_height,
-        .zero_advance = metrics.advance_of_ascii_zero,
-        .pixel_size = typed_font.pixel_size(),
-        .point_size = typed_font.point_size(),
-    };
-}
-
-extern "C" u32 ladybird_gfx_font_glyph_id(void const* font, u32 code_point)
-{
-    VERIFY(font);
-    return static_cast<Gfx::Font const*>(font)->glyph_id_for_code_point(code_point);
-}
-
-extern "C" bool ladybird_gfx_font_contains_glyph(void const* font, u32 code_point)
-{
-    VERIFY(font);
-    return static_cast<Gfx::Font const*>(font)->contains_glyph(code_point);
-}
-
-extern "C" bool ladybird_gfx_font_is_emoji_font(void const* font)
-{
-    VERIFY(font);
-    return static_cast<Gfx::Font const*>(font)->is_emoji_font();
-}
-
-extern "C" void ladybird_gfx_font_ref(void const* font)
-{
-    VERIFY(font);
-    static_cast<Gfx::Font const*>(font)->ref();
-}
-
-extern "C" void ladybird_gfx_font_unref(void const* font)
-{
-    VERIFY(font);
-    static_cast<Gfx::Font const*>(font)->unref();
 }

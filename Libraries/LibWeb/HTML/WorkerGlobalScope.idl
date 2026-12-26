@@ -1,9 +1,9 @@
 // https://html.spec.whatwg.org/multipage/workers.html#workerglobalscope
 [Exposed=Worker]
 interface WorkerGlobalScope : EventTarget {
-    readonly attribute WorkerGlobalScope self;
-    readonly attribute WorkerLocation location;
-    readonly attribute WorkerNavigator navigator;
+    [ReturnsJSValue] readonly attribute WorkerGlobalScope self;
+    [ReturnsJSValue] readonly attribute WorkerLocation location;
+    [ReturnsJSValue] readonly attribute WorkerNavigator navigator;
     // FIXME: urls should be (TrustedScriptURL or USVString).
     undefined importScripts(USVString... urls);
 

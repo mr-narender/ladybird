@@ -11,7 +11,6 @@ If you have any questions that are not answered here or in the [FAQ](FAQ.md), yo
 * [Profiling the Build](BuildProfilingInstructions.md)
 
 ## Configuring Editors
-* [Android Studio](EditorConfiguration/AndroidStudioConfiguration.md)
 * [CLion](EditorConfiguration/CLionConfiguration.md)
 * [Emacs](EditorConfiguration/EmacsConfiguration.md)
 * [Helix](EditorConfiguration/HelixConfiguration.md)
@@ -28,6 +27,7 @@ If you have any questions that are not answered here or in the [FAQ](FAQ.md), yo
 * [Guidelines for Text in UI](HumanInterfaceGuidelines/Text.md)
 * [EventLoop](EventLoop.md)
 * [Smart Pointers](SmartPointers.md)
+* [Garbage Collection](GarbageCollection.md)
 * [String Formatting](StringFormatting.md)
 
 ## Browser/LibWeb

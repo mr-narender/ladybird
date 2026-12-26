@@ -7,11 +7,16 @@
 #pragma once
 
 #include <AK/IntrusiveList.h>
+#include <AK/IterationDecision.h>
 #include <AK/NeverDestroyed.h>
 #include <LibGC/BlockAllocator.h>
 #include <LibGC/CellTypeInfo.h>
 #include <LibGC/Forward.h>
 #include <LibGC/HeapBlock.h>
+
+#ifdef HAS_ADDRESS_SANITIZER
+#    include <sanitizer/asan_interface.h>
+#endif
 
 // The default allocator, which isolates different Cell types from being allocated in the same blocks.
 #define GC_DECLARE_ALLOCATOR(ClassName)    \
@@ -21,75 +26,149 @@
 #define GC_DEFINE_ALLOCATOR(ClassName) \
     GC::TypeIsolatingCellAllocator<ClassName> ClassName::cell_allocator { #ClassName##sv }
 
+namespace GC::FFI {
+
+struct Allocator;
+
+}
+
 namespace GC {
+
+// Which threads may trace the cells of an allocator while the collector marks. C++ cells are only traced on the thread
+// that owns their heap.
+enum class TraceThread : u8 {
+    OwnerThreadOnly,
+    AnyThread,
+};
 
 class GC_API CellAllocatorDescriptorBase {
     AK_MAKE_NONCOPYABLE(CellAllocatorDescriptorBase);
     AK_MAKE_NONMOVABLE(CellAllocatorDescriptorBase);
 
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     Optional<StringView> class_name() const { return m_class_name; }
     CellTypeInfo const& type_info() const { return m_type_info; }
     size_t cell_size() const { return m_type_info.cell_size; }
+    void const* foreign_type() const { return m_foreign_type; }
+    TraceThread trace_thread() const { return m_trace_thread; }
+    void set_trace_thread(TraceThread trace_thread) { m_trace_thread = trace_thread; }
 
-    CellAllocator& for_heap(Heap&);
+    // Whether collections may move the cells to other blocks of their allocator, see gc_allocator_set_movable(). Only
+    // allocators of cells defined outside of C++ are ever movable.
+    bool is_movable() const { return m_movable; }
+    void set_movable() { m_movable = true; }
 
-    void forget_heap(Badge<Heap>, Heap& heap)
+    // Whether the allocator hands out large cells, each of its own size in blocks of its own, see
+    // gc_allocator_set_large(). The cell size is then the smallest size of its cells.
+    bool is_large() const { return m_large; }
+    void set_large() { m_large = true; }
+
+    // By default every old cell is visited in each minor collection. Only opt in if every store that can add an
+    // edge dirties the card of the cell or its value storage, and every change to the result of external_memory_size()
+    // dirties the card of the cell. See gc_allocator_set_has_write_barriers().
+    bool has_write_barriers() const { return m_has_write_barriers; }
+    u32 values_offset() const { return m_values_offset; }
+    void set_has_write_barriers(u32 values_offset = 0)
     {
-        if (m_last_heap == &heap) {
-            m_last_heap = nullptr;
-            m_last_allocator = nullptr;
-        }
+        VERIFY(!values_offset || !m_type_info.external_memory_size);
+        m_has_write_barriers = true;
+        m_values_offset = values_offset;
     }
+
+    // Where each heap keeps its allocator for this descriptor, see Heap::cell_allocator_for().
+    size_t index() const { return m_index; }
+
+    // The blocks of the type of this descriptor, for every heap of the process and for as long as the process lives.
+    BlockAllocator& block_allocator() const;
 
 protected:
-    CellAllocatorDescriptorBase(CellTypeInfo const& type_info, StringView class_name)
-        : m_type_info(type_info)
-        , m_class_name(class_name)
-    {
-    }
+    CellAllocatorDescriptorBase(CellTypeInfo const& type_info, StringView class_name, void const* foreign_type = nullptr);
+
+    // A descriptor that goes away while the process lives must call this, so that its index does not go to waste. No
+    // heap may have an allocator for it any more.
+    void release_index();
 
 private:
     CellTypeInfo const& m_type_info;
     Optional<StringView> m_class_name;
-
-    Heap* m_last_heap { nullptr };
-    CellAllocator* m_last_allocator { nullptr };
+    void const* m_foreign_type { nullptr };
+    size_t m_index { 0 };
+    TraceThread m_trace_thread { TraceThread::OwnerThreadOnly };
+    bool m_movable { false };
+    bool m_large { false };
+    bool m_has_write_barriers { false };
+    u32 m_values_offset { 0 };
 };
 
+// The cells of one type in one heap. LibGC's Rust core keeps the allocator's blocks, hands out their free cells in runs
+// and sweeps them, see allocator.rs. This keeps the run that cells are allocated from inline.
 class GC_API CellAllocator {
+    AK_MAKE_NONCOPYABLE(CellAllocator);
+    AK_MAKE_NONMOVABLE(CellAllocator);
+
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    explicit CellAllocator(CellAllocatorDescriptorBase&);
+    CellAllocator(Heap&, CellAllocatorDescriptorBase&);
     ~CellAllocator();
 
-    static BlockAllocator& shared_block_allocator();
-
+    CellAllocatorDescriptorBase const& descriptor() const { return m_descriptor; }
     Optional<StringView> class_name() const { return m_descriptor.class_name(); }
     size_t cell_size() const { return m_descriptor.cell_size(); }
     CellTypeInfo const& type_info() const { return m_descriptor.type_info(); }
+    void const* foreign_type() const { return m_descriptor.foreign_type(); }
 
-    Cell* allocate_cell(Heap&);
+    // The local free cells come from a single swept or new block. Their allocated bits
+    // are set while they are out and any unused cells go back before marking starts.
+    // The cursor advances through contiguous cells by their size, or through an array
+    // of addresses outside the heap region by one word. No cell is that small.
+    struct LocalFreeCells {
+        FlatPtr cursor { 0 };
+        FlatPtr end { 0 };
+        FlatPtr stride { 0 };
+    };
+
+    ALWAYS_INLINE Cell* allocate_cell(Heap& heap)
+    {
+        if (m_local.cursor < m_local.end) [[likely]] {
+            auto address = m_local.cursor;
+            m_local.cursor += m_local.stride;
+            if (m_local.stride == sizeof(FlatPtr))
+                address = *bit_cast<FlatPtr const*>(address);
+            auto* cell = bit_cast<Cell*>(address);
+            ASAN_UNPOISON_MEMORY_REGION(cell, cell_size());
+            return cell;
+        }
+        return allocate_cell_slow(heap);
+    }
+
+    // A large cell of `size` bytes, from an allocator of large cells.
+    Cell* allocate_large_cell(Heap&, size_t size);
+
+    // Hands the local free cells back to the local block.
+    void give_back_local_free_list(Badge<Heap>);
+
+    // For code that allocates from the local free cells itself, see gc_heap_allocator_local_free_list().
+    LocalFreeCells* local_free_cells(Badge<CAPI>) { return &m_local; }
 
     template<typename Callback>
     IterationDecision for_each_block(Callback callback)
     {
-        for (auto& block : m_full_blocks) {
-            if (callback(block) == IterationDecision::Break)
-                return IterationDecision::Break;
-        }
-        for (auto& block : m_usable_blocks) {
-            if (callback(block) == IterationDecision::Break)
+        for (size_t i = 0; i < block_count(); ++i) {
+            if (callback(*block_at(i)) == IterationDecision::Break)
                 return IterationDecision::Break;
         }
         return IterationDecision::Continue;
     }
 
-    void block_did_become_empty(Badge<Heap>, HeapBlock&, DeferDecommit = DeferDecommit::Yes);
-    void block_did_become_usable(Badge<Heap>, HeapBlock&);
-
-    bool has_blocks_pending_sweep() const { return !m_blocks_pending_sweep.is_empty(); }
+    size_t block_count() const;
+    // How many bytes the blocks take, which a large cell counts all of its blocks for.
+    size_t block_bytes() const;
+    bool is_large() const { return m_descriptor.is_large(); }
+    bool is_local_block(HeapBlock const&) const;
+    bool has_local_block() const;
 
     IntrusiveListNode<CellAllocator> m_list_node;
     using List = IntrusiveList<&CellAllocator::m_list_node>;
@@ -98,19 +177,20 @@ public:
     using SweepList = IntrusiveList<&CellAllocator::m_sweep_list_node>;
 
     BlockAllocator& block_allocator() { return m_block_allocator; }
+    FFI::Allocator* rust_allocator(Badge<Heap>) { return m_allocator; }
 
 private:
-    friend class Heap;
+    friend class HeapBlock;
+
+    HeapBlock* block_at(size_t index) const;
+    Cell* allocate_cell_slow(Heap&);
+    static void initialize_block(void* context, void* block);
 
     CellAllocatorDescriptorBase& m_descriptor;
-
+    LocalFreeCells m_local;
     BlockAllocator& m_block_allocator;
-
-    using BlockList = IntrusiveList<&HeapBlock::m_list_node>;
-    using SweepBlockList = IntrusiveList<&HeapBlock::m_sweep_list_node>;
-    BlockList m_full_blocks;
-    BlockList m_usable_blocks;
-    SweepBlockList m_blocks_pending_sweep;
+    Heap& m_heap;
+    FFI::Allocator* m_allocator { nullptr };
 };
 
 template<typename T>
@@ -123,5 +203,13 @@ public:
     {
     }
 };
+
+// Heap::allocate<T>() takes every cell from T::cell_allocator, and a subclass of T must declare an allocator of its own
+// unless it adds no state to T (see Heap::allocate_from_allocator_of_base()), so a cell that came from T::cell_allocator
+// has exactly the layout of a T. This identifies a cell's type without reading its vtable.
+inline bool cell_was_allocated_from(Cell const& cell, CellAllocatorDescriptorBase const& descriptor)
+{
+    return &HeapBlock::from_cell(&cell)->cell_allocator().descriptor() == &descriptor;
+}
 
 }

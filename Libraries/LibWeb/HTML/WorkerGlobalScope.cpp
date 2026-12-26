@@ -5,259 +5,163 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Vector.h>
 #include <LibGC/Heap.h>
-#include <LibWeb/CSS/FontComputer.h>
-#include <LibWeb/CSS/FontFaceSet.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/Directive.h>
-#include <LibWeb/ContentSecurityPolicy/Policy.h>
-#include <LibWeb/ContentSecurityPolicy/PolicyList.h>
-#include <LibWeb/Fetch/Infrastructure/URL.h>
-#include <LibWeb/HTML/EventHandler.h>
-#include <LibWeb/HTML/EventNames.h>
-#include <LibWeb/HTML/MessageEvent.h>
+#include <LibURL/RustIntegration.h>
 #include <LibWeb/HTML/MessagePort.h>
-#include <LibWeb/HTML/PolicyContainers.h>
-#include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/StructuredSerialize.h>
+#include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
-#include <LibWeb/HTML/WorkerLocation.h>
-#include <LibWeb/HTML/WorkerNavigator.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/ServiceWorker/ServiceWorkerGlobalScope.h>
+#include <LibWebCommon/ContentSecurityPolicy/Policy.h>
+#include <LibWebCommon/ContentSecurityPolicy/PolicyList.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 
 namespace Web::HTML {
+
+extern "C" {
+// Defined in Bindings/Rust/src/html/worker_global_scope.rs.
+GC::ForeignCell* web_html_worker_global_scope_create(WorkerGlobalScope&, Page&, PolicyContainer&);
+Page* web_html_worker_global_scope_page(GC::ForeignCell&);
+void web_html_worker_global_scope_set_internal_port(GC::ForeignCell&, Bindings::RustInterfaceCell&);
+void web_html_worker_global_scope_set_type(GC::ForeignCell&, WorkerType);
+void web_html_worker_global_scope_url(GC::ForeignCell&, void* url, void (*on_url)(void*, URL::FFI::RustUrl const*));
+void web_html_worker_global_scope_set_url(GC::ForeignCell&, URL::FFI::RustUrl const&);
+void web_html_worker_global_scope_set_name(GC::ForeignCell&, FlatPtr name);
+void web_html_worker_global_scope_set_cross_origin_isolated_capability(GC::ForeignCell&, bool);
+bool web_html_worker_global_scope_is_closing(GC::ForeignCell&);
+PolicyContainer* web_html_worker_global_scope_policy_container(GC::ForeignCell&);
+void web_html_worker_global_scope_set_policy_container(GC::ForeignCell&, PolicyContainer&);
+void web_html_worker_global_scope_initialize_policy_container(GC::ForeignCell&, Fetch::Infrastructure::ResponseView const&, EnvironmentSettingsObject&);
+bool web_html_worker_global_scope_check_embedder_policy(GC::ForeignCell&, EmbedderPolicyValue owner_policy);
+void web_html_worker_global_scope_append_document_to_owner_set(GC::ForeignCell&, URL::FFI::FfiOrigin const& site_for_cookies, bool relevant_settings_object_is_secure_context, PolicyContainer&);
+void web_html_worker_global_scope_append_worker_global_scope_to_owner_set(GC::ForeignCell&, URL::FFI::FfiOrigin const& site_for_cookies, bool relevant_settings_object_is_secure_context, PolicyContainer&, bool is_supported_animation_frame_provider);
+void web_html_worker_global_scope_clear_owner_set(GC::ForeignCell&);
+void web_html_worker_global_scope_site_for_cookies(GC::ForeignCell&, void* origin, void (*on_origin)(void*, URL::FFI::FfiOrigin const*));
+void web_html_terminate_a_worker(GC::ForeignCell&);
+}
 
 GC_DEFINE_ALLOCATOR(WorkerGlobalScope);
 
 WorkerGlobalScope::WorkerGlobalScope(GC::Ref<Web::Page> page)
     : DOM::EventTarget()
-    , m_page(page)
 {
+    // NB: Rust reads a WorkerGlobalScope as the WorkerGlobalScopePrefix it starts with.
+    static_assert(offsetof(WorkerGlobalScope, m_core) == offsetof(DOM::RustFFI::WorkerGlobalScopePrefix, core));
+    static_assert(offsetof(WorkerGlobalScope, m_core) >= sizeof(DOM::EventTarget));
+
+    set_event_target_core_flag(event_target_core_flag);
+    m_core.state = *web_html_worker_global_scope_create(*this, page, PolicyContainer::create().leak_ref());
 }
 
 WorkerGlobalScope::~WorkerGlobalScope() = default;
 
-JS::Realm& WorkerGlobalScope::realm() const
-{
-    return Bindings::main_world_realm(*this);
-}
-
-void WorkerGlobalScope::initialize_web_interfaces_impl()
-{
-    WindowOrWorkerGlobalScopeMixin::initialize();
-
-    m_navigator = WorkerNavigator::create(*this);
-}
-
 void WorkerGlobalScope::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    WindowOrWorkerGlobalScopeMixin::visit_edges(visitor);
-
-    visitor.visit(m_location);
-    visitor.visit(m_navigator);
-    visitor.visit(m_internal_port);
-    visitor.visit(m_page);
-    visitor.visit(m_fonts);
-    visitor.visit(m_font_computer);
-    visitor.visit(m_policy_container);
+    visitor.visit(m_core.state);
 }
 
-void WorkerGlobalScope::finalize()
+Web::Page* WorkerGlobalScope::page()
 {
-    Base::finalize();
-    WindowOrWorkerGlobalScopeMixin::finalize();
+    return web_html_worker_global_scope_page(state());
 }
 
 void WorkerGlobalScope::set_internal_port(GC::Ref<MessagePort> port)
 {
-    m_internal_port = port;
-    m_internal_port->set_worker_event_target(*this);
+    web_html_worker_global_scope_set_internal_port(state(), port);
 }
 
-// https://html.spec.whatwg.org/multipage/workers.html#close-a-worker
-void WorkerGlobalScope::close_a_worker()
+void WorkerGlobalScope::set_type(WorkerType type)
 {
-    // 1. Discard any tasks that have been added to workerGlobal's relevant agent's event loop's task queues.
-    relevant_settings_object(*this).responsible_event_loop().task_queue().remove_tasks_matching([](HTML::Task const& task) {
-        // NOTE: We don't discard tasks with the PostedMessage source, as the spec expects PostMessage() to act as if it is invoked immediately
-        return task.source() != HTML::Task::Source::PostedMessage;
+    web_html_worker_global_scope_set_type(state(), type);
+}
+
+URL::URL WorkerGlobalScope::url() const
+{
+    URL::URL url;
+    web_html_worker_global_scope_url(state(), &url, URL::URL::set_from_rust_callback);
+    return url;
+}
+
+void WorkerGlobalScope::set_url(URL::URL const& url)
+{
+    web_html_worker_global_scope_set_url(state(), url.to_rust());
+}
+
+void WorkerGlobalScope::set_name(Utf16String const& name)
+{
+    web_html_worker_global_scope_set_name(state(), name.raw_identity());
+}
+
+void WorkerGlobalScope::set_cross_origin_isolated_capability(bool cross_origin_isolated_capability)
+{
+    web_html_worker_global_scope_set_cross_origin_isolated_capability(state(), cross_origin_isolated_capability);
+}
+
+bool WorkerGlobalScope::is_closing() const
+{
+    return web_html_worker_global_scope_is_closing(state());
+}
+
+NonnullRefPtr<PolicyContainer> WorkerGlobalScope::policy_container() const
+{
+    return *web_html_worker_global_scope_policy_container(state());
+}
+
+void WorkerGlobalScope::set_policy_container(NonnullRefPtr<PolicyContainer> policy_container)
+{
+    web_html_worker_global_scope_set_policy_container(state(), policy_container.leak_ref());
+}
+
+void WorkerGlobalScope::initialize_policy_container(GC::Ref<Fetch::Infrastructure::ResponseView const> response, GC::Ref<EnvironmentSettingsObject> environment)
+{
+    web_html_worker_global_scope_initialize_policy_container(state(), response, environment);
+}
+
+bool WorkerGlobalScope::check_embedder_policy(EmbedderPolicy const& owner_policy) const
+{
+    return web_html_worker_global_scope_check_embedder_policy(state(), owner_policy.value);
+}
+
+void WorkerGlobalScope::append_to_owner_set(Owner const& owner)
+{
+    owner.visit([&](auto const& owner) {
+        auto policy_container = create_a_policy_container_from_serialized_policy_container(owner.relevant_settings_object_policy_container);
+        URL::RustIntegration::lend_origin_to_ffi(owner.site_for_cookies, [&](URL::FFI::FfiOrigin const& site_for_cookies) {
+            if constexpr (IsSame<RemoveCVReference<decltype(owner)>, SerializedDocument>)
+                web_html_worker_global_scope_append_document_to_owner_set(state(), site_for_cookies, owner.relevant_settings_object_is_secure_context, policy_container.leak_ref());
+            else
+                web_html_worker_global_scope_append_worker_global_scope_to_owner_set(state(), site_for_cookies, owner.relevant_settings_object_is_secure_context, policy_container.leak_ref(), owner.is_supported_animation_frame_provider);
+        });
     });
-
-    // 2. Set workerGlobal's closing flag to true. (This prevents any further tasks from being queued.)
-    m_closing = true;
 }
 
-// https://html.spec.whatwg.org/multipage/workers.html#importing-scripts-and-libraries
-WebIDL::ExceptionOr<void> WorkerGlobalScope::import_scripts(Vector<Utf16String> const& urls, PerformTheFetchHook perform_fetch)
+void WorkerGlobalScope::clear_owner_set()
 {
-    // The algorithm may optionally be customized by supplying custom perform the fetch hooks,
-    // which if provided will be used when invoking fetch a classic worker-imported script.
-    // NOTE: Service Workers is an example of a specification that runs this algorithm with its own options for the perform the fetch hook.
-
-    // FIXME: 1. If worker global scope's type is "module", throw a TypeError exception.
-
-    // 2. Let settings object be the current settings object.
-    auto& settings_object = HTML::current_settings_object();
-
-    // 3. If urls is empty, return.
-    if (urls.is_empty())
-        return {};
-
-    // 4. Let urlRecords be « ».
-    Vector<URL::URL> url_records;
-    url_records.ensure_capacity(urls.size());
-
-    // 5. For each url of urls:
-    for (auto const& url : urls) {
-        // 1. Let urlRecord be the result of encoding-parsing a URL given url, relative to settings object.
-        auto url_record = settings_object.encoding_parse_url(url);
-
-        // 2. If urlRecord is failure, then throw a "SyntaxError" DOMException.
-        if (!url_record.has_value())
-            return WebIDL::SyntaxError::create("Invalid URL"_utf16);
-
-        // 3. Append urlRecord to urlRecords.
-        url_records.unchecked_append(url_record.release_value());
-    }
-
-    // 6. For each urlRecord of urlRecords:
-    for (auto const& url_record : url_records) {
-        // 1. Fetch a classic worker-imported script given urlRecord and settings object, passing along performFetch if provided.
-        //    If this succeeds, let script be the result. Otherwise, rethrow the exception.
-        auto classic_script = TRY(HTML::fetch_a_classic_worker_imported_script(url_record, settings_object, perform_fetch));
-
-        // 2. Run the classic script script, with rethrow errors set to true.
-        // NOTE: script will run until it either returns, fails to parse, fails to catch an exception,
-        //       or gets prematurely aborted by the terminate a worker algorithm defined above.
-        // If an exception was thrown or if the script was prematurely aborted, then abort all these steps,
-        // letting the exception or aborting continue to be processed by the calling script.
-        TRY(classic_script->run(ClassicScript::RethrowErrors::Yes));
-    }
-
-    return {};
+    web_html_worker_global_scope_clear_owner_set(state());
 }
 
-// https://html.spec.whatwg.org/multipage/workers.html#dom-workerglobalscope-location
-GC::Ref<WorkerLocation> WorkerGlobalScope::location() const
+URL::Origin WorkerGlobalScope::site_for_cookies() const
 {
-    // The location attribute must return the WorkerLocation object whose associated WorkerGlobalScope object is the WorkerGlobalScope object.
-    return *m_location;
+    Optional<URL::Origin> site_for_cookies;
+    web_html_worker_global_scope_site_for_cookies(state(), &site_for_cookies, [](void* site_for_cookies, URL::FFI::FfiOrigin const* origin) {
+        *static_cast<Optional<URL::Origin>*>(site_for_cookies) = URL::RustIntegration::origin_from_ffi(*origin);
+    });
+    return site_for_cookies.release_value();
 }
 
-// https://html.spec.whatwg.org/multipage/workers.html#dom-worker-navigator
-GC::Ref<WorkerNavigator> WorkerGlobalScope::navigator() const
+void WorkerGlobalScope::terminate_a_worker()
 {
-    // The navigator attribute of the WorkerGlobalScope interface must return an instance of the WorkerNavigator interface,
-    // which represents the identity and state of the user agent (the client).
-    return *m_navigator;
-}
-
-#undef __ENUMERATE
-#define __ENUMERATE(attribute_name, event_name)                               \
-    void WorkerGlobalScope::set_##attribute_name(WebIDL::CallbackType* value) \
-    {                                                                         \
-        set_event_handler_attribute(event_name, move(value));                 \
-    }                                                                         \
-    WebIDL::CallbackType* WorkerGlobalScope::attribute_name()                 \
-    {                                                                         \
-        return event_handler_attribute(event_name);                           \
-    }
-ENUMERATE_WORKER_GLOBAL_SCOPE_EVENT_HANDLERS(__ENUMERATE)
-#undef __ENUMERATE
-
-GC::Ref<CSS::FontFaceSet> WorkerGlobalScope::fonts()
-{
-    if (!m_fonts)
-        m_fonts = CSS::FontFaceSet::create(relevant_settings_object(*this));
-    return *m_fonts;
-}
-
-CSS::FontComputer& WorkerGlobalScope::font_computer()
-{
-    if (!m_font_computer)
-        m_font_computer = heap().allocate<CSS::FontComputer>();
-    return *m_font_computer;
-}
-
-GC::Ref<PolicyContainer> WorkerGlobalScope::policy_container() const
-{
-    if (!m_policy_container) {
-        m_policy_container = GC::Heap::the().allocate<PolicyContainer>(GC::Heap::the());
-    }
-    return *m_policy_container;
-}
-
-// https://html.spec.whatwg.org/multipage/browsers.html#initialize-worker-policy-container
-void WorkerGlobalScope::initialize_policy_container(GC::Ref<Fetch::Infrastructure::Response const> response, GC::Ref<EnvironmentSettingsObject> environment)
-{
-    // 1. If workerGlobalScope's url is local but its scheme is not "blob":
-    if (m_url.has_value() && Fetch::Infrastructure::is_local_url(m_url.value()) && m_url->scheme() != "blob"sv) {
-        // FIXME: 1. Assert: workerGlobalScope's owner set's size is 1.
-        // FIXME: 2. Set workerGlobalScope's policy container to a clone of workerGlobalScope's owner set[0]'s relevant settings object's policy container.
-        dbgln("FIXME: WorkerGlobalScope::initialize_policy_container: Clone owner's policy container for local, non-blob URL.");
-        return;
-    }
-
-    // 2. Otherwise, set workerGlobalScope's policy container to the result of creating a policy container from a fetch
-    //    response given response and environment.
-    m_policy_container = create_a_policy_container_from_a_fetch_response(response, environment);
-}
-
-// https://w3c.github.io/webappsec-csp/#run-global-object-csp-initialization
-ContentSecurityPolicy::Directives::Directive::Result WorkerGlobalScope::run_csp_initialization() const
-{
-    // 1. Let result be "Allowed".
-    auto result = ContentSecurityPolicy::Directives::Directive::Result::Allowed;
-
-    // 2. For each policy of global’s CSP list:
-    for (auto policy : policy_container()->csp_list->policies()) {
-        // 1. For each directive of policy:
-        for (auto directive : policy->directives()) {
-            // 1. Execute directive’s initialization algorithm on global. If its returned value is "Blocked", then set
-            //    result to "Blocked".
-            auto directive_result = directive->initialization(GC::Ref { *this }, policy);
-            if (directive_result == ContentSecurityPolicy::Directives::Directive::Result::Blocked) {
-                result = ContentSecurityPolicy::Directives::Directive::Result::Blocked;
-            }
-        }
-    }
-
-    // 3. Return result.
-    return result;
+    web_html_terminate_a_worker(state());
 }
 
 }
 
 namespace Web::Bindings {
 
-HTML::WorkerGlobalScope* worker_global_scope_from_global_object(JS::Object& object)
-{
-    return Bindings::impl_from<HTML::WorkerGlobalScope>(&object);
-}
-
-HTML::WorkerGlobalScope const* worker_global_scope_from_global_object(JS::Object const& object)
-{
-    return Bindings::impl_from<HTML::WorkerGlobalScope>(&object);
-}
-
-ServiceWorker::ServiceWorkerGlobalScope* service_worker_global_scope_from_global_object(JS::Object& object)
-{
-    return Bindings::impl_from<ServiceWorker::ServiceWorkerGlobalScope>(&object);
-}
-
-JS::Realm& main_world_realm(HTML::WorkerGlobalScope const& worker_global_scope)
-{
-    auto wrapper = worker_global_scope.cached_main_world_wrapper();
-    VERIFY(wrapper);
-    return wrapper->realm();
-}
-
 void initialize_worker_web_interfaces(HTML::WorkerGlobalScope& worker_global_scope)
 {
-    worker_global_scope.initialize_web_interfaces_impl();
+    web_bindings_initialize_web_interfaces(&worker_global_scope);
 }
 
 }

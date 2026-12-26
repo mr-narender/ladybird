@@ -77,6 +77,8 @@ public:
         return parse(arguments.strings, failure_behavior);
     }
 
+    bool option_consumes_next_argument(StringView) const;
+
     // *Without* trailing newline!
     void set_general_help(char const* help_string) { m_general_help = help_string; }
     void set_stop_on_first_non_option(bool stop_on_first_non_option) { m_stop_on_first_non_option = stop_on_first_non_option; }
@@ -86,7 +88,6 @@ public:
     void print_version(FILE*);
 
     void add_option(Option&&);
-    void add_ignored(char const* long_name, char short_name = 0, OptionHideMode hide_mode = OptionHideMode::None);
     void add_option(bool& value, char const* help_string, char const* long_name, char short_name = 0, OptionHideMode hide_mode = OptionHideMode::None);
     /// If the option is present, set the enum to have the given `new_value`.
     template<Enum T>
@@ -96,7 +97,7 @@ public:
             .help_string = help_string,
             .long_name = long_name,
             .short_name = short_name,
-            .accept_value = [&](StringView) {
+            .accept_value = [&value, new_value](StringView) {
                 value = new_value;
                 return true;
             },

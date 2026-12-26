@@ -8,8 +8,8 @@
 Uses only Python's standard library and a built headless WebDriver, on Linux
 and macOS alike. Examples:
   Meta/style-update-capture.py capture connected.json --runs 3 --scenario connected
-  Meta/style-update-capture.py capture paired.json --config A=Build/a/bin/WebDriver \
-      --config B=Build/b/bin/WebDriver --runs 3
+  Meta/style-update-capture.py capture paired.json --config A=Build/a/bin/ladybird-driver \
+      --config B=Build/b/bin/ladybird-driver --runs 3
   Meta/style-update-capture.py compare paired.json paired.json --a A --b B
   Meta/style-update-capture.py capture bench.json --stylebench-url http://localhost:8000/
 
@@ -32,7 +32,6 @@ import math
 import os
 import platform
 import signal
-import socket
 import statistics
 import subprocess
 import sys
@@ -44,6 +43,9 @@ import urllib.request
 
 from pathlib import Path
 
+sys.path.append(str(Path(__file__).resolve().parent))
+from Utils.webdriver import wait_for_webdriver
+
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "Tests/LibWeb/Text/input/css/style-engine/resources/style-update-fixture.js"
 PHASES = {
@@ -51,11 +53,6 @@ PHASES = {
         "transactionMicroseconds",
         [
             "commitMicroseconds",
-            "routingPlanningMicroseconds",
-            "prepareMicroseconds",
-            "matchingCascadeMicroseconds",
-            "computationPublicationMicroseconds",
-            "emitMicroseconds",
             "transactionRemainderMicroseconds",
         ],
     ),
@@ -71,7 +68,18 @@ PHASES = {
 }
 
 
-WATCHED_PROCESSES = ("js", "test-web", "test262-runner", "WebContent", "WebWorker", "Ladybird", "WebDriver")
+# Builds from before the processes were renamed are watched and measured too, so that they can be compared with newer ones.
+RENDERER_PROCESSES = ("ladybird-render", "WebContent")
+WATCHED_PROCESSES = (
+    "js",
+    "test-web",
+    "test262-runner",
+    *RENDERER_PROCESSES,
+    "ladybird",
+    "ladybird-driver",
+    "Ladybird",
+    "WebDriver",
+)
 PS_FORMAT = "pid=,pgid=,rss=,time=,lstart=,comm="
 PS_START_FIELDS = 5
 PS_UNAVAILABLE = False
@@ -148,10 +156,6 @@ class Browser:
     def __enter__(self):
         self.profile = tempfile.TemporaryDirectory(prefix="style-update-capture-")
         self.output = self.log.open("x")
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            port = listener.getsockname()[1]
-        self.base = f"http://127.0.0.1:{port}"
         options = []
         if self.resource:
             url, source = self.resource
@@ -172,7 +176,7 @@ class Browser:
                 "--profiles-directory",
                 self.profile.name,
                 "--port",
-                str(port),
+                "0",
                 *options,
             ],
             stdout=self.output,
@@ -181,17 +185,7 @@ class Browser:
         )
         print(f"WebDriver pid={self.process.pid}, log={self.log}", flush=True)
         try:
-            deadline = time.monotonic() + 10
-            while True:
-                if self.process.poll() is not None:
-                    raise RuntimeError(f"WebDriver exited; inspect {self.log}")
-                try:
-                    request(self.base, "GET", "/status")
-                    break
-                except urllib.error.URLError:
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError("WebDriver startup timed out") from None
-                    time.sleep(0.05)
+            self.base = wait_for_webdriver(self.process, self.log)
             self.session = request(self.base, "POST", "/session", {"capabilities": {"alwaysMatch": {}}})["sessionId"]
             self.command("timeouts", {"script": 60000, "pageLoad": 60000})
             return self
@@ -236,7 +230,7 @@ class Browser:
             (
                 {key: row[key] for key in ["pid", "startedAt", "rssBytes", "cpuMicroseconds"]}
                 for row in process_table()
-                if row["name"] == "WebContent" and row["group"] == self.process.pid
+                if row["name"] in RENDERER_PROCESSES and row["group"] == self.process.pid
             ),
             key=lambda row: row["pid"],
         )
@@ -271,17 +265,12 @@ def difference(before, after):
 def normalize(sample):
     delta = difference(sample["before"], sample["after"])
     for lane, (whole, phases) in PHASES.items():
-        # Older saved libraries include preparation in routing/matching instead of naming it.
-        phases = [key for key in phases if key != "prepareMicroseconds" or key in delta[lane]]
         values = [delta[lane][key] for key in [whole, *phases]]
         if any(value < 0 or int(value) != value for value in values) or sum(values[1:]) != values[0]:
             raise RuntimeError(f"Non-additive {lane} clocks in {sample['name']}: {values}")
     sample["counters"] = delta
     sample["metrics"] = {
-        f"{lane}.{key}": delta[lane][key]
-        for lane, (whole, phases) in PHASES.items()
-        for key in [whole, *phases]
-        if key != "prepareMicroseconds" or key in delta[lane]
+        f"{lane}.{key}": delta[lane][key] for lane, (whole, phases) in PHASES.items() for key in [whole, *phases]
     }
     # Optional pass clocks sit alongside the phases in the same lanes. compare() leaves every
     # microsecond counter out of its counter diff, so each clock has to reach the metrics to be read.
@@ -299,13 +288,12 @@ def normalize(sample):
             for key in ["mutationMicroseconds", "observationMicroseconds", "cpuMicroseconds", "rssBytes"]
         }
     )
-    sample["reachedNodes"] = delta["rust"]["reachedStyleNodes"]
     return sample
 
 
 def fixture_run(browser, scenario, seed):
     browser.command("url", {"url": "about:blank"})
-    browser.script("internals.resetStyleFfiCounters(); internals.updateStyle();")
+    browser.script("internals.updateStyle();")
     before = browser.resources()
     setup = browser.script(
         FIXTURE.read_text()
@@ -400,17 +388,28 @@ def cpu_governors():
 
 
 def configuration(executable):
-    build = executable.parent.parent
+    # On macOS the executables are in bin/Ladybird.app/Contents/MacOS rather than in bin.
+    if executable.parent.name == "MacOS" and executable.parents[2].suffix == ".app":
+        build = executable.parents[4]
+    else:
+        build = executable.parent.parent
     paths = [
         executable,
+        executable.parent / "ladybird",
         executable.parent / "Ladybird",
-        executable.parent / "WebContent",
-        build / "libexec/WebContent",
+        *(executable.parent / name for name in RENDERER_PROCESSES),
+        *(build / "libexec" / name for name in RENDERER_PROCESSES),
         *web_libraries(build),
     ]
     hashes = {}
+    hashed_files = set()
     for path in paths:
         if path.is_file():
+            # On a case-insensitive file system, ladybird and Ladybird are the same file.
+            file_id = (path.stat().st_dev, path.stat().st_ino)
+            if file_id in hashed_files:
+                continue
+            hashed_files.add(file_id)
             with path.open("rb") as stream:
                 digest = hashlib.sha256()
                 while chunk := stream.read(1024 * 1024):
@@ -439,7 +438,11 @@ def capture(args):
     if stray:
         raise RuntimeError("Other browser/test processes are running:\n" + "\n".join(stray))
     configs = {}
-    for config in args.config or ["release=Build/release/bin/WebDriver"]:
+    if platform.system() == "Darwin":
+        default_webdriver = "Build/release/bin/Ladybird.app/Contents/MacOS/ladybird-driver"
+    else:
+        default_webdriver = "Build/release/bin/ladybird-driver"
+    for config in args.config or [f"release={default_webdriver}"]:
         name, path = config.split("=", 1)
         if not name or name in configs or not all(c.isalnum() or c in "-_" for c in name):
             raise RuntimeError(f"Invalid or duplicate config name: {name}")
@@ -455,7 +458,7 @@ def capture(args):
         "cpu": platform.processor() or platform.machine() or None,
         "processors": os.cpu_count(),
         "governors": cpu_governors(),
-        "affinity": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
+        "affinity": sorted(os.sched_getaffinity(0)) if sys.platform == "linux" else None,
         "workers": 1,
         "seed": args.seed,
         "scenario": "stylebench" if args.stylebench_url else args.scenario,

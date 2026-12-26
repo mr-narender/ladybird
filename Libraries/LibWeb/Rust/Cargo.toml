@@ -4,34 +4,62 @@ version = "0.1.0"
 edition = "2024"
 
 [lib]
-crate-type = ["rlib", "staticlib"]
-
-[[bin]]
-name = "style-replay"
-path = "src/bin/style_replay.rs"
-required-features = ["style-replay"]
+crate-type = ["rlib"]
 
 [features]
-style-recording = []
-style-replay = ["style-recording"]
+# The C++ allocator is in the process, whose unused memory the threads give back. The library that links the crate
+# installs it as the global allocator.
+allocator = ["libweb_css_parser/allocator"]
+thread-sanitizer = []
 
 # After changing dependencies, regenerate the Flatpak sources:
 #   python3 Meta/CMake/flatpak/generate-cargo-sources.py
 [dependencies]
 ak = { path = "../../../AK/Rust" }
 chardetng = "1.0.0"
-foldhash = "0.1"
-hashbrown = "0.16.1"
+encoding_rs = "0.8.44"
+foldhash = "0.2"
+getrandom = "0.4"
+hashbrown = "0.17.1"
+indexmap = "2"
 libcompositing_rust = { path = "../../LibCompositing/Rust" }
+libgc_api = { path = "../../LibGC/RustAPI" }
+libcore_rust = { path = "../../LibCore/Rust" }
 libgfx_rust = { path = "../../LibGfx/Rust", default-features = false }
+libhttp_rust = { path = "../../LibHTTP/Rust" }
+libimagedecoderclient_rust = { path = "../../LibImageDecoderClient/Rust" }
+libipc_rust = { path = "../../LibIPC/Rust" }
+libjs_abi = { path = "../../LibJS/ABI" }
+libmedia_rust = { path = "../../LibMedia/Rust" }
+libmediaclient_rust = { path = "../../LibMediaClient/Rust" }
+libregex_compiler = { path = "../../LibRegex/Compiler/Rust" }
+libregex_rust = { path = "../../LibRegex/Rust", default-features = false }
+libtextcodec_rust = { path = "../../LibTextCodec/Rust" }
 liburl_rust = { path = "../../LibURL/Rust", default-features = false }
+libxml_rust = { path = "../../LibXML/Rust" }
+libweb_css_parser = { path = "../CSS/Parser/Rust" }
 libweb_html_tokenizer = { path = "../HTML/Parser/Rust" }
+libwebcommon_rust = { path = "../../LibWebCommon/Rust" }
+rayon = "1.12"
+rustc-demangle = "0.1"
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
-smallvec = "1.15.1"
+smallvec = { version = "1.16.5", features = ["const_generics", "union"] }
 
 [build-dependencies]
-cbindgen = "0.29"
+cbindgen = { version = "0.29", default-features = false }
+ladybird_build_support = { path = "../../../Meta/RustBuildSupport" }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+
+[dev-dependencies]
+libaudio_rust = { path = "../../LibAudio/Rust" }
+ladybird_test_links = { path = "../../../Meta/RustTestLinks", features = ["harfbuzz"] }
+libweb_css_syntax = { path = "../CSS/Syntax/Rust", features = ["standalone"] }
+libweb_css_parser = { path = "../CSS/Parser/Rust", features = ["test-support"] }
+libweb_test_allocations = { path = "../../../Tests/LibWeb/AllocationCount" }
+# What the bindings crate turns on in these, so that a build of the tests in its target directory shares the crates it
+# built.
+libhttp_rust = { path = "../../LibHTTP/Rust", features = ["link-header"] }
+num-traits = { version = "0.2", features = ["i128"] }
 
 [lints]
 workspace = true

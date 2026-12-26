@@ -7,23 +7,6 @@
  */
 
 #include <AK/StringBuilder.h>
-#include <LibWeb/CSS/CSSDescriptors.h>
-#include <LibWeb/CSS/CSSFontFaceRule.h>
-#include <LibWeb/CSS/CSSImportRule.h>
-#include <LibWeb/CSS/CSSKeyframeRule.h>
-#include <LibWeb/CSS/CSSKeyframesRule.h>
-#include <LibWeb/CSS/CSSLayerBlockRule.h>
-#include <LibWeb/CSS/CSSLayerStatementRule.h>
-#include <LibWeb/CSS/CSSMarginRule.h>
-#include <LibWeb/CSS/CSSMediaRule.h>
-#include <LibWeb/CSS/CSSNamespaceRule.h>
-#include <LibWeb/CSS/CSSNestedDeclarations.h>
-#include <LibWeb/CSS/CSSPageRule.h>
-#include <LibWeb/CSS/CSSPropertyRule.h>
-#include <LibWeb/CSS/CSSRule.h>
-#include <LibWeb/CSS/CSSStyleProperties.h>
-#include <LibWeb/CSS/CSSStyleRule.h>
-#include <LibWeb/CSS/CSSSupportsRule.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/DOM/Document.h>
@@ -34,10 +17,8 @@
 #include <LibWeb/HTML/DocumentState.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLTemplateElement.h>
-#include <LibWeb/HTML/ImageRequest.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Navigation.h>
-#include <LibWeb/HTML/NavigationHistoryEntry.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Namespace.h>
@@ -46,12 +27,14 @@
 
 namespace Web {
 
+// NB: Implemented in Libraries/LibWeb/Bindings/Rust/src/css/exports.rs.
+extern "C" FlatPtr web_css_style_sheet_dump(void* sheet);
+
 static void dump_session_history_entry(StringBuilder& builder, HTML::SessionHistoryEntry const& session_history_entry)
 {
     builder.appendff("step=({}) url=({})", session_history_entry.step().get<int>(), session_history_entry.url());
-    if (session_history_entry.scroll_position_data().viewport_scroll_position.has_value()) {
-        auto const& viewport_scroll_position = *session_history_entry.scroll_position_data().viewport_scroll_position;
-        builder.appendff(" viewport-scroll=({}, {})", viewport_scroll_position.x(), viewport_scroll_position.y());
+    if (auto viewport_scroll_position = session_history_entry.scroll_position_data().viewport_scroll_position; viewport_scroll_position.has_value()) {
+        builder.appendff(" viewport-scroll=({}, {})", viewport_scroll_position->x(), viewport_scroll_position->y());
     }
     builder.append('\n');
 }
@@ -60,8 +43,9 @@ void dump_tree(HTML::LocalNavigable& navigable)
 {
     StringBuilder builder;
     if (auto window = navigable.active_window()) {
-        for (auto const& entry : window->navigation()->entries())
-            dump_session_history_entry(builder, entry->session_history_entry());
+        window->navigation()->for_each_entry([&](auto& entry) {
+            dump_session_history_entry(builder, entry);
+        });
     }
     dbgln("{}", builder.string_view());
 }
@@ -103,7 +87,7 @@ void dump_tree(StringBuilder& builder, DOM::Node const& node)
             builder.appendff("  (pseudo-element: {})\n", CSS::pseudo_element_name(element->associated_shadow_host_pseudo_element().value()));
         }
     } else if (auto const* text = as_if<DOM::Text>(node)) {
-        builder.appendff("\"{}\"\n", text->data());
+        builder.appendff("\"{}\"\n", DOM::data_of(*text));
     } else {
         builder.appendff("{}\n", node.node_name());
     }
@@ -111,7 +95,7 @@ void dump_tree(StringBuilder& builder, DOM::Node const& node)
     if (auto const* element = as_if<DOM::Element>(node); element && element->shadow_root())
         dump_tree(builder, *element->shadow_root());
     if (auto const* image = as_if<HTML::HTMLImageElement>(node)) {
-        if (auto const* svg_data = as_if<SVG::SVGDecodedImageData>(image->current_request().image_data().ptr())) {
+        if (auto svg_data = HTML::shown_image_data_of(*image); svg_data && svg_data->is_vector()) {
             ++indent;
             for (int i = 0; i < indent; ++i)
                 builder.append("  "sv);
@@ -124,15 +108,13 @@ void dump_tree(StringBuilder& builder, DOM::Node const& node)
         for (int i = 0; i < indent; ++i)
             builder.append("  "sv);
         builder.append("(template content)\n"sv);
-        dump_tree(builder, template_element->content());
+        dump_tree(builder, HTML::template_contents(*template_element));
         builder.append("(template normal subtree)\n"sv);
     }
-    if (auto const* parent_node = as_if<DOM::ParentNode>(node)) {
-        parent_node->for_each_child([&](auto const& child) {
-            dump_tree(builder, child);
-            return IterationDecision::Continue;
-        });
-    }
+    node.for_each_child([&](auto const& child) {
+        dump_tree(builder, child);
+        return IterationDecision::Continue;
+    });
     --indent;
 }
 
@@ -148,75 +130,9 @@ void dump_tree(StringBuilder& builder, Layout::Node const& layout_node, bool int
     Painting::dump_layout_tree(builder, layout_node, interactive);
 }
 
-void dump_selector(CSS::Selector const& selector)
-{
-    StringBuilder builder;
-    dump_selector(builder, selector);
-    dbgln("{}", builder.string_view());
-}
-
-void dump_selector(StringBuilder& builder, CSS::Selector const& selector, int indent_levels)
-{
-    dump_serialized_selector(builder, selector.serialize().to_utf8(), indent_levels);
-}
-void dump_rule(CSS::CSSRule const& rule)
-{
-    StringBuilder builder;
-    dump_rule(builder, rule);
-    dbgln("{}", builder.string_view());
-}
-
-void dump_rule(StringBuilder& builder, CSS::CSSRule const& rule, int indent_levels)
-{
-    rule.dump(builder, indent_levels);
-}
-
-void dump_style_properties(StringBuilder& builder, CSS::CSSStyleProperties const& declaration, int indent_levels)
-{
-    dump_indent(builder, indent_levels);
-    builder.appendff("Declarations ({}):\n", declaration.length());
-    for (auto& property : declaration.properties()) {
-        dump_indent(builder, indent_levels);
-        builder.appendff("  {}: '{}'", CSS::string_from_property_id(property.property_id), property.value->to_string(CSS::SerializationMode::Normal));
-        if (property.important == CSS::Important::Yes)
-            builder.append(" \033[31;1m!important\033[0m"sv);
-        builder.append('\n');
-    }
-    for (auto& property : declaration.custom_properties()) {
-        dump_indent(builder, indent_levels);
-        builder.appendff("  {}: '{}'", property.key, property.value.value->to_string(CSS::SerializationMode::Normal));
-        if (property.value.important == CSS::Important::Yes)
-            builder.append(" \033[31;1m!important\033[0m"sv);
-        builder.append('\n');
-    }
-}
-
-void dump_descriptors(StringBuilder& builder, CSS::CSSDescriptors const& descriptors, int indent_levels)
-{
-    dump_indent(builder, indent_levels);
-    builder.appendff("Declarations ({}):\n", descriptors.length());
-    for (size_t index = 0; index < descriptors.length(); ++index) {
-        auto name = descriptors.item(index);
-        dump_indent(builder, indent_levels);
-        builder.appendff("  {}: '{}'", name, descriptors.get_property_value(Utf16FlyString::from_utf16(name.utf16_view())));
-        builder.append('\n');
-    }
-}
-
 void dump_sheet(CSS::StyleSheetState const& sheet)
 {
-    StringBuilder builder;
-    dump_sheet(builder, sheet);
-    dbgln("{}", builder.string_view());
-}
-
-void dump_sheet(StringBuilder& builder, CSS::StyleSheetState const& sheet, int indent_levels)
-{
-    dump_indent(builder, indent_levels);
-    builder.appendff("CSSStyleSheet{{{}}}: {} rule(s)\n", &sheet, sheet.rules().length());
-
-    for (auto& rule : sheet.rules())
-        dump_rule(builder, rule, indent_levels + 1);
+    dbgln("{}", Utf16String::adopt_raw(web_css_style_sheet_dump(&sheet.cssom_sheet())));
 }
 
 }

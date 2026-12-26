@@ -1,748 +1,424 @@
 /*
- * Copyright (c) 2025-2026, Tim Flynn <trflynn89@ladybird.org>
+ * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/ByteString.h>
-#include <AK/CharacterTypes.h>
-#include <AK/JsonArray.h>
-#include <AK/JsonObject.h>
-#include <AK/JsonValue.h>
-#include <AK/Random.h>
-#include <AK/Utf16String.h>
-#include <LibCore/GeolocationProvider.h>
 #include <LibCore/StandardPaths.h>
+#include <LibFileSystem/FileSystem.h>
 #include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
-#include <LibUnicode/Locale.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Settings.h>
-#include <LibWebView/Utilities.h>
+#include <LibWebView/StringFFI.h>
 
 namespace WebView {
 
-static constexpr auto NEW_TAB_PAGE_URL_KEY = "newTabPageURL"sv;
+using Tag = FFI::SettingsChange::Tag;
 
-static constexpr auto LANGUAGES_KEY = "languages"sv;
-static auto DEFAULT_LANGUAGE = "en"_string;
-
-static constexpr auto APPEARANCE_KEY = "appearance"sv;
-static constexpr auto SHOW_MENU_BAR_KEY = "showMenuBar"sv;
-static constexpr auto SHOW_BOOKMARKS_BAR_KEY = "showBookmarksBar"sv;
-
-static constexpr auto CONTENT_SETTINGS_KEY = "content"sv;
-static constexpr auto DEFAULT_ZOOM_LEVEL_FACTOR_KEY = "defaultZoomLevelFactor"sv;
-static constexpr auto ZOOM_PER_HOST_KEY = "zoomPerHost"sv;
-static constexpr auto ENABLE_FORCE_DARK_KEY = "enableForceDark"sv;
-
-static constexpr auto TAB_SETTINGS_KEY = "tabs"sv;
-static constexpr auto VERTICAL_TABS_ENABLED_KEY = "verticalTabsEnabled"sv;
-static constexpr auto VERTICAL_TABS_EXPANDED_KEY = "verticalTabsExpanded"sv;
-static constexpr auto VERTICAL_TABS_EXPAND_ON_HOVER_KEY = "verticalTabsExpandOnHover"sv;
-static constexpr auto VERTICAL_TABS_POSITION_KEY = "verticalTabsPosition"sv;
-static constexpr auto VERTICAL_TABS_EXPANDED_WIDTH_KEY = "verticalTabsExpandedWidth"sv;
-
-static constexpr auto BROWSING_BEHAVIOR_KEY = "browsingBehavior"sv;
-static constexpr auto ENABLE_AUTOSCROLL_KEY = "enableAutoscroll"sv;
-static constexpr auto ENABLE_PRIMARY_PASTE_KEY = "enablePrimaryPaste"sv;
-
-static constexpr auto SEARCH_ENGINE_KEY = "searchEngine"sv;
-static constexpr auto SEARCH_ENGINE_CUSTOM_KEY = "custom"sv;
-static constexpr auto SEARCH_ENGINE_NAME_KEY = "name"sv;
-static constexpr auto SEARCH_ENGINE_URL_KEY = "url"sv;
-
-static constexpr auto AUTOCOMPLETE_ENGINE_KEY = "autocompleteEngine"sv;
-static constexpr auto AUTOCOMPLETE_ENGINE_NAME_KEY = "name"sv;
-
-static constexpr auto SITE_SETTING_POLICY_KEY = "policy"sv;
-static constexpr auto SITE_SETTING_SITE_FILTERS_KEY = "siteFilters"sv;
-
-static constexpr auto AUTOPLAY_KEY = "autoplay"sv;
-static constexpr auto GEOLOCATION_ENABLED_KEY = "geolocationEnabled"sv;
-
-static constexpr auto BROWSING_DATA_KEY = "browsingData"sv;
-static constexpr auto DISK_CACHE_KEY = "diskCache"sv;
-static constexpr auto DISK_CACHE_MAXIMUM_SIZE_KEY = "maxSize"sv;
-
-static constexpr auto GLOBAL_PRIVACY_CONTROL_KEY = "globalPrivacyControl"sv;
-
-static constexpr auto BACKGROUND_NETWORKING_KEY = "backgroundNetworking"sv;
-static constexpr auto BACKGROUND_NETWORKING_ENABLED_KEY = "enabled"sv;
-static constexpr auto BACKGROUND_NETWORKING_FEATURES_KEY = "features"sv;
-
-static constexpr auto CONTENT_BLOCKERS_KEY = "contentBlockers"sv;
-static constexpr auto CONTENT_BLOCKER_BUILT_IN_LISTS_KEY = "builtInLists"sv;
-static constexpr auto CONTENT_BLOCKER_CUSTOM_SUBSCRIPTIONS_KEY = "customSubscriptions"sv;
-static constexpr auto CONTENT_BLOCKER_LOCAL_LISTS_KEY = "localLists"sv;
-static constexpr auto CONTENT_BLOCKER_CUSTOM_FILTERS_KEY = "customFilters"sv;
-static constexpr auto CONTENT_BLOCKER_IDENTIFIER_KEY = "identifier"sv;
-static constexpr auto CONTENT_BLOCKER_URL_KEY = "url"sv;
-static constexpr auto CONTENT_BLOCKER_NAME_KEY = "name"sv;
-static constexpr auto CONTENT_BLOCKER_ENABLED_KEY = "enabled"sv;
-
-static constexpr auto DNS_SETTINGS_KEY = "dnsSettings"sv;
-
-static constexpr auto CONFIG_VARIABLES_KEY = "configVariables"sv;
-
-static bool is_valid_content_blocker_list_identifier(StringView identifier)
+static String to_string(FFI::FfiBytes bytes)
 {
-    return !identifier.is_empty() && identifier.length() <= 128
-        && all_of(identifier.bytes(), [](u8 byte) { return is_ascii_alphanumeric(byte) || byte == '-'; });
+    return MUST(String::from_utf8(string_view(bytes)));
 }
 
-static auto const& CONFIG_VARIABLE_DEFINITIONS = *new Array<ConfigVariableDefinition, static_cast<size_t>(ConfigVariableID::Count)> { {
-    {
-        .id = ConfigVariableID::ShowWebContentProcessIDInTabTitle,
-        .name = "debug.process.show_web_content_process_id"sv,
-        .title = "Show WebContent process ID in tab titles"sv,
-        .description = "Append the active WebContent process ID to each tab title and tooltip."sv,
-        .default_value = false,
-        .array_element_type = {},
-    },
-    {
-        .id = ConfigVariableID::ShowAdvancedDebugMenu,
-        .name = "debug.ui.show_advanced_debug_menu"sv,
-        .title = "Show Advanced Debug Menu"sv,
-        .description = "Show the advanced Debug menu in the application menu."sv,
-        .default_value = false,
-        .array_element_type = {},
-    },
-    {
-        .id = ConfigVariableID::ShowTabPerformanceMonitor,
-        .name = "debug.ui.show_tab_performance_monitor"sv,
-        .title = "Show tab performance monitor"sv,
-        .description = "Show per-tab CPU, estimated owned memory, network rates and compositor frame rate in the toolbar."sv,
-        .default_value = false,
-        .array_element_type = {},
-    },
-    {
-        .id = ConfigVariableID::UseClientSideWindowDecorations,
-        .name = "ui.window.use_client_side_decorations"sv,
-        .title = "Use client-side window decorations"sv,
-        .description = "Use custom title bar and window controls instead of the system window frame."sv,
-        .default_value = true,
-        .array_element_type = {},
-    },
-    {
-        .id = ConfigVariableID::MaximumConnectionsPerDownload,
-        .name = "downloads.maximum_connections_per_download"sv,
-        .title = "Maximum connections per download"sv,
-        .description = "Download a file over up to this many parallel connections when the server supports byte ranges. Set to 1 to always download over a single connection."sv,
-        .default_value = 4,
-        .array_element_type = {},
-    },
-    {
-        .id = ConfigVariableID::SplitDownloadsWithoutValidators,
-        .name = "downloads.split_without_validators"sv,
-        .title = "Split downloads without server validators"sv,
-        .description = "Allow multi-connection downloads even when the server sends no ETag or Last-Modified header, without which the browser cannot verify that every connection is being served the same file."sv,
-        .default_value = false,
-        .array_element_type = {},
-    },
-    {
-        .id = ConfigVariableID::RestartStalledConnections,
-        .name = "downloads.restart_stalled_connections"sv,
-        .title = "Restart stalled download connections"sv,
-        .description = "When one connection of a multi-connection download stops receiving data, drop it and request the rest of its byte range over a new connection."sv,
-        .default_value = true,
-        .array_element_type = {},
-    },
-} };
-
-ReadonlySpan<ConfigVariableDefinition const> config_variable_definitions()
+static Vector<String> to_strings(FFI::FfiBytes const* strings, size_t count)
 {
-    return CONFIG_VARIABLE_DEFINITIONS;
+    Vector<String> result;
+    result.ensure_capacity(count);
+    for (auto string : ReadonlySpan<FFI::FfiBytes> { strings, count })
+        result.unchecked_append(to_string(string));
+    return result;
 }
 
-static StringView vertical_tabs_position_to_string(VerticalTabsPosition position)
+static FFI::Settings* create_settings(FFI::SettingsSource source)
 {
-    switch (position) {
-    case VerticalTabsPosition::Left:
-        return "left"sv;
-    case VerticalTabsPosition::Right:
-        return "right"sv;
+#if defined(LADYBIRD_HAS_UPDATE_CHECK)
+    source.has_update_check = true;
+#endif
+
+    // Proxy-side resolution bypasses our DNS server and DNSSEC settings.
+    // Settings exist without an application in tests, which have no proxies to speak of.
+    ByteString proxy_server;
+    if (Application::is_initialized()) {
+        auto const& proxies = Application::request_server_options().proxy_configuration;
+        auto resolves_hostnames = [](auto const& proxy) { return proxy.has_value() && proxy->resolves_hostnames(); };
+        auto const& proxy = resolves_hostnames(proxies.https_proxy()) ? proxies.https_proxy() : proxies.http_proxy();
+        if (resolves_hostnames(proxy)) {
+            proxy_server = ByteString::formatted(proxy->host.contains(':') ? "[{}]:{}"sv : "{}:{}"sv, proxy->host, proxy->port);
+            source.proxy_resolves_all_hostnames = resolves_hostnames(proxies.http_proxy()) && resolves_hostnames(proxies.https_proxy());
+        }
     }
-    VERIFY_NOT_REACHED();
+    source.proxy = ffi_bytes(proxy_server);
+    return FFI::webview_settings_create(&source);
 }
 
-static Optional<VerticalTabsPosition> vertical_tabs_position_from_string(StringView position)
+Settings Settings::create(ByteString const& settings_path, Vector<String> const& platform_languages)
 {
-    if (position == "left"sv)
-        return VerticalTabsPosition::Left;
-    if (position == "right"sv)
-        return VerticalTabsPosition::Right;
-    return {};
+    VERIFY(!settings_path.is_empty());
+    Vector<FFI::FfiBytes> languages;
+    for (auto const& language : platform_languages)
+        languages.append(ffi_bytes(language));
+
+    FFI::SettingsSource source {};
+    source.path = ffi_bytes(settings_path);
+    source.platform_languages = languages.data();
+    source.platform_language_count = languages.size();
+    return Settings { create_settings(source) };
 }
 
-Optional<ConfigVariableID> config_variable_id_from_name(StringView name)
+Settings Settings::create_from_json(StringView json)
 {
-    for (auto const& variable : config_variable_definitions()) {
-        if (variable.name == name)
-            return variable.id;
-    }
-
-    return {};
+    FFI::SettingsSource source {};
+    source.json = ffi_bytes(json);
+    return Settings { create_settings(source) };
 }
 
-static ConfigVariableDefinition const& config_variable_definition(ConfigVariableID id)
+Settings::Settings(FFI::Settings* settings)
+    : m_settings(settings)
 {
-    return config_variable_definitions()[static_cast<size_t>(id)];
+    FFI::SettingsChanges everything {};
+    everything.languages = everything.content = everything.search_engine = everything.autoplay = everything.dns = everything.content_blockers = true;
+    read(everything);
 }
 
-static bool json_value_matches_type(JsonValue const& value, JsonValue::Type type)
+Settings::~Settings()
 {
-    switch (type) {
-    case JsonValue::Type::Null:
-        return value.is_null();
-    case JsonValue::Type::Bool:
-        return value.is_bool();
-    case JsonValue::Type::Number:
-        return value.is_number();
-    case JsonValue::Type::String:
-        return value.is_string();
-    case JsonValue::Type::Array:
-        return value.is_array();
-    case JsonValue::Type::Object:
-        return value.is_object();
-    }
-
-    VERIFY_NOT_REACHED();
+    FFI::webview_settings_destroy(m_settings);
 }
 
-static bool json_array_contains_only_type(JsonArray const& array, JsonValue::Type type)
+void Settings::read(FFI::SettingsChanges const& changes)
 {
-    bool contains_only_type = true;
-
-    array.for_each([&](JsonValue const& value) {
-        if (!json_value_matches_type(value, type))
-            contains_only_type = false;
+    struct Context {
+        Settings& settings;
+        FFI::SettingsChanges const& changes;
+    } context { *this, changes };
+    FFI::webview_settings_read(m_settings, &context, [](void* context, FFI::SettingsValues const* values) {
+        auto& [settings, changes] = *static_cast<Context*>(context);
+        settings.take_values(*values, changes);
     });
-
-    return contains_only_type;
 }
 
-static bool config_variable_value_is_valid(ConfigVariableDefinition const& variable, JsonValue const& value)
+static Optional<u16> dragged_width(FFI::DraggedWidth width)
 {
-    if (!json_value_matches_type(value, variable.default_value.type()))
+    return width.is_set ? width.width : Optional<u16> {};
+}
+
+static FFI::DraggedWidth dragged_width(Optional<u16> width)
+{
+    return { .is_set = width.has_value(), .width = width.value_or(0) };
+}
+
+static DNSSettings dns_settings_from(FFI::FfiDnsServer const& server)
+{
+    if (!server.is_set)
+        return SystemDNS {};
+    ByteString address = string_view(server.address);
+    switch (server.transport) {
+    case FFI::DnsTransport::Udp:
+        return DNSOverUDP { move(address), server.port, server.validates_dnssec_locally };
+    case FFI::DnsTransport::Tls:
+        return DNSOverTLS { move(address), server.port, server.validates_dnssec_locally };
+    case FFI::DnsTransport::Https:
+        return DNSOverHTTPS { move(address), server.port, string_view(server.path), server.validates_dnssec_locally };
+    }
+    VERIFY_NOT_REACHED();
+}
+
+void Settings::take_values(FFI::SettingsValues const& values, FFI::SettingsChanges const& changes)
+{
+    m_first_run_complete = values.first_run_complete;
+    m_restore_previous_session = values.restore_previous_session;
+    m_translation_prefers_higher_quality = values.translation_prefers_higher_quality;
+    m_global_privacy_control = values.global_privacy_control ? GlobalPrivacyControl::Yes : GlobalPrivacyControl::No;
+    m_crash_report_sending = values.never_send_crash_reports ? CrashReportSending::NeverSend : CrashReportSending::AskMe;
+    m_background_networking_enabled = values.background_networking_enabled;
+    m_filter_list_updates_enabled = values.filter_list_updates_enabled;
+    m_update_checks_enabled = values.update_checks_enabled;
+    m_content_blocker_enabled = values.content_blocker_enabled;
+    m_browsing_behavior = { values.browsing_behavior.enable_autoscroll, values.browsing_behavior.enable_primary_paste };
+    for (size_t i = 0; i < m_permission_policies.size(); ++i)
+        m_permission_policies[i] = values.blocked_permissions[i] ? PermissionPolicy::Block : PermissionPolicy::Ask;
+    for (size_t i = 0; i < m_config_variables.size(); ++i)
+        m_config_variables[i] = values.config_variables[i];
+    m_last_open_directory = string_view(values.last_open_directory);
+    m_private_last_open_directory = string_view(values.private_last_open_directory);
+    m_new_tab_page_url = URL::Parser::basic_parse(string_view(values.new_tab_page_url)).release_value();
+
+    m_appearance = {
+        .show_all_tabs_button = values.appearance.show_all_tabs_button,
+        .show_sidebar_button = values.appearance.show_sidebar_button,
+        .show_home_button = values.appearance.show_home_button,
+        .show_menu_bar = values.appearance.show_menu_bar,
+        .always_show_scrollbars = values.appearance.always_show_scrollbars,
+        .show_bookmarks_bar = static_cast<ShowBookmarksBar>(values.appearance.show_bookmarks_bar),
+        .interface_theme = static_cast<ThemePreference>(values.appearance.interface_theme),
+        .website_color_scheme = static_cast<ThemePreference>(values.appearance.website_color_scheme),
+        .color_theme = static_cast<ColorTheme>(values.appearance.color_theme),
+    };
+    m_tab_settings = {
+        .horizontal_tab_min_width_preset = static_cast<HorizontalTabMinWidthPreset>(values.tabs.horizontal_tab_min_width_preset),
+        .vertical_tabs_enabled = values.tabs.vertical_tabs_enabled,
+        .vertical_tabs_expanded = values.tabs.vertical_tabs_expanded,
+        .vertical_tabs_expand_on_hover = values.tabs.vertical_tabs_expand_on_hover,
+        .vertical_tabs_position = static_cast<VerticalTabsPosition>(values.tabs.vertical_tabs_position),
+        .everything_in_sidebar = values.tabs.everything_in_sidebar,
+        .vertical_tabs_expanded_width = dragged_width(values.tabs.vertical_tabs_expanded_width),
+        .extension_side_panel_width = dragged_width(values.tabs.extension_side_panel_width),
+        .discard_hidden_tabs_after_minutes = values.tabs.discard_hidden_tabs_after_minutes,
+        .tab_processes = static_cast<TabProcesses>(values.tabs.tab_processes),
+        .keep_spare_web_content_process = values.tabs.keep_spare_web_content_process,
+    };
+    m_window_settings = {
+        .position = values.window.has_position ? Gfx::IntPoint { values.window.x, values.window.y } : Optional<Gfx::IntPoint> {},
+        .size = { values.window.width, values.window.height },
+        .maximized = values.window.maximized,
+    };
+
+    // NB: What did not change stays in place for those who hold on to it.
+    if (changes.languages)
+        m_languages = to_strings(values.languages, values.language_count);
+    if (changes.content) {
+        m_content_settings = {};
+        m_content_settings.default_zoom_level_factor = values.default_zoom_level_factor;
+        m_content_settings.enable_force_dark = values.enable_force_dark;
+        m_private_zoom_per_host.clear();
+        m_private_force_dark_per_host.clear();
+        for (auto const& choice : ReadonlySpan<FFI::HostZoom> { values.zoom_per_host, values.zoom_per_host_count })
+            (choice.is_private ? m_private_zoom_per_host : m_content_settings.zoom_per_host).set(to_string(choice.host), choice.zoom_level);
+        for (auto const& choice : ReadonlySpan<FFI::HostForceDark> { values.force_dark_per_host, values.force_dark_per_host_count })
+            (choice.is_private ? m_private_force_dark_per_host : m_content_settings.force_dark_per_host).set(to_string(choice.host), choice.enabled);
+    }
+    if (changes.search_engine) {
+        m_search_engine_settings = { .engine = {}, .suggestions = values.search_suggestions };
+        m_search_engines.clear();
+        for (auto const& engine : ReadonlySpan<FFI::FfiSearchEngine> { values.search_engines, values.search_engine_count }) {
+            auto suggestions_url = engine.suggestions_url.length > 0 ? to_string(engine.suggestions_url) : Optional<String> {};
+            m_search_engines.append({ to_string(engine.name), to_string(engine.query_url), move(suggestions_url) });
+            if (engine.is_in_use)
+                m_search_engine_settings.engine = m_search_engines.last();
+        }
+    }
+    if (changes.autoplay) {
+        m_autoplay = { .policy = static_cast<Web::HTML::AutoplayPolicy>(values.autoplay_policy), .site_filters = {} };
+        for (auto const& entry : ReadonlySpan<FFI::SiteAutoplayPolicy> { values.autoplay_policy_per_site, values.autoplay_policy_per_site_count })
+            m_autoplay.site_filters.set(to_string(entry.site), static_cast<Web::HTML::AutoplayPolicy>(entry.policy));
+    }
+    if (changes.content_blockers) {
+        m_content_blocker_disabled_sites.clear();
+        for (auto site : ReadonlySpan<FFI::FfiBytes> { values.content_blocker_disabled_sites, values.content_blocker_disabled_site_count })
+            m_content_blocker_disabled_sites.set(to_string(site));
+        m_content_blocker_lists.clear();
+        for (auto const& list : ReadonlySpan<FFI::FfiContentBlockerList> { values.content_blocker_lists, values.content_blocker_list_count })
+            m_content_blocker_lists.append({ to_string(list.identifier), to_string(list.name), URL::Parser::basic_parse(string_view(list.url)), list.enabled });
+        m_custom_content_blocker_filters = to_string(values.custom_content_blocker_filters);
+    }
+    if (changes.dns) {
+        m_dns_settings = dns_settings_from(values.dns_server);
+        m_dns_exceptions = to_strings(values.dns_exceptions, values.dns_exception_count);
+    }
+}
+
+FFI::SettingsChanges Settings::change(FFI::SettingsChange const& change)
+{
+    auto changes = FFI::webview_settings_change(m_settings, &change);
+    did_change(changes);
+    return changes;
+}
+
+void Settings::did_change(FFI::SettingsChanges const& changes)
+{
+    read(changes);
+
+    if (changes.save_failure_changed) {
+        for (auto& observer : m_observers)
+            observer.save_failure_changed();
+    }
+    if (changes.persisted && on_persist)
+        on_persist();
+    for (auto& observer : m_observers)
+        observer.settings_changed(changes);
+}
+
+ByteString Settings::serialized() const
+{
+    ByteString json;
+    FFI::webview_settings_serialize(m_settings, &json, set_byte_string);
+    return json;
+}
+
+Optional<Settings::ChangesForHub> Settings::take_changes_for_hub()
+{
+    ChangesForHub changes;
+    changes.id = FFI::webview_settings_take_changes_for_hub(m_settings, &changes.json, set_byte_string);
+    if (changes.id == 0)
+        return {};
+    return changes;
+}
+
+void Settings::apply_changes(StringView json)
+{
+    change({ .tag = Tag::ChangesFromUi, .changes_from_ui = { .json = ffi_bytes(json) } });
+}
+
+void Settings::follow_hub(StringView json, u64 last_applied_change_id)
+{
+    change({ .tag = Tag::SettingsOfHub, .settings_of_hub = { .json = ffi_bytes(json), .last_applied_change_id = last_applied_change_id } });
+}
+
+ErrorOr<void> Settings::complete_first_run()
+{
+    if (change({ Tag::CompleteFirstRun, {} }).refused)
+        return Error::from_string_literal("Unable to save the settings");
+    return {};
+}
+
+ByteString Settings::last_open_directory(IsPrivate is_private) const
+{
+    auto const& directory = is_private == IsPrivate::Yes && !m_private_last_open_directory.is_empty()
+        ? m_private_last_open_directory
+        : m_last_open_directory;
+    if (directory.is_empty() || !FileSystem::is_directory(directory))
+        return Core::StandardPaths::home_directory();
+    return directory;
+}
+
+void Settings::set_last_open_directory(StringView directory, IsPrivate is_private)
+{
+    change({ .tag = Tag::LastOpenDirectory, .last_open_directory = { .directory = ffi_bytes(directory), .is_private = is_private == IsPrivate::Yes } });
+}
+
+void Settings::set_window_settings(WindowSettings const& settings)
+{
+    auto position = settings.position.value_or({});
+    change({ .tag = Tag::Window, .window = { { settings.position.has_value(), position.x(), position.y(), settings.size.width(), settings.size.height(), settings.maximized } } });
+}
+
+URL::URL const& Settings::default_new_tab_page_url()
+{
+    return URL::about_newtab();
+}
+
+bool Settings::is_builtin_new_tab_page(URL::URL const& url) const
+{
+    if (url.scheme() != "about"sv)
         return false;
-
-    if (variable.default_value.is_array() && variable.array_element_type.has_value())
-        return json_array_contains_only_type(value.as_array(), *variable.array_element_type);
-
-    return true;
+    if (url == URL::about_newtab())
+        return true;
+    // Web content can write into about:blank and about:srcdoc, so a page there may not be empty, even when one of them
+    // is chosen as the new tab page.
+    if (url.serialize_path().is_one_of("blank"sv, "srcdoc"sv))
+        return false;
+    return url == m_new_tab_page_url;
 }
 
-Settings Settings::create(ByteString settings_path)
+void Settings::set_translation_prefers_higher_quality(bool prefers_higher_quality)
 {
-    Settings settings { move(settings_path) };
-
-    auto settings_json = read_json_file(settings.m_settings_path);
-    if (settings_json.is_error()) {
-        warnln("Unable to read Ladybird settings: {}", settings_json.error());
-        return settings;
-    }
-
-    if (auto new_tab_page_url = settings_json.value().get_string(NEW_TAB_PAGE_URL_KEY); new_tab_page_url.has_value()) {
-        if (auto parsed_new_tab_page_url = URL::Parser::basic_parse(*new_tab_page_url); parsed_new_tab_page_url.has_value())
-            settings.m_new_tab_page_url = parsed_new_tab_page_url.release_value();
-    }
-
-    if (auto languages = settings_json.value().get(LANGUAGES_KEY); languages.has_value())
-        settings.m_languages = parse_json_languages(*languages);
-
-    if (auto appearance = settings_json.value().get(APPEARANCE_KEY); appearance.has_value())
-        settings.m_appearance = parse_appearance(*appearance);
-
-    if (auto content_settings = settings_json.value().get(CONTENT_SETTINGS_KEY); content_settings.has_value())
-        settings.m_content_settings = parse_content_settings(*content_settings);
-
-    if (auto tab_settings = settings_json.value().get(TAB_SETTINGS_KEY); tab_settings.has_value())
-        settings.m_tab_settings = parse_tab_settings(*tab_settings);
-
-    if (auto browsing_behavior = settings_json.value().get(BROWSING_BEHAVIOR_KEY); browsing_behavior.has_value())
-        settings.m_browsing_behavior = parse_browsing_behavior(*browsing_behavior);
-
-    if (auto search_engine = settings_json.value().get_object(SEARCH_ENGINE_KEY); search_engine.has_value()) {
-        if (auto custom_engines = search_engine->get_array(SEARCH_ENGINE_CUSTOM_KEY); custom_engines.has_value()) {
-            custom_engines->for_each([&](JsonValue const& engine) {
-                auto custom_engine = parse_custom_search_engine(engine);
-                if (!custom_engine.has_value() || settings.find_search_engine_by_name(custom_engine->name).has_value())
-                    return;
-
-                settings.m_custom_search_engines.append(custom_engine.release_value());
-            });
-        }
-
-        if (auto search_engine_name = search_engine->get_string(SEARCH_ENGINE_NAME_KEY); search_engine_name.has_value())
-            settings.m_search_engine = settings.find_search_engine_by_name(*search_engine_name);
-    }
-
-    if (settings.m_search_engine.has_value()) {
-        if (auto autocomplete_engine = settings_json.value().get_object(AUTOCOMPLETE_ENGINE_KEY); autocomplete_engine.has_value()) {
-            if (auto autocomplete_engine_name = autocomplete_engine->get_string(AUTOCOMPLETE_ENGINE_NAME_KEY); autocomplete_engine_name.has_value())
-                settings.m_autocomplete_engine = find_autocomplete_engine_by_name(*autocomplete_engine_name);
-        }
-    }
-
-    auto load_site_setting = [&](AutoplaySiteSetting& site_setting, StringView key) {
-        auto saved_settings = settings_json.value().get_object(key);
-        if (!saved_settings.has_value())
-            return;
-
-        if (auto policy = saved_settings->get_string(SITE_SETTING_POLICY_KEY); policy.has_value()) {
-            auto policy_utf16 = Utf16String::from_utf8_without_validation(*policy);
-            if (auto parsed = Web::HTML::autoplay_policy_from_string(policy_utf16.utf16_view()); parsed.has_value())
-                site_setting.policy = *parsed;
-        }
-
-        if (auto site_filters = saved_settings->get_array(SITE_SETTING_SITE_FILTERS_KEY); site_filters.has_value()) {
-            site_setting.site_filters.clear();
-
-            site_filters->for_each([&](auto const& site_filter) {
-                if (site_filter.is_string())
-                    site_setting.site_filters.set(site_filter.as_string());
-            });
-        }
-    };
-
-    load_site_setting(settings.m_autoplay, AUTOPLAY_KEY);
-
-    if (auto geolocation_enabled = settings_json.value().get_bool(GEOLOCATION_ENABLED_KEY); geolocation_enabled.has_value())
-        settings.m_geolocation_enabled = *geolocation_enabled && Core::GeolocationProvider::is_available();
-
-    if (auto browsing_data_settings = settings_json.value().get(BROWSING_DATA_KEY); browsing_data_settings.has_value())
-        settings.m_browsing_data_settings = parse_browsing_data_settings(*browsing_data_settings);
-
-    if (auto global_privacy_control = settings_json.value().get_bool(GLOBAL_PRIVACY_CONTROL_KEY); global_privacy_control.has_value())
-        settings.m_global_privacy_control = *global_privacy_control ? GlobalPrivacyControl::Yes : GlobalPrivacyControl::No;
-
-    if (auto background_networking = settings_json.value().get_object(BACKGROUND_NETWORKING_KEY); background_networking.has_value()) {
-        if (auto enabled = background_networking->get_bool(BACKGROUND_NETWORKING_ENABLED_KEY); enabled.has_value())
-            settings.m_background_networking_enabled = *enabled;
-
-        if (auto features = background_networking->get_object(BACKGROUND_NETWORKING_FEATURES_KEY); features.has_value())
-            settings.m_filter_list_updates_enabled = features->get_bool("contentBlockerSubscriptionUpdates"sv).value_or(false);
-    }
-
-    if (auto content_blockers = settings_json.value().get_object(CONTENT_BLOCKERS_KEY); content_blockers.has_value()) {
-        if (auto built_in_lists = content_blockers->get_object(CONTENT_BLOCKER_BUILT_IN_LISTS_KEY); built_in_lists.has_value()) {
-            for (auto& list : settings.m_content_blocker_lists)
-                list.enabled = built_in_lists->get_bool(list.identifier).value_or(list.enabled);
-        }
-
-        for (auto key : { CONTENT_BLOCKER_CUSTOM_SUBSCRIPTIONS_KEY, CONTENT_BLOCKER_LOCAL_LISTS_KEY }) {
-            auto lists = content_blockers->get_array(key);
-            if (!lists.has_value())
-                continue;
-            for (auto const& value : lists->values()) {
-                if (!value.is_object())
-                    continue;
-                auto identifier = value.as_object().get_string(CONTENT_BLOCKER_IDENTIFIER_KEY);
-                auto enabled = value.as_object().get_bool(CONTENT_BLOCKER_ENABLED_KEY);
-                auto source = value.as_object().get_string(key == CONTENT_BLOCKER_CUSTOM_SUBSCRIPTIONS_KEY ? CONTENT_BLOCKER_URL_KEY : CONTENT_BLOCKER_NAME_KEY);
-                if (!identifier.has_value() || !is_valid_content_blocker_list_identifier(*identifier) || !enabled.has_value() || !source.has_value() || settings.content_blocker_list(*identifier).has_value())
-                    continue;
-                Optional<URL::URL> url;
-                if (key == CONTENT_BLOCKER_CUSTOM_SUBSCRIPTIONS_KEY) {
-                    url = URL::Parser::basic_parse(*source);
-                    if (!url.has_value() || !(url->scheme() == "http"sv || url->scheme() == "https"sv))
-                        continue;
-                }
-                settings.m_content_blocker_lists.append({ *identifier, *source, move(url), *enabled });
-            }
-        }
-
-        if (auto filters = content_blockers->get_string(CONTENT_BLOCKER_CUSTOM_FILTERS_KEY); filters.has_value())
-            settings.m_custom_content_blocker_filters = *filters;
-    }
-
-    if (auto dns_settings = settings_json.value().get(DNS_SETTINGS_KEY); dns_settings.has_value())
-        settings.m_dns_settings = parse_dns_settings(*dns_settings);
-
-    if (auto config_variables = settings_json.value().get_object(CONFIG_VARIABLES_KEY); config_variables.has_value()) {
-        for (auto const& variable : config_variable_definitions()) {
-            if (auto value = config_variables->get(variable.name); value.has_value()) {
-                if (config_variable_value_is_valid(variable, *value))
-                    settings.m_config_variables[static_cast<size_t>(variable.id)] = *value;
-            }
-        }
-    }
-
-    return settings;
+    change({ .tag = Tag::TranslationPrefersHigherQuality, .translation_prefers_higher_quality = { prefers_higher_quality } });
 }
 
-Settings::Settings(ByteString settings_path)
-    : m_settings_path(move(settings_path))
-    , m_new_tab_page_url(URL::about_newtab())
-    , m_languages({ DEFAULT_LANGUAGE })
+void Settings::set_appearance(Appearance const& appearance)
 {
-    for (auto const& variable : config_variable_definitions()) {
-        m_config_variables[static_cast<size_t>(variable.id)] = variable.default_value;
+    change({ .tag = Tag::Appearance, .appearance = { {
+                                         .show_all_tabs_button = appearance.show_all_tabs_button,
+                                         .show_sidebar_button = appearance.show_sidebar_button,
+                                         .show_home_button = appearance.show_home_button,
+                                         .show_menu_bar = appearance.show_menu_bar,
+                                         .always_show_scrollbars = appearance.always_show_scrollbars,
+                                         .show_bookmarks_bar = static_cast<FFI::ShowBookmarksBar>(appearance.show_bookmarks_bar),
+                                         .interface_theme = static_cast<FFI::ThemePreference>(appearance.interface_theme),
+                                         .website_color_scheme = static_cast<FFI::ThemePreference>(appearance.website_color_scheme),
+                                         .color_theme = static_cast<FFI::ColorTheme>(appearance.color_theme),
+                                     } } });
+}
+
+void Settings::set_tab_settings(TabSettings const& tabs)
+{
+    // NB: Only the command line turns site isolation off.
+    VERIFY(tabs.tab_processes != TabProcesses::PerTabWithoutSiteIsolation);
+    change({ .tag = Tag::Tabs, .tabs = { {
+                                   .horizontal_tab_min_width_preset = static_cast<FFI::HorizontalTabMinWidthPreset>(tabs.horizontal_tab_min_width_preset),
+                                   .vertical_tabs_enabled = tabs.vertical_tabs_enabled,
+                                   .vertical_tabs_expanded = tabs.vertical_tabs_expanded,
+                                   .vertical_tabs_expand_on_hover = tabs.vertical_tabs_expand_on_hover,
+                                   .vertical_tabs_position = static_cast<FFI::VerticalTabsPosition>(tabs.vertical_tabs_position),
+                                   .everything_in_sidebar = tabs.everything_in_sidebar,
+                                   .vertical_tabs_expanded_width = dragged_width(tabs.vertical_tabs_expanded_width),
+                                   .extension_side_panel_width = dragged_width(tabs.extension_side_panel_width),
+                                   .discard_hidden_tabs_after_minutes = tabs.discard_hidden_tabs_after_minutes,
+                                   .tab_processes = static_cast<FFI::TabProcesses>(tabs.tab_processes),
+                                   .keep_spare_web_content_process = tabs.keep_spare_web_content_process,
+                               } } });
+}
+
+bool Settings::force_dark_for_host(StringView host, IsPrivate is_private) const
+{
+    Optional<bool> choice;
+    if (is_private == IsPrivate::Yes)
+        choice = m_private_force_dark_per_host.get(host);
+    if (!choice.has_value() && !host.is_empty())
+        choice = m_content_settings.force_dark_per_host.get(host);
+    return choice.value_or(m_content_settings.enable_force_dark);
+}
+
+void Settings::set_force_dark_for_host(String const& host, bool enabled, IsPrivate is_private)
+{
+    set_force_dark_choice(host, enabled, is_private);
+}
+
+void Settings::reset_force_dark_for_host(String const& host, IsPrivate is_private)
+{
+    set_force_dark_choice(host, {}, is_private);
+}
+
+void Settings::set_force_dark_choice(String const& host, Optional<bool> enabled, IsPrivate is_private)
+{
+    auto choice = !enabled.has_value() ? FFI::ForceDarkChoice::Default
+        : *enabled                     ? FFI::ForceDarkChoice::Enabled
+                                       : FFI::ForceDarkChoice::Disabled;
+    auto changes = change({ .tag = Tag::ForceDarkForHost, .force_dark_for_host = { .host = ffi_bytes(host), .choice = choice, .is_private = is_private == IsPrivate::Yes } });
+    if (changes.content && is_private == IsPrivate::Yes && on_private_force_dark_change)
+        on_private_force_dark_change(host, enabled);
+}
+
+HashMap<String, bool> Settings::force_dark_per_host(IsPrivate is_private) const
+{
+    auto per_host = m_content_settings.force_dark_per_host;
+    if (is_private == IsPrivate::Yes) {
+        for (auto const& [host, enabled] : m_private_force_dark_per_host)
+            per_host.set(host, enabled);
     }
-
-    enum class ListCategory {
-        General,
-        Language,
-    };
-    auto add_list = [&](StringView identifier, StringView name, StringView description, StringView url, ListCategory category = ListCategory::General) {
-        m_content_blocker_lists.append({ MUST(String::from_utf8(identifier)), MUST(String::from_utf8(name)),
-            URL::Parser::basic_parse(url), false, true, category == ListCategory::Language, MUST(String::from_utf8(description)) });
-    };
-    add_list("easyList"sv, "EasyList"sv, "Blocks advertising on English-language websites."sv, "https://easylist.to/easylist/easylist.txt"sv);
-    add_list("easyPrivacy"sv, "EasyPrivacy"sv, "Blocks tracking scripts, pixels, and other tracking requests."sv, "https://easylist.to/easylist/easyprivacy.txt"sv);
-    add_list("easyListCookie"sv, "EasyList Cookie List"sv, "Blocks cookie banners and other cookie notices."sv, "https://secure.fanboy.co.nz/fanboy-cookiemonster.txt"sv);
-    add_list("fanboyAnnoyances"sv, "Fanboy's Annoyance List"sv, "Blocks pop-ups, social widgets, newsletters, and other annoyances."sv, "https://secure.fanboy.co.nz/fanboy-annoyance.txt"sv);
-    add_list("fanboySocial"sv, "Fanboy's Social Blocking List"sv, "Blocks social media widgets and other social content."sv, "https://easylist.to/easylist/fanboy-social.txt"sv);
-    add_list("adblockWarningRemoval"sv, "Adblock Warning Removal List"sv, "Blocks warnings aimed at people who use a content blocker."sv, "https://easylist-downloads.adblockplus.org/antiadblockfilters.txt"sv);
-    add_list("abpindo"sv, "ABPindo"sv, "Blocks advertising on Indonesian and Malaysian websites."sv, "https://raw.githubusercontent.com/heradhis/indonesianadblockrules/master/subscriptions/abpindo.txt"sv, ListCategory::Language);
-    add_list("abpvn"sv, "ABPVN List"sv, "Blocks advertising on Vietnamese websites."sv, "https://abpvn.com/filter/abpvn-IPl6HE.txt"sv, ListCategory::Language);
-    add_list("bulgarianList"sv, "Bulgarian list"sv, "Blocks advertising on Bulgarian websites."sv, "https://stanev.org/abp/adblock_bg.txt"sv, ListCategory::Language);
-    add_list("nordicFilters"sv, "Dandelion Sprout's Nordic Filters"sv, "Blocks advertising on Nordic-language websites."sv, "https://raw.githubusercontent.com/DandelionSprout/adfilt/master/NorwegianExperimentalList%20alternate%20versions/NordicFiltersABP-Inclusion.txt"sv, ListCategory::Language);
-    add_list("easyListChina"sv, "EasyList China"sv, "Blocks advertising on Chinese websites."sv, "https://easylist-downloads.adblockplus.org/easylistchina.txt"sv, ListCategory::Language);
-    add_list("easyListCzechAndSlovak"sv, "EasyList Czech and Slovak"sv, "Blocks advertising on Czech and Slovak websites."sv, "https://raw.githubusercontent.com/tomasko126/easylistczechandslovak/master/filters.txt"sv, ListCategory::Language);
-    add_list("easyListDutch"sv, "EasyList Dutch"sv, "Blocks advertising on Dutch websites."sv, "https://easylist-downloads.adblockplus.org/easylistdutch.txt"sv, ListCategory::Language);
-    add_list("easyListGermany"sv, "EasyList Germany"sv, "Blocks advertising on German websites."sv, "https://easylist.to/easylistgermany/easylistgermany.txt"sv, ListCategory::Language);
-    add_list("easyListHebrew"sv, "EasyList Hebrew"sv, "Blocks advertising on Hebrew-language websites."sv, "https://raw.githubusercontent.com/easylist/EasyListHebrew/master/EasyListHebrew.txt"sv, ListCategory::Language);
-    add_list("easyListItaly"sv, "EasyList Italy"sv, "Blocks advertising on Italian websites."sv, "https://easylist-downloads.adblockplus.org/easylistitaly.txt"sv, ListCategory::Language);
-    add_list("easyListLithuania"sv, "EasyList Lithuania"sv, "Blocks advertising on Lithuanian websites."sv, "https://raw.githubusercontent.com/EasyList-Lithuania/easylist_lithuania/master/easylistlithuania.txt"sv, ListCategory::Language);
-    add_list("easyListPolish"sv, "EasyList Polish"sv, "Blocks advertising on Polish websites."sv, "https://easylist-downloads.adblockplus.org/easylistpolish.txt"sv, ListCategory::Language);
-    add_list("easyListPortuguese"sv, "EasyList Portuguese"sv, "Blocks advertising on Portuguese-language websites."sv, "https://easylist-downloads.adblockplus.org/easylistportuguese.txt"sv, ListCategory::Language);
-    add_list("easyListSpanish"sv, "EasyList Spanish"sv, "Blocks advertising on Spanish-language websites."sv, "https://easylist-downloads.adblockplus.org/easylistspanish.txt"sv, ListCategory::Language);
-    add_list("indianList"sv, "IndianList"sv, "Blocks advertising on websites in languages of India and Sri Lanka."sv, "https://easylist-downloads.adblockplus.org/indianlist.txt"sv, ListCategory::Language);
-    add_list("koreanList"sv, "KoreanList"sv, "Blocks advertising on Korean websites."sv, "https://easylist-downloads.adblockplus.org/koreanlist.txt"sv, ListCategory::Language);
-    add_list("latvianList"sv, "Latvian List"sv, "Blocks advertising on Latvian websites."sv, "https://raw.githubusercontent.com/Latvian-List/adblock-latvian/master/lists/latvian-list.txt"sv, ListCategory::Language);
-    add_list("listeAR"sv, "Liste AR"sv, "Blocks advertising on Arabic websites."sv, "https://easylist-downloads.adblockplus.org/liste_ar.txt"sv, ListCategory::Language);
-    add_list("listeFR"sv, "Liste FR"sv, "Blocks advertising on French websites."sv, "https://easylist-downloads.adblockplus.org/liste_fr.txt"sv, ListCategory::Language);
-    add_list("roList"sv, "ROList"sv, "Blocks advertising on Romanian websites."sv, "https://zoso.ro/pages/rolist.txt"sv, ListCategory::Language);
-    add_list("ruAdList"sv, "RU AdList"sv, "Blocks advertising on Russian and Ukrainian websites."sv, "https://easylist-downloads.adblockplus.org/ruadlist.txt"sv, ListCategory::Language);
-}
-
-JsonValue Settings::serialize_json() const
-{
-    JsonObject settings;
-    settings.set(NEW_TAB_PAGE_URL_KEY, m_new_tab_page_url.serialize());
-
-    JsonArray languages;
-    languages.ensure_capacity(m_languages.size());
-    for (auto const& language : m_languages)
-        languages.must_append(language);
-    settings.set(LANGUAGES_KEY, move(languages));
-
-    JsonObject appearance;
-    appearance.set(SHOW_MENU_BAR_KEY, m_appearance.show_menu_bar);
-    appearance.set(SHOW_BOOKMARKS_BAR_KEY, m_appearance.show_bookmarks_bar);
-    settings.set(APPEARANCE_KEY, move(appearance));
-
-    JsonObject zoom_per_host;
-    for (auto const& [host, zoom_level] : m_content_settings.zoom_per_host)
-        zoom_per_host.set(host, zoom_level);
-
-    JsonObject content_settings;
-    content_settings.set(DEFAULT_ZOOM_LEVEL_FACTOR_KEY, m_content_settings.default_zoom_level_factor);
-    content_settings.set(ZOOM_PER_HOST_KEY, move(zoom_per_host));
-    content_settings.set(ENABLE_FORCE_DARK_KEY, m_content_settings.enable_force_dark);
-    settings.set(CONTENT_SETTINGS_KEY, move(content_settings));
-
-    JsonObject tab_settings;
-    tab_settings.set(VERTICAL_TABS_ENABLED_KEY, m_tab_settings.vertical_tabs_enabled);
-    tab_settings.set(VERTICAL_TABS_EXPANDED_KEY, m_tab_settings.vertical_tabs_expanded);
-    tab_settings.set(VERTICAL_TABS_EXPAND_ON_HOVER_KEY, m_tab_settings.vertical_tabs_expand_on_hover);
-    tab_settings.set(VERTICAL_TABS_POSITION_KEY, vertical_tabs_position_to_string(m_tab_settings.vertical_tabs_position));
-    if (m_tab_settings.vertical_tabs_expanded_width.has_value())
-        tab_settings.set(VERTICAL_TABS_EXPANDED_WIDTH_KEY, *m_tab_settings.vertical_tabs_expanded_width);
-    settings.set(TAB_SETTINGS_KEY, move(tab_settings));
-
-    JsonObject browsing_behavior;
-    browsing_behavior.set(ENABLE_AUTOSCROLL_KEY, m_browsing_behavior.enable_autoscroll);
-    browsing_behavior.set(ENABLE_PRIMARY_PASTE_KEY, m_browsing_behavior.enable_primary_paste);
-    settings.set(BROWSING_BEHAVIOR_KEY, move(browsing_behavior));
-
-    JsonArray custom_search_engines;
-    custom_search_engines.ensure_capacity(m_custom_search_engines.size());
-
-    for (auto const& engine : m_custom_search_engines) {
-        JsonObject search_engine;
-        search_engine.set(SEARCH_ENGINE_NAME_KEY, engine.name);
-        search_engine.set(SEARCH_ENGINE_URL_KEY, engine.query_url);
-
-        custom_search_engines.must_append(move(search_engine));
-    }
-
-    JsonObject search_engine;
-    if (!custom_search_engines.is_empty())
-        search_engine.set(SEARCH_ENGINE_CUSTOM_KEY, move(custom_search_engines));
-    if (m_search_engine.has_value())
-        search_engine.set(SEARCH_ENGINE_NAME_KEY, m_search_engine->name);
-
-    if (!search_engine.is_empty())
-        settings.set(SEARCH_ENGINE_KEY, move(search_engine));
-
-    if (m_autocomplete_engine.has_value()) {
-        JsonObject autocomplete_engine;
-        autocomplete_engine.set(AUTOCOMPLETE_ENGINE_NAME_KEY, m_autocomplete_engine->name);
-
-        settings.set(AUTOCOMPLETE_ENGINE_KEY, move(autocomplete_engine));
-    }
-
-    auto save_site_setting = [&](AutoplaySiteSetting const& site_setting, StringView key) {
-        JsonArray site_filters;
-        site_filters.ensure_capacity(site_setting.site_filters.size());
-
-        for (auto const& site_filter : site_setting.site_filters)
-            site_filters.must_append(site_filter);
-
-        JsonObject setting;
-        setting.set(SITE_SETTING_POLICY_KEY, MUST(Web::HTML::autoplay_policy_to_string(site_setting.policy).to_utf8()));
-        setting.set(SITE_SETTING_SITE_FILTERS_KEY, move(site_filters));
-
-        settings.set(key, move(setting));
-    };
-
-    save_site_setting(m_autoplay, AUTOPLAY_KEY);
-
-    settings.set(GEOLOCATION_ENABLED_KEY, m_geolocation_enabled);
-
-    JsonObject disk_cache_settings;
-    disk_cache_settings.set(DISK_CACHE_MAXIMUM_SIZE_KEY, m_browsing_data_settings.disk_cache_settings.maximum_size);
-
-    JsonObject browsing_data;
-    browsing_data.set(DISK_CACHE_KEY, move(disk_cache_settings));
-    settings.set(BROWSING_DATA_KEY, move(browsing_data));
-
-    settings.set(GLOBAL_PRIVACY_CONTROL_KEY, m_global_privacy_control == GlobalPrivacyControl::Yes);
-
-    JsonObject background_network_features;
-    background_network_features.set("contentBlockerSubscriptionUpdates"sv, m_filter_list_updates_enabled);
-
-    JsonObject background_networking;
-    background_networking.set(BACKGROUND_NETWORKING_ENABLED_KEY, m_background_networking_enabled);
-    background_networking.set(BACKGROUND_NETWORKING_FEATURES_KEY, move(background_network_features));
-    settings.set(BACKGROUND_NETWORKING_KEY, move(background_networking));
-
-    JsonObject built_in_content_blocker_lists;
-    JsonArray custom_content_blocker_subscriptions;
-    JsonArray local_content_blocker_lists;
-    for (auto const& list : m_content_blocker_lists) {
-        if (list.built_in) {
-            built_in_content_blocker_lists.set(list.identifier, list.enabled);
-            continue;
-        }
-        JsonObject object;
-        object.set(CONTENT_BLOCKER_IDENTIFIER_KEY, list.identifier);
-        object.set(CONTENT_BLOCKER_ENABLED_KEY, list.enabled);
-        if (list.url.has_value()) {
-            object.set(CONTENT_BLOCKER_URL_KEY, list.url->serialize());
-            custom_content_blocker_subscriptions.must_append(move(object));
-        } else {
-            object.set(CONTENT_BLOCKER_NAME_KEY, list.name);
-            local_content_blocker_lists.must_append(move(object));
-        }
-    }
-
-    JsonObject content_blockers;
-    content_blockers.set(CONTENT_BLOCKER_BUILT_IN_LISTS_KEY, move(built_in_content_blocker_lists));
-    content_blockers.set(CONTENT_BLOCKER_CUSTOM_SUBSCRIPTIONS_KEY, move(custom_content_blocker_subscriptions));
-    content_blockers.set(CONTENT_BLOCKER_LOCAL_LISTS_KEY, move(local_content_blocker_lists));
-    content_blockers.set(CONTENT_BLOCKER_CUSTOM_FILTERS_KEY, m_custom_content_blocker_filters);
-    settings.set(CONTENT_BLOCKERS_KEY, move(content_blockers));
-
-    // dnsSettings :: { mode: "system" } | { mode: "custom", server: string, port: u16, type: "udp" | "tls", forciblyEnabled: bool, dnssec: bool }
-    JsonObject dns_settings;
-    m_dns_settings.visit(
-        [&](SystemDNS) {
-            dns_settings.set("mode"sv, "system"sv);
-        },
-        [&](DNSOverTLS const& dot) {
-            dns_settings.set("mode"sv, "custom"sv);
-            dns_settings.set("server"sv, dot.server_address.view());
-            dns_settings.set("port"sv, dot.port);
-            dns_settings.set("type"sv, "tls"sv);
-            dns_settings.set("dnssec"sv, dot.validate_dnssec_locally);
-            dns_settings.set("forciblyEnabled"sv, m_dns_override_by_command_line);
-        },
-        [&](DNSOverUDP const& dns) {
-            dns_settings.set("mode"sv, "custom"sv);
-            dns_settings.set("server"sv, dns.server_address.view());
-            dns_settings.set("port"sv, dns.port);
-            dns_settings.set("type"sv, "udp"sv);
-            dns_settings.set("dnssec"sv, dns.validate_dnssec_locally);
-            dns_settings.set("forciblyEnabled"sv, m_dns_override_by_command_line);
-        });
-    settings.set(DNS_SETTINGS_KEY, move(dns_settings));
-
-    JsonObject config_variables;
-    for (auto const& variable : config_variable_definitions())
-        config_variables.set(variable.name, m_config_variables[static_cast<size_t>(variable.id)]);
-    settings.set(CONFIG_VARIABLES_KEY, move(config_variables));
-
-    return settings;
-}
-
-void Settings::set_new_tab_page_url(URL::URL new_tab_page_url)
-{
-    m_new_tab_page_url = move(new_tab_page_url);
-    persist_settings();
-
-    for (auto& observer : m_observers)
-        observer.new_tab_page_url_changed();
-}
-
-Vector<String> Settings::parse_json_languages(JsonValue const& languages)
-{
-    if (!languages.is_array())
-        return { DEFAULT_LANGUAGE };
-
-    Vector<String> parsed_languages;
-    parsed_languages.ensure_capacity(languages.as_array().size());
-
-    languages.as_array().for_each([&](JsonValue const& language) {
-        if (language.is_string() && Unicode::is_locale_available(language.as_string()))
-            parsed_languages.append(language.as_string());
-    });
-
-    if (parsed_languages.is_empty())
-        return { DEFAULT_LANGUAGE };
-
-    return parsed_languages;
-}
-
-void Settings::set_languages(Vector<String> languages)
-{
-    m_languages = move(languages);
-    persist_settings();
-
-    for (auto& observer : m_observers)
-        observer.languages_changed();
-}
-
-Appearance Settings::parse_appearance(JsonValue const& settings)
-{
-    if (!settings.is_object())
-        return {};
-
-    Appearance appearance;
-
-    if (auto show_menu_bar = settings.as_object().get_bool(SHOW_MENU_BAR_KEY); show_menu_bar.has_value())
-        appearance.show_menu_bar = *show_menu_bar;
-    if (auto show_bookmarks_bar = settings.as_object().get_bool(SHOW_BOOKMARKS_BAR_KEY); show_bookmarks_bar.has_value())
-        appearance.show_bookmarks_bar = *show_bookmarks_bar;
-
-    return appearance;
-}
-
-void Settings::set_appearance(Appearance appearance)
-{
-    m_appearance = appearance;
-    persist_settings();
-
-    for (auto& observer : m_observers)
-        observer.appearance_changed();
-}
-
-ContentSettings Settings::parse_content_settings(JsonValue const& settings)
-{
-    if (!settings.is_object())
-        return {};
-
-    ContentSettings content_settings;
-
-    if (auto default_zoom_level_factor = settings.as_object().get_double_with_precision_loss(DEFAULT_ZOOM_LEVEL_FACTOR_KEY); default_zoom_level_factor.has_value())
-        content_settings.default_zoom_level_factor = *default_zoom_level_factor;
-    if (auto zoom_per_host = settings.as_object().get_object(ZOOM_PER_HOST_KEY); zoom_per_host.has_value()) {
-        zoom_per_host->for_each_member([&](auto const& host, JsonValue const& value) {
-            if (auto zoom_level = value.get_double_with_precision_loss(); zoom_level.has_value())
-                content_settings.zoom_per_host.set(host, *zoom_level);
-        });
-    }
-    if (auto enable_force_dark = settings.as_object().get_bool(ENABLE_FORCE_DARK_KEY); enable_force_dark.has_value())
-        content_settings.enable_force_dark = *enable_force_dark;
-
-    return content_settings;
-}
-
-void Settings::set_content_settings(ContentSettings content_settings)
-{
-    m_content_settings = move(content_settings);
-    persist_settings();
-
-    for (auto& observer : m_observers)
-        observer.content_settings_changed();
+    return per_host;
 }
 
 double Settings::zoom_for_host(StringView host) const
 {
-    auto default_zoom_level_factor = m_content_settings.default_zoom_level_factor;
     if (host.is_empty())
-        return default_zoom_level_factor;
-    return m_content_settings.zoom_per_host.get(host).value_or(default_zoom_level_factor);
+        return m_content_settings.default_zoom_level_factor;
+    return m_content_settings.zoom_per_host.get(host).value_or(m_content_settings.default_zoom_level_factor);
 }
 
-void Settings::set_zoom_for_host(String const& host, double zoom_level)
+double Settings::zoom_for_host(StringView host, IsPrivate is_private) const
 {
-    if (host.is_empty())
-        return;
-
-    if (zoom_level == m_content_settings.default_zoom_level_factor) {
-        if (!m_content_settings.zoom_per_host.remove(host))
-            return;
-    } else {
-        if (m_content_settings.zoom_per_host.get(host) == zoom_level)
-            return;
-        m_content_settings.zoom_per_host.set(host, zoom_level);
+    if (is_private == IsPrivate::Yes) {
+        if (auto choice = m_private_zoom_per_host.get(host); choice.has_value())
+            return *choice;
     }
-
-    persist_settings();
-
-    for (auto& observer : m_observers)
-        observer.content_settings_changed();
+    return zoom_for_host(host);
 }
 
-TabSettings Settings::parse_tab_settings(JsonValue const& settings)
+void Settings::set_zoom_for_host(String const& host, double zoom_level, IsPrivate is_private)
 {
-    if (!settings.is_object())
-        return {};
-
-    TabSettings tab_settings;
-
-    if (auto vertical_tabs_enabled = settings.as_object().get_bool(VERTICAL_TABS_ENABLED_KEY); vertical_tabs_enabled.has_value())
-        tab_settings.vertical_tabs_enabled = *vertical_tabs_enabled;
-    if (auto vertical_tabs_expanded = settings.as_object().get_bool(VERTICAL_TABS_EXPANDED_KEY); vertical_tabs_expanded.has_value())
-        tab_settings.vertical_tabs_expanded = *vertical_tabs_expanded;
-    if (auto vertical_tabs_expand_on_hover = settings.as_object().get_bool(VERTICAL_TABS_EXPAND_ON_HOVER_KEY); vertical_tabs_expand_on_hover.has_value())
-        tab_settings.vertical_tabs_expand_on_hover = *vertical_tabs_expand_on_hover;
-    if (auto vertical_tabs_position = settings.as_object().get_string(VERTICAL_TABS_POSITION_KEY); vertical_tabs_position.has_value()) {
-        if (auto parsed_position = vertical_tabs_position_from_string(*vertical_tabs_position); parsed_position.has_value())
-            tab_settings.vertical_tabs_position = *parsed_position;
-    }
-    if (auto vertical_tabs_expanded_width = settings.as_object().get_integer<u16>(VERTICAL_TABS_EXPANDED_WIDTH_KEY); vertical_tabs_expanded_width.has_value())
-        tab_settings.vertical_tabs_expanded_width = *vertical_tabs_expanded_width;
-
-    return tab_settings;
+    change({ .tag = Tag::ZoomForHost, .zoom_for_host = { .host = ffi_bytes(host), .zoom_level = zoom_level, .is_private = is_private == IsPrivate::Yes } });
 }
 
-void Settings::set_tab_settings(TabSettings tab_settings)
+void Settings::forget_private_host_settings()
 {
-    m_tab_settings = tab_settings;
-    persist_settings();
-
-    for (auto& observer : m_observers)
-        observer.tab_settings_changed();
-}
-
-BrowsingBehavior Settings::parse_browsing_behavior(JsonValue const& settings)
-{
-    if (!settings.is_object())
-        return {};
-
-    BrowsingBehavior browsing_behavior;
-
-    if (auto enable_autoscroll = settings.as_object().get_bool(ENABLE_AUTOSCROLL_KEY); enable_autoscroll.has_value())
-        browsing_behavior.enable_autoscroll = *enable_autoscroll;
-    if (auto enable_primary_paste = settings.as_object().get_bool(ENABLE_PRIMARY_PASTE_KEY); enable_primary_paste.has_value())
-        browsing_behavior.enable_primary_paste = *enable_primary_paste;
-
-    return browsing_behavior;
+    change({ Tag::ForgetPrivateChoices, {} });
+    m_private_force_dark_per_host.clear();
+    m_private_zoom_per_host.clear();
+    if (on_private_host_settings_forgotten)
+        on_private_host_settings_forgotten();
 }
 
 BrowsingBehavior Settings::browsing_behavior() const
@@ -756,389 +432,145 @@ BrowsingBehavior Settings::browsing_behavior() const
     return browsing_behavior;
 }
 
-void Settings::set_browsing_behavior(BrowsingBehavior browsing_behavior)
+Optional<SearchEngine> Settings::find_search_engine_by_name(StringView name) const
 {
-    m_browsing_behavior = browsing_behavior;
-    persist_settings();
-
-    for (auto& observer : m_observers)
-        observer.browsing_behavior_changed();
+    return m_search_engines.first_matching([&](auto const& engine) { return engine.name == name; }).copy();
 }
 
-void Settings::set_search_engine(Optional<StringView> search_engine_name)
+void Settings::add_autoplay_site_filter(String const& site, Web::HTML::AutoplayPolicy policy)
 {
-    if (search_engine_name.has_value())
-        m_search_engine = find_search_engine_by_name(*search_engine_name);
-    else
-        m_search_engine.clear();
-
-    persist_settings();
-
-    for (auto& observer : m_observers)
-        observer.search_engine_changed();
+    change({ .tag = Tag::AddAutoplaySite, .add_autoplay_site = { .site = ffi_bytes(site), .policy = static_cast<FFI::AutoplayPolicy>(policy) } });
 }
 
-Optional<SearchEngine> Settings::parse_custom_search_engine(JsonValue const& search_engine)
+void Settings::remove_autoplay_site_filter(String const& site)
 {
-    if (!search_engine.is_object())
-        return {};
-
-    auto name = search_engine.as_object().get_string(SEARCH_ENGINE_NAME_KEY);
-    auto url = search_engine.as_object().get_string(SEARCH_ENGINE_URL_KEY);
-    if (!name.has_value() || !url.has_value())
-        return {};
-
-    auto parsed_url = URL::Parser::basic_parse(*url);
-    if (!parsed_url.has_value())
-        return {};
-
-    return SearchEngine { .name = name.release_value(), .query_url = url.release_value() };
+    change({ .tag = Tag::RemoveAutoplaySite, .remove_autoplay_site = { .site = ffi_bytes(site) } });
 }
 
-void Settings::add_custom_search_engine(SearchEngine search_engine)
+HTTP::DiskCacheSettings Settings::disk_cache_settings() const
 {
-    if (find_search_engine_by_name(search_engine.name).has_value())
-        return;
-
-    m_custom_search_engines.append(move(search_engine));
-    persist_settings();
-}
-
-void Settings::remove_custom_search_engine(SearchEngine const& search_engine)
-{
-    auto reset_default_search_engine = m_search_engine.has_value() && m_search_engine->name == search_engine.name;
-    if (reset_default_search_engine)
-        m_search_engine.clear();
-
-    m_custom_search_engines.remove_all_matching([&](auto const& engine) {
-        return engine.name == search_engine.name;
-    });
-
-    persist_settings();
-
-    if (reset_default_search_engine) {
-        for (auto& observer : m_observers)
-            observer.search_engine_changed();
-    }
-}
-
-Optional<SearchEngine> Settings::find_search_engine_by_name(StringView name)
-{
-    auto comparator = [&](auto const& engine) { return engine.name == name; };
-
-    if (auto result = find_value(builtin_search_engines(), comparator); result.has_value())
-        return result.copy();
-    if (auto result = find_value(m_custom_search_engines, comparator); result.has_value())
-        return result.copy();
-
-    return {};
-}
-
-void Settings::set_autocomplete_engine(Optional<StringView> autocomplete_engine_name)
-{
-    if (autocomplete_engine_name.has_value())
-        m_autocomplete_engine = find_autocomplete_engine_by_name(*autocomplete_engine_name);
-    else
-        m_autocomplete_engine.clear();
-
-    persist_settings();
-
-    for (auto& observer : m_observers)
-        observer.autocomplete_engine_changed();
-}
-
-void Settings::set_autocomplete_engine(AutocompleteEngine autocomplete_engine)
-{
-    // Custom engines are not persisted: settings stores the engine by name and reloads it
-    // from the builtin list, so a non-builtin engine would not round-trip.
-    m_autocomplete_engine = autocomplete_engine;
-
-    for (auto& observer : m_observers)
-        observer.autocomplete_engine_changed();
-}
-
-void Settings::set_autoplay_policy(Web::HTML::AutoplayPolicy policy)
-{
-    m_autoplay.policy = policy;
-    persist_settings();
-
-    for (auto& observer : m_observers)
-        observer.autoplay_settings_changed();
-}
-
-void Settings::add_autoplay_site_filter(String const& site_filter)
-{
-    auto trimmed_site_filter = MUST(site_filter.trim_whitespace());
-    if (trimmed_site_filter.is_empty())
-        return;
-
-    m_autoplay.site_filters.set(move(trimmed_site_filter));
-    persist_settings();
-
-    for (auto& observer : m_observers)
-        observer.autoplay_settings_changed();
-}
-
-void Settings::remove_autoplay_site_filter(String const& site_filter)
-{
-    m_autoplay.site_filters.remove(site_filter);
-    persist_settings();
-
-    for (auto& observer : m_observers)
-        observer.autoplay_settings_changed();
-}
-
-void Settings::remove_all_autoplay_site_filters()
-{
-    m_autoplay.site_filters.clear();
-    persist_settings();
-
-    for (auto& observer : m_observers)
-        observer.autoplay_settings_changed();
-}
-
-void Settings::set_geolocation_enabled(bool enabled)
-{
-    m_geolocation_enabled = enabled && Core::GeolocationProvider::is_available();
-    persist_settings();
-
-    for (auto& observer : m_observers)
-        observer.geolocation_settings_changed();
-}
-
-BrowsingDataSettings Settings::parse_browsing_data_settings(JsonValue const& settings)
-{
-    if (!settings.is_object())
-        return {};
-
-    BrowsingDataSettings browsing_data_settings;
-
-    if (auto disk_cache_settings = settings.as_object().get_object(DISK_CACHE_KEY); disk_cache_settings.has_value()) {
-        if (auto maximum_size = disk_cache_settings->get_integer<u64>(DISK_CACHE_MAXIMUM_SIZE_KEY); maximum_size.has_value())
-            browsing_data_settings.disk_cache_settings.maximum_size = *maximum_size;
-    }
-
-    return browsing_data_settings;
-}
-
-void Settings::set_browsing_data_settings(BrowsingDataSettings browsing_data_settings)
-{
-    m_browsing_data_settings = browsing_data_settings;
-    persist_settings();
-
-    for (auto& observer : m_observers)
-        observer.browsing_data_settings_changed();
-}
-
-void Settings::set_global_privacy_control(GlobalPrivacyControl global_privacy_control)
-{
-    m_global_privacy_control = global_privacy_control;
-    persist_settings();
-
-    for (auto& observer : m_observers)
-        observer.global_privacy_control_changed();
-}
-
-DNSSettings Settings::parse_dns_settings(JsonValue const& dns_settings)
-{
-    if (!dns_settings.is_object())
-        return SystemDNS {};
-
-    auto const& dns_settings_object = dns_settings.as_object();
-
-    if (auto mode = dns_settings_object.get_string("mode"sv); mode.has_value()) {
-        if (*mode == "system"sv)
-            return SystemDNS {};
-
-        if (*mode == "custom"sv) {
-            auto server = dns_settings_object.get_string("server"sv);
-            auto port = dns_settings_object.get_u16("port"sv);
-            auto type = dns_settings_object.get_string("type"sv);
-            auto validate_dnssec_locally = dns_settings_object.get_bool("dnssec"sv);
-
-            if (server.has_value() && port.has_value() && type.has_value()) {
-                if (*type == "tls"sv)
-                    return DNSOverTLS { .server_address = server->to_byte_string(), .port = *port, .validate_dnssec_locally = validate_dnssec_locally.value_or(false) };
-                if (*type == "udp"sv)
-                    return DNSOverUDP { .server_address = server->to_byte_string(), .port = *port, .validate_dnssec_locally = validate_dnssec_locally.value_or(false) };
-            }
-        }
-    }
-
-    dbgln("Invalid DNS settings in parse_dns_settings, falling back to system DNS");
-    return SystemDNS {};
+    return { .maximum_size = config_variable_as_integer<u64>(ConfigVariableID::MaximumDiskCacheSize) * MiB };
 }
 
 void Settings::set_background_networking_enabled(bool enabled)
 {
-    if (m_background_networking_enabled == enabled)
-        return;
-
-    m_background_networking_enabled = enabled;
-    persist_settings();
-
-    for (auto& observer : m_observers)
-        observer.background_networking_settings_changed();
+    change({ .tag = Tag::BackgroundNetworkingEnabled, .background_networking_enabled = { enabled } });
 }
 
-void Settings::set_filter_list_updates_enabled(bool enabled)
+void Settings::set_content_blocker_enabled(bool enabled)
 {
-    if (m_filter_list_updates_enabled == enabled)
-        return;
+    change({ .tag = Tag::ContentBlockerEnabled, .content_blocker_enabled = { enabled } });
+}
 
-    m_filter_list_updates_enabled = enabled;
-    persist_settings();
-
-    for (auto& observer : m_observers)
-        observer.background_networking_settings_changed();
+ErrorOr<void> Settings::set_content_blocker_enabled_for_site(StringView site, bool enabled)
+{
+    if (change({ .tag = Tag::ContentBlockerEnabledForSite, .content_blocker_enabled_for_site = { .site = ffi_bytes(site), .enabled = enabled } }).refused)
+        return Error::from_string_literal("Invalid site hostname");
+    return {};
 }
 
 Optional<ContentBlockerList const&> Settings::content_blocker_list(StringView identifier) const
 {
-    for (auto const& list : m_content_blocker_lists) {
-        if (list.identifier == identifier)
-            return list;
-    }
-    return {};
+    return m_content_blocker_lists.first_matching([&](auto const& list) { return list.identifier == identifier; });
 }
 
-void Settings::set_content_blocker_list_enabled(StringView identifier, bool enabled)
+String Settings::add_local_content_blocker_list(String const& name)
 {
-    for (auto& list : m_content_blocker_lists) {
-        if (list.identifier != identifier || list.enabled == enabled)
-            continue;
-        list.enabled = enabled;
-        persist_settings();
-        for (auto& observer : m_observers)
-            observer.content_blocker_settings_changed();
-        return;
-    }
-}
-
-String Settings::add_content_blocker_list(String name, Optional<URL::URL> url)
-{
-    String identifier;
-    do {
-        identifier = MUST(String::formatted("list-{:016x}", get_random<u64>()));
-    } while (content_blocker_list(identifier).has_value());
-    m_content_blocker_lists.append({ identifier, move(name), move(url) });
-    persist_settings();
-    for (auto& observer : m_observers)
-        observer.content_blocker_settings_changed();
-    return identifier;
+    change({ .tag = Tag::AddLocalContentBlockerList, .add_local_content_blocker_list = { .name = ffi_bytes(name) } });
+    return m_content_blocker_lists.last().identifier;
 }
 
 bool Settings::remove_content_blocker_list(StringView identifier)
 {
-    auto removed = m_content_blocker_lists.remove_all_matching([&](auto const& list) { return !list.built_in && list.identifier == identifier; });
-    if (!removed)
-        return false;
-    persist_settings();
-    for (auto& observer : m_observers)
-        observer.content_blocker_settings_changed();
-    return true;
+    return !change({ .tag = Tag::RemoveContentBlockerList, .remove_content_blocker_list = { .identifier = ffi_bytes(identifier) } }).refused;
 }
 
-void Settings::set_custom_content_blocker_filters(String filters)
+void Settings::set_dns_settings_of_command_line(DNSSettings const& settings)
 {
-    if (m_custom_content_blocker_filters == filters)
-        return;
-    m_custom_content_blocker_filters = move(filters);
-    persist_settings();
-    for (auto& observer : m_observers)
-        observer.content_blocker_settings_changed();
+    auto server = settings.visit(
+        [](SystemDNS const&) { return FFI::FfiDnsServer {}; },
+        [](DNSOverTLS const& server) { return FFI::FfiDnsServer { true, FFI::DnsTransport::Tls, ffi_bytes(server.server_address), server.port, {}, server.validate_dnssec_locally }; },
+        [](DNSOverUDP const& server) { return FFI::FfiDnsServer { true, FFI::DnsTransport::Udp, ffi_bytes(server.server_address), server.port, {}, server.validate_dnssec_locally }; },
+        [](DNSOverHTTPS const& server) { return FFI::FfiDnsServer { true, FFI::DnsTransport::Https, ffi_bytes(server.server_address), server.port, ffi_bytes(server.path), server.validate_dnssec_locally }; });
+    if (server.is_set)
+        change({ .tag = Tag::DnsServerOfCommandLine, .dns_server_of_command_line = { server } });
 }
 
-void Settings::set_dns_settings(DNSSettings const& dns_settings, bool override_by_command_line)
+void Settings::set_config_variable(ConfigVariableID id, u64 value)
 {
-    m_dns_settings = dns_settings;
-    m_dns_override_by_command_line = override_by_command_line;
-
-    if (!override_by_command_line)
-        persist_settings();
-
-    for (auto& observer : m_observers)
-        observer.dns_settings_changed();
-}
-
-JsonValue const& Settings::config_variable(ConfigVariableID id) const
-{
-    return m_config_variables[static_cast<size_t>(id)];
-}
-
-bool Settings::config_variable_as_bool(ConfigVariableID id) const
-{
-    auto const& variable = config_variable_definition(id);
-    VERIFY(variable.default_value.is_bool());
-
-    auto value = config_variable(id).get_bool();
-    VERIFY(value.has_value());
-    return *value;
-}
-
-u32 Settings::config_variable_as_u32(ConfigVariableID id) const
-{
-    auto const& variable = config_variable_definition(id);
-    VERIFY(variable.default_value.is_number());
-
-    auto value = config_variable(id).get_u32();
-    return value.value_or_lazy_evaluated([&] { return variable.default_value.get_u32().value(); });
-}
-
-void Settings::set_config_variable(ConfigVariableID id, JsonValue value)
-{
-    auto const& variable = config_variable_definition(id);
-    if (!config_variable_value_is_valid(variable, value))
-        return;
-
-    if (m_config_variables[static_cast<size_t>(id)].equals(value))
-        return;
-
-    m_config_variables[static_cast<size_t>(id)] = move(value);
-    persist_settings();
-
-    for (auto& observer : m_observers)
-        observer.config_variable_changed(id);
-}
-
-void Settings::set_config_variable(StringView name, JsonValue const& value)
-{
-    auto id = config_variable_id_from_name(name);
-    if (!id.has_value())
-        return;
-
-    set_config_variable(*id, value);
-}
-
-void Settings::persist_settings()
-{
-    auto settings = serialize_json();
-
-    if (auto result = write_json_file(m_settings_path, settings); result.is_error())
-        warnln("Unable to persist Ladybird settings: {}", result.error());
+    change({ .tag = Tag::ConfigVariable, .config_variable = { .id = static_cast<FFI::ConfigVariableId>(id), .value = value } });
 }
 
 void Settings::add_observer(Badge<SettingsObserver>, SettingsObserver& observer)
 {
-    Application::settings().m_observers.append(observer);
+    m_observers.append(observer);
 }
 
 void Settings::remove_observer(Badge<SettingsObserver>, SettingsObserver& observer)
 {
-    auto was_removed = Application::settings().m_observers.remove_first_matching([&](auto const& candidate) {
+    auto was_removed = m_observers.remove_first_matching([&](auto const& candidate) {
         return &candidate == &observer;
     });
     VERIFY(was_removed);
 }
 
 SettingsObserver::SettingsObserver()
+    : SettingsObserver(Application::settings())
 {
-    Settings::add_observer({}, *this);
+}
+
+SettingsObserver::SettingsObserver(Settings& settings)
+    : m_settings(settings)
+{
+    m_settings->add_observer({}, *this);
 }
 
 SettingsObserver::~SettingsObserver()
 {
-    Settings::remove_observer({}, *this);
+    if (m_settings)
+        m_settings->remove_observer({}, *this);
+}
+
+// NB: Observers can do a lot of work, such as reloading the content blocker lists or reconfiguring DNS, so they only hear
+//     of what changed.
+void SettingsObserver::settings_changed(FFI::SettingsChanges const& changes)
+{
+    if (changes.new_tab_page_url)
+        new_tab_page_url_changed();
+    if (changes.restore_previous_session)
+        restore_previous_session_changed();
+    if (changes.languages)
+        languages_changed();
+    if (changes.appearance)
+        appearance_changed();
+    if (changes.content)
+        content_settings_changed();
+    if (changes.tabs)
+        tab_settings_changed();
+    if (changes.browsing_behavior)
+        browsing_behavior_changed();
+    if (changes.search_engine)
+        search_engine_settings_changed();
+    if (changes.autoplay)
+        autoplay_settings_changed();
+    for (auto name : Web::Permissions::PERMISSION_NAMES) {
+        if (changes.permissions[to_underlying(name)])
+            permission_settings_changed(name);
+    }
+    if (changes.global_privacy_control)
+        global_privacy_control_changed();
+    if (changes.crash_report_sending)
+        crash_report_sending_changed();
+    if (changes.dns)
+        dns_settings_changed();
+    if (changes.background_networking)
+        background_networking_settings_changed();
+    if (changes.content_blockers)
+        content_blocker_settings_changed();
+    for (size_t i = 0; i < to_underlying(ConfigVariableID::Count); ++i) {
+        if (changes.config_variables[i])
+            config_variable_changed(static_cast<ConfigVariableID>(i));
+    }
 }
 
 }

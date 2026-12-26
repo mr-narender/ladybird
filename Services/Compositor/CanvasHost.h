@@ -6,8 +6,6 @@
 
 #pragma once
 
-#include <LibCompositing/DisplayList/DisplayListResourceStorage.h>
-
 #include <AK/ByteBuffer.h>
 #include <AK/Error.h>
 #include <AK/HashMap.h>
@@ -17,76 +15,94 @@
 #include <AK/OwnPtr.h>
 #include <AK/RefPtr.h>
 #include <AK/String.h>
-#include <AK/Variant.h>
 #include <AK/Vector.h>
+#include <Compositor/BitmapExport.h>
+#include <Compositor/CompositorCoreRustFFI.h>
+#include <Compositor/DrawnResources.h>
+#include <Compositor/Forward.h>
+#include <Compositor/OpenGLContext.h>
+#include <Compositor/SkiaPainter.h>
+#include <Compositor/VideoFrameView.h>
 #include <LibCompositing/DisplayList/DisplayListResourceIds.h>
 #include <LibCompositing/Forward.h>
 #include <LibCompositing/Types.h>
 #include <LibCompositing/WebGL/Types.h>
-#include <LibCompositing/WebGL/WebGLSharedCommandBuffer.h>
 #include <LibCore/AnonymousBuffer.h>
+#include <LibGfx/ColorSpace.h>
 #include <LibGfx/Forward.h>
-#include <LibGfx/ShareableBitmap.h>
+#include <LibMedia/VideoSinkHandle.h>
 
-namespace Compositing {
+class SkImage;
 
-class CanvasSurfaceRegistry;
-
-}
+template<typename T>
+class sk_sp;
 
 namespace Compositor {
 
-class HostWebGLContext;
+sk_sp<SkImage> image_of_canvas_image_frame(Gfx::DecodedImageFrame const&, RefPtr<Gfx::SkiaBackendContext> const&);
 
 class CanvasHost {
 public:
-    struct CreateWebGLContextResult {
-        bool success { false };
-        Compositing::CanvasId canvas_id { 0 };
-        Vector<String> supported_extensions;
-    };
+    AK_ALLOC_WITH_KMALLOC;
 
-    CanvasHost(RefPtr<Gfx::SkiaBackendContext>, Compositing::CanvasSurfaceRegistry&);
+    explicit CanvasHost(RefPtr<Gfx::SkiaBackendContext>);
     ~CanvasHost();
 
-    Optional<Compositing::CanvasId> create_2d_context(Gfx::IntSize, bool alpha);
-    CreateWebGLContextResult create_webgl_context(Compositing::WebGL::WebGLVersion, Gfx::IntSize, bool depth, bool stencil, bool antialias);
-    void destroy_context(Compositing::CanvasId);
-    bool has_context(Compositing::CanvasId) const;
+    bool create_webgl_context(Compositing::CanvasId, OpenGLContext::WebGLVersion, OpenGLContext::DrawingBufferOptions, Gfx::IntSize);
+    void destroy_webgl_context(Compositing::CanvasId);
 
-    void execute_canvas_2d_stream(Vector<Compositing::Canvas2DCommandStreamSegment> const&, Vector<Compositing::DisplayListFontResource> const&);
-    void execute_webgl_commands(Compositing::CanvasId, ReadonlyBytes, Vector<Gfx::DecodedImageFrame> const&);
-    void set_webgl_shared_command_buffer(Compositing::CanvasId, Compositing::WebGL::WebGLSharedCommandBuffer);
-    [[nodiscard]] bool execute_webgl_commands_from_shared_buffer(Compositing::CanvasId, u64 offset, u64 size_in_bytes, u64 flush_sequence_number, Vector<Gfx::DecodedImageFrame> const&);
-    ErrorOr<ByteBuffer> execute_webgl_sync_call(Compositing::CanvasId, ByteBuffer request);
-    Compositing::WebGL::ReadPixelsResult webgl_read_pixels_robust_angle(Compositing::CanvasId, Compositing::WebGL::GLint x, Compositing::WebGL::GLint y, Compositing::WebGL::GLsizei width, Compositing::WebGL::GLsizei height, Compositing::WebGL::GLenum format, Compositing::WebGL::GLenum type, Compositing::WebGL::GLsizei buf_size, Core::AnonymousBuffer pixels);
-    bool webgl_read_buffer_sub_data(Compositing::CanvasId, Compositing::WebGL::GLenum target, Compositing::WebGL::GLintptr offset, Compositing::WebGL::GLintptr size, Core::AnonymousBuffer data);
+    void set_canvas_2d_resources(DrawnResources const* resources) { m_canvas_2d_resources = resources; }
+    // The painter draws with the resources that are set when it does, and this host has to outlive it.
+    NonnullOwnPtr<SkiaPainter> create_2d_painter(Gfx::PaintingSurface&);
+    // Whether 2D canvases drew video frames on the GPU since the last call that they had not drawn before.
+    bool took_up_video_frame_on_gpu() { return exchange(m_took_up_video_frame_on_gpu, false); }
 
-    void present_webgl_canvas(Compositing::CanvasId, bool preserve_drawing_buffer);
-    void clear_webgl_drawing_buffer(Compositing::CanvasId);
-    Gfx::ShareableBitmap read_back_pixels(Compositing::CanvasId, Gfx::IntRect);
-    RefPtr<Gfx::PaintingSurface> presented_surface(Compositing::CanvasId);
+    OpenGLContext& webgl_context(Compositing::CanvasId);
+    Optional<Gfx::IntSize> webgl_drawing_buffer_size(Compositing::CanvasId);
+    RustFFI::PresentOutcome present_webgl_context(Compositing::CanvasId, bool preserve_drawing_buffer, bool show_presented_frame, RustFFI::FfiCanvasSurface& shown_surface);
+    Optional<Gfx::IntSize> read_back_webgl_drawing_buffer(Compositing::CanvasId, bool from_presented_frame, Gfx::IntRect, Bytes pixels);
+    bool convert_image_for_webgl_upload(RustFFI::FfiImageSource, Gfx::ExportFormat, int export_flags, Gfx::BitmapExportResult& out_pixels) const;
+    void forget_video_sink(Media::VideoSinkHandle);
 
-    static Gfx::ShareableBitmap read_back_surface(Gfx::PaintingSurface&, Gfx::IntRect);
+    // Unpremultiplied pixels are RGBA8888 and premultiplied ones BGRA8888, in the color space. Those to write are
+    // unpremultiplied.
+    static void write_pixels_into(Gfx::PaintingSurface&, ReadonlySpan<u32> pixels, Gfx::IntPoint, Gfx::IntSize, Gfx::ColorSpace const&);
+    static Optional<Gfx::IntSize> read_back_surface_into(Gfx::PaintingSurface&, Gfx::IntRect, Gfx::AlphaType, Gfx::ColorSpace const&, Bytes pixels);
+    // The pixels come back premultiplied, in sRGB, as BGRA8888 rows of the frame's width.
+    static bool read_image_frame_into(Gfx::DecodedImageFrame const&, Bytes pixels);
 
 private:
-    struct Canvas2DContext {
-        NonnullOwnPtr<Gfx::CanvasCommandPlayer> command_player;
-        NonnullRefPtr<Gfx::PaintingSurface> presented_surface;
-        bool has_uncommitted_commands { false };
-    };
-    using WebGLContext = NonnullOwnPtr<HostWebGLContext>;
-    using Context = Variant<Canvas2DContext, WebGLContext>;
+    sk_sp<SkImage> held_video_frame_image(Media::VideoSinkHandle, LadybirdMediaRustVideoFrame const*, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context_of_canvas, Gfx::IntSize& picture_size);
 
-    Context* context(Compositing::CanvasId);
-    OwnPtr<Gfx::CanvasCommandPlayer> create_2d_command_player(Gfx::IntSize, bool alpha);
-    static HostWebGLContext& as_webgl(Context&);
-    void present_canvas_2d_context(Compositing::CanvasId, Canvas2DContext&);
+    class Canvas2DPainterResources final : public PainterResources {
+    public:
+        Canvas2DPainterResources(CanvasHost& host, RefPtr<Gfx::SkiaBackendContext> skia_backend_context)
+            : m_host(host)
+            , m_skia_backend_context(move(skia_backend_context))
+        {
+        }
+
+        RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context() const override { return m_skia_backend_context; }
+        Gfx::Font const* font(Compositing::FontResourceId) const override;
+        Optional<DrawnImageFrame> image_frame(Compositing::ImageFrameResourceId) const override;
+        sk_sp<SkImage> image_of_image_frame(Gfx::DecodedImageFrame const&, Compositing::ImageFrameResourceId) const override;
+        sk_sp<SkImage> image_of_canvas(Gfx::PaintingSurface const&) const override;
+        sk_sp<SkImage> image_of_video_frame(Media::VideoSinkHandle, LadybirdMediaRustVideoFrame const*, Gfx::IntSize& picture_size) const override;
+
+    private:
+        CanvasHost& m_host;
+        RefPtr<Gfx::SkiaBackendContext> m_skia_backend_context;
+    };
 
     RefPtr<Gfx::SkiaBackendContext> m_skia_backend_context;
-    Compositing::CanvasSurfaceRegistry& m_canvas_surface_registry;
-    HashMap<Compositing::CanvasId, Context> m_contexts;
-    Compositing::DisplayListResourceStorage m_text_resources;
+    Canvas2DPainterResources m_painter_resources_on_gpu { *this, m_skia_backend_context };
+    Canvas2DPainterResources m_painter_resources_in_memory { *this, nullptr };
+    HashMap<Compositing::CanvasId, NonnullOwnPtr<OpenGLContext>> m_webgl_contexts;
+    DrawnResources const* m_canvas_2d_resources { nullptr };
+
+    struct VideoFrameImage;
+    HashMap<Media::VideoSinkHandle, NonnullOwnPtr<VideoFrameImage>> m_video_frame_images;
+    bool m_took_up_video_frame_on_gpu { false };
 };
 
 }

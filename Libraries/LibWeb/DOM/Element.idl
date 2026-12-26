@@ -1,10 +1,10 @@
 // https://dom.spec.whatwg.org/#element
 [Exposed=Window]
 interface Element : Node {
-    readonly attribute DOMString? namespaceURI;
-    readonly attribute DOMString? prefix;
-    readonly attribute DOMString localName;
-    readonly attribute DOMString tagName;
+    readonly attribute [FlyString] DOMString? namespaceURI;
+    readonly attribute [FlyString] DOMString? prefix;
+    readonly attribute [FlyString] DOMString localName;
+    readonly attribute [FlyString] DOMString tagName;
 
     [CEReactions, Reflect] attribute DOMString id;
     [CEReactions, Reflect=class] attribute DOMString className;
@@ -15,23 +15,23 @@ interface Element : Node {
     [SameObject] readonly attribute NamedNodeMap attributes;
     sequence<DOMString> getAttributeNames();
     DOMString? getAttribute(DOMString qualifiedName);
-    DOMString? getAttributeNS([FlyString] DOMString? namespace, [FlyString] DOMString localName);
-    [CEReactions, ImplementedInBindings] undefined setAttribute(DOMString qualifiedName, (TrustedType or DOMString) value);
-    [CEReactions, ImplementedInBindings] undefined setAttributeNS([FlyString] DOMString? namespace, [FlyString] DOMString qualifiedName, (TrustedType or DOMString) value);
-    [CEReactions] undefined removeAttribute([FlyString] DOMString qualifiedName);
-    [CEReactions] undefined removeAttributeNS([FlyString] DOMString? namespace, [FlyString] DOMString localName);
+    DOMString? getAttributeNS(DOMString? namespace, DOMString localName);
+    [CEReactions] undefined setAttribute(DOMString qualifiedName, (TrustedType or DOMString) value);
+    [CEReactions] undefined setAttributeNS(DOMString? namespace, DOMString qualifiedName, (TrustedType or DOMString) value);
+    [CEReactions] undefined removeAttribute(DOMString qualifiedName);
+    [CEReactions] undefined removeAttributeNS(DOMString? namespace, DOMString localName);
     [CEReactions] boolean toggleAttribute(DOMString qualifiedName, optional boolean force);
     boolean hasAttribute(DOMString qualifiedName);
-    boolean hasAttributeNS([FlyString] DOMString? namespace, [FlyString] DOMString localName);
+    boolean hasAttributeNS(DOMString? namespace, DOMString localName);
 
-    Attr? getAttributeNode([FlyString] DOMString qualifiedName);
-    Attr? getAttributeNodeNS([FlyString] DOMString? namespace, [FlyString] DOMString localName);
+    Attr? getAttributeNode(DOMString qualifiedName);
+    Attr? getAttributeNodeNS(DOMString? namespace, DOMString localName);
     [CEReactions] Attr? setAttributeNode(Attr attr);
     [CEReactions] Attr? setAttributeNodeNS(Attr attr);
     [CEReactions] Attr removeAttributeNode(Attr attr);
 
     ShadowRoot attachShadow(ShadowRootInit init);
-    [ImplementedAs=open_shadow_root] readonly attribute ShadowRoot? shadowRoot;
+    readonly attribute ShadowRoot? shadowRoot;
 
     readonly attribute CustomElementRegistry? customElementRegistry;
 
@@ -39,8 +39,8 @@ interface Element : Node {
     boolean matches(DOMString selectors);
     [ImplementedAs=matches] boolean webkitMatchesSelector(DOMString selectors); // legacy alias of .matches
 
-    HTMLCollection getElementsByTagName([FlyString] DOMString qualifiedName);
-    HTMLCollection getElementsByTagNameNS([FlyString] DOMString? namespace, [FlyString] DOMString localName);
+    HTMLCollection getElementsByTagName(DOMString qualifiedName);
+    HTMLCollection getElementsByTagNameNS(DOMString? namespace, DOMString localName);
     HTMLCollection getElementsByClassName(DOMString classNames);
 
     [CEReactions] Element? insertAdjacentElement(DOMString where, Element element); // legacy
@@ -58,31 +58,24 @@ dictionary ShadowRootInit {
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-parsing-and-serialization
 partial interface Element {
-    [FIXME, CEReactions] undefined setHTML(DOMString html, optional SetHTMLOptions options = {});
-    // FIXME: setHTMLUnsafe is missing the SetHTMLUnsafeOptions parameter.
-    [CEReactions, ImplementedInBindings] undefined setHTMLUnsafe((TrustedHTML or DOMString) html);
+    [CEReactions] undefined setHTML(DOMString html, optional SetHTMLOptions options = {});
+    [CEReactions] undefined appendHTML(DOMString html, optional SetHTMLOptions options = {});
+    [CEReactions] undefined prependHTML(DOMString html, optional SetHTMLOptions options = {});
+    [CEReactions] undefined setHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+    [CEReactions] undefined appendHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+    [CEReactions] undefined prependHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
     DOMString getHTML(optional GetHTMLOptions options = {});
 
     // FIXME: Only the DOMString variant should have the LegacyNullToEmptyString attribute.
-    [CEReactions, LegacyNullToEmptyString, ImplementedInBindings] attribute (TrustedHTML or DOMString) innerHTML;
+    [CEReactions, LegacyNullToEmptyString] attribute (TrustedHTML or DOMString) innerHTML;
     // FIXME: Only the DOMString variant should have the LegacyNullToEmptyString attribute.
-    [CEReactions, LegacyNullToEmptyString, ImplementedInBindings] attribute (TrustedHTML or DOMString) outerHTML;
-    [CEReactions, ImplementedInBindings] undefined insertAdjacentHTML(DOMString position, (TrustedHTML or DOMString) string);
+    [CEReactions, LegacyNullToEmptyString] attribute (TrustedHTML or DOMString) outerHTML;
+    [CEReactions] undefined insertAdjacentHTML(DOMString position, (TrustedHTML or DOMString) string);
 };
 
 dictionary GetHTMLOptions {
     boolean serializableShadowRoots = false;
     sequence<ShadowRoot> shadowRoots = [];
-};
-
-// https://w3c.github.io/pointerlock/#requestPointerLock
-// FIXME: Move this to a proper home when we have a pointerlock spec folder.
-partial interface Element {
-    [ImplementedInBindings] Promise<undefined> requestPointerLock(optional PointerLockOptions options = {});
-};
-
-dictionary PointerLockOptions {
-    boolean unadjustedMovement = false;
 };
 
 Element includes Animatable;

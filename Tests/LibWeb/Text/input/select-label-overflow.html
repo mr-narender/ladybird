@@ -9,11 +9,12 @@
 <script>
     test(() => {
         for (const select of document.querySelectorAll("select")) {
-            const label = internals.getShadowRoot(select).firstChild.firstChild;
+            const label = internals.getShadowRoot(select).firstChild.firstChild.firstChild;
             const rect = label.getBoundingClientRect();
             const range = document.createRange();
             range.selectNodeContents(label);
-            println(`label: ${rect.width}x${rect.height}, text fragments: ${range.getClientRects().length}`);
+            const lines = new Set(Array.from(range.getClientRects(), fragment => fragment.top));
+            println(`label: ${rect.width}x${rect.height}, text lines: ${lines.size}`);
         }
     });
 </script>

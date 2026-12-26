@@ -13,7 +13,6 @@
  */
 
 #include <LibWeb/CSS/Parser/Parser.h>
-#include <LibWeb/CSS/Sizing.h>
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/DOM/Document.h>
@@ -32,11 +31,6 @@ ParsingParams::ParsingParams(ValueParsingContext value_context)
 {
 }
 
-ParsingParams::ParsingParams(IsUAStyleSheet is_ua_style_sheet)
-    : is_ua_style_sheet(is_ua_style_sheet)
-{
-}
-
 ParsingParams::ParsingParams(DOM::Document const& document, ParsingMode mode)
     : document(&document)
     , mode(mode)
@@ -46,7 +40,6 @@ ParsingParams::ParsingParams(DOM::Document const& document, ParsingMode mode)
 Parser::Parser(ParsingParams context)
     : m_document(context.document)
     , m_parsing_mode(context.mode)
-    , m_is_ua_style_sheet(context.is_ua_style_sheet)
     , m_value_context(move(context.value_context))
     , m_rule_context(move(context.rule_context))
     , m_declared_namespaces(move(context.declared_namespaces))
@@ -73,21 +66,6 @@ NonnullRefPtr<StyleSheetState> Parser::create_css_stylesheet(RustStyleSheetParse
     return StyleSheetState::create(move(rules), const_cast<DOM::Document*>(m_document.ptr()), move(media_list), move(location));
 }
 
-Vector<DevToolsStyleDeclaration> parse_css_declaration_block_for_devtools(ParsingParams const& parsing_params, StringView declaration_block)
-{
-    return parse_css_declaration_block_for_devtools(parsing_params, Utf16String::from_utf8(declaration_block));
-}
-
-Vector<DevToolsStyleDeclaration> parse_css_declaration_block_for_devtools(ParsingParams const& parsing_params, Utf16View declaration_block)
-{
-    auto devtools_parsing_params = parsing_params;
-    if (devtools_parsing_params.rule_context.is_empty())
-        devtools_parsing_params.rule_context.append(RuleContext::Style);
-
-    Parser parser { move(devtools_parsing_params) };
-    return parser.parse_as_devtools_property_declaration_block(declaration_block);
-}
-
 RefPtr<StyleValue const> Parser::parse_as_css_value(Utf16View source, PropertyID property_id)
 {
     auto parsed_value = parse_css_value_from_source(property_id, source);
@@ -97,37 +75,12 @@ RefPtr<StyleValue const> Parser::parse_as_css_value(Utf16View source, PropertyID
 }
 
 // https://html.spec.whatwg.org/multipage/images.html#parsing-a-sizes-attribute
-static Optional<double> sizes_attribute_auto_width(HTML::HTMLImageElement const* img)
+double Parser::source_size_in_pixels(Utf16View source, double const* auto_width)
 {
-    // FIXME: "img is being rendered" - we just see if it has image data for now.
-    if (!img || !img->is_image_available() || !img->allows_auto_sizes())
-        return {};
-
-    // FIXME: The spec doesn't seem to tell us how to determine the concrete size of an <img>, so use the default sizing algorithm.
-    //        Should this use some of the methods from FormattingContext?
-    auto concrete_size = run_default_sizing_algorithm(
-        img->width(), img->height(),
-        { img->natural_width(), img->natural_height(), img->intrinsic_aspect_ratio() },
-        // NOTE: https://html.spec.whatwg.org/multipage/rendering.html#img-contain-size
-        CSSPixelSize { 300, 150 });
-    return concrete_size.width().to_double();
-}
-
-// AD-HOC: If element has no sizes attribute, this algorithm always logs a parse error and then returns 100vw.
-//         The attribute is optional, so avoid spamming the debug log with false positives by just returning early.
-NonnullRefPtr<StyleValue const> Parser::parse_as_sizes_attribute(Utf16View source, DOM::Element const& element, HTML::HTMLImageElement const* img)
-{
-    if (!element.has_attribute(HTML::AttributeNames::sizes))
-        return LengthStyleValue::create(Length(100, LengthUnit::Vw));
-    auto auto_width = sizes_attribute_auto_width(img);
     auto context = make_parse_context(ParseContextMode::Value);
-    Optional<MediaEnvironmentSnapshot> media_environment;
-    if (m_document)
-        media_environment.emplace(*m_document);
-    auto ffi_environment = media_environment.map([](auto const& environment) { return environment.ffi_environment(); });
-    auto const* parsed = ValueParserFFI::rust_parse_sizes_attribute(ffi_utf16_view(source), &context.context, ffi_environment.has_value() ? &*ffi_environment : nullptr, auto_width.has_value() ? &*auto_width : nullptr);
-    VERIFY(parsed);
-    return StyleValue::adopt_rust_style_value_data(static_cast<StyleValueFFI::StyleValueData const*>(parsed));
+    MediaEnvironmentSnapshot media_environment { *m_document };
+    auto ffi_environment = media_environment.ffi_environment(nullptr);
+    return ValueParserFFI::rust_source_size_in_pixels(ffi_utf16_view(source), &context.context, &ffi_environment, auto_width);
 }
 
 bool Parser::in_quirks_mode() const

@@ -1,44 +1,32 @@
 set(SOURCES
-    BackingStoreManager.cpp
+    BackingStoreFactory.cpp
+    BitmapExport.cpp
     CanvasHost.cpp
+    ColorSpaceSkia.cpp
     CompositorState.cpp
-    ContextState.cpp
-    ConnectionFromClient.cpp
-    ConnectionFromWebContent.cpp
-    FontClient.cpp
-    FramePacer.cpp
-    HostWebGLContext.cpp
+    DisplayListRasterCache.cpp
+    DrawnResources.cpp
+    FontSkia.cpp
+    GainMapSkia.cpp
     OpenGLContext.cpp
-    PausedDebuggerOverlay.cpp
-    ScrollSnapController.cpp
-    ScrollbarController.cpp
+    OverlayLabel.cpp
+    PaintingSurface.cpp
+    PresentableSurface.cpp
+    SkiaBackendContext.cpp
+    SkiaPainter.cpp
+    SkiaUtils.cpp
+    VideoFrameSkia.cpp
+    VideoFrameView.cpp
     VSyncScheduler.cpp
-    WebGLObjectMap.cpp
 )
 
-invoke_py_generator(
-    "WebGLCommandReplayer.cpp"
-    "generate_compositor_webgl_replayer.py"
-    "${LADYBIRD_SOURCE_DIR}/Libraries/LibCompositing/WebGL/GLFunctions.json"
-    "WebGLCommandReplayer.h"
-    "WebGLCommandReplayer.cpp"
-    arguments -j "${LADYBIRD_SOURCE_DIR}/Libraries/LibCompositing/WebGL/GLFunctions.json"
-    dependencies "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_webgl.py"
-)
+import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME compositor_core FEATURES allocator FFI_HEADER CompositorCoreRustFFI.h)
+target_link_libraries(compositor_core INTERFACE LibCore LibGfx LibMediaCodecs)
+# The copy of libgfx_rust in the archive calls HarfBuzz, which it leaves to its users to link.
+target_link_libraries(compositor_core INTERFACE $<LINK_ONLY:harfbuzz>)
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME compositor_core)
 
-set(GENERATED_SOURCES
-    CompositorControlClientEndpoint.h
-    CompositorControlServerEndpoint.h
-    CompositorFontClientEndpoint.h
-    CompositorFontServerEndpoint.h
-    CompositorWebContentClientEndpoint.h
-    CompositorWebContentServerEndpoint.h
-    ${CMAKE_BINARY_DIR}/Libraries/LibCompositing/WebGL/GLFunctions.cpp
-    WebGLCommandReplayer.cpp
-)
-
-add_library(compositorservice STATIC ${SOURCES} ${GENERATED_SOURCES})
-ladybird_generated_sources(compositorservice)
+add_library(compositorservice STATIC ${SOURCES})
 
 add_executable(Compositor main.cpp)
 
@@ -46,26 +34,47 @@ if (LINUX)
     target_sources(Compositor PRIVATE SandboxLinux.cpp)
 elseif (APPLE)
     target_sources(Compositor PRIVATE SandboxMacOS.cpp)
-else()
-    target_sources(Compositor PRIVATE SandboxUnimplemented.cpp)
 endif()
 
 target_include_directories(compositorservice PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/../..)
 target_include_directories(compositorservice PRIVATE ${LADYBIRD_SOURCE_DIR}/Services/)
 
-target_link_libraries(Compositor PRIVATE compositorservice LibCore LibMain LibSandbox)
+target_link_libraries(Compositor PRIVATE compositorservice LibCore LibGfx LibMain LibPlatformFeatures LibSandbox)
 # ANGLE must precede Skia so macOS GLES symbols bind to ANGLE rather than the
 # OpenGL framework pulled in by Skia.
-target_link_libraries(compositorservice PRIVATE LibCore LibGfx LibIPC LibMedia LibCompositing ${ANGLE_TARGETS} skia)
+target_link_libraries(compositorservice PRIVATE LibCore LibGfx LibIPC LibMediaCodecs LibCompositing compositor_core ${ANGLE_TARGETS} skia)
+
+if (HAS_FONTCONFIG)
+    target_link_libraries(compositorservice PRIVATE Fontconfig::Fontconfig)
+    target_link_libraries(Compositor PRIVATE Fontconfig::Fontconfig)
+endif()
+
+if (HAS_DIRECTX)
+    target_sources(compositorservice PRIVATE Direct3DCompletionFence.cpp SkiaDirect3DMemoryAllocator.cpp)
+endif()
+
+if (HAS_VULKAN)
+    target_sources(compositorservice PRIVATE SkiaVulkanMemoryAllocator.cpp)
+    target_link_libraries(compositorservice PRIVATE Vulkan::Vulkan GPUOpen::VulkanMemoryAllocator)
+endif()
+
+if (USE_VULKAN_DMABUF_IMAGES)
+    target_sources(compositorservice PRIVATE VideoFrameSkiaVulkan.cpp)
+endif()
+
+if (HAS_DIRECTX)
+    target_sources(compositorservice PRIVATE VideoFrameSkiaDirect3D.cpp)
+endif()
 
 if (APPLE)
-    target_link_libraries(compositorservice PUBLIC "-framework CoreGraphics" "-framework CoreVideo")
+    target_sources(compositorservice PRIVATE VideoFrameSkia.mm)
+    target_link_libraries(compositorservice PUBLIC "-framework AVFoundation" "-framework CoreGraphics" "-framework CoreMedia" "-framework CoreVideo" "-framework IOSurface" "-framework QuartzCore")
 endif()
 
 if (WIN32)
-    target_include_directories(Compositor PRIVATE $<BUILD_INTERFACE:${PTHREAD_INCLUDE_DIR}>)
-    target_include_directories(compositorservice PRIVATE $<BUILD_INTERFACE:${PTHREAD_INCLUDE_DIR}>)
-    ladybird_windows_bin(Compositor CONSOLE)
+    target_link_libraries(compositorservice PRIVATE LibThreading dxgi)
+    ladybird_windows_bin(Compositor CONSOLE MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/ladybird-gpu.manifest")
 endif()
 
+set_target_properties(Compositor PROPERTIES OUTPUT_NAME ladybird-gpu)
 ladybird_sign_helper_process(Compositor)

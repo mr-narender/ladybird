@@ -1,0 +1,205 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The members of HTMLInputElement that are implemented in Rust.
+
+pub(crate) use super::autocomplete_element::{autocomplete, set_autocomplete};
+
+use ak::{Utf16FlyString, Utf16String};
+use libjs_rust::api::{Date, Object, Value};
+use libweb_rust::dom::bindings as dom_bindings;
+
+pub(crate) use super::form_associated_element::{
+    check_validity, form, form_action, report_validity, set_custom_validity, set_form_action, validation_message,
+    validity, will_validate,
+};
+use super::html_label_element::labels_of;
+pub(crate) use super::popover_target_attributes::{popover_target_element, set_popover_target_element};
+use super::text_control::{
+    input_exception, selection_direction_or_null, selection_end_or_null, selection_start_or_null,
+    set_selection_direction_or_null, set_selection_end_or_null, set_selection_start_or_null,
+};
+pub(crate) use super::text_control::{select, set_range_text, set_range_text_in_range, set_selection_range};
+use crate::bindings::dom_node::{DomNode, dom_exception};
+use crate::bindings::interface::{Ref, interface_cell, interface_object_ref};
+use crate::bindings::world::{self, BrandedCallContext, ToWorldValue};
+use crate::bindings::{Exception, WebIdlResult};
+use crate::dom::node::node_of;
+use crate::dom::node_list::NodeList;
+use crate::file_api::file_list::FileList;
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectionstart
+pub(crate) fn selection_start(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<u32>> {
+    Ok(selection_start_or_null(this, cx))
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectionstart
+pub(crate) fn set_selection_start(this: &DomNode, cx: &BrandedCallContext<'_>, value: Option<u32>) -> WebIdlResult<()> {
+    set_selection_start_or_null(this, cx, value)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectionend
+pub(crate) fn selection_end(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<u32>> {
+    Ok(selection_end_or_null(this, cx))
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectionend
+pub(crate) fn set_selection_end(this: &DomNode, cx: &BrandedCallContext<'_>, value: Option<u32>) -> WebIdlResult<()> {
+    set_selection_end_or_null(this, cx, value)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectiondirection
+pub(crate) fn selection_direction(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<Utf16String>> {
+    Ok(selection_direction_or_null(this, cx))
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectiondirection
+pub(crate) fn set_selection_direction(
+    this: &DomNode,
+    cx: &BrandedCallContext<'_>,
+    direction: Option<Utf16String>,
+) -> WebIdlResult<()> {
+    set_selection_direction_or_null(this, cx, direction.as_ref())
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-value
+pub(crate) fn value(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+    Ok(dom_bindings::input_value(cx, this.cell()))
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-value
+pub(crate) fn set_value(this: &DomNode, cx: &BrandedCallContext<'_>, value: Utf16String) -> WebIdlResult<()> {
+    dom_bindings::input_set_value(cx, this.cell(), value).map_err(input_exception)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasdate
+pub(crate) fn value_as_date<'w>(
+    this: &DomNode,
+    cx: &mut BrandedCallContext<'w>,
+) -> WebIdlResult<Option<world::Value<'w>>> {
+    let time_value = dom_bindings::input_value_as_date(&*cx, this.cell());
+    Ok(time_value.map(|time_value| {
+        Value::from_object(Date::create(cx.vm(), cx.realm(), time_value).upcast::<Object>()).to_world_value(cx)
+    }))
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasdate
+pub(crate) fn set_value_as_date<'w>(
+    this: &DomNode,
+    cx: &mut BrandedCallContext<'w>,
+    value: Option<world::Object<'w>>,
+) -> WebIdlResult<()> {
+    let time_value = match value {
+        None => None,
+        Some(object) => match object.raw().downcast::<Date>() {
+            Some(date) => Some(date.date_value()),
+            None => return Err(Exception::type_error("valueAsDate: input is not a Date")),
+        },
+    };
+    dom_bindings::input_set_value_as_date(&*cx, this.cell(), time_value).map_err(input_exception)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasnumber
+pub(crate) fn value_as_number(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
+    Ok(dom_bindings::input_value_as_number(cx, this.cell()))
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasnumber
+pub(crate) fn set_value_as_number(this: &DomNode, cx: &BrandedCallContext<'_>, value: f64) -> WebIdlResult<()> {
+    dom_bindings::input_set_value_as_number(cx, this.cell(), value).map_err(input_exception)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-stepup
+pub(crate) fn step_up(this: &DomNode, cx: &BrandedCallContext<'_>, n: i32) -> WebIdlResult<()> {
+    dom_bindings::input_step_up_or_down(cx, this.cell(), false, n).map_err(input_exception)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-stepdown
+pub(crate) fn step_down(this: &DomNode, cx: &BrandedCallContext<'_>, n: i32) -> WebIdlResult<()> {
+    dom_bindings::input_step_up_or_down(cx, this.cell(), true, n).map_err(input_exception)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-checked
+pub(crate) fn checked(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
+    Ok(dom_bindings::input_checked(cx, this.cell()))
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-checked
+pub(crate) fn set_checked(this: &DomNode, cx: &BrandedCallContext<'_>, value: bool) -> WebIdlResult<()> {
+    dom_bindings::input_set_checked(cx, this.cell(), value);
+    Ok(())
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-files
+pub(crate) fn files(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<FileList>>> {
+    Ok(dom_bindings::input_files(cx, this.cell()).map(|files| interface_cell(&files).object()))
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-files
+pub(crate) fn set_files(this: &DomNode, cx: &BrandedCallContext<'_>, value: Option<Ref<FileList>>) -> WebIdlResult<()> {
+    dom_bindings::input_set_files(cx, this.cell(), value.map(interface_object_ref));
+    Ok(())
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-height
+pub(crate) fn height(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
+    Ok(dom_bindings::input_height(cx, this.cell()))
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-height
+pub(crate) fn set_height(this: &DomNode, cx: &BrandedCallContext<'_>, value: u32) -> WebIdlResult<()> {
+    dom_bindings::input_set_dimension(cx, this.cell(), true, value);
+    Ok(())
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-indeterminate
+pub(crate) fn indeterminate(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
+    Ok(dom_bindings::input_indeterminate(cx, this.cell()))
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-indeterminate
+pub(crate) fn set_indeterminate(this: &DomNode, cx: &BrandedCallContext<'_>, value: bool) -> WebIdlResult<()> {
+    dom_bindings::input_set_indeterminate(cx, this.cell(), value);
+    Ok(())
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-list
+pub(crate) fn list(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<DomNode>> {
+    Ok(dom_bindings::input_list(cx, this.cell()).map(node_of))
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-type
+pub(crate) fn r#type(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16FlyString> {
+    Ok(dom_bindings::input_type(cx, this.cell()))
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-type
+pub(crate) fn set_type(this: &DomNode, cx: &BrandedCallContext<'_>, value: Utf16String) -> WebIdlResult<()> {
+    dom_bindings::input_set_type(cx, this.cell(), value);
+    Ok(())
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-width
+pub(crate) fn width(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
+    Ok(dom_bindings::input_width(cx, this.cell()))
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-width
+pub(crate) fn set_width(this: &DomNode, cx: &BrandedCallContext<'_>, value: u32) -> WebIdlResult<()> {
+    dom_bindings::input_set_dimension(cx, this.cell(), false, value);
+    Ok(())
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-showpicker
+pub(crate) fn show_picker(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    dom_bindings::input_show_picker(cx, this.cell())
+        .map_err(|exception| dom_exception(exception.name, exception.message))
+}
+
+/// https://html.spec.whatwg.org/multipage/forms.html#dom-lfe-labels
+pub(crate) fn labels(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<NodeList>>> {
+    Ok(labels_of(this, cx))
+}

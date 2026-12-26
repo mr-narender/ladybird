@@ -8,7 +8,6 @@
 
 #include <AK/Noncopyable.h>
 #include <LibGC/Root.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibWeb/Forward.h>
 #include <LibWebCommon/Page/ScreenWakeLockState.h>
 
@@ -22,9 +21,8 @@ public:
     explicit ScreenWakeLockHandle(Page&);
     ~ScreenWakeLockHandle();
 
-    void visit_edges(JS::Cell::Visitor&);
-
 private:
+    // NB: The document of the element that holds the lock keeps the page alive.
     GC::Ref<Page> m_page;
 };
 

@@ -12,29 +12,58 @@
 #include <AK/Optional.h>
 #include <AK/OwnPtr.h>
 #include <AK/Types.h>
-#include <LibCompositing/DisplayList/DisplayListResourceStorage.h>
+#include <AK/Vector.h>
+#include <LibCompositing/DisplayList/DisplayListResources.h>
 #include <LibCompositing/Types.h>
+#include <LibCompositing/Video/VideoFrameHold.h>
+#include <LibCompositing/Video/VideoSinkHandle.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/Point.h>
 #include <LibGfx/Rect.h>
 #include <LibGfx/Size.h>
-#include <LibMedia/Forward.h>
-#include <LibMedia/VideoSinkHandle.h>
+#include <LibWeb/Compositor/Snapshot.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
+#include <LibWebCommon/Page/InputTrace.h>
+#include <LibWebCommon/PixelUnits.h>
+
+namespace Compositing::RustFFI {
+
+struct NodeSlotId;
+
+}
+
+namespace Web::Layout::RustFFI {
+
+struct DocumentHost;
+struct FfiImageRasterization;
+struct FfiRecordingInputs;
+struct FfiRecordingPublishCallbacks;
+
+}
 
 namespace Web::Compositor {
 
 class CompositorHost;
 
+namespace RustFFI {
+
+struct FfiAnswerReceiver;
+
+}
+
+// What Rust hands an answer to, once at most.
+RustFFI::FfiAnswerReceiver answer_receiver(ESCAPING Function<void(bool)> on_answer);
+
+// Whether this process named the frame of a screenshot the Browser asked for to the compositor.
+enum class ScreenshotResult : u8 {
+    FrameNamed,
+    Failed,
+};
+
 struct PlaceholderCanvasLink {
     Compositing::CanvasId canvas_id;
     u64 secret { 0 };
-};
-
-struct PlaceholderCanvasPixels {
-    RefPtr<Gfx::Bitmap> bitmap;
-    bool origin_clean { true };
 };
 
 class WEB_API CompositorContextHandle {
@@ -50,24 +79,25 @@ public:
     void set_parent_context(Optional<Web::CompositorContextId>);
     void stop_presenting_to_client();
 
-    void update_display_list(NonnullRefPtr<Compositing::DisplayList>, Compositing::AccumulatedVisualContextTree, Compositing::DisplayListResourceTransaction&&, Compositing::ScrollStateSnapshot&&);
-    void update_visual_context_tree(Compositing::AccumulatedVisualContextTree, Compositing::DisplayListResourceTransaction&&);
-    void add_video_sink(Media::VideoSinkHandle);
-    void remove_video_sink(Media::VideoSinkHandle);
-    void set_video_sink_ticking(Media::VideoSinkHandle, bool should_tick);
-    void update_scroll_state(Compositing::ScrollStateSnapshot&&, Compositing::KeyboardScrollState);
     void invalidate_wheel_event_listener_state(u64 generation);
     void invalidate_keyboard_scroll_state(u64 generation);
-    Compositing::AsyncScrollEnqueueResult async_scroll_by(UniqueNodeID expected_document_id, Gfx::FloatPoint position, Gfx::FloatPoint delta_in_device_pixels,
-        Gfx::IntRect viewport_rect, Web::WheelDeltaPrecision, Web::ScrollGesturePhase, u32 modifiers, Compositing::AsyncScrollOperationTracking = Compositing::AsyncScrollOperationTracking::No);
-    Compositing::AsyncScrollEnqueueResult smooth_scroll_to(Web::AsyncScrollNodeStableID, Gfx::FloatPoint offset_in_device_pixels, Gfx::FloatPoint main_thread_offset_in_device_pixels, Gfx::IntRect viewport_rect, Compositing::ScrollAnimationKind, Compositing::SmoothScrollInitiator);
-    void cancel_smooth_scroll(Web::AsyncScrollNodeStableID);
-    Compositing::PendingAsyncScrollUpdates take_pending_async_scroll_updates(Compositing::AsyncScrollUpdateFreshness);
-    void viewport_size_updated(Gfx::IntSize, Compositing::WindowResizingInProgress);
+    String scroll_state_for_testing(Web::AsyncScrollNodeStableID stretched_scroller);
+    void synchronize_for_testing();
+    Optional<Compositing::FirstWheelStepRouteForTesting> route_first_wheel_step_for_testing(Gfx::FloatPoint position, Gfx::FloatPoint delta_in_css_pixels);
+    void begin_input_trace_for_testing();
+    void clear_per_test_input_state_for_testing();
+    Vector<Web::InputTraceRecord> take_input_trace_for_testing();
+    // The rect of the drag image shown over the outermost context that this context is nested in, in device pixels, and
+    // the color of a pixel of its snapshot.
+    Optional<Gfx::FloatRect> drag_image_for_testing(Gfx::IntPoint pixel, Optional<Gfx::Color>& pixel_color);
+    void viewport_size_updated(Gfx::IntSize, double device_pixel_ratio, Compositing::WindowResizingInProgress);
     bool request_rendering_opportunity(double maximum_frames_per_second);
     void hurry_rendering_opportunity();
-    void present_frame(Gfx::IntRect viewport_rect);
-    void request_screenshot(NonnullRefPtr<Gfx::PaintingSurface>, Function<void()>&& callback);
+    void prepare_remote_descendants_for_screenshot(Compositing::ScreenshotRequestId, Function<void()>&& callback);
+    [[nodiscard]] bool name_screenshot_frame(Compositing::ScreenshotRequestId, Gfx::IntSize, Gfx::IntPoint origin);
+    // Sends the canvas commands a frame may sample ahead of it, and answers whether the compositor can be reached.
+    bool ready_for_frame();
+    CompositorConnection* connection() const;
 
 private:
     friend class CompositorHost;
@@ -89,50 +119,47 @@ public:
 
     OwnPtr<CompositorContextHandle> create_context(Web::CompositorContextId);
 
-    Compositing::Canvas2DCommandStream& canvas_2d_stream() { return *m_canvas_2d_stream; }
+    virtual CompositorConnection* compositor_connection() const = 0;
+
+    struct Canvas2DTransport {
+        void* stream { nullptr };
+        CompositorConnection* connection { nullptr };
+    };
+    Optional<Canvas2DTransport> create_canvas_2d_transport();
     void flush_canvas_2d_stream();
     void discard_canvas_2d_stream();
 
-    virtual RefPtr<WebGL::RemoteWebGLTransport> create_webgl_transport() = 0;
-    virtual RefPtr<HTML::RemoteCanvas2DTransport> create_canvas_2d_transport() = 0;
+    void commit_placeholder_canvas(PlaceholderCanvasLink, Optional<Compositing::CanvasId> source_canvas_id, Gfx::IntSize, bool origin_clean);
 
-    virtual Optional<PlaceholderCanvasLink> allocate_placeholder_canvas() = 0;
-    virtual void release_placeholder_canvas(Compositing::CanvasId) = 0;
-    virtual void commit_placeholder_canvas(PlaceholderCanvasLink, Optional<Compositing::CanvasId> source_canvas_id, Gfx::IntSize, bool origin_clean) = 0;
-    virtual PlaceholderCanvasPixels read_placeholder_canvas_pixels(Compositing::CanvasId, Gfx::IntRect) = 0;
+    // Has the compositor draw an image into the target, which must be a shareable BGRA8888 bitmap with premultiplied
+    // alpha. Returns false if nothing was drawn.
+    bool rasterize_image(Layout::RustFFI::FfiImageRasterization const&, NonnullRefPtr<Gfx::Bitmap> target) const;
+    // Has the compositor draw the recording the document of the host took in last into the target, a bitmap as
+    // rasterize_image() takes, the size of the document's viewport. Does not wait for it: the target holds the raster
+    // for what is sent to the compositor after this. Returns false if nothing will be drawn.
+    bool rasterize_last_recording(Layout::RustFFI::DocumentHost const&, Layout::BegunRead const&, NonnullRefPtr<Gfx::Bitmap> target) const;
+    // Has the compositor keep a snapshot of an image of the size, or of what an element draws. Returns none if the
+    // compositor makes none.
+    Optional<Snapshot> snapshot_image(Layout::RustFFI::FfiImageRasterization const&, Gfx::IntSize) const;
+    Optional<Snapshot> snapshot_element(DOM::Document const&, Layout::RustFFI::DocumentHost const&, Layout::BegunRead const&, Compositing::RustFFI::NodeSlotId viewport, Layout::RustFFI::FfiRecordingInputs const&, Compositing::RustFFI::NodeSlotId element, Layout::RustFFI::FfiRecordingPublishCallbacks const&, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport, CSSPixelSize& size, CSSPixelPoint& point_in_raster) const;
 
-    virtual void destroy_context(Web::CompositorContextId) = 0;
-    virtual void set_parent_context(Web::CompositorContextId, Optional<Web::CompositorContextId>) = 0;
-    virtual void stop_presenting_to_client(Web::CompositorContextId) = 0;
-
-    virtual void update_display_list(Web::CompositorContextId, NonnullRefPtr<Compositing::DisplayList>, Compositing::AccumulatedVisualContextTree, Compositing::DisplayListResourceTransaction&&, Compositing::ScrollStateSnapshot&&) = 0;
-    virtual void update_visual_context_tree(Web::CompositorContextId, Compositing::AccumulatedVisualContextTree, Compositing::DisplayListResourceTransaction&&) = 0;
-    virtual void add_video_sink(Media::VideoSinkHandle) = 0;
-    virtual void remove_video_sink(Media::VideoSinkHandle) = 0;
-    virtual void set_video_sink_ticking(Media::VideoSinkHandle, bool should_tick) = 0;
-    virtual void update_scroll_state(Web::CompositorContextId, Compositing::ScrollStateSnapshot&&, Compositing::KeyboardScrollState) = 0;
-    virtual void invalidate_wheel_event_listener_state(Web::CompositorContextId, u64 generation) = 0;
-    virtual void invalidate_keyboard_scroll_state(Web::CompositorContextId, u64 generation) = 0;
-    virtual Compositing::AsyncScrollEnqueueResult async_scroll_by(Web::CompositorContextId, UniqueNodeID expected_document_id, Gfx::FloatPoint position,
-        Gfx::FloatPoint delta_in_device_pixels, Gfx::IntRect viewport_rect, Web::WheelDeltaPrecision, Web::ScrollGesturePhase, u32 modifiers, Compositing::AsyncScrollOperationTracking)
-        = 0;
-    virtual Compositing::AsyncScrollEnqueueResult smooth_scroll_to(Web::CompositorContextId, Web::AsyncScrollNodeStableID, Gfx::FloatPoint offset_in_device_pixels, Gfx::FloatPoint main_thread_offset_in_device_pixels, Gfx::IntRect viewport_rect, Compositing::ScrollAnimationKind, Compositing::SmoothScrollInitiator) = 0;
-    virtual void cancel_smooth_scroll(Web::CompositorContextId, Web::AsyncScrollNodeStableID) = 0;
-    virtual Compositing::PendingAsyncScrollUpdates take_pending_async_scroll_updates(Web::CompositorContextId, Compositing::AsyncScrollUpdateFreshness) = 0;
-    virtual void viewport_size_updated(Web::CompositorContextId, Gfx::IntSize, Compositing::WindowResizingInProgress) = 0;
-    virtual bool request_rendering_opportunity(Web::CompositorContextId, double maximum_frames_per_second) = 0;
-    virtual void hurry_rendering_opportunity(Web::CompositorContextId) = 0;
-    virtual void present_frame(Web::CompositorContextId, Gfx::IntRect viewport_rect) = 0;
-    virtual void request_screenshot(Web::CompositorContextId, NonnullRefPtr<Gfx::PaintingSurface>, Function<void()>&& callback) = 0;
+    // Returns whether a compositor heard of the sink, which one that connects later will not have.
+    [[nodiscard]] bool add_video_sink(Compositing::VideoSinkHandle, NonnullRefPtr<Compositing::VideoFramePresentationPage>);
+    void remove_video_sink(Compositing::VideoSinkHandle);
+    void bring_video_sink_up_to_date(Compositing::VideoSinkHandle, Optional<MonotonicTime> deadline);
+    Compositing::VideoFrameHold::ReleaseThroughCompositor video_frame_hold_releaser_for_current_connection() const;
 
 protected:
     CompositorHost();
 
-    // Drains the stream, but only when the message can actually be delivered.
-    virtual void send_canvas_2d_stream(Compositing::Canvas2DCommandStream&) = 0;
+    // The first connection to the compositor process, waited for while there's never been one, or none if it's late.
+    virtual CompositorConnection* wait_for_first_compositor_connection() { return nullptr; }
+    virtual void context_was_destroyed(Web::CompositorContextId) { }
 
 private:
-    NonnullRefPtr<Compositing::Canvas2DCommandStream> m_canvas_2d_stream;
+    friend class CompositorContextHandle;
+
+    void* m_canvas_2d_stream { nullptr };
 };
 
 }

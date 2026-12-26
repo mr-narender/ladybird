@@ -7,54 +7,78 @@
 #include <AK/Assertions.h>
 #include <AK/MemoryStream.h>
 #include <LibGfx/Bitmap.h>
+#include <LibGfx/ColorSpace.h>
+#include <LibGfx/DecodedImageFrame.h>
 #include <LibGfx/ImageFormats/JPEGWriter.h>
 #include <LibGfx/ImageFormats/PNGWriter.h>
-#include <LibWeb/HTML/Canvas/SerializeBitmap.h>
 
 namespace Web::HTML {
 
-StringView serialized_bitmap_mime_type_to_byte_string(SerializedBitmapMimeType mime_type)
-{
-    switch (mime_type) {
-    case SerializedBitmapMimeType::PNG:
-        return "image/png"sv;
-    case SerializedBitmapMimeType::JPEG:
-        return "image/jpeg"sv;
-    }
-    VERIFY_NOT_REACHED();
+extern "C" {
+
+// What Bindings/Rust/src/html/offscreen_canvas.rs asks of LibWeb.
+bool web_canvas_encode_bitmap(Gfx::DecodedImageFrame const* frame, bool as_jpeg, bool has_jpeg_quality, i32 jpeg_quality, void* receiver, void (*receive)(void*, u8 const*, size_t));
+
+// What Bindings/Rust/src/html/canvas_bitmap.rs asks of LibWeb.
+Gfx::DecodedImageFrame* web_canvas_transparent_frame(i32 width, i32 height);
+Gfx::DecodedImageFrame* web_canvas_frame_reinterpreted_in_srgb(Gfx::DecodedImageFrame const*);
 }
 
-Utf16View serialized_bitmap_mime_type_to_utf16_view(SerializedBitmapMimeType mime_type)
+static ErrorOr<ByteBuffer> encode_bitmap(Gfx::DecodedImageFrame const& frame, bool as_jpeg, Optional<i32> jpeg_quality)
 {
-    switch (mime_type) {
-    case SerializedBitmapMimeType::PNG:
-        return u"image/png"sv;
-    case SerializedBitmapMimeType::JPEG:
-        return u"image/jpeg"sv;
-    }
-    VERIFY_NOT_REACHED();
-}
+    auto bitmap = frame.bitmap_sharing_pixels();
+    Optional<ReadonlyBytes> icc_data;
+    Optional<Media::CodingIndependentCodePoints> cicp;
+    frame.color_space().data().visit(
+        [](Empty) { },
+        [&](Gfx::ColorSpace::CICP const& color_space_cicp) {
+            cicp = Media::CodingIndependentCodePoints { color_space_cicp.color_primaries, color_space_cicp.transfer_characteristics, Media::MatrixCoefficients::Identity, Media::VideoFullRangeFlag::Full };
+        },
+        [&](NonnullRefPtr<Gfx::ColorSpace::ICCProfile const> const& icc_profile) {
+            icc_data = icc_profile->bytes();
+        });
 
-// https://html.spec.whatwg.org/multipage/canvas.html#a-serialisation-of-the-bitmap-as-a-file
-ErrorOr<SerializeBitmapResult> serialize_bitmap(Gfx::Bitmap const& bitmap, Utf16View type, Optional<double> quality)
-{
-    // If type is an image format that supports variable quality (such as "image/jpeg"), quality is given, and type is not "image/png", then,
-    // if quality is a Number in the range 0.0 to 1.0 inclusive, the user agent must treat quality as the desired quality level.
-    // Otherwise, the user agent must use its default quality value, as if the quality argument had not been given.
-    bool valid_quality = quality.has_value() and quality.value() >= 0.0 && quality.value() <= 1.0;
-
-    if (type.equals_ignoring_ascii_case(u"image/jpeg"sv)) {
+    if (as_jpeg) {
+        // FIXME: Convert a bitmap that is described by coding-independent code points, which JPEG cannot carry, to sRGB.
         AllocatingMemoryStream file;
         Gfx::JPEGWriter::Options jpeg_options;
-        if (valid_quality)
-            jpeg_options.quality = static_cast<int>(quality.value() * 100);
-        TRY(Gfx::JPEGWriter::encode(file, bitmap, jpeg_options));
-        return SerializeBitmapResult { TRY(file.read_until_eof()), SerializedBitmapMimeType::JPEG };
+        jpeg_options.icc_data = icc_data;
+        if (jpeg_quality.has_value())
+            jpeg_options.quality = *jpeg_quality;
+        TRY(Gfx::JPEGWriter::encode(file, *bitmap, jpeg_options));
+        return file.read_until_eof();
     }
+    return Gfx::PNGWriter::encode(*bitmap, { .icc_data = icc_data, .cicp = cicp });
+}
 
-    // User agents must support PNG ("image/png"). User agents may support other types.
-    // If the user agent does not support the requested type, then it must create the file using the PNG format. [PNG]
-    return SerializeBitmapResult { TRY(Gfx::PNGWriter::encode(bitmap)), SerializedBitmapMimeType::PNG };
+// The bitmap of the frame encoded as a JPEG file, with the quality if it has one, or as a PNG file, which includes the
+// color profile of the frame, whose bytes are lent to the receiver for one call of receive.
+bool web_canvas_encode_bitmap(Gfx::DecodedImageFrame const* frame, bool as_jpeg, bool has_jpeg_quality, i32 jpeg_quality, void* receiver, void (*receive)(void*, u8 const*, size_t))
+{
+    auto file = encode_bitmap(*frame, as_jpeg, has_jpeg_quality ? Optional<i32> { jpeg_quality } : Optional<i32> {});
+    if (file.is_error())
+        return false;
+    receive(receiver, file.value().data(), file.value().size());
+    return true;
+}
+
+Gfx::DecodedImageFrame* web_canvas_frame_reinterpreted_in_srgb(Gfx::DecodedImageFrame const* frame)
+{
+    return new Gfx::DecodedImageFrame { frame->with_pixels_reinterpreted_in({}) };
+}
+
+// A frame of transparent black pixels of the size, in sRGB, allocated with new for the caller to take over, or null if
+// a bitmap cannot have the size.
+Gfx::DecodedImageFrame* web_canvas_transparent_frame(i32 width, i32 height)
+{
+    // NB: The pixels of a new shareable bitmap are zero, which is transparent black, so nothing writes them.
+    auto bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { width, height });
+    if (bitmap.is_error())
+        return nullptr;
+    auto frame = Gfx::DecodedImageFrame::create(*bitmap.value());
+    if (frame.is_error())
+        return nullptr;
+    return new Gfx::DecodedImageFrame { frame.release_value() };
 }
 
 }

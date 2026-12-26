@@ -1,0 +1,36 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The services of LibWeb's C++ bindings that the Rust bindings use, which Bindings/RustBindingsServices.cpp defines.
+
+use core::ffi::c_void;
+
+unsafe extern "C" {
+    /// Whether the settings object exposes the [Experimental] member with the name, which is ASCII.
+    pub(crate) fn web_bindings_settings_object_exposes_experimental_member(
+        settings_object: *mut c_void,
+        name: ak::Span<'_, u8>,
+    ) -> bool;
+
+    /// Whether a "require-trusted-types-for" Content Security Policy directive was ever made in this process.
+    pub(crate) fn web_bindings_a_require_trusted_types_for_directive_was_made() -> bool;
+
+    /// The start of the cell of the element's NamedNodeMap, which this makes where the element has none.
+    pub(crate) fn web_bindings_element_attribute_map(element: *mut c_void) -> *mut c_void;
+
+    /// The relevant settings object of the node document of the node, an HTML::EnvironmentSettingsObject.
+    pub(crate) fn web_bindings_relevant_settings_object_of_node_document(node: *mut c_void) -> *mut c_void;
+
+    /// Takes the exception that a step of a DOM algorithm threw, which `exception` holds and gives up: 0 for a simple
+    /// exception, whose type and message, a raw AK::Utf16String, it writes, 1 for a DOMException, which it writes, and
+    /// 2 for the pending JavaScript exception.
+    pub(crate) fn web_bindings_take_hook_exception(
+        exception: *mut libweb_rust::dom::bindings::HookException,
+        simple_exception_type: &mut u8,
+        message: &mut usize,
+        dom_exception: &mut *mut c_void,
+    ) -> u8;
+}

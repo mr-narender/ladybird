@@ -1,4 +1,11 @@
 {
+  "-libweb-html-document": {
+    "argument": ""
+  },
+  "-libweb-list-box": {
+    "argument": "",
+    "style-engine-state": true
+  },
   "-webkit-autofill": {
     "legacy-alias-for": "autofill"
   },
@@ -21,6 +28,9 @@
   "checked": {
     "argument": "",
     "style-engine-state": true
+  },
+  "current": {
+    "argument": ""
   },
   "default": {
     "argument": "",
@@ -83,7 +93,14 @@
   "host": {
     "argument": "<compound-selector>?"
   },
+  "host-context": {
+    "argument": "<compound-selector>"
+  },
   "hover": {
+    "argument": "",
+    "style-engine-state": true
+  },
+  "in-range": {
     "argument": "",
     "style-engine-state": true
   },
@@ -160,11 +177,19 @@
     "argument": "",
     "style-engine-state": true
   },
+  "out-of-range": {
+    "argument": "",
+    "style-engine-state": true
+  },
   "popover-open": {
     "argument": "",
     "style-engine-state": true
   },
   "paused": {
+    "argument": "",
+    "style-engine-state": true
+  },
+  "picture-in-picture": {
     "argument": "",
     "style-engine-state": true
   },

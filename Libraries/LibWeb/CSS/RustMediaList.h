@@ -6,10 +6,34 @@
 
 #pragma once
 
-#include <LibWeb/CSS/MediaQuery.h>
+#include <AK/Optional.h>
+#include <AK/Utf16String.h>
 #include <LibWeb/Export.h>
+#include <LibWeb/Forward.h>
+#include <LibWeb/ValueParserRustFFI.h>
 
 namespace Web::CSS {
+
+class MediaEnvironmentSnapshot {
+public:
+    explicit MediaEnvironmentSnapshot(DOM::Document const&);
+    // The environment of a page that runs scripts and that nothing else is known of yet: for the queries that ask no
+    // more than that, as those of the user agent style sheets do.
+    static MediaEnvironmentSnapshot of_a_page_with_scripting();
+
+    Parser::ValueParserFFI::FfiMediaEnvironment ffi_environment(Parser::ValueParserFFI::FfiSteadyViewport* steady_viewport) const
+    {
+        return {
+            .features = m_features.has_value() ? &*m_features : nullptr,
+            .steady_viewport = steady_viewport,
+        };
+    }
+
+private:
+    MediaEnvironmentSnapshot() = default;
+
+    Optional<Parser::ValueParserFFI::MediaFeatureEnvironment> m_features;
+};
 
 class RustMediaList {
     AK_MAKE_NONCOPYABLE(RustMediaList);
@@ -47,43 +71,24 @@ public:
         if (m_ownership == Ownership::Adopt)
             Parser::ValueParserFFI::rust_media_list_free(const_cast<Parser::ValueParserFFI::MediaList*>(m_list));
     }
+    // https://drafts.csswg.org/mediaqueries-4/#parse-a-media-query-list
+    static RustMediaList parse(Utf16View text)
+    {
+        RustMediaList list;
+        list.set_text(text);
+        return list;
+    }
+
     RustMediaList retain() const { return RustMediaList { Parser::ValueParserFFI::rust_media_list_retain(m_list) }; }
-    RustMediaList share() const { return RustMediaList { Parser::ValueParserFFI::rust_media_list_share(m_list) }; }
-    size_t length() const { return Parser::ValueParserFFI::rust_media_list_length(m_list); }
-    bool matches() const { return Parser::ValueParserFFI::rust_media_list_matches(m_list); }
-    bool evaluate(DOM::Document const& document) const
-    {
-        MediaEnvironmentSnapshot environment { document };
-        return Parser::ValueParserFFI::rust_media_list_evaluate(m_list, environment.ffi_environment());
-    }
+    bool evaluate(DOM::Document const&) const;
     void set_text(Utf16View text) const { Parser::ValueParserFFI::rust_media_list_set_text(m_list, view(text)); }
-    bool append(Utf16View text) const { return Parser::ValueParserFFI::rust_media_list_append(m_list, view(text)); }
-    Parser::ValueParserFFI::MediaListDeleteResult remove(Utf16View text) const { return Parser::ValueParserFFI::rust_media_list_delete(m_list, view(text)); }
-    Utf16String media_text() const
-    {
-        Utf16String result;
-        Parser::ValueParserFFI::rust_media_list_serialize(m_list, &result, copy_text);
-        return result;
-    }
-    Optional<Utf16String> item(size_t index) const
-    {
-        Utf16String result;
-        if (!Parser::ValueParserFFI::rust_media_list_item(m_list, index, &result, copy_text))
-            return {};
-        return result;
-    }
-    WEB_API void dump(StringBuilder&, int indent_levels = 0) const;
     Parser::ValueParserFFI::MediaList const* handle() const { return m_list; }
 
 private:
     static Parser::ValueParserFFI::FfiUtf16View view(Utf16View text)
     {
-        return { text.has_ascii_storage() ? reinterpret_cast<u8 const*>(text.ascii_span().data()) : nullptr,
-            text.has_ascii_storage() ? nullptr : reinterpret_cast<u16 const*>(text.utf16_span().data()), text.length_in_code_units() };
-    }
-    static void copy_text(void* context, u16 const* data, size_t length)
-    {
-        *static_cast<Utf16String*>(context) = Utf16String::from_utf16({ reinterpret_cast<char16_t const*>(data), length });
+        return { text.has_latin1_storage() ? text.latin1_span().data() : nullptr,
+            text.has_latin1_storage() ? nullptr : reinterpret_cast<u16 const*>(text.utf16_span().data()), text.length_in_code_units() };
     }
     Parser::ValueParserFFI::MediaList const* m_list;
     Ownership m_ownership { Ownership::Adopt };

@@ -8,10 +8,9 @@
 
 #include <AK/Function.h>
 #include <AK/Vector.h>
-#include <LibWeb/CSS/DescriptorNameAndID.h>
+#include <LibGC/Forward.h>
 #include <LibWeb/CSS/Parser/RuleContext.h>
 #include <LibWeb/CSS/RustDeclarationBlock.h>
-#include <LibWeb/CSS/RustDescriptorBlock.h>
 #include <LibWeb/CSS/RustRule.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/ValueParserRustFFI.h>
@@ -20,7 +19,6 @@ namespace Web::CSS::Parser {
 
 class Parser;
 struct ParsingParams;
-struct DevToolsStyleDeclaration;
 
 // A shared immutable Rust parse result can be transferred from a worker to the document thread.
 class RustStyleSheetParse {
@@ -43,6 +41,7 @@ public:
     }
 
     auto* handle() const { return m_parse; }
+    [[nodiscard]] auto* leak_handle() { return exchange(m_parse, nullptr); }
     RustRuleList native_rules() const;
 
 private:
@@ -52,10 +51,12 @@ private:
 inline ValueParserFFI::FfiUtf16View ffi_utf16_view(Utf16View view)
 {
     return {
-        .ascii = view.has_ascii_storage() ? reinterpret_cast<u8 const*>(view.ascii_span().data()) : nullptr,
-        .utf16 = view.has_ascii_storage() ? nullptr : reinterpret_cast<u16 const*>(view.utf16_span().data()),
+        .latin1 = view.has_latin1_storage() ? view.latin1_span().data() : nullptr,
+        .utf16 = view.has_latin1_storage() ? nullptr : reinterpret_cast<u16 const*>(view.utf16_span().data()),
         .length = view.length_in_code_units(),
     };
 }
 
 }
+
+GC_UNTRACED_CAPTURE(Web::CSS::Parser::RustStyleSheetParse);

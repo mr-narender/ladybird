@@ -10,11 +10,17 @@
 #include <AK/String.h>
 #include <AK/Variant.h>
 #include <AK/Vector.h>
+#include <LibGC/Forward.h>
 #include <LibIPC/Forward.h>
 #include <LibWebCommon/Export.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
 
 namespace Web::Clipboard {
+
+// The name of the representation that holds the strings a page put in a copy or cut event under types that have no format
+// of their own on the system clipboard, packed by Bindings/Rust/src/clipboard/clipboard_actions.rs. Only this browser
+// reads it, so that a page can't hand other applications data under a type of its choosing.
+constexpr inline auto web_custom_data_format = "application/x-ladybird-web-custom-data"sv;
 
 // https://w3c.github.io/clipboard-apis/#system-clipboard-representation
 struct SystemClipboardRepresentation {
@@ -34,6 +40,13 @@ struct SystemClipboardItem {
     Vector<SystemClipboardRepresentation> system_clipboard_representations;
 };
 
+enum class PasteMode : u8 {
+    AllMimeTypes,
+    PlainTextOnly,
+};
+
+WEBCOMMON_API void apply_paste_mode(SystemClipboardItem&, PasteMode);
+
 }
 
 namespace IPC {
@@ -51,3 +64,5 @@ template<>
 WEBCOMMON_API ErrorOr<Web::Clipboard::SystemClipboardItem> decode(Decoder&);
 
 }
+
+GC_UNTRACED_CAPTURE(Web::Clipboard::SystemClipboardItem);

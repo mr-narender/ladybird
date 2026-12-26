@@ -1,0 +1,11 @@
+isUserVerifyingPlatformAuthenticatorAvailable: false
+passkeyPlatformAuthenticator: false
+isConditionalMediationAvailable without an authenticator: true
+conditionalGet: true
+Before abort: pending
+After abort: AbortError
+isConditionalMediationAvailable: true
+Conditional request with a filter for another credential rejects with: NotAllowedError
+Request with a list of only unknown credential types rejects with: NotAllowedError
+Conditional request gives the created credential: true
+User handle: 01020304

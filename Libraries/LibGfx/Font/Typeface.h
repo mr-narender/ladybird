@@ -7,31 +7,40 @@
 #pragma once
 
 #include <AK/AtomicRefCounted.h>
-#include <AK/HashMap.h>
-#include <AK/Mutex.h>
-#include <AK/Once.h>
+#include <AK/ByteString.h>
 #include <AK/Optional.h>
-#include <AK/QuickSort.h>
-#include <AK/RefCounted.h>
 #include <AK/RefPtr.h>
+#include <AK/String.h>
+#include <AK/Utf16FlyString.h>
 #include <AK/Variant.h>
 #include <LibCore/AnonymousBuffer.h>
-#include <LibCore/Resource.h>
+#include <LibCore/MappedFile.h>
+#include <LibGfx/Font/FontPalette.h>
 #include <LibGfx/Font/FontVariationSettings.h>
 #include <LibGfx/Forward.h>
+#include <LibGfx/RasterizerData.h>
+#include <LibGfx/RustFFI.h>
 #include <LibGfx/ShapeFeature.h>
 #include <LibIPC/Forward.h>
 
 #define POINTS_PER_INCH 72.0f
 #define DEFAULT_DPI 96
 
-class SkTypeface;
-struct hb_blob_t;
-struct hb_face_t;
+struct hb_font_t;
 
 namespace Gfx {
 
 class Font;
+struct TypefaceRasterizerData;
+
+// The weight and the width use the scales of the OS/2 table. The slope is 0 for upright, 1 for italic and 2 for oblique.
+struct FaceStyle {
+    u16 weight { 400 };
+    u16 width { 5 };
+    u8 slope { 0 };
+
+    bool operator==(FaceStyle const&) const = default;
+};
 
 struct SystemFontIdentifier {
     u64 generation { 0 };
@@ -40,143 +49,150 @@ struct SystemFontIdentifier {
     bool operator==(SystemFontIdentifier const&) const = default;
 };
 
-struct FontCacheKey {
-    float point_size;
-    Vector<FontVariationAxis> axes;
-    Gfx::ShapeFeatures shape_features;
-
-    bool operator==(FontCacheKey const& other) const
-    {
-        return point_size == other.point_size && axes == other.axes && shape_features == other.shape_features;
-    }
-
-    unsigned hash() const
-    {
-        auto h = pair_int_hash(bit_cast<u32>(point_size), axes.size());
-        for (auto const& axis : axes)
-            h = pair_int_hash(h, pair_int_hash(axis.tag.to_u32(), bit_cast<u32>(axis.value)));
-        h = pair_int_hash(h, Traits<Gfx::ShapeFeatures>::hash(shape_features));
-        return h;
-    }
+// The designs of the system UI font that CSS can name.
+enum class SystemUIFontKind : u8 {
+    System,
+    Serif,
+    Monospace,
+    Rounded,
 };
 
-class Typeface : public AtomicRefCounted<Typeface> {
-public:
-    struct FontDataBacking final : AtomicRefCounted<FontDataBacking> {
-        using Storage = Variant<Core::AnonymousBuffer, NonnullRefPtr<Core::Resource const>, NonnullRefPtr<Core::SharedMappedFile>>;
+struct SystemUIFontStyle {
+    SystemUIFontKind kind;
+    u16 weight;
+    u16 width;
+    u8 slope;
+};
 
-        explicit FontDataBacking(Storage storage)
+// The small capitals that a font draws for the font that hands it its letters. Rust reads the value as the case mapping
+// the font shapes text with.
+enum class SmallCapsVariant : u8 {
+    None,
+    // The face's uppercase glyphs at the size of small capitals: the font shapes text as uppercase.
+    Synthesized,
+    // The face's own small capitals: the font shapes text as lowercase, with them turned on.
+    Native,
+};
+
+// The language whose case mapping a small caps variant shapes text with, as Rust reads it.
+enum class CaseLanguage : u8 {
+    Default,
+    Turkic,
+    Lithuanian,
+    Greek,
+    Armenian,
+};
+
+// https://drafts.csswg.org/css-fonts-4/#font-synthesis-intro
+// How a font is drawn bolder or slanted than its face, where the face lacks the weight or style asked for.
+struct FontSynthesis {
+    bool bold { false };
+    // The angle of a synthetic oblique, in degrees; positive slants the glyphs' tops toward the end of the line.
+    float oblique_angle { 0 };
+    // The small capitals the font draws for another font, and the language whose case mapping it shapes text with.
+    SmallCapsVariant small_caps { SmallCapsVariant::None };
+    CaseLanguage case_language { CaseLanguage::Default };
+    // Whether the font may synthesize small capitals that font-variant-caps asks for and its face lacks.
+    bool allows_small_caps { true };
+
+    bool operator==(FontSynthesis const&) const = default;
+};
+
+// https://drafts.csswg.org/css-fonts-4/#font-metrics-override-desc
+// The ascent, descent and line gap that an @font-face rule gives its face, as fractions of the font's size.
+struct FontMetricsOverrides {
+    Optional<float> ascent;
+    Optional<float> descent;
+    Optional<float> line_gap;
+
+    bool operator==(FontMetricsOverrides const&) const = default;
+};
+
+// A pointer to a typeface is the typeface of libgfx_rust itself, which counts its references. Only the functions here that
+// load a typeface make one.
+class Typeface {
+    AK_MAKE_NONCOPYABLE(Typeface);
+    AK_MAKE_NONMOVABLE(Typeface);
+
+public:
+    // The font data that a typeface was made from, which it keeps alive for as long as it uses the data.
+    struct FontDataBacking final : public AtomicRefCounted<FontDataBacking> {
+        using Storage = Variant<Core::AnonymousBuffer, NonnullOwnPtr<Core::MappedFile>>;
+
+        // Another process can open the font data by its file path, if it has one.
+        explicit FontDataBacking(Storage storage, Optional<ByteString> file_path = {})
             : storage(move(storage))
+            , file_path(move(file_path))
         {
         }
 
+        ReadonlyBytes bytes() const;
+
         Storage storage;
+        Optional<ByteString> file_path;
     };
 
-    static ErrorOr<NonnullRefPtr<Typeface>> try_load_from_resource(Core::Resource const&, u32 ttc_index = 0);
-    static ErrorOr<NonnullRefPtr<Typeface>> try_load_from_mapped_file(NonnullOwnPtr<Core::MappedFile>, u32 ttc_index = 0);
-    static ErrorOr<NonnullRefPtr<Typeface>> try_load_from_anonymous_buffer(Core::AnonymousBuffer, u32 ttc_index = 0);
-    static ErrorOr<NonnullRefPtr<Typeface>> try_load_from_temporary_memory(ReadonlyBytes bytes, u32 ttc_index = 0);
-    static ErrorOr<NonnullRefPtr<Typeface>> try_load_from_externally_owned_memory(ReadonlyBytes bytes, u32 ttc_index = 0);
+    // The face of font data that FreeType loads as an SFNT font and that HarfBuzz reads, so that both shaping and every
+    // rasterizer have the face. The upper 16 bits of the index select a named instance of a variable face, from 1.
+    static ErrorOr<NonnullRefPtr<Typeface>> try_load_from_font_data(NonnullRefPtr<FontDataBacking>, u32 ttc_index = 0, Optional<SystemFontIdentifier> = {});
+    static ErrorOr<NonnullRefPtr<Typeface>> try_load_from_anonymous_buffer(Core::AnonymousBuffer, u32 ttc_index = 0, Optional<SystemFontIdentifier> = {});
+    // The face of a font file, which may be a WOFF or a WOFF2 file.
+    static ErrorOr<NonnullRefPtr<Typeface>> try_load_from_temporary_memory(ReadonlyBytes bytes, u32 ttc_index = 0, Optional<SystemFontIdentifier> = {});
 
-    virtual ~Typeface();
+    // The SFNT font that a WOFF or a WOFF2 file packages, or a copy of any other font file.
+    static ErrorOr<Core::AnonymousBuffer> unpack_font_file(ReadonlyBytes);
 
-    virtual u32 glyph_count() const = 0;
-    virtual u16 units_per_em() const = 0;
-    virtual u32 glyph_id_for_code_point(u32 code_point) const = 0;
-    virtual FlyString const& family() const = 0;
-    virtual u16 weight() const = 0;
-    virtual u16 width() const = 0;
-    virtual u8 slope() const = 0;
+    void ref() const;
+    void unref() const;
 
-    ReadonlyBytes font_data() const LIFETIME_BOUND { return buffer(); }
-    u32 collection_index() const { return ttc_index(); }
+    Typeface() = delete;
+    ~Typeface() = delete;
 
-    [[nodiscard]] NonnullRefPtr<Font> font(float point_size, FontVariationSettings const& variations = {}, Gfx::ShapeFeatures const& shape_features = {}) const;
+    FFI::TypefaceFacts const& facts() const { return *reinterpret_cast<FFI::TypefaceFacts const*>(this); }
 
-    void set_system_font_identifier(SystemFontIdentifier identifier) { m_system_font_identifier = identifier; }
-    Optional<SystemFontIdentifier> system_font_identifier() const { return m_system_font_identifier; }
+    // Addresses can be reused after destruction, so per-thread caches and other processes name a typeface by a
+    // monotonic identity.
+    u64 id() const { return facts().id; }
 
-    hb_face_t* harfbuzz_typeface() const;
-    ErrorOr<Vector<String>> local_font_names() const;
+    u32 glyph_count() const { return facts().glyph_count; }
+    Utf16FlyString const& family() const { return facts().family; }
+    u16 weight() const { return facts().style.weight; }
+    u16 width() const { return facts().style.width; }
+    u8 slope() const { return facts().style.slope; }
 
-    // Union of all glyph bounding boxes as recorded in the `head` table, in font units with y pointing up.
-    // is_empty() when the face has no usable `head` table (e.g. bitmap-only fonts).
-    struct BoundingBoxInFontUnits {
-        i16 x_min { 0 };
-        i16 y_min { 0 };
-        i16 x_max { 0 };
-        i16 y_max { 0 };
-        u16 units_per_em { 0 };
+    ReadonlyBytes font_data() const LIFETIME_BOUND { return facts().font_data; }
+    // What keeps the font data alive. Null for a typeface without font data of its own.
+    RefPtr<FontDataBacking> font_data_backing() const;
+    u32 collection_index() const { return facts().ttc_index; }
 
-        bool is_empty() const { return x_min >= x_max || y_min >= y_max || units_per_em == 0; }
-    };
-    BoundingBoxInFontUnits bounding_box_in_font_units() const;
+    [[nodiscard]] NonnullRefPtr<Font> font(float point_size, FontVariationSettings const& variations = {}, Gfx::ShapeFeatures const& shape_features = {}, FontSynthesis synthesis = {}, FontMetricsOverrides const& metrics_overrides = {}, FontPalette const& palette = {}) const;
+    // A font that measures and shapes text like font() but draws nothing. Each call makes a new font.
+    [[nodiscard]] NonnullRefPtr<Font> invisible_font(float point_size, FontVariationSettings const& variations = {}, Gfx::ShapeFeatures const& shape_features = {}, FontSynthesis synthesis = {}, FontMetricsOverrides const& metrics_overrides = {}, FontPalette const& palette = {}) const;
 
-    template<typename T>
-    bool fast_is() const = delete;
+    Optional<SystemFontIdentifier> system_font_identifier() const;
 
-    virtual bool is_skia() const { return false; }
+    // The typeface that another process makes of what this one sends of it.
+    NonnullRefPtr<Typeface const> round_trip_through_ipc_for_testing() const;
 
-protected:
-    enum class FontDataFormat : u8 {
-        RawFontData,
-        ResourceFontData,
-        SystemFont,
-        SystemUIFont,
-        SystemFontId,
-    };
+    // Whether the face has a cmap subtable of the Windows symbol encoding, which marks a font of symbols rather than of
+    // text, even where its other subtables map letters (to ornaments, e.g.).
+    bool is_symbol_font() const { return facts().is_symbol_font; }
 
-    Typeface();
+    // What a rasterizer keeps with this typeface. The first call makes it.
+    template<typename Callback>
+    TypefaceRasterizerData& rasterizer_data(Callback make) const { return ensure_rasterizer_data<TypefaceRasterizerData>(facts().rasterizer_data, make); }
 
-    virtual ReadonlyBytes buffer() const = 0;
-    virtual u32 ttc_index() const = 0;
-    virtual void encode_font_data_for_ipc(IPC::Encoder&) const;
-    virtual hb_face_t* create_harfbuzz_face() const;
-
-    void set_font_data(NonnullRefPtr<FontDataBacking> backing) { m_font_data = move(backing); }
-    void copy_font_data_from(Typeface const&);
-    bool has_font_data_backing() const { return !m_font_data.is_null(); }
-
-private:
-    friend class SharedFontProvider;
-
-    template<typename T>
-    friend ErrorOr<void> IPC::encode(IPC::Encoder&, T const&);
-
-    template<typename T>
-    friend ErrorOr<T> IPC::decode(IPC::Decoder&);
-
-    RefPtr<FontDataBacking> m_font_data;
-    Optional<SystemFontIdentifier> m_system_font_identifier;
-
-    void clear_font_cache() const;
-
-    mutable Mutex m_fonts_mutex;
-    mutable HashMap<FontCacheKey, NonnullRefPtr<Font>> m_fonts;
-    mutable OnceFlag m_harfbuzz_face_once;
-    mutable hb_blob_t* m_harfbuzz_blob { nullptr };
-    mutable hb_face_t* m_harfbuzz_face { nullptr };
-    mutable OnceFlag m_bounding_box_once;
-    mutable BoundingBoxInFontUnits m_bounding_box_in_font_units;
+#ifdef AK_OS_MACOS
+    // The CTFontRef of a typeface that CoreText gives without font data, which the typeface keeps. Null for any other
+    // typeface.
+    void const* core_text_font() const { return font_data().is_empty() ? facts().source : nullptr; }
+    // The CTFontRef that draws a typeface with font data, where Skia would not make the same one from the data. The
+    // caller releases it. Null for any other typeface.
+    void const* create_core_text_font() const;
+#endif
 };
 
 }
 
 template<>
-struct AK::Traits<Gfx::FontCacheKey> : public AK::DefaultTraits<Gfx::FontCacheKey> {
-    static unsigned hash(Gfx::FontCacheKey const& key)
-    {
-        return key.hash();
-    }
-};
-
-namespace IPC {
-
-template<>
-ErrorOr<void> encode(Encoder&, Gfx::Typeface const&);
-
-template<>
-ErrorOr<NonnullRefPtr<Gfx::Typeface const>> decode(Decoder&);
-
-}
+inline constexpr bool AllocatedWithCustomAllocator<Gfx::Typeface> = true;

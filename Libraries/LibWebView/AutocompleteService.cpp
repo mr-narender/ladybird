@@ -31,6 +31,7 @@ AutocompleteService::~AutocompleteService()
         MutexLocker locker(m_worker_mutex);
         m_stopping = true;
         m_pending_queries.clear();
+        m_pending_history_searches.clear();
         if (m_interruptible_database)
             m_interruptible_database->interrupt();
         m_worker_condition.signal();
@@ -53,22 +54,24 @@ void AutocompleteService::unregister_client(ClientID client_id)
     m_clients.remove(client_id);
 }
 
-void AutocompleteService::query(ClientID client_id, AutocompleteQueryID query_id, String input, size_t max_suggestions)
+void AutocompleteService::query(ClientID client_id, AutocompleteQueryID query_id, String input, size_t max_suggestions, Vector<AutocompleteSuggestion> additional_suggestions)
 {
     auto client = m_clients.find(client_id);
     if (client == m_clients.end())
         return;
     client->value->active_query_id = query_id;
 
-    Query query { client_id, query_id, move(input), max_suggestions };
+    Query query { client_id, query_id, move(input), max_suggestions, move(additional_suggestions) };
     MutexLocker locker(m_worker_mutex);
     m_active_queries.set(client_id, query);
     m_pending_queries.remove_all_matching([&](auto const& query) {
         return query.client_id == client_id;
     });
     m_pending_queries.append(move(query));
-    if (m_running_query_client_id == client_id && m_interruptible_database)
+    if ((m_running_query_client_id == client_id || m_running_interruptible_history_search) && m_interruptible_database) {
+        m_history_search_was_interrupted = m_running_interruptible_history_search;
         m_interruptible_database->interrupt();
+    }
     m_worker_condition.signal();
 }
 
@@ -86,24 +89,17 @@ void AutocompleteService::cancel(ClientID client_id)
         m_interruptible_database->interrupt();
 }
 
-void AutocompleteService::update_bookmarks(Vector<AutocompleteBookmark> bookmarks)
-{
-    MutexLocker locker(m_worker_mutex);
-    m_pending_bookmarks = move(bookmarks);
-
-    for (auto const& active_query : m_active_queries) {
-        m_pending_queries.remove_all_matching([&](auto const& query) {
-            return query.client_id == active_query.key;
-        });
-        m_pending_queries.append(active_query.value);
-    }
-    m_worker_condition.signal();
-}
-
 void AutocompleteService::record_engagement(OmniboxEngagement engagement)
 {
     MutexLocker locker(m_worker_mutex);
     m_pending_engagements.append(move(engagement));
+    m_worker_condition.signal();
+}
+
+void AutocompleteService::search_history(ExtensionHistorySearch search, OnHistorySearchComplete on_complete)
+{
+    MutexLocker locker(m_worker_mutex);
+    m_pending_history_searches.append({ move(search), move(on_complete) });
     m_worker_condition.signal();
 }
 
@@ -135,33 +131,63 @@ intptr_t AutocompleteService::worker_main(Optional<ByteString> history_database_
                 history_store = history_store_or_error.release_value();
         }
     }
+    // NB: The store of the UI holds the history when this thread has none of its own, so extensions search there.
+    bool const reads_history_database = history_store != nullptr;
     if (!history_store)
         history_store = HistoryStore::create();
 
-    Vector<AutocompleteBookmark> bookmarks;
-
     while (true) {
         Optional<Query> query;
-        Optional<Vector<AutocompleteBookmark>> bookmark_update;
         Vector<OmniboxEngagement> engagements;
+        Optional<HistorySearch> history_search;
         {
             MutexLocker locker(m_worker_mutex);
             m_worker_condition.wait_while([&] {
-                return !m_stopping && m_pending_queries.is_empty() && !m_pending_bookmarks.has_value() && m_pending_engagements.is_empty();
+                return !m_stopping && m_pending_queries.is_empty() && m_pending_engagements.is_empty() && m_pending_history_searches.is_empty();
             });
             if (m_stopping && m_pending_engagements.is_empty())
                 return 0;
-            if (!m_stopping && m_pending_bookmarks.has_value())
-                bookmark_update = m_pending_bookmarks.release_value();
+            // NB: The query of the user goes first, and extensions search one at a time between queries.
             if (!m_stopping && !m_pending_queries.is_empty())
                 query = m_pending_queries.take_first();
+            else if (!m_stopping && !m_pending_history_searches.is_empty())
+                history_search = m_pending_history_searches.take_first();
             engagements = move(m_pending_engagements);
         }
 
-        if (bookmark_update.has_value())
-            bookmarks = bookmark_update.release_value();
         for (auto const& engagement : engagements)
             history_store->record_omnibox_engagement(engagement, engagement.used_at);
+        if (history_search.has_value() && !reads_history_database) {
+            m_main_event_loop.deferred_invoke([on_complete = move(history_search->on_complete)]() mutable {
+                on_complete({});
+            });
+            continue;
+        }
+        if (history_search.has_value()) {
+            // NB: A query of the user interrupts a search of extensions, which runs again after it. A search that was
+            //     interrupted once runs to its end, so that typing cannot hold it back for ever.
+            {
+                MutexLocker locker(m_worker_mutex);
+                if (!history_search->was_interrupted) {
+                    m_running_interruptible_history_search = true;
+                    m_interruptible_database = database.ptr();
+                }
+            }
+            auto const& search = history_search->search;
+            auto entries = history_store->list_entries(search.text, 0, search.max_results, { .visited_since = search.visited_since, .visited_until = search.visited_until, .with_favicons = false, .match_each_word = true });
+            MutexLocker locker(m_worker_mutex);
+            m_running_interruptible_history_search = false;
+            m_interruptible_database = nullptr;
+            if (exchange(m_history_search_was_interrupted, false)) {
+                history_search->was_interrupted = true;
+                m_pending_history_searches.prepend(history_search.release_value());
+                continue;
+            }
+            m_main_event_loop.deferred_invoke([on_complete = move(history_search->on_complete), entries = move(entries)]() mutable {
+                on_complete(move(entries));
+            });
+            continue;
+        }
         if (!query.has_value())
             continue;
 
@@ -179,16 +205,14 @@ intptr_t AutocompleteService::worker_main(Optional<ByteString> history_database_
         if (!query_is_current(*query))
             continue;
 
-        auto preliminary_limit = max(query->max_suggestions * 4, 32uz);
+        auto preliminary_limit = autocomplete_preliminary_limit(query->max_suggestions);
         auto history_entries = history_store->autocomplete_entries(query->input, preliminary_limit);
         if (!query_is_current(*query))
             continue;
         auto suggestions = rank_history_suggestions(query->input, move(history_entries), preliminary_limit);
         if (!query_is_current(*query))
             continue;
-        suggestions.extend(rank_bookmark_suggestions(query->input, bookmarks, preliminary_limit));
-        if (!query_is_current(*query))
-            continue;
+        suggestions.extend(query->additional_suggestions);
         auto engagements_for_query = history_store->omnibox_engagements(query->input, 200);
         if (!query_is_current(*query))
             continue;

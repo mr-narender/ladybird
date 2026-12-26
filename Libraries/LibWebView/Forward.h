@@ -6,20 +6,25 @@
 
 #pragma once
 
+#include <AK/DistinctNumeric.h>
 #include <AK/Platform.h>
 #include <AK/Traits.h>
+#include <LibIPC/Forward.h>
 #include <LibWebCommon/Forward.h>
 #include <LibWebView/Export.h>
 
 namespace WebView {
 
-class Action;
+using ExtensionAPIReply = IPC::Reply<Optional<String>, Optional<String>>;
+
 class Application;
+class ApplyHistoryStep;
+class AudioServerControlClient;
+class CameraServerControlClient;
 class Autocomplete;
 class AutocompleteService;
 class BlobURLStore;
 class BrowsingSession;
-class BookmarkStore;
 class CanonicalBrowsingContext;
 class CanonicalBrowsingContextGroup;
 class CanonicalDocument;
@@ -29,26 +34,70 @@ class CanonicalWindowEnvironmentSettingsObject;
 class CanonicalWorkerEnvironmentSettingsObject;
 class CanonicalSessionHistoryEntry;
 class CanonicalNavigable;
+struct CanonicalNavigableContainer;
+class CanonicalNavigation;
 class CanonicalSimilarOriginWindowAgent;
 class CanonicalTraversable;
 class CanonicalWindow;
+class CaptureAuthorizer;
 class CompositorClient;
-class CompositorFontServiceConnection;
+class CompositorPresentationClient;
 class CookieJar;
+class DefaultBrowser;
+class DisplayCaptureManager;
 class DownloadStore;
+class Extension;
+class ExtensionBackgroundPage;
+class ExtensionPopup;
+class ExtensionRegistry;
+class ExtensionSidebar;
+class ExtensionsUI;
+struct ExtensionInstallPrompt;
+struct ExtensionPermissionPrompt;
 class ExternalURLHandler;
 class FaviconStore;
-class FontService;
+class FetchController;
+class FileSystemStore;
+class HelperOutputRelay;
 class HistoryStore;
 class HSTSStore;
-class Menu;
+class ImageDecoderControlClient;
+class ImageDecoderManager;
+class IndexedDBStore;
+class NavigationLoader;
+class NavigationParamsCreation;
+class NetworkLoader;
 class OutOfProcessWebView;
+class PageCoverHold;
+class NotificationBackend;
+class NotificationManager;
+class PageHost;
+class PageTranslation;
+class PartitionedRequestServerClient;
+class PictureInPictureManager;
+class RecordingNotificationBackend;
+class PictureInPictureWindow;
 class ProcessManager;
-class SessionStore;
+class RequestServerInstance;
+class RequestServerManager;
+class RequestServerSiteBindings;
+class ScreenCaptureServerControlClient;
+class ServiceWorkerCacheStore;
+class ServiceWorkerRegistry;
+class ServiceWorkerStore;
+class FetchController;
+class PermissionManager;
 class Settings;
+class CertificateUI;
 class SettingsUI;
+class SpellChecker;
+class Translator;
 class StorageJar;
+class TabDiscarder;
+class SystemProbeClient;
 class TraversableSessionHistory;
+class UpdateChecker;
+class VideoDecoderServerControlClient;
 class ViewImplementation;
 class WebContentClient;
 class WebContentTestClient;
@@ -56,15 +105,31 @@ class WebDriverBrowserConnection;
 class WebWorkerClient;
 class WebUI;
 
-struct DownloadRecord;
-struct AutocompleteEngine;
-struct BookmarkItem;
 struct BrowserOptions;
+struct NavigationFrame;
+struct NavigationParams;
+struct NavigationPopulationResult;
+struct ChangingNavigable;
 struct CookieStorageKey;
+struct DisplayCaptureChoice;
 struct HistoryEntry;
+struct HistoryOperation;
 struct SearchEngine;
+struct UpdateCheckResult;
 struct WebContentOptions;
 class WebContentPage;
+
+enum class AllowPOST : u8;
+enum class IsPrivate : u8;
+enum class MayReadLocalFile : u8;
+enum class ProfileOwnership : u8;
+enum class StartedInBrowserUI : u8;
+enum class UpdateCheckTrigger : u8;
+
+// Names a page, worker or navigation that loads the files of extensions. An ID is never given out twice, so that one of
+// a requester that is gone never names a newer one.
+AK_TYPEDEF_DISTINCT_ORDERED_ID(u64, ResourceRequesterID);
+WEBVIEW_API ResourceRequesterID next_resource_requester_id();
 
 }
 

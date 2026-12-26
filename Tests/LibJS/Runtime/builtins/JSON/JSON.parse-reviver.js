@@ -45,3 +45,64 @@ test("reviver context has no source for forward-modified values", () => {
     });
     expect(result).toEqual([1, { injected: true }]);
 });
+
+test("reviver that inserts a deeply nested value throws instead of exhausting the stack", () => {
+    let replacement = {};
+    for (let i = 0; i < 1000000; ++i) replacement = { child: replacement };
+
+    expect(() => {
+        JSON.parse("[0, 0]", function (key, value) {
+            if (key === "0") this[1] = replacement;
+            return value;
+        });
+    }).toThrowWithMessage(InternalError, "Call stack size limit exceeded");
+});
+
+test("the last duplicate supplies the value and source at the first key's position", () => {
+    for (const count of [2, 16, 17, 128, 40000]) {
+        const fields = Array.from({ length: count }, (_, i) => `"k${i}":${i}`);
+        const text = `{${fields.join(",")},"\\u006b0":1.00,"k1":2e0}`;
+        const visits = [];
+        let calls = 0;
+        const result = JSON.parse(text, (key, value, { source }) => {
+            if (key !== "" && calls++ < 2) visits.push([key, value, source]);
+            return value;
+        });
+        expect(calls).toBe(count);
+        expect(visits).toEqual([
+            ["k0", 1, "1.00"],
+            ["k1", 2, "2e0"],
+        ]);
+        expect(result.k0).toBe(1);
+        expect(result.k1).toBe(2);
+    }
+});
+
+test("reviver matches sources by key after changes to the holder", () => {
+    for (const count of [0, 128]) {
+        const extra = Array.from({ length: count }, (_, i) => `,"k${i}":0`).join("");
+        const text = `{"start":0,"changed":1,"deleted":2,"child":{"x":3${extra}}${extra},"same":4.0}`;
+        const visits = [];
+        const result = JSON.parse(text, function (key, value, { source }) {
+            if (key === "start") {
+                this.changed = 9;
+                delete this.deleted;
+                this.added = 10;
+                this.child.newKey = 11;
+                this.same = 4;
+            } else if (key && key !== "child" && !key.startsWith("k")) {
+                visits.push([key, value, source]);
+            }
+            return value;
+        });
+        expect(visits).toEqual([
+            ["changed", 9, undefined],
+            ["deleted", undefined, undefined],
+            ["x", 3, "3"],
+            ["newKey", 11, undefined],
+            ["same", 4, "4.0"],
+        ]);
+        expect(result.added).toBe(10);
+        expect(result).not.toHaveProperty("deleted");
+    }
+});

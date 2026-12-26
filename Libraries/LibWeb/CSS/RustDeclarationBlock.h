@@ -7,30 +7,15 @@
 #pragma once
 
 #include <AK/HashMap.h>
+#include <AK/Noncopyable.h>
+#include <AK/Utf16FlyString.h>
 #include <AK/Vector.h>
 #include <LibWeb/CSS/StyleProperty.h>
 #include <LibWeb/ValueParserRustFFI.h>
 
 namespace Web::CSS {
 
-// A read-only Arc<DeclarationBlockData>. The cascade never needs a live CSSOM owner.
-class WEB_API RustDeclarationBlockSnapshot {
-    AK_MAKE_NONCOPYABLE(RustDeclarationBlockSnapshot);
-
-public:
-    explicit RustDeclarationBlockSnapshot(Parser::ValueParserFFI::DeclarationBlockData const*);
-    ~RustDeclarationBlockSnapshot();
-    RustDeclarationBlockSnapshot(RustDeclarationBlockSnapshot&&);
-    RustDeclarationBlockSnapshot& operator=(RustDeclarationBlockSnapshot&&);
-
-    Parser::ValueParserFFI::FfiDeclarationBlockDependencies dependencies() const;
-    Parser::ValueParserFFI::DeclarationBlockData const* data() const { return m_data; }
-
-private:
-    Parser::ValueParserFFI::DeclarationBlockData const* m_data;
-};
-
-// The declarations live in Rust. These document-thread views retain facade-local resource state.
+// An owner of declarations that live in Rust.
 class WEB_API RustDeclarationBlock {
     AK_MAKE_NONCOPYABLE(RustDeclarationBlock);
 
@@ -43,35 +28,12 @@ public:
     RustDeclarationBlock& operator=(RustDeclarationBlock&&);
     // Fork an independent copy-on-write owner of the current immutable data.
     RustDeclarationBlock share() const;
-    // Observe the same document-thread owner, including subsequent mutations.
-    RustDeclarationBlock retain() const;
-    void replace(RustDeclarationBlock const&);
-    // True while both blocks hold the same immutable data, e.g. after replace() and before either changes.
-    bool shares_declarations_with(RustDeclarationBlock const&) const;
-    bool is_empty() const;
-    u64 identity() const;
-    u64 revision() const;
-
-    Vector<StyleProperty> const& properties() const;
-    OrderedHashMap<Utf16FlyString, StyleProperty> const& custom_properties() const;
-    size_t external_memory_size() const;
-    Parser::ValueParserFFI::FfiDeclarationBlockDependencies dependencies() const;
-
-    bool set(PropertyID, StyleValue const&, Important);
-    void append(PropertyID, StyleValue const&, Important);
-    void set_custom(Utf16FlyString const&, StyleProperty const&);
-    bool remove(PropertyID);
-    bool remove_custom(Utf16FlyString const&);
-
     Parser::ValueParserFFI::DeclarationBlock const* handle() const { return m_block; }
+    // Hands the block to the caller, who destroys it with rust_declaration_block_destroy().
+    [[nodiscard]] Parser::ValueParserFFI::DeclarationBlock* leak_handle() &&;
 
 private:
-    void update_views() const;
-
     Parser::ValueParserFFI::DeclarationBlock* m_block;
-    mutable Vector<StyleProperty> m_properties;
-    mutable OrderedHashMap<Utf16FlyString, StyleProperty> m_custom_properties;
-    mutable Optional<u64> m_view_revision;
 };
 
 }

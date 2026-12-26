@@ -1,0 +1,242 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The body element, https://html.spec.whatwg.org/multipage/sections.html#the-body-element
+
+use crate::dom::entry_node::EntryNode;
+use ak::Utf16StringUnits;
+
+use super::html_html_element::publish_body_construction_facts;
+use super::html_html_element::publish_whether_element_is_body;
+use super::microsyntaxes::code_units;
+use super::microsyntaxes::parse_legacy_color_value;
+use super::presentational_hints::attribute;
+use crate::dom::attributes::changed_attribute_value;
+use crate::dom::attributes::set_an_attribute_value;
+use crate::dom::cssom_view::document_element;
+use crate::dom::event_handlers;
+use crate::dom::hooks;
+use crate::dom::hooks::IsSubtreeRoot;
+use crate::dom::hooks::LinkColor;
+use crate::dom::node::NodeCell;
+use crate::dom::node_class::NodeClassId;
+use crate::dom::node_ref::NodeRef;
+use crate::dom::pre_insert::PreInsertValidity;
+use crate::dom::pre_insert::pre_insert;
+use crate::dom::qualified_name::QualifiedNameImpl;
+use crate::dom::replace::replace;
+use crate::dom::strings::BorrowedString;
+use crate::dom::strings::StringField;
+use crate::html::html_element::the_html_element;
+use crate::stage::MainThread;
+
+/// The local names of the event handler content attributes of the WindowEventHandlers interface mixin, which a body
+/// element and a frameset element have as the event handlers of the window of their node document.
+/// https://html.spec.whatwg.org/multipage/webappapis.html#windoweventhandlers
+pub(super) const WINDOW_EVENT_HANDLER_CONTENT_ATTRIBUTES: [&[u8]; 20] = [
+    b"onafterprint",
+    b"onbeforeprint",
+    b"onbeforeunload",
+    b"ongamepadconnected",
+    b"ongamepaddisconnected",
+    b"onhashchange",
+    b"onlanguagechange",
+    b"onmessage",
+    b"onmessageerror",
+    b"onoffline",
+    b"ononline",
+    b"onpagehide",
+    b"onpagereveal",
+    b"onpageshow",
+    b"onpageswap",
+    b"onpopstate",
+    b"onrejectionhandled",
+    b"onstorage",
+    b"onunhandledrejection",
+    b"onunload",
+];
+
+/// The attribute change steps of a body element, for its link colors and the event handlers of its window.
+pub(crate) fn attribute_change_steps(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    name: &QualifiedNameImpl,
+    _old_value: Option<BorrowedString>,
+    _value_changed: bool,
+) {
+    // NB: These match the local name of the attribute, whatever its namespace.
+    let Utf16StringUnits::Ascii(local_name) = name.local_name().units() else {
+        return;
+    };
+    let link_color = match local_name {
+        // https://html.spec.whatwg.org/multipage/rendering.html#the-page:rules-for-parsing-a-legacy-colour-value-3
+        b"link" => Some(LinkColor::Normal),
+        // https://html.spec.whatwg.org/multipage/rendering.html#the-page:rules-for-parsing-a-legacy-colour-value-5
+        b"alink" => Some(LinkColor::Active),
+        // https://html.spec.whatwg.org/multipage/rendering.html#the-page:rules-for-parsing-a-legacy-colour-value-4
+        b"vlink" => Some(LinkColor::Visited),
+        _ => None,
+    };
+    if let Some(kind) = link_color {
+        // NB: A body element without the attribute gives no color, as the empty string does.
+        let color = changed_attribute_value(main_thread, element, name, |value| {
+            parse_legacy_color_value(&code_units(value.units()))
+        })
+        .flatten();
+        hooks::set_link_color(main_thread, element.document(), kind, color);
+        return;
+    }
+    if WINDOW_EVENT_HANDLER_CONTENT_ATTRIBUTES.contains(&local_name) {
+        let value = changed_attribute_value(main_thread, element, name, |value| value.raw());
+        event_handlers::element_event_handler_attribute_changed(
+            main_thread,
+            element,
+            event_handlers::EventHandlerContentAttributes::GlobalAndWindow,
+            name.local_name().raw_identity(),
+            value,
+        );
+    }
+}
+
+pub(crate) fn moving_steps(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    is_subtree_root: IsSubtreeRoot,
+    old_ancestor: NodeRef,
+) {
+    // NB: Moving a body element within its parent can change the default target of keyboard events.
+    hooks::keyboard_scroll_dom_tree_changed(main_thread, element);
+
+    if is_subtree_root == IsSubtreeRoot::No {
+        return;
+    }
+    // NB: A move runs no children changed steps for the html element.
+    let new_parent = element.parent().filter(|&parent| parent != old_ancestor);
+    for parent in [Some(old_ancestor), new_parent].into_iter().flatten() {
+        if parent.class_id() == NodeClassId::HTMLHtmlElement {
+            publish_body_construction_facts(main_thread, parent);
+        }
+    }
+    // NB: The element may have left the html element.
+    publish_whether_element_is_body(main_thread, element);
+}
+
+/// The members of Document that reflect content attributes of its body element.
+/// https://html.spec.whatwg.org/multipage/obsolete.html#Document-partial
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocumentBodyColor {
+    Fg,
+    Link,
+    Vlink,
+    Alink,
+    Bg,
+}
+
+impl DocumentBodyColor {
+    /// The raw word of the interned name of the content attribute of the body element that the member reflects.
+    fn content_attribute(self) -> BorrowedString<'static> {
+        match self {
+            Self::Fg => const { BorrowedString::constant("text") },
+            Self::Link => const { BorrowedString::constant("link") },
+            Self::Vlink => const { BorrowedString::constant("vlink") },
+            Self::Alink => const { BorrowedString::constant("alink") },
+            Self::Bg => const { BorrowedString::constant("bgcolor") },
+        }
+    }
+}
+
+/// The body element of `document`, where it is a body element rather than a frameset element.
+fn body_element_that_is_no_frameset(document: NodeRef) -> Option<NodeRef> {
+    body_element(document).filter(|body| !body.class_id().is_a(NodeClassId::HTMLFrameSetElement))
+}
+
+/// The getter steps of the member `color` of `document`, which return the value of the content attribute it reflects
+/// of the body element, or the empty string where the body element is null or a frameset element.
+/// https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-fgcolor
+pub(crate) fn document_body_color(
+    main_thread: &MainThread<'_>,
+    document: NodeRef,
+    color: DocumentBodyColor,
+) -> ak::Utf16String {
+    body_element_that_is_no_frameset(document)
+        .and_then(|body| body.read(main_thread).as_element())
+        .and_then(|body| attribute(body, color.content_attribute().raw()))
+        .map_or_else(ak::Utf16String::default, StringField::to_utf16_string)
+}
+
+/// The setter steps of the member `color` of `document`, which set the content attribute it reflects of the body
+/// element, where that is a body element, to `value`.
+/// https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-fgcolor
+pub(crate) fn set_document_body_color(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    color: DocumentBodyColor,
+    value: ak::Utf16String,
+) {
+    if let Some(body) = body_element_that_is_no_frameset(document) {
+        set_an_attribute_value(main_thread, body, color.content_attribute(), value, None, None);
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#the-body-element-2
+pub(crate) fn body_element(document: NodeRef) -> Option<NodeRef> {
+    // The body element of a document is the first of the html element's children that is either a body element or a
+    // frameset element, or null if there is no such element.
+    let html = the_html_element(document)?;
+    html.children().find(|&child| is_body_or_frameset(child))
+}
+
+pub(crate) fn is_body_or_frameset(node: NodeRef) -> bool {
+    node.class_id().is_a(NodeClassId::HTMLBodyElement) || node.class_id().is_a(NodeClassId::HTMLFrameSetElement)
+}
+
+/// Why setting the body of a document throws.
+pub enum SetBodyError {
+    /// A "HierarchyRequestError" DOMException: the new value is not a body or frameset element.
+    NotABodyOrFrameset,
+    /// A "HierarchyRequestError" DOMException: the document has no document element.
+    MissingDocumentElement,
+    /// The exception that replacing or appending the new body throws.
+    Insertion(PreInsertValidity),
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#dom-document-body
+pub(crate) fn set_document_body(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    new_body: Option<NodeRef>,
+) -> Result<(), SetBodyError> {
+    // 1. If the new value is not a body or frameset element, then throw a "HierarchyRequestError" DOMException.
+    let Some(new_body) = new_body.filter(|&node| is_body_or_frameset(node)) else {
+        return Err(SetBodyError::NotABodyOrFrameset);
+    };
+
+    // 3. Otherwise, if the body element is not null, then replace the body element with the new value within the body
+    //    element's parent and return.
+    let validity = if let Some(existing_body) = body_element(document) {
+        let parent = existing_body.parent().expect("the body element has a parent");
+        replace(main_thread, existing_body, new_body, parent, &[new_body])
+    }
+    // 4. If there is no document element, then throw a "HierarchyRequestError" DOMException.
+    else if let Some(document_element) = document_element(document) {
+        // 5. Append the new value to the document element.
+        pre_insert(main_thread, new_body, document_element, None, &[new_body])
+    } else {
+        return Err(SetBodyError::MissingDocumentElement);
+    };
+    match validity {
+        PreInsertValidity::Valid => Ok(()),
+        validity => Err(SetBodyError::Insertion(validity)),
+    }
+}
+
+/// The body element of `document`, or null, for C++.
+/// https://html.spec.whatwg.org/multipage/dom.html#the-body-element-2
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_document_body_element(document: EntryNode<'_>) -> *const NodeCell {
+    let (_, document) = document.enter();
+    body_element(document).map_or(core::ptr::null(), |element| element.cell() as *const NodeCell)
+}

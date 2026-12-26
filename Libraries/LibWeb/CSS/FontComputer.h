@@ -1,182 +1,33 @@
 /*
- * Copyright (c) 2018-2025, Andreas Kling <andreas@ladybird.org>
- * Copyright (c) 2021, the SerenityOS developers.
- * Copyright (c) 2021-2025, Sam Atkins <sam@ladybird.org>
- * Copyright (c) 2024, Matthew Olsson <mattco@serenityos.org>
- * Copyright (c) 2025, Callum Law <callumlaw1709@outlook.com>
+ * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
 #pragma once
 
-#include <AK/ByteString.h>
-#include <AK/Utf16FlyString.h>
-#include <LibGC/CellAllocator.h>
-#include <LibGfx/FontCascadeList.h>
-#include <LibWeb/CSS/Fetch.h>
-#include <LibWeb/CSS/FontFeatureData.h>
-#include <LibWeb/CSS/Percentage.h>
-#include <LibWeb/CSS/StyleValues/StyleValue.h>
-#include <LibWeb/CSS/URL.h>
-#include <LibWeb/DOM/DocumentLoadEventDelayer.h>
-#include <LibWeb/Export.h>
+#include <AK/Types.h>
+#include <LibGC/Cell.h>
 #include <LibWeb/Forward.h>
-#include <LibWebCommon/PixelUnits.h>
 
 namespace Web::CSS {
 
-struct FontWeightRange {
-    int min { 0 };
-    int max { 0 };
-    [[nodiscard]] u32 hash() const { return pair_int_hash(min, max); }
-    [[nodiscard]] bool operator==(FontWeightRange const&) const = default;
-    [[nodiscard]] bool contains_inclusive(int weight) const { return min <= weight && weight <= max; }
-};
+// The font computer of a document, https://drafts.csswg.org/css-font-loading/#font-source, which is the FontComputer of
+// Bindings/Rust/src/css/font_computer.rs.
+extern "C" {
+GC::ForeignCell* web_css_font_computer_create(DOM::Document&, HTML::EnvironmentSettingsObject&);
+u64 web_css_font_computer_publish(GC::ForeignCell const&, u64 published_generation);
+u64 web_css_font_computer_environment_generation(GC::ForeignCell const&);
+void web_css_font_computer_take_in_resolutions_against_older_tables(GC::ForeignCell const&);
+void web_css_font_computer_did_end_flown_style_drain(GC::ForeignCell const&);
+bool web_css_font_computer_should_defer_initial_paint(GC::ForeignCell const&);
+size_t web_css_font_computer_font_face_count(GC::ForeignCell const&);
+void web_css_font_computer_set_fonts_are_pending_on_the_environment(GC::ForeignCell const&, bool);
+void web_css_font_computer_did_change_environment(GC::ForeignCell const&);
 
-struct FontFaceKey {
-    Utf16FlyString family_name;
-    FontWeightRange weight;
-    int slope { 0 };
-    int width { 100 };
-    [[nodiscard]] u32 hash() const { return pair_int_hash(family_name.ascii_case_insensitive_hash(), pair_int_hash(weight.hash(), pair_int_hash(slope, width))); }
-    [[nodiscard]] bool operator==(FontFaceKey const& other) const
-    {
-        return family_name.equals_ignoring_ascii_case(other.family_name)
-            && weight == other.weight
-            && slope == other.slope
-            && width == other.width;
-    }
-};
-
-enum class ComputedFontFamilySyntax {
-    CustomIdent,
-    String,
-};
-
-struct ComputedFontFamilyName {
-    Utf16FlyString name;
-    ComputedFontFamilySyntax syntax { ComputedFontFamilySyntax::CustomIdent };
-
-    bool operator==(ComputedFontFamilyName const&) const = default;
-};
-
-using ComputedFontFamily = Variant<GenericFontFamily, ComputedFontFamilyName>;
-
-struct ComputedFontCacheKey {
-    Vector<ComputedFontFamily> font_families;
-    FontOpticalSizing font_optical_sizing;
-    CSSPixels font_size;
-    int font_slope;
-    double font_weight;
-    Percentage font_width;
-    HashMap<Utf16FlyString, double> font_variation_settings;
-    FontFeatureData font_feature_data;
-
-    [[nodiscard]] bool operator==(ComputedFontCacheKey const& other) const = default;
-};
-
-class FontLoader final : public GC::Cell {
-    GC_CELL(FontLoader, GC::Cell);
-    GC_DECLARE_ALLOCATOR(FontLoader);
-
-public:
-    using Source = Variant<Utf16FlyString, URL>;
-    FontLoader(FontComputer&, RuleOrDeclaration, Vector<Source> sources, GC::Ptr<GC::Function<void(RefPtr<Gfx::Typeface const>)>> on_load = {});
-
-    virtual ~FontLoader();
-
-    void start_loading_next_source();
-
-    bool is_loading() const;
-    void did_request_for_rendering();
-    bool may_finish_from_cache() const;
-    bool has_started_request() const;
-    bool has_received_font_data() const { return m_has_received_font_data; }
-
-    void subscribe(GC::Ref<GC::Function<void(RefPtr<Gfx::Typeface const>)>>);
-
-private:
-    virtual void visit_edges(Visitor&) override;
-
-    Optional<ByteString> try_load_font_mime_type_essence(Fetch::Infrastructure::Response const&, ByteBuffer const&);
-
-    void font_did_load_or_fail(RefPtr<Gfx::Typeface const>);
-
-    GC::Ref<FontComputer> m_font_computer;
-    RuleOrDeclaration m_rule_or_declaration;
-    RefPtr<Gfx::Typeface const> m_typeface;
-    Vector<Source> m_sources;
-    GC::Ptr<Fetch::Infrastructure::FetchController> m_fetch_controller;
-    Vector<GC::Ref<GC::Function<void(RefPtr<Gfx::Typeface const>)>>> m_subscribers;
-    Optional<DOM::DocumentLoadEventDelayer> m_document_load_event_delayer;
-    bool m_has_completed { false };
-    bool m_has_received_font_data { false };
-};
-
-class WEB_API FontComputer final : public GC::Cell {
-    GC_CELL(FontComputer, GC::Cell);
-    GC_DECLARE_ALLOCATOR(FontComputer);
-
-public:
-    FontComputer();
-    explicit FontComputer(DOM::Document&);
-    virtual ~FontComputer() override;
-
-    DOM::Document& document() { return *m_document; }
-    DOM::Document const& document() const { return *m_document; }
-
-    Gfx::Font const& initial_font() const;
-    bool should_defer_initial_paint();
-    bool has_completed_initial_paint() const { return m_has_completed_initial_paint; }
-    bool initial_paint_had_pending_fonts() const { return m_initial_paint_had_pending_fonts; }
-
-    void clear_computed_font_cache(Utf16FlyString const& family_name);
-    void clear_font_feature_values_cache(Utf16FlyString const& family_name);
-    void did_load_font(Utf16FlyString const& family_name);
-    void did_load_font(FontFaceKey const&);
-
-    void register_font_face(NonnullRefPtr<FontFaceState>);
-    void unregister_font_face(NonnullRefPtr<FontFaceState>);
-    void synchronize_font_face_order(Vector<NonnullRefPtr<FontFaceState>> const&);
-
-    GC::Ptr<FontLoader> load_font_face(ParsedFontFace const&, RefPtr<StyleSheetState>, GC::Ptr<GC::Function<void(RefPtr<Gfx::Typeface const>)>> on_load = {});
-
-    void load_fonts_from_sheet(StyleSheetState&);
-    void unload_fonts_from_sheet(StyleSheetState&);
-
-    NonnullRefPtr<Gfx::FontCascadeList const> compute_font_for_style_values(Vector<ComputedFontFamily> font_families, CSSPixels const& font_size, int font_slope, double font_weight, Percentage const& font_width, FontOpticalSizing font_optical_sizing, HashMap<Utf16FlyString, double> const& font_variation_settings, FontFeatureData const& font_feature_data) const;
-    NonnullRefPtr<Gfx::FontCascadeList const> compute_font_for_style_values(StyleValue const& font_family, CSSPixels const& font_size, int font_slope, double font_weight, Percentage const& font_width, FontOpticalSizing font_optical_sizing, HashMap<Utf16FlyString, double> const& font_variation_settings, FontFeatureData const& font_feature_data) const;
-    u64 environment_generation() const { return m_environment_generation; }
-
-private:
-    virtual void visit_edges(Visitor&) override;
-
-    void begin_font_face_change_batch();
-    void end_font_face_change_batch();
-    void clear_computed_font_cache_for_families(Vector<Utf16FlyString> const& family_names);
-
-    struct MatchingFontCandidate;
-    RefPtr<Gfx::FontCascadeList const> find_matching_font_weight_ascending(Vector<MatchingFontCandidate> const& candidates, int target_weight, float font_size_in_pt, Gfx::FontVariationSettings const& variations, FontFeatureData const& font_feature_data, HashMap<FontFeatureValueKey, Vector<u32>> const& font_feature_values, bool inclusive) const;
-    RefPtr<Gfx::FontCascadeList const> find_matching_font_weight_descending(Vector<MatchingFontCandidate> const& candidates, int target_weight, float font_size_in_pt, Gfx::FontVariationSettings const& variations, FontFeatureData const& font_feature_data, HashMap<FontFeatureValueKey, Vector<u32>> const& font_feature_values, bool inclusive) const;
-    NonnullRefPtr<Gfx::FontCascadeList const> compute_font_for_style_values_impl(ReadonlySpan<ComputedFontFamily const> font_families, CSSPixels const& font_size, int font_slope, double font_weight, Percentage const& font_width, FontOpticalSizing font_optical_sizing, HashMap<Utf16FlyString, double> const& font_variation_settings, FontFeatureData const& font_feature_data) const;
-    RefPtr<Gfx::FontCascadeList const> font_matching_algorithm(Utf16FlyString const& family_name, int weight, Percentage const& font_width, int slope, float font_size_in_pt, Gfx::FontVariationSettings const& variations, FontFeatureData const& font_feature_data, HashMap<FontFeatureValueKey, Vector<u32>> const& font_feature_values) const;
-
-    HashMap<FontFeatureValueKey, Vector<u32>> const& font_feature_values_for_family(Utf16FlyString const& family_name) const;
-
-    GC::Ptr<DOM::Document> m_document;
-
-    HashMap<FontFaceKey, Vector<NonnullRefPtr<FontFaceState>>> m_font_faces;
-    HashMap<String, GC::Ref<FontLoader>> m_loaders_by_source;
-
-    mutable HashMap<ComputedFontCacheKey, NonnullRefPtr<Gfx::FontCascadeList const>> m_computed_font_cache;
-    mutable HashMap<Utf16FlyString, HashMap<FontFeatureValueKey, Vector<u32>>> m_font_feature_values_cache;
-
-    bool m_has_completed_initial_paint { false };
-    bool m_initial_paint_had_pending_fonts { false };
-    u32 m_font_face_change_batch_depth { 0 };
-    u64 m_environment_generation { 1 };
-    Vector<Utf16FlyString> m_batched_font_face_change_families;
-};
+// Requests the loads that render passes wanted, and answers whether any face was requested; see
+// Bindings/Rust/src/css/font_face.rs.
+bool web_css_request_wanted_pending_faces();
+}
 
 }

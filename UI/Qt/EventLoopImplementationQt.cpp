@@ -6,11 +6,14 @@
 
 #include <AK/HashMap.h>
 #include <AK/IDAllocator.h>
+#include <AK/Math.h>
 #include <AK/Mutex.h>
 #include <AK/MutexProtected.h>
 #include <AK/RWLock.h>
 #include <AK/Singleton.h>
 #include <AK/TemporaryChange.h>
+#include <AK/ThreadID.h>
+#include <AK/Time.h>
 #include <AK/kmalloc.h>
 #include <LibCore/Event.h>
 #include <LibCore/EventReceiver.h>
@@ -29,7 +32,10 @@
 #include <QThread>
 #include <QTimer>
 #if defined(AK_OS_WINDOWS)
+#    include <AK/Atomic.h>
 #    include <AK/Windows.h>
+#    include <LibCore/Process.h>
+#    include <QPointer>
 #    include <QWinEventNotifier>
 #endif
 
@@ -39,13 +45,91 @@ constexpr bool AllocatedWithSystemAllocator<QEventLoop> = true;
 template<>
 constexpr bool AllocatedWithSystemAllocator<QSocketNotifier> = true;
 
+template<>
+constexpr bool AllocatedWithSystemAllocator<QObject> = true;
+
+#if defined(AK_OS_WINDOWS)
 namespace Ladybird {
+
+class PipeNotifier;
+
+}
+
+template<>
+constexpr bool AllocatedWithSystemAllocator<Ladybird::PipeNotifier> = true;
+#endif
+
+namespace Ladybird {
+
+static void qt_notifier_activated(Core::Notifier&);
+
+#if defined(AK_OS_WINDOWS)
+
+// QSocketNotifier watches only a socket on Windows. A pipe is watched by a zero-byte overlapped read of it, which ends
+// once there is something to read or the pipe is broken, and signals the event this waits on.
+class PipeNotifier final : public QWinEventNotifier {
+public:
+    explicit PipeNotifier(Core::Notifier& notifier)
+        : QWinEventNotifier(CreateEvent(nullptr, FALSE, FALSE, nullptr))
+        , m_pipe(reinterpret_cast<::HANDLE>(notifier.native_handle()))
+    {
+        VERIFY(handle());
+        QObject::connect(this, &QWinEventNotifier::activated, this, [self = QPointer<PipeNotifier>(this), weak_notifier = notifier.make_weak_ptr()] {
+            if (auto notifier = weak_notifier.strong_ref())
+                qt_notifier_activated(static_cast<Core::Notifier&>(*notifier));
+            // The reader may have unregistered this, and so deleted it, from within the activation.
+            if (self)
+                self->read_until_readable();
+        });
+        read_until_readable();
+    }
+
+    ~PipeNotifier()
+    {
+        setEnabled(false);
+        cancel_read();
+        CloseHandle(handle());
+    }
+
+private:
+    void read_until_readable()
+    {
+        static u8 s_zero_byte_buffer;
+        m_read = {};
+        m_read.hEvent = handle();
+        m_read_is_pending = false;
+        if (ReadFile(m_pipe, &s_zero_byte_buffer, 0, nullptr, &m_read))
+            return;
+        if (GetLastError() == ERROR_IO_PENDING) {
+            m_read_is_pending = true;
+            return;
+        }
+        // A read that fails at once, as one does at the end of the pipe, does not set the event, but the reader must
+        // still be activated to see it.
+        SetEvent(handle());
+    }
+
+    void cancel_read()
+    {
+        if (!m_read_is_pending || HasOverlappedIoCompleted(&m_read))
+            return;
+        CancelIoEx(m_pipe, &m_read);
+        // The read must have stopped writing to m_read before it can be freed.
+        while (!HasOverlappedIoCompleted(&m_read))
+            WaitForSingleObject(handle(), INFINITE);
+    }
+
+    ::HANDLE m_pipe { nullptr };
+    OVERLAPPED m_read {};
+    bool m_read_is_pending { false };
+};
+
+#endif
 
 struct ThreadData;
 static thread_local OwnPtr<ThreadData> s_this_thread_data;
-static HashMap<pthread_t, ThreadData*> s_thread_data;
+static HashMap<AK::ThreadID, ThreadData*> s_thread_data;
 static RWLock s_thread_data_lock;
-static thread_local Optional<pthread_t> s_thread_id;
 #if defined(AK_OS_WINDOWS)
 static MutexProtected<HashMap<pid_t, QWinEventNotifier*>> s_processes;
 #endif
@@ -55,17 +139,15 @@ struct ThreadData {
 
     static ThreadData& the()
     {
-        if (!s_thread_id.has_value())
-            s_thread_id = pthread_self();
         if (!s_this_thread_data) {
             s_this_thread_data = make<ThreadData>();
             RWLockLocker<RWLock::Mode::Write> locker(s_thread_data_lock);
-            s_thread_data.set(s_thread_id.value(), s_this_thread_data.ptr());
+            s_thread_data.set(AK::ThreadID::current(), s_this_thread_data.ptr());
         }
         return *s_this_thread_data;
     }
 
-    static ThreadData* for_thread(pthread_t thread_id)
+    static ThreadData* for_thread(AK::ThreadID thread_id)
     {
         RWLockLocker<RWLock::Mode::Read> locker(s_thread_data_lock);
         return s_thread_data.get(thread_id).value_or(nullptr);
@@ -73,12 +155,13 @@ struct ThreadData {
 
     ~ThreadData()
     {
+        Core::ThreadEventQueue::destroy_current();
         RWLockLocker<RWLock::Mode::Write> locker(s_thread_data_lock);
-        s_thread_data.remove(s_thread_id.value());
+        s_thread_data.remove(AK::ThreadID::current());
     }
 
     Mutex mutex;
-    HashMap<Core::Notifier*, NonnullOwnPtr<QSocketNotifier>> notifiers;
+    HashMap<Core::Notifier*, NonnullOwnPtr<QObject>> notifiers;
 };
 
 class QtEventLoopManagerEvent final : public QEvent {
@@ -227,6 +310,21 @@ static void dispatch_signal(int signal_number)
     }
 }
 
+#if defined(AK_OS_WINDOWS)
+static Array<Atomic<u32>, NSIG> s_pending_signal_counts;
+
+static void dispatch_pending_signals()
+{
+    for (int signal_number = 1; signal_number < NSIG; ++signal_number) {
+        auto pending_count = s_pending_signal_counts[signal_number].exchange(0, AK::MemoryOrder::memory_order_acq_rel);
+        for (u32 i = 0; i < pending_count; ++i)
+            dispatch_signal(signal_number);
+    }
+    if (auto* event_dispatcher = QAbstractEventDispatcher::instance())
+        event_dispatcher->wakeUp();
+}
+#endif
+
 EventLoopImplementationQt::EventLoopImplementationQt()
     : m_event_loop(make<QEventLoop>())
     , m_event_dispatcher(QAbstractEventDispatcher::instance())
@@ -300,24 +398,24 @@ void EventLoopImplementationQt::set_main_loop()
     event_loop_manager.set_main_loop_signal_notifiers({});
 }
 
-static void qt_timer_fired(Core::EventReceiver& object)
+static void qt_timer_fired(Core::EventReceiver& object, u64 timer_generation)
 {
-    Core::TimerEvent event;
+    Core::TimerEvent event { timer_generation };
     object.dispatch_event(event);
 }
 
-intptr_t EventLoopManagerQt::register_timer(Core::EventReceiver& object, int milliseconds, bool should_reload)
+intptr_t EventLoopManagerQt::register_timer(Core::EventReceiver& object, AK::Duration interval, bool should_reload)
 {
     auto timer = new QTimer;
     timer->setTimerType(Qt::PreciseTimer);
-    timer->setInterval(milliseconds);
+    timer->setInterval(AK::clamp_to<int>(interval.to_ceiled_milliseconds()));
     timer->setSingleShot(!should_reload);
     auto weak_object = object.make_weak_ptr();
-    QObject::connect(timer, &QTimer::timeout, [weak_object = move(weak_object)] {
+    QObject::connect(timer, &QTimer::timeout, [weak_object = move(weak_object), timer_generation = object.timer_generation()] {
         auto object = weak_object.strong_ref();
         if (!object)
             return;
-        qt_timer_fired(*object);
+        qt_timer_fired(*object, timer_generation);
     });
     timer->start();
     return bit_cast<intptr_t>(timer);
@@ -335,7 +433,7 @@ static void qt_notifier_activated(Core::Notifier& notifier)
     notifier.dispatch_event(event);
 }
 
-void EventLoopManagerQt::register_notifier(Core::Notifier& notifier)
+static NonnullOwnPtr<QObject> make_socket_notifier(Core::Notifier& notifier)
 {
     QSocketNotifier::Type type;
     switch (notifier.type()) {
@@ -349,18 +447,39 @@ void EventLoopManagerQt::register_notifier(Core::Notifier& notifier)
         TODO();
     }
 
-    auto socket_notifier = make<QSocketNotifier>(notifier.fd(), type);
+    auto socket_notifier = make<QSocketNotifier>(static_cast<qintptr>(notifier.native_handle()), type);
     QObject::connect(socket_notifier, &QSocketNotifier::activated, [weak_notifier = notifier.make_weak_ptr()] {
         if (auto notifier = weak_notifier.strong_ref())
             qt_notifier_activated(static_cast<Core::Notifier&>(*notifier));
     });
+    return socket_notifier;
+}
+
+void EventLoopManagerQt::register_notifier(Core::Notifier& notifier)
+{
+    NonnullOwnPtr<QObject> qt_notifier = [&]() -> NonnullOwnPtr<QObject> {
+#if defined(AK_OS_WINDOWS)
+        switch (notifier.kind()) {
+        case Core::Notifier::Kind::Socket:
+            return make_socket_notifier(notifier);
+        case Core::Notifier::Kind::Pipe:
+            VERIFY(notifier.type() == Core::Notifier::Type::Read);
+            return make<PipeNotifier>(notifier);
+        case Core::Notifier::Kind::WaitableObject:
+            TODO();
+        }
+        VERIFY_NOT_REACHED();
+#else
+        return make_socket_notifier(notifier);
+#endif
+    }();
 
     {
         auto& thread_data = ThreadData::the();
         MutexLocker locker(thread_data.mutex);
-        thread_data.notifiers.set(&notifier, move(socket_notifier));
+        thread_data.notifiers.set(&notifier, move(qt_notifier));
     }
-    notifier.set_owner_thread(s_thread_id.value());
+    notifier.set_owner_thread(AK::ThreadID::current());
 }
 
 void EventLoopManagerQt::unregister_notifier(Core::Notifier& notifier)
@@ -379,9 +498,15 @@ void EventLoopManagerQt::unregister_notifier(Core::Notifier& notifier)
 void EventLoopManagerQt::handle_signal(int signal_number)
 {
     auto& that = static_cast<EventLoopManagerQt&>(Core::EventLoopManager::the());
+#if defined(AK_OS_WINDOWS)
+    (void)signal(signal_number, handle_signal);
+    s_pending_signal_counts[signal_number].fetch_add(1, AK::MemoryOrder::memory_order_release);
+    SetEvent(that.m_signal_event.native());
+#else
     // https://gcc.gnu.org/bugzilla/show_bug.cgi?id=66425
     // Apparently warn_unused_result ignoring (void) casts is a feature
-    [[maybe_unused]] auto _ = ::write(that.m_signal_socket_fds[1], &signal_number, sizeof(signal_number));
+    [[maybe_unused]] auto _ = ::send(that.m_signal_sockets[1].native(), reinterpret_cast<char const*>(&signal_number), sizeof(signal_number), 0);
+#endif
 }
 
 int EventLoopManagerQt::register_signal(int signal_number, Function<void(int)> handler)
@@ -418,34 +543,42 @@ void EventLoopManagerQt::unregister_signal(int handler_id)
 
 #if defined(AK_OS_WINDOWS)
 
-void EventLoopManagerQt::register_process(pid_t pid, ESCAPING Function<void(pid_t)> exit_handler)
+ErrorOr<void> EventLoopManagerQt::register_process(Core::Process const& process, ESCAPING Function<void(pid_t, Optional<int> exit_code)> exit_handler)
 {
+    HANDLE process_handle = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), process.handle().native(), GetCurrentProcess(), &process_handle, SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0))
+        return Error::from_windows_error();
+
+    auto pid = process.pid();
     s_processes.with_locked([&](auto& processes) {
-        if (processes.contains(pid))
+        if (processes.contains(pid)) {
+            CloseHandle(process_handle);
             return;
+        }
 
-        HANDLE process_handle = OpenProcess(SYNCHRONIZE, FALSE, pid);
-        VERIFY(process_handle);
-
-        auto* process = new QWinEventNotifier(process_handle);
-        QObject::connect(process, &QWinEventNotifier::activated, process, [process, process_id = pid, exit_handler = move(exit_handler), process_handle = process_handle](HANDLE terminated_process_handle) {
+        auto* notifier = new QWinEventNotifier(process_handle);
+        QObject::connect(notifier, &QWinEventNotifier::activated, notifier, [notifier, process_id = pid, exit_handler = move(exit_handler), process_handle = process_handle](HANDLE terminated_process_handle) {
             if (process_handle != terminated_process_handle)
                 return;
 
             s_processes.with_locked([&](auto& processes) {
                 auto maybe_process = processes.take(process_id);
                 if (maybe_process.has_value())
-                    VERIFY(maybe_process.value() == process);
+                    VERIFY(maybe_process.value() == notifier);
             });
 
-            process->setEnabled(false);
+            Optional<int> exit_code;
+            if (DWORD code = 0; GetExitCodeProcess(process_handle, &code))
+                exit_code = static_cast<int>(code);
+            notifier->setEnabled(false);
             CloseHandle(process_handle);
-            process->deleteLater();
-            exit_handler(process_id);
+            notifier->deleteLater();
+            exit_handler(process_id, exit_code);
         });
 
-        processes.set(pid, process);
+        processes.set(pid, notifier);
     });
+    return {};
 }
 
 void EventLoopManagerQt::unregister_process(pid_t pid)
@@ -490,24 +623,35 @@ bool EventLoopManagerQt::event_target_received_event(Badge<EventLoopImplementati
 
 EventLoopManagerQt::EventLoopManagerQt()
     : m_main_thread_event_target(make<EventLoopImplementationQtEventTarget>())
+#if defined(AK_OS_WINDOWS)
+    , m_signal_event(Core::Handle::adopt(CreateEventW(nullptr, FALSE, FALSE, nullptr)))
+#endif
 {
+#if defined(AK_OS_WINDOWS)
+    VERIFY(m_signal_event.is_valid());
+#endif
 }
 
 void EventLoopManagerQt::set_main_loop_signal_notifiers(Badge<EventLoopImplementationQt>)
 {
-#if defined(AK_OS_LINUX)
-    constexpr auto socket_type = SOCK_STREAM | SOCK_CLOEXEC;
+#if defined(AK_OS_WINDOWS)
+    delete m_signal_event_notifier;
+    m_signal_event_notifier = new QWinEventNotifier(m_signal_event.native());
+    QObject::connect(m_signal_event_notifier, &QWinEventNotifier::activated, &dispatch_pending_signals);
 #else
+#    if defined(AK_OS_LINUX)
+    constexpr auto socket_type = SOCK_STREAM | SOCK_CLOEXEC;
+#    else
     constexpr auto socket_type = SOCK_STREAM;
-#endif
-    MUST(Core::System::socketpair(AF_LOCAL, socket_type, 0, m_signal_socket_fds));
-    m_signal_socket_notifier = new QSocketNotifier(m_signal_socket_fds[0], QSocketNotifier::Read);
+#    endif
+    m_signal_sockets = MUST(Core::System::socketpair(AF_LOCAL, socket_type, 0));
+    m_signal_socket_notifier = new QSocketNotifier(static_cast<qintptr>(m_signal_sockets[0].native()), QSocketNotifier::Read);
     QObject::connect(m_signal_socket_notifier, &QSocketNotifier::activated, [this] {
         int signal_number = {};
         ssize_t nread;
         do {
             errno = 0;
-            nread = read(this->m_signal_socket_fds[0], &signal_number, sizeof(signal_number));
+            nread = ::recv(this->m_signal_sockets[0].native(), reinterpret_cast<char*>(&signal_number), sizeof(signal_number), 0);
             if (nread >= 0)
                 break;
         } while (errno == EINTR);
@@ -515,13 +659,16 @@ void EventLoopManagerQt::set_main_loop_signal_notifiers(Badge<EventLoopImplement
         dispatch_signal(signal_number);
     });
     m_signal_socket_notifier->setEnabled(true);
+#endif
 }
 
 EventLoopManagerQt::~EventLoopManagerQt()
 {
+#if defined(AK_OS_WINDOWS)
+    delete m_signal_event_notifier;
+#else
     delete m_signal_socket_notifier;
-    ::close(m_signal_socket_fds[0]);
-    ::close(m_signal_socket_fds[1]);
+#endif
 }
 
 NonnullOwnPtr<Core::EventLoopImplementation> EventLoopManagerQt::make_implementation()
@@ -530,23 +677,3 @@ NonnullOwnPtr<Core::EventLoopImplementation> EventLoopManagerQt::make_implementa
 }
 
 }
-
-#if defined(AK_OS_WINDOWS)
-namespace AK {
-
-template<>
-struct Traits<pthread_t> : public DefaultTraits<pthread_t> {
-    static unsigned hash(pthread_t thread_id)
-    {
-        return Traits<intptr_t>::hash(reinterpret_cast<intptr_t>(thread_id.p));
-    }
-
-    static constexpr bool equals(pthread_t a, pthread_t b)
-    {
-        return Traits<intptr_t>::equals(reinterpret_cast<intptr_t>(a.p), reinterpret_cast<intptr_t>(b.p));
-    }
-};
-
-}
-
-#endif
