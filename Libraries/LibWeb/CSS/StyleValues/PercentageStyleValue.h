@@ -10,25 +10,25 @@
 #pragma once
 
 #include <LibWeb/CSS/Percentage.h>
-#include <LibWeb/CSS/StyleValues/DimensionStyleValue.h>
+#include <LibWeb/CSS/StyleValues/StyleValue.h>
 
 namespace Web::CSS {
 
-class PercentageStyleValue final : public DimensionStyleValue {
+class PercentageStyleValue final : public StyleValue {
 public:
     static ValueComparingNonnullRefPtr<PercentageStyleValue const> create(Percentage percentage)
     {
         // The 0%, 50% and 100% values dominate real-world percentages, so they are interned.
         if (percentage.value() == 0) {
-            static auto const& zero_instance = adopt_ref(*new (nothrow) PercentageStyleValue(Percentage(0))).leak_ref();
+            static auto const& zero_instance = *make_immortal(new (nothrow) PercentageStyleValue(Percentage(0)));
             return zero_instance;
         }
         if (percentage.value() == 50) {
-            static auto const& fifty_instance = adopt_ref(*new (nothrow) PercentageStyleValue(Percentage(50))).leak_ref();
+            static auto const& fifty_instance = *make_immortal(new (nothrow) PercentageStyleValue(Percentage(50)));
             return fifty_instance;
         }
         if (percentage.value() == 100) {
-            static auto const& hundred_instance = adopt_ref(*new (nothrow) PercentageStyleValue(Percentage(100))).leak_ref();
+            static auto const& hundred_instance = *make_immortal(new (nothrow) PercentageStyleValue(Percentage(100)));
             return hundred_instance;
         }
         return adopt_ref(*new (nothrow) PercentageStyleValue(move(percentage)));
@@ -36,19 +36,18 @@ public:
     virtual ~PercentageStyleValue() override = default;
 
     Percentage percentage() const { return Percentage(m_value->percentage.value); }
-    virtual double raw_value() const override { return m_value->percentage.value; }
-    virtual Utf16FlyString unit_name() const override { return "percent"_utf16_fly_string; }
+    double raw_value() const { return m_value->percentage.value; }
 
 private:
     friend class StyleValue;
 
     explicit PercentageStyleValue(StyleValueFFI::StyleValueData const* data)
-        : DimensionStyleValue(Type::Percentage, data)
+        : StyleValue(Type::Percentage, data)
     {
     }
 
     PercentageStyleValue(Percentage&& percentage)
-        : DimensionStyleValue(Type::Percentage, StyleValueFFI::rust_style_value_create_percentage(percentage.value()))
+        : StyleValue(Type::Percentage, StyleValueFFI::rust_style_value_create_percentage(percentage.value()))
     {
     }
 };

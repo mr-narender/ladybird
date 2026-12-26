@@ -1,119 +1,41 @@
 /*
  * Copyright (c) 2023, Tim Flynn <trflynn89@serenityos.org>
+ * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibGC/Heap.h>
 #include <LibWeb/HTML/AudioTrackList.h>
-#include <LibWeb/HTML/EventNames.h>
+#include <LibWeb/HTML/HTMLMediaElement.h>
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(AudioTrackList);
-
-AudioTrackList::AudioTrackList()
-    : DOM::EventTarget()
-{
+extern "C" {
+// Defined in Bindings/Rust/src/html/audio_track_list.rs.
+AudioTrackList* web_rust_audio_track_list_create(HTMLMediaElement*);
+DOM::EventTarget* web_rust_audio_track_list_event_target(AudioTrackList const*);
+size_t web_rust_audio_track_list_length(AudioTrackList const*);
+bool web_rust_audio_track_list_has_enabled_track(AudioTrackList const*);
 }
 
-GC::Ref<AudioTrackList> AudioTrackList::create()
+GC::Ref<AudioTrackList> AudioTrackList::create(GC::Ptr<HTMLMediaElement> media_element)
 {
-    return GC::Heap::the().allocate<AudioTrackList>();
+    return *web_rust_audio_track_list_create(media_element.ptr());
 }
 
-GC::Ptr<AudioTrack> AudioTrackList::item(size_t index) const
+GC::Ref<DOM::EventTarget> AudioTrackList::event_target() const
 {
-    // To determine the value of an indexed property for a given index index in an AudioTrackList or VideoTrackList
-    // object list, the user agent must return the AudioTrack or VideoTrack object that represents the indexth track
-    // in list.
-    if (index >= m_audio_tracks.size())
-        return nullptr;
-
-    return m_audio_tracks.at(index);
+    return *web_rust_audio_track_list_event_target(this);
 }
 
-void AudioTrackList::add_track(GC::Ref<AudioTrack> audio_track)
+size_t AudioTrackList::length() const
 {
-    m_audio_tracks.append(audio_track);
-    audio_track->set_audio_track_list({}, this);
-}
-
-void AudioTrackList::remove_all_tracks()
-{
-    for (auto& audio_track : m_audio_tracks) {
-        audio_track->set_enabled(false);
-        audio_track->set_audio_track_list({}, nullptr);
-    }
-    m_audio_tracks.clear();
-}
-
-// https://html.spec.whatwg.org/multipage/media.html#dom-audiotracklist-gettrackbyid
-GC::Ptr<AudioTrack> AudioTrackList::get_track_by_id(Utf16View id) const
-{
-    // The AudioTrackList getTrackById(id) and VideoTrackList getTrackById(id) methods must return the first AudioTrack
-    // or VideoTrack object (respectively) in the AudioTrackList or VideoTrackList object (respectively) whose identifier
-    // is equal to the value of the id argument (in the natural order of the list, as defined above).
-    auto it = m_audio_tracks.find_if([&](auto const& audio_track) {
-        return audio_track->id() == id;
-    });
-
-    // When no tracks match the given argument, the methods must return null.
-    if (it == m_audio_tracks.end())
-        return nullptr;
-
-    return *it;
+    return web_rust_audio_track_list_length(this);
 }
 
 bool AudioTrackList::has_enabled_track() const
 {
-    auto it = m_audio_tracks.find_if([&](auto const& audio_track) {
-        return audio_track->enabled();
-    });
-
-    return it != m_audio_tracks.end();
-}
-
-// https://html.spec.whatwg.org/multipage/media.html#handler-tracklist-onchange
-void AudioTrackList::set_onchange(WebIDL::CallbackType* event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::change, event_handler);
-}
-
-// https://html.spec.whatwg.org/multipage/media.html#handler-tracklist-onchange
-WebIDL::CallbackType* AudioTrackList::onchange()
-{
-    return event_handler_attribute(HTML::EventNames::change);
-}
-
-// https://html.spec.whatwg.org/multipage/media.html#handler-tracklist-onaddtrack
-void AudioTrackList::set_onaddtrack(WebIDL::CallbackType* event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::addtrack, event_handler);
-}
-
-// https://html.spec.whatwg.org/multipage/media.html#handler-tracklist-onaddtrack
-WebIDL::CallbackType* AudioTrackList::onaddtrack()
-{
-    return event_handler_attribute(HTML::EventNames::addtrack);
-}
-
-// https://html.spec.whatwg.org/multipage/media.html#handler-tracklist-onremovetrack
-void AudioTrackList::set_onremovetrack(WebIDL::CallbackType* event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::removetrack, event_handler);
-}
-
-// https://html.spec.whatwg.org/multipage/media.html#handler-tracklist-onremovetrack
-WebIDL::CallbackType* AudioTrackList::onremovetrack()
-{
-    return event_handler_attribute(HTML::EventNames::removetrack);
-}
-
-void AudioTrackList::visit_edges(JS::Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    visitor.visit(m_audio_tracks);
+    return web_rust_audio_track_list_has_enabled_track(this);
 }
 
 }

@@ -21,10 +21,10 @@ use super::ir::{
 };
 use crate::CompileOptions;
 #[cfg(test)]
-use crate::frontend::layout::KnownLayoutConstant;
+use crate::ObjectFormat;
 #[cfg(test)]
-use crate::{Architecture, ObjectFormat};
-use crate::{CompileError, CompileStage};
+use crate::frontend::layout::KnownLayoutConstant;
+use crate::{Architecture, CompileError, CompileStage};
 
 fn finalize_function_for_target(
     mut function: AllocatedFunction,
@@ -41,10 +41,16 @@ fn finalize_function_for_target(
     // rather than being copied out of. Whole cold handlers use the same layout;
     // the emitter places both parts together in the cold region.
     let (hot, cold) = std::mem::take(&mut function.cfg).linearize_hot_and_cold(&layout);
-    let hot_instructions = finalize_instructions(hot, backend, &mut emit)?;
+    let mut hot_instructions = finalize_instructions(hot, backend, &mut emit)?;
     let mut cold_instructions = finalize_instructions(cold, backend, &mut emit)?;
 
     cold_instructions.extend(emit.cold);
+    if options.target.architecture == Architecture::Aarch64 {
+        for instructions in [&mut hot_instructions, &mut cold_instructions] {
+            super::aarch64::peephole::fold_copies_into_updates(instructions);
+            super::aarch64::peephole::fuse_bitfield_extracts(instructions);
+        }
+    }
     let assertion_traps = emit.assertion_traps;
     let machine = MachineFunction {
         id: function.id,
@@ -65,7 +71,12 @@ fn finalize_function(function: AllocatedFunction, runtime: &RuntimeConstants) ->
             object_format: ObjectFormat::Elf,
         },
         has_jscvt: false,
+        has_lzcnt: false,
+        has_bmi1: false,
+        has_lse: false,
         enable_assertions: false,
+        profiling: false,
+        profile: crate::Profile::JavaScript,
     };
     finalize_function_for_target(function, runtime, &options)
 }
@@ -83,15 +94,21 @@ pub(crate) fn finalize_program(
         ));
     }
     let runtime = program.runtime;
-    let functions = program
+    let mut functions = program
         .functions
         .into_iter()
         .map(|function| finalize_function_for_target(function, &runtime, options))
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<Vec<_>, _>>()?;
+    if target.architecture == Architecture::Aarch64 {
+        super::aarch64::branch_range::expand_distant_bit_branches(&mut functions)?;
+    }
     let machine = MachineProgram {
         runtime,
         dispatch_handlers: program.dispatch_handlers,
+        dispatch: program.dispatch,
         target,
+        profile: options.profile,
+        profiling: options.profiling,
         functions,
     };
     super::machine_verify::verify_program(&machine)?;
@@ -175,6 +192,10 @@ fn finalize_value_operation(
         Operation::UnboxObject => {
             let [destination, source] = operands.physical_registers();
             backend.unbox_object(emit, destination, source)?;
+        }
+        Operation::DecompressCellPointer { nullable } => {
+            let [destination, source] = operands.physical_registers();
+            backend.decompress_cell_pointer(emit, destination, source, nullable);
         }
         _ => unreachable!(),
     }
@@ -310,6 +331,14 @@ fn finalize_instruction(
         return Ok(());
     }
 
+    if let Operation::Branch(BranchOperation::OrderedFloat(comparison)) = operation {
+        let operands = &instruction.operands;
+        let [lhs, rhs] = [operands.physical_register(0), operands.physical_register(1)];
+        let target = operands.label(2);
+        emit.last_fp_compare = None;
+        return backend.branch_ordered_float(emit, lhs, rhs, comparison, &target);
+    }
+
     if let Operation::Branch(BranchOperation::Float(condition)) = operation {
         finalize_float_branch(backend, emit, condition, &instruction.operands);
         return Ok(());
@@ -372,6 +401,7 @@ fn finalize_instruction(
             backend.finalize_effective_address(emit, opcode, operands)?;
         }
         Operation::LoadVm => backend.finalize_vm_load(emit, operands),
+        Operation::AndCageOffsetMask => backend.finalize_cage_offset_mask(emit, operands),
         Operation::LoadProgramCounter => backend.finalize_program_counter_load(emit, operands),
         Operation::Call(kind) => finalize_call(backend, emit, kind, operands)?,
         Operation::Control(
@@ -382,6 +412,9 @@ fn finalize_instruction(
         Operation::Control(ControlOperation::GotoHandler) => {
             backend.goto_handler(emit, operands)?;
         }
+        Operation::Control(ControlOperation::DispatchSecondary) => {
+            backend.dispatch_secondary(emit, operands)?;
+        }
         Operation::Control(ControlOperation::JumpBytecode) => {
             backend.goto_bytecode_target(emit, operands)?;
         }
@@ -390,6 +423,9 @@ fn finalize_instruction(
         }
         Operation::Store64IndexedOffset => backend.finalize_indexed_offset_store(emit, operands),
         Operation::Increment32Memory => backend.finalize_memory_increment(emit, operands)?,
+        Operation::MemoryUpdate { operation, width } => {
+            backend.finalize_memory_update(emit, operation, width, operands)?;
+        }
         Operation::Memory(MemoryOperation::Load { width, signed, .. }) => {
             backend.finalize_scalar_load(emit, opcode, width, signed, operands)?;
         }
@@ -404,6 +440,9 @@ fn finalize_instruction(
         }
         Operation::StorePairIndexed(width) => {
             backend.finalize_pair_store(emit, width, true, operands)?;
+        }
+        Operation::AllBitsBranch { width, condition } => {
+            backend.finalize_all_bits_branch(emit, width, condition, operands)?;
         }
         Operation::Or32Branch(condition) => {
             backend.finalize_or32_branch(emit, condition, operands)?;
@@ -427,13 +466,17 @@ fn finalize_instruction(
         | Operation::ToggleBit
         | Operation::ClearBit
         | Operation::ExtractTag
-        | Operation::UnboxObject => {
+        | Operation::UnboxObject
+        | Operation::DecompressCellPointer { .. } => {
             finalize_value_operation(backend, emit, operation, operands)?;
         }
         Operation::Cold => {
             return emit.error("operation Cold was not expanded into legal machine instructions");
         }
         Operation::Modulo(width) => backend.finalize_divide(emit, width, operands),
+        Operation::Numeric(operation) => backend.finalize_numeric(emit, operation, operands)?,
+        Operation::Vector(operation) => backend.finalize_vector(emit, operation, operands)?,
+        Operation::Atomic(operation) => backend.finalize_atomic(emit, operation, operands)?,
         _ => emit.output.push(MachineInstruction {
             opcode,
             operands: instruction.operands,
@@ -486,7 +529,12 @@ mod tests {
                 object_format: ObjectFormat::Elf,
             },
             has_jscvt: false,
+            has_lzcnt: false,
+            has_bmi1: false,
+            has_lse: false,
             enable_assertions: false,
+            profiling: false,
+            profile: crate::Profile::JavaScript,
         }
     }
 

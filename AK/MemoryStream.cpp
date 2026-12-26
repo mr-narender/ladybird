@@ -140,7 +140,10 @@ void AllocatingMemoryStream::close()
 
 ErrorOr<void> AllocatingMemoryStream::append_new_chunk()
 {
-    auto new_chunk = adopt_own_if_nonnull(new (nothrow) Chunk);
+    auto storage = adopt_own_if_nonnull(new (nothrow) Array<u8, CHUNK_SIZE>);
+    if (!storage)
+        return Error::from_errno(ENOMEM);
+    auto new_chunk = adopt_own_if_nonnull(new (nothrow) Chunk { storage.release_nonnull(), {} });
     if (!new_chunk)
         return Error::from_errno(ENOMEM);
 
@@ -168,42 +171,13 @@ void AllocatingMemoryStream::pop_head_chunk()
     m_head_read_offset = 0;
 }
 
-ReadonlyBytes AllocatingMemoryStream::peek_some_contiguous() const
-{
-    if (!m_head)
-        return {};
-    auto const end = (m_head.ptr() == m_tail) ? m_tail_write_offset : CHUNK_SIZE;
-    return ReadonlyBytes { m_head->data + m_head_read_offset, end - m_head_read_offset };
-}
-
-void AllocatingMemoryStream::peek_some(Bytes bytes) const
-{
-    size_t read_bytes = 0;
-    auto const* chunk = m_head.ptr();
-    auto chunk_offset = m_head_read_offset;
-
-    while (chunk && read_bytes < bytes.size()) {
-        auto const end = (chunk == m_tail) ? m_tail_write_offset : CHUNK_SIZE;
-        ReadonlyBytes available { chunk->data + chunk_offset, end - chunk_offset };
-
-        auto copied = available.copy_trimmed_to(bytes.slice(read_bytes));
-        read_bytes += copied;
-
-        if (copied < available.size())
-            break;
-
-        chunk = chunk->next.ptr();
-        chunk_offset = 0;
-    }
-}
-
 ErrorOr<Bytes> AllocatingMemoryStream::read_some(Bytes bytes)
 {
     size_t read_bytes = 0;
 
     while (read_bytes < bytes.size() && m_head) {
         auto const end = (m_head.ptr() == m_tail) ? m_tail_write_offset : CHUNK_SIZE;
-        ReadonlyBytes available { m_head->data + m_head_read_offset, end - m_head_read_offset };
+        auto available = m_head->data->span().slice(m_head_read_offset, end - m_head_read_offset);
 
         auto copied = available.copy_trimmed_to(bytes.slice(read_bytes));
         read_bytes += copied;
@@ -225,7 +199,7 @@ ErrorOr<size_t> AllocatingMemoryStream::write_some(ReadonlyBytes bytes)
         if (!m_tail || m_tail_write_offset == CHUNK_SIZE)
             TRY(append_new_chunk());
 
-        Bytes tail_remaining { m_tail->data + m_tail_write_offset, CHUNK_SIZE - m_tail_write_offset };
+        auto tail_remaining = m_tail->data->span().slice(m_tail_write_offset);
         auto copied = bytes.slice(written_bytes).copy_trimmed_to(tail_remaining);
 
         m_tail_write_offset += copied;
@@ -273,7 +247,7 @@ ErrorOr<Optional<size_t>> AllocatingMemoryStream::offset_of(ReadonlyBytes needle
     for (auto const* chunk = m_head.ptr(); chunk; chunk = chunk->next.ptr(), ++i) {
         auto const start = (chunk == m_head.ptr()) ? m_head_read_offset : 0;
         auto const end = (chunk == m_tail) ? m_tail_write_offset : CHUNK_SIZE;
-        search_spans[i] = ReadonlyBytes { chunk->data + start, end - start };
+        search_spans[i] = chunk->data->span().slice(start, end - start);
     }
 
     return AK::memmem(search_spans.begin(), search_spans.end(), needle);

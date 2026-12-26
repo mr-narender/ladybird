@@ -6,22 +6,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Bitmap.h>
 #include <AK/Checked.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ShareableBitmap.h>
-#include <LibGfx/SkiaUtils.h>
 
-#include <core/SkBitmap.h>
-#include <core/SkColorSpace.h>
-#include <core/SkImage.h>
-#include <core/SkImageInfo.h>
-#include <core/SkPixmap.h>
 #include <errno.h>
-
-#ifdef AK_OS_MACOS
-#    include <Accelerate/Accelerate.h>
-#endif
 
 namespace Gfx {
 
@@ -172,8 +161,8 @@ ErrorOr<NonnullRefPtr<Gfx::Bitmap>> Bitmap::clone() const
 {
     auto new_bitmap = TRY(Bitmap::create(format(), alpha_type(), size()));
 
-    VERIFY(size_in_bytes() == new_bitmap->size_in_bytes());
-    memcpy(new_bitmap->scanline(0), scanline(0), size_in_bytes());
+    for (int y = 0; y < height(); ++y)
+        memcpy(new_bitmap->scanline_u8(y), scanline_u8(y), new_bitmap->pitch());
 
     return new_bitmap;
 }
@@ -200,33 +189,15 @@ ErrorOr<NonnullRefPtr<Gfx::Bitmap>> Bitmap::cropped(Gfx::IntRect crop, Gfx::Colo
     return new_bitmap;
 }
 
-ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::scaled(int const width, int const height, ScalingMode const scaling_mode) const
-{
-    auto const source_info = SkImageInfo::Make(this->width(), this->height(), to_skia_color_type(format()), to_skia_alpha_type(format(), alpha_type()), nullptr);
-    SkPixmap const source_sk_pixmap(source_info, begin(), pitch());
-    SkBitmap source_sk_bitmap;
-    source_sk_bitmap.installPixels(source_sk_pixmap);
-    source_sk_bitmap.setImmutable();
-
-    auto scaled_bitmap = TRY(Gfx::Bitmap::create(format(), alpha_type(), { width, height }));
-    auto const scaled_info = SkImageInfo::Make(scaled_bitmap->width(), scaled_bitmap->height(), to_skia_color_type(scaled_bitmap->format()), to_skia_alpha_type(scaled_bitmap->format(), scaled_bitmap->alpha_type()), nullptr);
-    SkPixmap const scaled_sk_pixmap(scaled_info, scaled_bitmap->begin(), scaled_bitmap->pitch());
-
-    sk_sp<SkImage> source_sk_image = source_sk_bitmap.asImage();
-    if (!source_sk_image->scalePixels(scaled_sk_pixmap, to_skia_sampling_options(scaling_mode)))
-        return Error::from_string_literal("Unable to scale pixels for bitmap");
-    return scaled_bitmap;
-}
-
 ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::to_bitmap_backed_by_anonymous_buffer() const
 {
     if (m_buffer.is_valid()) {
         // FIXME: The const_cast here is awkward.
         return NonnullRefPtr { const_cast<Bitmap&>(*this) };
     }
-    auto buffer = TRY(Core::AnonymousBuffer::create_with_size(round_up_to_power_of_two(size_in_bytes(), PAGE_SIZE)));
-    auto bitmap = TRY(Bitmap::create_with_anonymous_buffer(format(), alpha_type(), move(buffer), size()));
-    memcpy(bitmap->scanline(0), scanline(0), size_in_bytes());
+    auto bitmap = TRY(Bitmap::create_shareable(format(), alpha_type(), size()));
+    for (int y = 0; y < height(); ++y)
+        memcpy(bitmap->scanline_u8(y), scanline_u8(y), bitmap->pitch());
     return bitmap;
 }
 
@@ -235,14 +206,6 @@ Bitmap::~Bitmap()
     if (m_destruction_callback)
         m_destruction_callback();
     m_data = nullptr;
-}
-
-void Bitmap::strip_alpha_channel()
-{
-    VERIFY(m_format == BitmapFormat::BGRA8888 || m_format == BitmapFormat::BGRx8888);
-    for (BGRA8888& pixel : *this)
-        pixel = 0xff000000 | (pixel & 0xffffff);
-    m_format = BitmapFormat::BGRx8888;
 }
 
 Gfx::ShareableBitmap Bitmap::to_shareable_bitmap() const
@@ -266,9 +229,9 @@ ErrorOr<BackingStore> Bitmap::allocate_backing_store(BitmapFormat format, IntSiz
 
     void* data;
     if (initialize_backing_store == InitializeBackingStore::Yes)
-        data = kcalloc(1, data_size_in_bytes);
+        data = kcalloc(HeapPartition::Buffer, 1, data_size_in_bytes);
     else
-        data = kmalloc(data_size_in_bytes);
+        data = kmalloc(HeapPartition::Buffer, data_size_in_bytes);
     if (data == nullptr)
         return Error::from_errno(errno);
     return BackingStore { data, pitch, data_size_in_bytes };
@@ -315,62 +278,6 @@ Bitmap::DiffResult Bitmap::diff(Bitmap const& other) const
     result.maximum_error = max(maximum_red_green_error, maximum_blue_alpha_error);
 
     return result;
-}
-
-void Bitmap::set_alpha_type_destructive(AlphaType alpha_type)
-{
-    if (alpha_type == m_alpha_type)
-        return;
-
-    if (m_format == BitmapFormat::BGRx8888 || m_format == BitmapFormat::RGBx8888) {
-        m_alpha_type = alpha_type;
-        return;
-    }
-
-#ifdef AK_OS_MACOS
-    vImage_Buffer buf { .data = m_data, .height = vImagePixelCount(height()), .width = vImagePixelCount(width()), .rowBytes = pitch() };
-    vImage_Error err;
-    if (m_alpha_type == AlphaType::Unpremultiplied) {
-        switch (m_format) {
-        case BitmapFormat::BGRA8888:
-            err = vImagePremultiplyData_BGRA8888(&buf, &buf, kvImageNoFlags);
-            break;
-        case BitmapFormat::RGBA8888:
-            err = vImagePremultiplyData_RGBA8888(&buf, &buf, kvImageNoFlags);
-            break;
-        default:
-            VERIFY_NOT_REACHED();
-        }
-    } else {
-        switch (m_format) {
-        case BitmapFormat::BGRA8888:
-            err = vImageUnpremultiplyData_BGRA8888(&buf, &buf, kvImageNoFlags);
-            break;
-        case BitmapFormat::RGBA8888:
-            err = vImageUnpremultiplyData_RGBA8888(&buf, &buf, kvImageNoFlags);
-            break;
-        default:
-            VERIFY_NOT_REACHED();
-        }
-    }
-    VERIFY(err == kvImageNoError);
-#else
-    auto color_type = to_skia_color_type(m_format);
-    auto source_alpha = to_skia_alpha_type(m_format, m_alpha_type);
-    auto destination_alpha = to_skia_alpha_type(m_format, alpha_type);
-
-    auto color_space = SkColorSpace::MakeSRGB();
-
-    auto source_info = SkImageInfo::Make(width(), height(), color_type, source_alpha, color_space);
-    auto destination_info = SkImageInfo::Make(width(), height(), color_type, destination_alpha, color_space);
-
-    SkPixmap src_pixmap(source_info, m_data, pitch());
-    SkPixmap dst_pixmap(destination_info, m_data, pitch());
-
-    bool ok = src_pixmap.readPixels(dst_pixmap);
-    VERIFY(ok);
-#endif
-    m_alpha_type = alpha_type;
 }
 
 }

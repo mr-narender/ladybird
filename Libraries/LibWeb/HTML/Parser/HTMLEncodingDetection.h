@@ -7,12 +7,9 @@
 
 #pragma once
 
-#include <AK/ByteString.h>
 #include <AK/Optional.h>
-#include <LibGC/Ptr.h>
-#include <LibURL/URL.h>
 #include <LibWeb/Forward.h>
-#include <LibWebCommon/MimeSniff/MimeType.h>
+#include <LibWeb/HTML/Parser/RustFFI.h>
 
 namespace Web::HTML {
 
@@ -22,22 +19,6 @@ enum class EncodingConfidence : u8 {
     Irrelevant,
 };
 
-struct EncodingSniffingResult {
-    ByteString encoding;
-    EncodingConfidence confidence;
-};
-
-Optional<StringView> extract_character_encoding_from_meta_element(ByteString const&);
-GC::Ptr<DOM::Attr> prescan_get_attribute(DOM::Document&, ReadonlyBytes input, size_t& position);
-Optional<ByteString> run_prescan_byte_stream_algorithm(DOM::Document&, ReadonlyBytes input);
-Optional<ByteString> run_bom_sniff(ReadonlyBytes input);
-
-// Extracts the rightmost DNS label from a URL's host as a TLD hint for chardetng.
-// Returns an empty string if the host is absent or is an IP address. chardetng treats
-// an absent/empty TLD as equivalent to ".com".
-ByteString extract_tld_hint(URL::URL const&);
-
-EncodingSniffingResult run_encoding_sniffing_algorithm(DOM::Document&, ReadonlyBytes input,
-    Optional<MimeSniff::MimeType> maybe_mime_type = {});
+Optional<StringView> run_prescan_byte_stream_algorithm(ReadonlyBytes input);
 
 }

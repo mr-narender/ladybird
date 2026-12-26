@@ -7,6 +7,8 @@
 #pragma once
 
 #include <AK/Noncopyable.h>
+#include <AK/kmalloc.h>
+#include <LibGC/Forward.h>
 #include <LibGC/Weak.h>
 #include <LibWeb/Forward.h>
 
@@ -19,6 +21,7 @@ enum class DocumentLoadEventDelayerReason {
 
 class DocumentLoadEventDelayer {
     AK_MAKE_NONCOPYABLE(DocumentLoadEventDelayer);
+    AK_ALLOC_WITH_KMALLOC;
 
 public:
     explicit DocumentLoadEventDelayer(Document&, DocumentLoadEventDelayerReason = DocumentLoadEventDelayerReason::Other);
@@ -34,3 +37,6 @@ private:
 };
 
 }
+
+// NB: A delayer holds its document weakly, so a function can capture it without an edge to trace.
+GC_UNTRACED_CAPTURE(Web::DOM::DocumentLoadEventDelayer);

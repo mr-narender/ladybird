@@ -1,0 +1,194 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <Hub/View.h>
+#include <LibCore/GeolocationProvider.h>
+#include <LibIPC/ReplyScope.h>
+#include <LibWebView/CaptureAuthorizer.h>
+#include <LibWebView/DefaultBrowser.h>
+#include <LibWebView/ExtensionPopup.h>
+#include <LibWebView/ExternalURLHandler.h>
+#include <LibWebView/GamepadSource.h>
+#include <LibWebView/MediaSessionCoordinator.h>
+#include <LibWebView/NotificationBackend.h>
+#include <LibWebView/PictureInPictureWindow.h>
+#include <LibWebView/SpellChecker.h>
+#include <LibWebView/Translator.h>
+
+namespace Hub {
+
+// These stand in for what only the UI can do, as it has the windows and the desktop.
+
+class PictureInPictureWindowInUI final : public WebView::PictureInPictureWindow {
+public:
+    PictureInPictureWindowInUI(View&, u64 owner_view_id, Gfx::IntSize video_size, Gfx::IntSize initial_size);
+    virtual ~PictureInPictureWindowInUI() override;
+
+    void did_resize(Gfx::IntSize);
+    void did_close(bool video_keeps_playing);
+
+private:
+    virtual Gfx::IntSize size() const override { return m_size; }
+    virtual String handle() const override { return m_view.handle(); }
+    virtual void hide() override;
+    virtual void set_video_size(Gfx::IntSize) override;
+
+    View& m_view;
+    u64 m_view_id { 0 };
+    Gfx::IntSize m_size;
+};
+
+class ExtensionPopupInUI final : public WebView::ExtensionPopup {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    ExtensionPopupInUI(View&, u64 owner_view_id, String extension_id);
+    virtual ~ExtensionPopupInUI() override;
+
+    virtual WebView::ViewImplementation& view() override { return m_view; }
+
+private:
+    virtual void did_resize(Gfx::IntSize) override;
+    virtual void did_become_ready_to_show() override;
+
+    View& m_view;
+    u64 m_view_id { 0 };
+};
+
+class MediaSessionPlatformBackendInUI final : public WebView::MediaSessionPlatformBackend {
+public:
+    virtual void update(Optional<WebView::NowPlayingState> const&) override;
+};
+
+class NotificationBackendInUI final : public WebView::NotificationBackend {
+public:
+    NotificationBackendInUI();
+    virtual ~NotificationBackendInUI() override;
+
+    static NotificationBackendInUI* the();
+
+private:
+    virtual void show(WebView::PlatformNotification const&) override;
+    virtual void close(u64 id) override;
+};
+
+class GeolocationProviderInUI final : public Core::GeolocationProvider {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    GeolocationProviderInUI();
+    virtual ~GeolocationProviderInUI() override;
+
+    static GeolocationProviderInUI* the();
+
+    void did_change_authorization(Core::GeolocationAuthorization);
+
+    struct Callbacks {
+        AK_ALLOC_WITH_KMALLOC;
+
+        SuccessCallback on_success;
+        ErrorCallback on_error;
+    };
+
+private:
+    virtual ErrorOr<RequestId, Core::GeolocationError> request_current_position(SuccessCallback, ErrorCallback) override;
+    virtual void cancel_current_position_request(RequestId) override;
+    virtual ErrorOr<WatchId, Core::GeolocationError> start_watching_position(SuccessCallback, ErrorCallback) override;
+    virtual void stop_watching_position(WatchId) override;
+    virtual Core::GeolocationAuthorization authorization() const override { return m_authorization; }
+
+    HashMap<RequestId, NonnullOwnPtr<IPC::ReplyScope>> m_position_requests;
+    RequestId m_next_position_request_id { 1 };
+    Core::GeolocationAuthorization m_authorization { Core::GeolocationAuthorization::Unknown };
+};
+
+class CaptureAuthorizerInUI final : public WebView::CaptureAuthorizer {
+private:
+    virtual WebView::CaptureAuthorization authorization(WebView::CaptureDevice) const override;
+    virtual void request_authorization(WebView::CaptureDevice, Function<void(WebView::CaptureAuthorization)> on_complete) override;
+    // NB: The UI opens the system settings itself.
+    virtual void open_system_settings(WebView::CaptureDevice) override { }
+};
+
+class DefaultBrowserInUI final : public WebView::DefaultBrowser {
+private:
+    // The UI reads the status again whenever it may have changed, and tells the Hub.
+    virtual void refresh() override { }
+    virtual void make_default(Function<void(WebView::MakeDefaultBrowserResult const&)> on_complete) override;
+
+    Vector<Function<void(WebView::MakeDefaultBrowserResult const&)>> m_waiting;
+    IPC::ReplyScope m_prompt;
+};
+
+class GamepadSourceInUI final : public WebView::GamepadSource {
+public:
+    GamepadSourceInUI();
+    virtual ~GamepadSourceInUI() override;
+
+    static GamepadSourceInUI* the();
+
+private:
+    virtual bool start() override;
+    virtual void set_polling(bool) override;
+    // NB: The UI reports what changes as it sees it.
+    virtual void poll() override { }
+    virtual void rumble(Web::Gamepad::GamepadHandle, u16 low_frequency_magnitude, u16 high_frequency_magnitude, u32 duration_ms) override;
+    virtual void rumble_triggers(Web::Gamepad::GamepadHandle, u16 left_magnitude, u16 right_magnitude, u32 duration_ms) override;
+};
+
+class TranslatorInUI final : public WebView::Translator {
+public:
+    TranslatorInUI();
+    virtual ~TranslatorInUI() override;
+
+    static TranslatorInUI* the();
+
+private:
+    virtual void detect_language(Web::TranslationLanguageSample const&, Function<void(Optional<String>)> on_complete) override;
+    virtual void target_languages(String const& source_language, Vector<String> const& candidates, Function<void(Vector<TargetLanguage>)> on_complete) override;
+    virtual SessionId create_session(String const& source_language, String const& target_language, bool prefer_higher_quality) override;
+    virtual void choose_session_model_again(SessionId, bool prefer_higher_quality) override;
+    virtual void close_session(SessionId) override;
+    virtual void translate(SessionId, Web::TranslationUnit, Function<void(Optional<Vector<Web::TranslationRun>>)> on_complete) override;
+    virtual void open_language_download_settings() override;
+
+    HashMap<SessionId, NonnullOwnPtr<IPC::ReplyScope>> m_sessions;
+};
+
+class SpellCheckerInUI final : public WebView::SpellChecker {
+public:
+    SpellCheckerInUI(bool learns_for_every_tag, bool can_suggest);
+
+private:
+    virtual DocumentTag create_document_tag() override;
+    virtual void close_document_tag(DocumentTag) override;
+    virtual void check(DocumentTag, Utf16String const& text, Function<void(Vector<Web::SpellingError>)> on_complete) override;
+    virtual void guesses(DocumentTag, Utf16String const& word, Function<void(Vector<Utf16String>)> on_complete) override;
+    virtual void ignore(DocumentTag, Utf16String const& word) override;
+    virtual void learn(DocumentTag, Utf16String const& word) override;
+    virtual bool learns_for_every_tag() const override { return m_learns_for_every_tag; }
+    virtual bool can_suggest() const override { return m_can_suggest; }
+    virtual void suggest(DocumentTag, Utf16String const& text, u32 caret_offset, Function<void(Optional<Web::WritingSuggestion>)> on_complete) override;
+    virtual void find_text_replacement(DocumentTag, Utf16String const& text, Function<void(Optional<Web::TextReplacement>)> on_complete) override;
+
+    bool m_learns_for_every_tag { true };
+    bool m_can_suggest { false };
+};
+
+class ExternalURLHandlerInUI final : public WebView::ExternalURLHandler {
+public:
+    ExternalURLHandlerInUI(u64 handler_id, String application_name, bool is_ladybird);
+    virtual ~ExternalURLHandlerInUI() override;
+
+    virtual void launch(URL::URL const&, LaunchCallback) const override;
+
+private:
+    u64 m_handler_id { 0 };
+};
+
+}

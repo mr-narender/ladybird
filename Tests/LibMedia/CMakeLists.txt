@@ -1,86 +1,42 @@
-include(audio)
+ladybird_test_suite(LibMedia)
 
 set(TEST_SOURCES
-    TestADTSDemuxer.cpp
-    TestADTSFrameHeader.cpp
-    TestADTSReader.cpp
-    TestAudioBlockTimingRing.cpp
-    TestAudioDiscardIntervals.cpp
-    TestAudioServerPath.cpp
-    TestBitReader.cpp
-    TestBufferedRanges.cpp
+    LoadBundledFFmpeg.cpp
     TestCICP.cpp
-    TestCodecConfigurations.cpp
-    TestCodecParameters.cpp
-    TestContainerID.cpp
-    TestDecodedAudioProducer.cpp
-    TestDecodedVideoProducer.cpp
-    TestDecoderRegistry.cpp
-    TestDemuxerRegistry.cpp
-    TestDisplayingVideoSink.cpp
-    TestFFmpegAudioNormalization.cpp
-    TestFFmpegDemuxer.cpp
-    TestID3.cpp
-    TestIncrementallyPopulatedStream.cpp
-    TestISOBMFF.cpp
-    TestMatroskaDemuxer.cpp
-    TestFrameScanTimeline.cpp
-    TestMP3Demuxer.cpp
-    TestMP3FrameHeader.cpp
-    TestMP3Reader.cpp
-    TestMP3StreamInfo.cpp
-    TestMediaSupport.cpp
-    TestMediaTime.cpp
-    TestParseMatroska.cpp
-    TestPipelineNodes.cpp
-    TestPlaybackStream.cpp
-    TestRemoteVideoNode.cpp
-    TestSpscAudioFrameRing.cpp
-    TestTimeRanges.cpp
-    TestTrackBufferDemuxer.cpp
-    TestVideoEdgeQueue.cpp
+    TestFFmpegAudioConverter.cpp
+    TestFFmpegHelpers.cpp
+    TestVideoEncoder.cpp
     TestVideoFramePool.cpp
-    TestVorbisDecode.cpp
-    TestVP9Decode.cpp
-    TestWav.cpp
 )
 
-if (APPLE)
-    list(APPEND TEST_SOURCES
-        TestAudioToolboxDecode.cpp
-        TestVideoToolboxDecode.cpp
-    )
-endif()
-if (LINUX)
-    list(APPEND TEST_SOURCES
-        TestH264Decode.cpp
-        TestSystemFFmpeg.cpp
-    )
-endif()
-
-foreach(source IN LISTS TEST_SOURCES)
-    ladybird_test("${source}" LibMedia LIBS LibMedia LibFileSystem)
-endforeach()
-
-target_link_libraries(TestAudioBlockTimingRing PRIVATE LibThreading)
-target_link_libraries(TestDecodedAudioProducer PRIVATE LibGfx)
-target_link_libraries(TestDisplayingVideoSink PRIVATE LibGfx)
-target_link_libraries(TestVP9Decode PRIVATE LibGfx)
-target_link_libraries(TestFFmpegDemuxer PRIVATE LibThreading)
-target_link_libraries(TestMediaTime PRIVATE LibThreading)
-target_link_libraries(TestVideoFramePool PRIVATE LibThreading)
-target_link_libraries(TestIncrementallyPopulatedStream PRIVATE LibThreading)
-target_link_libraries(TestRemoteVideoNode PRIVATE LibThreading LibGfx LibIPC)
-target_link_libraries(TestSpscAudioFrameRing PRIVATE LibThreading)
-
-if (LADYBIRD_AUDIO_BACKEND STREQUAL "PULSE")
-    target_compile_definitions(TestAudioServerPath PRIVATE HAVE_PULSEAUDIO=1)
-    target_compile_definitions(TestPlaybackStream PRIVATE HAVE_PULSEAUDIO=1)
-    target_link_libraries(TestPlaybackStream PRIVATE PkgConfig::PULSEAUDIO)
-endif()
-
-if (LINUX)
-    target_link_libraries(TestH264Decode PRIVATE LibGfx)
+if (LINUX AND NOT ANDROID)
+    # Loads the bundled libavcodec in place of a system one, which needs it to be a shared library.
     find_library(LADYBIRD_BUNDLED_LIBAVCODEC NAMES ${AVCODEC_LIBRARIES} PATHS ${AVCODEC_LIBRARY_DIRS} NO_DEFAULT_PATH REQUIRED)
-    target_compile_definitions(TestSystemFFmpeg PRIVATE LADYBIRD_BUNDLED_LIBAVCODEC_PATH="${LADYBIRD_BUNDLED_LIBAVCODEC}")
+    if (LADYBIRD_BUNDLED_LIBAVCODEC MATCHES "\\${CMAKE_SHARED_LIBRARY_SUFFIX}$")
+        list(APPEND TEST_SOURCES TestSystemFFmpeg.cpp)
+    endif()
+endif()
+
+target_sources(TestLibMedia PRIVATE ${TEST_SOURCES})
+
+# The Rust Vulkan decoder, through which TestCompositor decodes the frames it draws.
+if (LINUX AND USE_VULKAN_DMABUF_IMAGES)
+    import_rust_crate(MANIFEST_PATH RustDemuxer/Cargo.toml CRATE_NAME libmedia_test_demuxer FEATURES allocator)
+    target_link_libraries(libmedia_test_demuxer INTERFACE LibAudio LibCore LibIPC LibMediaCodecs)
+endif()
+
+target_link_libraries(TestLibMedia PRIVATE LibAudio LibFileSystem LibGfx LibIPC LibMedia LibMediaCodecs LibThreading)
+# The header of FFmpegChannelLayout includes FFmpeg's headers.
+if (LINUX AND NOT ANDROID)
+    ladybird_use_bundled_ffmpeg_headers(TestLibMedia)
+else()
+    target_link_libraries(TestLibMedia PRIVATE PkgConfig::AVCODEC PkgConfig::AVUTIL)
+endif()
+
+if (WIN32)
+    target_link_libraries(TestLibMedia PRIVATE LibPlatformFeatures dxguid)
+endif()
+
+if ("TestSystemFFmpeg.cpp" IN_LIST TEST_SOURCES)
+    set_property(SOURCE TestSystemFFmpeg.cpp APPEND PROPERTY COMPILE_DEFINITIONS LADYBIRD_BUNDLED_LIBAVCODEC_PATH="${LADYBIRD_BUNDLED_LIBAVCODEC}")
 endif()

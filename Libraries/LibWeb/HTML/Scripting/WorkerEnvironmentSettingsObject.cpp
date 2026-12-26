@@ -7,33 +7,40 @@
 
 #include <AK/Random.h>
 #include <LibGC/Heap.h>
-#include <LibWeb/Bindings/Intrinsics.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
+#include <LibURL/RustIntegration.h>
+#include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
 #include <LibWeb/HTML/Scripting/WorkerEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 
 namespace Web::HTML {
 
 GC_DEFINE_ALLOCATOR(WorkerEnvironmentSettingsObject);
 
+static DOM::RustFFI::EnvironmentSettingsObjectState* create_state(URL::Origin const& origin, bool outside_settings_has_cross_site_ancestor, HighResolutionTime::DOMHighResTimeStamp unsafe_worker_creation_time)
+{
+    DOM::RustFFI::EnvironmentSettingsObjectState* state = nullptr;
+    URL::RustIntegration::lend_origin_to_ffi(origin, [&](URL::FFI::FfiOrigin const& ffi_origin) {
+        state = DOM::RustFFI::rust_html_create_worker_environment_settings_object_state(&ffi_origin, outside_settings_has_cross_site_ancestor, unsafe_worker_creation_time);
+    });
+    return state;
+}
+
+WorkerEnvironmentSettingsObject::WorkerEnvironmentSettingsObject(GC::Ref<Page> page, GC::Ref<GC::Cell> execution_context, WorkerGlobalScope& global_scope, URL::Origin const& origin, bool outside_settings_has_cross_site_ancestor, bool outside_settings_is_part_of_the_browser, HighResolutionTime::DOMHighResTimeStamp unsafe_worker_creation_time, Optional<u64> agent_cluster_id, CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode)
+    : EnvironmentSettingsObject(page, execution_context, global_scope, create_state(origin, outside_settings_has_cross_site_ancestor, unsafe_worker_creation_time), agent_cluster_id, agent_cluster_cross_origin_isolation_mode)
+    , m_outside_settings_is_part_of_the_browser(outside_settings_is_part_of_the_browser)
+{
+}
+
 // https://html.spec.whatwg.org/multipage/workers.html#set-up-a-worker-environment-settings-object
-GC::Ref<WorkerEnvironmentSettingsObject> WorkerEnvironmentSettingsObject::setup(GC::Ref<Page> page, NonnullOwnPtr<JS::ExecutionContext> execution_context, SerializedEnvironmentSettingsObject const& outside_settings, HighResolutionTime::DOMHighResTimeStamp unsafe_worker_creation_time, URL::Origin origin, EnvironmentId id)
+GC::Ref<WorkerEnvironmentSettingsObject> WorkerEnvironmentSettingsObject::setup(GC::Ref<Page> page, GC::Ref<GC::Cell> execution_context, SerializedEnvironmentSettingsObject const& outside_settings, HighResolutionTime::DOMHighResTimeStamp unsafe_worker_creation_time, URL::Origin const& origin, EnvironmentId const& id)
 {
     // 1. Let realm be the value of execution context's Realm component.
-    auto realm = execution_context->realm;
-    VERIFY(realm);
-
     // 2. Let worker global scope be realm's global object.
-    auto* worker = Bindings::worker_global_scope_from_global_object(realm->global_object());
+    auto* worker = as_if<WorkerGlobalScope>(Bindings::global_of_realm_execution_context(execution_context));
     VERIFY(worker);
-
-    // AD-HOC: The worker global scope's cross-origin isolated capability is inherited from the outside/creating
-    //         settings object. In our multi-process model, it arrives via the serialized outside settings; the spec
-    //         sets it while running the worker (before this algorithm), from the worker agent's agent cluster's
-    //         cross-origin isolation mode.
-    worker->set_cross_origin_isolated_capability(outside_settings.cross_origin_isolated_capability == CanUseCrossOriginIsolatedAPIs::Yes);
 
     // 3. Let origin be a unique opaque origin if worker global scope's url's scheme is "data"; otherwise outside settings's origin.
     // NB: The browser process determines it, as it holds the worker's environment too.
@@ -42,25 +49,26 @@ GC::Ref<WorkerEnvironmentSettingsObject> WorkerEnvironmentSettingsObject::setup(
     //         new one — which the spec settles while obtaining the agent, from outside settings' relevant agent. Here,
     //         the owner's cluster arrives with the serialized outside settings.
     auto agent_cluster_id = is<DedicatedWorkerGlobalScope>(*worker) ? outside_settings.agent_cluster_id : Optional<u64> { get_random<u64>() };
+    auto agent_cluster_cross_origin_isolation_mode = is<DedicatedWorkerGlobalScope>(*worker) ? outside_settings.agent_cluster_cross_origin_isolation_mode : CrossOriginIsolationMode::None;
 
     // 4. Let settings object be a new environment settings object whose algorithms are defined as follows:
-    // NOTE: See the functions defined for this class.
+    // NB: See Bindings/Rust/src/html/worker_environment_settings_object.rs and the functions defined for this class.
     // FIXME: Is it enough to cache the has_cross_site_ancestor of outside_settings, or do we need to check the live object somehow?
-    auto settings_object = realm->create<WorkerEnvironmentSettingsObject>(move(execution_context), *worker, move(origin), outside_settings.has_cross_site_ancestor, unsafe_worker_creation_time, agent_cluster_id);
-    settings_object->target_browsing_context = nullptr;
+    auto settings_object = GC::Heap::the().allocate<WorkerEnvironmentSettingsObject>(page, execution_context, *worker, origin, outside_settings.has_cross_site_ancestor, outside_settings.is_part_of_the_browser, unsafe_worker_creation_time, agent_cluster_id, agent_cluster_cross_origin_isolation_mode);
+    settings_object->m_outside_settings_prohibits_mixed_security_contexts = outside_settings.prohibits_mixed_security_contexts;
 
     // 5. Set settings object's id to a new unique opaque string, creation URL to worker global scope's url, top-level
     //    creation URL to null, target browsing context to null, and active service worker to null.
     // NB: The browser process generates the id, as it holds the worker's environment too. WorkerHost sets (ad-hoc) the
     //     global scope's url to be the worker URL before redirects, as the spec does not do so at that point. See
     //     https://github.com/whatwg/html/issues/11340.
-    settings_object->id = move(id);
-    settings_object->creation_url = worker->url();
+    settings_object->set_id(id);
+    settings_object->set_creation_url(worker->url());
 
     // 6. If worker global scope is a DedicatedWorkerGlobalScope object, then set settings object's top-level origin to
     //    outside settings's top-level origin.
     if (is<DedicatedWorkerGlobalScope>(*worker)) {
-        settings_object->top_level_origin = outside_settings.top_level_origin;
+        settings_object->set_top_level_origin(outside_settings.environment.top_level_origin);
     }
     // 7. Otherwise, set settings object's top-level origin to an implementation-defined value.
     else {
@@ -69,13 +77,11 @@ GC::Ref<WorkerEnvironmentSettingsObject> WorkerEnvironmentSettingsObject::setup(
         //
         //        See Client-Side Storage Partitioning for the latest on properly defining this.
         //        https://privacycg.github.io/storage-partitioning/
-        settings_object->top_level_origin = outside_settings.top_level_origin;
+        settings_object->set_top_level_origin(outside_settings.environment.top_level_origin);
     }
 
     // 8. Set realm's [[HostDefined]] field to settings object.
-    auto intrinsics = realm->create<Bindings::Intrinsics>(*realm);
-    realm->set_host_defined(Bindings::create_principal_host_defined(settings_object, intrinsics, page));
-    Bindings::cache_global_object_wrapper(*realm);
+    Bindings::set_host_defined_of_new_realm(execution_context, settings_object);
 
     // Non-Standard: We cannot fully initialize worker object until *after* the we set up
     //    the realm's [[HostDefined]] internal slot as the internal slot contains the web platform intrinsics
@@ -85,60 +91,27 @@ GC::Ref<WorkerEnvironmentSettingsObject> WorkerEnvironmentSettingsObject::setup(
     return settings_object;
 }
 
-// https://html.spec.whatwg.org/multipage/workers.html#script-settings-for-workers:api-base-url
-URL::URL WorkerEnvironmentSettingsObject::api_base_url() const
+GC::Ref<WorkerEnvironmentSettingsObject> WorkerEnvironmentSettingsObject::create_for_service_worker(GC::Ref<Page> page, GC::Ref<GC::Cell> execution_context, URL::Origin const& origin, bool has_cross_site_ancestor, Optional<URL::Origin> const& top_level_origin, HighResolutionTime::DOMHighResTimeStamp unsafe_creation_time, EnvironmentId const& id)
 {
-    // Return worker global scope's url.
-    return m_global_scope->url();
-}
+    auto* worker = as_if<WorkerGlobalScope>(Bindings::global_of_realm_execution_context(execution_context));
+    VERIFY(worker);
 
-// https://html.spec.whatwg.org/multipage/workers.html#script-settings-for-workers:concept-settings-object-origin-2
-URL::Origin WorkerEnvironmentSettingsObject::origin() const
-{
-    // Return origin.
-    return m_origin;
-}
+    auto settings_object = GC::Heap::the().allocate<WorkerEnvironmentSettingsObject>(page, execution_context, *worker, origin, has_cross_site_ancestor, false, unsafe_creation_time, get_random<u64>(), CrossOriginIsolationMode::None);
+    settings_object->set_id(id);
+    settings_object->set_creation_url(worker->url());
+    settings_object->set_top_level_origin(top_level_origin);
 
-// https://html.spec.whatwg.org/multipage/workers.html#script-settings-for-workers:concept-settings-object-has-cross-site-ancestor
-bool WorkerEnvironmentSettingsObject::has_cross_site_ancestor() const
-{
-    // 1. If outside settings's has cross-site ancestor is true, then return true.
-    if (m_outside_settings_has_cross_site_ancestor)
-        return true;
+    Bindings::set_host_defined_of_new_realm(execution_context, settings_object);
+    Bindings::initialize_worker_web_interfaces(*worker);
 
-    // 2. If worker global scope's url's scheme is "data", then return true.
-    if (m_global_scope->url().scheme() == "data"sv)
-        return true;
-
-    // 3. Return false.
-    return false;
+    return settings_object;
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#script-settings-for-workers:concept-settings-object-policy-container
-GC::Ref<PolicyContainer> WorkerEnvironmentSettingsObject::policy_container() const
+NonnullRefPtr<PolicyContainer> WorkerEnvironmentSettingsObject::policy_container() const
 {
     // Return worker global scope's policy container.
-    return m_global_scope->policy_container();
-}
-
-// https://html.spec.whatwg.org/multipage/workers.html#script-settings-for-workers:concept-settings-object-cross-origin-isolated-capability
-CanUseCrossOriginIsolatedAPIs WorkerEnvironmentSettingsObject::cross_origin_isolated_capability() const
-{
-    // Return worker global scope's cross-origin isolated capability.
-    return m_global_scope->cross_origin_isolated_capability() ? CanUseCrossOriginIsolatedAPIs::Yes : CanUseCrossOriginIsolatedAPIs::No;
-}
-
-// https://html.spec.whatwg.org/multipage/workers.html#script-settings-for-workers:concept-settings-object-time-origin
-double WorkerEnvironmentSettingsObject::time_origin() const
-{
-    // Return the result of coarsening unsafeWorkerCreationTime with worker global scope's cross-origin isolated capability.
-    return HighResolutionTime::coarsen_time(m_unsafe_worker_creation_time, cross_origin_isolated_capability());
-}
-
-void WorkerEnvironmentSettingsObject::visit_edges(JS::Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    visitor.visit(m_global_scope);
+    return as<WorkerGlobalScope>(*m_core.global_scope).policy_container();
 }
 
 }

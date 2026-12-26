@@ -4,112 +4,147 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibWeb/ContentSecurityPolicy/Directives/Names.h>
-#include <LibWeb/ContentSecurityPolicy/PolicyList.h>
+#include <LibFetch/Fetch/Engine/NetworkTransportHandle.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/Fetch/Infrastructure/FetchController.h>
+#include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
+#include <LibWeb/HTML/BrowsingContext.h>
+#include <LibWeb/HTML/DocumentState.h>
 #include <LibWeb/HTML/LocalNavigable.h>
+#include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigationParams.h>
+#include <LibWeb/HTML/RemoteNavigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
+#include <LibWeb/HTML/SessionHistoryEntry.h>
+#include <LibWeb/HTML/Window.h>
+#include <LibWeb/HTML/WindowProxy.h>
+#include <LibWeb/Page/Page.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
+#include <LibWebCommon/ContentSecurityPolicy/PolicyList.h>
 
 namespace Web::HTML {
 
+extern "C" {
+// Called by Bindings/Rust/src/html/navigation_params.rs.
+LocalNavigable* web_html_navigation_params_navigable(NavigationParams const&);
+Fetch::Infrastructure::ResponseView* web_html_navigation_params_response(NavigationParams const&);
+void web_html_navigation_params_set_up_a_window_environment_settings_object(NavigationParams const&, GC::Cell* realm_execution_context);
+void web_html_navigation_params_set_active_service_worker(NavigationParams const&, EnvironmentSettingsObject&);
+
+// Called by Bindings/Rust/src/html/navigable.rs.
+bool web_html_navigable_container_name_is(Navigable const&, FlatPtr name);
+void web_html_navigable_set_target_name(LocalNavigable&, FlatPtr name);
+void web_html_remote_navigable_request_set_opener(RemoteNavigable&, Navigable const& opener);
+void web_html_navigable_set_closing(LocalNavigable&, bool);
+bool web_html_navigable_is_script_closable(LocalNavigable&);
+void web_html_navigable_definitely_close(LocalNavigable&);
+void web_html_navigable_stop_loading(LocalNavigable&);
+void web_html_navigable_report_opener_browsing_context(LocalNavigable&);
+void web_html_navigable_viewport_rect(LocalNavigable const&, CSSPixelRect&);
+}
+
 GC_DEFINE_ALLOCATOR(NavigationParams);
-GC_DEFINE_ALLOCATOR(NonFetchSchemeNavigationParams);
 
 void NavigationParams::visit_edges(Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(navigable);
-    visitor.visit(request);
     visitor.visit(response);
-    visitor.visit(fetch_controller);
     visitor.visit(commit_early_hints);
-    visitor.visit(reserved_environment);
-    visitor.visit(policy_container);
+    visitor.visit(window_to_reuse);
+    visitor.visit(browsing_context);
 }
 
-void NonFetchSchemeNavigationParams::visit_edges(Visitor& visitor)
+RefPtr<Fetch::Engine::NetworkTransportHandle> NavigationParams::body_delivery() const
 {
-    Base::visit_edges(visitor);
-    visitor.visit(navigable);
+    if (auto const& network_transport = response->network_transport(); network_transport.has_value())
+        return network_transport->handle;
+    return nullptr;
 }
 
-// https://html.spec.whatwg.org/multipage/document-lifecycle.html#check-a-navigation-response's-adherence-to-x-frame-options
-bool check_a_navigation_responses_adherence_to_x_frame_options(GC::Ptr<Fetch::Infrastructure::Response> response, LocalNavigable* navigable, GC::Ref<ContentSecurityPolicy::PolicyList const> csp_list, URL::Origin destination_origin)
+LocalNavigable* web_html_navigation_params_navigable(NavigationParams const& navigation_params)
 {
-    // 1. If navigable is not a child navigable, then return true.
-    if (!navigable->parent()) {
-        return true;
-    }
+    return navigation_params.navigable.ptr();
+}
 
-    // 2. For each policy of cspList:
-    for (auto const policy : csp_list->policies()) {
-        // 1. If policy's disposition is not "enforce", then continue.
-        if (policy->disposition() != ContentSecurityPolicy::Policy::Disposition::Enforce)
-            continue;
+Fetch::Infrastructure::ResponseView* web_html_navigation_params_response(NavigationParams const& navigation_params)
+{
+    return navigation_params.response.ptr();
+}
 
-        // 2. If policy's directive set contains a frame-ancestors directive, then return true.
-        auto maybe_frame_ancestors = policy->directives().find_if([](auto const& directive) {
-            return directive->name() == ContentSecurityPolicy::Directives::Names::FrameAncestors;
-        });
+void web_html_navigation_params_set_up_a_window_environment_settings_object(NavigationParams const& navigation_params, GC::Cell* realm_execution_context)
+{
+    auto const& initialization = navigation_params.initialization;
+    auto const& new_window = initialization.window.get<NewWindow>();
+    WindowEnvironmentSettingsObject::setup(
+        navigation_params.browsing_context->page(),
+        initialization.creation_url,
+        *realm_execution_context,
+        new_window.top_level_creation_url,
+        new_window.top_level_origin,
+        new_window.agent_cluster_id,
+        new_window.cross_origin_isolation_mode,
+        initialization.environment_id);
+}
 
-        if (!maybe_frame_ancestors.is_end())
-            return true;
-    }
+void web_html_navigation_params_set_active_service_worker(NavigationParams const& navigation_params, EnvironmentSettingsObject& settings_object)
+{
+    settings_object.active_service_worker = navigation_params.initialization.active_service_worker;
+}
 
-    // 3. Let rawXFrameOptions be the result of getting, decoding, and splitting `X-Frame-Options` from response's header list.
-    auto raw_x_frame_options = response->header_list()->get_decode_and_split("X-Frame-Options"sv.bytes());
+bool web_html_navigable_container_name_is(Navigable const& navigable, FlatPtr raw_name)
+{
+    auto container_name = navigable.container_name();
+    return container_name.has_value() && container_name->raw_identity() == raw_name;
+}
 
-    // 4. Let xFrameOptions be a new set.
-    Vector<StringView> x_frame_options;
+void web_html_remote_navigable_request_set_opener(RemoteNavigable& navigable, Navigable const& opener)
+{
+    navigable.page().client().request_set_opener_of_remote_navigable(navigable, opener);
+}
 
-    // 5. For each value of rawXFrameOptions, append value, converted to ASCII lowercase, to xFrameOptions.
-    if (raw_x_frame_options.has_value()) {
-        for (auto const& value : raw_x_frame_options.value()) {
-            auto value_view = value.bytes_as_string_view();
-            if (!x_frame_options.contains([&](auto const& option) { return option.equals_ignoring_ascii_case(value_view); }))
-                x_frame_options.append(value_view);
-        }
-    }
+void web_html_navigable_set_target_name(LocalNavigable& navigable, FlatPtr raw_name)
+{
+    auto name = Utf16String::from_raw(raw_name);
+    navigable.active_session_history_entry()->document_state()->set_navigable_target_name(name);
+    navigable.page().client().page_did_set_navigable_target_name(navigable.id(), navigable.active_document()->id(), name);
+}
 
-    auto is_recognized_x_frame_option = [](StringView option) {
-        return option.equals_ignoring_ascii_case("deny"sv)
-            || option.equals_ignoring_ascii_case("allowall"sv)
-            || option.equals_ignoring_ascii_case("sameorigin"sv);
-    };
+void web_html_navigable_set_closing(LocalNavigable& navigable, bool is_closing)
+{
+    navigable.set_closing(is_closing);
+}
 
-    // 6. If xFrameOptions's size is greater than 1, and xFrameOptions contains any of "deny", "allowall", or "sameorigin", then return false.
-    if (x_frame_options.size() > 1 && x_frame_options.contains(is_recognized_x_frame_option)) {
+bool web_html_navigable_is_script_closable(LocalNavigable& navigable)
+{
+    return navigable.is_script_closable();
+}
+
+void web_html_navigable_definitely_close(LocalNavigable& navigable)
+{
+    as<LocalTraversableNavigable>(navigable).definitely_close_top_level_traversable();
+}
+
+void web_html_navigable_stop_loading(LocalNavigable& navigable)
+{
+    navigable.stop_loading();
+}
+
+void web_html_navigable_report_opener_browsing_context(LocalNavigable& navigable)
+{
+    navigable.report_opener_browsing_context();
+}
+
+void web_html_navigable_viewport_rect(LocalNavigable const& navigable, CSSPixelRect& viewport_rect)
+{
+    viewport_rect = navigable.viewport_rect();
+}
+
+bool stop_body_delivery(RefPtr<Fetch::Engine::NetworkTransportHandle> const& network_transport)
+{
+    if (!network_transport)
         return false;
-    }
-
-    // 7. If xFrameOptions's size is greater than 1, then return true.
-    if (x_frame_options.size() > 1) {
-        return true;
-    }
-
-    // 8. If xFrameOptions[0] is "deny", then return false.
-    auto first_x_frame_option = x_frame_options.begin();
-    if (!x_frame_options.is_empty() && first_x_frame_option->equals_ignoring_ascii_case("deny"sv)) {
-        return false;
-    }
-
-    // 9. If xFrameOptions[0] is "sameorigin", then:
-    if (!x_frame_options.is_empty() && first_x_frame_option->equals_ignoring_ascii_case("sameorigin"sv)) {
-        // 1. Let containerDocument be navigable's container document.
-        // 2. While containerDocument is not null:
-        //     1. If containerDocument's origin is not same origin with destinationOrigin, then return false.
-        //     2. Set containerDocument to containerDocument's container document.
-        // NB: Each container document is the next parent navigable's active document, and a parent navigable
-        //     answers for a document hosted in another process.
-        for (auto ancestor = navigable->parent(); ancestor; ancestor = ancestor->parent()) {
-            if (!ancestor->active_document_origin()->is_same_origin(destination_origin))
-                return false;
-        }
-    }
-
-    // 10. Return true.
+    network_transport->post_stop();
     return true;
 }
 

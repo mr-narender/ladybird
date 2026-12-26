@@ -4,41 +4,44 @@ interface Document : Node {
     constructor();
 
     [SameObject] readonly attribute DOMImplementation implementation;
-    [ImplementedAs=url_string_for_bindings] readonly attribute USVString URL;
-    readonly attribute USVString documentURI;
+    [ImplementedAs=url] readonly attribute USVString URL;
+    [ImplementedAs=url] readonly attribute USVString documentURI;
     readonly attribute [FlyString] DOMString compatMode;
     readonly attribute DOMString characterSet;
-    readonly attribute DOMString charset; // legacy alias of .characterSet
-    readonly attribute DOMString inputEncoding; // legacy alias of .characterSet
+    [ImplementedAs=character_set] readonly attribute DOMString charset; // legacy alias of .characterSet
+    [ImplementedAs=character_set] readonly attribute DOMString inputEncoding; // legacy alias of .characterSet
     readonly attribute DOMString contentType;
 
     readonly attribute DocumentType? doctype;
-    readonly attribute Element? documentElement;
-    HTMLCollection getElementsByTagName([FlyString] DOMString tagName);
-    HTMLCollection getElementsByTagNameNS([FlyString] DOMString? namespace, [FlyString] DOMString localName);
+    [DirectGetter=first_element_child] readonly attribute Element? documentElement;
+    HTMLCollection getElementsByTagName(DOMString tagName);
+    HTMLCollection getElementsByTagNameNS(DOMString? namespace, DOMString localName);
     HTMLCollection getElementsByClassName(DOMString classNames);
 
-    [CEReactions, NewObject] Element createElement([FlyString] DOMString localName, optional (DOMString or ElementCreationOptions) options = {});
-    [CEReactions, NewObject] Element createElementNS([FlyString] DOMString? namespace, DOMString qualifiedName, optional (DOMString or ElementCreationOptions) options = {});
+    [CEReactions, NewObject] Element createElement(DOMString localName, optional (DOMString or ElementCreationOptions) options = {});
+    [CEReactions, NewObject] Element createElementNS(DOMString? namespace, DOMString qualifiedName, optional (DOMString or ElementCreationOptions) options = {});
     [NewObject] DocumentFragment createDocumentFragment();
     [NewObject] Text createTextNode(DOMString data);
     [NewObject] CDATASection createCDATASection(DOMString data);
     [NewObject] Comment createComment(DOMString data);
-    [NewObject] ProcessingInstruction createProcessingInstruction([FlyString] DOMString target, DOMString data);
+    [NewObject] ProcessingInstruction createProcessingInstruction(DOMString target, DOMString data);
 
     [CEReactions, NewObject] Node importNode(Node node, optional (boolean or ImportNodeOptions) options = false);
     [CEReactions] Node adoptNode(Node node);
 
-    [NewObject] Attr createAttribute([FlyString] DOMString localName);
-    [NewObject] Attr createAttributeNS([FlyString] DOMString? namespace, [FlyString] DOMString qualifiedName);
+    [NewObject] Attr createAttribute(DOMString localName);
+    [NewObject] Attr createAttributeNS(DOMString? namespace, DOMString qualifiedName);
 
-    [NewObject] Event createEvent([FlyString] DOMString interface); // legacy
+    [NewObject] Event createEvent(DOMString interface); // legacy
 
     [NewObject] Range createRange();
 
     // NodeFilter.SHOW_ALL = 0xFFFFFFFF
     [NewObject] NodeIterator createNodeIterator(Node root, optional unsigned long whatToShow = 0xFFFFFFFF, optional NodeFilter? filter = null);
     [NewObject] TreeWalker createTreeWalker(Node root, optional unsigned long whatToShow = 0xFFFFFFFF, optional NodeFilter? filter = null);
+
+    // https://wicg.github.io/scroll-to-text-fragment/#feature-detectability
+    [SameObject] readonly attribute FragmentDirective fragmentDirective;
 };
 
 // https://dom.spec.whatwg.org/#dictdef-elementcreationoptions
@@ -56,9 +59,8 @@ dictionary ImportNodeOptions {
 // https://html.spec.whatwg.org/multipage/dom.html#document
 [LegacyOverrideBuiltIns]
 partial interface Document {
-    // FIXME: parseHTMLUnsafe is missing the ParseHTMLUnsafeOptions parameter.
-    [NeedsCallerRealm, ImplementedInBindings] static Document parseHTMLUnsafe((TrustedHTML or DOMString) html);
-    [FIXME] static Document parseHTML(DOMString html, optional SetHTMLOptions options = {});
+    static Document parseHTMLUnsafe((TrustedHTML or DOMString) html, optional (ParseHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+    static Document parseHTML(DOMString html, optional SetHTMLOptions options = {});
 
     // resource metadata management
     [PutForwards=href, LegacyUnforgeable] readonly attribute Location? location;
@@ -66,7 +68,7 @@ partial interface Document {
     readonly attribute USVString referrer;
     attribute USVString cookie;
     readonly attribute DOMString lastModified;
-    [ImplementedAs=readiness] readonly attribute DocumentReadyState readyState;
+    readonly attribute DocumentReadyState readyState;
 
     // DOM tree accessors
     getter object (DOMString name);
@@ -81,26 +83,25 @@ partial interface Document {
     [SameObject] readonly attribute HTMLCollection forms;
     [SameObject] readonly attribute HTMLCollection scripts;
     NodeList getElementsByName(DOMString elementName);
-    // FIXME: currentScript should be a HTMLOrSVGScriptElement.
-    [DirectGetter] readonly attribute HTMLScriptElement? currentScript; // classic scripts in a document tree only
+    [DirectGetter] readonly attribute HTMLOrSVGScriptElement? currentScript; // classic scripts in a document tree only
 
     // dynamic markup insertion
-    [CEReactions] Document open(optional DOMString unused1, optional DOMString unused2); // both arguments are ignored
-    WindowProxy? open(USVString url, DOMString name, DOMString features);
+    [CEReactions, ImplementedAs=open] Document open(optional DOMString unused1, optional DOMString unused2); // both arguments are ignored
+    [ImplementedAs=open_window] WindowProxy? open(USVString url, DOMString name, DOMString features);
     [CEReactions] undefined close();
-    [CEReactions, ImplementedInBindings] undefined write((TrustedHTML or DOMString)... text);
-    [CEReactions, ImplementedInBindings] undefined writeln((TrustedHTML or DOMString)... text);
+    [CEReactions] undefined write((TrustedHTML or DOMString)... text);
+    [CEReactions] undefined writeln((TrustedHTML or DOMString)... text);
 
     // user interaction
     readonly attribute WindowProxy? defaultView;
-    [ImplementedAs=has_focus_for_bindings] boolean hasFocus();
+    boolean hasFocus();
     [CEReactions] attribute DOMString designMode;
-    [CEReactions] boolean execCommand([FlyString] DOMString commandId, optional boolean showUI = false, optional DOMString value = "");
-    boolean queryCommandEnabled([FlyString] DOMString commandId);
-    boolean queryCommandIndeterm([FlyString] DOMString commandId);
-    boolean queryCommandState([FlyString] DOMString commandId);
-    boolean queryCommandSupported([FlyString] DOMString commandId);
-    DOMString queryCommandValue([FlyString] DOMString commandId);
+    [CEReactions] boolean execCommand(DOMString commandId, optional boolean showUI = false, optional (TrustedHTML or DOMString) value = "");
+    boolean queryCommandEnabled(DOMString commandId);
+    boolean queryCommandIndeterm(DOMString commandId);
+    boolean queryCommandState(DOMString commandId);
+    boolean queryCommandSupported(DOMString commandId);
+    DOMString queryCommandValue(DOMString commandId);
     readonly attribute boolean hidden;
     readonly attribute DocumentVisibilityState visibilityState;
 
@@ -113,6 +114,7 @@ partial interface Document {
 
 enum DocumentReadyState { "loading", "interactive", "complete" };
 enum DocumentVisibilityState { "visible", "hidden" };
+typedef (HTMLScriptElement or SVGScriptElement) HTMLOrSVGScriptElement;
 
 // https://html.spec.whatwg.org/multipage/obsolete.html#Document-partial
 partial interface Document {
@@ -131,14 +133,6 @@ partial interface Document {
     undefined releaseEvents();
 
     [SameObject] readonly attribute HTMLAllCollection all;
-};
-
-// https://w3c.github.io/pointerlock/#extensions-to-the-document-interface
-// FIXME: Move this to a proper home when we have a pointerlock spec folder.
-partial interface Document {
-    [FIXME] attribute EventHandler onpointerlockchange;
-    [FIXME] attribute EventHandler onpointerlockerror;
-    undefined exitPointerLock();
 };
 
 Document includes DocumentOrShadowRoot;

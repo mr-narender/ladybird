@@ -9,33 +9,18 @@
 
 #pragma once
 
-#include <AK/Atomic.h>
-#include <AK/AtomicRefCounted.h>
-#include <AK/FlyString.h>
-#include <AK/Once.h>
 #include <AK/Optional.h>
 #include <AK/RefPtr.h>
-#include <AK/Utf16String.h>
-#include <LibGfx/Font/Font.h>
+#include <AK/Utf16FlyString.h>
 #include <LibGfx/Font/Typeface.h>
+#include <LibGfx/RasterizerData.h>
 #include <LibGfx/ShapeFeature.h>
 
-class SkFont;
 struct hb_font_t;
-struct hb_buffer_t;
 
 namespace Gfx {
 
-struct FontPixelMetrics {
-    float x_height { 0 };
-    float advance_of_ascii_zero { 0 };
-
-    // Number of pixels the font extends above the baseline.
-    float ascent { 0 };
-
-    // Number of pixels the font descends below the baseline.
-    float descent { 0 };
-};
+struct FontRasterizerData;
 
 // https://learn.microsoft.com/en-us/typography/opentype/spec/os2#uswidthclass
 enum FontWidth {
@@ -52,81 +37,50 @@ enum FontWidth {
 
 constexpr float text_shaping_resolution = 64;
 
-enum class FontHintingStyle {
-    None,
-    Slight,
-    Normal,
-    Full,
-};
+// A pointer to a font is the font of libgfx_rust itself, which counts its references. Only a typeface makes one.
+class Font {
+    AK_MAKE_NONCOPYABLE(Font);
+    AK_MAKE_NONMOVABLE(Font);
 
-struct FontHintingOptions {
-    FontHintingStyle style { FontHintingStyle::Normal };
-    bool force_autohinting { false };
-};
-
-void force_hinting_for_testing(Optional<FontHintingStyle>);
-
-class Font : public AtomicRefCounted<Font> {
 public:
-    Font(NonnullRefPtr<Typeface const>, float point_width, float point_height, FontVariationSettings const variations, ShapeFeatures const& features);
-    ~Font();
+    void ref() const;
+    void unref() const;
 
-    u64 id() const { return m_id; }
-    float point_size() const;
-    float pixel_size() const;
-    FontPixelMetrics const& pixel_metrics() const { return m_pixel_metrics; }
-    u8 slope() const { return m_typeface->slope(); }
-    u16 weight() const { return m_typeface->weight(); }
-    bool contains_glyph(u32 code_point) const { return m_typeface->glyph_id_for_code_point(code_point) > 0; }
-    u32 glyph_id_for_code_point(u32 code_point) const { return m_typeface->glyph_id_for_code_point(code_point); }
-    int x_height() const { return m_point_height; } // FIXME: Read from font
-    float width(Utf16View const&) const;
-    FlyString const& family() const { return m_typeface->family(); }
+    Font() = delete;
+    ~Font() = delete;
 
-    NonnullRefPtr<Font> with_size(float point_size) const;
-    NonnullRefPtr<Font> invisible_variant() const;
-    bool is_invisible() const { return m_is_invisible; }
+    FFI::FontFacts const& facts() const { return *reinterpret_cast<FFI::FontFacts const*>(this); }
 
-    Typeface const& typeface() const { return m_typeface; }
+    u64 id() const { return facts().id; }
+    float point_size() const { return facts().request.point_size; }
+    float pixel_size() const { return facts().pixel_size; }
+    FFI::FfiFontPixelMetrics const& pixel_metrics() const { return facts().metrics; }
+    Optional<float> horizontal_advance_of_code_point(u32 code_point) const;
+    u8 slope() const { return facts().style.slope; }
+    u16 weight() const { return facts().style.weight; }
+    u16 width() const { return facts().style.width; }
+    Utf16FlyString const& family() const { return typeface().family(); }
 
-    SkFont skia_font(float scale) const;
+    bool is_invisible() const { return facts().request.is_invisible; }
 
-    hb_font_t* harfbuzz_font() const;
-    FontVariationSettings const& variation_settings() const { return m_font_variation_settings; }
-    ShapeFeatures const& features() const { return m_shape_features; }
+    Typeface const& typeface() const { return *facts().typeface; }
+
+    hb_font_t* harfbuzz_font() const { return static_cast<hb_font_t*>(facts().harfbuzz_font); }
+    FontVariationSettings variation_settings() const;
+    ReadonlySpan<ShapeFeature> features() const;
+    // How this font is drawn bolder or slanted than its face; weight() and slope() describe the face itself.
+    FontSynthesis synthesis() const { return bit_cast<FontSynthesis>(facts().request.synthesis); }
+    FontMetricsOverrides metrics_overrides() const;
+    FontPalette palette() const;
 
     bool is_emoji_font() const;
 
-private:
-    bool m_is_invisible { false };
-    u64 m_id { 0 };
-
-#if defined(USE_FONTCONFIG)
-    FontHintingOptions hinting_options(float scale) const;
-
-    // The one-entry memo is a single atomic word because a stage that turns text into a path and
-    // the rasterizer that draws it ask the same font for hinting at different scales. Font.cpp
-    // owns the encoding. Either winner is correct: fontconfig's answer is a pure function of the
-    // family, the scaled pixel size, the weight and the slope.
-    mutable Atomic<u64> m_hinting_memo { 0 };
-#endif
-
-    mutable OnceFlag m_harfbuzz_font_once;
-    mutable hb_font_t* m_harfbuzz_font { nullptr };
-
-    // A layout pass classifies fonts while the document thread may be doing the same to the same
-    // font, so the verdict is a single atomic byte. Either winner is correct: the classification
-    // reads only the face's immutable tables.
-    mutable Atomic<TriState> m_is_emoji_font { TriState::Unknown };
-
-    NonnullRefPtr<Typeface const> m_typeface;
-    float m_point_width { 0.0f };
-    float m_point_height { 0.0f };
-    FontVariationSettings const m_font_variation_settings;
-    ShapeFeatures m_shape_features;
-    FontPixelMetrics m_pixel_metrics;
-
-    float m_pixel_size { 0.0f };
+    // What a rasterizer keeps with this font. The first call makes it.
+    template<typename Callback>
+    FontRasterizerData& rasterizer_data(Callback make) const { return ensure_rasterizer_data<FontRasterizerData>(facts().rasterizer_data, make); }
 };
 
 }
+
+template<>
+inline constexpr bool AllocatedWithCustomAllocator<Gfx::Font> = true;

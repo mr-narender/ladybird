@@ -22,6 +22,32 @@ TEST_CASE(construct)
     EXPECT_EQ(IntTable().size(), 0u);
 }
 
+TEST_CASE(over_aligned_bucket_storage)
+{
+    struct alignas(128) Entry {
+        u32 value;
+        bool operator==(Entry const&) const = default;
+    };
+    struct EntryTraits : public DefaultTraits<Entry> {
+        static unsigned hash(Entry const& entry) { return entry.value; }
+    };
+
+    auto check_alignment = []<typename Table>(Table& table) {
+        for (u32 i = 0; i < 128; ++i)
+            table.set(Entry { i });
+        EXPECT(table.try_ensure_capacity(SIZE_MAX).is_error());
+        // The unrounded bucket count would fit, but the next power of two does not.
+        EXPECT(table.try_ensure_capacity(SIZE_MAX / (3 * sizeof(Entry))).is_error());
+        EXPECT_EQ(table.size(), 128u);
+        for (auto const& entry : table)
+            EXPECT_EQ(reinterpret_cast<FlatPtr>(&entry) % alignof(Entry), 0u);
+    };
+    HashTable<Entry, EntryTraits> table;
+    check_alignment(table);
+    OrderedHashTable<Entry, EntryTraits> ordered;
+    check_alignment(ordered);
+}
+
 TEST_CASE(basic_move)
 {
     HashTable<int> foo;
@@ -612,135 +638,4 @@ TEST_CASE(non_trivially_relocatable_bucket_relocation_ordered)
 
     for (auto& entry : table)
         EXPECT(AddressTrackingType::s_live_instances.contains(&entry));
-}
-
-static constexpr int ITERATION_COUNT = 100;
-
-struct NonTrivialValue {
-    int value;
-    Vector<int> data;
-
-    explicit NonTrivialValue(int v)
-        : value(v)
-        , data({ v, v + 1, v + 2 })
-    {
-    }
-
-    NonTrivialValue(NonTrivialValue&& other)
-        : value(other.value)
-        , data(move(other.data))
-    {
-    }
-
-    NonTrivialValue& operator=(NonTrivialValue&& other)
-    {
-        if (this != &other) {
-            value = other.value;
-            data = move(other.data);
-        }
-        return *this;
-    }
-
-    NonTrivialValue(NonTrivialValue const&) = delete;
-    NonTrivialValue& operator=(NonTrivialValue const&) = delete;
-
-    bool operator==(NonTrivialValue const& other) const { return value == other.value; }
-};
-
-static_assert(!IsTriviallyRelocatable<NonTrivialValue>);
-
-namespace AK {
-
-template<>
-struct Traits<NonTrivialValue> : public DefaultTraits<NonTrivialValue> {
-    static unsigned hash(NonTrivialValue const& v) { return u32_hash(v.value); }
-};
-
-}
-
-BENCHMARK_CASE(insert_remove_int)
-{
-    for (int iter = 0; iter < ITERATION_COUNT; ++iter) {
-        HashTable<int> table;
-        for (int i = 0; i < 10'000; ++i)
-            table.set(i);
-        for (int i = 0; i < 10'000; i += 2)
-            table.remove(i);
-        for (int i = 10'000; i < 15'000; ++i)
-            table.set(i);
-    }
-}
-
-BENCHMARK_CASE(insert_remove_int_ordered)
-{
-    for (int iter = 0; iter < ITERATION_COUNT; ++iter) {
-        OrderedHashTable<int> table;
-        for (int i = 0; i < 10'000; ++i)
-            table.set(i);
-        for (int i = 0; i < 10'000; i += 2)
-            table.remove(i);
-        for (int i = 10'000; i < 15'000; ++i)
-            table.set(i);
-    }
-}
-
-BENCHMARK_CASE(insert_remove_non_trivial)
-{
-    for (int iter = 0; iter < ITERATION_COUNT; ++iter) {
-        HashTable<NonTrivialValue> table;
-        for (int i = 0; i < 10'000; ++i)
-            table.set(NonTrivialValue(i));
-        for (int i = 0; i < 10'000; i += 2)
-            table.remove(NonTrivialValue(i));
-        for (int i = 10'000; i < 15'000; ++i)
-            table.set(NonTrivialValue(i));
-    }
-}
-
-BENCHMARK_CASE(insert_remove_non_trivial_ordered)
-{
-    for (int iter = 0; iter < ITERATION_COUNT; ++iter) {
-        OrderedHashTable<NonTrivialValue> table;
-        for (int i = 0; i < 10'000; ++i)
-            table.set(NonTrivialValue(i));
-        for (int i = 0; i < 10'000; i += 2)
-            table.remove(NonTrivialValue(i));
-        for (int i = 10'000; i < 15'000; ++i)
-            table.set(NonTrivialValue(i));
-    }
-}
-
-// Increase the likelihoood of collisions to stress the collision resolution code paths.
-struct CollidingIntTraits : public DefaultTraits<int> {
-    static unsigned hash(int value) { return u32_hash(value) & 0xF; }
-};
-
-struct CollidingNonTrivialTraits : public DefaultTraits<NonTrivialValue> {
-    static unsigned hash(NonTrivialValue const& v) { return u32_hash(v.value) & 0xF; }
-};
-
-BENCHMARK_CASE(high_collision_int)
-{
-    for (int iter = 0; iter < ITERATION_COUNT; ++iter) {
-        HashTable<int, CollidingIntTraits> table;
-        for (int i = 0; i < 1'000; ++i)
-            table.set(i);
-        for (int i = 0; i < 1'000; i += 3)
-            table.remove(i);
-        for (int i = 1'000; i < 1'500; ++i)
-            table.set(i);
-    }
-}
-
-BENCHMARK_CASE(high_collision_non_trivial)
-{
-    for (int iter = 0; iter < ITERATION_COUNT; ++iter) {
-        HashTable<NonTrivialValue, CollidingNonTrivialTraits> table;
-        for (int i = 0; i < 1'000; ++i)
-            table.set(NonTrivialValue(i));
-        for (int i = 0; i < 1'000; i += 3)
-            table.remove(NonTrivialValue(i));
-        for (int i = 1'000; i < 1'500; ++i)
-            table.set(NonTrivialValue(i));
-    }
 }

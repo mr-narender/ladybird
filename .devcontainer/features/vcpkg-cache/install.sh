@@ -27,10 +27,14 @@ mkdir -p ${CACHE_DIR}
 git clone https://github.com/LadybirdBrowser/ladybird.git --depth 1
 cd ladybird
 
+if grep -q '^VERSION_CODENAME=noble$' /etc/os-release; then
+    ./Meta/install-make.sh
+fi
+
 # Install the vcpkg.json in manifest mode from the root of the repo
 # Set the binary cache directory to the one we intend to use at container runtime
 export VCPKG_BINARY_SOURCES="clear;files,${CACHE_DIR},readwrite"
-export X_VCPKG_ASSET_SOURCES="clear;x-azurl,https://vcpkg-cache.app.ladybird.org/ladybird/source-assets/,,read"
+export X_VCPKG_ASSET_SOURCES="clear;x-azurl,https://vcpkg-assets.ladybird.org/source-assets/,,read"
 
 install_vcpkg()
 {

@@ -13,7 +13,6 @@
 #include <AK/Utf16View.h>
 #include <AK/Vector.h>
 #include <LibGfx/Color.h>
-#include <LibGfx/Font/UnicodeRange.h>
 #include <LibWeb/CSS/SerializationMode.h>
 #include <LibWeb/CSS/StyleProperty.h>
 #include <LibWeb/Export.h>
@@ -33,8 +32,5 @@ String serialize_an_identifier(Utf16View ident);
 Utf16String serialize_an_identifier_to_utf16(Utf16View ident);
 String serialize_a_string(Utf16View string);
 String serialize_a_url(Utf16View url);
-
-Utf16String serialize_a_css_declaration_to_utf16(StringView property, Utf16View value, Important = Important::No);
-Utf16String serialize_a_css_declaration_to_utf16(Utf16View property, Utf16View value, Important = Important::No);
 
 }

@@ -1,0 +1,329 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! ElementInternals, https://html.spec.whatwg.org/multipage/custom-elements.html#the-elementinternals-interface
+
+use ak::Utf16String;
+use libjs_rust::api::{Trace, Vm};
+use libweb_rust::dom::bindings::{
+    self as dom_bindings, FormValue, ShadowRootFlag, VALIDITY_BAD_INPUT, VALIDITY_CUSTOM_ERROR,
+    VALIDITY_PATTERN_MISMATCH, VALIDITY_RANGE_OVERFLOW, VALIDITY_RANGE_UNDERFLOW, VALIDITY_STEP_MISMATCH,
+    VALIDITY_TOO_LONG, VALIDITY_TOO_SHORT, VALIDITY_TYPE_MISMATCH, VALIDITY_VALUE_MISSING,
+};
+use libweb_rust::dom::node_class::NodeClassId;
+use libwebcommon_rust::infra::strings::normalize_newlines;
+
+use super::custom_state_set::CustomStateSet;
+use super::html_label_element::labels_of;
+use super::validity_state::ValidityState;
+use crate::bindings::attr_associated_elements::CachedAttrAssociatedElementsObjects;
+use crate::bindings::conversions::{CppInterface, UsvString};
+use crate::bindings::dom_node::{DomNode, dom_exception};
+use crate::bindings::interface::{Ref, Wrappable, allocate, interface_object_ref};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
+use crate::dom::document_or_shadow_root::states_set;
+use crate::dom::node::node_of;
+use crate::dom::node_list::NodeList;
+use crate::file_api::file::File;
+use crate::xhr::form_data::FormData;
+
+/// https://html.spec.whatwg.org/multipage/custom-elements.html#validitystateflags
+#[derive(Default)]
+pub(crate) struct ValidityStateFlags {
+    pub(crate) value_missing: bool,
+    pub(crate) type_mismatch: bool,
+    pub(crate) pattern_mismatch: bool,
+    pub(crate) too_long: bool,
+    pub(crate) too_short: bool,
+    pub(crate) range_underflow: bool,
+    pub(crate) range_overflow: bool,
+    pub(crate) step_mismatch: bool,
+    pub(crate) bad_input: bool,
+    pub(crate) custom_error: bool,
+}
+
+impl ValidityStateFlags {
+    /// The VALIDITY_* bits of libweb_rust of the flags that are true.
+    fn bits(&self) -> u16 {
+        [
+            (self.value_missing, VALIDITY_VALUE_MISSING),
+            (self.type_mismatch, VALIDITY_TYPE_MISMATCH),
+            (self.pattern_mismatch, VALIDITY_PATTERN_MISMATCH),
+            (self.too_long, VALIDITY_TOO_LONG),
+            (self.too_short, VALIDITY_TOO_SHORT),
+            (self.range_underflow, VALIDITY_RANGE_UNDERFLOW),
+            (self.range_overflow, VALIDITY_RANGE_OVERFLOW),
+            (self.step_mismatch, VALIDITY_STEP_MISMATCH),
+            (self.bad_input, VALIDITY_BAD_INPUT),
+            (self.custom_error, VALIDITY_CUSTOM_ERROR),
+        ]
+        .into_iter()
+        .filter(|(value, _)| *value)
+        .fold(0, |bits, (_, bit)| bits | bit)
+    }
+}
+
+/// The union (File or USVString or FormData) of ElementInternals.idl, whose members the bindings convert.
+pub(crate) enum FileOrUSVStringOrFormData {
+    File(Ref<File>),
+    USVString(UsvString),
+    FormData(Ref<FormData>),
+}
+
+/// `value` if it is not a FormData object, or a clone of its entry list otherwise.
+fn form_value(cx: &BrandedCallContext<'_>, value: Option<FileOrUSVStringOrFormData>) -> FormValue {
+    match value {
+        None => FormValue::Null,
+        Some(FileOrUSVStringOrFormData::File(file)) => FormValue::File(interface_object_ref(file)),
+        Some(FileOrUSVStringOrFormData::USVString(string)) => FormValue::String(string.into_utf16_string()),
+        Some(FileOrUSVStringOrFormData::FormData(form_data)) => {
+            let clone = allocate(cx.vm(), |defer_gc| {
+                FormData::new(defer_gc, form_data.entry_list().clone())
+            });
+            FormValue::Entries(interface_object_ref(clone))
+        }
+    }
+}
+
+/// The exception that the members of ElementInternals throw where the target element is not a form-associated custom
+/// element.
+fn not_a_form_associated_custom_element() -> Exception {
+    dom_exception("NotSupportedError", "Element is not a form-associated custom element")
+}
+
+/// https://html.spec.whatwg.org/multipage/custom-elements.html#the-elementinternals-interface
+#[derive(Trace)]
+pub(crate) struct ElementInternals {
+    /// https://html.spec.whatwg.org/multipage/custom-elements.html#internals-target
+    target_element: DomNode,
+    /// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#cached-attr-associated-elements-object
+    #[gc(untraced = "the references are weak")]
+    cached_attr_associated_elements_objects: CachedAttrAssociatedElementsObjects,
+}
+
+impl Wrappable for ElementInternals {}
+
+impl ElementInternals {
+    pub(crate) fn create(vm: &Vm, target_element: DomNode) -> Ref<Self> {
+        allocate(vm, |_| Self {
+            target_element,
+            cached_attr_associated_elements_objects: CachedAttrAssociatedElementsObjects::default(),
+        })
+    }
+}
+
+impl ElementInternals {
+    // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#get-the-element
+    pub(crate) fn get_the_element(&self) -> DomNode {
+        // Return elementInternals's target element.
+        self.target_element
+    }
+
+    // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#cached-attr-associated-elements-object
+    pub(crate) fn cached_attr_associated_elements_objects(&self) -> &CachedAttrAssociatedElementsObjects {
+        &self.cached_attr_associated_elements_objects
+    }
+}
+
+impl ElementInternals {
+    /// The target element of `this`, or the "NotSupportedError" DOMException where it is not a form-associated custom
+    /// element.
+    #[inline(always)]
+    fn form_associated_custom_target_element(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<DomNode> {
+        let element = self.target_element;
+        if !dom_bindings::is_form_associated_custom_element(cx, element.cell()) {
+            return Err(not_a_form_associated_custom_element());
+        }
+        Ok(element)
+    }
+
+    // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-elementinternals-shadowroot
+    pub(crate) fn shadow_root(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<DomNode>> {
+        // 1. Let target be this's target element.
+        let target = self.target_element;
+
+        // 2. If target is not a shadow host, then return null.
+        // 3. Let shadow be target's shadow root.
+        let shadow = dom_bindings::shadow_root(cx, target.cell());
+        let Some(shadow) = shadow else {
+            return Ok(None);
+        };
+
+        // 4. If shadow's available to element internals is false, then return null.
+        // SAFETY: As above.
+        if !unsafe { dom_bindings::shadow_root_flag(shadow.cell(), ShadowRootFlag::AvailableToElementInternals) } {
+            return Ok(None);
+        }
+
+        // 5. Return shadow.
+        Ok(Some(node_of(shadow)))
+    }
+
+    // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-elementinternals-setformvalue
+    pub(crate) fn set_form_value(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        value: Option<FileOrUSVStringOrFormData>,
+        state: Option<Option<FileOrUSVStringOrFormData>>,
+    ) -> WebIdlResult<()> {
+        // 1. Let element be this's target element.
+        // 2. If element is not a form-associated custom element, then throw a "NotSupportedError" DOMException.
+        let element = self.form_associated_custom_target_element(cx)?;
+
+        // 3. Set element's submission value to value if value is not a FormData object, or to a clone of value's entry
+        //    list otherwise.
+        let submission_value = form_value(cx, value);
+        dom_bindings::set_face_submission_value(cx, element.cell(), submission_value.clone());
+
+        match state {
+            // 4. If the state argument of the function is omitted, set element's state to its submission value.
+            None => dom_bindings::set_face_state(cx, element.cell(), submission_value),
+
+            // 5. Otherwise, if state is a FormData object, set element's state to a clone of state's entry list.
+            // 6. Otherwise, set element's state to state.
+            Some(state) => dom_bindings::set_face_state(cx, element.cell(), form_value(cx, state)),
+        }
+        Ok(())
+    }
+
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-elementinternals-form
+    pub(crate) fn form(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<DomNode>> {
+        // Form-associated custom elements don't have form IDL attribute. Instead, their ElementInternals object has a form
+        // IDL attribute. On getting, it must throw a "NotSupportedError" DOMException if the target element is not a
+        // form-associated custom element. Otherwise, it must return the element's form owner, or null if there isn't one.
+        let element = self.form_associated_custom_target_element(cx)?;
+        Ok(dom_bindings::form_associated_element_form(cx, element.cell()).map(node_of))
+    }
+
+    // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-elementinternals-setvalidity
+    pub(crate) fn set_validity(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        flags: ValidityStateFlags,
+        message: Option<Utf16String>,
+        anchor: Option<CppInterface>,
+    ) -> WebIdlResult<()> {
+        // 1. Let element be this's target element.
+        // 2. If element is not a form-associated custom element, then throw a "NotSupportedError" DOMException.
+        let element = self.form_associated_custom_target_element(cx)?;
+
+        // 3. If message is not given, then set it to the empty string.
+        let message = message.unwrap_or_default();
+
+        // 4. If flags contains one or more true values and message is the empty string, then throw a TypeError.
+        let flags = flags.bits();
+        if flags != 0 && message.is_empty() {
+            return Err(Exception::type_error("Invalid flag(s) and empty message"));
+        }
+
+        // 5. Set message to the result of normalizing newlines given message.
+        let message = normalize_newlines(&message.to_utf16());
+
+        // 6. For each entry flag → value of flags, set element's validity flag with the name flag to value.
+        dom_bindings::set_face_validity_flags(cx, element.cell(), flags);
+
+        // 7. Set element's validation message to the empty string if all of element's validity flags are false; otherwise
+        //    to message.
+        let validation_message = if flags == 0 { Utf16String::default() } else { message };
+        dom_bindings::set_face_validation_message(cx, element.cell(), validation_message.clone());
+
+        // 8. If element's customError validity flag is true, then set element's custom validity error message to element's
+        //    validation message. Otherwise, set element's custom validity error message to the empty string.
+        let custom_validity_error_message = if flags & VALIDITY_CUSTOM_ERROR != 0 {
+            validation_message
+        } else {
+            Utf16String::default()
+        };
+        dom_bindings::set_custom_validity_error_message(cx, element.cell(), custom_validity_error_message);
+
+        // AD-HOC: Updating the validity flags changes which validity pseudo-classes match.
+        dom_bindings::invalidate_style_after_validity_change(cx, element.cell());
+
+        // 9. If anchor is not given, then set it to element.
+        let anchor = anchor.map_or(element, |anchor| {
+            DomNode::of_wrapper(&anchor.wrapper(), NodeClassId::HTMLElement)
+                .expect("the bindings converted the value to an HTMLElement")
+        });
+
+        // 10. Otherwise, if anchor is not a shadow-including inclusive descendant of element, then throw a
+        //     "NotFoundError" DOMException.
+        if !dom_bindings::is_shadow_including_inclusive_ancestor_of(cx, element.cell(), anchor.cell()) {
+            return Err(dom_exception(
+                "NotFoundError",
+                "Anchor is not a shadow-including descendant of element",
+            ));
+        }
+
+        // 11. Set element's validation anchor to anchor.
+        dom_bindings::set_face_validation_anchor(cx, element.cell(), anchor.cell());
+        Ok(())
+    }
+
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-elementinternals-willvalidate
+    pub(crate) fn will_validate(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
+        // The willValidate attribute of ElementInternals interface, on getting, must throw a "NotSupportedError"
+        // DOMException if the target element is not a form-associated custom element. Otherwise, it must return true if
+        // the target element is a candidate for constraint validation, and false otherwise.
+        let element = self.form_associated_custom_target_element(cx)?;
+        Ok(dom_bindings::constraint_validation_will_validate(cx, element.cell()))
+    }
+
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-elementinternals-validity
+    pub(crate) fn validity(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<ValidityState>> {
+        // The validity attribute of ElementInternals interface, on getting, must throw a "NotSupportedError" DOMException
+        // if the target element is not a form-associated custom element. Otherwise, it must return a ValidityState object
+        // that represents the validity states of the target element. This object is live.
+        let element = self.form_associated_custom_target_element(cx)?;
+        Ok(ValidityState::create(cx.vm(), element))
+    }
+
+    // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-elementinternals-validationmessage
+    pub(crate) fn validation_message(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+        // 1. Let element be this's target element.
+        // 2. If element is not a form-associated custom element, then throw a "NotSupportedError" DOMException.
+        let element = self.form_associated_custom_target_element(cx)?;
+
+        // 3. Return element's validation message.
+        Ok(dom_bindings::face_validation_message(cx, element.cell()))
+    }
+
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-elementinternals-checkvalidity
+    pub(crate) fn check_validity(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
+        // 1. Let element be this ElementInternals's target element.
+        // 2. If element is not a form-associated custom element, then throw a "NotSupportedError" DOMException.
+        let element = self.form_associated_custom_target_element(cx)?;
+
+        // 3. Run the check validity steps on element.
+        Ok(dom_bindings::constraint_validation_check_validity(cx, element.cell()))
+    }
+
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-elementinternals-reportvalidity
+    pub(crate) fn report_validity(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
+        // 1. Let element be this ElementInternals's target element.
+        // 2. If element is not a form-associated custom element, then throw a "NotSupportedError" DOMException.
+        let element = self.form_associated_custom_target_element(cx)?;
+
+        // 3. Run the report validity steps on element.
+        Ok(dom_bindings::constraint_validation_report_validity(cx, element.cell()))
+    }
+
+    // https://html.spec.whatwg.org/multipage/forms.html#dom-elementinternals-labels
+    pub(crate) fn labels(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<NodeList>> {
+        // Form-associated custom elements don't have a labels IDL attribute. Instead, their ElementInternals object has a
+        // labels IDL attribute. On getting, it must throw a "NotSupportedError" DOMException if the target element is not a
+        // form-associated custom element. Otherwise, it must return that NodeList object, and that same value must always
+        // be returned.
+        let element = self.form_associated_custom_target_element(cx)?;
+        Ok(labels_of(&element, cx).expect("a form-associated custom element is labelable"))
+    }
+
+    // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-elementinternals-states
+    pub(crate) fn states(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CustomStateSet>> {
+        // The states getter steps are to return this's target element's states set.
+        Ok(states_set(&self.target_element, cx))
+    }
+}

@@ -14,7 +14,12 @@ fn compile(body: &str, architecture: Architecture, enabled: bool) -> String {
             object_format: ObjectFormat::Elf,
         },
         has_jscvt: false,
+        has_lzcnt: false,
+        has_bmi1: false,
+        has_lse: false,
         enable_assertions: enabled,
+        profiling: false,
+        profile: flapc::Profile::JavaScript,
     })
     .compile(CompilationUnit {
         source: SourceInput {
@@ -108,20 +113,42 @@ fn aarch64_bit_assertions_fall_through_on_success() {
         Architecture::Aarch64,
         true,
     );
-    assert!(assembly.contains("    tst "));
-    assert!(
-        assembly
-            .lines()
-            .any(|line| line.starts_with("    b.eq ") && line.contains("assert_predicate_failure"))
-    );
-    let handler = assembly
+    // The trap is near enough for a bit branch to name it, so nothing is taken on success.
+    let branches = assembly
         .split_once("asm_handler_Check:")
         .unwrap()
         .1
         .split_once("asm_handler_Check_hot_end:")
         .unwrap()
-        .0;
-    assert!(!handler.contains("    tbz ") && !handler.contains("    tbnz "));
+        .0
+        .lines()
+        .filter(|line| line.starts_with("    tb") || line.starts_with("    b."))
+        .collect::<Vec<_>>();
+    let [branch] = branches.as_slice() else {
+        panic!("{assembly}");
+    };
+    assert!(
+        branch.starts_with("    tbz ") && branch.contains("assert_predicate_failure"),
+        "{assembly}"
+    );
+}
+
+#[test]
+fn folds_the_tag_shift_into_comparisons_on_aarch64() {
+    for (tag, register) in [("INT32_TAG", "x22"), ("OBJECT_TAG", "x25"), ("STRING_TAG", "x9")] {
+        let assembly = compile(
+            &format!("assert(extract_tag(load(input)) == {tag});"),
+            Architecture::Aarch64,
+            true,
+        );
+        let compare = format!("    cmp {register}, ");
+        assert!(
+            assembly
+                .lines()
+                .any(|line| line.starts_with(&compare) && line.ends_with(", lsr #48")),
+            "{assembly}"
+        );
+    }
 }
 
 #[test]
@@ -163,15 +190,11 @@ fn reuses_tag_extractions_across_assertions() {
         ] {
             let assembly = compile(body, architecture, true);
             assert_eq!(traps(&assembly, architecture), expected_traps, "{body}\n{assembly}");
-            let shift = match architecture {
-                Architecture::X86_64 => "    shr ",
-                Architecture::Aarch64 => "    lsr ",
+            let extracts_tag = |line: &&str| match architecture {
+                Architecture::X86_64 => line.starts_with("    shr "),
+                Architecture::Aarch64 => line.starts_with("    lsr ") || line.ends_with(", lsr #48"),
             };
-            assert_eq!(
-                assembly.lines().filter(|line| line.starts_with(shift)).count(),
-                1,
-                "{body}\n{assembly}"
-            );
+            assert_eq!(assembly.lines().filter(extracts_tag).count(), 1, "{body}\n{assembly}");
         }
     }
 }

@@ -1,0 +1,10 @@
+#include <LibCamera/DeviceInfo.h>
+
+endpoint CameraClient {
+    devices_changed(Vector<Camera::DeviceInfo> devices) =|
+
+    // The tab's permission to capture is gone, and the stream with it.
+    capture_stream_closed(u64 stream_id) =|
+    // The camera is gone, or stopped giving pictures for good.
+    capture_stream_ended(u64 stream_id) =|
+}

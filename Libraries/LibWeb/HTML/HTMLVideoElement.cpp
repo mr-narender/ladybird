@@ -6,352 +6,255 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
-#include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibGfx/VideoSurfaceImage.h>
-#include <LibGfx/YUVData.h>
-#include <LibMedia/VideoFrame.h>
-#include <LibMedia/VideoSurface.h>
-#include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/DOM/Event.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Responses.h>
-#include <LibWeb/HTML/AudioTrackList.h>
-#include <LibWeb/HTML/EventNames.h>
+#include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
+#include <LibWeb/HTML/AttributeNames.h>
+#include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/HTMLVideoElement.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/VideoTrack.h>
 #include <LibWeb/HTML/VideoTrackList.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
-#include <LibWeb/Layout/Box.h>
-#include <LibWeb/Painting/PaintFacts.h>
-#include <LibWeb/Platform/ImageCodecPlugin.h>
+#include <LibWeb/Page/Page.h>
+#include <LibWeb/PictureInPicture/PictureInPictureController.h>
+#include <LibWeb/PictureInPicture/PictureInPictureWindow.h>
+#include <LibWeb/Platform/ImageDecoder.h>
+#include <LibWeb/WebIDL/Promise.h>
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(HTMLVideoElement);
+extern "C" {
+// Defined in Bindings/Rust/src/html/html_video_element.rs.
+void web_rust_html_video_element_request_picture_in_picture(DOM::Node*, WebIDL::Promise*);
+void web_rust_html_video_element_process_response(DOM::Node*, Fetch::Infrastructure::ResponseView*, size_t poster_url);
 
-HTMLVideoElement::HTMLVideoElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : HTMLMediaElement(document, move(qualified_name))
-{
+// Declared in Bindings/Rust/src/html/html_video_element.rs.
+bool web_html_video_element_has_picture_in_picture_support(HTMLVideoElement*);
+void web_html_video_element_enqueue_picture_in_picture_request(HTMLVideoElement*, WebIDL::Promise*);
+Fetch::Infrastructure::FetchController* web_html_video_element_fetch_poster_frame(HTMLVideoElement*, Fetch::Infrastructure::Request*);
+void web_html_video_element_decode_poster_frame(HTMLVideoElement*, u8 const* image_data, size_t image_data_length, size_t poster_url);
 }
 
-HTMLVideoElement::~HTMLVideoElement() = default;
-
-void HTMLVideoElement::finalize()
+void set_intrinsic_video_dimensions(HTMLVideoElement& video, Gfx::Size<u32> dimensions)
 {
-    Base::finalize();
+    DOM::RustFFI::rust_html_video_element_set_intrinsic_video_dimensions(&video, dimensions.width(), dimensions.height());
 }
 
-void HTMLVideoElement::visit_edges(Cell::Visitor& visitor)
+u32 video_width(HTMLVideoElement const& video)
 {
-    Base::visit_edges(visitor);
-    visitor.visit(m_video_track);
-    visitor.visit(m_fetch_controller);
+    return DOM::RustFFI::rust_html_video_element_width(&video);
 }
 
-void HTMLVideoElement::adopted_from(DOM::Document& old_document)
+u32 video_height(HTMLVideoElement const& video)
 {
-    Base::adopted_from(old_document);
-
-    if (m_load_event_delayer.has_value())
-        m_load_event_delayer.emplace(document());
+    return DOM::RustFFI::rust_html_video_element_height(&video);
 }
 
-void HTMLVideoElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
+Optional<Gfx::Size<u32>> natural_video_media_size(HTMLVideoElement const& video)
 {
-    Base::attribute_changed(name, old_value, value, namespace_);
-
-    if (name == HTML::AttributeNames::poster) {
-        determine_element_poster_frame(value).release_value_but_fixme_should_propagate_errors();
-    }
+    u32 width = 0;
+    u32 height = 0;
+    if (!DOM::RustFFI::rust_html_video_element_natural_media_size(&video, &width, &height))
+        return {};
+    return Gfx::Size<u32> { width, height };
 }
 
-Layout::Node* HTMLVideoElement::create_layout_node(CSS::LayoutStyle style)
+Optional<CSSPixelSize> natural_video_element_size(HTMLVideoElement const& video)
 {
-    auto& video_box = Layout::allocate_layout_node<Layout::Box>(document(), *this, style, Layout::RustFFI::NodeKind::VideoBox);
-    video_box.set_replaced_box_can_have_children(shadow_root() != nullptr);
-    return &video_box;
+    CSSPixelSize size;
+    if (!DOM::RustFFI::rust_html_video_element_natural_element_size(&video, &size))
+        return {};
+    return size;
 }
 
-void HTMLVideoElement::set_intrinsic_video_dimensions(Optional<Gfx::Size<u32>> dimensions)
+Gfx::DecodedImageFrame const* video_poster_frame(HTMLVideoElement const& video)
 {
-    if (m_intrinsic_video_dimensions == dimensions)
-        return;
-    m_intrinsic_video_dimensions = dimensions;
-
-    // Whenever the natural width or natural height of the video changes (including, for example, because the
-    // selected video track was changed), if the element's readyState attribute is not HAVE_NOTHING,
-    // AD-HOC: We also use this to set the resolution in the steps that advance the ready state to HAVE_METADATA,
-    //         otherwise we could assert the readyState condition, since any other calls should already have metadata.
-    //         Also, the spec is not explicit on whether to fire the event when the element is emptied, but the check
-    //         for HAVE_NOTHING implies that it should not fire in that case. Therefore, skip the event if the
-    //         dimensions are not available. This matches other browsers.
-    if (dimensions.has_value()) {
-        // the user agent must queue a media element task given the media element to fire an event named resize at the media element.
-        queue_a_media_element_task([](HTMLMediaElement& self) {
-            self.dispatch_event(DOM::Event::create(HTML::relevant_global_object(self), HTML::EventNames::resize));
-        });
-    }
-
-    update_natural_dimensions();
+    return static_cast<Gfx::DecodedImageFrame const*>(DOM::RustFFI::rust_html_video_element_poster_frame(&video));
 }
 
-// https://html.spec.whatwg.org/multipage/media.html#dom-video-videowidth
-u32 HTMLVideoElement::video_width() const
+DOM::RustFFI::VideoRepresentation current_video_representation(HTMLVideoElement const& video)
 {
-    // The videoWidth IDL attribute must return the intrinsic width of the video in CSS pixels. The videoHeight IDL
-    // attribute must return the intrinsic height of the video in CSS pixels. If the element's readyState attribute
-    // is HAVE_NOTHING, then the attributes must return 0.
-    if (ready_state() == ReadyState::HaveNothing)
-        return 0;
-    if (m_intrinsic_video_dimensions.has_value())
-        return m_intrinsic_video_dimensions->width();
-    // AD-HOC: If the natural dimensions are not available, return 0. The non-normative text says that it should
-    //         return 0 if the dimensions are not known. The HAVE_NOTHING check is likely assumed to cover this
-    //         possibility.
-    return 0;
+    return DOM::RustFFI::rust_html_video_element_current_representation(&video);
 }
 
-// https://html.spec.whatwg.org/multipage/media.html#dom-video-videoheight
-u32 HTMLVideoElement::video_height() const
+void request_picture_in_picture(HTMLVideoElement& video, GC::Ref<WebIDL::Promise> promise)
 {
-    // The videoWidth IDL attribute must return the intrinsic width of the video in CSS pixels. The videoHeight IDL
-    // attribute must return the intrinsic height of the video in CSS pixels. If the element's readyState attribute
-    // is HAVE_NOTHING, then the attributes must return 0.
-    if (ready_state() == ReadyState::HaveNothing)
-        return 0;
-    if (m_intrinsic_video_dimensions.has_value())
-        return m_intrinsic_video_dimensions->height();
-    // AD-HOC: If the natural dimensions is not available, return 0. The non-normative text says that it should
-    //         return 0 if the dimensions are not known. The HAVE_NOTHING check is likely assumed to cover this
-    //         possibility.
-    return 0;
+    web_rust_html_video_element_request_picture_in_picture(&video, promise.ptr());
 }
 
-void HTMLVideoElement::update_natural_dimensions()
+// NB: These are the checks of requestPictureInPicture() that come before the one for user activation.
+bool can_enter_picture_in_picture(HTMLVideoElement const& video)
 {
-    // https://html.spec.whatwg.org/multipage/media.html#concept-video-intrinsic-width
-    // The natural width of a video element's playback area is the natural width of the poster frame, if that is
-    // available and the element currently represents its poster frame; otherwise, it is the natural width of the video
-    // resource, if that is available; otherwise the natural width is missing.
-
-    // The natural height of a video element's playback area is the natural height of the poster frame, if that is
-    // available and the element currently represents its poster frame; otherwise it is the natural height of the video
-    // resource, if that is available; otherwise the natural height is missing.
-    auto natural_dimensions = m_intrinsic_video_dimensions.map([](Gfx::Size<u32> size) { return size.to_type<CSSPixels>(); });
-
-    if (current_representation() == Representation::PosterFrame && m_poster_frame.has_value())
-        natural_dimensions = m_poster_frame->size().to_type<CSSPixels>();
-
-    if (natural_dimensions == m_natural_dimensions) {
-        Painting::push_video_paint_facts(*this);
-        return;
-    }
-
-    set_needs_layout_update(DOM::SetNeedsLayoutReason::HTMLVideoElementNaturalDimensionsChanged);
-    m_natural_dimensions = natural_dimensions;
-    Painting::push_video_paint_facts(*this);
+    return video.document().picture_in_picture_enabled()
+        && media_ready_state(video) != MediaReadyState::HaveNothing
+        && media_video_tracks(video)->length() != 0
+        && !video.has_attribute(AttributeNames::disablepictureinpicture);
 }
 
-Optional<Gfx::Size<u32>> HTMLVideoElement::natural_media_size() const
+GC::Ptr<PictureInPicture::PictureInPictureWindow> picture_in_picture_window(HTMLVideoElement const& video)
 {
-    return m_intrinsic_video_dimensions;
+    return static_cast<PictureInPicture::PictureInPictureWindow*>(DOM::RustFFI::rust_html_video_element_picture_in_picture_window(&video));
 }
 
-Optional<CSSPixelSize> HTMLVideoElement::natural_element_size() const
+void set_picture_in_picture_window(HTMLVideoElement& video, PictureInPicture::PictureInPictureWindow& window)
 {
-    return m_natural_dimensions;
+    DOM::RustFFI::rust_html_video_element_set_picture_in_picture_window(&video, &window);
+}
+
+bool has_pending_picture_in_picture_promise(HTMLVideoElement const& video, WebIDL::Promise& promise)
+{
+    return DOM::RustFFI::rust_html_video_element_has_pending_picture_in_picture_promise(&video, &promise);
+}
+
+bool take_pending_picture_in_picture_promise(HTMLVideoElement& video, WebIDL::Promise& promise)
+{
+    return DOM::RustFFI::rust_html_video_element_take_pending_picture_in_picture_promise(&video, &promise);
+}
+
+GC::Ptr<HTMLVideoElement> video_visual_source(HTMLVideoElement const& video)
+{
+    return as_if<HTMLVideoElement>(DOM::RustFFI::rust_html_video_element_visual_source(&video));
+}
+
+void set_video_visual_source(HTMLVideoElement& video, HTMLVideoElement& source)
+{
+    DOM::RustFFI::rust_html_video_element_set_visual_source(&video, &source);
+}
+
+void for_each_visual_clone(HTMLVideoElement const& video, Function<void(HTMLVideoElement&)> const& callback)
+{
+    DOM::RustFFI::rust_html_video_element_for_each_visual_clone(&video, const_cast<Function<void(HTMLVideoElement&)>*>(&callback), [](void* callback, DOM::Node* clone) {
+        (*static_cast<Function<void(HTMLVideoElement&)> const*>(callback))(as<HTMLVideoElement>(*clone));
+    });
+}
+
+void clear_visual_clones(HTMLVideoElement& video)
+{
+    DOM::RustFFI::rust_html_video_element_clear_visual_clones(&video);
+}
+
+bool is_video_shown_elsewhere(HTMLVideoElement const& video)
+{
+    return DOM::RustFFI::rust_html_video_element_is_shown_elsewhere(&video);
+}
+
+bool has_video_frame_request_callbacks(HTMLVideoElement const& video)
+{
+    return DOM::RustFFI::rust_html_video_element_has_video_frame_request_callbacks(&video);
+}
+
+void run_the_video_frame_request_callbacks(HTMLVideoElement& video, double now)
+{
+    DOM::RustFFI::rust_html_video_element_run_the_video_frame_request_callbacks(&video, now);
+}
+
+bool web_html_video_element_has_picture_in_picture_support(HTMLVideoElement* video)
+{
+    return video->document().page().picture_in_picture_controller().has_picture_in_picture_support();
+}
+
+void web_html_video_element_enqueue_picture_in_picture_request(HTMLVideoElement* video, WebIDL::Promise* promise)
+{
+    video->document().page().picture_in_picture_controller().enqueue_request(*video, *promise);
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#attr-video-poster
-WebIDL::ExceptionOr<void> HTMLVideoElement::determine_element_poster_frame(Optional<Utf16String> const& poster)
+Fetch::Infrastructure::FetchController* web_html_video_element_fetch_poster_frame(HTMLVideoElement* video, Fetch::Infrastructure::Request* request)
 {
-    auto& realm = HTML::relevant_realm(*this);
-    // 1. If there is an existing instance of this algorithm running for this video element, abort that instance of
-    //    this algorithm without changing the poster frame.
-    if (m_fetch_controller)
-        m_fetch_controller->stop_fetch();
+    Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::DeliverStreamToConsumerAgent };
+    fetch_algorithms_input.process_response = GC::create_function(GC::Heap::the(), GC::captures(GC::Weak { *video }, request->url()), [](auto& weak_video, auto& poster_url, GC::Ref<Fetch::Infrastructure::ResponseView> response) {
+        if (weak_video)
+            web_rust_html_video_element_process_response(weak_video.ptr().ptr(), response.ptr(), Utf16String::from_utf8(poster_url.serialize()).into_raw());
+    });
 
-    static constexpr auto finalize = [](HTMLVideoElement& self, RefPtr<Gfx::Bitmap> poster_frame) {
-        self.m_poster_frame.clear();
-        if (poster_frame)
-            self.m_poster_frame = Gfx::DecodedImageFrame { *poster_frame };
-        self.m_load_event_delayer.clear();
-        self.m_fetch_controller = nullptr;
-        self.update_natural_dimensions();
-    };
+    return Fetch::Fetching::fetch(relevant_settings_object(*video), *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input))).ptr();
+}
 
-    // 2. If the poster attribute's value is the empty string or if the attribute is absent, then there is no poster
-    //    frame; return.
-    if (!poster.has_value() || poster->is_empty()) {
-        finalize(*this, nullptr);
-        return {};
-    }
-
-    // 3. Let url be the result of encoding-parsing a URL given the poster attribute's value, relative to the element's node document.
-    auto url_record = document().encoding_parse_url(*poster);
-
-    // 4. If url is failure, then return.
-    if (!url_record.has_value()) {
-        finalize(*this, nullptr);
-        return {};
-    }
-
-    // 5. Let request be a new request whose URL is the resulting URL record, client is the element's node document's
-    //    relevant settings object, destination is "image", initiator type is "video", credentials mode is "include",
-    //    and whose use-URL-credentials flag is set.
-    auto request = Fetch::Infrastructure::Request::create();
-    request->set_url(url_record.release_value());
-    request->set_client(&document().relevant_settings_object());
-    request->set_destination(Fetch::Infrastructure::Request::Destination::Image);
-    request->set_initiator_type(Fetch::Infrastructure::Request::InitiatorType::Video);
-    request->set_credentials_mode(Fetch::Infrastructure::Request::CredentialsMode::Include);
-    request->set_use_url_credentials(true);
-
-    // 6. Fetch request. This must delay the load event of the element's node document.
-    Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input {};
-    m_load_event_delayer.emplace(document());
-
+// https://html.spec.whatwg.org/multipage/media.html#attr-video-poster
+void web_html_video_element_decode_poster_frame(HTMLVideoElement* video, u8 const* image_data, size_t image_data_length, size_t raw_poster_url)
+{
     // 7. If an image is thus obtained, the poster frame is that image. Otherwise, there is no poster frame.
-    fetch_algorithms_input.process_response = [weak_self = GC::Weak(*this)](auto response) {
-        if (!weak_self)
+    Platform::decode_first_frame({ image_data, image_data_length }, [weak_video = GC::Weak { *video }, poster_url = Utf16String::adopt_raw(raw_poster_url)](Gfx::DecodedImageFrame const* frame) {
+        if (!weak_video)
             return;
-        auto& self = *weak_self;
-        auto& realm = HTML::relevant_realm(self);
-        auto& global = self.document().relevant_settings_object().realm().global_object();
-
-        if (response->is_network_error()) {
-            finalize(self, nullptr);
+        // FIXME: Show the poster frame in its color space.
+        auto* poster_frame = frame ? new Gfx::DecodedImageFrame(frame->without_gain_map().with_pixels_reinterpreted_in({})) : nullptr;
+        DOM::RustFFI::rust_html_video_element_set_poster_frame(weak_video.ptr().ptr(), poster_frame);
+        if (!frame)
             return;
-        }
 
-        if (response->type() == Fetch::Infrastructure::Response::Type::Opaque || response->type() == Fetch::Infrastructure::Response::Type::OpaqueRedirect) {
-            auto& filtered_response = static_cast<Fetch::Infrastructure::FilteredResponse&>(*response);
-            response = filtered_response.internal_response();
-        }
+        // https://w3c.github.io/paint-timing/#sec-modifications-dom
+        // When an Element element's associated image request has become completely available, run the algorithm to process an
+        // image that finished loading passing in element and its associated image request as inputs.
+        web_rust_paint_timing_process_an_image_that_finished_loading(*weak_video, Utf16String { poster_url }.into_raw(), nullptr, true, frame->width(), frame->height());
+    });
+}
 
-        if (!response->body()) {
-            finalize(self, nullptr);
-            return;
-        }
+}
 
-        auto on_image_data_read = GC::create_function(GC::Heap::the(), [weak_self](ByteBuffer image_data) {
-            if (!weak_self)
-                return;
-            // 6. If an image is thus obtained, the poster frame is that image. Otherwise, there is no poster frame.
-            (void)Platform::ImageCodecPlugin::the().decode_image(
-                image_data,
-                [weak_self](Web::Platform::DecodedImage& image) -> ErrorOr<void> {
-                    if (!weak_self)
-                        return {};
-                    RefPtr<Gfx::Bitmap> poster_frame;
-                    if (!image.frames.is_empty())
-                        poster_frame = move(image.frames[0].bitmap);
-                    finalize(*weak_self, move(poster_frame));
-                    return {};
-                },
-                [weak_self](auto&) {
-                    if (!weak_self)
-                        return;
-                    finalize(*weak_self, nullptr);
-                });
-        });
+namespace Web::DOM::RustFFI {
 
-        auto on_body_read_error = GC::create_function(GC::Heap::the(), [weak_self](JS::Value) {
-            if (!weak_self)
-                return;
-            finalize(*weak_self, nullptr);
-        });
+u32 web_dom_document_increment_video_frame_request_callback_identifier(Node* document)
+{
+    return as<Document>(*document).increment_video_frame_request_callback_identifier();
+}
 
-        response->body()->fully_read(realm, on_image_data_read, on_body_read_error, GC::Ref { global });
+u64 web_html_video_element_presented_frame_count(Node* video)
+{
+    return HTML::video_frame_counts(as<HTML::HTMLVideoElement>(*video)).presented;
+}
+
+// https://wicg.github.io/video-rvfc/#dictdef-videoframecallbackmetadata
+bool web_html_video_element_hold_latest_presented_frame(Node* node, double now, VideoFrameCallbackMetadata* metadata)
+{
+    auto& video = as<HTML::HTMLVideoElement>(*node);
+    auto presented_frame = HTML::hold_presented_video_frame_for_callbacks(video);
+    if (!presented_frame.has_value())
+        return false;
+
+    auto presentation_time = HighResolutionTime::relative_high_resolution_time(presented_frame->presentation_time.to_seconds_f64() * 1000.0, HTML::relevant_settings_object(video));
+    *metadata = {
+        .presentation_time = max(0.0, presentation_time),
+        .expected_display_time = now + video.document().page().client().rendering_frame_interval_in_milliseconds(),
+        .width = presented_frame->width,
+        .height = presented_frame->height,
+        .media_time = presented_frame->media_time.to_seconds_f64(),
+        .presented_frames = presented_frame->presented_frames,
     };
-
-    m_fetch_controller = Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
-
-    return {};
+    return true;
 }
 
-HTMLVideoElement::Representation HTMLVideoElement::current_representation() const
-{
-    // https://html.spec.whatwg.org/multipage/media.html#the-video-element:the-video-element-7
-    // A video element represents what is given for the first matching condition in the list below:
-
-    // -> When no video data is available (the element's readyState attribute is either HAVE_NOTHING, or HAVE_METADATA
-    //    but no video data has yet been obtained at all, or the element's readyState attribute is any subsequent value
-    //    but the media resource does not have a video channel)
-    if (ready_state() == ReadyState::HaveNothing || video_tracks()->length() == 0) {
-        // The video element represents its poster frame, if any, or else transparent black with no intrinsic dimensions.
-        return poster_frame().has_value() ? Representation::PosterFrame : Representation::TransparentBlack;
-    }
-
-    // -> When the video element is paused, the current playback position is the first frame of video, and the element's
-    //    show poster flag is set
-    if (paused() && current_playback_position() == 0 && show_poster()) {
-        // The video element represents its poster frame, if any, or else the first frame of the video.
-        return poster_frame().has_value() ? Representation::PosterFrame : Representation::FirstVideoFrame;
-    }
-
-    // -> When the video element is paused, and the frame of video corresponding to the current playback position
-    //    is not available (e.g. because the video is seeking or buffering)
-    //
-    //     The video element represents the last frame of the video to have been rendered.
-    //
-    // NOTE: We don't need to check this condition, as seeking is asynchronous, and the last available frame
-    //       will be kept until the seek completes.
-
-    // -> When the video element is neither potentially playing nor paused (e.g. when seeking or stalled)
-    if (!potentially_playing() && !paused()) {
-        // The video element represents the last frame of the video to have been rendered.
-        return Representation::VideoFrame;
-    }
-
-    // -> When the video element is paused
-    if (paused()) {
-        // The video element represents the frame of video corresponding to the current playback position.
-        return Representation::VideoFrame;
-    }
-
-    // -> Otherwise (the video element has a video channel and is potentially playing)
-    //
-    //     The video element represents the frame of video at the continuously increasing "current" position. When the
-    //     current playback position changes such that the last frame rendered is no longer the frame corresponding to
-    //     the current playback position in the video, the new frame must be rendered.
-    return Representation::VideoFrame;
 }
 
-Optional<Gfx::DecodedImageFrame> HTMLVideoElement::current_decoded_image_frame() const
-{
-    auto current_frame = current_presented_frame();
-    if (!current_frame)
-        return {};
+namespace Web::HTML {
 
-    auto bitmap_or_error = [&] -> ErrorOr<NonnullRefPtr<Gfx::Bitmap>> {
-#ifdef AK_OS_MACOS
-        if (auto surface = current_frame->surface())
-            return Gfx::bitmap_from_video_surface(surface->io_surface(), current_frame->cicp());
-#endif
-        auto yuv_data = current_frame->yuv_data();
-        if (!yuv_data.has_value())
-            return Error::from_string_literal("Video frame has no pixels to read");
-        return yuv_data->to_bitmap();
-    }();
-    if (bitmap_or_error.is_error()) {
-        dbgln("Could not convert video frame to bitmap: {}", bitmap_or_error.release_error());
-        return {};
-    }
-    if (!current_frame->revalidate_backing())
-        return {};
-    auto bitmap = bitmap_or_error.release_value();
-    auto color_space = Gfx::ColorSpace {};
-    if (auto color_space_result = Gfx::ColorSpace::from_cicp(current_frame->cicp()); !color_space_result.is_error())
-        color_space = color_space_result.release_value();
-    return Gfx::DecodedImageFrame { NonnullRefPtr<Gfx::Bitmap const> { *bitmap }, move(color_space) };
+// The current high resolution time of the relevant global object of a video element and its video frame counts since
+// it last loaded, which getVideoPlaybackQuality() in html_video_element.rs makes its VideoPlaybackQuality of.
+struct VideoPlaybackQualityValues {
+    double current_time;
+    u64 presented_frames;
+    u64 dropped_frames;
+};
+static_assert(offsetof(VideoPlaybackQualityValues, presented_frames) == 8 && sizeof(VideoPlaybackQualityValues) == 24);
+
+extern "C" {
+// Called by Bindings/Rust/src/html/html_video_element.rs.
+WEB_API VideoPlaybackQualityValues web_html_video_element_playback_quality_values(HTMLVideoElement*);
+}
+
+VideoPlaybackQualityValues web_html_video_element_playback_quality_values(HTMLVideoElement* video)
+{
+    auto frame_counts = video_frame_counts_since_last_load(*video);
+    return {
+        .current_time = HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*video)),
+        .presented_frames = frame_counts.presented,
+        .dropped_frames = frame_counts.dropped,
+    };
 }
 
 }

@@ -5,6 +5,7 @@
  */
 
 #include <AK/Debug.h>
+#include <AK/HashMap.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <LibCore/EventLoop.h>
@@ -25,7 +26,9 @@ static u64 s_server_count = 0;
 
 ErrorOr<NonnullOwnPtr<DevToolsServer>> DevToolsServer::create(DevToolsDelegate& delegate, u16 port)
 {
-    auto address = IPv4Address::from_string("0.0.0.0"sv).release_value();
+    // NB: A DevTools client can run script in any tab, and the protocol has no authentication, so only the local
+    //     machine may connect.
+    auto address = IPv4Address { 127, 0, 0, 1 };
 
     auto server = TRY(Core::TCPServer::try_create());
     TRY(server->listen(address, port, Core::TCPServer::AllowAddressReuse::Yes));
@@ -69,8 +72,18 @@ void DevToolsServer::refresh_tab_list()
     if (!m_root_actor)
         return;
 
-    m_actor_registry.remove_all_matching([](auto const&, auto const& actor) {
-        return is<TabActor>(*actor);
+    HashMap<u64, TabDescription> open_tabs;
+    for (auto& tab : delegate().tab_list())
+        open_tabs.set(tab.id, move(tab));
+    m_actor_registry.remove_all_matching([&](auto const&, auto const& actor) {
+        auto* tab = as_if<TabActor>(*actor);
+        if (!tab)
+            return false;
+        auto description = open_tabs.take(tab->description().id);
+        if (!description.has_value())
+            return true;
+        tab->set_description(description.release_value());
+        return false;
     });
 
     m_root_actor->send_tab_list_changed_message();
@@ -98,9 +111,7 @@ ErrorOr<void> DevToolsServer::on_new_client()
 
     m_did_notify_actors_connection_closed = false;
     m_is_closing_connection = false;
-    auto buffered_socket = TRY(Core::BufferedTCPSocket::create(move(client)));
-
-    m_connection = Connection::create(move(buffered_socket));
+    m_connection = Connection::create(move(client));
 
     m_connection->on_connection_closed = [weak_self = make_weak_ptr<DevToolsServer>()] {
         if (weak_self)

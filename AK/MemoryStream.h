@@ -7,8 +7,10 @@
 
 #pragma once
 
+#include <AK/Array.h>
 #include <AK/Checked.h>
 #include <AK/Error.h>
+#include <AK/NonnullOwnPtr.h>
 #include <AK/OwnPtr.h>
 #include <AK/Stream.h>
 #include <AK/Vector.h>
@@ -106,9 +108,6 @@ public:
     AllocatingMemoryStream() = default;
     ~AllocatingMemoryStream();
 
-    void peek_some(Bytes) const;
-    ReadonlyBytes peek_some_contiguous() const;
-
     virtual ErrorOr<Bytes> read_some(Bytes) override;
     virtual ErrorOr<size_t> write_some(ReadonlyBytes) override;
     virtual ErrorOr<void> discard(size_t) override;
@@ -122,12 +121,10 @@ public:
 
 private:
     struct Chunk {
-        AK_ALLOC_WITH_KMALLOC;
+        AK_ALLOC_WITH_KMALLOC_PARTITION(HeapPartition::PointerArray);
 
-        // User-provided default ctor so `new Chunk()` does not zero-init the data array.
-        Chunk() { }
-
-        u8 data[CHUNK_SIZE];
+        // Keep stream bytes in the buffer partition, apart from the links.
+        NonnullOwnPtr<Array<u8, CHUNK_SIZE>> data;
         OwnPtr<Chunk> next;
     };
 

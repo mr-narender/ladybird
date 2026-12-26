@@ -2,8 +2,7 @@ Harness status: OK
 
 Found 67 tests
 
-65 Pass
-2 Fail
+67 Pass
 Pass	Allows setting the delay to a positive number
 Pass	Allows setting the delay to a negative number
 Pass	Allows setting the delay of an animation in progress: positive delay that causes the animation to be no longer in-effect
@@ -28,13 +27,13 @@ Pass	Throws when setting invalid iterationStart value: NaN
 Pass	Throws when setting invalid iterationStart value: Infinity
 Pass	Throws when setting invalid iterationStart value: -Infinity
 Pass	Allows setting iterations to a double value
-Fail	Throws when setting iterations to Infinity
+Pass	Throws when setting iterations to Infinity
 Pass	Allows setting the iterations of an animation in progress
 Pass	Allows setting the iterations of an animation in progress with duration "auto"
 Pass	Allows creating scroll linked animation with duration Infinity
 Pass	Allows setting the duration to 123.45
 Pass	Allows setting the duration to auto
-Fail	Allows setting the duration to Infinity
+Pass	Allows setting the duration to Infinity
 Pass	Throws when setting invalid duration: -1
 Pass	Throws when setting invalid duration: NaN
 Pass	Throws when setting invalid duration: -Infinity

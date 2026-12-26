@@ -26,11 +26,9 @@ GOOD_LADYBIRD_COPYRIGHT_PATTERN = re.compile("^ \\* Copyright \\(c\\) [0-9]{4}-p
 LICENSE_HEADER_CHECK_EXCLUDES = {
     "AK/Checked.h",
     "AK/Function.h",
-    "Libraries/LibCore/SocketpairWindows.cpp",
-    "Libraries/LibMedia/Audio/WSOLAAlgorithm.cpp",
-    "Libraries/LibMedia/Audio/WSOLAAlgorithm.h",
-    "Libraries/LibMedia/Audio/WSOLAInternals.cpp",
-    "Libraries/LibMedia/Audio/WSOLAInternals.h",
+    "AK/Rust/src/math/fdlibm.rs",
+    "Services/MediaServer/Rust/src/audio/wsola_algorithm.rs",
+    "Services/MediaServer/Rust/src/audio/wsola_internals.rs",
 }
 
 # We check that "#pragma once" is present

@@ -7,34 +7,11 @@
 
 #pragma once
 
-namespace Media {
+#include <LibMediaCodecs/Forward.h>
 
-class AudioDecoder;
-class AudioMixer;
-class AudioPlaybackSink;
-class AudioProducer;
-class AudioSink;
-class CodedFrame;
-class ContainerNavigator;
-class DecodedAudioProducer;
-class DecodedVideoProducer;
-class DecoderError;
-class Demuxer;
-class DisplayingVideoSink;
-class FrameQueueItem;
-class FrameScanTimeline;
-class IncrementallyPopulatedStream;
-class MediaStream;
-class MediaStreamCursor;
-class MediaClock;
-class PlaybackManager;
-class ReadonlyBytesCursor;
-class AudioTimeStretchProcessor;
-class Track;
-class VideoDecoder;
-class VideoFrame;
-class VideoProducer;
-class VideoPresentationServerConnection;
-class VideoSink;
+namespace Media::FFmpeg {
+
+class FFmpegAudioConverter;
+class FFmpegAudioEncoder;
 
 }

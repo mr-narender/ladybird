@@ -8,14 +8,15 @@
 
 #pragma once
 
+#include <AK/AtomicRefCounted.h>
 #include <AK/Error.h>
 #include <AK/JsonValue.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/Queue.h>
-#include <AK/RefCounted.h>
 #include <AK/RefPtr.h>
 #include <AK/ScopeGuard.h>
 #include <AK/String.h>
+#include <AK/ThreadSafeWeakable.h>
 #include <AK/Vector.h>
 #include <LibCore/EventLoop.h>
 #if !defined(AK_OS_MACOS)
@@ -26,17 +27,21 @@
 #endif
 #include <LibCore/Process.h>
 #include <LibCore/Promise.h>
+#include <LibIPC/ReplyScope.h>
 #include <LibWebCommon/WebDriver/Capabilities.h>
 #include <LibWebCommon/WebDriver/Error.h>
 #include <LibWebCommon/WebDriver/Response.h>
 #include <LibWebCommon/WebDriver/SessionBrowsingContext.h>
 #include <LibWebCommon/WebDriver/TimeoutsConfiguration.h>
+#include <WebDriver/BiDiSession.h>
 #include <WebDriver/BrowserConnection.h>
 #include <WebDriver/Client.h>
 
 namespace WebDriver {
 
-class Session : public RefCounted<Session> {
+class Session
+    : public AtomicRefCounted<Session>
+    , public ThreadSafeWeakable<Session> {
 public:
     using WebDriverPromise = Core::Promise<JsonValue, Web::WebDriver::Error>;
 
@@ -92,11 +97,25 @@ public:
     NonnullRefPtr<WebDriverPromise> wait_for_navigation_completion();
     NonnullRefPtr<WebDriverPromise> traverse_history(i32 delta, HandleUserPrompts);
     NonnullRefPtr<WebDriverPromise> session_history();
+    NonnullRefPtr<WebDriverPromise> set_permission(JsonValue parameters);
     NonnullRefPtr<WebDriverPromise> load_url(URL::URL);
     NonnullRefPtr<WebDriverPromise> switch_to_parent_frame();
     NonnullRefPtr<WebDriverPromise> run_content_command(StringView name, JsonValue payload = {}, Vector<String> arguments = {});
     NonnullRefPtr<WebDriverPromise> run_top_level_content_command(StringView name, JsonValue payload = {}, Vector<String> arguments = {});
     ErrorOr<void, Web::WebDriver::Error> ensure_current_window_handle_is_valid() const;
+
+    // https://w3c.github.io/webdriver-bidi/#bidi-flag
+    BiDiSession* bidi_session() { return m_bidi_session.ptr(); }
+
+    // https://w3c.github.io/webdriver/#dfn-active-session
+    bool is_active() const;
+
+    Vector<String> top_level_traversable_ids() const;
+
+    NonnullRefPtr<WebDriverPromise> perform_bidi_browser_command(StringView method, JsonValue params);
+    NonnullRefPtr<WebDriverPromise> get_bidi_top_level_traversables(Vector<String> navigable_ids);
+    NonnullRefPtr<WebDriverPromise> run_bidi_subscribe_steps(String const& event_name, Vector<String> top_level_traversable_ids);
+    void set_bidi_enabled_events(Vector<String> event_names, HashMap<String, Optional<Vector<String>>> event_contexts);
 
 private:
     Session(NonnullRefPtr<Client> client, JsonObject const& capabilities, String session_id, Web::WebDriver::SessionFlags flags);
@@ -105,14 +124,13 @@ private:
 
     ErrorOr<NonnullRefPtr<ServerPromise>> start(LaunchBrowserCallback const&);
     ErrorOr<void> accept_browser_transport(NonnullOwnPtr<IPC::Transport>);
-    NonnullRefPtr<WebDriverPromise> perform_browser_command(Function<void(u64 command_id)> send_command);
+    NonnullRefPtr<WebDriverPromise> perform_browser_command(auto send_command);
     Optional<u64> page_load_timeout() const;
     NonnullRefPtr<WebDriverPromise> reset_current_browsing_context();
     NonnullRefPtr<WebDriverPromise> run_content_command(Web::WebDriver::SessionBrowsingContext, StringView name, JsonValue payload, Vector<String> arguments);
     ErrorOr<void> create_server();
     void remove_window(StringView window_handle);
     void dispatch_window_handle_became_available_callbacks(String const& window_handle);
-    void reject_pending_browser_commands();
     void arm_browser_startup_timeout(NonnullRefPtr<ServerPromise>);
     void cancel_browser_startup_timeout();
     void reject_start_promise(AK::Error);
@@ -121,6 +139,7 @@ private:
 
     NonnullRefPtr<Client> m_client;
     Web::WebDriver::LadybirdOptions m_options;
+    Optional<ByteString> m_proxy_autoconfig_url;
 
     String m_session_id;
     Web::WebDriver::SessionFlags m_session_flags { Web::WebDriver::SessionFlags::Default };
@@ -131,8 +150,9 @@ private:
     RefPtr<BrowserConnection> m_browser_connection;
     bool m_closing { false };
 
-    u64 m_next_browser_command_id { 1 };
-    HashMap<u64, NonnullRefPtr<WebDriverPromise>> m_pending_browser_commands;
+    OwnPtr<BiDiSession> m_bidi_session;
+
+    IPC::ReplyScope m_browser_commands;
     RefPtr<ServerPromise> m_start_promise;
     RefPtr<Core::Timer> m_start_timer;
 

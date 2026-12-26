@@ -1,0 +1,121 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! RTCSessionDescription, https://w3c.github.io/webrtc-pc/#rtcsessiondescription-class
+
+use ak::Utf16String;
+use libjs_rust::api::{Must, PrimitiveString, PropertyKey, Trace, Value, Vm};
+
+use crate::bindings::WebIdlResult;
+use crate::bindings::conversions::ToJs;
+use crate::bindings::interface::{Ref, Wrappable, allocate, create_dictionary_object, set_dictionary_member};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::StoredPromise;
+use crate::bindings::world::with_call_context;
+
+// https://w3c.github.io/webrtc-pc/#dom-rtcsdptype
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RTCSdpType {
+    Offer,
+    Pranswer,
+    Answer,
+    Rollback,
+}
+
+impl RTCSdpType {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Offer => "offer",
+            Self::Pranswer => "pranswer",
+            Self::Answer => "answer",
+            Self::Rollback => "rollback",
+        }
+    }
+}
+
+// https://w3c.github.io/webrtc-pc/#dom-rtcsessiondescriptioninit
+#[derive(Clone)]
+pub(crate) struct RTCSessionDescriptionInit {
+    pub(crate) r#type: RTCSdpType,
+    pub(crate) sdp: Utf16String,
+}
+
+// https://w3c.github.io/webrtc-pc/#dom-rtclocalsessiondescriptioninit
+pub(crate) struct RTCLocalSessionDescriptionInit {
+    pub(crate) r#type: Option<RTCSdpType>,
+    pub(crate) sdp: Utf16String,
+}
+
+// https://w3c.github.io/webrtc-pc/#rtcsessiondescription-class
+#[derive(Trace)]
+pub(crate) struct RTCSessionDescription {
+    #[gc(untraced = "an enum holds no cells")]
+    r#type: RTCSdpType,
+    sdp: Utf16String,
+}
+
+impl Wrappable for RTCSessionDescription {}
+
+impl RTCSessionDescription {
+    pub(super) fn create(vm: &Vm, r#type: RTCSdpType, sdp: Utf16String) -> Ref<Self> {
+        allocate(vm, |_| Self { r#type, sdp })
+    }
+
+    // https://w3c.github.io/webrtc-pc/#dom-sessiondescription
+    pub(crate) fn construct(
+        cx: &BrandedCallContext<'_>,
+        description_init_dict: RTCSessionDescriptionInit,
+    ) -> WebIdlResult<Ref<Self>> {
+        Ok(allocate(cx.vm(), |_| Self {
+            r#type: description_init_dict.r#type,
+            sdp: description_init_dict.sdp,
+        }))
+    }
+
+    // https://w3c.github.io/webrtc-pc/#dom-rtcsessiondescription-type
+    pub(crate) fn r#type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<RTCSdpType> {
+        Ok(self.r#type)
+    }
+
+    // https://w3c.github.io/webrtc-pc/#dom-rtcsessiondescription-sdp
+    pub(crate) fn sdp(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+        Ok(self.sdp.clone())
+    }
+
+    // https://w3c.github.io/webrtc-pc/#dom-rtcsessiondescription-tojson
+    pub(crate) fn to_json(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<RTCSessionDescriptionInit> {
+        Ok(RTCSessionDescriptionInit {
+            r#type: self.r#type,
+            sdp: self.sdp.clone(),
+        })
+    }
+}
+
+/// Resolves the promise with a new RTCSessionDescriptionInit of the type and the SDP, whose object is created in the
+/// realm of the promise.
+pub(super) fn resolve_promise_with_session_description_init(
+    vm: &Vm,
+    promise: StoredPromise,
+    r#type: RTCSdpType,
+    sdp: &Utf16String,
+) {
+    with_call_context(vm, promise.realm(), |cx| {
+        // NB: The object has its type before its sdp, unlike that of a converted dictionary, whose members are in
+        //     lexicographical order.
+        let init = create_dictionary_object(cx);
+        let type_value = Value::from_string(PrimitiveString::create_from_ascii(vm, r#type.as_str().as_bytes()));
+        set_dictionary_member(
+            cx,
+            init,
+            const { &PropertyKey::from_constant_string("type") },
+            type_value,
+        )
+        .must();
+        let sdp_value = sdp.clone().to_js(cx).must();
+        set_dictionary_member(cx, init, const { &PropertyKey::from_constant_string("sdp") }, sdp_value).must();
+        promise.resolve(vm, Value::from_object(init));
+    });
+}

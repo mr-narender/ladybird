@@ -4,77 +4,55 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Endian.h>
-#include <LibCore/EventLoop.h>
-#include <LibGfx/Font/WOFF/Loader.h>
-#include <LibGfx/Font/WOFF2/Loader.h>
-#include <LibThreading/ThreadPool.h>
-#include <LibWeb/CSS/FontLoading.h>
+#include <LibGC/Root.h>
+#include <LibGfx/Font/Typeface.h>
+#include <LibWeb/DOM/Document.h>
+#include <LibWeb/Platform/ThreadPoolWork.h>
+#include <LibWeb/SVG/SVGDecodedImageData.h>
 
 namespace Web::CSS {
 
-static constexpr u32 woff2_signature = 0x774F4632;
+// OPTIMIZATION: Decompressing a WOFF2 font of up to 128 KiB takes about a millisecond. That is less than the main
+//               thread may take to pick up the result of a decompression on the thread pool, as that waits for whatever
+//               task is running then.
+static constexpr size_t maximum_size_of_woff2_font_to_decompress_on_main_thread = 128 * KiB;
 
-bool requires_off_thread_vector_font_preparation(ByteBuffer const& data, Optional<ByteString> const& mime_type_essence)
+using LoadFontCallback = void (*)(GC::Cell*, Gfx::Typeface const*, ReadonlyBytes error_message);
+
+// Declared in Bindings/Rust/src/css/font_loader.rs.
+extern "C" void web_css_load_font(ReadonlyBytes data, DOM::Document*, GC::Cell*, LoadFontCallback on_complete);
+
+static void complete_font_load(GC::Cell* cell, LoadFontCallback on_complete, ErrorOr<NonnullRefPtr<Gfx::Typeface>> const& typeface)
 {
-    if (mime_type_essence == "font/woff2"sv || mime_type_essence == "application/font-woff2"sv)
-        return true;
-    if (data.size() < sizeof(u32))
-        return false;
-    auto signature = *bit_cast<BigEndian<u32> const*>(data.data());
-    return signature == woff2_signature;
+    if (typeface.is_error()) {
+        auto error_message = MUST(String::formatted("{}", typeface.error()));
+        on_complete(cell, nullptr, error_message.bytes());
+        return;
+    }
+    on_complete(cell, typeface.value().ptr(), {});
 }
 
-ErrorOr<NonnullRefPtr<Gfx::Typeface const>> try_load_vector_font(ByteBuffer const& data, Optional<ByteString> const& mime_type_essence)
+// https://drafts.csswg.org/css-fonts-4/#fetch-a-font
+// 2. ISSUE: Load a font from stream according to its type.
+// NB: The type is the one the data has, whatever the response's Content-Type says.
+void web_css_load_font(ReadonlyBytes data, DOM::Document* document, GC::Cell* cell, LoadFontCallback on_complete)
 {
-    auto try_ttf = [&]() -> ErrorOr<NonnullRefPtr<Gfx::Typeface const>> {
-        return Gfx::Typeface::try_load_from_temporary_memory(data);
-    };
-    auto try_woff = [&]() -> ErrorOr<NonnullRefPtr<Gfx::Typeface const>> {
-        return WOFF::try_load_from_bytes(data);
-    };
-    auto try_woff2 = [&]() -> ErrorOr<NonnullRefPtr<Gfx::Typeface const>> {
-        return WOFF2::try_load_from_bytes(data);
-    };
-
-    if (mime_type_essence.has_value()) {
-        if (*mime_type_essence == "font/ttf"sv || *mime_type_essence == "application/x-font-ttf"sv || *mime_type_essence == "font/otf"sv)
-            return try_ttf();
-        // https://drafts.csswg.org/css-fonts-4/#fetch-a-font
-        // 2. ISSUE: Load a font from stream according to its type.
-        // INTEROP: font/x-woff is a legacy alias that remains in use on the web.
-        if (*mime_type_essence == "font/woff"sv || *mime_type_essence == "application/font-woff"sv || *mime_type_essence == "font/x-woff"sv)
-            return try_woff();
-        if (*mime_type_essence == "font/woff2"sv || *mime_type_essence == "application/font-woff2"sv)
-            return try_woff2();
-    } else {
-        if (auto result = try_ttf(); !result.is_error())
-            return result.release_value();
-        if (auto result = try_woff(); !result.is_error())
-            return result.release_value();
-        if (auto result = try_woff2(); !result.is_error())
-            return result.release_value();
+    if (!data.starts_with("wOF2"sv.bytes()) || data.size() <= maximum_size_of_woff2_font_to_decompress_on_main_thread) {
+        complete_font_load(cell, on_complete, Gfx::Typeface::try_load_from_temporary_memory(data));
+        return;
     }
 
-    return Error::from_string_literal("Automatic format detection failed");
-}
-
-void prepare_vector_font_data_off_thread(ByteBuffer data, Function<void(ErrorOr<Core::AnonymousBuffer>)>&& on_complete)
-{
-    // Keep the callback on the origin thread so any GC roots it captures are
-    // also destroyed there.
-    auto* callback = new Function<void(ErrorOr<Core::AnonymousBuffer>)>(move(on_complete));
-    auto& origin_event_loop = Core::EventLoop::current();
-
-    Threading::ThreadPool::the().submit(
-        [data = move(data), callback, &origin_event_loop]() mutable {
-            auto result = WOFF2::convert_to_ttf(data);
-
-            origin_event_loop.deferred_invoke([callback, result = move(result)]() mutable {
-                (*callback)(move(result));
-                delete callback;
-            });
-        });
+    // NB: Copying the data fails only when out of memory.
+    auto unpack = [data = MUST(ByteBuffer::copy(data))] { return Gfx::Typeface::unpack_font_file(data); };
+    Platform::run_on_thread_pool<ErrorOr<Core::AnonymousBuffer>>(move(unpack), [document = GC::make_root(document), cell = GC::make_root(cell), on_complete](auto font_data) {
+        // NB: The data comes back outside any task, so an SVG image's document isn't the one its shared window
+        //     is associated with anymore. Restore it, so the font load updates and repaints that document.
+        auto svg_image_document_scope = SVG::ScopedSVGImageDocument::create_if_needed(document.ptr(), SVG::ScopedSVGImageDocument::FrameRequests::RouteToCurrentImage);
+        if (font_data.is_error())
+            complete_font_load(cell.ptr(), on_complete, font_data.release_error());
+        else
+            complete_font_load(cell.ptr(), on_complete, Gfx::Typeface::try_load_from_anonymous_buffer(font_data.release_value()));
+    });
 }
 
 }

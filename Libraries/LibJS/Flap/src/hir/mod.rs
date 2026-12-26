@@ -20,10 +20,10 @@ use crate::frontend::layout;
 use crate::hash::{HashMap, HashSet};
 use crate::identity::{ExternalSymbol, InlineFunctionId};
 use crate::intrinsic::{
-    AddressOperation, AggregateOperation, BinaryOperation, BytecodeOperation, CallOperation, ComparisonRelation,
-    ControlOperation, FieldAccess, FieldAccessKind, FieldPair, FieldWidth, FloatBinaryOperation,
-    FloatingPointOperation, IntegerBinaryOperation, IntegerComparisonOperation, Intrinsic, LowLevelOperation,
-    MemoryOperation, OperandLoad, OperandOperation, OperationValue, ShiftOperation, ValueOperation,
+    AddressOperation, BinaryOperation, BytecodeOperation, CallOperation, ComparisonRelation, ControlOperation,
+    FieldAccess, FieldAccessKind, FieldPair, FieldWidth, FloatBinaryOperation, FloatingPointOperation,
+    IntegerBinaryOperation, IntegerComparisonOperation, Intrinsic, LowLevelOperation, MemoryOperation, OperandLoad,
+    OperandOperation, OperationValue, ShiftOperation, ValueOperation,
 };
 use crate::types::{BlockTemperature, InterpreterRegister, Type};
 use capture::{collect_captures, collect_input_captures};
@@ -71,10 +71,11 @@ struct Checker<'a> {
     filename: &'a str,
     signatures: &'a HashMap<String, Signature>,
     inline_function_ids: &'a HashMap<String, InlineFunctionId>,
+    write_barrier: WriteBarrier,
     variables: Vec<Variable>,
     scopes: Vec<HashMap<String, Symbol>>,
     continuation_scopes: Vec<HashMap<String, ContinuationSymbol>>,
-    next_continuation_scope: u64,
+    next_continuation_id: u64,
     statements: Vec<Statement>,
     layouts: &'a HashMap<(Type, String), LayoutField>,
     aggregate_strides: &'a HashMap<Type, layout::LayoutValue>,
@@ -91,9 +92,67 @@ struct LayoutField {
     nonnull: bool,
     embedded: bool,
     cell_pointer: bool,
+    compressed: bool,
+    recorded: bool,
     pair: Option<FieldPair>,
     pinned_base: Option<String>,
     pinned_offset: Option<layout::LayoutValue>,
+}
+
+/// Finds the @write_barrier function, of which a program that stores into heap slots has one.
+fn find_write_barrier(
+    filename: &str,
+    program: &ast::Program,
+    inline_function_ids: &HashMap<String, InlineFunctionId>,
+) -> Result<Option<InlineFunctionId>, Diagnostic> {
+    let mut write_barrier = None;
+    for declaration in &program.declarations {
+        let ast::Declaration::InlineFunction(function) = declaration else {
+            continue;
+        };
+        if !function.write_barrier {
+            continue;
+        }
+        if write_barrier.is_some() {
+            return Err(Diagnostic::new(
+                filename,
+                function.span,
+                "a program has only one @write_barrier function",
+            ));
+        }
+        let takes_a_store = matches!(
+            function.parameters.as_slice(),
+            [slots, index, value] if slots.ty == Type::HeapSlots && index.ty == Type::U32 && value.ty == Type::Value
+        ) && function
+            .parameters
+            .iter()
+            .all(|parameter| parameter.mode == ParameterMode::In && !parameter.is_else);
+        if !takes_a_store || function.return_type.is_some() {
+            return Err(Diagnostic::new(
+                filename,
+                function.span,
+                "a @write_barrier function takes the HeapSlots, the u32 index and the Value of a store",
+            ));
+        }
+        // NB: Without profiling, the body of a @profiling function is empty, and so would be every store.
+        if function.profiling {
+            return Err(Diagnostic::new(
+                filename,
+                function.span,
+                "a @write_barrier function cannot be @profiling",
+            ));
+        }
+        write_barrier = Some(inline_function_ids[&function.name]);
+    }
+    Ok(write_barrier)
+}
+
+/// The function that stores into heap slots.
+#[derive(Debug, Clone, Copy)]
+struct WriteBarrier {
+    function: Option<InlineFunctionId>,
+    /// Whether the body being checked is that of the function, which may reach the memory of heap slots.
+    is_current_function: bool,
 }
 
 impl<'a> Checker<'a> {
@@ -101,6 +160,7 @@ impl<'a> Checker<'a> {
         filename: &'a str,
         signatures: &'a HashMap<String, Signature>,
         inline_function_ids: &'a HashMap<String, InlineFunctionId>,
+        write_barrier: WriteBarrier,
         layouts: &'a HashMap<(Type, String), LayoutField>,
         aggregate_strides: &'a HashMap<Type, layout::LayoutValue>,
     ) -> Self {
@@ -108,10 +168,11 @@ impl<'a> Checker<'a> {
             filename,
             signatures,
             inline_function_ids,
+            write_barrier,
             variables: Vec::new(),
             scopes: vec![HashMap::default()],
             continuation_scopes: Vec::new(),
-            next_continuation_scope: 0,
+            next_continuation_id: 0,
             statements: Vec::new(),
             layouts,
             aggregate_strides,
@@ -196,9 +257,16 @@ impl<'a> Checker<'a> {
         Ok(id)
     }
 
+    // Nested blocks drain their statements back out of the checker, so a statement index
+    // can name more than one continuation in the same handler.
+    fn fresh_continuation_id(&mut self) -> u64 {
+        let id = self.next_continuation_id;
+        self.next_continuation_id += 1;
+        id
+    }
+
     fn collect_continuations(&mut self, block: &ast::Block) -> Result<HashMap<String, ContinuationSymbol>, Diagnostic> {
-        let scope_id = self.next_continuation_scope;
-        self.next_continuation_scope += 1;
+        let scope_id = self.fresh_continuation_id();
         let mut continuations = HashMap::default();
         for statement in &block.statements {
             if let StatementKind::Continuation {
@@ -360,7 +428,7 @@ impl<'a> Checker<'a> {
         {
             return call.arguments[0].clone();
         }
-        let label = format!(".else_{name}_{}", self.statements.len());
+        let label = format!(".else_{name}_{}", self.fresh_continuation_id());
         self.statements.push(Statement::new(
             StatementKindIr::Continuation {
                 name: label.clone(),
@@ -632,9 +700,6 @@ impl<'a> Checker<'a> {
         let Some(else_body) = else_body else {
             let then_body = self.check_scoped_block(then_body)?;
             let terminal = then_body.last().is_some_and(statement_is_terminal);
-            if *temperature == BlockTemperature::Cold && !terminal {
-                return self.error(statement.span, "a continuing if cannot be @cold");
-            }
             let captures = collect_captures(&then_body, outer_variable_count);
             self.statements.push(Statement::new(
                 StatementKindIr::If {
@@ -1061,7 +1126,7 @@ impl<'a> Checker<'a> {
         });
         let (mut call, failure) = if structured_failure {
             let target = Value::new(
-                ValueKind::Label(format!(".fallible_{callee}_{}", self.statements.len())),
+                ValueKind::Label(format!(".fallible_{callee}_{}", self.fresh_continuation_id())),
                 Type::label(),
                 statement.span,
             );
@@ -1206,8 +1271,32 @@ impl<'a> Checker<'a> {
             StatementKind::Assign { name, initializer } => self.check_assign_statement(statement, name, initializer)?,
             StatementKind::IndexAssign { base, index, value } => {
                 let (base, element_type) = self.check_index_base(base)?;
+                if base.ty == Type::HeapSlots {
+                    let Some(write_barrier) = self.write_barrier.function else {
+                        return self.error(
+                            statement.span,
+                            "storing into HeapSlots requires a @write_barrier function",
+                        );
+                    };
+                    let index = self.check_materialized_value(index, &Type::U32)?;
+                    let value = self.check_materialized_value(value, &element_type)?;
+                    self.statements.push(Statement::new(
+                        StatementKindIr::call(
+                            [],
+                            Call::new(
+                                CallTarget::InlineFunction(write_barrier),
+                                vec![base, index, value],
+                                vec![ParameterMode::In; 3],
+                                None,
+                            ),
+                        ),
+                        statement.span,
+                    ));
+                    return Ok(());
+                }
                 let index = self.check_sequence_index(index)?;
                 let value = self.check_materialized_value(value, &element_type)?;
+                self.reject_heap_slots(&value)?;
                 let (_, store_operation, scale) = sequence_access(&element_type).ok_or_else(|| {
                     Diagnostic::new(
                         self.filename,
@@ -1399,9 +1488,22 @@ impl<'a> Checker<'a> {
             let symbol = self.lookup(name)?;
             if matches!(
                 symbol.ty,
-                Type::EnvironmentCoordinateCacheIndex | Type::GlobalVariableCacheIndex | Type::PropertyLookupCacheIndex
+                Type::EnvironmentCoordinateCacheIndex
+                    | Type::ObjectShapeCacheIndex
+                    | Type::GlobalVariableCacheIndex
+                    | Type::PropertyLookupCacheIndex
+                    | Type::ProfiledPropertyLookupCacheIndex
             ) {
-                return Some((symbol.ty.clone(), Type::U32, BytecodeOperation::Load(FieldWidth::U32)));
+                return Some((symbol.ty.clone(), Type::U32, BytecodeOperation::Load(FieldWidth::U16)));
+            }
+            if matches!(
+                symbol.ty,
+                Type::ArithFeedbackIndex
+                    | Type::ValueFeedbackIndex
+                    | Type::CallFeedbackIndex
+                    | Type::KeyedFeedbackIndex
+            ) {
+                return Some((symbol.ty.clone(), Type::U32, BytecodeOperation::Load(FieldWidth::U16)));
             }
             if !self.bytecode_fields.contains(&symbol.id) {
                 return None;
@@ -1498,15 +1600,11 @@ impl<'a> Checker<'a> {
             } else if *mode == ParameterMode::In
                 && (matches!(
                     argument.kind,
-                    ExpressionKind::Call { .. }
-                        | ExpressionKind::Binary {
-                            operator: BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply,
-                            ..
-                        }
-                        | ExpressionKind::Index { .. }
-                ) || matches!(&argument.kind, ExpressionKind::Name(name) if name.contains('.') && !name.starts_with('.')))
+                    ExpressionKind::Call { .. } | ExpressionKind::Index { .. }
+                ) || integer_arithmetic_lhs(argument).is_some()
+                    || matches!(&argument.kind, ExpressionKind::Name(name) if name.contains('.') && !name.starts_with('.')))
             {
-                let call = self.check_initializer(argument)?;
+                let call = self.check_initializer_with_expected(argument, Some(expected_type))?;
                 if call.return_type.as_ref() != Some(expected_type) {
                     let found = call
                         .return_type
@@ -1589,7 +1687,10 @@ impl<'a> Checker<'a> {
         }
         let width = field_width(&field.ty, false)
             .ok_or_else(|| Diagnostic::new(self.filename, span, format!("cannot load field of type {}", field.ty)))?;
-        let kind = if field.cell_pointer {
+        let kind = if field.compressed {
+            debug_assert_eq!(width, FieldWidth::U64);
+            FieldAccessKind::LoadCompressedCellPointer { nonzero: field.nonnull }
+        } else if field.cell_pointer {
             debug_assert_eq!(width, FieldWidth::U64);
             FieldAccessKind::LoadCellPointer { nonzero: field.nonnull }
         } else {
@@ -1677,84 +1778,23 @@ impl<'a> Checker<'a> {
         if field.embedded {
             return self.error(span, format!("cannot assign embedded field '{}.{field_name}'", base.ty));
         }
+        if field.compressed {
+            return self.error(
+                span,
+                format!("cannot store compressed cell pointer field '{}.{field_name}'", base.ty),
+            );
+        }
+        if field.recorded || field.ty == Type::HeapSlots {
+            return self.error(
+                span,
+                format!("cannot store field '{}.{field_name}' without a write barrier", base.ty),
+            );
+        }
         if field.nonnull && self.initializer_is_known_null_pointer(initializer, &field.ty) {
             return self.error(
                 initializer.span,
                 format!("cannot assign null to non-null field '{}.{field_name}'", base.ty),
             );
-        }
-        if matches!(
-            &initializer.kind,
-            ExpressionKind::Call { callee, arguments }
-                if callee == "zeroed" && arguments.is_empty()
-        ) {
-            if field.ty != Type::ScriptOrModule {
-                return self.error(
-                    initializer.span,
-                    format!(
-                        "cannot zero-initialize field '{}.{field_name}' of type {}",
-                        base.ty, field.ty
-                    ),
-                );
-            }
-            return Ok(Call::new(
-                CallTarget::Intrinsic(Intrinsic::Aggregate(AggregateOperation::Zero16)),
-                vec![Value::new(
-                    ValueKind::Memory(vec![
-                        base,
-                        Value::new(ValueKind::LayoutValue(field.offset), Type::U64, span),
-                    ]),
-                    Type::Memory,
-                    span,
-                )],
-                vec![ParameterMode::In],
-                None,
-            ));
-        }
-        if field.ty == Type::ScriptOrModule {
-            let ExpressionKind::Name(source_name) = &initializer.kind else {
-                return self.error(
-                    initializer.span,
-                    "a ScriptOrModule field can only be copied from another ScriptOrModule field",
-                );
-            };
-            let (source_base, source_field_name) = self.check_field_projection_base(source_name, initializer.span)?;
-            let source_field = self
-                .layouts
-                .get(&(source_base.ty.clone(), source_field_name.clone()))
-                .cloned()
-                .ok_or_else(|| {
-                    Diagnostic::new(
-                        self.filename,
-                        initializer.span,
-                        format!("type {} has no field '{source_field_name}'", source_base.ty),
-                    )
-                })?;
-            if source_field.ty != Type::ScriptOrModule {
-                return self.error(
-                    initializer.span,
-                    format!("expected ScriptOrModule, got {}", source_field.ty),
-                );
-            }
-            let memory = |base, offset: layout::LayoutValue, value_span| {
-                Value::new(
-                    ValueKind::Memory(vec![
-                        base,
-                        Value::new(ValueKind::LayoutValue(offset), Type::U64, value_span),
-                    ]),
-                    Type::Memory,
-                    value_span,
-                )
-            };
-            return Ok(Call::new(
-                CallTarget::Intrinsic(Intrinsic::Aggregate(AggregateOperation::Copy16)),
-                vec![
-                    memory(base, field.offset, span),
-                    memory(source_base, source_field.offset, initializer.span),
-                ],
-                vec![ParameterMode::In, ParameterMode::In],
-                None,
-            ));
         }
         let memory = self.field_memory(base, &field, span);
         let value = self.check_materialized_value(initializer, &field.ty)?;
@@ -2011,8 +2051,12 @@ impl<'a> Checker<'a> {
                     return self.error(operand.span, format!("unknown binding '{name}'"));
                 };
                 let return_type = if symbol.ty == Type::EnvironmentCoordinate {
-                    Type::EnvironmentCoordinateEntry
-                } else if self.bytecode_fields.contains(&symbol.id) && matches!(symbol.ty, Type::Sequence(_)) {
+                    Type::BytecodeEnvironmentCoordinate
+                } else if (self.bytecode_fields.contains(&symbol.id) || symbol.parameter_mode.is_some())
+                    && matches!(symbol.ty, Type::Sequence(_))
+                {
+                    // NB: A sequence parameter of an inline function is a bytecode field of the handler
+                    //     that calls it; lowering rejects any other argument.
                     symbol.ty.clone()
                 } else {
                     return self.error(operand.span, format!("cannot take the address of {}", symbol.ty));
@@ -2031,6 +2075,9 @@ impl<'a> Checker<'a> {
                 );
             };
             let (base, element_type) = self.check_index_base(base)?;
+            if base.ty == Type::HeapSlots {
+                return self.error(operand.span, "cannot take the address of a heap slot");
+            }
             let index = self.check_materialized_value(index, &Type::U32)?;
             let scale = self.aggregate_strides.get(&element_type).ok_or_else(|| {
                 Diagnostic::new(
@@ -2210,9 +2257,25 @@ impl<'a> Checker<'a> {
         ty: &Type,
         operation: IntegerBinaryOperation,
     ) -> Result<Call, Diagnostic> {
-        let lhs = self.check_materialized_value(lhs, ty)?;
+        let mut lhs = self.check_materialized_value(lhs, ty)?;
         if !matches!(lhs.kind, ValueKind::Variable(_)) {
-            return self.error(lhs.span, "integer arithmetic requires a binding as its left operand");
+            // The arithmetic intrinsics take their left operand in a register, so a literal or constant goes into a
+            // binding of its own first.
+            let span = lhs.span;
+            let destination = self.declare_hidden("arithmetic_lhs", ty.clone(), span);
+            self.statements.push(Statement::new(
+                StatementKindIr::call(
+                    [destination],
+                    Call::new(
+                        CallTarget::Intrinsic(Intrinsic::LowLevel(LowLevelOperation::Move)),
+                        vec![lhs],
+                        vec![ParameterMode::In],
+                        Some(ty.clone()),
+                    ),
+                ),
+                span,
+            ));
+            lhs = Value::new(ValueKind::Variable(destination), ty.clone(), span);
         }
         let rhs = self.check_materialized_value(rhs, ty)?;
         Ok(Call::new(
@@ -2283,7 +2346,7 @@ impl<'a> Checker<'a> {
             _ => return self.error(expression.span, "indexed base must be a binding or field projection"),
         };
         let element_type = match &value.ty {
-            Type::PropertyStorage => Type::Value,
+            Type::HeapSlots => Type::Value,
             Type::Sequence(element_type) => (**element_type).clone(),
             ty => return self.error(expression.span, format!("type {ty} is not a sequence")),
         };
@@ -2514,6 +2577,20 @@ impl<'a> Checker<'a> {
         let Some((lhs, lhs_type)) = self.check_scalar_condition_lhs(lhs)? else {
             return Ok(None);
         };
+        if lhs_type == Type::F64 {
+            let rhs = self.check_materialized_value(rhs, &lhs_type)?;
+            use crate::intrinsic::OrderedFloatComparison;
+            return Ok(Some(Condition::FloatComparison {
+                lhs,
+                rhs,
+                comparison: match relation {
+                    ComparisonRelation::Less => OrderedFloatComparison::Less,
+                    ComparisonRelation::LessOrEqual => OrderedFloatComparison::LessOrEqual,
+                    ComparisonRelation::Greater => OrderedFloatComparison::Greater,
+                    ComparisonRelation::GreaterOrEqual => OrderedFloatComparison::GreaterOrEqual,
+                },
+            }));
+        }
         let signed = match lhs_type {
             Type::I8 | Type::I16 | Type::I32 | Type::I64 => true,
             Type::U8 | Type::U16 | Type::U32 | Type::U64 => false,
@@ -2539,6 +2616,18 @@ impl<'a> Checker<'a> {
         };
         if lhs_type == Type::Value {
             return Ok(None);
+        }
+        if lhs_type == Type::F64 {
+            let rhs = self.check_materialized_value(rhs, &lhs_type)?;
+            return Ok(Some(Condition::FloatComparison {
+                lhs,
+                rhs,
+                comparison: if equal {
+                    crate::intrinsic::OrderedFloatComparison::Equal
+                } else {
+                    crate::intrinsic::OrderedFloatComparison::NotEqual
+                },
+            }));
         }
         let rhs = match &rhs.kind {
             ExpressionKind::Integer(0) => Value::new(ValueKind::Integer(0), lhs_type.clone(), rhs.span),
@@ -2657,11 +2746,17 @@ impl<'a> Checker<'a> {
                     .push(Statement::new(StatementKindIr::call([destination], call), source.span));
                 Value::new(ValueKind::Variable(destination), source_type, source.span)
             } else {
-                self.check_materialized_gpr_value(source)?
+                self.check_materialized_aliasable_value(source)?
             }
         } else {
-            self.check_materialized_gpr_value(source)?
+            self.check_materialized_aliasable_value(source)?
         };
+        if source.ty == Type::HeapSlots && *expected != Type::HeapSlots && !self.write_barrier.is_current_function {
+            return self.error(
+                span,
+                format!("cannot alias HeapSlots as {expected} outside the @write_barrier function"),
+            );
+        }
         let explicit_type_change = matches!(
             (&source.ty, expected),
             (Type::U32, Type::I32)
@@ -2732,7 +2827,10 @@ impl<'a> Checker<'a> {
                     return Ok(Value::new(ValueKind::Integer(value), Type::Bool, expression.span));
                 }
                 if let Some(symbol) = self.lookup(name) {
-                    if &symbol.ty != expected {
+                    // NB: A property lookup cache index that also indexes value feedback is one still.
+                    let is_property_lookup_cache_index = symbol.ty == Type::ProfiledPropertyLookupCacheIndex
+                        && *expected == Type::PropertyLookupCacheIndex;
+                    if &symbol.ty != expected && !is_property_lookup_cache_index {
                         return self.error(
                             expression.span,
                             format!("expected {expected}, found {} for '{name}'", symbol.ty),
@@ -2835,7 +2933,25 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// A value for an instruction, which could store through it. So heap slots only are one in the @write_barrier
+    /// function, unlike for an alias, which checks them itself.
     fn check_gpr_value(&self, expression: &ast::Expression) -> Result<Value, Diagnostic> {
+        let value = self.check_aliasable_value(expression)?;
+        self.reject_heap_slots(&value)?;
+        Ok(value)
+    }
+
+    fn reject_heap_slots(&self, value: &Value) -> Result<(), Diagnostic> {
+        if value.ty == Type::HeapSlots && !self.write_barrier.is_current_function {
+            return self.error(
+                value.span,
+                "cannot use HeapSlots as plain memory outside the @write_barrier function",
+            );
+        }
+        Ok(())
+    }
+
+    fn check_aliasable_value(&self, expression: &ast::Expression) -> Result<Value, Diagnostic> {
         if let ExpressionKind::Name(name) = &expression.kind {
             if let Some(symbol) = self.lookup(name) {
                 if matches!(symbol.ty, Type::Field(_)) {
@@ -2880,10 +2996,16 @@ impl<'a> Checker<'a> {
     }
 
     fn check_materialized_gpr_value(&mut self, expression: &ast::Expression) -> Result<Value, Diagnostic> {
+        let value = self.check_materialized_aliasable_value(expression)?;
+        self.reject_heap_slots(&value)?;
+        Ok(value)
+    }
+
+    fn check_materialized_aliasable_value(&mut self, expression: &ast::Expression) -> Result<Value, Diagnostic> {
         if matches!(&expression.kind, ExpressionKind::Name(name) if !name.contains('.'))
             || matches!(expression.kind, ExpressionKind::Integer(_))
         {
-            return self.check_gpr_value(expression);
+            return self.check_aliasable_value(expression);
         }
         let call = self.check_initializer(expression)?;
         let Some(return_type) = call.return_type.clone() else {
@@ -3053,19 +3175,19 @@ fn field_width(ty: &Type, allow_pointer: bool) -> Option<FieldWidth> {
         | Type::Environment
         | Type::PrivateEnvironment
         | Type::DeclarativeEnvironment
-        | Type::EnvironmentShape
-        | Type::DeclarativeEnvironmentRareData
         | Type::GlobalVariableCache
+        | Type::CallCache
         | Type::PropertyLookupCache
         | Type::ObjectPropertyIteratorCacheData
         | Type::ObjectPropertyIteratorCache
-        | Type::PrototypeChainValidity
+        | Type::WatchpointSet
         | Type::FunctionObject
         | Type::ECMAScriptFunctionObject
         | Type::RawNativeFunction
+        | Type::DirectGetter
         | Type::NativeFunctionTableEntry
         | Type::SharedFunctionInstanceData
-        | Type::PropertyStorage
+        | Type::HeapSlots
         | Type::Sequence(_) => FieldWidth::U64,
         Type::Pointer(_) if allow_pointer => FieldWidth::U64,
         _ => return None,
@@ -3213,7 +3335,11 @@ fn ast_statement_is_terminal(statement: &ast::Statement, signatures: &HashMap<St
     }
 }
 
-fn collect_signatures(filename: &str, program: &ast::Program) -> Result<HashMap<String, Signature>, Diagnostic> {
+fn collect_signatures(
+    filename: &str,
+    program: &ast::Program,
+    profiling: bool,
+) -> Result<HashMap<String, Signature>, Diagnostic> {
     let mut signatures = HashMap::default();
     for declaration in &program.declarations {
         let ast::Declaration::InlineFunction(declaration) = declaration else {
@@ -3244,6 +3370,9 @@ fn collect_signatures(filename: &str, program: &ast::Program) -> Result<HashMap<
             let ast::Declaration::InlineFunction(function) = declaration else {
                 continue;
             };
+            if function.profiling && !profiling {
+                continue;
+            }
             if !signatures[&function.name].terminal && ast_block_is_terminal(&function.body, &signatures) {
                 newly_terminal.push(function.name.clone());
             }
@@ -3268,6 +3397,152 @@ struct InlineCallSummary {
 enum InlineOperationArgument {
     Function(InlineFunctionId),
     Parameter(VariableId),
+}
+
+/// A handler's operand array is a bytecode field: as a value, it is the field's offset in the instruction, and only
+/// its address (`&operands`) finds the operands. Inline functions cannot tell an operand array from a sequence
+/// that holds an address, so a handler may only pass its operand arrays to parameters that are not used as values.
+fn validate_operand_array_uses(
+    filename: &str,
+    inline_functions: &[InlineFunction],
+    handlers: &[Handler],
+) -> Result<(), Diagnostic> {
+    // Visits every use of a variable as a value, with the call and the argument's index for a call argument.
+    fn for_each_use(statements: &[Statement], visit: &mut impl FnMut(VariableId, Option<(&Call, usize)>, SourceSpan)) {
+        for statement in statements {
+            let mut uses = Vec::new();
+            match &statement.kind {
+                StatementKindIr::Call(_, call) => {
+                    for (argument_index, argument) in call.arguments.iter().enumerate() {
+                        match argument.kind {
+                            ValueKind::Variable(variable) => {
+                                visit(variable, Some((call, argument_index)), statement.span)
+                            }
+                            _ => uses.extend(value_variable_ids(argument)),
+                        }
+                    }
+                }
+                StatementKindIr::MachineAssign { arguments, .. } => {
+                    uses.extend(arguments.iter().flat_map(value_variable_ids));
+                }
+                StatementKindIr::ValueRefinement { value, .. } | StatementKindIr::ValueMatch { value, .. } => {
+                    uses.extend(value_variable_ids(value));
+                }
+                StatementKindIr::ScalarMatch { value, arms, .. } => {
+                    uses.extend(value_variable_ids(value));
+                    for arm in arms {
+                        add_scalar_pattern_variables(&mut uses, &arm.pattern);
+                    }
+                }
+                StatementKindIr::Assert(condition)
+                | StatementKindIr::Guard { condition, .. }
+                | StatementKindIr::If { condition, .. }
+                | StatementKindIr::While { condition, .. } => {
+                    uses.extend(condition_uses_and_defs(condition).0);
+                }
+                StatementKindIr::Continuation { .. } => {}
+            }
+            for variable in uses {
+                visit(variable, None, statement.span);
+            }
+            statement.kind.for_each_nested_body(|body| for_each_use(body, visit));
+        }
+    }
+    fn takes_address(call: &Call) -> bool {
+        call.target == CallTarget::Intrinsic(Intrinsic::Address(AddressOperation::BytecodeField))
+    }
+
+    // The sequence parameters that an inline function uses as values, directly or through the inline functions
+    // that it passes them to.
+    let mut used_as_value = HashSet::default();
+    let mut forwards = Vec::new();
+    for (function_index, function) in inline_functions.iter().enumerate() {
+        // NB: The arguments of a call leave out the parameters that the return value becomes.
+        let parameter_indices = function
+            .parameters
+            .iter()
+            .filter(|parameter| !function.body.variables[**parameter].name.starts_with("__return_value"))
+            .enumerate()
+            .filter(|(_, parameter)| matches!(function.body.variables[**parameter].ty, Type::Sequence(_)))
+            .map(|(index, parameter)| (*parameter, index))
+            .collect::<HashMap<_, _>>();
+        for_each_use(&function.body.statements, &mut |variable, argument, _| {
+            let Some(&parameter_index) = parameter_indices.get(&variable) else {
+                return;
+            };
+            match argument {
+                Some((call, argument_index)) => match call.target {
+                    CallTarget::InlineFunction(callee) => {
+                        forwards.push(((function_index, parameter_index), (callee.index(), argument_index)));
+                    }
+                    _ if takes_address(call) => {}
+                    _ => {
+                        used_as_value.insert((function_index, parameter_index));
+                    }
+                },
+                None => {
+                    used_as_value.insert((function_index, parameter_index));
+                }
+            }
+        });
+    }
+    loop {
+        let before = used_as_value.len();
+        for (parameter, forwarded_to) in &forwards {
+            if used_as_value.contains(forwarded_to) {
+                used_as_value.insert(*parameter);
+            }
+        }
+        if used_as_value.len() == before {
+            break;
+        }
+    }
+
+    for handler in handlers {
+        let body = &handler.body;
+        let mut error = None;
+        for_each_use(&body.statements, &mut |variable, argument, span| {
+            if error.is_some()
+                || !body.bytecode_fields.contains(&variable)
+                || !matches!(body.variables[variable].ty, Type::Sequence(_))
+            {
+                return;
+            }
+            let name = &body.variables[variable].name;
+            let value_use_error = || {
+                Diagnostic::new(
+                    filename,
+                    span,
+                    format!(
+                        "the operand array '{name}' as a value is the field's offset; use '&{name}' for its address"
+                    ),
+                )
+            };
+            let Some((call, argument_index)) = argument else {
+                error = Some(value_use_error());
+                return;
+            };
+            match call.target {
+                CallTarget::InlineFunction(callee) if used_as_value.contains(&(callee.index(), argument_index)) => {
+                    let callee = &inline_functions[callee.index()].name;
+                    error = Some(Diagnostic::new(
+                        filename,
+                        span,
+                        format!(
+                            "'{callee}' uses its parameter for the operand array '{name}' as a value, which is the field's offset; it has to take the address with '&'"
+                        ),
+                    ));
+                }
+                CallTarget::InlineFunction(_) => {}
+                _ if takes_address(call) => {}
+                _ => error = Some(value_use_error()),
+            }
+        });
+        if let Some(error) = error {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 struct InlineCallSite {
@@ -3435,10 +3710,18 @@ fn check_body(
     body: &ast::Block,
     check_outputs: bool,
     parameters_are_bytecode_fields: bool,
+    write_barrier: WriteBarrier,
     layouts: &HashMap<(Type, String), LayoutField>,
     aggregate_strides: &HashMap<Type, layout::LayoutValue>,
 ) -> Result<(Vec<VariableId>, Body), Diagnostic> {
-    let mut checker = Checker::new(filename, signatures, inline_function_ids, layouts, aggregate_strides);
+    let mut checker = Checker::new(
+        filename,
+        signatures,
+        inline_function_ids,
+        write_barrier,
+        layouts,
+        aggregate_strides,
+    );
     let mut parameter_ids = Vec::new();
     for parameter in parameters {
         parameter_ids.push(checker.declare(
@@ -3465,14 +3748,25 @@ fn check_body(
     Ok((parameter_ids, body))
 }
 
+#[cfg(test)]
 pub(crate) fn check(filename: &str, program: &ast::Program) -> Result<Program, Diagnostic> {
-    check_with_layouts(filename, program, &[])
+    check_program(filename, program, &[], true)
 }
 
-pub(crate) fn check_with_layouts(
+#[cfg(test)]
+fn check_with_layouts(
     filename: &str,
     program: &ast::Program,
     layout_fields: &[layout::Field],
+) -> Result<Program, Diagnostic> {
+    check_program(filename, program, layout_fields, true)
+}
+
+pub(crate) fn check_program(
+    filename: &str,
+    program: &ast::Program,
+    layout_fields: &[layout::Field],
+    profiling: bool,
 ) -> Result<Program, Diagnostic> {
     let mut layouts = HashMap::default();
     let mut aggregate_strides = HashMap::default();
@@ -3504,13 +3798,15 @@ pub(crate) fn check_with_layouts(
                 nonnull: field.nonnull,
                 embedded: field.embedded,
                 cell_pointer: field.cell_pointer,
+                compressed: field.compressed,
+                recorded: field.recorded,
                 pair,
                 pinned_base: field.pinned_base.clone(),
                 pinned_offset: field.pinned_offset,
             },
         );
     }
-    let signatures = collect_signatures(filename, program)?;
+    let signatures = collect_signatures(filename, program, profiling)?;
     let inline_function_ids = program
         .declarations
         .iter()
@@ -3523,6 +3819,7 @@ pub(crate) fn check_with_layouts(
         .enumerate()
         .map(|(index, name)| (name, InlineFunctionId::new(index)))
         .collect::<HashMap<_, _>>();
+    let write_barrier = find_write_barrier(filename, program, &inline_function_ids)?;
     let mut inline_functions = Vec::new();
     let mut handlers = Vec::new();
     let mut declaration_names = HashSet::default();
@@ -3537,7 +3834,16 @@ pub(crate) fn check_with_layouts(
                     ));
                 }
                 let mut ast_parameters = declaration.parameters.clone();
-                let mut ast_body = declaration.body.clone();
+                // NB: The plain interpreter leaves the bodies of @profiling functions empty.
+                let mut ast_body = if declaration.profiling && !profiling {
+                    ast::Block {
+                        statements: Vec::new(),
+                        value: None,
+                        span: declaration.body.span,
+                    }
+                } else {
+                    declaration.body.clone()
+                };
                 if let Some(return_type) = &declaration.return_type {
                     let return_value = ast_body
                         .value
@@ -3623,6 +3929,10 @@ pub(crate) fn check_with_layouts(
                     &ast_body,
                     true,
                     false,
+                    WriteBarrier {
+                        function: write_barrier,
+                        is_current_function: declaration.write_barrier,
+                    },
                     &layouts,
                     &aggregate_strides,
                 )?;
@@ -3651,6 +3961,10 @@ pub(crate) fn check_with_layouts(
                     &declaration.body,
                     false,
                     true,
+                    WriteBarrier {
+                        function: write_barrier,
+                        is_current_function: false,
+                    },
                     &layouts,
                     &aggregate_strides,
                 )?;
@@ -3664,6 +3978,7 @@ pub(crate) fn check_with_layouts(
         }
     }
     validate_inline_call_graph(filename, &inline_functions)?;
+    validate_operand_array_uses(filename, &inline_functions, &handlers)?;
     Ok(Program {
         inline_functions,
         handlers,
@@ -3824,6 +4139,7 @@ pub(crate) fn condition_uses_and_defs(condition: &Condition) -> (Vec<VariableId>
         Condition::LogicalNot(condition) => condition_uses_and_defs(condition),
         Condition::ScalarEquality { lhs, rhs, .. } => (direct_value_variables([lhs, rhs]), Vec::new()),
         Condition::ScalarRelational { lhs, rhs, .. } => (direct_value_variables([lhs, rhs]), Vec::new()),
+        Condition::FloatComparison { lhs, rhs, .. } => (direct_value_variables([lhs, rhs]), Vec::new()),
         Condition::BitTest { value, mask, .. } => (direct_value_variables([value, mask]), Vec::new()),
         Condition::ValueTag {
             value, tag, source_tag, ..
@@ -3867,6 +4183,143 @@ mod tests {
     fn check_source(source: &str) -> Result<Program, Diagnostic> {
         let ast = parser::parse("test.flap", source)?;
         check("test.flap", &ast)
+    }
+
+    const HEAP_SLOTS_LAYOUT: &str = "const NAMED = 8
+const ELEMENTS = 16
+const GLOBAL_OBJECT = 16
+const SHAPE = 0
+const REALM = 8
+field Object.named_properties PropertyStorage NAMED nonnull scalar
+field Object.indexed_elements IndexedElements ELEMENTS nullable scalar
+field Realm.global_object Object GLOBAL_OBJECT nullable cell recorded
+field VM.current_realm Realm REALM nullable cell
+field Object.shape Shape SHAPE nonnull compressed
+";
+
+    const WRITE_BARRIER: &str = "inline fn store(slots: HeapSlots, index: u32, value: Value) @write_barrier {
+    let values: Sequence<Value> = alias(slots);
+    values[index] = value;
+}
+";
+
+    fn check_heap_slots(source: &str) -> Result<Program, Diagnostic> {
+        let ast = parser::parse("test.flap", source)?;
+        let layouts = crate::frontend::layout::LayoutDatabase::parse(HEAP_SLOTS_LAYOUT).unwrap();
+        check_with_layouts("test.flap", &ast, layouts.fields())
+    }
+
+    #[test]
+    fn stores_into_heap_slots_call_the_write_barrier() {
+        let source = format!(
+            "{WRITE_BARRIER}handler Good(value: Operand) {{
+    let vm = load_vm();
+    let object = vm.current_realm.global_object;
+    object.named_properties[1] = load(value);
+    let elements = object.indexed_elements;
+    elements[2] = load(value);
+    dispatch_next;
+}}"
+        );
+        let program = check_heap_slots(&source).unwrap();
+        let barrier = CallTarget::InlineFunction(program.inline_functions[0].id);
+        let calls = program.handlers[0]
+            .body
+            .statements
+            .iter()
+            .filter(|statement| matches!(&statement.kind, StatementKindIr::Call(_, call) if call.target == barrier))
+            .count();
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn rejects_stores_that_would_miss_the_write_barrier() {
+        let handler = |body: &str| {
+            format!(
+                "{WRITE_BARRIER}handler Bad(value: Operand) {{
+    let vm = load_vm();
+    let realm = vm.current_realm;
+    let object = realm.global_object;
+    {body}
+    dispatch_next;
+}}"
+            )
+        };
+        for (body, message) in [
+            (
+                "let values: Sequence<Value> = alias(object.named_properties);",
+                "cannot alias HeapSlots as Sequence<Value> outside the @write_barrier function",
+            ),
+            (
+                "let address: u64 = alias(object.indexed_elements);",
+                "cannot alias HeapSlots as u64 outside the @write_barrier function",
+            ),
+            (
+                "let slots = object.named_properties; store64([slots, 8], load(value));",
+                "cannot use HeapSlots as plain memory",
+            ),
+            (
+                "let slots = object.named_properties; let index: u64 = 1; store64([slots, index], load(value));",
+                "cannot use HeapSlots as plain memory",
+            ),
+            (
+                "let slots = object.named_properties; let mut values: Sequence<Value>; mov(values, slots);",
+                "cannot use HeapSlots as plain memory",
+            ),
+            (
+                "let slots = object.named_properties; let mut address: u64; lea(address, [slots, 8]);",
+                "cannot use HeapSlots as plain memory",
+            ),
+            (
+                "let slots = object.named_properties; let mut address: u64; mov(address, 8); \
+                 let saved: Sequence<HeapSlots> = alias(address); saved[0] = slots;",
+                "cannot use HeapSlots as plain memory",
+            ),
+            (
+                "realm.global_object = object;",
+                "cannot store field 'Realm.global_object' without a write barrier",
+            ),
+            (
+                "object.named_properties = object.indexed_elements;",
+                "cannot store field 'Object.named_properties' without a write barrier",
+            ),
+        ] {
+            let error = check_heap_slots(&handler(body)).unwrap_err();
+            assert!(error.message.contains(message), "{}", error.message);
+        }
+        // Fields that record nothing, like those of the VM, take plain stores.
+        check_heap_slots(&handler("vm.current_realm = realm;")).unwrap();
+    }
+
+    #[test]
+    fn heap_slots_need_a_write_barrier_function() {
+        let without = "handler Bad(value: Operand) {
+    let vm = load_vm();
+    let object = vm.current_realm.global_object;
+    object.named_properties[1] = load(value);
+    dispatch_next;
+}";
+        let error = check_heap_slots(without).unwrap_err();
+        assert!(
+            error.message.contains("requires a @write_barrier function"),
+            "{}",
+            error.message
+        );
+
+        let two = format!("{WRITE_BARRIER}{}", WRITE_BARRIER.replace("store", "store_again"));
+        let error = check_heap_slots(&two).unwrap_err();
+        assert!(
+            error.message.contains("only one @write_barrier function"),
+            "{}",
+            error.message
+        );
+
+        let profiling = WRITE_BARRIER.replace("@write_barrier", "@write_barrier @profiling");
+        let error = check_heap_slots(&profiling).unwrap_err();
+        assert!(error.message.contains("cannot be @profiling"), "{}", error.message);
+
+        let error = check_heap_slots("inline fn store(value: Value) @write_barrier { }").unwrap_err();
+        assert!(error.message.contains("takes the HeapSlots"), "{}", error.message);
     }
 
     macro_rules! accepts {
@@ -4396,7 +4849,7 @@ inline fn bad(frame: in ExecutionContext) {
     #[test]
     fn accepts_boolean_literals() {
         let layouts = crate::frontend::layout::LayoutDatabase::parse(
-            "const YIELD_IS_AWAIT = 0\nfield ExecutionContext.yield_is_await bool YIELD_IS_AWAIT nullable scalar\n",
+            "const FRAME_INITIALIZED = 0\nfield ExecutionContext.frame_initialized bool FRAME_INITIALIZED nullable scalar\n",
         )
         .unwrap();
         let ast = parser::parse(
@@ -4404,8 +4857,8 @@ inline fn bad(frame: in ExecutionContext) {
             r#"
 handler Initialize(address: u64) {
     let frame: ExecutionContext = alias(address);
-    frame.yield_is_await = false;
-    frame.yield_is_await = true;
+    frame.frame_initialized = false;
+    frame.frame_initialized = true;
     dispatch_next;
 }
 "#,
@@ -4568,6 +5021,65 @@ handler Read(address: u64) {
             .unwrap();
 
         assert_eq!(field_access.kind, FieldAccessKind::LoadCellPointer { nonzero: true });
+    }
+
+    #[test]
+    fn routes_compressed_cell_pointer_fields_through_compressed_loads() {
+        let layouts = crate::frontend::layout::LayoutDatabase::parse(
+            "const OUTER = 16\nfield Environment.outer Environment OUTER nullable compressed\n",
+        )
+        .unwrap();
+        let ast = parser::parse(
+            "test.flap",
+            r#"
+handler Read(address: u64) {
+    let environment: Environment = alias(address);
+    let outer = environment.outer;
+    assert(outer != 0);
+    dispatch_next;
+}
+"#,
+        )
+        .unwrap();
+        let program = check_with_layouts("test.flap", &ast, layouts.fields()).unwrap();
+        let field_access = program.handlers[0]
+            .body
+            .statements
+            .iter()
+            .find_map(|statement| match &statement.kind {
+                StatementKindIr::Call(_, call) => call.field_access(),
+                _ => None,
+            })
+            .unwrap();
+
+        assert_eq!(
+            field_access.kind,
+            FieldAccessKind::LoadCompressedCellPointer { nonzero: false }
+        );
+    }
+
+    #[test]
+    fn rejects_stores_to_compressed_cell_pointer_fields() {
+        let layouts = crate::frontend::layout::LayoutDatabase::parse(
+            "const OUTER = 16\nfield Environment.outer Environment OUTER nullable compressed\n",
+        )
+        .unwrap();
+        let ast = parser::parse(
+            "test.flap",
+            r#"
+handler Write(address: u64) {
+    let environment: Environment = alias(address);
+    environment.outer = environment;
+    dispatch_next;
+}
+"#,
+        )
+        .unwrap();
+        let error = check_with_layouts("test.flap", &ast, layouts.fields()).unwrap_err();
+        assert!(
+            error.to_string().contains("cannot store compressed cell pointer field"),
+            "{error}"
+        );
     }
 
     accepts!(

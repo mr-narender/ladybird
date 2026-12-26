@@ -6,240 +6,113 @@
 
 #pragma once
 
-#include <AK/DoublyLinkedList.h>
+#include <AK/DistinctNumeric.h>
+#include <AK/Function.h>
 #include <AK/HashMap.h>
+#include <AK/HashTable.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/Optional.h>
 #include <AK/OwnPtr.h>
 #include <AK/RefCounted.h>
-#include <Compositor/ContextState.h>
+#include <Compositor/CanvasHost.h>
+#include <Compositor/CompositorCoreRustFFI.h>
+#include <Compositor/Direct3DCompletionFence.h>
+#include <Compositor/DisplayListRasterCache.h>
+#include <Compositor/Forward.h>
+#include <Compositor/SkiaBackendContext.h>
+#include <Compositor/SkiaPainter.h>
 #include <Compositor/VSyncScheduler.h>
-#include <LibCompositing/DisplayList/AccumulatedVisualContext.h>
-#include <LibCompositing/DisplayList/CanvasSurfaceRegistry.h>
-#include <LibCompositing/DisplayList/DisplayList.h>
-#include <LibCompositing/DisplayList/DisplayListPlayerSkia.h>
-#include <LibCompositing/DisplayList/DisplayListResourceStorage.h>
 #include <LibCompositing/Forward.h>
-#include <LibCompositing/Scrolling/ScrollState.h>
 #include <LibCompositing/Types.h>
 #include <LibCore/Forward.h>
+#include <LibGfx/DrmRenderNode.h>
+#include <LibGfx/GpuDeviceIdentity.h>
 #include <LibGfx/Point.h>
 #include <LibGfx/Rect.h>
-#include <LibGfx/ShareableBitmap.h>
 #include <LibGfx/SharedImage.h>
 #include <LibGfx/Size.h>
-#include <LibGfx/SkiaBackendContext.h>
-#include <LibMedia/Forward.h>
-#include <LibMedia/VideoFramePool.h>
-#include <LibMedia/VideoSinkHandle.h>
+#include <LibIPC/RawAttachment.h>
 
 namespace Compositor {
 
-class CompositorStateClient {
-public:
-    virtual ~CompositorStateClient() = default;
-
-    virtual void did_allocate_backing_stores(Web::CompositorContextId, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage>&& backing_stores) = 0;
-    virtual void did_present_frame(Web::CompositorContextId, Gfx::IntRect content_rect, Gfx::IntRect damage_rect, i32 bitmap_id) = 0;
-    // The compositor performed the event's whole default action, so the UI hears nothing more about it.
-    virtual void did_consume_input_event(Web::CompositorContextId, u64 event_id) = 0;
-    // No context could take the event; the UI sends it to WebContent itself.
-    virtual void did_not_dispatch_input_event(Web::CompositorContextId, u64 event_id) = 0;
-};
-
-class CompositorStateWebContentClient {
-public:
-    virtual ~CompositorStateWebContentClient() = default;
-
-    virtual void dispatch_mouse_event_to_web_content(u64 page_id, Web::MouseEvent const&) = 0;
-    virtual void dispatch_key_event_to_web_content(u64 page_id, Web::KeyEvent const&) = 0;
-    virtual void request_rendering_update() = 0;
-    virtual void rendering_opportunity(Web::CompositorContextId, i64 frame_time_nanoseconds, double frame_interval_milliseconds) = 0;
-    virtual void async_scroll_updates(Web::CompositorContextId, Compositing::PendingAsyncScrollUpdates const&) = 0;
-    virtual void create_video_edge(Media::VideoSinkHandle) = 0;
-    virtual void release_video_edge(Media::VideoSinkHandle) = 0;
-    virtual void placeholder_canvas_committed(Compositing::CanvasId, Gfx::IntSize, bool origin_clean) = 0;
-};
+AK_TYPEDEF_DISTINCT_ORDERED_ID(u64, WebContentClientId);
 
 class CompositorState final : public RefCounted<CompositorState> {
 public:
-    static NonnullRefPtr<CompositorState> create(RefPtr<Gfx::SkiaBackendContext>);
+    static NonnullRefPtr<CompositorState> create(RefPtr<Gfx::SkiaBackendContext>, bool scrollbars_always_shown = false);
     ~CompositorState();
 
-    enum class ContextOwnerCheckResult {
-        OwnedByClient,
-        ContextUnavailable,
-        ConflictingOwner,
-    };
-
-    void set_client(CompositorStateClient&);
-    ContextOwnerCheckResult check_context_owner(Web::CompositorContextId, CompositorStateWebContentClient&);
-    void destroy_contexts_for_web_content_client(CompositorStateWebContentClient&);
+    // Takes over the connection to the Browser that this process was started with, and tells the Browser of the GPU.
+    ErrorOr<void> connect_to_browser(StringView mach_server_name, Optional<Gfx::GpuDeviceIdentity> const&, Optional<Gfx::DrmRenderNode> const&);
 
     RefPtr<Gfx::SkiaBackendContext> skia_backend_context() const { return m_skia_backend_context; }
-    Compositing::CanvasSurfaceRegistry& canvas_surface_registry() { return m_canvas_surface_registry; }
-    Compositing::CanvasSurfaceRegistry const& canvas_surface_registry() const { return m_canvas_surface_registry; }
 
-    void create_context(Web::CompositorContextId, Optional<u64> page_id, CompositorStateWebContentClient&);
-    void destroy_context(Web::CompositorContextId);
-
-    void set_parent_context(Web::CompositorContextId, Optional<Web::CompositorContextId> parent_context_id);
-    void stop_presenting_to_client(Web::CompositorContextId);
-    void update_display_list(Web::CompositorContextId, NonnullRefPtr<Compositing::DisplayList>, Compositing::AccumulatedVisualContextTree, Compositing::DisplayListResourceTransaction&&, Compositing::ScrollStateSnapshot&&);
-    void update_display_list_resources(Web::CompositorContextId, Compositing::DisplayListResourceTransaction&&);
-    void update_visual_context_tree(Web::CompositorContextId, Compositing::AccumulatedVisualContextTree, Compositing::DisplayListResourceTransaction&&);
-    void update_scroll_state(Web::CompositorContextId, Compositing::ScrollStateSnapshot&&, Compositing::KeyboardScrollState);
-    void add_video_sink(CompositorStateWebContentClient&, Media::VideoSinkHandle);
-    void remove_video_sink(CompositorStateWebContentClient&, Media::VideoSinkHandle);
-    void set_video_sink_ticking(CompositorStateWebContentClient&, Media::VideoSinkHandle, bool should_tick);
-    void on_video_sink_ready(CompositorStateWebContentClient&, Media::VideoSinkHandle, NonnullRefPtr<Media::DisplayingVideoSink> const&);
-    void invalidate_wheel_event_listener_state(Web::CompositorContextId, u64 generation);
-    void invalidate_keyboard_scroll_state(Web::CompositorContextId, u64 generation);
-    bool handle_key_event(Web::CompositorContextId, Web::KeyEvent const&);
-    bool dispatch_key_event_to_web_content(Web::CompositorContextId, Web::KeyEvent const&);
-    void handle_and_dispatch_mouse_event(Web::CompositorContextId, Web::MouseEvent);
-    void handle_pinch_event(Web::CompositorContextId, Web::PinchEvent const&);
-    Compositing::AsyncScrollEnqueueResult async_scroll_by(Web::CompositorContextId, Web::UniqueNodeID document_id, Gfx::FloatPoint position, Gfx::FloatPoint delta, Gfx::IntRect viewport_rect, Web::WheelDeltaPrecision, Web::ScrollGesturePhase, u32 modifiers, Compositing::AsyncScrollOperationTracking);
-    Compositing::AsyncScrollEnqueueResult smooth_scroll_to(Web::CompositorContextId, Web::AsyncScrollNodeStableID, Gfx::FloatPoint offset, Gfx::FloatPoint main_thread_offset, Gfx::IntRect viewport_rect, Compositing::ScrollAnimationKind, Compositing::SmoothScrollInitiator);
-    void cancel_smooth_scroll(Web::CompositorContextId, Web::AsyncScrollNodeStableID);
-    void viewport_size_updated(Web::CompositorContextId, Gfx::IntSize, Compositing::WindowResizingInProgress);
-    void request_rendering_opportunity(Web::CompositorContextId, double maximum_frames_per_second);
-    void set_paused_debugger_overlay(Web::CompositorContextId, bool visible, double device_pixel_ratio, Optional<String> font_family, Optional<Compositing::PausedDebuggerOverlayAction> hovered_action);
-    void set_display_metadata(Web::CompositorContextId, Optional<u64> display_id, double refresh_rate);
-    void set_context_visibility(Web::CompositorContextId, Compositing::ContextVisibility);
-    void present_frame(Web::CompositorContextId, Gfx::IntRect viewport_rect);
-    // Delivers the rendering opportunity a context requested now rather than at the next display tick: a
-    // viewport change that arrived while an animation's opportunity was outstanding starts its update at once.
-    void hurry_rendering_opportunity(Web::CompositorContextId);
-    bool request_screenshot(Web::CompositorContextId, Gfx::ShareableBitmap&);
     void presented_bitmap_ready_to_paint(Web::CompositorContextId, i32 bitmap_id);
-    void set_client_gpu_presentation_capability(bool supported, u64 adapter_luid);
-
-    struct PlaceholderCanvasAllocation {
-        Compositing::CanvasId canvas_id;
-        u64 secret { 0 };
-    };
-    PlaceholderCanvasAllocation allocate_placeholder_canvas(CompositorStateWebContentClient&);
-    void release_placeholder_canvas(CompositorStateWebContentClient&, Compositing::CanvasId);
-    void commit_placeholder_canvas(Compositing::CanvasId, u64 secret, RefPtr<Gfx::PaintingSurface> source_surface, Gfx::IntSize, bool origin_clean);
-    struct PlaceholderCanvasPixels {
-        Gfx::ShareableBitmap pixels;
-        bool origin_clean { true };
-    };
-    PlaceholderCanvasPixels read_placeholder_canvas_pixels(CompositorStateWebContentClient&, Compositing::CanvasId, Gfx::IntRect);
 
 private:
-    CompositorState(RefPtr<Gfx::SkiaBackendContext>);
+    CompositorState(RefPtr<Gfx::SkiaBackendContext>, bool scrollbars_always_shown);
 
-    struct PendingAsyncPresent {
-        PendingAsyncPresent(Web::CompositorContextId context_id, Gfx::IntRect viewport_rect, Gfx::IntRect damage_rect, i32 bitmap_id)
-            : context_id(context_id)
-            , viewport_rect(viewport_rect)
-            , damage_rect(damage_rect)
-            , bitmap_id(bitmap_id)
-        {
-        }
+    // What the compositor keeps of a context to paint and present its frames.
+    struct PresentedContext {
+        AK_MAKE_NONCOPYABLE(PresentedContext);
+        AK_MAKE_NONMOVABLE(PresentedContext);
 
-        Web::CompositorContextId context_id;
-        Gfx::IntRect viewport_rect;
-        Gfx::IntRect damage_rect;
-        i32 bitmap_id { 0 };
-        bool was_cancelled { false };
+    public:
+        AK_ALLOC_WITH_KMALLOC;
+
+        PresentedContext(CompositorState const&, DrawnResources const& page, DrawnResources const& overlays);
+
+        DisplayListRasterCache page_raster_cache;
+        DisplayListRasterCache overlay_raster_cache;
+        // What a painting of the page of the context draws with, and what a painting of the overlays over it does.
+        DisplayListPainterResources page_painter_resources;
+        DisplayListPainterResources overlay_painter_resources;
     };
 
-    ContextState* context_if_present(Web::CompositorContextId);
-    // Hands the context's async scroll updates to its WebContent process as soon as they exist,
-    // so a rendering update reads them locally instead of asking for them over a synchronous call.
-    void publish_pending_async_scroll_updates(Web::CompositorContextId, ContextState&);
+    PresentedContext* presented_context_if_present(Web::CompositorContextId);
+    PresentedContext& presented_context(Web::CompositorContextId);
 
-public:
-    void present_pending_frames_for_testing() { present_pending_frames_on_vsync({}, MonotonicTime::now()); }
-    size_t pending_async_present_count_for_testing() const { return m_pending_async_presents.size(); }
-
-    // What was not published yet, for a caller that needs the compositor's state as of now.
-    Compositing::PendingAsyncScrollUpdates take_pending_async_scroll_updates(Web::CompositorContextId);
-
-private:
-    ContextState const* context_if_present(Web::CompositorContextId) const;
-    Optional<u64> display_id_for_context(ContextState const&) const;
-    ContextState const* root_context_of(ContextState const&) const;
-    bool context_is_effectively_visible(ContextState const&) const;
-    void resume_presentation_after_becoming_visible(Web::CompositorContextId root_context_id, ContextState& root_context);
-    double display_refresh_rate_for_context(ContextState const&) const;
-    void clear_parent_context(ContextState&);
-    CompositedContextResolver resolver_for(Web::CompositorContextId parent_context_id);
-    Compositing::CompositedContextSurface resolve_composited_context(Web::CompositorContextId parent_context_id, Web::CompositorContextId child_context_id, Gfx::FloatRect destination_rect, Gfx::FloatMatrix4x4 const& canvas_transform);
-    void schedule_backing_store_shrink(Web::CompositorContextId, ContextState&);
-    void shrink_backing_stores_after_resize(Web::CompositorContextId);
-    void resize_backing_stores_if_needed(Web::CompositorContextId, ContextState&);
-    void present_current_frame(Web::CompositorContextId, ContextState&);
-    void resolve_video_sinks(ContextState&);
-    enum class VideoSinkUpdateResult : u8 {
-        NoUnpaintedSinkRequiresUpdates,
-        UnpaintedSinkRequiresUpdates,
-    };
-    VideoSinkUpdateResult update_all_video_sinks();
-    void update_video_sinks_for_display(Optional<u64> display_id);
-    void update_unpainted_video_sinks();
-    void schedule_unpainted_video_updates();
-    int unpainted_video_update_interval_ms() const;
-    void present_contexts_drawing_video_sink(CompositorStateWebContentClient&, Media::VideoSinkHandle);
-    void present_contexts_drawing_canvas(CompositorStateWebContentClient&, Compositing::CanvasId);
-    bool apply_context_update_result(
-        Web::CompositorContextId,
-        ContextState&,
-        ContextState::ContextUpdateResult const&);
-    void present_frame(Web::CompositorContextId, ContextState&, ContextState::PendingFrame);
-    void schedule_present_frame(Web::CompositorContextId, ContextState&, ContextState::PendingFrame);
-    void schedule_present_frame(Web::CompositorContextId, ContextState&, Gfx::IntRect viewport_rect);
-    void schedule_pending_present_frame(Web::CompositorContextId, ContextState&);
-    void schedule_pending_present_frame_on_vsync(Web::CompositorContextId, ContextState&);
-    void schedule_containing_context_present(ContextState&);
-    void schedule_pending_present_frame_if_unblocked(Web::CompositorContextId, ContextState&);
-    bool try_present_frame_during_resize(Web::CompositorContextId, ContextState&);
-    void schedule_caret_repaint(Web::CompositorContextId, Gfx::IntRect damage_rect);
-    VSyncScheduler& vsync_scheduler_for_display(Optional<u64> display_id);
-    void present_pending_frames_on_vsync(Optional<u64> display_id, MonotonicTime frame_time);
-    void publish_backing_stores(Web::CompositorContextId, ContextState&, BackingStoreManager::Publication&&);
-    BackingStoreManager::GpuSharing gpu_sharing_for_client() const;
-    void did_finish_async_present(PendingAsyncPresent&);
-    void cancel_pending_async_presents_for_context(Web::CompositorContextId);
+    // The entry points of the hosts, which the logic in Rust talks to the process, paints and presents through. None of
+    // them calls back into that logic.
+    static RustFFI::FfiCompositorCoreHost core_host(CompositorState&);
+    static RustFFI::FfiRasterHost raster_host(CompositorState&);
+    // Makes the painter of a painting, which lives until the painting ends.
+    Compositing::RustFFI::FfiRasterPainter begin_painting(Web::CompositorContextId, Gfx::PaintingSurface&, RustFFI::TargetState const&, RustFFI::PaintingResources, bool allows_lcd_text, float gain_map_headroom);
+    static void end_painting(void* painter);
+    bool create_store(Web::CompositorContextId, RustFFI::StoreKind, Gfx::IntSize, RustFFI::FfiNewStore&, Function<void(ReadonlyBytes, ReadonlySpan<IPC::RawAttachment>)> const& take_shared_image);
+    void set_drawn_resources(Web::CompositorContextId, RustFFI::FfiDrawnResources const&);
+    CanvasHost& canvas_host_of(WebContentClientId);
+    bool window_server_gpu_device(RustFFI::FfiWindowServerGpuDevice&);
+    Gfx::PaintingSurface const* wrap_d3d12_resource_as_surface(void* resource, Gfx::IntSize);
+    void finish_gpu_work();
+    u64 submit_frame(Gfx::PaintingSurface*);
+    void hand_off_once_gpu_work_is_scheduled(u64 token);
+    void release_store_later(Web::CompositorContextId, i32 bitmap_id);
+    void gpu_work_finished(u64 token);
     void schedule_gpu_completion_check();
     void check_gpu_completions();
 
-    HashMap<Web::CompositorContextId, OwnPtr<ContextState>> m_contexts;
+    VSyncScheduler& vsync_scheduler_for_display(Optional<u64> display_id);
 
-    DoublyLinkedList<PendingAsyncPresent> m_pending_async_presents;
+    HashMap<Web::CompositorContextId, NonnullOwnPtr<PresentedContext>> m_presented_contexts;
+
+    HashMap<WebContentClientId, NonnullOwnPtr<CanvasHost>> m_canvas_hosts;
+    HashMap<u64, NonnullRefPtr<Core::Timer>> m_timers;
+
     RefPtr<Gfx::SkiaBackendContext> m_skia_backend_context;
-    Compositing::CanvasSurfaceRegistry m_canvas_surface_registry;
-    OwnPtr<Compositing::DisplayListPlayerSkia> m_display_list_player;
     HashMap<Optional<u64>, OwnPtr<VSyncScheduler>> m_vsync_schedulers_by_display;
+    HashTable<u64> m_gpu_work_in_flight;
+    u64 m_next_gpu_work_token { 1 };
+    Optional<u64> m_frame_being_submitted;
+    Optional<u64> m_frame_submitted_with_no_gpu_work_in_flight;
     RefPtr<Core::Timer> m_gpu_completion_timer;
-    CompositorStateClient* m_client { nullptr };
+#ifdef USE_DIRECTX
+    OwnPtr<Direct3DCompletionFence> m_gpu_completion_fence;
+#endif
 
-    // LUID of the GPU adapter the client can present shared GPU textures on, if any.
-    Optional<u64> m_client_gpu_presentation_adapter_luid;
-
-    struct VideoSinkState {
-        RefPtr<Media::DisplayingVideoSink> sink;
-        bool should_tick { true };
-        bool requires_updates { false };
-    };
-    VideoSinkState* video_sink_state(CompositorStateWebContentClient&, Media::VideoSinkHandle);
-    static bool video_sink_updates_are_needed(VideoSinkState const&);
-    bool video_sink_is_painted_by_any_context(CompositorStateWebContentClient*, Media::VideoSinkHandle) const;
-    void update_unpainted_video_update_scheduling();
-    HashMap<CompositorStateWebContentClient*, HashMap<Media::VideoSinkHandle, VideoSinkState>> m_video_sink_states;
-    RefPtr<Core::Timer> m_unpainted_video_update_timer;
-
-    struct PlaceholderCanvas {
-        CompositorStateWebContentClient* owner { nullptr };
-        u64 secret { 0 };
-        RefPtr<Gfx::PaintingSurface> surface;
-        Optional<Gfx::IntSize> size;
-        bool origin_clean { true };
-    };
-    HashMap<Compositing::CanvasId, PlaceholderCanvas> m_placeholder_canvases;
+    // The logic of the compositor, which is Rust (compositor_core): the contexts, their scrolling and input, and when and
+    // what of their frames is painted and presented. It is never entered while one of its own calls runs.
+    RustFFI::CompositorCore* m_core { nullptr };
 };
 
 }

@@ -5,126 +5,89 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibGC/Heap.h>
-#include <LibWeb/CSS/CSSStyleSheet.h>
-#include <LibWeb/CSS/MediaList.h>
-#include <LibWeb/CSS/StyleEngineInput.h>
-#include <LibWeb/CSS/StyleSheetInvalidation.h>
-#include <LibWeb/CSS/StyleSheetState.h>
-#include <LibWeb/Dump.h>
-#include <LibWeb/WebIDL/DOMException.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
+#include <LibWeb/CSS/RustMediaList.h>
+#include <LibWeb/DOM/Document.h>
+#include <LibWeb/HTML/Window.h>
+#include <LibWeb/Page/Page.h>
 
 namespace Web::CSS {
 
-GC_DEFINE_ALLOCATOR(MediaList);
-
-GC::Ref<MediaList> MediaList::create(RustMediaList media)
+// https://www.w3.org/TR/mediaqueries-5/#media-descriptor-table
+// NB: libweb_rust answers each media feature, see Rust/src/css/media_features.rs.
+static Parser::ValueParserFFI::MediaFeatureEnvironment media_feature_environment(HTML::Window const& window)
 {
-    return GC::Heap::the().allocate<MediaList>(move(media));
+    auto const& document = window.associated_document();
+    auto const& page = document.page();
+    auto screen_area = page.client().screen_rect();
+    auto web_exposed_screen_area = page.web_exposed_screen_area();
+    auto viewport_rect = document.viewport_rect();
+
+    // https://github.com/w3c/csswg-drafts/issues/7213
+    // An SVG used as an image answers with the used `color-scheme` of the element referencing
+    // it rather than with the page's preference, and the same image can be referenced twice on
+    // one page with different answers.
+    auto color_scheme = document.svg_image_color_scheme().value_or(page.preferred_color_scheme());
+    VERIFY(color_scheme == PreferredColorScheme::Light || color_scheme == PreferredColorScheme::Dark);
+
+    // NB: The browser resolves Auto from the platform's settings before a page sees it, so Auto only remains where
+    //     nothing reads them, and answers as no preference.
+    u8 preferred_contrast = Parser::ValueParserFFI::PREFERRED_CONTRAST_NO_PREFERENCE;
+    if (page.preferred_contrast() == PreferredContrast::Less)
+        preferred_contrast = Parser::ValueParserFFI::PREFERRED_CONTRAST_LESS;
+    else if (page.preferred_contrast() == PreferredContrast::More)
+        preferred_contrast = Parser::ValueParserFFI::PREFERRED_CONTRAST_MORE;
+
+    return {
+        .inner_width = window.inner_width(),
+        .inner_height = window.inner_height(),
+        .viewport = { .width = viewport_rect.width().to_double(), .height = viewport_rect.height().to_double() },
+        .screen_width = screen_area.width().value(),
+        .screen_height = screen_area.height().value(),
+        .web_exposed_screen_width = web_exposed_screen_area.width().to_double(),
+        .web_exposed_screen_height = web_exposed_screen_area.height().to_double(),
+        .screen_shows_high_dynamic_range = page.client().screen_shows_high_dynamic_range(),
+        .prefers_dark_color_scheme = color_scheme == PreferredColorScheme::Dark,
+        .preferred_contrast = preferred_contrast,
+        .prefers_reduced_motion = page.preferred_motion() == PreferredMotion::Reduce,
+        .device_pixel_ratio = window.device_pixel_ratio(),
+        .scripting_is_enabled = document.is_scripting_enabled(),
+    };
 }
 
-MediaList::MediaList(RustMediaList media)
-    : m_media(move(media))
+MediaEnvironmentSnapshot::MediaEnvironmentSnapshot(DOM::Document const& document)
 {
-}
-
-void MediaList::visit_edges(GC::Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    visitor.visit(m_associated_style_sheet);
-    visitor.visit(m_associated_cssom_sheet);
-    visitor.visit(m_associated_rule);
-}
-
-// https://www.w3.org/TR/cssom-1/#dom-medialist-mediatext
-Utf16String MediaList::media_text() const
-{
-    return m_media.media_text();
-}
-
-MediaList::~MediaList() = default;
-
-void MediaList::set_associated_style_sheet(NonnullRefPtr<StyleSheetState> sheet)
-{
-    m_associated_cssom_sheet = &sheet->cssom_sheet();
-    m_associated_style_sheet = move(sheet);
-}
-
-// Both owners reach the same place: the sheet whose rules the gate belongs to.
-RefPtr<StyleSheetState> MediaList::owning_style_sheet()
-{
-    if (m_associated_style_sheet)
-        return m_associated_style_sheet;
-    if (m_associated_rule)
-        return m_associated_rule->parent_style_sheet();
-    return {};
-}
-
-void MediaList::invalidate_owners_for_media_change()
-{
-    auto sheet = owning_style_sheet();
-    if (!sheet)
+    auto window = document.window();
+    if (!window)
         return;
-    if (m_associated_rule)
-        stop_sharing_compiled_style_sheet(*sheet);
-    invalidate_style_sheet_for_media_change(*sheet);
+
+    m_features = media_feature_environment(*window);
 }
 
-void invalidate_style_sheet_for_media_change(StyleSheetState& sheet)
+MediaEnvironmentSnapshot MediaEnvironmentSnapshot::of_a_page_with_scripting()
 {
-    sheet.invalidate_owners();
-    sheet.synchronize_fonts_after_rule_change();
-
-    // Which of the sheet's rules are gated is published from here rather than from the transition
-    // `evaluate_media_queries` reports, because a list that has just been reparsed has evaluated
-    // nothing: a freshly parsed query reads as not matching, so turning a condition off looks like
-    // no change at all. Saying the state outright leaves it to the engine to reject what did not
-    // move, which it does.
-    record_stylesheet_rule_conditions(sheet);
+    MediaEnvironmentSnapshot snapshot;
+    snapshot.m_features = Parser::ValueParserFFI::MediaFeatureEnvironment {
+        .inner_width = 800,
+        .inner_height = 600,
+        .viewport = { .width = 800, .height = 600 },
+        .screen_width = 800,
+        .screen_height = 600,
+        .web_exposed_screen_width = 800,
+        .web_exposed_screen_height = 600,
+        .screen_shows_high_dynamic_range = false,
+        .prefers_dark_color_scheme = false,
+        .preferred_contrast = Parser::ValueParserFFI::PREFERRED_CONTRAST_NO_PREFERENCE,
+        .prefers_reduced_motion = false,
+        .device_pixel_ratio = 1,
+        .scripting_is_enabled = true,
+    };
+    return snapshot;
 }
 
-void MediaList::set_media_text(Utf16View text)
+bool RustMediaList::evaluate(DOM::Document const& document) const
 {
-    m_media.set_text(text);
-    invalidate_owners_for_media_change();
-}
-
-// https://www.w3.org/TR/cssom-1/#dom-medialist-item
-Optional<Utf16String> MediaList::item(u32 index) const
-{
-    return m_media.item(index);
-}
-
-// https://www.w3.org/TR/cssom-1/#dom-medialist-appendmedium
-void MediaList::append_medium(Utf16View medium)
-{
-    if (m_media.append(medium))
-        invalidate_owners_for_media_change();
-}
-
-// https://www.w3.org/TR/cssom-1/#dom-medialist-deletemedium
-WebIDL::ExceptionOr<void> MediaList::delete_medium(Utf16View medium)
-{
-    auto result = m_media.remove(medium);
-    if (result == Parser::ValueParserFFI::MediaListDeleteResult::Invalid)
-        return {};
-    if (result == Parser::ValueParserFFI::MediaListDeleteResult::NotFound)
-        return WebIDL::NotFoundError::create("Media query not found in list"_utf16);
-
-    invalidate_owners_for_media_change();
-
-    return {};
-}
-
-void RustMediaList::dump(StringBuilder& builder, int indent_levels) const
-{
-    dump_indent(builder, indent_levels);
-    builder.appendff("Media list ({}):\n", length());
-    for (size_t index = 0; index < length(); ++index) {
-        dump_indent(builder, indent_levels + 1);
-        builder.appendff("Media query: `{}` (matches = {})\n", *item(index), Parser::ValueParserFFI::rust_media_list_item_matches(m_list, index));
-    }
+    MediaEnvironmentSnapshot environment { document };
+    return Parser::ValueParserFFI::rust_media_list_evaluate(m_list, environment.ffi_environment(&document.steady_viewport_for_media_query_lists()));
 }
 
 }

@@ -7,34 +7,15 @@
 #pragma once
 
 #include <LibGfx/Font/Font.h>
-#include <fontconfig/fontconfig.h>
+#include <LibGfx/RustFFI.h>
 
-namespace AK {
+// The configuration of Fontconfig, which libgfx_rust reads for the whole process.
+namespace Gfx::GlobalFontConfig {
 
-template<typename T>
-class NeverDestroyed;
+// Reads the configuration, unless something has asked for it already.
+void load();
 
-}
-
-namespace Gfx {
-
-class GlobalFontConfig {
-public:
-    static GlobalFontConfig& the();
-    FcConfig* get();
-
-    FontHintingOptions hinting_for_font(FlyString const& family, float pixel_size, u16 weight, u8 slope);
-
-private:
-    friend class AK::NeverDestroyed<GlobalFontConfig>;
-
-    GlobalFontConfig();
-    ~GlobalFontConfig();
-
-    GlobalFontConfig(GlobalFontConfig const&) = delete;
-    GlobalFontConfig& operator=(GlobalFontConfig const&) = delete;
-
-    FcConfig* m_config;
-};
+FFI::FontRenderingOptions rendering_options_for_font(Font const&, float scale);
+FFI::FontSubpixelOrder subpixel_order();
 
 }

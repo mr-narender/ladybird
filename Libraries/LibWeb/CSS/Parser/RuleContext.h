@@ -6,7 +6,7 @@
 
 #pragma once
 
-#include <LibWeb/CSS/CSSRule.h>
+#include <AK/Types.h>
 
 namespace Web::CSS::Parser {
 
@@ -29,7 +29,9 @@ enum class RuleContext : u8 {
     AtProperty,
     AtPage,
     Margin,
+    AtPositionTry,
+    AtStartingStyle,
+    AtFontPaletteValues,
 };
-RuleContext rule_context_type_for_rule(CSSRule::Type);
 
 }

@@ -4,14 +4,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use super::LayoutNodeArena;
 use super::node_data::NodeSlotId;
-use super::text_transform::{TextRenderingOptions, may_require_bidi_processing, render_text};
-use super::{ComputedValuesView, LayoutNodeArena};
+use super::text_chunker::TextChunkStyle;
+use super::text_transform::{TextFeatures, TextRenderingOptions, render_text};
+use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_enums::text_transform;
-use crate::css::ffi_support::FfiUtf16View;
-use std::cell::{OnceCell, RefCell};
-use std::ffi::c_void;
-use std::rc::Rc;
+use ak::character_types::is_ascii_space;
+use std::sync::Arc;
 
 /// Selects the beginning or end of a transformed span for offsets inside it.
 #[derive(Clone, Copy)]
@@ -34,17 +34,87 @@ pub struct RenderedTextEdit {
 
 /// Rendered text and its DOM offset mapping are published and invalidated together.
 /// Rust builds this snapshot from source text and rendering options; layout and painting read it.
+/// It is immutable once built, so a publication shares it.
 #[derive(Default)]
-pub(crate) struct TextContent {
-    pub(crate) text: Vec<u16>,
+pub(crate) struct RenderedText {
+    pub(crate) text: Box<[u16]>,
     pub(crate) untransformed_text_is_ascii_whitespace: bool,
-    pub(crate) may_require_bidi_processing: bool,
-    dom_start_offset: usize,
-    dom_length_in_code_units: usize,
-    edits: Vec<RenderedTextEdit>,
-    grapheme_segmenter: OnceCell<super::text_chunker::GraphemeSegmenter>,
-    chunks: RefCell<Option<Rc<CachedTextChunks>>>,
+    pub(super) features: TextFeatures,
+    // NB: UTF-16 offsets into a text node, whose length is a u32; every text node keeps one of these.
+    dom_start_offset: u32,
+    dom_length_in_code_units: u32,
+    extra: Option<Box<RenderedTextExtras>>,
+}
+
+const _: () = assert!(size_of::<RenderedText>() == 40);
+
+/// Most text has a one-to-one offset mapping and needs no copy of its source.
+#[derive(PartialEq, Eq)]
+struct RenderedTextExtras {
+    edits: Box<[RenderedTextEdit]>,
+    /// The DOM text as it was written, kept only under an SVG box: SVG text shapes the element's
+    /// raw character data, not the white-space-collapsed rendering every other box uses. Text on a
+    /// path also reads text whose parent is not a text box, such as an <a> inside a <textPath>.
+    svg_source_text: Option<Box<[u16]>>,
+}
+
+impl RenderedTextExtras {
+    fn if_needed(edits: Vec<RenderedTextEdit>, svg_source_text: Option<Box<[u16]>>) -> Option<Box<Self>> {
+        (!edits.is_empty() || svg_source_text.is_some()).then(|| {
+            Box::new(Self {
+                edits: edits.into_boxed_slice(),
+                svg_source_text,
+            })
+        })
+    }
+}
+
+/// What a text row publishes for the paint side: its rendered text, and the first-letter row that
+/// renders the start of its source.
+#[derive(Clone)]
+pub(crate) struct PublishedTextSlot {
+    pub(crate) generation: u8,
+    pub(crate) first_letter: NodeSlotId,
+    /// Whether the slice ends where a writing suggestion shows — so a caret at the slice's end paints in front of it.
+    pub(crate) precedes_writing_suggestion: bool,
+    pub(crate) rendered: Option<Arc<RenderedText>>,
+}
+
+impl Default for PublishedTextSlot {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            first_letter: NodeSlotId::INVALID,
+            precedes_writing_suggestion: false,
+            rendered: None,
+        }
+    }
+}
+
+/// A slot is the same as another when it publishes the same rendered text: rendered text is
+/// never written once it is shared.
+impl PartialEq for PublishedTextSlot {
+    fn eq(&self, other: &Self) -> bool {
+        self.generation == other.generation
+            && self.first_letter == other.first_letter
+            && self.precedes_writing_suggestion == other.precedes_writing_suggestion
+            && crate::cow_column::same_payload(self.rendered.as_ref(), other.rendered.as_ref(), |_, _| false)
+    }
+}
+
+/// A text row's rendered text, with what it was rendered for.
+#[derive(Clone, Default)]
+pub(crate) struct TextContent {
+    rendered: Arc<RenderedText>,
     pub(super) rendering_key: Option<TextRenderingKey>,
+}
+
+impl std::ops::Deref for TextContent {
+    type Target = RenderedText;
+
+    fn deref(&self) -> &RenderedText {
+        &self.rendered
+    }
 }
 
 // DOM mutations explicitly invalidate this key. Style changes enroll the node
@@ -52,88 +122,95 @@ pub(crate) struct TextContent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct TextRenderingKey {
     options: TextRenderingOptions,
-    source_length: usize,
+    // NB: A UTF-16 length, so a u32 like the offsets in the options.
+    source_length: u32,
     locale: Option<Vec<u16>>,
 }
 
-fn transform_uses_locale(transform: u8) -> bool {
+const _: () = assert!(size_of::<TextRenderingKey>() == 40);
+
+pub(super) fn transform_uses_locale(transform: u8) -> bool {
     matches!(
         transform,
         text_transform::LOWERCASE | text_transform::UPPERCASE | text_transform::CAPITALIZE
     )
 }
 
-/// # Safety
-///
-/// The arena and root must be live on the document thread. This only enrolls
-/// text; source views are requested after DOM language invalidation completes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_arena_enroll_text_after_language_change(arena: *mut c_void, root: NodeSlotId) -> bool {
-    // SAFETY: The DOM invalidator lends the live arena for this traversal.
-    let arena = unsafe { LayoutNodeArena::from_handle(arena) };
-    let mut changed = false;
-    let mut enroll = |node| {
+/// Enrolls the text under `root` whose casing, small capitals or loose line breaking depends on its language, and answers
+/// whether there is any text under `root` at all, as the language of every text selects the OpenType language system it
+/// is shaped in. This only enrolls text; source views are requested after DOM language invalidation completes.
+pub(crate) fn enroll_text_after_language_change(arena: &mut LayoutNodeArena, root: NodeSlotId) -> bool {
+    let depends_on_language = |arena: &LayoutNodeArena, node: NodeSlotId| {
         if !super::node_facts::kind_is_text(arena.data(node).kind.get()) {
-            return;
+            return false;
         }
         let parent = arena.data(node).parent.get();
-        if !parent.is_invalid()
-            && arena.style_payloads(parent).is_some_and(|style| {
-                transform_uses_locale(ComputedValuesView::new(&style.groups).inherited_text().text_transform)
+        !parent.is_invalid()
+            && arena.style_view(parent).is_some_and(|values| {
+                transform_uses_locale(values.inherited_text().text_transform)
+                    || values.line_break() == crate::css::css_enums::line_break::LOOSE
+                    || values
+                        .font()
+                        .frozen_font_list
+                        .list()
+                        .is_some_and(|list| list.asks_for_small_capitals())
             })
-        {
-            arena.enroll_text_node_for_content_sync(node);
-            changed = true;
-        }
     };
-    if super::node_facts::kind_is_text(arena.data(root).kind.get()) {
-        for &node in arena.text_fragments(root).as_slice() {
-            enroll(node);
+    let mut enrolled = Vec::new();
+    let has_text;
+    {
+        let arena: &LayoutNodeArena = arena;
+        if super::node_facts::kind_is_text(arena.data(root).kind.get()) {
+            has_text = true;
+            enrolled.extend(
+                arena
+                    .text_fragments(root)
+                    .as_slice()
+                    .iter()
+                    .copied()
+                    .filter(|&node| depends_on_language(arena, node)),
+            );
+        } else {
+            let mut found_text = false;
+            arena.for_each_node_in_layout_subtree_in_pre_order(root, |node| {
+                if super::node_facts::kind_is_text(arena.data(node).kind.get()) {
+                    found_text = true;
+                }
+                if depends_on_language(arena, node) {
+                    enrolled.push(node);
+                }
+            });
+            has_text = found_text;
         }
-    } else {
-        arena.for_each_node_in_layout_subtree_in_pre_order(root, enroll);
     }
-    changed
-}
-
-#[derive(Clone, PartialEq)]
-pub(crate) struct TextChunkCacheKey {
-    pub(crate) should_wrap_lines: bool,
-    pub(crate) should_respect_linebreaks: bool,
-    pub(crate) unidirectional_ltr: bool,
-    pub(crate) white_space_collapse: u8,
-    pub(crate) word_break: u8,
-    pub(crate) font_variant_emoji: u8,
-    pub(crate) font_cascade_list: libgfx_rust::font::FontCascadeListHandle,
-}
-
-pub(crate) struct CachedTextChunks {
-    key: TextChunkCacheKey,
-    chunks: Vec<super::text_chunker::TextChunk>,
-}
-
-impl std::ops::Deref for CachedTextChunks {
-    type Target = [super::text_chunker::TextChunk];
-
-    fn deref(&self) -> &Self::Target {
-        &self.chunks
+    for &node in &enrolled {
+        arena.enroll_text_node_for_content_sync(node);
     }
+    has_text
 }
 
 impl TextContent {
     #[cfg(test)]
-    pub(super) fn for_test(text: &str, dom_start: usize, dom_length: usize, edits: Vec<RenderedTextEdit>) -> Self {
+    pub(crate) fn for_test(text: &str, dom_start: usize, dom_length: usize, edits: Vec<RenderedTextEdit>) -> Self {
         Self {
-            text: text.encode_utf16().collect(),
-            dom_start_offset: dom_start,
-            dom_length_in_code_units: dom_length,
-            edits,
+            rendered: Arc::new(RenderedText {
+                text: text.encode_utf16().collect(),
+                features: TextFeatures {
+                    has_soft_hyphen: text.contains('\u{ad}'),
+                    ..TextFeatures::default()
+                },
+                dom_start_offset: super::line_box_fragment::code_units_u32(dom_start),
+                dom_length_in_code_units: super::line_box_fragment::code_units_u32(dom_length),
+                extra: RenderedTextExtras::if_needed(edits, None),
+                ..RenderedText::default()
+            }),
             ..Self::default()
         }
     }
 
-    pub(super) fn dom_range(&self) -> std::ops::Range<usize> {
-        self.dom_start_offset..self.dom_start_offset + self.dom_length_in_code_units
+    /// The rendered text, as a text row publishes it.
+    pub(crate) fn rendered(&self) -> &Arc<RenderedText> {
+        &self.rendered
     }
 
     pub(super) fn is_password_input(&self) -> bool {
@@ -141,48 +218,152 @@ impl TextContent {
             .as_ref()
             .is_some_and(|key| key.options.is_password_input)
     }
+}
 
-    pub(crate) fn text_chunks(
-        &self,
-        key: &TextChunkCacheKey,
-        compute: impl FnOnce() -> Vec<super::text_chunker::TextChunk>,
-    ) -> Rc<CachedTextChunks> {
-        if let Some(entry) = self.chunks.borrow().as_ref()
-            && entry.key == *key
-        {
-            return entry.clone();
+/// Per-text-row results that can be reused even when the paragraph has to be prepared again.
+pub(crate) struct TextMemos {
+    independent_chunks: super::pass_column::ForkSharedRows<Option<Box<IndependentChunks>>>,
+    grapheme_segmenters:
+        super::pass_column::PassColumn<super::pass_column::ExclusiveRow<Option<GraphemeSegmenterOfText>>>,
+}
+
+/// For horizontal LTR text, shaping across soft wraps can prove that every chunk shapes independently.
+/// Keep the inputs to that decision only where it saves shaping a combined run on the next preparation.
+#[derive(Clone)]
+struct IndependentChunks {
+    rendered: Arc<RenderedText>,
+    style: TextChunkStyle,
+}
+
+/// A grapheme segmenter and the rendered text it segments, which it points into, and so drops before.
+struct GraphemeSegmenterOfText {
+    segmenter: super::text_chunker::GraphemeSegmenter,
+    rendered: Arc<RenderedText>,
+}
+
+impl Default for TextMemos {
+    fn default() -> Self {
+        Self {
+            independent_chunks: super::pass_column::ForkSharedRows::with_rows_of_no_slot(),
+            grapheme_segmenters: super::pass_column::PassColumn::with_rows_of_no_slot(),
         }
+    }
+}
 
-        // A nested measurement can request a different key while an iterator
-        // still uses the previous chunks. Keep the chunks and their fonts alive
-        // until that iterator finishes, even if this snapshot is replaced.
-        let entry = Rc::new(CachedTextChunks {
-            key: key.clone(),
-            chunks: compute(),
+impl TextMemos {
+    pub(crate) fn heap_size(&self) -> usize {
+        self.independent_chunks
+            .heap_size(|memo| memo.as_deref().map_or(0, size_of_val))
+            + self.grapheme_segmenters.heap_size(|_| 0)
+    }
+
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            independent_chunks: self.independent_chunks.fork(),
+            grapheme_segmenters: super::pass_column::PassColumn::with_rows_of_no_slot(),
+        }
+    }
+
+    pub(super) fn has_independent_chunks(
+        &self,
+        text_state: u32,
+        rendered: &Arc<RenderedText>,
+        style: &TextChunkStyle,
+    ) -> bool {
+        self.independent_chunks.with_row(text_state as usize, |row| {
+            row.and_then(Option::as_deref)
+                .is_some_and(|memo| Arc::ptr_eq(&memo.rendered, rendered) && memo.style == *style)
+        })
+    }
+
+    pub(super) fn note_independent_chunks(&self, text_state: u32, rendered: &Arc<RenderedText>, style: TextChunkStyle) {
+        self.independent_chunks.with_row_mut(text_state as usize, |row| {
+            *row = Some(Box::new(IndependentChunks {
+                rendered: rendered.clone(),
+                style,
+            }));
         });
-        *self.chunks.borrow_mut() = Some(entry.clone());
-        entry
+    }
+
+    /// Runs `read` with the grapheme segmenter of the text row `node`, whose rendered text is `rendered`.
+    pub(crate) fn with_grapheme_segmenter<R>(
+        &self,
+        text_state: u32,
+        rendered: &Arc<RenderedText>,
+        read: impl FnOnce(&super::text_chunker::GraphemeSegmenter) -> R,
+    ) -> R {
+        self.grapheme_segmenters.with_row_mut(text_state as usize, |memo| {
+            let memo = memo.get_mut();
+            if !memo.as_ref().is_some_and(|memo| Arc::ptr_eq(&memo.rendered, rendered)) {
+                *memo = Some(GraphemeSegmenterOfText {
+                    segmenter: super::text_chunker::GraphemeSegmenter::new(&rendered.text),
+                    rendered: rendered.clone(),
+                });
+            }
+            read(&memo.as_ref().expect("the memo was just made").segmenter)
+        })
+    }
+
+    pub(super) fn cover_text_states(&mut self, text_state_count: usize) {
+        self.independent_chunks.cover_slots(text_state_count);
+        self.grapheme_segmenters.cover_slots(text_state_count);
+    }
+
+    /// Lets go of what the memos keep for the row in `slot`, which the arena freed.
+    pub(crate) fn forget(&mut self, text_state: u32) {
+        let index = text_state as usize;
+        self.independent_chunks.reset_row_where(index, Option::is_some);
+        if let Some(segmenter) = self.grapheme_segmenters.row_mut(index) {
+            *segmenter.get_mut() = None;
+        }
+    }
+}
+
+impl RenderedText {
+    /// The bytes the text holds on the heap.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        size_of_val(&*self.text)
+            + self.extra.as_deref().map_or(0, |extra| {
+                size_of_val(extra)
+                    + size_of_val(&*extra.edits)
+                    + extra.svg_source_text.as_deref().map_or(0, size_of_val)
+            })
+    }
+
+    pub(super) fn rendered_text_edits(&self) -> &[RenderedTextEdit] {
+        self.extra.as_deref().map_or(&[], |extra| &extra.edits)
+    }
+
+    pub(crate) fn svg_source_text(&self) -> Option<&[u16]> {
+        self.extra.as_ref()?.svg_source_text.as_deref()
+    }
+
+    fn dom_start(&self) -> usize {
+        self.dom_start_offset as usize
+    }
+
+    fn dom_end(&self) -> usize {
+        self.dom_start() + self.dom_length_in_code_units as usize
+    }
+
+    pub(crate) fn dom_range(&self) -> std::ops::Range<usize> {
+        self.dom_start()..self.dom_end()
     }
 
     pub(crate) fn has_same_content_as(&self, other: &Self) -> bool {
         self.text == other.text
             && self.untransformed_text_is_ascii_whitespace == other.untransformed_text_is_ascii_whitespace
-            && self.may_require_bidi_processing == other.may_require_bidi_processing
+            && self.features == other.features
             && self.dom_start_offset == other.dom_start_offset
             && self.dom_length_in_code_units == other.dom_length_in_code_units
-            && self.edits == other.edits
-    }
-
-    pub(crate) fn grapheme_segmenter(&self) -> &super::text_chunker::GraphemeSegmenter {
-        self.grapheme_segmenter
-            .get_or_init(|| super::text_chunker::GraphemeSegmenter::new(&self.text))
+            && self.extra == other.extra
     }
 
     pub(crate) fn dom_offset_for_rendered_text_offset(&self, offset: usize, boundary: RenderedTextBoundary) -> usize {
         let offset = offset.min(self.text.len());
-        let mut previous_dom_end = self.dom_start_offset;
+        let mut previous_dom_end = self.dom_start();
         let mut previous_rendered_end = 0;
-        for edit in &self.edits {
+        for edit in self.rendered_text_edits() {
             if offset < edit.rendered_start_offset {
                 return previous_dom_end + offset - previous_rendered_end;
             }
@@ -209,11 +390,67 @@ impl TextContent {
     }
 
     pub(crate) fn rendered_text_offset_for_dom_offset(&self, offset: usize, boundary: RenderedTextBoundary) -> usize {
-        let offset = offset.clamp(
-            self.dom_start_offset,
-            self.dom_start_offset + self.dom_length_in_code_units,
-        );
-        rendered_text_offset_for_dom_offset(&self.edits, self.dom_start_offset, offset, boundary).min(self.text.len())
+        let offset = offset.clamp(self.dom_start(), self.dom_end());
+        rendered_text_offset_for_dom_offset(self.rendered_text_edits(), self.dom_start(), offset, boundary)
+            .min(self.text.len())
+    }
+
+    /// Calls `callback` with each DOM offset from `start` through `end`, in order, and the rendered offset that
+    /// rendered_text_offset_for_dom_offset() maps it to, walking the edits once for the whole range rather than once
+    /// per offset.
+    pub(crate) fn for_each_rendered_text_offset_of_dom_offsets(
+        &self,
+        start: usize,
+        end: usize,
+        boundary: RenderedTextBoundary,
+        mut callback: impl FnMut(usize, usize),
+    ) {
+        // Start past the edits that end before the first offset, since offsets only grow and the loop below would
+        // just step over them; so a range late in a text with many edits doesn't walk them all again.
+        let first = start.clamp(self.dom_start(), self.dom_end());
+        let edits = self.rendered_text_edits();
+        let mut edit_index =
+            edits.partition_point(|edit| edit.dom_start_offset + edit.dom_length_in_code_units < first);
+        let (mut previous_dom_end, mut previous_rendered_end) = match edit_index.checked_sub(1) {
+            Some(index) => {
+                let edit = &edits[index];
+                (
+                    edit.dom_start_offset + edit.dom_length_in_code_units,
+                    edit.rendered_start_offset + edit.rendered_length_in_code_units,
+                )
+            }
+            None => (self.dom_start(), 0),
+        };
+        for dom_offset in start..=end {
+            let offset = dom_offset.clamp(self.dom_start(), self.dom_end());
+            let rendered_offset = loop {
+                let Some(edit) = edits.get(edit_index) else {
+                    break previous_rendered_end + offset - previous_dom_end;
+                };
+                if offset < edit.dom_start_offset {
+                    break previous_rendered_end + offset - previous_dom_end;
+                }
+                let dom_end = edit.dom_start_offset + edit.dom_length_in_code_units;
+                let rendered_end = edit.rendered_start_offset + edit.rendered_length_in_code_units;
+                if offset <= dom_end {
+                    break if offset == edit.dom_start_offset {
+                        edit.rendered_start_offset
+                    } else if offset == dom_end {
+                        rendered_end
+                    } else {
+                        match boundary {
+                            RenderedTextBoundary::Start => edit.rendered_start_offset,
+                            RenderedTextBoundary::End => rendered_end,
+                        }
+                    };
+                }
+                // Offsets only grow, so an edit the offset is past is past every later offset too.
+                previous_dom_end = dom_end;
+                previous_rendered_end = rendered_end;
+                edit_index += 1;
+            };
+            callback(dom_offset, rendered_offset.min(self.text.len()));
+        }
     }
 }
 
@@ -251,15 +488,6 @@ pub(super) fn rendered_text_offset_for_dom_offset(
     previous_rendered_end + offset - previous_dom_end
 }
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct FfiTextSource {
-    pub text: FfiUtf16View,
-    pub locale: FfiUtf16View,
-    pub has_locale: bool,
-    pub is_password_input: bool,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct FfiTextSourceRange {
@@ -279,101 +507,70 @@ impl TextFragments {
     }
 }
 
-#[repr(C)]
-pub struct FfiRenderedTextView {
-    pub text: *const u16,
-    pub length_in_code_units: usize,
-}
-
-/// The arena and text node must be live. No arena borrow may cross the source
-/// callback. Returned views last until the next host callback or DOM mutation.
-pub(super) unsafe fn text_source_for_node(arena: *mut LayoutNodeArena, id: NodeSlotId) -> FfiTextSource {
-    let (callback, shell) = {
-        // SAFETY: The caller owns the live arena on the document thread.
-        let arena = unsafe { &*arena };
-        (
-            arena
-                .text_source_callback
-                .expect("text source callback must be registered"),
-            arena.node_shell(id),
-        )
-    };
-    // SAFETY: The source callback only reads DOM facts. No arena borrow crosses it.
-    unsafe { callback(shell) }
-}
-
-unsafe fn source_for_text_sync(arena: *mut LayoutNodeArena, id: NodeSlotId) -> Option<FfiTextSource> {
-    // SAFETY: The caller lends the live arena for this invalidation check.
-    if !unsafe { &*arena }.text_content_needs_sync(id) {
-        return None;
-    }
-    // SAFETY: The invalidation check's borrow ended before requesting source facts.
-    Some(unsafe { text_source_for_node(arena, id) })
-}
-
-/// # Safety
-///
-/// The arena must be live on the document thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_arena_text_has_source_range(arena: *mut c_void, id: NodeSlotId) -> bool {
-    // SAFETY: The caller lends the arena for this synchronous metadata query.
-    unsafe { LayoutNodeArena::from_handle(arena) }.text_has_source_range(id)
-}
-
-/// The arena must be live on the document thread with no outstanding borrows.
-/// `id` must name a live text node with a styled parent.
-pub(super) unsafe fn ensure_text_content(arena: *mut LayoutNodeArena, id: NodeSlotId) {
-    // SAFETY: The caller lends the arena for the source read and subsequent publication.
-    if let Some(source) = unsafe { source_for_text_sync(arena, id) } {
-        // SAFETY: The source callback has returned. Unicode services only access
-        // their input and output buffers, so publication holds the arena exclusively.
-        unsafe { sync_text_content(&mut *arena, id, source) };
+/// The code units a published string spells, without widening Latin-1 storage to count them.
+pub(super) fn length_in_code_units(text: &ak::Utf16String) -> usize {
+    match text.as_units() {
+        ak::Utf16StringUnits::Ascii(units) | ak::Utf16StringUnits::Latin1(units) => units.len(),
+        ak::Utf16StringUnits::Utf16(units) => units.len(),
     }
 }
 
-unsafe fn sync_text_content(arena: &mut LayoutNodeArena, id: NodeSlotId, input: FfiTextSource) {
+/// Changes to the source text, its range or the language queue their own updates.
+pub(super) fn same_text_rendering_inputs(before: ComputedValuesView<'_>, after: ComputedValuesView<'_>) -> bool {
+    before.inherited_text().text_transform == after.inherited_text().text_transform
+        && before.inherited_text().text_security == after.inherited_text().text_security
+        && before.white_space_collapse() == after.white_space_collapse()
+}
+
+/// Publishes the rendered text of `id`, a live text node with a styled parent, where what it renders changed.
+pub(super) fn ensure_text_content(arena: &mut LayoutNodeArena, id: NodeSlotId) {
+    if arena.text_content_needs_sync(id) {
+        sync_text_content(arena, id);
+    }
+}
+
+fn sync_text_content(arena: &mut LayoutNodeArena, id: NodeSlotId) {
     let parent = arena.data(id).parent.get();
-    let inherited = ComputedValuesView::new(
-        &arena
-            .style_payloads(parent)
-            .expect("text parent must have style")
-            .groups,
-    )
-    .inherited_text();
-    let source_range = arena.text_source_range(id, input.text.length);
+    let parent_style = arena.style_view(parent).expect("text parent must have style");
+    let inherited = parent_style.inherited_text();
+    let uses_locale = transform_uses_locale(inherited.text_transform);
+    let input = arena.published_text_source(id, uses_locale);
+    let source_length = length_in_code_units(&input.data);
+    let source_range = arena.text_source_range(id, source_length);
     let options = TextRenderingOptions {
         text_transform: inherited.text_transform,
-        white_space_collapse: inherited.white_space_collapse,
+        text_security: inherited.text_security,
+        white_space_collapse: parent_style.white_space_collapse(),
         is_password_input: input.is_password_input,
-        dom_start_offset: source_range.start,
-        dom_length_in_code_units: source_range.length,
+        dom_start_offset: super::line_box_fragment::code_units_u32(source_range.start),
+        dom_length_in_code_units: super::line_box_fragment::code_units_u32(source_range.length),
     };
-    let uses_locale = transform_uses_locale(options.text_transform);
-    // SAFETY: The host lends the locale view for this call.
-    let locale = (uses_locale && input.has_locale)
-        .then(|| unsafe { input.locale.to_utf16() }.expect("text locale carries no storage"));
     let key = TextRenderingKey {
         options,
-        source_length: input.text.length,
-        locale,
+        source_length: super::line_box_fragment::code_units_u32(source_length),
+        locale: input.locale,
     };
     if !arena
         .text_content(id)
         .is_some_and(|content| content.rendering_key.as_ref() == Some(&key))
     {
-        // SAFETY: The host lends the source view for this synchronous build.
-        let source = unsafe { input.text.to_utf16() }.expect("text source carries no storage");
-        let untransformed_text_is_ascii_whitespace = source.iter().all(|unit| matches!(unit, 0x09..=0x0d | 0x20));
+        let source = input.data.to_utf16().into_owned();
+        let masks_text =
+            options.text_security != crate::css::css_enums::text_security::NONE || options.is_password_input;
+        let untransformed_text_is_ascii_whitespace = !masks_text && source.iter().all(|&unit| is_ascii_space(unit));
+        let is_svg = super::node_facts::kind_is_svg_box(arena.data(parent).kind.get());
+        let svg_source_text = (is_svg && !masks_text).then(|| Box::from(&source[..]));
         let rendered = render_text(source, key.locale.as_deref(), key.options);
+        let svg_source_text = svg_source_text.or_else(|| is_svg.then(|| Box::from(&rendered.text[..])));
         let content = TextContent {
-            may_require_bidi_processing: may_require_bidi_processing(&rendered.text),
-            text: rendered.text,
-            untransformed_text_is_ascii_whitespace,
-            dom_start_offset: source_range.start,
-            dom_length_in_code_units: source_range.length,
-            edits: rendered.edits,
-            grapheme_segmenter: OnceCell::new(),
-            chunks: RefCell::default(),
+            rendered: Arc::new(RenderedText {
+                features: TextFeatures::of(&rendered.text),
+                text: rendered.text.into_boxed_slice(),
+                untransformed_text_is_ascii_whitespace,
+                dom_start_offset: options.dom_start_offset,
+                dom_length_in_code_units: options.dom_length_in_code_units,
+                extra: RenderedTextExtras::if_needed(rendered.edits, svg_source_text),
+            }),
             rendering_key: Some(key),
         };
         arena.set_text_content(id, content);
@@ -381,38 +578,12 @@ unsafe fn sync_text_content(arena: &mut LayoutNodeArena, id: NodeSlotId, input: 
     arena.finish_text_content_sync(id);
 }
 
-/// # Safety
-///
-/// The arena must be exclusively available and `id` must name a live text node.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_arena_invalidate_text_content(arena: *mut c_void, id: NodeSlotId) {
-    // SAFETY: DOM mutation publishes invalidation outside layout and painting.
-    unsafe { LayoutNodeArena::from_handle_mut(arena) }.invalidate_text_content(id);
-}
-
-/// # Safety
-///
-/// The arena must be exclusively available on the document thread, and `id`
-/// must name a live text node with a styled parent. Refresh may request source
-/// facts from the host. The returned view lasts until republication or freeing.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_arena_text_for_rendering(arena: *mut c_void, id: NodeSlotId) -> FfiRenderedTextView {
-    // SAFETY: The caller lends the arena for refresh before borrowing its text.
-    unsafe { ensure_text_content(arena.cast(), id) };
-    // SAFETY: The host keeps the arena and its published text live during the read.
-    let content = unsafe { LayoutNodeArena::from_handle(arena) }
-        .text_content(id)
-        .expect("text must be published before borrowing its rendered view");
-    FfiRenderedTextView {
-        text: content.text.as_ptr(),
-        length_in_code_units: content.text.len(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::SLOTS_PER_CHUNK;
     use crate::layout::node_data::NodeKind;
+    use crate::painting::paint_read::PaintRead;
     use RenderedTextBoundary::{End, Start};
 
     fn content(text: &str, dom_start: usize, dom_length: usize, edits: Vec<RenderedTextEdit>) -> TextContent {
@@ -428,73 +599,184 @@ mod tests {
         }
     }
 
-    #[test]
-    fn text_chunk_users_survive_cache_and_snapshot_replacement() {
-        use super::TextChunkCacheKey;
-        use crate::layout::text_chunker::TextChunk;
-        use std::rc::Rc;
-
-        let mut arena = LayoutNodeArena::new();
-        let node = arena.allocate_for_test().slot;
-        arena.set_text_content(node, content("hello", 0, 5, Vec::new()));
-        let key = TextChunkCacheKey {
+    fn chunk_style() -> TextChunkStyle {
+        TextChunkStyle {
             should_wrap_lines: true,
             should_respect_linebreaks: false,
-            unidirectional_ltr: true,
             white_space_collapse: 0,
             word_break: 0,
+            line_break: crate::css::css_enums::line_break::LOOSE,
+            line_break_language: crate::layout::text_chunker::LineBreakLanguage::Japanese,
+            case_language: libgfx_rust::font::CaseLanguage::Default,
+            breaks_after_soft_hyphen: true,
             font_variant_emoji: 0,
-            // The standalone test binary stubs the C++ retain/release callbacks.
-            font_cascade_list: unsafe { libgfx_rust::font::FontCascadeListHandle::retain(std::ptr::dangling()) },
-        };
-        let chunk = TextChunk {
-            start: 0,
-            length: 5,
-            font: unsafe { libgfx_rust::font::FontHandle::intern(std::ptr::dangling()) },
-            has_breaking_newline: false,
-            has_breaking_tab: false,
-            is_all_whitespace: false,
-            can_break_after: true,
-            text_type: 0,
-        };
-        let original = arena
-            .text_content(node)
-            .unwrap()
-            .text_chunks(&key, || vec![chunk.clone()]);
-        let hit = arena
-            .text_content(node)
-            .unwrap()
-            .text_chunks(&key, || panic!("matching chunks should be cached"));
-        assert!(Rc::ptr_eq(&original, &hit));
-        drop(hit);
-        let original_weak = Rc::downgrade(&original);
-        let replacement = arena.text_content(node).unwrap().text_chunks(
-            &TextChunkCacheKey {
-                should_wrap_lines: false,
-                ..key.clone()
-            },
-            Vec::new,
-        );
-        assert!(replacement.is_empty());
-        assert_eq!(&**original, std::slice::from_ref(&chunk));
-        assert_eq!(Rc::strong_count(&original), 1);
-        drop(original);
-        assert!(original_weak.upgrade().is_none());
+            frozen_font_list: libgfx_rust::font::FrozenFontListRef::new(Arc::new(
+                libgfx_rust::font::FrozenFontList::empty(),
+            )),
+            frozen_font_list_fill_generation: 0,
+            splits_at_orientation_changes: false,
+            autospace: 0,
+            shaping_language: libgfx_rust::text_layout::ShapingLanguage::from_tag(
+                &"tr".encode_utf16().collect::<Vec<_>>(),
+            ),
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+        }
+    }
 
-        let replacement_weak = Rc::downgrade(&replacement);
+    #[test]
+    fn independent_chunks_depend_on_text_and_shaping_inputs() {
+        use crate::layout::text_chunker::LineBreakLanguage;
+        use libgfx_rust::text_layout::ShapingLanguage;
+        let mut memos = TextMemos::default();
+        memos.cover_text_states(1);
+        let text = content("fi", 0, 2, Vec::new());
+        let style = chunk_style();
+        let has = |style: &TextChunkStyle| memos.has_independent_chunks(0, text.rendered(), style);
+        assert!(!has(&style));
+        memos.note_independent_chunks(0, text.rendered(), style.clone());
+        assert!(has(&style));
+        assert!(!memos.has_independent_chunks(0, content("fl", 0, 2, Vec::new()).rendered(), &style));
+        assert!(!has(&chunk_style())); // A different font cascade.
+        for language in [LineBreakLanguage::Other, LineBreakLanguage::Chinese] {
+            assert!(!has(&TextChunkStyle {
+                line_break_language: language,
+                ..style.clone()
+            }));
+        }
+        let english = TextChunkStyle {
+            shaping_language: ShapingLanguage::from_tag(&"en".encode_utf16().collect::<Vec<_>>()),
+            ..style.clone()
+        };
+        assert!(!has(&english));
+        assert!(!has(&TextChunkStyle {
+            letter_spacing: 1.0,
+            ..style.clone()
+        }));
+        assert!(!has(&TextChunkStyle {
+            word_spacing: 1.0,
+            ..style.clone()
+        }));
+        assert!(!has(&TextChunkStyle {
+            frozen_font_list_fill_generation: 1,
+            ..style.clone()
+        }));
+
+        let fork = memos.fork();
+        memos.note_independent_chunks(0, text.rendered(), english.clone());
+        assert!(has(&english));
+        assert!(!has(&style));
+        assert!(fork.has_independent_chunks(0, text.rendered(), &style));
+    }
+
+    #[test]
+    fn text_memos_and_publications_follow_rendered_text_replacement() {
+        let mut arena = LayoutNodeArena::new();
+        let mut scratch = crate::layout::run_state::LayoutScratch::default();
+        let node = arena.allocate_for_test().slot;
         arena.set_text_content(node, content("hello", 0, 5, Vec::new()));
-        assert_eq!(Rc::strong_count(&replacement), 2);
+        scratch.apply_memo_invalidations(&mut arena);
+        let state = arena.text_state_index(node).unwrap();
+        let style = chunk_style();
+        scratch.text_memos().note_independent_chunks(
+            state,
+            arena.text_content(node).unwrap().rendered(),
+            style.clone(),
+        );
+        let published = arena.publish_paint_facts().text;
+        let published_text = |published: &crate::cow_column::ColumnSnapshot<PublishedTextSlot, SLOTS_PER_CHUNK>| {
+            published
+                .get(node.slot_index() as usize)
+                .unwrap()
+                .rendered
+                .clone()
+                .unwrap()
+        };
+        let published_hello = published_text(&published);
+        arena.set_text_content(node, content("hello", 0, 5, Vec::new()));
+        scratch.apply_memo_invalidations(&mut arena);
+        assert!(
+            scratch
+                .text_memos()
+                .has_independent_chunks(state, &published_hello, &style)
+        );
+        // The same content keeps the rendered text the publication shares.
+        assert!(std::sync::Arc::ptr_eq(
+            &published_hello,
+            &published_text(&arena.publish_paint_facts().text)
+        ));
         arena.set_text_content(node, content("goodbye", 0, 7, Vec::new()));
-        assert_eq!(Rc::strong_count(&replacement), 1);
-        let new_chunks = arena
-            .text_content(node)
-            .unwrap()
-            .text_chunks(&key, || vec![chunk.clone()]);
-        assert_eq!(&**new_chunks, std::slice::from_ref(&chunk));
-        drop(replacement);
-        assert!(replacement_weak.upgrade().is_none());
+        scratch.apply_memo_invalidations(&mut arena);
+        assert!(
+            !scratch
+                .text_memos()
+                .has_independent_chunks(state, &published_hello, &style)
+        );
+        // A publication keeps the rendered text it was made with.
+        assert_eq!(
+            published_text(&published).text,
+            "hello".encode_utf16().collect::<Box<[_]>>()
+        );
+        assert_eq!(
+            published_text(&arena.publish_paint_facts().text).text,
+            "goodbye".encode_utf16().collect::<Box<[_]>>()
+        );
+        let goodbye = arena.text_content(node).unwrap().rendered().clone();
+        scratch
+            .text_memos()
+            .note_independent_chunks(state, &goodbye, style.clone());
         let _ = arena.free_subtree(node);
-        assert_eq!(Rc::strong_count(&new_chunks), 1);
+        scratch.apply_memo_invalidations(&mut arena);
+        assert!(!scratch.text_memos().has_independent_chunks(state, &goodbye, &style));
+    }
+
+    #[test]
+    fn kept_prepared_inline_content_goes_with_an_epoch_bump_or_a_freed_slot_and_survives_a_fork() {
+        use crate::layout::LayoutPass;
+        use crate::layout::fc_run_cache::run_root_validity;
+        use crate::layout::prepared_inline_content::InlineContentPreparationBuffers;
+        use crate::layout::run_state::LayoutScratch;
+        use std::sync::Arc;
+
+        let mut arena = LayoutNodeArena::new();
+        let mut scratch = LayoutScratch::default();
+        let block = arena.allocate_for_test().slot;
+        scratch.apply_memo_invalidations(&mut arena);
+        let keep = |arena: &LayoutNodeArena, scratch: &LayoutScratch| {
+            let host_findings_outside_runs = crate::layout::run_state::HostFindingsSink::default();
+            let validity = run_root_validity(
+                &LayoutPass::for_test(arena, scratch, &host_findings_outside_runs),
+                block,
+            );
+            let prepared = Arc::new(InlineContentPreparationBuffers::default().take_prepared_inline_content(validity));
+            scratch.prepared_inline_content_memos().keep(block, prepared.clone());
+            (validity, Arc::downgrade(&prepared))
+        };
+        let kept = |scratch: &LayoutScratch, validity| {
+            scratch
+                .prepared_inline_content_memos()
+                .kept(block, validity, crate::layout::CssPixels::default())
+        };
+
+        let (validity, prepared) = keep(&arena, &scratch);
+        arena.clear_committed_fragment_link(block);
+        scratch.apply_memo_invalidations(&mut arena);
+        assert!(kept(&scratch, validity).is_some_and(|kept| Arc::ptr_eq(&kept, &prepared.upgrade().unwrap())));
+
+        let fork = scratch.fork();
+        arena.invalidate_fragments_of_self_and_ancestors_for_change_that_sizes_no_box(block);
+        scratch.apply_memo_invalidations(&mut arena);
+        assert!(kept(&scratch, validity).is_none());
+        assert!(kept(&fork, validity).is_some_and(|kept| Arc::ptr_eq(&kept, &prepared.upgrade().unwrap())));
+        drop(fork);
+        scratch.apply_memo_invalidations(&mut arena);
+        assert!(prepared.upgrade().is_none());
+
+        let (validity, prepared) = keep(&arena, &scratch);
+        assert!(kept(&scratch, validity).is_some());
+        let _ = arena.free_subtree(block);
+        scratch.apply_memo_invalidations(&mut arena);
+        assert!(prepared.upgrade().is_none());
     }
 
     #[test]
@@ -554,43 +836,83 @@ mod tests {
         let mut arena = LayoutNodeArena::new();
         let parent = arena.allocate_for_test().slot;
         let node = arena.allocate_for_test().slot;
-        arena.data(parent).kind.set(NodeKind::BlockContainer);
-        arena.data(node).kind.set(NodeKind::TextNode);
-        arena.data(node).parent.set(parent);
+        arena.write_shape(parent).set_kind(NodeKind::BlockContainer);
+        arena.write_shape(node).set_kind(NodeKind::TextNode);
+        arena.write_shape(node).set_parent(parent);
         let sharp_s_first = || content("SSS", 0, 2, vec![edit(0, 1, 0, 2)]);
         arena.set_text_content(node, sharp_s_first());
-        let epoch = arena.data(parent).fragment_cache_epoch.get();
+        drop(arena.take_memo_invalidations());
+        let epoch = arena.data(parent).fragment_cache_epoch;
         assert_eq!(arena.rendered_text_offset_for_dom_offset(node, 1, Start), 2);
         arena.set_text_content(node, sharp_s_first());
-        assert_eq!(arena.data(parent).fragment_cache_epoch.get(), epoch);
+        assert_eq!(arena.data(parent).fragment_cache_epoch, epoch);
 
         arena.set_text_content(node, content("SSS", 0, 2, vec![edit(1, 1, 1, 2)]));
-        assert_ne!(arena.data(parent).fragment_cache_epoch.get(), epoch);
+        assert_ne!(arena.data(parent).fragment_cache_epoch, epoch);
         assert_eq!(arena.rendered_text_offset_for_dom_offset(node, 1, Start), 1);
-        assert_eq!(arena.dom_offset_for_rendered_text_offset(node, 2, End), 2);
+        assert_eq!(arena.dom_offset_mapper(node)(2, End), 2);
     }
 
-    #[test]
-    fn refreshing_the_key_preserves_identical_text_storage_and_layout() {
-        let mut arena = LayoutNodeArena::new();
-        let node = arena.allocate_for_test().slot;
-        arena.data(node).kind.set(NodeKind::TextNode);
-        let key = TextRenderingKey {
+    fn rendering_key_for_three_digits() -> TextRenderingKey {
+        TextRenderingKey {
             options: TextRenderingOptions {
                 text_transform: text_transform::UPPERCASE,
                 white_space_collapse: crate::css::css_enums::white_space_collapse::PRESERVE,
+                text_security: crate::css::css_enums::text_security::NONE,
                 is_password_input: false,
                 dom_start_offset: 0,
                 dom_length_in_code_units: 3,
             },
             source_length: 3,
             locale: None,
+        }
+    }
+
+    #[test]
+    fn text_changes_reinvalidate_ancestors_only_after_rendering_the_text_again() {
+        use crate::layout::tree_update_marks::{FfiBoxMarks, MarkedBox};
+
+        let mut arena = LayoutNodeArena::new();
+        let node = arena.allocate_for_test().slot;
+        arena.write_shape(node).set_kind(NodeKind::TextNode);
+        let parent = arena.allocate_for_test().slot;
+        arena.write_shape(parent).set_kind(NodeKind::BlockContainer);
+        arena.write_shape(node).set_parent(parent);
+        let mut rendered = content("123", 0, 3, Vec::new());
+        rendered.rendering_key = Some(rendering_key_for_three_digits());
+        let change = FfiBoxMarks {
+            text_data_changed: true,
+            ..Default::default()
         };
+        arena.set_text_content(node, rendered.clone());
+        drop(arena.take_memo_invalidations());
+        let epoch = arena.data(parent).fragment_cache_epoch;
+        change.apply(&mut arena, MarkedBox::Row(node));
+        let next = arena.data(parent).fragment_cache_epoch;
+        assert_ne!(next, epoch);
+        change.apply(&mut arena, MarkedBox::Row(node));
+        assert_eq!(next, arena.data(parent).fragment_cache_epoch);
+
+        // A text read can refresh even identical content while the box still needs layout.
+        arena.set_text_content(node, rendered);
+        arena.finish_text_content_sync(node);
+        assert!(arena.node_needs_layout_update(node));
+        drop(arena.take_memo_invalidations());
+        change.apply(&mut arena, MarkedBox::Row(node));
+        assert_ne!(next, arena.data(parent).fragment_cache_epoch);
+    }
+
+    #[test]
+    fn refreshing_the_key_preserves_identical_text_storage_and_layout() {
+        let mut arena = LayoutNodeArena::new();
+        let node = arena.allocate_for_test().slot;
+        arena.write_shape(node).set_kind(NodeKind::TextNode);
+        let key = rendering_key_for_three_digits();
         let mut original = content("123", 0, 3, Vec::new());
         original.rendering_key = Some(key.clone());
         arena.set_text_content(node, original);
         let storage = arena.text_content(node).unwrap().text.as_ptr();
-        let epoch = arena.data(node).fragment_cache_epoch.get();
+        let epoch = arena.data(node).fragment_cache_epoch;
 
         arena.invalidate_text_content(node);
         assert!(arena.text_content(node).unwrap().rendering_key.is_none());
@@ -603,65 +925,66 @@ mod tests {
 
         assert_eq!(arena.text_content(node).unwrap().rendering_key.as_ref(), Some(&new_key));
         assert_eq!(arena.text_content(node).unwrap().text.as_ptr(), storage);
-        assert_eq!(arena.data(node).fragment_cache_epoch.get(), epoch);
-        assert!(arena.pending_text_nodes_for_content_sync().is_empty());
+        assert_eq!(arena.data(node).fragment_cache_epoch, epoch);
+        assert!(arena.text_rows_awaiting_sync().is_empty());
+    }
+
+    #[test]
+    fn only_detached_and_unread_text_stays_enrolled_after_a_sync() {
+        let mut arena = LayoutNodeArena::new();
+        let [detached, read, removed] = std::array::from_fn(|_| {
+            let node = arena.allocate_for_test().slot;
+            arena.write_shape(node).set_kind(NodeKind::TextNode);
+            node
+        });
+        arena.enroll_built_text_rows_for_content_sync(&[detached, read, removed]);
+        let mut rendered = content("123", 0, 3, Vec::new());
+        rendered.rendering_key = Some(rendering_key_for_three_digits());
+        arena.set_text_content(read, rendered);
+        arena.finish_text_content_sync(read);
+        arena
+            .free_subtree(removed)
+            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+
+        crate::layout::layout_node_arena::sync_enrolled_content_for_layout(&mut arena);
+        assert!(arena.text_rows_awaiting_sync().iter().copied().eq([detached]));
+        arena.enroll_text_node_for_content_sync(detached);
+        crate::layout::layout_node_arena::sync_enrolled_content_for_layout(&mut arena);
+        assert!(arena.text_rows_awaiting_sync().iter().copied().eq([detached]));
     }
 
     #[test]
     fn native_style_and_dom_notifications_share_one_pending_enrollment() {
         let mut arena = LayoutNodeArena::new();
         let node = arena.allocate_for_test().slot;
-        arena.data(node).kind.set(NodeKind::TextNode);
+        arena.write_shape(node).set_kind(NodeKind::TextNode);
         arena.enroll_text_node_for_content_sync(node);
         arena.invalidate_text_content(node);
         arena.enroll_text_node_for_content_sync(node);
-        let pending = arena.pending_text_nodes_for_content_sync();
-        assert_eq!(pending.len(), 1);
-        assert!(pending.contains(&node));
+        let pending = arena.text_rows_awaiting_sync();
+        assert!(pending.iter().copied().eq([node]));
 
         arena.enroll_text_node_for_content_sync(node);
         arena.finish_text_content_sync(node);
-        assert!(arena.pending_text_nodes_for_content_sync().is_empty());
+        assert!(arena.text_rows_awaiting_sync().is_empty());
     }
 
     #[test]
-    fn clean_reads_skip_source_callbacks_and_pending_style_reads_do_not() {
-        use std::cell::Cell;
-
-        unsafe extern "C" fn source(shell: *mut c_void) -> FfiTextSource {
-            // SAFETY: This test keeps the counter alive as the node's shell.
-            let calls = unsafe { &*shell.cast::<Cell<usize>>() };
-            calls.set(calls.get() + 1);
-            FfiTextSource {
-                text: FfiUtf16View {
-                    ascii: b"hello".as_ptr(),
-                    utf16: std::ptr::null(),
-                    length: 5,
-                },
-                locale: FfiUtf16View {
-                    ascii: std::ptr::null(),
-                    utf16: std::ptr::null(),
-                    length: 0,
-                },
-                has_locale: false,
-                is_password_input: false,
-            }
-        }
-
-        let calls = Cell::new(0usize);
+    fn clean_reads_skip_source_reads_and_pending_style_reads_do_not() {
         let mut arena = LayoutNodeArena::new();
-        arena.text_source_callback = Some(source);
         let parent = arena.allocate_for_test().slot;
         let node = arena.allocate_for_test().slot;
-        arena.data(node).kind.set(NodeKind::TextNode);
-        arena.data(node).parent.set(parent);
-        arena.data(parent).first_child.set(node);
-        arena.data(node).shell.set(std::ptr::from_ref(&calls).cast_mut().cast());
+        arena.write_shape(node).set_kind(NodeKind::GeneratedTextNode);
+        arena.write_shape(node).set_parent(parent);
+        arena.write_shape(parent).set_first_child(node);
+        let hello = ak::Utf16FlyString::from_utf16(&"hello".encode_utf16().collect::<Vec<_>>());
+        arena.set_generated_text(node, ak::Utf16String::from(hello));
         let mut text = content("hello", 0, 5, Vec::new());
         text.rendering_key = Some(TextRenderingKey {
             options: TextRenderingOptions {
                 text_transform: text_transform::NONE,
                 white_space_collapse: crate::css::css_enums::white_space_collapse::COLLAPSE,
+                text_security: crate::css::css_enums::text_security::NONE,
                 is_password_input: false,
                 dom_start_offset: 0,
                 dom_length_in_code_units: 5,
@@ -670,27 +993,25 @@ mod tests {
             locale: None,
         });
         arena.set_text_content(node, text);
-        assert!(unsafe { source_for_text_sync(&raw mut arena, node) }.is_none());
-        assert_eq!(calls.get(), 0);
+        assert!(!arena.text_content_needs_sync(node));
 
-        arena.set_node_style(parent, 1, std::ptr::null());
-        let pending = arena.pending_text_nodes_for_content_sync();
-        assert_eq!(pending, [node]);
-        assert!(unsafe { source_for_text_sync(&raw mut arena, node) }.is_some());
-        assert_eq!(calls.get(), 1);
+        arena.set_node_style(parent, 1, None);
+        let pending = arena.text_rows_awaiting_sync();
+        assert!(pending.iter().copied().eq([node]));
+        assert!(arena.text_content_needs_sync(node));
+        assert_eq!(length_in_code_units(&arena.published_text_source(node, false).data), 5);
         arena.finish_text_content_sync(node);
-        assert!(unsafe { source_for_text_sync(&raw mut arena, node) }.is_none());
+        assert!(!arena.text_content_needs_sync(node));
 
         arena.invalidate_text_content(node);
-        assert!(unsafe { source_for_text_sync(&raw mut arena, node) }.is_some());
-        assert_eq!(calls.get(), 2);
+        assert!(arena.text_content_needs_sync(node));
     }
 
     fn first_letter_slices(arena: &mut LayoutNodeArena, end: usize, length: usize) -> (NodeSlotId, NodeSlotId) {
         let first = arena.allocate_for_test().slot;
         let remainder = arena.allocate_for_test().slot;
-        arena.data(first).kind.set(NodeKind::TextNode);
-        arena.data(remainder).kind.set(NodeKind::TextNode);
+        arena.write_shape(first).set_kind(NodeKind::TextNode);
+        arena.write_shape(remainder).set_kind(NodeKind::TextNode);
         arena.set_first_letter_slices(first, remainder, end, length);
         (first, remainder)
     }
@@ -729,7 +1050,7 @@ mod tests {
         );
         let _ = arena.free_subtree(first);
         let replacement = arena.allocate_for_test().slot;
-        arena.data(replacement).kind.set(NodeKind::TextNode);
+        arena.write_shape(replacement).set_kind(NodeKind::TextNode);
         assert_eq!(replacement.slot_index(), first.slot_index());
         assert_ne!(replacement, first);
         assert!(!arena.text_has_source_range(first));
@@ -742,7 +1063,7 @@ mod tests {
 
         let _ = arena.free_subtree(remainder);
         let replacement = arena.allocate_for_test().slot;
-        arena.data(replacement).kind.set(NodeKind::TextNode);
+        arena.write_shape(replacement).set_kind(NodeKind::TextNode);
         assert_eq!(replacement.slot_index(), remainder.slot_index());
         assert!(arena.text_fragments(remainder).as_slice().is_empty());
         assert_eq!(arena.text_fragments(replacement).as_slice(), &[replacement]);
@@ -750,19 +1071,33 @@ mod tests {
     }
 
     #[test]
+    fn slice_ranges_are_clamped_to_text_that_changed_after_the_split() {
+        let mut arena = LayoutNodeArena::new();
+        let (first, remainder) = first_letter_slices(&mut arena, 1, 19);
+        assert_eq!(
+            arena.text_source_range(remainder, 5),
+            FfiTextSourceRange { start: 1, length: 4 }
+        );
+        let _ = arena.free_subtree(first);
+        assert_eq!(
+            arena.text_source_range(remainder, 0),
+            FfiTextSourceRange { start: 0, length: 0 }
+        );
+    }
+
+    #[test]
     fn selection_entries_expand_the_primary_text_node_to_both_slices() {
         use crate::painting::paintable_data::{FfiSelectionEntry, SELECTION_STATE_START_AND_END};
 
         let mut arena = LayoutNodeArena::new();
-        let viewport = arena.allocate_for_test().slot;
-        arena.populate_paintable_row(viewport);
         let (first, remainder) = first_letter_slices(&mut arena, 1, 4);
         let entries = [FfiSelectionEntry {
             is_text_node_entry: true,
             layout_node: remainder,
             state: SELECTION_STATE_START_AND_END,
         }];
-        let states = crate::painting::selection::apply(&mut arena.paintable_rows_mut(), viewport, &entries);
+        let selection = crate::painting::selection::apply(&mut arena.paintable_rows_mut(), &entries, 0, 4);
+        let states = &selection.text_states;
         assert_eq!(states.len(), 2);
         assert_eq!(states.get(&first), Some(&SELECTION_STATE_START_AND_END));
         assert_eq!(states.get(&remainder), Some(&SELECTION_STATE_START_AND_END));

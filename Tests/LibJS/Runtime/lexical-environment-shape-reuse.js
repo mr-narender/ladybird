@@ -1,5 +1,4 @@
-// Every scenario runs several times so that later runs reuse the environment shape recorded by the
-// first run.
+// Repeated executions share the layout and allocate fresh bindings.
 
 test("named function expressions", () => {
     function makeCounter() {
@@ -136,7 +135,7 @@ test("block and switch scopes", () => {
     }
 });
 
-test("temporal dead zone still applies with a cached shape", () => {
+test("temporal dead zone still applies with a shared shape", () => {
     function tdz() {
         const closures = [];
         for (let i = 0; i < 1; ++i) {
@@ -158,4 +157,33 @@ test("temporal dead zone still applies with a cached shape", () => {
     for (let run = 0; run < 5; ++run) {
         expect(early).toThrow(ReferenceError);
     }
+});
+
+test("a parameter initializer reads an outer binding that a body var shadows", () => {
+    let read;
+    function outer(abort) {
+        {
+            read = function (a = binding) {
+                var binding;
+                return a;
+            };
+            if (abort) throw new Error();
+            let binding = 1;
+            expect(read()).toBe(1);
+        }
+    }
+    outer(false);
+    expect(() => outer(true)).toThrow(Error);
+    expect(read).toThrow(ReferenceError);
+});
+
+test("an unreachable block with captured bindings needs no function environment", () => {
+    function run() {
+        if (false) {
+            let value = 2;
+            return () => value;
+        }
+        return 3;
+    }
+    expect(run()).toBe(3);
 });

@@ -1,27 +1,83 @@
+#include <AK/Utf16String.h>
+#include <LibHTTP/Header.h>
 #include <LibHTTP/Cache/DiskCacheSettings.h>
-#include <LibIPC/TransportHandle.h>
+#include <LibHTTP/Proxy.h>
+#include <LibRequests/CacheSizes.h>
+#include <LibRequests/CertificateError.h>
+#include <LibRequests/RequestTimingInfo.h>
+#include <LibURL/URL.h>
 #include <RequestServer/IsPrivate.h>
-#include <RequestServer/RequestType.h>
+#include <RequestServer/SiteBinding.h>
+
+// Lets a bound client make requests for documents of frame_site under a top-level document of top_level_site.
+// may_be_without_cross_site_ancestor is true if one of those documents has no cross-site ancestor, and may_be_same_site
+// if the site for cookies of one of them is that of the top-level document.
+struct RequestServer::SiteGrant {
+    Utf16String top_level_site;
+    Optional<Utf16String> frame_site;
+    bool may_be_without_cross_site_ancestor;
+    bool may_be_same_site;
+}
 
 endpoint RequestServerControl
 {
-    init_transport(int peer_pid) => (int peer_pid)
+    // The top-level site a per-site RequestServer serves. The UI process sends it before anything else, rather than on
+    // the command line, where any local process could read it.
+    set_top_level_site(Utf16String top_level_site) =|
 
-    // The client IDs let the UI process tell whose cookies a client may use.
-    connect_new_client(::RequestServer::IsPrivate is_private) => (IPC::TransportHandle handle, int client_id)
-    connect_new_clients(size_t count, ::RequestServer::IsPrivate is_private) => (Vector<IPC::TransportHandle> handles, Vector<int> client_ids)
+    // The client IDs let the UI process, which picks them, tell whose cookies a client may use.
+    connect_new_client(int client_id, IPC::ChannelEnd<RequestServerEndpoint> client, ::RequestServer::IsPrivate is_private, ::RequestServer::SiteBinding site_binding, Vector<::RequestServer::SiteGrant> sites) => async ()
+
+    // Binds a client that is connected to one more site. This is synchronous, so the binding is in place before the UI
+    // process lets the client's process host a document of the site.
+    bind_client_to_site(int client_id, ::RequestServer::SiteGrant site) => ()
+
+    // A bound client may adopt a leased request once per designation.
+    designate_request_adopter(int source_client_id, u64 source_request_id, int adopter_client_id) => async ()
+    // Reads the start of a leased request's response body without taking it from the process that adopts the body.
+    // prefix: nothing if the request failed first, or no request holds the lease.
+    // Timing of a completed request is included when its body is empty.
+    read_response_body_prefix(int source_client_id, u64 source_request_id, u32 byte_count) => async (Optional<ByteBuffer> prefix, Optional<Requests::RequestTimingInfo> timing_info)
 
     set_disk_cache_settings(HTTP::DiskCacheSettings disk_cache_settings) =|
 
     // use_tls: enable DNS over TLS
     set_dns_server(ByteString host_or_address, u16 port, bool use_tls, bool validate_dnssec_locally) =|
+    // path: where the server takes queries over HTTPS (RFC 8484), such as "/dns-query".
+    set_dns_over_https_server(ByteString host_or_address, u16 port, ByteString path, bool validate_dnssec_locally) =|
     set_use_system_dns() =|
+    // Names within these domains are looked up with the system resolver instead of the configured DNS server.
+    set_dns_exceptions(Vector<ByteString> domains) =|
+    // Finds the preferred way to ask the DNS server at the host that works from here: TLS, then HTTPS, then UDP.
+    // port: 0 for each transport's default port.
+    // server: "udp://HOST:PORT", "tls://HOST:PORT" or "https://HOST:PORT/PATH", or empty if no transport worked.
+    detect_dns_server(ByteString host, u16 port) => async (ByteString server)
+
+    set_proxy_configuration(HTTP::ProxyConfiguration proxy_configuration) =|
+
+    // Synchronous so the exception applies before the UI process reloads.
+    trust_certificate(ByteString host, u16 port, ByteString fingerprint, Requests::CertificateError errors, ByteString error_details) => ()
 
     set_performance_monitor_enabled(bool enabled) =|
 
-    estimate_cache_size_accessed_since(u64 cache_size_estimation_id, UnixDateTime since) =|
-    remove_cache_entries_accessed_since(u64 clear_cache_request_id, UnixDateTime since) =|
+    estimate_cache_size_accessed_since(UnixDateTime since) => async (Requests::CacheSizes sizes)
+    remove_cache_entries_accessed_since(UnixDateTime since) => async ()
 
-    retrieved_http_cookie(int client_id, u64 request_id, ::RequestServer::RequestType request_type, u64 cookie_request_id, String cookie) =|
-    stored_response_cookies_and_hsts_policy(int client_id, u64 request_id, u64 store_request_id) =|
+    // Supports the UI process's least-recently-used eviction across all RequestServer disk caches.
+    retrieve_cache_access_profile(AK::Duration granularity) => async (Vector<Requests::CacheAccessBucket> buckets)
+    remove_cache_entries_accessed_before(UnixDateTime before) =|
+
+    // Which events of the requests that extensions may see to ask the UI process about: the start of each request, the
+    // headers that it goes out with, and the headers of its response; and whether to tell it how each finished.
+    // request_body_url_patterns: the match patterns of the URLs of the requests whose body goes along with the start of
+    // the request, as listeners read it. None if empty.
+    set_web_request_interception(bool before_request, bool before_send_headers, bool headers_received, bool finished, Vector<String> request_body_url_patterns, Vector<String> observed_url_patterns) => ()
+    // What the client gets in place of the body.
+    write_filtered_response_body(u64 filter_id, ByteBuffer data) =|
+    // The UI process took this many bytes of what response_body_filter_data() sent it, and may be sent more.
+    acknowledge_response_body_filter_data(u64 filter_id, u32 byte_count) =|
+    // Ends the body that the client gets, whatever is left of the response.
+    close_response_body_filter(u64 filter_id) =|
+    // Ends the filter: the rest of the body goes to the client unchanged, and all of it if the filter never wrote.
+    disconnect_response_body_filter(u64 filter_id) =|
 }

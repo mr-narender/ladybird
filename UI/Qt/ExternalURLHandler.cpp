@@ -7,13 +7,17 @@
 #include <AK/Array.h>
 #include <AK/ByteString.h>
 #include <AK/LexicalPath.h>
+#include <AK/NonnullOwnPtr.h>
 #include <AK/Optional.h>
 #include <AK/ScopeGuard.h>
 #include <AK/String.h>
+#include <AK/kmalloc.h>
 #include <LibCore/Environment.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/System.h>
+#include <LibThreading/Thread.h>
 #include <LibThreading/ThreadPool.h>
+#include <LibWebView/DesktopPortal.h>
 #include <UI/Qt/ExternalURLActivationToken.h>
 #include <UI/Qt/ExternalURLHandler.h>
 #include <gio/gdesktopappinfo.h>
@@ -158,42 +162,101 @@ public:
     virtual void launch(URL::URL const& url, LaunchCallback callback) const override
     {
         NonnullRefPtr protected_this { *this };
-        request_external_url_activation_token([protected_this = move(protected_this), url, callback = move(callback)](Optional<String> activation_token) mutable {
-            callback(protected_this->launch(url, activation_token));
+
+        auto const* desktop_id_ptr = g_app_info_get_id(m_app_info);
+        auto desktop_id = desktop_id_ptr ? StringView { desktop_id_ptr, strlen(desktop_id_ptr) } : StringView {};
+
+        request_external_url_activation_token(desktop_id, [protected_this = move(protected_this), url, callback = move(callback)](Optional<String> activation_token) mutable {
+            auto* request = new LaunchRequest {
+                .app_info = G_APP_INFO(g_object_ref(protected_this->m_app_info)),
+                .serialized_url = url.serialize().to_byte_string(),
+                .activation_token = move(activation_token),
+                .callback = move(callback),
+                .loop = Core::EventLoop::current_weak(),
+            };
+            g_main_context_invoke(launch_main_context(), launch_uris, request);
         });
     }
 
 private:
-    bool launch(URL::URL const& url, Optional<String> const& activation_token) const
+    struct LaunchRequest {
+        AK_ALLOC_WITH_KMALLOC;
+
+        GAppInfo* app_info;
+        ByteString serialized_url;
+        Optional<String> activation_token;
+        LaunchCallback callback;
+        NonnullRefPtr<Core::WeakEventLoopReference> loop;
+
+        ~LaunchRequest() { g_object_unref(app_info); }
+    };
+
+    static GMainContext* launch_main_context()
     {
-        auto serialized_url = url.serialize().to_byte_string();
+        // Qt needn't run GLib's default context, and waiting in the shared pool can block handler lookups.
+        static auto* s_context = [] {
+            auto* context = g_main_context_new();
+            auto thread = Threading::Thread::construct("URL launcher"sv, [context] {
+                g_main_context_push_thread_default(context);
+                auto* loop = g_main_loop_new(context, FALSE);
+                g_main_loop_run(loop);
+                g_main_loop_unref(loop);
+                g_main_context_pop_thread_default(context);
+                return 0;
+            });
+            thread->start();
+            thread->detach();
+            return context;
+        }();
+        return s_context;
+    }
+
+    static gboolean launch_uris(gpointer data)
+    {
+        auto& request = *static_cast<LaunchRequest*>(data);
         GList uris {
-            .data = const_cast<char*>(serialized_url.characters()),
+            .data = const_cast<char*>(request.serialized_url.characters()),
             .next = nullptr,
             .prev = nullptr,
         };
-        auto* launch_context = create_launch_context(activation_token);
-        ScopeGuard release_launch_context = [&] {
-            if (launch_context)
-                g_object_unref(launch_context);
-        };
-        GError* error = nullptr;
-        if (g_app_info_launch_uris(m_app_info, &uris, launch_context, &error))
-            return true;
+        auto* launch_context = create_launch_context(request.activation_token);
+        g_app_info_launch_uris_async(request.app_info, &uris, launch_context, nullptr, did_launch, data);
+        if (launch_context)
+            g_object_unref(launch_context);
+        return G_SOURCE_REMOVE;
+    }
 
-        ScopeGuard release_error = [&] {
-            if (error)
-                g_error_free(error);
-        };
+    static void did_launch(GObject* source, GAsyncResult* result, gpointer data)
+    {
+        auto request = adopt_own(*static_cast<LaunchRequest*>(data));
+        auto* app_info = G_APP_INFO(source);
+        GError* error = nullptr;
+        auto success = g_app_info_launch_uris_finish(app_info, result, &error) != FALSE;
         if (error) {
-            warnln("Unable to launch external URL with {}: {}", application_name(), error->message);
-        } else {
-            warnln("Unable to launch external URL with {}", application_name());
+            warnln("Unable to launch external URL with {}: {}", g_app_info_get_display_name(app_info), error->message);
+            g_error_free(error);
         }
-        return false;
+        request->loop->deferred_invoke([callback = move(request->callback), success] { callback(success); });
     }
 
     GAppInfo* m_app_info { nullptr };
+};
+
+// A sandbox hides the desktop's applications from GIO, so a sandboxed browser leaves the choice of application to the
+// desktop's OpenURI portal.
+class PortalExternalURLHandler final : public WebView::ExternalURLHandler {
+public:
+    PortalExternalURLHandler()
+        : WebView::ExternalURLHandler({}, false)
+    {
+    }
+
+    virtual void launch(URL::URL const& url, LaunchCallback callback) const override
+    {
+        request_external_url_activation_token({}, [url, callback = move(callback)](Optional<String> activation_token) mutable {
+            WebView::open_uri_through_portal(url, activation_token, move(callback));
+        });
+    }
 };
 
 void initialize_external_url_handler(Core::EventLoop& main_thread_event_loop)
@@ -211,6 +274,13 @@ void resolve_external_url_handler(URL::URL const& url, String ladybird_desktop_i
         ladybird_desktop_id = MUST(String::from_utf8(default_ladybird_desktop_id));
     else if (!ladybird_desktop_id.bytes_as_string_view().ends_with(".desktop"sv))
         ladybird_desktop_id = MUST(String::formatted("{}.desktop", ladybird_desktop_id));
+    if (WebView::is_in_an_app_sandbox()) {
+        s_main_thread_event_loop->deferred_invoke([callback = move(callback)]() mutable {
+            callback(adopt_ref(*new PortalExternalURLHandler));
+        });
+        return;
+    }
+
     auto ladybird_desktop_file = current_process_desktop_file();
     Threading::ThreadPool::the().submit([scheme = move(scheme), ladybird_desktop_id = move(ladybird_desktop_id), ladybird_desktop_file = move(ladybird_desktop_file), callback = move(callback)]() mutable {
         RefPtr<WebView::ExternalURLHandler> handler;

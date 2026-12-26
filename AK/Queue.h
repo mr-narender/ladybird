@@ -8,7 +8,6 @@
 
 #include <AK/IntrusiveList.h>
 #include <AK/OwnPtr.h>
-#include <AK/SinglyLinkedList.h>
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
 
@@ -101,7 +100,7 @@ public:
 
 private:
     struct QueueSegment {
-        AK_ALLOC_WITH_KMALLOC;
+        AK_ALLOC_WITH_KMALLOC_PARTITION(HeapPartition::Container);
 
         Vector<T, segment_size> data;
         IntrusiveListNode<QueueSegment> node;

@@ -3,5 +3,5 @@ partial interface Window {
     undefined captureEvents();
     undefined releaseEvents();
 
-    [Replaceable, SameObject] readonly attribute External external;
+    [Replaceable, SameObject, ReturnsJSValue] readonly attribute External external;
 };

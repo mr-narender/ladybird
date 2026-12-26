@@ -4,8 +4,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
+use super::BlobUrlEntry;
 use super::UrlInput;
 use super::percent_encoding::PercentEncodeSet;
 use super::percent_encoding::percent_encode_input_into;
@@ -130,15 +133,34 @@ enum Offset {
 // https://url.spec.whatwg.org/#url-representation
 // A URL is a struct that represents a universal identifier.
 // To disambiguate from a valid URL string it can also be referred to as a URL record.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
-pub struct Url<Serialization = String> {
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Url<Serialization = String, BlobUrlEntrySlot = Option<BlobUrlEntry>> {
     pub(crate) serialization: Serialization,
     pub(crate) components: UrlComponents,
+
+    // https://url.spec.whatwg.org/#concept-url-blob-entry
+    // A URL also has an associated blob URL entry that is either null or a blob URL entry. It is initially null.
+    pub(crate) blob_url_entry: BlobUrlEntrySlot,
 }
 
-pub type UrlRef<'a> = Url<&'a str>;
+pub type UrlRef<'a> = Url<&'a str, ()>;
 
-impl<Serialization: AsRef<str>> Url<Serialization> {
+impl<Serialization: PartialEq, BlobUrlEntrySlot> PartialEq for Url<Serialization, BlobUrlEntrySlot> {
+    fn eq(&self, other: &Self) -> bool {
+        self.serialization == other.serialization && self.components == other.components
+    }
+}
+
+impl<Serialization: Eq, BlobUrlEntrySlot> Eq for Url<Serialization, BlobUrlEntrySlot> {}
+
+impl<Serialization: Hash, BlobUrlEntrySlot> Hash for Url<Serialization, BlobUrlEntrySlot> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.serialization.hash(state);
+        self.components.hash(state);
+    }
+}
+
+impl<Serialization: AsRef<str>, BlobUrlEntrySlot> Url<Serialization, BlobUrlEntrySlot> {
     fn slice(&self, start: u32, end: u32) -> &str {
         &self.as_str()[start as usize..end as usize]
     }
@@ -155,6 +177,7 @@ impl<Serialization: AsRef<str>> Url<Serialization> {
         Url {
             serialization: self.as_str(),
             components: self.components,
+            blob_url_entry: (),
         }
     }
 
@@ -168,6 +191,19 @@ impl<Serialization: AsRef<str>> Url<Serialization> {
             (ExcludeFragment::Yes, Some(fragment_start)) => self.slice(0, fragment_start),
             _ => self.as_str(),
         }
+    }
+
+    // https://url.spec.whatwg.org/#url-rendering
+    // NOTE: This does e.g. not display credentials.
+    // FIXME: Parts of the URL other than the host should have their sequences of percent-encoded bytes replaced with code points
+    //        resulting from percent-decoding those sequences converted to bytes, unless that renders those sequences invisible.
+    pub fn serialize_for_display(&self) -> Cow<'_, str> {
+        if !self.includes_credentials() {
+            return Cow::Borrowed(self.as_str());
+        }
+        let before_credentials = self.slice(0, self.components.scheme_end + 3);
+        let after_credentials = self.slice(self.components.host_start, self.end_offset());
+        Cow::Owned([before_credentials, after_credentials].concat())
     }
 
     pub fn scheme(&self) -> &str {
@@ -201,6 +237,14 @@ impl<Serialization: AsRef<str>> Url<Serialization> {
     // https://url.spec.whatwg.org/#include-credentials
     pub fn includes_credentials(&self) -> bool {
         self.components.host_kind != HostKind::Null && self.components.host_start > self.components.scheme_end + 3
+    }
+
+    // https://url.spec.whatwg.org/#cannot-have-a-username-password-port
+    pub fn cannot_have_a_username_or_password_or_port(&self) -> bool {
+        // A URL cannot have a username/password/port if its host is null or the empty string, or its scheme is "file".
+        self.components.host_kind == HostKind::Null
+            || self.components.host_start == self.components.host_end
+            || self.components.scheme_type == SchemeType::File
     }
 
     pub fn host_kind(&self) -> HostKind {
@@ -279,6 +323,18 @@ impl From<UrlRef<'_>> for Url {
         Url {
             serialization: url.serialization.to_owned(),
             components: url.components,
+            blob_url_entry: None,
+        }
+    }
+}
+
+impl Url {
+    /// The URL without its blob URL entry, which may only be read on the thread of the entry.
+    pub fn into_url_without_blob_url_entry(self) -> Url<String, ()> {
+        Url {
+            serialization: self.serialization,
+            components: self.components,
+            blob_url_entry: (),
         }
     }
 }
@@ -686,4 +742,15 @@ impl Url {
 pub(crate) struct DetachedTail {
     query: Option<String>,
     fragment: Option<String>,
+}
+
+impl Url {
+    // https://url.spec.whatwg.org/#concept-url-blob-entry
+    pub fn blob_url_entry(&self) -> Option<&BlobUrlEntry> {
+        self.blob_url_entry.as_ref()
+    }
+
+    pub fn set_blob_url_entry(&mut self, entry: Option<BlobUrlEntry>) {
+        self.blob_url_entry = entry;
+    }
 }

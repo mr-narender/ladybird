@@ -1,0 +1,186 @@
+{
+    "DOM::Node": {
+        "DOM::Attr": "shell",
+        "DOM::CharacterData": ["shell", "inlines", {
+            "DOM::Comment": "shell",
+            "DOM::ProcessingInstruction": "shell",
+            "DOM::Text": ["shell", {
+                "DOM::CDATASection": "shell"
+            }]
+        }],
+        "DOM::DocumentType": "shell",
+        "DOM::ParentNode": ["shell", {
+            "DOM::Document": {
+                "HTML::HTMLDocument": "shell",
+                "DOM::XMLDocument": "shell"
+            },
+            "DOM::DocumentFragment": ["shell", "inlines", {
+                "DOM::ShadowRoot": ["shell", "inlines"]
+            }],
+            "DOM::Element": {
+                "HTML::HTMLElement": ["shell", "inlines", {
+                    "HTML::HTMLAnchorElement": "shell",
+                    "HTML::HTMLAreaElement": "shell",
+                    "HTML::HTMLBRElement": "shell",
+                    "HTML::HTMLBaseElement": "shell",
+                    "HTML::HTMLBodyElement": "shell",
+                    "HTML::HTMLButtonElement": "shell",
+                    "HTML::HTMLCanvasElement": ["shell", "inlines"],
+                    "HTML::HTMLDListElement": "shell",
+                    "HTML::HTMLDataElement": "shell",
+                    "HTML::HTMLDataListElement": "shell",
+                    "HTML::HTMLDetailsElement": "shell",
+                    "HTML::HTMLDialogElement": ["shell", "inlines"],
+                    "HTML::HTMLDirectoryElement": "shell",
+                    "HTML::HTMLDivElement": "shell",
+                    "HTML::HTMLFieldSetElement": "shell",
+                    "HTML::HTMLFontElement": "shell",
+                    "HTML::HTMLFormElement": ["shell", "inlines"],
+                    "HTML::HTMLFrameSetElement": "shell",
+                    "HTML::HTMLHRElement": "shell",
+                    "HTML::HTMLHeadElement": "shell",
+                    "HTML::HTMLHeadingElement": "shell",
+                    "HTML::HTMLHtmlElement": "shell",
+                    "HTML::HTMLImageElement": ["shell", "inlines", "adopting steps"],
+                    "HTML::HTMLLIElement": "shell",
+                    "HTML::HTMLLabelElement": "shell",
+                    "HTML::HTMLLegendElement": "shell",
+                    "HTML::HTMLLinkElement": ["shell", "adopting steps"],
+                    "HTML::HTMLMapElement": "shell",
+                    "HTML::HTMLMarqueeElement": "shell",
+                    "HTML::HTMLMediaElement": ["shell", "inlines", {
+                        "HTML::HTMLAudioElement": ["shell", "adopting steps"],
+                        "HTML::HTMLVideoElement": ["shell", "inlines", "adopting steps"]
+                    }],
+                    "HTML::HTMLMenuElement": "shell",
+                    "HTML::HTMLMetaElement": "shell",
+                    "HTML::HTMLMeterElement": "shell",
+                    "HTML::HTMLModElement": "shell",
+                    "HTML::HTMLOListElement": "shell",
+                    "HTML::HTMLOptGroupElement": "shell",
+                    "HTML::HTMLOptionElement": ["shell", "inlines"],
+                    "HTML::HTMLOutputElement": "shell",
+                    "HTML::HTMLParagraphElement": "shell",
+                    "HTML::HTMLParamElement": "shell",
+                    "HTML::HTMLPictureElement": "shell",
+                    "HTML::HTMLPreElement": "shell",
+                    "HTML::HTMLProgressElement": "shell",
+                    "HTML::HTMLQuoteElement": "shell",
+                    "HTML::HTMLScriptElement": ["shell", "adopting steps"],
+                    "HTML::HTMLSelectElement": ["shell", "inlines"],
+                    "HTML::HTMLSelectedContentElement": "shell",
+                    "HTML::HTMLSlotElement": ["shell", "inlines"],
+                    "HTML::HTMLSourceElement": ["shell", "adopting steps"],
+                    "HTML::HTMLSpanElement": "shell",
+                    "HTML::HTMLStyleElement": ["shell", "adopting steps"],
+                    "HTML::HTMLSummaryElement": "shell",
+                    "HTML::HTMLTableCaptionElement": "shell",
+                    "HTML::HTMLTableCellElement": "shell",
+                    "HTML::HTMLTableColElement": "shell",
+                    "HTML::HTMLTableElement": "shell",
+                    "HTML::HTMLTableRowElement": "shell",
+                    "HTML::HTMLTableSectionElement": "shell",
+                    "HTML::HTMLTemplateElement": ["shell", "adopting steps"],
+                    "HTML::HTMLTimeElement": "shell",
+                    "HTML::HTMLTitleElement": "shell",
+                    "HTML::HTMLTrackElement": "shell",
+                    "HTML::HTMLUListElement": "shell",
+                    "HTML::HTMLUnknownElement": "shell",
+                    "HTML::FormAssociatedTextControlElement": ["shell", "inlines", {
+                        "HTML::HTMLInputElement": ["shell", "inlines", "adopting steps"],
+                        "HTML::HTMLTextAreaElement": "shell"
+                    }],
+                    "HTML::NavigableContainer": ["shell", "inlines", {
+                        "HTML::HTMLEmbedElement": ["shell", "adopting steps"],
+                        "HTML::HTMLFrameElement": "shell",
+                        "HTML::HTMLIFrameElement": ["shell", "inlines"],
+                        "HTML::HTMLObjectElement": ["shell", "adopting steps"]
+                    }]
+                }],
+                "MathML::MathMLElement": ["shell", {
+                    "MathML::MathMLAnchorElement": "shell",
+                    "MathML::MathMLMiElement": "shell",
+                    "MathML::MathMLMspaceElement": "shell"
+                }],
+                "SVG::SVGElement": ["shell", "adopting steps", {
+                    "SVG::SVGAnimationElement": ["shell", {
+                        "SVG::SVGAnimateElement": "shell",
+                        "SVG::SVGAnimateMotionElement": "shell",
+                        "SVG::SVGAnimateTransformElement": "shell",
+                        "SVG::SVGSetElement": "shell"
+                    }],
+                    "SVG::SVGComponentTransferFunctionElement": ["shell", {
+                        "SVG::SVGFEFuncAElement": "shell",
+                        "SVG::SVGFEFuncBElement": "shell",
+                        "SVG::SVGFEFuncGElement": "shell",
+                        "SVG::SVGFEFuncRElement": "shell"
+                    }],
+                    "SVG::SVGDescElement": "shell",
+                    "SVG::SVGFEBlendElement": "shell",
+                    "SVG::SVGFEColorMatrixElement": "shell",
+                    "SVG::SVGFEComponentTransferElement": "shell",
+                    "SVG::SVGFECompositeElement": "shell",
+                    "SVG::SVGFEConvolveMatrixElement": "shell",
+                    "SVG::SVGFEDiffuseLightingElement": "shell",
+                    "SVG::SVGFEDisplacementMapElement": "shell",
+                    "SVG::SVGFEDistantLightElement": "shell",
+                    "SVG::SVGFEDropShadowElement": "shell",
+                    "SVG::SVGFEFloodElement": "shell",
+                    "SVG::SVGFEGaussianBlurElement": "shell",
+                    "SVG::SVGFEImageElement": "shell",
+                    "SVG::SVGFEMergeElement": "shell",
+                    "SVG::SVGFEMergeNodeElement": "shell",
+                    "SVG::SVGFEMorphologyElement": "shell",
+                    "SVG::SVGFEOffsetElement": "shell",
+                    "SVG::SVGFEPointLightElement": "shell",
+                    "SVG::SVGFESpecularLightingElement": "shell",
+                    "SVG::SVGFESpotLightElement": "shell",
+                    "SVG::SVGFETurbulenceElement": "shell",
+                    "SVG::SVGFilterElement": "shell",
+                    "SVG::SVGGradientElement": ["shell", {
+                        "SVG::SVGLinearGradientElement": "shell",
+                        "SVG::SVGRadialGradientElement": "shell"
+                    }],
+                    "SVG::SVGGraphicsElement": ["shell", {
+                        "SVG::SVGAElement": "shell",
+                        "SVG::SVGClipPathElement": "shell",
+                        "SVG::SVGDefsElement": "shell",
+                        "SVG::SVGForeignObjectElement": "shell",
+                        "SVG::SVGGElement": "shell",
+                        "SVG::SVGGeometryElement": ["shell", {
+                            "SVG::SVGCircleElement": "shell",
+                            "SVG::SVGEllipseElement": "shell",
+                            "SVG::SVGLineElement": "shell",
+                            "SVG::SVGPathElement": "shell",
+                            "SVG::SVGPolygonElement": "shell",
+                            "SVG::SVGPolylineElement": "shell",
+                            "SVG::SVGRectElement": "shell"
+                        }],
+                        "SVG::SVGImageElement": "shell",
+                        "SVG::SVGMaskElement": "shell",
+                        "SVG::SVGSVGElement": "shell",
+                        "SVG::SVGSwitchElement": "shell",
+                        "SVG::SVGSymbolElement": "shell",
+                        "SVG::SVGTextContentElement": ["shell", {
+                            "SVG::SVGTextPathElement": "shell",
+                            "SVG::SVGTextPositioningElement": ["shell", {
+                                "SVG::SVGTSpanElement": "shell",
+                                "SVG::SVGTextElement": "shell"
+                            }]
+                        }],
+                        "SVG::SVGUseElement": "shell",
+                        "SVG::SVGViewElement": "shell"
+                    }],
+                    "SVG::SVGMPathElement": "shell",
+                    "SVG::SVGMarkerElement": "shell",
+                    "SVG::SVGMetadataElement": "shell",
+                    "SVG::SVGPatternElement": "shell",
+                    "SVG::SVGScriptElement": "shell",
+                    "SVG::SVGStopElement": "shell",
+                    "SVG::SVGStyleElement": "shell",
+                    "SVG::SVGTitleElement": "shell"
+                }]
+            }
+        }]
+    }
+}

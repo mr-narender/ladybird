@@ -1,0 +1,11 @@
+#include <LibAudio/AudioDevices.h>
+
+endpoint AudioClient {
+    // The output device can no longer play the stream, which the client replaces to carry on.
+    stream_lost(u64 stream_id) =|
+
+    devices_changed(Vector<Audio::AudioDeviceInfo> inputs, Vector<Audio::AudioDeviceInfo> outputs) =|
+
+    // The tab's permission to capture is gone, and the stream with it.
+    record_stream_closed(u64 stream_id) =|
+}

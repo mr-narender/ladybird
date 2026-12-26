@@ -1,0 +1,343 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <LibCore/MimeData.h>
+#include <LibURL/RustIntegration.h>
+#include <LibWeb/Bindings/RustInterface.h>
+#include <LibWeb/Bindings/Wrappable.h>
+#include <LibWeb/DOM/Document.h>
+#include <LibWeb/DOM/DocumentObserver.h>
+#include <LibWeb/FileSystem/Locks.h>
+#include <LibWeb/HTML/BrowsingContext.h>
+#include <LibWeb/HTML/EventLoop/EventLoop.h>
+#include <LibWeb/HTML/Navigable.h>
+#include <LibWeb/HTML/Scripting/Agent.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
+#include <LibWeb/HTML/StructuredSerialize.h>
+#include <LibWeb/HTML/Window.h>
+#include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
+#include <LibWeb/HighResolutionTime/TimeOrigin.h>
+#include <LibWeb/Loader/ResourceLoader.h>
+#include <LibWeb/MediaCapture/MediaDevices.h>
+#include <LibWeb/Page/Page.h>
+#include <LibWeb/Platform/EventLoopPlugin.h>
+#include <LibWeb/WebIDL/AbstractOperations.h>
+#include <LibWeb/WebIDL/CallbackType.h>
+#include <LibWeb/WebIDL/Promise.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/Directive.h>
+
+// What the Rust bindings of the interfaces implemented in Rust ask of LibWeb's C++ bindings, declared on the Rust
+// side in Libraries/LibWeb/Bindings/Rust/src/bindings/services.rs.
+
+namespace Web::Bindings {
+
+extern "C" {
+
+void web_bindings_deferred_invoke(void* cell, void (*steps)(void*));
+void web_bindings_queue_a_task(u8 task_source, void* cell, void (*steps)(void*));
+u64 web_bindings_queue_a_global_task(HTML::EnvironmentSettingsObject& global_settings_object, u8 task_source, u8 priority, void* cell, void (*steps)(void*));
+void web_bindings_queue_a_timer_task(HTML::EnvironmentSettingsObject& global_settings_object, u32 timer_nesting_level, void* cell, void (*steps)(void*));
+void web_bindings_remove_tasks(HTML::EnvironmentSettingsObject*, ReadonlySpan<u64> task_ids);
+u64 web_bindings_currently_running_task(HTML::EnvironmentSettingsObject*);
+void web_bindings_spin_until(GC::Cell* cell, bool (*condition)(GC::Cell*));
+u8 web_navigator_compatibility_mode();
+bool web_bindings_settings_object_exposes_experimental_member(HTML::EnvironmentSettingsObject*, ReadonlyBytes name);
+void web_bindings_mime_type_for_upload(u8 const* name, size_t name_length, void* ctx, void (*on_mime_type)(void*, u8 const*, size_t));
+
+// What the bucket file system of an environment answered, declared on the Rust side in
+// Libraries/LibWeb/Bindings/Rust/src/file_system/entry.rs.
+struct FfiFileSystemResponse {
+    u8 error;
+    bool has_child;
+    u8 child_kind;
+    Core::Handle::NativeType fd;
+    Core::Handle::NativeType lock_fd;
+    u64 handle;
+    u64 capacity;
+};
+// What the bucket file system of an environment is asked, declared on the Rust side in
+// Libraries/LibWeb/Bindings/Rust/src/file_system/entry.rs. The strings are UTF-8.
+struct FfiFileSystemRequest {
+    u8 operation;
+    u8 kind;
+    u8 lock_mode;
+    bool flag;
+    bool has_after;
+    u8 const* const* path_items;
+    size_t const* path_item_lengths;
+    size_t path_size;
+    u8 const* const* destination_path_items;
+    size_t const* destination_path_item_lengths;
+    size_t destination_path_size;
+    u8 const* name;
+    size_t name_length;
+    u8 const* after;
+    size_t after_length;
+    u64 handle;
+    u64 capacity;
+};
+void web_bindings_file_system_request(HTML::EnvironmentSettingsObject*, FfiFileSystemRequest const*, FfiFileSystemResponse*, void* ctx, void (*on_child_name)(void*, u8 const*, size_t));
+Page* web_bindings_document_page(DOM::Document*);
+void web_bindings_document_run_the_printing_steps(DOM::Document*);
+void web_bindings_document_set_print_when_loaded(DOM::Document*);
+HTML::Window* web_bindings_document_window(DOM::Document*);
+bool web_bindings_document_is_allowed_to_use_feature(DOM::Document*, u8 feature);
+bool web_bindings_document_is_fully_active_descendant_of_a_top_level_traversable_with_user_attention(DOM::Document*);
+DOM::DocumentObserver* web_bindings_document_observe_visibility_state(DOM::Document*, GC::Cell*, void (*steps)(GC::Cell*, bool visible));
+bool web_bindings_document_has_been_destroyed(DOM::Document*);
+HTML::PolicyContainer* web_bindings_document_policy_container(DOM::Document*);
+HTML::PolicyContainer* web_bindings_policy_container_clone(HTML::PolicyContainer const*);
+void web_bindings_policy_container_unref(void*);
+bool web_bindings_is_a_registrable_domain_suffix_of_or_is_equal_to(FlatPtr host_suffix_string, URL::FFI::FfiUrlHost const* original_host);
+bool web_bindings_a_require_trusted_types_for_directive_was_made();
+void* web_bindings_element_attribute_map(void* element);
+void* web_bindings_relevant_settings_object_of_node_document(void* node);
+u8 web_bindings_take_hook_exception(DOM::RustFFI::HookException* exception, u8* simple_exception_type, FlatPtr* message, WebIDL::DOMException** dom_exception);
+
+bool web_bindings_a_require_trusted_types_for_directive_was_made()
+{
+    return ContentSecurityPolicy::Directives::Directive::a_require_trusted_types_for_directive_was_made();
+}
+
+void* web_bindings_element_attribute_map(void* element)
+{
+    return static_cast<DOM::Element*>(static_cast<GC::Cell*>(element))->attributes().ptr();
+}
+
+void* web_bindings_relevant_settings_object_of_node_document(void* node)
+{
+    auto& document = static_cast<DOM::Node*>(static_cast<GC::Cell*>(node))->document();
+    return &document.relevant_settings_object();
+}
+
+bool web_bindings_settings_object_exposes_experimental_member(HTML::EnvironmentSettingsObject* settings_object, ReadonlyBytes name)
+{
+    return HTML::expose_experimental_interface(*settings_object, StringView { name });
+}
+
+// The navigator compatibility mode, numbered as Web::NavigatorCompatibilityMode is: Chrome, Gecko, WebKit.
+u8 web_navigator_compatibility_mode()
+{
+    return to_underlying(ResourceLoader::navigator_compatibility_mode());
+}
+
+void web_bindings_file_system_request(HTML::EnvironmentSettingsObject* environment, FfiFileSystemRequest const* ffi_request, FfiFileSystemResponse* ffi_response, void* ctx, void (*on_child_name)(void*, u8 const*, size_t))
+{
+    auto to_string = [](u8 const* characters, size_t length) {
+        return String::from_utf8_without_validation({ characters, length });
+    };
+    auto to_path = [&](u8 const* const* items, size_t const* item_lengths, size_t size) {
+        Vector<String> path;
+        path.ensure_capacity(size);
+        for (size_t i = 0; i < size; ++i)
+            path.unchecked_append(to_string(items[i], item_lengths[i]));
+        return path;
+    };
+
+    FileSystem::Request request;
+    request.operation = static_cast<FileSystem::Operation>(ffi_request->operation);
+    request.path = to_path(ffi_request->path_items, ffi_request->path_item_lengths, ffi_request->path_size);
+    request.destination_path = to_path(ffi_request->destination_path_items, ffi_request->destination_path_item_lengths, ffi_request->destination_path_size);
+    request.name = to_string(ffi_request->name, ffi_request->name_length);
+    if (ffi_request->has_after)
+        request.after = to_string(ffi_request->after, ffi_request->after_length);
+    request.kind = static_cast<FileSystem::EntryKind>(ffi_request->kind);
+    request.lock_mode = static_cast<FileSystem::LockMode>(ffi_request->lock_mode);
+    request.flag = ffi_request->flag;
+    request.handle = ffi_request->handle;
+    request.capacity = ffi_request->capacity;
+
+    // NB: The process that keeps the files derives the storage key from the environment, and answers for its bucket.
+    auto response = environment->page().client().page_did_request_file_system_operation(*environment, request);
+
+    auto took_lock = request.operation == FileSystem::Operation::OpenForSyncAccess || request.operation == FileSystem::Operation::OpenForWriting;
+    if (took_lock && response.error == FileSystem::Error::None)
+        FileSystem::did_take_lock(*environment);
+
+    ffi_response->error = to_underlying(response.error);
+    ffi_response->fd = response.file.has_value() ? response.file->take_handle().release() : Core::Handle {}.native();
+    ffi_response->lock_fd = response.lock.has_value() ? response.lock->take_handle().release() : Core::Handle {}.native();
+    ffi_response->handle = response.handle;
+    ffi_response->capacity = response.capacity;
+    ffi_response->has_child = response.child_name.has_value();
+    ffi_response->child_kind = to_underlying(response.child_kind);
+    if (response.child_name.has_value()) {
+        auto bytes = response.child_name->bytes();
+        on_child_name(ctx, bytes.data(), bytes.size());
+    }
+}
+
+void web_bindings_mime_type_for_upload(u8 const* name, size_t name_length, void* ctx, void (*on_mime_type)(void*, u8 const*, size_t))
+{
+    auto mime_type = Core::mime_type_for_upload({ name, name_length });
+    on_mime_type(ctx, mime_type.bytes().data(), mime_type.length());
+}
+
+Page* web_bindings_document_page(DOM::Document* document)
+{
+    return &document->page();
+}
+
+void web_bindings_document_run_the_printing_steps(DOM::Document* document)
+{
+    document->run_the_printing_steps();
+}
+
+void web_bindings_document_set_print_when_loaded(DOM::Document* document)
+{
+    document->set_print_when_loaded();
+}
+
+HTML::Window* web_bindings_document_window(DOM::Document* document)
+{
+    return document->window().ptr();
+}
+
+static_assert(to_underlying(DOM::PolicyControlledFeature::EncryptedMedia) == 4);
+static_assert(to_underlying(DOM::PolicyControlledFeature::Gamepad) == 7);
+static_assert(to_underlying(DOM::PolicyControlledFeature::Geolocation) == 8);
+static_assert(to_underlying(DOM::PolicyControlledFeature::PublickeyCredentialsCreate) == 11);
+static_assert(to_underlying(DOM::PolicyControlledFeature::PublickeyCredentialsGet) == 12);
+
+bool web_bindings_document_is_allowed_to_use_feature(DOM::Document* document, u8 feature)
+{
+    return document->is_allowed_to_use_feature(static_cast<DOM::PolicyControlledFeature>(feature));
+}
+
+bool web_bindings_document_is_fully_active_descendant_of_a_top_level_traversable_with_user_attention(DOM::Document* document)
+{
+    return document->is_fully_active_descendant_of_a_top_level_traversable_with_user_attention();
+}
+
+DOM::DocumentObserver* web_bindings_document_observe_visibility_state(DOM::Document* document, GC::Cell* cell, void (*steps)(GC::Cell*, bool visible))
+{
+    auto observer = DOM::DocumentObserver::create(*document);
+    observer->set_document_visibility_state_observer(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *cell }, steps), [](auto& cell, auto& steps, HTML::VisibilityState state) {
+        steps(cell.ptr(), state == HTML::VisibilityState::Visible);
+    }));
+    return observer.ptr();
+}
+
+bool web_bindings_document_has_been_destroyed(DOM::Document* document)
+{
+    return document->has_been_destroyed();
+}
+
+HTML::PolicyContainer* web_bindings_document_policy_container(DOM::Document* document)
+{
+    return &document->policy_container().leak_ref();
+}
+
+HTML::PolicyContainer* web_bindings_policy_container_clone(HTML::PolicyContainer const* policy_container)
+{
+    return &policy_container->clone().leak_ref();
+}
+
+void web_bindings_policy_container_unref(void* policy_container)
+{
+    static_cast<HTML::PolicyContainer const*>(policy_container)->unref();
+}
+
+bool web_bindings_is_a_registrable_domain_suffix_of_or_is_equal_to(FlatPtr host_suffix_string, URL::FFI::FfiUrlHost const* original_host)
+{
+    return DOM::is_a_registrable_domain_suffix_of_or_is_equal_to(Utf16String::from_raw(host_suffix_string), URL::RustIntegration::host_from_ffi(*original_host).value());
+}
+
+// Takes the exception that the slot holds: 0 for a simple exception, whose type and message it writes, 1 for a
+// DOMException, which it writes, and 2 for the pending JavaScript exception, which the Rust bindings then take.
+u8 web_bindings_take_hook_exception(DOM::RustFFI::HookException* exception, u8* simple_exception_type, FlatPtr* message, WebIDL::DOMException** dom_exception)
+{
+    return DOM::take_hook_exception(*exception).visit([&](WebIDL::SimpleException& simple_exception) -> u8 {
+            *simple_exception_type = to_underlying(simple_exception.type);
+            *message = move(simple_exception.message).into_raw();
+            return 0; }, [&](GC::Ref<WebIDL::DOMException> const& exception) -> u8 {
+            *dom_exception = exception.ptr();
+            return 1; }, [](WebIDL::PendingJavaScriptException const&) -> u8 { return 2; });
+}
+
+void web_bindings_deferred_invoke(void* cell, void (*steps)(void*))
+{
+    Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *static_cast<GC::Cell*>(cell) }, steps), [](auto& cell, auto& steps) {
+        steps(cell.ptr());
+    }));
+}
+
+void web_bindings_spin_until(GC::Cell* cell, bool (*condition)(GC::Cell*))
+{
+    // NB: The function's captures, which the collector traces, keep the cell alive while the event loop spins.
+    HTML::main_thread_event_loop().spin_until(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *cell }, condition), [](auto& cell, auto& condition) {
+        return condition(cell.ptr());
+    }));
+}
+
+// NB: The task sources of the Rust bindings' TaskSource.
+static_assert(to_underlying(HTML::Task::Source::Unspecified) == 0);
+static_assert(to_underlying(HTML::Task::Source::UserInteraction) == 2);
+static_assert(to_underlying(HTML::Task::Source::Networking) == 3);
+static_assert(to_underlying(HTML::Task::Source::Geolocation) == 10);
+static_assert(to_underlying(HTML::Task::Source::TimerTask) == 8);
+static_assert(to_underlying(HTML::Task::Source::FileReading) == 13);
+static_assert(to_underlying(HTML::Task::Source::PerformanceTimeline) == 15);
+static_assert(to_underlying(HTML::Task::Source::Clipboard) == 17);
+static_assert(to_underlying(HTML::Task::Source::Permissions) == 18);
+static_assert(to_underlying(HTML::Task::Source::RemoteEvent) == 20);
+static_assert(to_underlying(HTML::Task::Source::WebGL) == 26);
+static_assert(to_underlying(HTML::Task::Source::Crypto) == 27);
+static_assert(to_underlying(HTML::Task::Source::Storage) == 29);
+
+void web_bindings_queue_a_task(u8 task_source, void* cell, void (*steps)(void*))
+{
+    // NB: The task's captures, which the collector traces, keep the cell alive until the steps run.
+    HTML::queue_a_task(static_cast<HTML::Task::Source>(task_source), nullptr, nullptr, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *static_cast<GC::Cell*>(cell) }, steps), [](auto& cell, auto& steps) {
+        steps(cell.ptr());
+    }));
+}
+
+u64 web_bindings_queue_a_global_task(HTML::EnvironmentSettingsObject& global_settings_object, u8 task_source, u8 priority, void* cell, void (*steps)(void*))
+{
+    // NB: The task's captures, which the collector traces, keep the cell alive until the steps run.
+    auto task_id = HTML::queue_global_task(static_cast<HTML::Task::Source>(task_source), global_settings_object, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *static_cast<GC::Cell*>(cell) }, steps), [](auto& cell, auto& steps) {
+        steps(cell.ptr());
+    }),
+        static_cast<HTML::Task::Priority>(priority));
+    return task_id.value();
+}
+
+// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
+// NB: Steps 12 and 13 of the timer initialization steps: the task that queue_global_task() queues on the timer task
+//     source, which carries the timer nesting level.
+void web_bindings_queue_a_timer_task(HTML::EnvironmentSettingsObject& global_settings_object, u32 timer_nesting_level, void* cell, void (*steps)(void*))
+{
+    GC::Ptr<DOM::Document const> document;
+    if (auto* window = as_if<HTML::Window>(global_settings_object.global_object_impl()))
+        document = &window->associated_document();
+    // NB: The task's captures, which the collector traces, keep the cell alive until the steps run.
+    auto task = HTML::Task::create(HTML::Task::Source::TimerTask, document, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *static_cast<GC::Cell*>(cell) }, steps), [](auto& cell, auto& steps) {
+        steps(cell.ptr());
+    }));
+    task->set_timer_nesting_level(timer_nesting_level);
+    HTML::relevant_agent(global_settings_object).event_loop->task_queue().add(task);
+}
+
+void web_bindings_remove_tasks(HTML::EnvironmentSettingsObject* settings_object, ReadonlySpan<u64> task_ids)
+{
+    auto& event_loop = *HTML::relevant_agent(*settings_object).event_loop;
+    event_loop.task_queue().remove_tasks_matching([&](auto const& task) {
+        return task_ids.contains_slow(task.id().value());
+    });
+}
+
+u64 web_bindings_currently_running_task(HTML::EnvironmentSettingsObject* settings_object)
+{
+    auto& event_loop = *HTML::relevant_agent(*settings_object).event_loop;
+    auto task_id = event_loop.currently_running_task_id();
+    VERIFY(task_id.has_value());
+    return task_id->value();
+}
+}
+
+}

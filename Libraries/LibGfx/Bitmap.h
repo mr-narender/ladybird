@@ -62,7 +62,6 @@ public:
     ErrorOr<NonnullRefPtr<Gfx::Bitmap>> clone() const;
 
     ErrorOr<NonnullRefPtr<Gfx::Bitmap>> cropped(Gfx::IntRect, Gfx::Color outside_color = Gfx::Color::Black) const;
-    ErrorOr<NonnullRefPtr<Bitmap>> scaled(int width, int height, ScalingMode scaling_mode) const;
 
     ErrorOr<NonnullRefPtr<Gfx::Bitmap>> to_bitmap_backed_by_anonymous_buffer() const;
 
@@ -77,8 +76,6 @@ public:
 
     [[nodiscard]] u8* unchecked_scanline_u8(int physical_y);
     [[nodiscard]] u8 const* unchecked_scanline_u8(int physical_y) const;
-    [[nodiscard]] RawPixel* unchecked_scanline(int physical_y);
-    [[nodiscard]] RawPixel const* unchecked_scanline(int physical_y) const;
 
     [[nodiscard]] RawPixel* begin();
     [[nodiscard]] RawPixel const* begin() const;
@@ -96,11 +93,7 @@ public:
     [[nodiscard]] static size_t minimum_pitch(size_t width, BitmapFormat);
     [[nodiscard]] static bool size_would_overflow(BitmapFormat, IntSize);
 
-    [[nodiscard]] bool has_alpha_channel() const { return m_format == BitmapFormat::BGRA8888 || m_format == BitmapFormat::RGBA8888; }
     [[nodiscard]] BitmapFormat format() const { return m_format; }
-
-    // Call only for BGRx8888 and BGRA8888 bitmaps.
-    void strip_alpha_channel();
 
     [[nodiscard]] static constexpr size_t size_in_bytes(size_t pitch, int height) { return pitch * height; }
     [[nodiscard]] size_t size_in_bytes() const { return size_in_bytes(m_pitch, height()); }
@@ -135,7 +128,6 @@ public:
     [[nodiscard]] DiffResult diff(Bitmap const&) const;
 
     [[nodiscard]] AlphaType alpha_type() const { return m_alpha_type; }
-    void set_alpha_type_destructive(AlphaType);
 
 private:
     Bitmap(BitmapFormat, AlphaType, IntSize, BackingStore const&);
@@ -165,16 +157,6 @@ ALWAYS_INLINE u8* Bitmap::unchecked_scanline_u8(int y)
 ALWAYS_INLINE u8 const* Bitmap::unchecked_scanline_u8(int y) const
 {
     return reinterpret_cast<u8 const*>(m_data) + (y * m_pitch);
-}
-
-ALWAYS_INLINE RawPixel* Bitmap::unchecked_scanline(int y)
-{
-    return reinterpret_cast<RawPixel*>(unchecked_scanline_u8(y));
-}
-
-ALWAYS_INLINE RawPixel const* Bitmap::unchecked_scanline(int y) const
-{
-    return reinterpret_cast<RawPixel const*>(unchecked_scanline_u8(y));
 }
 
 ALWAYS_INLINE u8* Bitmap::scanline_u8(int y)
