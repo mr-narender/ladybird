@@ -31,10 +31,11 @@ use super::navigable_container::{
 };
 use super::presentational_hints::{attribute, attribute_in_no_namespace, has_attribute};
 use crate::dom::dispatch::{LOAD, fire_an_event};
+use crate::dom::document::is_fully_active;
 use crate::dom::document_load_event_delayer::anything_is_delaying_the_load_event;
 use crate::dom::element::as_element;
 use crate::dom::element_objects::{PayloadClass, RustPayload, payload_class};
-use crate::dom::hooks::{self, IsSubtreeRoot};
+use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::{DOCUMENT_OPEN_IFRAME_LOAD_IN_PROGRESS, DOCUMENT_OPEN_MUTE_IFRAME_LOAD};
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
@@ -129,7 +130,7 @@ pub(crate) fn post_connection_steps(main_thread: &mut MainThread<'_>, iframe: No
 
     // AD-HOC: The check for "not fully active" is to prevent a crash on the dom/nodes/node-appendchild-crash.html WPT
     //         test.
-    if !hooks::is_fully_active(main_thread, iframe.document()) {
+    if !is_fully_active(iframe.document()) {
         return;
     }
 
@@ -515,12 +516,17 @@ pub extern "C" fn rust_html_iframe_element_stop_lazy_loading(iframe: EntryNode<'
     stop_lazy_loading(&mut main_thread, iframe);
 }
 
+/// https://html.spec.whatwg.org/multipage/browsers.html#iframe-sandboxing-flag-set
+pub(super) fn iframe_sandboxing_flag_set(iframe: NodeRef) -> SandboxingFlagSet {
+    iframe_core(&iframe).iframe_sandboxing_flag_set.get()
+}
+
 /// The HTML::SandboxingFlagSet of `iframe`.
 /// https://html.spec.whatwg.org/multipage/browsers.html#iframe-sandboxing-flag-set
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_html_iframe_element_sandboxing_flag_set(iframe: EntryNode<'_>) -> u32 {
     let (_, iframe) = iframe.enter();
-    iframe_core(&iframe).iframe_sandboxing_flag_set.get().bits()
+    iframe_sandboxing_flag_set(iframe).bits()
 }
 
 /// https://fullscreen.spec.whatwg.org/#iframe-fullscreen-flag

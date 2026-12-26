@@ -249,22 +249,29 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm
             .load64(elements, &Address::new(object, layout.object_indexed_elements as i32));
         self.masm.branch_test64(Condition::Zero, elements, u64::MAX, none);
+        // NB: The runtime allocates no storage whose capacity is not an int32.
         self.masm
             .load32(output, &Address::new(elements, layout.indexed_elements_capacity));
-        // NB: The new number of elements must be an int32 too.
-        self.masm.branch32_imm(Condition::GreaterThanOrEqual, output, 0, done);
-        self.masm.move_imm32(output, i32::MAX as u32);
-        self.masm.jump(done);
-        self.masm.bind(none);
-        self.masm.move_imm32(output, 0);
         self.masm.bind(done);
+        self.deferred_missing_elements.push((node, none, done));
+    }
+
+    /// The capacities of objects without storage, which few arrays that code
+    /// reads elements of are.
+    pub(super) fn emit_deferred_missing_elements(&mut self) {
+        for (node, none, done) in self.deferred_missing_elements.take() {
+            self.annotate(super::CodeAnnotation::Deferred(node));
+            self.masm.bind(none);
+            self.masm.move_imm32(self.output(node), 0);
+            self.masm.jump(done);
+        }
     }
 
     /// `AppendElement`: stores the value at the index of the object's
     /// number of elements, below their capacity, and counts it, which makes
     /// the new number the output.
     pub(in crate::codegen) fn emit_append_element_node(&mut self, node: NodeId) {
-        let (object, index, value) = (self.input(node, 0), self.input(node, 1), self.input(node, 2));
+        let (object, index) = (self.input(node, 0), self.input(node, 1));
         let (elements, output, scratch) = (self.temp(node, 0), self.output(node), self.pinned.scratch);
         let layout = self.runtime.layout;
         let size = StoreAddress::without_cells(Address::new(object, layout.object_indexed_array_like_size as i32));
@@ -273,8 +280,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.store32(&size, output);
         self.masm
             .load64(elements, &Address::new(object, layout.object_indexed_elements as i32));
-        self.masm.move32(scratch, index);
-        self.store_value_in_cell(&Address::indexed(elements, scratch, Scale::Eight, 0), value);
+        let slot = self
+            .masm
+            .address_with_index32(elements, index, scratch, Scale::Eight, 0);
+        self.store_input_in_cell(&slot, node, 2);
     }
 
     /// `PopElement`: loads the element at the index of the object's new

@@ -368,7 +368,7 @@ public:
     void did_disconnect_request_server_client(int client_id);
     // Installs what every RequestServer asks the UI process for: cookies, and where to put the HSTS policies and
     // cookies of responses.
-    void configure_request_server_control_client(Requests::RequestControlClient&);
+    void configure_request_server_control_client(Requests::RequestControlClient&, RequestServerInstance&);
     RefPtr<BrowsingSession> session_for_request_server_client(int client_id) const;
     Vector<int> request_server_client_ids_for_testing(BrowsingSession const&) const;
 
@@ -818,8 +818,10 @@ private:
 #endif
 
     Optional<Profile> m_profile;
-    OwnPtr<Settings> m_settings;
+    // Another browser may start on the profile as soon as this is destroyed, so everything that writes to the profile is
+    // declared after it.
     OwnPtr<BrowserProcess> m_browser_process;
+    OwnPtr<Settings> m_settings;
     bool m_should_exit_after_profile_coordination { false };
     bool m_browser_is_unresponsive { false };
     OwnPtr<ApplicationSettingsObserver> m_settings_observer;

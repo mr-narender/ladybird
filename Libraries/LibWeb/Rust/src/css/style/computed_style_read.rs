@@ -20,7 +20,7 @@ use super::engine_calls::{
 use super::pipeline::{Record, are_displayed};
 use super::publication::pseudo_kind;
 use super::reaction_application::FfiStyleUpdateMode;
-use crate::animations::timeline_source::{referenced_element, row_of};
+use crate::animations::timeline_source::row_of;
 use crate::css::computed_color;
 use crate::css::computed_value_types::ComputedStyleValueHandle;
 use crate::css::computed_value_views::ComputedValuesView;
@@ -41,12 +41,13 @@ use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
 use crate::css::style_value_arc::StyleValueArc;
 use crate::dom::bindings::{self, OnMainThread};
 use crate::dom::cssom_view::{forced_read, host_of};
+use crate::dom::document::{UpdateLayoutReason, layout_is_up_to_date, update_layout_if_needed_for_node};
 use crate::dom::element::as_element;
 use crate::dom::entry_node::EntryNode;
-use crate::dom::hooks::{self, GeometryRead};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::pseudo_element::{installed_style_record, referenced_element};
 use crate::dom::strings::BorrowedString;
 use crate::fast_hash::FastSet;
 use crate::layout::node_data::{GENERATED_FOR_LAST_SYNTHETIC, NodeSlotId};
@@ -70,9 +71,6 @@ unsafe extern "C" {
         count: usize,
         pseudo_element: u8,
     );
-    /// The style `element` holds for its pseudo-element `pseudo_element`, or null.
-    fn web_css_installed_pseudo_element_style(element: &NodeCell, pseudo_element: u8) -> *const c_void;
-    fn web_css_layout_is_up_to_date(document: &NodeCell) -> bool;
     fn web_css_prepare_to_take_frame_in(element: &NodeCell);
     fn web_css_prepare_to_disconnect(node: &NodeCell);
     fn web_css_update_view_transition_pseudo_element_styles(document: &NodeCell);
@@ -274,11 +272,7 @@ impl AbstractElement {
             None => as_element(main_thread, self.element).installed_style(),
             // SAFETY: The element is live, and holds the record while nothing installs another, which takes the main
             //         thread mutably.
-            Some(pseudo_element) => unsafe {
-                web_css_installed_pseudo_element_style(self.element.cell(), pseudo_element)
-                    .cast::<Record>()
-                    .as_ref()
-            },
+            Some(pseudo_element) => unsafe { installed_style_record(self.element, pseudo_element) },
         }
     }
 
@@ -304,9 +298,7 @@ impl AbstractElement {
         if box_of_read != BoxOfRead::Present && is_in_display_none_subtree(style) {
             return true;
         }
-        // SAFETY: The document is live.
-        let layout_is_up_to_date = || unsafe { web_css_layout_is_up_to_date(self.element.document().cell()) };
-        (box_of_read == BoxOfRead::Absent || !layout_is_up_to_date())
+        (box_of_read == BoxOfRead::Absent || !layout_is_up_to_date(self.element.document()))
             && has_inclusive_ancestor_hidden_by_display_none(main_thread, self.element)
     }
 
@@ -392,6 +384,24 @@ impl AbstractElement {
         }
         self.installed_style(main_thread)
             .is_some_and(is_in_display_none_subtree)
+    }
+
+    fn is_flex_or_grid_item(self, main_thread: &MainThread<'_>, style: ComputedValuesView<'_>) -> bool {
+        if matches!(style.position(), positioning::ABSOLUTE | positioning::FIXED) {
+            return false;
+        }
+        let mut ancestor = self.element_to_inherit_style_from(main_thread);
+        while let Some(parent) = ancestor {
+            let Some(parent_style) = parent.installed_style(main_thread) else {
+                return false;
+            };
+            let display = parent_style.computed_values().display();
+            if !display.is_contents() {
+                return display.is_flex_inside() || display.is_grid_inside();
+            }
+            ancestor = parent.element_to_inherit_style_from(main_thread);
+        }
+        false
     }
 
     // https://svgwg.org/svg2-draft/geometry.html#Sizing
@@ -565,7 +575,11 @@ impl AbstractElement {
 
         let mut needs_layout = self.property_needs_layout_for_resolved_value(main_thread, property);
         if needs_layout {
-            hooks::prepare_geometry_read(main_thread, self.element, GeometryRead::ComputedStyleProperty);
+            update_layout_if_needed_for_node(
+                main_thread,
+                self.element,
+                UpdateLayoutReason::ResolvedCSSStyleDeclarationProperty,
+            );
             row = self.row(main_thread);
             let mode = if self.needs_display_none_style_update(main_thread, row.into()) {
                 FfiStyleUpdateMode::Normal
@@ -580,7 +594,11 @@ impl AbstractElement {
         // getComputedStyle() call; only elements that actually depend on a query container need the post-layout style.
         // SAFETY: The element is live.
         if unsafe { web_css_container_query_style_awaits_layout(self.element.cell(), self.pseudo_element_for_host()) } {
-            hooks::prepare_geometry_read(main_thread, self.element, GeometryRead::ComputedStyleProperty);
+            update_layout_if_needed_for_node(
+                main_thread,
+                self.element,
+                UpdateLayoutReason::ResolvedCSSStyleDeclarationProperty,
+            );
             row = self.row(main_thread);
             // NB: The style update of the layout skips display:none subtrees, so a style read below one is answered
             //     again against the container sizes the layout settled.
@@ -900,6 +918,7 @@ impl ComputedStyleDeclarations {
         let style = record.computed_values();
         let boxless = BoxlessStyle {
             generates_no_box: owner.generates_no_box(main_thread, style),
+            is_flex_or_grid_item: owner.is_flex_or_grid_item(main_thread, style),
             is_before_or_after: owner.is_before_or_after(),
         };
         let value = resolved_value_of_style(record, boxless, property);
@@ -1274,15 +1293,7 @@ mod ffi_test_stubs {
     #[unsafe(no_mangle)]
     extern "C" fn web_css_install_pseudo_element_styles_for_cssom(_: *const *const NodeCell, _: usize, _: u8) {}
     #[unsafe(no_mangle)]
-    extern "C" fn web_css_installed_pseudo_element_style(_: &NodeCell, _: u8) -> *const c_void {
-        std::ptr::null()
-    }
-    #[unsafe(no_mangle)]
     extern "C" fn web_css_prepare_to_take_frame_in(_: &NodeCell) {}
-    #[unsafe(no_mangle)]
-    extern "C" fn web_css_layout_is_up_to_date(_: &NodeCell) -> bool {
-        true
-    }
     #[unsafe(no_mangle)]
     extern "C" fn web_css_container_query_style_awaits_layout(_: &NodeCell, _: u8) -> bool {
         false

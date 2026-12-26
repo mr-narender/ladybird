@@ -17,6 +17,7 @@ use core::cell::{Cell, OnceCell, RefCell};
 use core::ptr::NonNull;
 use std::rc::Rc;
 
+use ak::Utf16View;
 use libgc_api::{Trace, Visitor};
 use liburl_rust::FfiOrigin;
 use liburl_rust::origin::Origin;
@@ -24,12 +25,13 @@ use liburl_rust::origin::Origin;
 use crate::css::state_invalidation::invalidate_after_pseudo_class_state_change;
 use crate::css::style::bridge::FfiStateFact;
 use crate::dom::bindings;
-use crate::dom::cssom_view::snap_align_positions;
+use crate::dom::cssom_view::{snap_align_positions, viewport_and_page_facts};
 use crate::dom::dispatch::{EVENT_INIT_BUBBLES, fire_an_event};
+use crate::dom::document::{UpdateLayoutReason, is_fully_active, update_layout};
 use crate::dom::element::as_element;
 use crate::dom::entry_node::EntryNode;
 use crate::dom::find_in_page::FoundRange;
-use crate::dom::hooks::{self, FocusStep, GeometryRead};
+use crate::dom::hooks::{self, FocusStep};
 use crate::dom::id_map::get_an_element_by_id;
 use crate::dom::layout_invalidation::set_needs_repaint;
 use crate::dom::node::NodeCell;
@@ -49,9 +51,9 @@ use crate::html::event_loop::task::{TaskSource, queue_a_global_task};
 use crate::html::focus::{FocusTrigger, RequestedFocusVisibility, ScrollIntoViewOnFocus, run_focusing_steps};
 use crate::html::html_element::set_attribute_value;
 use crate::html::navigable::UserNavigationInvolvement;
+use crate::html::navigable_container::node_navigable;
 use crate::html::presentational_hints::{attribute, attribute_in_no_namespace, has_attribute};
 use crate::html::scroll_into_view::{ScrollIntoViewAlignment, ScrollIntoViewMode, scroll_element_into_view};
-use crate::html::speculative_html_parser::{document_origin, document_url};
 use crate::html::text_directive::{TextDirective, invoke_text_directives, parse_the_fragment_directive};
 use crate::html::the_end;
 use crate::stage::{MainThread, OnMainThread};
@@ -63,7 +65,6 @@ unsafe extern "C" {
     fn web_dom_document_scroll_to_the_beginning(document: RawNodeRef);
     /// https://wicg.github.io/scroll-to-text-fragment/#urls-in-ua-features
     fn web_dom_document_update_text_fragment_indication_visibility(document: RawNodeRef, visible: bool);
-    fn web_dom_document_has_text_directive_allowing_mime_type(document: RawNodeRef) -> bool;
     fn web_dom_document_browsing_context_group_has_multiple_contexts(document: RawNodeRef) -> bool;
 }
 
@@ -232,8 +233,14 @@ fn dismiss_text_fragment_indication(main_thread: &mut MainThread<'_>, document: 
     clear_pending_text_directives(main_thread, document);
 }
 
+/// https://wicg.github.io/scroll-to-text-fragment/#text-directive-allowing-mime-type
+fn has_text_directive_allowing_mime_type(document: NodeRef) -> bool {
+    let content_type = Utf16View::from(document.document_core().content_type().units());
+    content_type == "text/html" || content_type == "text/plain"
+}
+
 /// https://wicg.github.io/scroll-to-text-fragment/#check-if-a-text-directive-can-be-scrolled
-fn check_if_a_text_directive_can_be_scrolled(
+pub(crate) fn check_if_a_text_directive_can_be_scrolled(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
     initiator_origin: Option<&Origin>,
@@ -255,8 +262,7 @@ fn check_if_a_text_directive_can_be_scrolled(
         );
 
     // 4. If document's content type is not a text directive allowing MIME type, return false.
-    // SAFETY: The document is live.
-    if !unsafe { web_dom_document_has_text_directive_allowing_mime_type(document) } {
+    if !has_text_directive_allowing_mime_type(document) {
         return false;
     }
 
@@ -276,7 +282,7 @@ fn check_if_a_text_directive_can_be_scrolled(
     }
 
     // 8. If initiator origin is non-null and document's origin is same origin with initiator origin, return true.
-    if initiator_origin.is_some_and(|origin| document_origin(document.cell()).is_same_origin(origin)) {
+    if initiator_origin.is_some_and(|origin| document.document_core().origin.get().is_same_origin(origin)) {
         return true;
     }
 
@@ -338,7 +344,7 @@ pub(super) fn determine_the_indicated_part(main_thread: &mut MainThread<'_>, doc
     }
 
     // 3. Let fragment be document's URL's fragment.
-    let url = document_url(document.cell());
+    let url = document.document_core().url.get();
     let fragment = url.fragment();
 
     // 4. If fragment is the empty string, then return the special value top of the document.
@@ -494,7 +500,7 @@ fn scroll_to_the_indicated_part(
     // AD-HOC: Revealing ancestors changes their layout participation. Refresh layout before
     //         computing the range geometry used for scrolling.
     if range.is_some() {
-        hooks::prepare_geometry_read(main_thread, document, GeometryRead::RangeClientRects);
+        update_layout(main_thread, document, UpdateLayoutReason::RangeGetClientRects);
     }
 
     //    9. Let blockPosition be "center" if scrollTarget is a range, "start" otherwise.
@@ -505,7 +511,7 @@ fn scroll_to_the_indicated_part(
     } else {
         scroll_element_fragment_into_view(main_thread, document, target);
         if !is_completely_loaded(document)
-            && let Some(scroll_offset) = viewport_scroll_offset(main_thread, document)
+            && let Some(scroll_offset) = viewport_scroll_offset(document)
         {
             ensure_document_fragment(main_thread, document)
                 .element_scrolled_to_while_loading
@@ -643,9 +649,9 @@ fn is_completely_loaded(document: NodeRef) -> bool {
 }
 
 /// Where the viewport of the navigable of `document` is scrolled to, as raw CSS pixels, if it has a navigable.
-fn viewport_scroll_offset(main_thread: &mut MainThread<'_>, document: NodeRef) -> Option<(i32, i32)> {
-    let facts = hooks::prepare_geometry_read(main_thread, document, GeometryRead::DocumentState);
-    facts.has_navigable.then_some((facts.viewport_x, facts.viewport_y))
+fn viewport_scroll_offset(document: NodeRef) -> Option<(i32, i32)> {
+    let facts = viewport_and_page_facts(document);
+    node_navigable(document).map(|_| (facts.viewport_x, facts.viewport_y))
 }
 
 fn scroll_range_into_view(main_thread: &mut MainThread<'_>, range: &RangeCell) {
@@ -668,7 +674,7 @@ fn scroll_element_fragment_into_view(main_thread: &mut MainThread<'_>, document:
     //          an alignment, as Gecko does.
     // NB: Layout is brought up to date first, as a container query can give the element another alignment once it
     //     knows its container's new size.
-    hooks::prepare_geometry_read(main_thread, document, GeometryRead::ElementScrollIntoView);
+    update_layout(main_thread, document, UpdateLayoutReason::ElementScrollIntoView);
     let (block, inline) = snap_align_positions(main_thread, element);
     scroll_element_into_view(
         main_thread,
@@ -680,7 +686,7 @@ fn scroll_element_fragment_into_view(main_thread: &mut MainThread<'_>, document:
 }
 
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#try-to-scroll-to-the-fragment
-fn try_to_scroll_to_the_fragment(
+pub(crate) fn try_to_scroll_to_the_fragment(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
     allow_text_directive_scroll: bool,
@@ -696,7 +702,7 @@ fn try_to_scroll_to_the_fragment(
 
     // 1. If the user agent has reason to believe the user is no longer interested in scrolling to
     //    the fragment, then:
-    if !hooks::is_fully_active(main_thread, document) {
+    if !is_fully_active(document) {
         // 1. Set pending text directives to null.
         clear_pending_text_directives(main_thread, document);
 
@@ -709,7 +715,7 @@ fn try_to_scroll_to_the_fragment(
     //         repeat the search so script-driven changes to the matching text are observed.
     if let Some(range) = first_text_fragment_range(document) {
         if allow_text_directive_scroll {
-            hooks::prepare_geometry_read(main_thread, document, GeometryRead::RangeClientRects);
+            update_layout(main_thread, document, UpdateLayoutReason::RangeGetClientRects);
             // SAFETY: The document keeps the range alive.
             scroll_range_into_view(main_thread, unsafe { range.as_ref() });
         }
@@ -773,7 +779,7 @@ pub(super) fn scroll_to_the_element_fragment_again_if_nothing_scrolled_since(
     else {
         return;
     };
-    if viewport_scroll_offset(main_thread, document) == Some(scroll_offset) {
+    if viewport_scroll_offset(document) == Some(scroll_offset) {
         scroll_element_fragment_into_view(main_thread, document, element);
     }
 }
@@ -865,22 +871,23 @@ pub extern "C" fn rust_html_clear_pending_text_directives(document: EntryNode<'_
 
 /// Sets the pending text directives of `document` to the result of parsing `fragment_directive`, and drops the ranges
 /// that the ones before indicated.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_set_pending_text_directives(document: EntryNode<'_>, fragment_directive: ak::Span<'_, u8>) {
-    let (mut main_thread, document) = document.enter();
-    set_text_fragment_ranges(&mut main_thread, document, &[]);
-    let text_directives = parse_the_fragment_directive(fragment_directive.as_slice());
+pub(crate) fn set_pending_text_directives(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    fragment_directive: &[u8],
+) {
+    set_text_fragment_ranges(main_thread, document, &[]);
+    let text_directives = parse_the_fragment_directive(fragment_directive);
     if !text_directives.is_empty() || document_fragment(document).is_some() {
-        ensure_document_fragment(&mut main_thread, document)
+        ensure_document_fragment(main_thread, document)
             .pending_text_directives
             .replace(Some(text_directives.into()));
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_set_text_directive_user_activation(document: EntryNode<'_>) {
-    let (mut main_thread, document) = document.enter();
-    ensure_document_fragment(&mut main_thread, document)
+/// https://wicg.github.io/scroll-to-text-fragment/#document-text-directive-user-activation
+pub(crate) fn set_text_directive_user_activation(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    ensure_document_fragment(main_thread, document)
         .text_directive_user_activation
         .set(true);
 }

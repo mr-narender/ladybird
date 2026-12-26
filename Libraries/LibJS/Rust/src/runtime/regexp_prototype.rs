@@ -45,14 +45,14 @@ use crate::runtime::realm::Realm;
 use crate::runtime::realm_watchpoints;
 use crate::runtime::regexp_constructor::{RegExpConstructor, is_raw_native_function_running};
 use crate::runtime::regexp_legacy_static_properties::{
-    LegacyCaptureSlots, invalidate_legacy_regexp_static_properties, update_legacy_regexp_static_properties_lazy,
+    LegacyCaptureSlots, invalidate_legacy_regexp_static_properties, update_legacy_regexp_static_properties,
 };
 use crate::runtime::regexp_object::{
     NEW_REGEXP_OBJECT_LAST_INDEX_OFFSET, REGEXP_FLAGS_WITH_CHARACTERS, RegExpFlags, RegExpObject, compile_flags_for,
     parse_regex_pattern, regexp_create_of_strings,
 };
 use crate::runtime::regexp_string_iterator::RegExpStringIterator;
-use crate::runtime::string_prototype::code_point_at;
+use crate::runtime::string_prototype::{SubstringList, code_point_at};
 use crate::runtime::symbol::Symbol;
 use crate::runtime::value::same_value;
 use crate::u32_from_usize;
@@ -227,9 +227,9 @@ fn increment_last_index(
     )
 }
 
-struct RegexCacheKey {
-    pattern: Utf16String,
-    flags: RegExpFlags,
+pub(crate) struct RegexCacheKey {
+    pub(crate) pattern: Utf16String,
+    pub(crate) flags: RegExpFlags,
 }
 
 impl PartialEq for RegexCacheKey {
@@ -255,18 +255,12 @@ pub struct RegexCache {
 }
 
 impl RegexCache {
-    pub(crate) fn get(&self, pattern: &Utf16String, flags: RegExpFlags) -> Option<Rc<EcmaScriptRegex>> {
-        let key = RegexCacheKey {
-            pattern: pattern.clone(),
-            flags,
-        };
-        self.regexes.borrow().get(&key).cloned()
+    pub(crate) fn get(&self, key: &RegexCacheKey) -> Option<Rc<EcmaScriptRegex>> {
+        self.regexes.borrow().get(key).cloned()
     }
 
-    pub(crate) fn insert(&self, pattern: Utf16String, flags: RegExpFlags, regex: Rc<EcmaScriptRegex>) {
-        self.regexes
-            .borrow_mut()
-            .insert(RegexCacheKey { pattern, flags }, regex);
+    pub(crate) fn insert(&self, key: RegexCacheKey, regex: Rc<EcmaScriptRegex>) {
+        self.regexes.borrow_mut().insert(key, regex);
     }
 
     /// Lets go of every regex, for a process that is short of memory.
@@ -291,10 +285,13 @@ fn get_or_compile_regex(vm: &Vm, regexp_object: &RegExpObject) -> Option<Rc<Ecma
         return Some(cached);
     }
 
-    let pattern = regexp_object.pattern();
     let flag_bits = regexp_object.flag_bits();
+    let key = RegexCacheKey {
+        pattern: regexp_object.pattern(),
+        flags: flag_bits,
+    };
 
-    if let Some(cached) = vm.regex_cache().get(&pattern, flag_bits) {
+    if let Some(cached) = vm.regex_cache().get(&key) {
         regexp_object.set_cached_regex(Some(Rc::clone(&cached)));
         return Some(cached);
     }
@@ -304,14 +301,14 @@ fn get_or_compile_regex(vm: &Vm, regexp_object: &RegExpObject) -> Option<Rc<Ecma
 
     // Normalize non-ASCII code units to ASCII escapes before compiling the pattern.
     let mut pattern_code_units = Vector::new();
-    Utf16View::of_string(&pattern).append_to(&mut pattern_code_units);
+    Utf16View::of_string(&key.pattern).append_to(&mut pattern_code_units);
     let normalized_pattern = parse_regex_pattern(&pattern_code_units, unicode, unicode_sets).ok()?;
 
     let compiled =
         EcmaScriptRegex::compile(Utf16View::Utf16(&normalized_pattern), compile_flags_for(flag_bits)).ok()?;
 
     let compiled = Rc::new(compiled);
-    vm.regex_cache().insert(pattern, flag_bits, Rc::clone(&compiled));
+    vm.regex_cache().insert(key, Rc::clone(&compiled));
     regexp_object.set_cached_regex(Some(Rc::clone(&compiled)));
     Some(compiled)
 }
@@ -470,7 +467,7 @@ pub(crate) enum LegacyMatch {
 }
 
 impl LegacyMatch {
-    fn update(&self, vm: &Vm) {
+    fn update(&self) {
         match self {
             Self::Update {
                 constructor,
@@ -478,14 +475,9 @@ impl LegacyMatch {
                 start,
                 end,
                 captures,
-            } => update_legacy_regexp_static_properties_lazy(
-                vm,
-                *constructor,
-                *string,
-                *start as usize,
-                *end as usize,
-                captures,
-            ),
+            } => {
+                update_legacy_regexp_static_properties(*constructor, *string, *start as usize, *end as usize, captures);
+            }
             Self::Invalidate(constructor) => invalidate_legacy_regexp_static_properties(*constructor),
         }
     }
@@ -508,7 +500,7 @@ impl Stop {
                 last_index,
             }) => {
                 if let Some(legacy_match) = legacy_match {
-                    legacy_match.update(vm);
+                    legacy_match.update();
                 }
                 if let Some(last_index) = last_index {
                     regexp_object.replace_direct(
@@ -847,8 +839,7 @@ fn regexp_builtin_match_or_failure(
     let needs_legacy = regexp_object.legacy_features_enabled() && realm == regexp_object.realm();
     if needs_legacy {
         let legacy_captures = legacy_capture_slots(&compiled_regex, n_capture_groups);
-        update_legacy_regexp_static_properties_lazy(
-            vm,
+        update_legacy_regexp_static_properties(
             realm.intrinsics().regexp_constructor(vm),
             string,
             match_index,
@@ -1383,14 +1374,14 @@ impl RegExpPrototype {
         let last_match_start = last_match.start();
         let last_match_end = last_match.end();
 
-        let matches: MarkedVec<'_, Value> = MarkedVec::with_capacity(vm, found_matches.len());
+        let mut matches = SubstringList::new(vm);
         for found_match in found_matches.iter() {
-            matches.push(Value::from_string(PrimitiveString::create_from_substring(
+            matches.push(PrimitiveString::create_from_substring(
                 vm,
                 string,
                 found_match.start(),
                 found_match.length(),
-            )));
+            ));
         }
 
         if typed_regexp.legacy_features_enabled() && realm == typed_regexp.realm() {
@@ -1400,8 +1391,7 @@ impl RegExpPrototype {
                 return Err(HandOver::Steps);
             }
             let legacy_captures = legacy_capture_slots(&compiled_regex, n_capture_groups);
-            update_legacy_regexp_static_properties_lazy(
-                vm,
+            update_legacy_regexp_static_properties(
                 realm.intrinsics().regexp_constructor(vm),
                 string,
                 last_match_start,
@@ -1413,7 +1403,7 @@ impl RegExpPrototype {
         }
 
         typed_regexp_object.replace_direct(vm, NEW_REGEXP_OBJECT_LAST_INDEX_OFFSET, Value::from_i32(0));
-        Ok(Value::from_object(Array::create_from_list(vm, realm, &matches)))
+        Ok(matches.into_array(vm, realm))
     }
 
     // 22.2.6.8 RegExp.prototype [ @@match ] ( string ), https://tc39.es/ecma262/#sec-regexp.prototype-@@match
@@ -2000,8 +1990,7 @@ impl RegExpPrototype {
                 }
             }
             let legacy_captures = legacy_capture_slots(&compiled_regex, n_capture_groups);
-            update_legacy_regexp_static_properties_lazy(
-                vm,
+            update_legacy_regexp_static_properties(
                 realm.intrinsics().regexp_constructor(vm),
                 string,
                 last_match_start,
@@ -2115,7 +2104,7 @@ impl RegExpPrototype {
         if let Some(legacy_match) =
             Self::legacy_match_of_slots(vm, realm, typed_regexp, string, &slots, slots_per_match)
         {
-            legacy_match.update(vm);
+            legacy_match.update();
         }
 
         Ok(Some(NativeReplaceMatches { slots, slots_per_match }))
@@ -2724,8 +2713,7 @@ impl RegExpPrototype {
                 last_match_end = matched.end();
             }
             if need_legacy && let Some(matched) = last_match {
-                update_legacy_regexp_static_properties_lazy(
-                    vm,
+                update_legacy_regexp_static_properties(
                     realm.intrinsics().regexp_constructor(vm),
                     string,
                     matched.start(),
@@ -2746,7 +2734,7 @@ impl RegExpPrototype {
         let mut legacy_match = None;
         let finish = |legacy_match: Option<LegacyMatch>| {
             if let Some(legacy_match) = legacy_match {
-                legacy_match.update(vm);
+                legacy_match.update();
             }
             Ok(Some(Value::from_object(array)))
         };
@@ -3126,8 +3114,7 @@ impl RegExpPrototype {
                         end: match_end,
                     } = compiled_regex.whole_match();
                     let legacy_captures = legacy_capture_slots(&compiled_regex, n_capture_groups);
-                    update_legacy_regexp_static_properties_lazy(
-                        vm,
+                    update_legacy_regexp_static_properties(
                         realm.intrinsics().regexp_constructor(vm),
                         string,
                         match_start,

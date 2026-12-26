@@ -21,7 +21,6 @@
 #include <LibGC/Ptr.h>
 #include <LibGC/RootVector.h>
 #include <LibURL/URL.h>
-#include <LibWeb/CSS/ParkedRandomBaseValues.h>
 #include <LibWeb/CSS/PseudoClass.h>
 #include <LibWeb/CSS/StyleEngineIdentifiers.h>
 #include <LibWeb/CSS/StyleRecordID.h>
@@ -125,18 +124,12 @@ public:
 
     void visit_edges(GC::Cell::Visitor&);
 
-    // The random base values of the keys that name an element whose style node this was, which the element keeps while
-    // it has none, and gives to the style node it gets next.
-    [[nodiscard]] ParkedRandomBaseValues park_element_random_base_values(StyleNodeID);
-    void unpark_element_random_base_values(StyleNodeID, ParkedRandomBaseValues);
-
     // The document's style node identities are minted here, without asking the engine, and the engine is told of each
     // mint ahead of anything recorded about its node. Identity 0 is never minted; it means "no node".
     StyleNodeID mint_style_node();
     void note_element_awaiting_preparation_for_style_computation(DOM::Element&);
     // Whether any element waits to have its initial features published, or to be prepared for style computation.
     [[nodiscard]] bool has_elements_awaiting_initial_style_work() const { return StyleEngineFFI::style_engine_has_elements_awaiting_initial_style_work(host()); }
-    [[nodiscard]] bool has_pending_list_box_updates() const { return StyleEngineFFI::style_engine_has_pending_list_box_updates(host()); }
     Vector<StyleNodeID> take_elements_awaiting_preparation_for_style_computation();
 
     // Which longhand properties one of an element's own declarations covers, their canonical
@@ -144,9 +137,6 @@ public:
     // continuation semantics.
     void set_element_inline_style_properties(StyleNodeID node, Parser::ValueParserFFI::DeclarationBlock const*);
     void set_element_presentational_hint_properties(StyleNodeID node, StyleEngineFFI::FfiElementDeclarationKind, ReadonlySpan<PresentationalHint>);
-    // Install the record of a style the host made outside the engine, such as a layout node's, which holds every
-    // computed group. Nothing holds the record until the caller pins it.
-    [[nodiscard]] StyleRecordID install_host_style_record(Layout::BegunRead const& read, ReadonlySpan<void const*> payloads, ComputedValuesFFI::InheritedSetValues inherited, ComputedValuesFFI::ResetBits reset, u64 custom_property_environment, u64 counter_style_environment_identity, void const* source_record, void const* custom_property_store);
 
     // Interns one selector-mentioned name and returns its process-global atom, retained by this
     // document.
@@ -297,6 +287,8 @@ public:
     static constexpr auto scratch_trim_delay = AK::Duration::from_seconds(1);
     void trim_scratch();
     void end_flown_style_drain();
+    // Queues what a drain that ended while the host's writes were set aside left to wait behind them.
+    void did_queue_writes_set_aside();
     // Takes in the fonts passes resolved against a table older than the document's. Those of a transaction that flew wait
     // for the end of its drain, as what was written beside it does; a drain's own later passes publish the newer table
     // ahead of that.
@@ -351,7 +343,10 @@ private:
     GC::Ptr<StyleComputer> m_style_computer;
     GC::Ptr<Platform::Timer> m_scratch_trim_timer;
     MonotonicTime m_last_style_update_time { MonotonicTime::now() };
+    void queue_changes_that_waited_for_flown_style_drain();
+
     HashTable<StyleNodeID> m_parents_whose_children_changed_beside_flown_transaction;
+    bool m_changes_wait_for_writes_set_aside { false };
     HashTable<StyleNodeID> m_nodes_with_deferred_validity_states;
     bool m_local_link_state_is_withheld { false };
     bool m_validity_state_is_withheld { false };

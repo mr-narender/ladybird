@@ -8,11 +8,10 @@ use super::*;
 use crate::css::computed_value_types::text_decoration_thickness_kind;
 use crate::css::style_compute::FfiLengthResolutionContext;
 use crate::dom::node_ref::NodeRef;
+use crate::fast_hash::FastMap;
 use crate::layout::used_transform;
 use crate::svg::marker::{MarkerVertex, SegmentDirection, line_direction, orient_subpath};
-use ak::unicode_utils::{
-    code_point_at, code_unit_length_for_code_point, is_utf16_high_surrogate, is_utf16_low_surrogate,
-};
+use ak::unicode_utils::{is_utf16_high_surrogate, is_utf16_low_surrogate};
 use libgfx_rust::{FloatPoint, FloatRect, FloatSize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1340,10 +1339,6 @@ fn process_svg_text_white_space(sources: &[(&[u16], u8)]) -> Vec<Vec<u16>> {
     processed
 }
 
-fn code_point_length_at(text: &[u16], offset: usize) -> usize {
-    code_unit_length_for_code_point(code_point_at(text, offset))
-}
-
 pub(super) struct SvgFormattingContext<'pass> {
     run: FormattingContextRun<'pass>,
     available_space: Option<AvailableSpace>,
@@ -1361,19 +1356,18 @@ pub(super) struct SvgFormattingContext<'pass> {
     /// How far 'text-anchor' moved the chunk in user units, independent of its glyph scale.
     text_anchor_shift: f32,
     /// Each explicitly sized text content element's adjustment and the extent and advance of its adjusted subtree.
-    text_length_adjustments: RefCell<std::collections::HashMap<Node, SvgResolvedTextLength>>,
-    text_positions: RefCell<std::collections::HashMap<Node, Vec<SvgTextPosition>>>,
-    text_chunks: RefCell<std::collections::HashMap<(Node, usize), SvgTextChunkMeasurement>>,
-    first_text_runs: RefCell<std::collections::HashMap<Node, Option<Node>>>,
+    text_length_adjustments: RefCell<FastMap<Node, SvgResolvedTextLength>>,
+    text_positions: RefCell<FastMap<Node, Vec<SvgTextPosition>>>,
+    text_chunks: RefCell<FastMap<(Node, usize), SvgTextChunkMeasurement>>,
+    first_text_runs: RefCell<FastMap<Node, Option<Node>>>,
     /// The characters each text node of the text content elements laid out so far renders.
-    processed_svg_text: RefCell<std::collections::HashMap<Node, std::sync::Arc<[u16]>>>,
+    processed_svg_text: RefCell<FastMap<Node, std::sync::Arc<[u16]>>>,
     /// Where text-transform changed the characters of a text node in `processed_svg_text`, how its characters map to
     /// those it had before the transform.
-    svg_text_transform_edits: RefCell<std::collections::HashMap<Node, Vec<super::rendered_text::RenderedTextEdit>>>,
+    svg_text_transform_edits: RefCell<FastMap<Node, Vec<super::rendered_text::RenderedTextEdit>>>,
     /// The glyph outlines, laid along the path, and the character cells of each text content element inside the
     /// <textPath> laid out last, which that element paints in its own style.
-    text_on_path_glyphs:
-        RefCell<std::collections::HashMap<Node, (libgfx_rust::path::Path, Vec<FfiSvgTextCharacterCell>)>>,
+    text_on_path_glyphs: RefCell<FastMap<Node, (libgfx_rust::path::Path, Vec<FfiSvgTextCharacterCell>)>>,
     /// The glyph cells of the text content element laid out last: those of its whole subtree, in document order.
     last_text_subtree_cells: Option<std::sync::Arc<Vec<FfiSvgTextCharacterCell>>>,
     /// The stretches of text in the subtree of the <text>, <tspan>, or <a> laid out last, in document order.
@@ -1416,13 +1410,13 @@ impl<'pass> SvgFormattingContext<'pass> {
             percentage_block_insets_of_run_root_children_have_definite_basis,
             current_text_position: FfiFloatPoint::default(),
             text_anchor_shift: 0.0,
-            text_length_adjustments: RefCell::new(std::collections::HashMap::new()),
-            text_positions: RefCell::new(std::collections::HashMap::new()),
-            text_chunks: RefCell::new(std::collections::HashMap::new()),
-            first_text_runs: RefCell::new(std::collections::HashMap::new()),
-            processed_svg_text: RefCell::new(std::collections::HashMap::new()),
-            svg_text_transform_edits: RefCell::new(std::collections::HashMap::new()),
-            text_on_path_glyphs: RefCell::new(std::collections::HashMap::new()),
+            text_length_adjustments: RefCell::new(FastMap::default()),
+            text_positions: RefCell::new(FastMap::default()),
+            text_chunks: RefCell::new(FastMap::default()),
+            first_text_runs: RefCell::new(FastMap::default()),
+            processed_svg_text: RefCell::new(FastMap::default()),
+            svg_text_transform_edits: RefCell::new(FastMap::default()),
+            text_on_path_glyphs: RefCell::new(FastMap::default()),
             last_text_subtree_cells: None,
             last_text_subtree_spans: Vec::new(),
             root_payload: RefCell::new(fragment_tree::PendingPayload::default()),
@@ -2185,7 +2179,7 @@ impl<'pass> SvgFormattingContext<'pass> {
             .map(|(source, white_space_collapse)| (source.as_slice(), *white_space_collapse))
             .collect();
         let mut processed_text = self.processed_svg_text.borrow_mut();
-        let mut element_offsets = std::collections::HashMap::<Node, usize>::new();
+        let mut element_offsets = FastMap::<Node, usize>::default();
         for (node, text) in text_nodes.iter().zip(process_svg_text_white_space(&borrowed_sources)) {
             let mut positions = vec![SvgTextPosition::default(); text.len()];
             let mut element = self.parent(*node);
@@ -2546,69 +2540,11 @@ impl<'pass> SvgFormattingContext<'pass> {
         text: &[u16],
         mut run: impl FnMut(&libgfx_rust::font::FontHandle, &[u16]),
     ) {
-        if text.is_empty() {
-            return;
-        }
-        const ZERO_WIDTH_JOINER: u32 = 0x200d;
-        let frozen_font_list = style.frozen_font_list();
         // https://drafts.csswg.org/css-fonts-4/#font-variant-emoji-prop
         // FIXME: Take 'font-variant-emoji' into account.
-        let presentation_at = |offset: usize| {
-            let code_point = code_point_at(text, offset);
-            let next_offset = offset + code_point_length_at(text, offset);
-            let next_code_point = (next_offset < text.len()).then(|| code_point_at(text, next_offset));
-            let offset_after_next =
-                next_offset + next_code_point.map_or(0, |_| code_point_length_at(text, next_offset));
-            let code_point_after_next = (next_code_point.is_some() && offset_after_next < text.len())
-                .then(|| code_point_at(text, offset_after_next));
-            libgfx_rust::font::emoji_presentation_for_code_point(code_point, next_code_point, code_point_after_next)
-        };
-        let font_for =
-            |offset: usize| frozen_font_list.font_for_code_point(code_point_at(text, offset), presentation_at(offset));
-        let mut last_font = font_for(0);
-        let mut run_start = 0;
-        let mut previous_code_point = code_point_at(text, 0);
-        let mut joiner_joins_emoji = false;
-        let mut offset = code_point_length_at(text, 0);
-        while offset < text.len() {
-            let code_point = code_point_at(text, offset);
-            // NB: A variation selector and a joiner go with the character they follow. And the font that draws that
-            //     character draws the rest of its sequence too, as far as it has the glyphs: What extends the
-            //     sequence, and what a joiner joins to it. A joiner after a character that's no emoji joins nothing,
-            //     and neither does one before a character with a variation selector that asks for its text
-            //     presentation: Those are no part of an emoji sequence.
-            if code_point == ZERO_WIDTH_JOINER {
-                // NB: A pictograph that defaults to text presentation ends an emoji ZWJ element too, when the joiner
-                //     joins it to another pictograph.
-                let joined_offset = offset + code_point_length_at(text, offset);
-                let joined_code_point = (joined_offset < text.len()).then(|| code_point_at(text, joined_offset));
-                joiner_joins_emoji = libgfx_rust::font::code_point_ends_emoji_zwj_element(previous_code_point)
-                    || libgfx_rust::font::emoji_presentation_for_code_point(
-                        previous_code_point,
-                        Some(code_point),
-                        joined_code_point,
-                    )
-                    .is_emoji;
-            }
-            let presentation = presentation_at(offset);
-            let is_joined = previous_code_point == ZERO_WIDTH_JOINER
-                && joiner_joins_emoji
-                && (presentation.is_emoji || !presentation.forced);
-            let stays_in_run = matches!(code_point, 0xfe0e | 0xfe0f | ZERO_WIDTH_JOINER)
-                || ((libgfx_rust::font::code_point_extends_emoji_sequence(code_point) || is_joined)
-                    && last_font.contains_glyph(code_point));
-            if !stays_in_run {
-                let font = font_for(offset);
-                if font != last_font {
-                    run(&last_font, &text[run_start..offset]);
-                    last_font = font;
-                    run_start = offset;
-                }
-            }
-            previous_code_point = code_point;
-            offset += code_point_length_at(text, offset);
-        }
-        run(&last_font, &text[run_start..]);
+        super::text_chunker::for_each_font_run(style.frozen_font_list(), text, None, None, |start, end, font| {
+            run(font, &text[start..end]);
+        });
     }
 
     /// Mirrors Gfx::shape_text(baseline_start, text, font_cascade_list): one run per stretch of
@@ -2715,7 +2651,7 @@ impl<'pass> SvgFormattingContext<'pass> {
         }
         // The root entry marks that even characters which don't start a chunk have been considered.
         if !self.text_chunks.borrow().contains_key(&(root, 0)) {
-            let mut chunks = std::collections::HashMap::new();
+            let mut chunks = FastMap::default();
             let mut chunk_start = None;
             let mut chunk = SvgTextChunkMeasurement::default();
             let mut glyph_scale = 1.0;
@@ -3312,8 +3248,7 @@ impl<'pass> SvgFormattingContext<'pass> {
         let mut character_cells = Vec::new();
         // NB: Each text content element inside the <textPath> paints its own text, in its own style.
         let mut runs_of_elements: Vec<(Node, Vec<libgfx_rust::path::GlyphRun>)> = Vec::new();
-        let mut cells_of_elements: std::collections::HashMap<Node, Vec<FfiSvgTextCharacterCell>> =
-            std::collections::HashMap::new();
+        let mut cells_of_elements: FastMap<Node, Vec<FfiSvgTextCharacterCell>> = FastMap::default();
         let mut advance = 0.0f32;
         // https://svgwg.org/svg2-draft/text.html#TextLayoutPath
         // Align the glyph vertically relative to the midpoint-on-the-path based on property alignment-baseline and any
@@ -3821,17 +3756,36 @@ impl<'pass> SvgFormattingContext<'pass> {
             }
         }
 
+        // https://drafts.csswg.org/css-viewport/#zoom-property
+        // NB: The lengths of SVG content are not zoomed, so the content of an outermost <svg> element without a
+        //     viewBox is zoomed as a whole, as the element's own lengths are.
+        let content_zoom = if active_view_box.is_none()
+            && box_establishes_viewport
+            && formatting_context::is_outermost_svg_box(&self.run.pass, self.run.box_)
+        {
+            self.style(self.run.box_).effective_zoom()
+        } else {
+            1.0
+        };
+
         if box_establishes_viewport {
             // FIXME: This should allow just one of width or height to be specified.
             // E.g. We should be able to layout <svg width="100%"> where height is unspecified/auto.
             // The initial value for preserveAspectRatio is xMidYMid meet.
-            let mut viewport_transform = active_view_box.map_or_else(FfiAffineTransform::default, |_| {
-                let viewport = match marker_viewport {
-                    Some(size) => SvgViewportSize::Marker(size),
-                    None => SvgViewportSize::Layout(cells.content_inline_size(), cells.content_block_size()),
-                };
-                view_box_transform(attributes, viewport)
-            });
+            let mut viewport_transform = active_view_box.map_or_else(
+                || FfiAffineTransform {
+                    a: content_zoom,
+                    d: content_zoom,
+                    ..FfiAffineTransform::default()
+                },
+                |_| {
+                    let viewport = match marker_viewport {
+                        Some(size) => SvgViewportSize::Marker(size),
+                        None => SvgViewportSize::Layout(cells.content_inline_size(), cells.content_block_size()),
+                    };
+                    view_box_transform(attributes, viewport)
+                },
+            );
             // https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__currentTranslate
             // The current translate pans the content of the outermost svg element, after its viewBox transform.
             if formatting_context::is_outermost_svg_box(&self.run.pass, self.run.box_) {
@@ -3847,7 +3801,10 @@ impl<'pass> SvgFormattingContext<'pass> {
                 CssPixels::nearest_value_for(view_box.width),
                 CssPixels::nearest_value_for(view_box.height),
             ),
-            (None, None) => (cells.content_inline_size(), cells.content_block_size()),
+            (None, None) => (
+                cells.content_inline_size().scaled(1.0 / f64::from(content_zoom)),
+                cells.content_block_size().scaled(1.0 / f64::from(content_zoom)),
+            ),
         };
         let viewport_user_rect = FloatRect::new(
             active_view_box.map_or(0.0, |view_box| view_box.min_x as f32),

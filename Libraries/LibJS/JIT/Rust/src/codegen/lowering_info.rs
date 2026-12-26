@@ -301,7 +301,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             plain
         }
         // The environment's binding values.
-        Op::StoreEnvironmentBinding { .. } => plain.with_temps(1),
+        Op::StoreEnvironmentBinding { .. } => plain.with_immediate(1).with_temps(1),
         Op::BoxCell
         | Op::SetLexicalEnvironment
         | Op::SetLexicalAndVariableEnvironment
@@ -401,10 +401,6 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         },
         Op::CheckInt32 | Op::CheckNumber | Op::BoxInt32 | Op::BoxBool => plain,
         // NB: Comparisons and int32 arithmetic take a constant right-hand side as an immediate.
-        Op::Int32Binary { op: BinaryOp::Mul } => LoweringInfo {
-            reuses_first_input: true,
-            ..plain
-        },
         // The quotient of a remainder.
         Op::Int32Binary { op: BinaryOp::Mod } => LoweringInfo {
             reuses_first_input: true,
@@ -426,7 +422,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         Op::Int32Compare { .. } | Op::TaggedEquals { .. } => plain.with_immediate(1),
         // The object's address.
         Op::CheckElements { .. } | Op::CheckTypedArray | Op::CheckArray | Op::CheckDate => plain.with_temps(1),
-        Op::CheckPropertyAbsenceCacheable => plain.with_temps(2),
+        Op::CheckPropertyAbsenceCacheable => plain.with_temps(1),
         Op::CheckNonNegativeInt32
         | Op::CheckUint32IsInt32
         | Op::LoadTypedArrayLength
@@ -471,11 +467,11 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         // The heap and a value.
         Op::AllocateObject { .. } => plain.with_temps(2).saving_registers(),
         // The object's property storage.
-        Op::InitializeNamed { .. } => plain.with_temps(1),
+        Op::InitializeNamed { .. } => plain.with_immediate(1).with_temps(1),
         // The element storage and a value.
         Op::AllocateArray { .. } => plain.with_temps(2).saving_registers(),
         // The array's elements.
-        Op::InitializeElement { .. } => plain.with_temps(1),
+        Op::InitializeElement { .. } => plain.with_immediate(1).with_temps(1),
         // The function and a value.
         Op::AllocateFunction { .. } => plain.with_temps(2).saving_registers(),
         // The environment and a value.
@@ -499,14 +495,14 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         Op::HasInPrototypeChain => plain.with_temps(1),
         Op::AssumeValid | Op::CheckInterrupt | Op::LoadGlobalBinding { .. } => plain,
         // The environment's binding values.
-        Op::StoreGlobalBinding { .. } => plain.with_temps(1),
+        Op::StoreGlobalBinding { .. } => plain.with_immediate(0).with_temps(1),
         // The object's property storage, then the accessor.
         Op::CheckAccessorFunction { .. } => plain.with_object_address(1).with_temps(1),
         Op::LoadDirectGetter { .. } => plain.with_temps(1),
         Op::ProbeDirectIndexedGetter { .. } => plain.with_temps(2),
         Op::LoadAccessorFunction { .. } | Op::LoadNamed { .. } => plain.with_object_address(1),
         // The object's property storage.
-        Op::AddNamed { .. } | Op::StoreNamed { .. } => plain.with_object_address(2).with_temps(1),
+        Op::AddNamed { .. } | Op::StoreNamed { .. } => plain.with_immediate(1).with_object_address(2).with_temps(1),
         Op::Jump { .. } => plain,
         Op::Branch { condition, .. } => branch_lowering_info(*condition, plain),
         Op::BranchTruthy { .. } | Op::BranchOnPc { .. } => plain,
@@ -584,7 +580,8 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         Op::CheckAppendableArray => plain.with_temps(2),
         Op::LoadElementsLength => plain,
         // The object's elements.
-        Op::LoadElementsCapacity | Op::AppendElement | Op::PopElement => plain.with_temps(1),
+        Op::LoadElementsCapacity | Op::PopElement => plain.with_temps(1),
+        Op::AppendElement => plain.with_immediate(2).with_temps(1),
         Op::CallArrayPush | Op::CallStoreHoleyElement | Op::OpenArrayIteration | Op::OpenPropertyIteration => {
             plain.saving_registers()
         }

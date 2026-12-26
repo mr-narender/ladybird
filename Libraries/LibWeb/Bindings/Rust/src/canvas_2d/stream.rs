@@ -12,6 +12,7 @@ use std::rc::Rc;
 
 use libcompositing_rust::display_list::canvas_2d_recorder::PendingBatch;
 use libcompositing_rust::display_list::commands::{CanvasId, FontResourceId, ImageFrameResourceId};
+use libcompositing_rust::font_description::FontDescription;
 use libcompositing_rust::ipc_types::Compositing_Canvas2DCommandStreamSegment;
 use libcompositing_rust::ipc_types::compositor_web_content_server::messages::UpdateCanvas2dStream;
 use libgfx_rust::font::FontHandle;
@@ -53,22 +54,21 @@ impl Batch {
 }
 
 impl Canvas2DStream {
-    /// Appends a command for the canvas, which reads the pixels of `canvas_read`, if any.
+    /// Has `write` append the record of a command for the canvas, which reads the pixels of `canvas_read`, if any.
     pub(crate) fn append_command(
         &mut self,
         connection_serial: u64,
         canvas_id: CanvasId,
-        record: &[u8],
         canvas_read: Option<CanvasId>,
+        write: impl FnOnce(&mut Vec<u8>),
     ) {
         let batch = &mut self.pending;
         let canvas = (connection_serial, canvas_id);
         let canvas_read = canvas_read.map(|canvas_read| (connection_serial, canvas_read));
-        batch
-            .segments
-            .append_command(canvas, record, canvas_read, self.tape_capacity_hint);
         batch.command_count += 1;
-        batch.tape_size += record.len();
+        batch.tape_size += batch
+            .segments
+            .append_command(canvas, canvas_read, self.tape_capacity_hint, write);
     }
 
     /// Marks the canvas as presentable once the commands that the stream holds for it are played.
@@ -131,12 +131,13 @@ pub(crate) fn flush(stream: &RefCell<Canvas2DStream>, connection: CompositorConn
     }
     let fonts: Vec<&FontHandle> = batch.fonts.values().collect();
     let image_frames: Vec<&ImageFrameHandle> = batch.image_frames.values().collect();
-    if !connection.post_stream_batch_fonts_and_image_frames(&fonts, &image_frames) {
+    if !connection.register_fonts_and_image_frames(&fonts, &image_frames) {
         stream.borrow_mut().pending.put_back_ahead(batch);
         return;
     }
     stream.borrow_mut().tape_capacity_hint = batch.tape_size;
     let message = UpdateCanvas2dStream {
+        fonts: fonts.into_iter().map(FontDescription::of).collect(),
         segments: std::mem::take(&mut batch.segments).into_segments(),
     };
     // OPTIMIZATION: Leave room for the present flag after each tape to avoid moving the whole message.
@@ -145,7 +146,9 @@ pub(crate) fn flush(stream: &RefCell<Canvas2DStream>, connection: CompositorConn
         .segments
         .iter()
         .try_fold(
-            MessageHeader::SIZE + UpdateCanvas2dStream::MIN_ENCODED_SIZE,
+            MessageHeader::SIZE
+                + UpdateCanvas2dStream::MIN_ENCODED_SIZE
+                + message.fonts.len() * FontDescription::MIN_ENCODED_SIZE,
             |size, segment| {
                 size.checked_add(Compositing_Canvas2DCommandStreamSegment::MIN_ENCODED_SIZE)?
                     .checked_add(segment.tape.len())

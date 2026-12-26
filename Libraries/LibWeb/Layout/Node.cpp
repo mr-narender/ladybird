@@ -217,15 +217,17 @@ void NodeWithStyle::apply_style(CSS::InstalledStyle style, StyleImages images)
     auto const* element = as_if<DOM::Element>(dom_node());
     did_update_style_record(element);
     release_pinned_style_record();
-    set_flag(RustFFI::NodeFlag::HasAnimatedOpacityOrTransform, false);
-    // NB: The viewport propagation derives the new style of a source again first, so the relayout the reinherit
-    //     below decides compares it with the derived style it replaces, and not with the record the source publishes.
-    if (!installed_by_render_state && element && element->is_viewport_propagation_source())
-        RustFFI::render_state_propagate_root_styles_to_viewport(document_host());
-    // A style change can introduce the properties that make a node carry replaced-content facts,
-    // such as size containment arriving on a kept layout node.
-    if (!installed_by_render_state)
+    if (!installed_by_render_state) {
+        set_flag(RustFFI::NodeFlag::HasAnimatedOpacityOrTransform, false);
+        // NB: The viewport propagation derives the new style of a source again first, so the relayout the reinherit
+        //     below decides compares it with the derived style it replaces, and not with the record the source
+        //     publishes.
+        if (element && element->is_viewport_propagation_source())
+            RustFFI::render_state_propagate_root_styles_to_viewport(document_host());
+        // A style change can introduce the properties that make a node carry replaced-content facts,
+        // such as size containment arriving on a kept layout node.
         RustFFI::render_state_reinherit_anonymous_descendants(document_host(), slot_id(this), display().is_table_inside());
+    }
     // Viewport propagation and anonymous box inheritance can give the box a different record.
     if (images == StyleImages::Unchanged && !changes_published_record && !m_has_layout_derived_style && (!element || !element->is_viewport_propagation_source()))
         Painting::push_paint_facts_after_style_attach(*this);
@@ -271,19 +273,6 @@ void NodeWithStyle::refresh_style_from_arena(CSS::StyleRecordID record, CSS::Com
     did_update_style_record(as_if<DOM::Element>(dom_node()));
     if (should_attach_resources)
         attach_style_resources();
-}
-
-void NodeWithStyle::set_computed_values(Layout::BegunRead const& read, NonnullRefPtr<CSS::ComputedValues const> computed_values)
-{
-    CSS::StyleRecordID record;
-    if (is_generated_for_pseudo_element())
-        record = document().style_computer().intern_computed_style_inputs(read, { *pseudo_element_generator(), generated_for_pseudo_element() }, *computed_values);
-    else if (auto* element = as_if<DOM::Element>(dom_node()))
-        record = document().style_computer().intern_computed_style_inputs(read, { *element }, *computed_values);
-    else
-        record = document().style_computer().intern_anonymous_layout_style(read, *computed_values);
-    RustFFI::render_state_adopt_derived_node_style(document_host(), slot_id(this), record.value());
-    m_has_layout_derived_style = true;
 }
 
 static bool uses_button_layout(Node const& node, DOM::Element const* element)
@@ -381,7 +370,7 @@ void NodeWithStyle::adopt_style_record_installed_by_render_state(CSS::InstalledS
 
 void NodeWithStyle::did_update_style_record(DOM::Element const* element)
 {
-    if (element && (element->has_style(CSS::PseudoElement::Selection) || element->has_style(CSS::PseudoElement::SearchText) || element->has_style(CSS::PseudoElement::SearchTextCurrent) || element->has_style(CSS::PseudoElement::SpellingError) || element->custom_highlight_styles()))
+    if (element && (element->has_style(CSS::PseudoElement::Selection) || element->has_style(CSS::PseudoElement::SearchText) || element->has_style(CSS::PseudoElement::SearchTextCurrent) || element->has_style(CSS::PseudoElement::SpellingError) || element->has_custom_highlight_styles()))
         Painting::push_highlight_pseudo_styles(*element);
 
     if (style_group<CSS::ComputedValues::MiscInteractionValues>().scroll_snap_strictness_value() != CSS::ScrollSnapStrictness::None)
@@ -482,7 +471,7 @@ void Node::dom_node_style_node_changed(DOM::Node& dom_node, CSS::StyleNodeID old
     // keyed by the identity alone.
     Vector<u8, 4> generated_for;
     if (auto* element = as_if<DOM::Element>(dom_node); element && old_style_node != 0 && new_style_node != 0) {
-        element->for_each_synthetic_pseudo_element([&](CSS::PseudoElement pseudo_element, DOM::SyntheticPseudoElement const&) {
+        element->for_each_synthetic_pseudo_element([&](CSS::PseudoElement pseudo_element) {
             generated_for.append(encode_generated_for(pseudo_element));
         });
     }

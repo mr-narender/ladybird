@@ -18,6 +18,7 @@ use super::Gpr;
 use super::GprSet;
 use super::Label;
 use super::NewCell;
+use super::Scale;
 use super::StoreAddress;
 use super::relocation::CellConstant;
 use super::relocation::CompressedCell;
@@ -213,10 +214,16 @@ pub trait PortableMacroAssembler: Sized {
     fn load_imm128(&mut self, dst: Fpr, imm: u128);
     /// Stores all 16 bytes of `src` at `address`.
     fn store128(&mut self, address: &StoreAddress, src: Fpr);
+    /// Stores the 64-bit sum of `lhs` and `rhs` at `address`.
+    fn store_sum64(&mut self, address: &StoreAddress, lhs: Gpr, rhs: Gpr);
     /// Adds `imm` to the 32-bit value at `address`.
     fn add32_to_memory_imm(&mut self, address: &StoreAddress, imm: i32);
     /// Adds `imm` to the 64-bit value at `address`.
     fn add64_to_memory_imm(&mut self, address: &StoreAddress, imm: i32);
+    /// `[base + index * scale + displacement]` for the low 32 bits of `index`, zero-extended. Clobbers `temp`, which may
+    /// be `index` but not `base`, if the machine has no such operands. The address is good until `index` or `temp`
+    /// changes.
+    fn address_with_index32(&mut self, base: Gpr, index: Gpr, temp: Gpr, scale: Scale, displacement: i32) -> Address;
     fn load_effective_address(&mut self, dst: Gpr, address: &Address);
     fn load_double(&mut self, dst: Fpr, address: &Address);
     fn store_double(&mut self, address: &StoreAddress, src: Fpr);
@@ -245,6 +252,10 @@ pub trait PortableMacroAssembler: Sized {
     fn xor32_imm(&mut self, dst: Gpr, lhs: Gpr, imm: u32);
     fn xor64(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr);
     fn xor64_imm(&mut self, dst: Gpr, lhs: Gpr, imm: u64);
+    /// Like `xor64_imm()`, for a `src` below 2^48, as addresses are.
+    fn xor64_imm_of_u48(&mut self, dst: Gpr, src: Gpr, imm: u64) {
+        self.xor64_imm(dst, src, imm);
+    }
     fn mul32(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr);
     fn mul32_imm(&mut self, dst: Gpr, lhs: Gpr, imm: u32);
     fn mul64(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr);
@@ -263,6 +274,11 @@ pub trait PortableMacroAssembler: Sized {
     /// Arithmetic (signed) right shift.
     fn sar32(&mut self, dst: Gpr, src: Gpr, amount: Gpr);
     fn sar32_imm(&mut self, dst: Gpr, src: Gpr, amount: u8);
+    /// `dst` = the low 32 bits of `src`, with `high` in the high 16 bits and zeros between them.
+    fn zero_extend32_with_high16(&mut self, dst: Gpr, src: Gpr, high: u16) {
+        self.move32(dst, src);
+        self.or64_imm(dst, dst, u64::from(high) << 48);
+    }
     /// Reverses the order of the 4 low bytes of `src`, zero-extending.
     fn byte_swap32(&mut self, dst: Gpr, src: Gpr);
     /// Reverses the order of the 8 bytes of `src`.
@@ -273,6 +289,7 @@ pub trait PortableMacroAssembler: Sized {
     fn branch_add32_imm_overflow(&mut self, dst: Gpr, lhs: Gpr, imm: i32, overflow: Label);
     fn branch_sub32_overflow(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr, overflow: Label);
     fn branch_sub32_imm_overflow(&mut self, dst: Gpr, lhs: Gpr, imm: i32, overflow: Label);
+    fn branch_mul32_imm_overflow(&mut self, dst: Gpr, lhs: Gpr, imm: i32, overflow: Label);
     fn branch_mul32_overflow(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr, overflow: Label);
 
     // Compares, tests and branches.
@@ -331,6 +348,11 @@ pub trait PortableMacroAssembler: Sized {
 
     // Control flow.
     fn jump(&mut self, target: Label);
+    /// Jumps to `target`, whose code starts with `store_passed_index()` and gets `index` there, in a reserved scratch
+    /// register.
+    fn jump_passing_index(&mut self, index: u32, target: Label);
+    /// Stores the 32-bit index of the `jump_passing_index()` that came here.
+    fn store_passed_index(&mut self, address: &StoreAddress);
     fn call(&mut self, target: Label);
     fn call_register(&mut self, target: Gpr);
     /// Calls an absolute address (through a scratch register).
@@ -389,7 +411,12 @@ pub trait PortableMacroAssembler: Sized {
     fn convert_int64_to_double(&mut self, dst: Fpr, src: Gpr);
     /// Converts `src` to an int32 if it is exactly representable as one, and
     /// branches to `fail` otherwise (fractions, NaN, out of range, and -0).
-    fn branch_convert_double_to_int32(&mut self, dst: Gpr, src: Fpr, fail: Label);
+    fn branch_convert_double_to_int32(&mut self, dst: Gpr, src: Fpr, fail: Label) {
+        self.branch_convert_double_to_int32_or_nan(dst, src, fail, fail);
+    }
+    /// Converts `src` to an int32, zero-extended to 64 bits, if it is exactly representable as one, and branches
+    /// otherwise: to `nan` for NaN, and to `fail` for all others (fractions, out of range, and -0).
+    fn branch_convert_double_to_int32_or_nan(&mut self, dst: Gpr, src: Fpr, fail: Label, nan: Label);
     /// Truncates toward zero. The result for NaN and out of range inputs is
     /// unspecified.
     fn truncate_double_to_int64(&mut self, dst: Gpr, src: Fpr);

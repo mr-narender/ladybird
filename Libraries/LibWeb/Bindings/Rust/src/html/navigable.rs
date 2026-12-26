@@ -6,75 +6,42 @@
 
 use core::ffi::c_void;
 use core::hash::BuildHasherDefault;
+use core::ptr::NonNull;
 
 use ak::{FastHasher, Utf16FlyString, Utf16String};
 use indexmap::IndexMap;
 use libcompositing_rust::css_pixels::FfiCssPixelRect;
-use libjs_rust::api::{MarkedVec, Trace};
+use libgc_api::ForeignCellRoot;
+use libjs_rust::api::{MarkedVec, Trace, Vm};
 use liburl_rust::Url;
 use liburl_rust::origin::Origin;
 use libweb_rust::dom::bindings::{self as dom_bindings, OnMainThreadByContract};
+use libweb_rust::html::browsing_context::BrowsingContextRef;
 use libweb_rust::html::navigable::{
-    NavigableRef, NavigateParams, SourceSnapshotParams, allowed_by_sandboxing_to_navigate,
+    LocalNavigableRef, NavigableRef, NavigateParams, OngoingNavigation, SourceSnapshotParams, WindowType,
+    allowed_by_sandboxing_to_navigate,
 };
 use libweb_rust::html::web_view_hints::WebViewHints;
+use libwebcommon_rust::html::cross_process_id::CrossProcessId;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::dom_node::{DomNode, dom_exception};
 use crate::bindings::global_object::CppWindow;
-use crate::dom::document::CppDocument;
-use crate::page::fullscreen::CrossProcessId;
-
-/// The windowType that the rules for choosing a navigable return, laid out as HTML::WindowType.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(i32)]
-pub(crate) enum WindowType {
-    ExistingOrNone,
-    #[allow(dead_code, reason = "C++ makes NewAndUnrestricted")]
-    NewAndUnrestricted,
-    NewWithNoOpener,
-}
+use crate::bindings::interface::with_temporary_execution_context;
+use crate::dom::document::{CppDocument, document_from};
 
 unsafe extern "C" {
-    fn web_html_navigable_container_document(navigable: *mut c_void) -> *mut c_void;
-    fn web_html_navigable_is_top_level_traversable(navigable: *mut c_void) -> bool;
-    fn web_html_navigable_reload(navigable: *mut c_void);
-    fn web_html_navigable_id(navigable: *mut c_void, id: &mut CrossProcessId);
-    /// The active browsing context of the navigable, or null if the navigable has been destroyed.
-    fn web_html_navigable_active_browsing_context(navigable: *mut c_void) -> *mut c_void;
-    fn web_html_navigable_is_local(navigable: *mut c_void) -> bool;
-    fn web_html_navigable_active_window(navigable: *mut c_void) -> *mut c_void;
-    fn web_html_navigable_target_name(navigable: *mut c_void) -> usize;
+    fn web_html_local_navigable_reload(navigable: *mut c_void);
     fn web_html_navigable_container_name_is(navigable: *mut c_void, name: usize) -> bool;
-    /// Returns the chosen navigable, or null.
-    fn web_html_navigable_choose_a_navigable(
-        navigable: *mut c_void,
-        name: usize,
-        no_opener: bool,
-        popup: bool,
-        width: Option<&i32>,
-        height: Option<&i32>,
-        screen_x: Option<&i32>,
-        screen_y: Option<&i32>,
-        window_type: &mut WindowType,
-    ) -> *mut c_void;
     fn web_html_remote_navigable_request_set_opener(navigable: *mut c_void, opener: *mut c_void);
     fn web_html_navigable_set_target_name(navigable: *mut c_void, name: usize);
-    fn web_html_navigable_is_closing(navigable: *mut c_void) -> bool;
     fn web_html_navigable_set_closing(navigable: *mut c_void, is_closing: bool);
     fn web_html_navigable_is_script_closable(navigable: *mut c_void) -> bool;
-    fn web_html_navigable_is_familiar_with(navigable: *mut c_void, other: *mut c_void) -> bool;
     fn web_html_navigable_definitely_close(navigable: *mut c_void);
     fn web_html_navigable_stop_loading(navigable: *mut c_void);
     fn web_html_navigable_report_opener_browsing_context(navigable: *mut c_void);
     fn web_html_navigable_viewport_rect(navigable: *mut c_void, viewport_rect: &mut FfiCssPixelRect);
-    /// The active document of the browsing context, or null if it has none.
-    fn web_html_browsing_context_active_document(browsing_context: *mut c_void) -> *mut c_void;
-    fn web_html_browsing_context_set_is_popup(browsing_context: *mut c_void, is_popup: bool);
-    fn web_html_browsing_context_opener_browsing_context_window_proxy(browsing_context: *mut c_void) -> *mut c_void;
-    /// Sets the opener browsing context to `opener`, which may be null.
-    fn web_html_browsing_context_set_opener_browsing_context(browsing_context: *mut c_void, opener: *mut c_void);
 }
 
 /// https://html.spec.whatwg.org/multipage/document-sequences.html#navigable
@@ -137,6 +104,15 @@ pub(crate) fn document_tree_child_navigable_target_name_property_set<'a>(
     names
 }
 
+pub(crate) fn marked_navigables<'vm>(vm: &'vm Vm, roots: &[ForeignCellRoot]) -> MarkedVec<'vm, CppNavigable> {
+    let navigables = MarkedVec::new(vm);
+    for root in roots {
+        // SAFETY: The root was made from a live navigable.
+        navigables.push(unsafe { CppNavigable::from_raw(root.cell().as_ptr()) });
+    }
+    navigables
+}
+
 /// Appends the navigable to `navigables`.
 ///
 /// # Safety
@@ -170,53 +146,51 @@ impl CppNavigable {
 
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-id
     pub(crate) fn id(&self) -> CrossProcessId {
-        let mut id = CrossProcessId::default();
-        // SAFETY: The navigable is live.
-        unsafe { web_html_navigable_id(self.0.as_ptr(), &mut id) };
-        id
+        self.as_navigable_ref().id()
     }
 
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-bc, unless the navigable has been destroyed.
     pub(crate) fn active_browsing_context(&self) -> Option<CppBrowsingContext> {
-        // SAFETY: The navigable is live, and LibWeb returns null or a live browsing context.
-        let browsing_context = unsafe { web_html_navigable_active_browsing_context(self.0.as_ptr()) };
-        // SAFETY: The browsing context is live.
-        (!browsing_context.is_null()).then(|| unsafe { CppBrowsingContext::from_raw(browsing_context) })
+        let navigable = self.as_navigable_ref();
+        if navigable.has_been_destroyed() {
+            return None;
+        }
+        let browsing_context = navigable.as_local()?.active_browsing_context()?;
+        // SAFETY: The active document of the navigable keeps the browsing context alive.
+        Some(unsafe { CppBrowsingContext::from_raw(browsing_context.as_non_null().as_ptr()) })
     }
 
     /// Whether this process hosts the active document of the navigable.
     pub(crate) fn is_local(&self) -> bool {
-        // SAFETY: The navigable is live.
-        unsafe { web_html_navigable_is_local(self.0.as_ptr()) }
+        self.as_navigable_ref().as_local().is_some()
     }
 
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-window
     // NB: The navigable must be local.
     pub(crate) fn active_window(&self) -> Option<CppWindow> {
-        // SAFETY: The navigable is live, and LibWeb returns null or a live Window.
-        unsafe {
-            let window = web_html_navigable_active_window(self.0.as_ptr());
-            (!window.is_null()).then(|| CppWindow::from_raw(window))
-        }
+        let window = self.as_local_navigable_ref().active_window()?;
+        // SAFETY: The active document of the navigable keeps its WindowProxy alive, which keeps its [[Window]] alive.
+        Some(unsafe { CppWindow::from_raw(window.as_ptr()) })
     }
 
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-container-document
     pub(crate) fn container_document(&self) -> Option<CppDocument> {
-        // SAFETY: The navigable is live, and LibWeb returns null or a live document.
-        let document = unsafe { web_html_navigable_container_document(self.0.as_ptr()) };
-        // SAFETY: The document is live.
-        (!document.is_null()).then(|| unsafe { CppDocument::from_raw(document) })
+        self.as_navigable_ref().container_document().map(document_from)
     }
 
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#top-level-traversable
     pub(crate) fn is_top_level_traversable(&self) -> bool {
-        // SAFETY: The navigable is live.
-        unsafe { web_html_navigable_is_top_level_traversable(self.0.as_ptr()) }
+        self.as_navigable_ref().is_top_level_traversable()
     }
 
-    fn as_navigable_ref(&self) -> NavigableRef {
+    pub(crate) fn as_navigable_ref(&self) -> NavigableRef {
         // SAFETY: The cell keeps the navigable alive.
         unsafe { NavigableRef::from_cell(self.0.non_null()) }
+    }
+
+    // NB: The navigable must be local.
+    fn as_local_navigable_ref(&self) -> LocalNavigableRef {
+        self.as_navigable_ref().as_local().expect("the navigable is local")
     }
 
     pub(crate) fn is_in_a_destroyed_subtree(&self) -> bool {
@@ -263,8 +237,7 @@ impl CppNavigable {
 
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-target
     pub(crate) fn target_name(&self) -> Utf16String {
-        // SAFETY: The navigable is live, and LibWeb returns an owned string.
-        unsafe { Utf16String::from_raw_owned(web_html_navigable_target_name(self.0.as_ptr())) }
+        self.as_navigable_ref().target_name()
     }
 
     pub(crate) fn target_name_is(&self, name: &Utf16FlyString) -> bool {
@@ -281,6 +254,11 @@ impl CppNavigable {
         self.as_navigable_ref().active_document_origin()
     }
 
+    /// Whether the has cross-site ancestor of the relevant settings object of the active document is true.
+    pub(crate) fn active_document_has_cross_site_ancestor(&self) -> bool {
+        self.as_navigable_ref().active_document_has_cross_site_ancestor()
+    }
+
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
     // NB: The navigable must be local. The hints are for the window of a new top-level traversable.
     pub(crate) fn choose_a_navigable(
@@ -289,22 +267,15 @@ impl CppNavigable {
         no_opener: bool,
         hints: &WebViewHints,
     ) -> (Option<CppNavigable>, WindowType) {
-        let mut window_type = WindowType::ExistingOrNone;
-        // SAFETY: The navigable is live, the arguments are lent for the call, and LibWeb returns null or a live navigable.
-        unsafe {
-            let chosen = web_html_navigable_choose_a_navigable(
-                self.0.as_ptr(),
-                name.raw_identity(),
-                no_opener,
-                hints.popup,
-                hints.width.as_ref(),
-                hints.height.as_ref(),
-                hints.screen_x.as_ref(),
-                hints.screen_y.as_ref(),
-                &mut window_type,
-            );
-            ((!chosen.is_null()).then(|| Self::from_raw(chosen)), window_type)
-        }
+        // SAFETY: A navigable is used on the main thread.
+        let main_thread = unsafe { OnMainThreadByContract::new() };
+        let (chosen, window_type) =
+            dom_bindings::choose_a_navigable(main_thread, self.as_local_navigable_ref(), name, no_opener, hints);
+        // SAFETY: The chosen navigable is live.
+        (
+            chosen.map(|chosen| unsafe { Self::from_raw(chosen.as_ptr()) }),
+            window_type,
+        )
     }
 
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
@@ -349,8 +320,7 @@ impl CppNavigable {
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#is-closing
     // NB: The navigable must be local.
     pub(crate) fn is_closing(&self) -> bool {
-        // SAFETY: The navigable is live.
-        unsafe { web_html_navigable_is_closing(self.0.as_ptr()) }
+        self.as_local_navigable_ref().is_closing()
     }
 
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#is-closing
@@ -370,8 +340,7 @@ impl CppNavigable {
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#familiar-with
     // NB: The navigable must be local.
     pub(crate) fn is_familiar_with(&self, other: &CppNavigable) -> bool {
-        // SAFETY: Both navigables are live.
-        unsafe { web_html_navigable_is_familiar_with(self.0.as_ptr(), other.0.as_ptr()) }
+        self.as_navigable_ref().is_familiar_with(other.as_navigable_ref())
     }
 
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#definitely-close-a-top-level-traversable
@@ -386,6 +355,46 @@ impl CppNavigable {
     pub(crate) fn stop_loading(&self) {
         // SAFETY: The navigable is live.
         unsafe { web_html_navigable_stop_loading(self.0.as_ptr()) };
+    }
+
+    /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#ongoing-navigation
+    // NB: The navigable must be local.
+    pub(crate) fn has_ongoing_navigation_with_id(&self) -> bool {
+        matches!(
+            self.as_local_navigable_ref().ongoing_navigation(),
+            Some(OngoingNavigation::NavigationId(_))
+        )
+    }
+
+    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#inform-the-navigation-api-about-aborting-navigation
+    // NB: The navigable must be local.
+    pub(crate) fn inform_the_navigation_api_about_aborting_navigation(&self, vm: &Vm) {
+        // 1. If this algorithm is running on navigable's active window's relevant agent's event loop, then continue on to
+        //    the following steps. Otherwise, queue a global task on the navigation and traversal task source given
+        //    navigable's active window to run the following steps.
+        // NB: WebContent uses a single main-thread event loop, so the active window's relevant agent is always running on
+        //     the current event loop and we run the steps inline. Queuing here would defer the abort past the creation of
+        //     a new ongoing navigate event by a subsequent fire_a_push_replace_reload_navigate_event, causing the
+        //     deferred abort to cancel that newer event.
+
+        // AD-HOC: Not in the spec but subsequent steps will fail if the navigable doesn't have an active window.
+        let Some(active_window) = self.active_window() else {
+            return;
+        };
+
+        with_temporary_execution_context(active_window.realm(), || {
+            // 2. Let navigation be navigable's active window's navigation API.
+            let navigation = active_window.state().navigation(vm);
+
+            // 3. While navigation's ongoing navigate event is not null:
+            // NOTE: This is a loop, since abort the ongoing navigation can run JavaScript (e.g., via the navigateerror
+            //       event), which might start a new navigation. Since such a newly-started navigation will be superseded
+            //       by the completion of this navigation, it gets signaled to the navigation API as aborted.
+            while navigation.has_ongoing_navigate_event() {
+                // 1. Abort the ongoing navigation given navigation.
+                navigation.abort_the_ongoing_navigation(vm, None);
+            }
+        });
     }
 
     /// Reports the opener browsing context of the active browsing context to the Hub process.
@@ -407,8 +416,16 @@ impl CppNavigable {
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload
     pub(crate) fn reload(&self) {
         // SAFETY: The navigable is live.
-        unsafe { web_html_navigable_reload(self.0.as_ptr()) };
+        unsafe { web_html_local_navigable_reload(self.0.as_ptr()) };
     }
+}
+
+/// For LocalNavigable.cpp and Rust/src/html/navigable.rs.
+#[unsafe(no_mangle)]
+extern "C" fn web_html_inform_the_navigation_api_about_aborting_navigation(
+    navigable: &LentCppCell<cpp_class::LocalNavigable>,
+) {
+    CppNavigable::from_lent(navigable).inform_the_navigation_api_about_aborting_navigation(Vm::of_this_thread());
 }
 
 /// https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context
@@ -432,33 +449,41 @@ impl CppBrowsingContext {
         self.0.as_ptr()
     }
 
+    pub(crate) fn as_browsing_context_ref(&self) -> BrowsingContextRef {
+        // SAFETY: The browsing context is live, and this keeps it alive.
+        unsafe { BrowsingContextRef::from_cell(self.0.non_null()) }
+    }
+
     /// The active document, which stays that of the browsing context once its navigable has been destroyed.
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#active-document
     pub(crate) fn active_document(&self) -> Option<CppDocument> {
-        // SAFETY: The browsing context is live, and LibWeb returns null or a live document.
-        let document = unsafe { web_html_browsing_context_active_document(self.0.as_ptr()) };
-        // SAFETY: The document is live.
-        (!document.is_null()).then(|| unsafe { CppDocument::from_raw(document) })
+        self.as_browsing_context_ref().active_document().map(document_from)
+    }
+
+    /// The HTML::WindowProxy of the browsing context, that of the main world.
+    pub(crate) fn window_proxy(&self) -> NonNull<c_void> {
+        self.as_browsing_context_ref()
+            .window_proxy()
+            .expect("a browsing context has a WindowProxy once it is set up")
     }
 
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#is-popup
     pub(crate) fn set_is_popup(&self, is_popup: bool) {
-        // SAFETY: The browsing context is live.
-        unsafe { web_html_browsing_context_set_is_popup(self.0.as_ptr(), is_popup) };
+        self.as_browsing_context_ref().set_is_popup(is_popup);
     }
 
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#opener-browsing-context
     // NB: The HTML::WindowProxy of the opener browsing context, or null if there is none.
     pub(crate) fn opener_browsing_context_window_proxy(&self) -> *mut c_void {
-        // SAFETY: The browsing context is live.
-        unsafe { web_html_browsing_context_opener_browsing_context_window_proxy(self.0.as_ptr()) }
+        self.as_browsing_context_ref()
+            .opener_browsing_context_window_proxy()
+            .map_or(core::ptr::null_mut(), NonNull::as_ptr)
     }
 
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#opener-browsing-context
     pub(crate) fn set_opener_browsing_context(&self, opener: Option<&CppBrowsingContext>) {
-        let opener = opener.map_or(core::ptr::null_mut(), CppBrowsingContext::as_ptr);
-        // SAFETY: The browsing contexts are live.
-        unsafe { web_html_browsing_context_set_opener_browsing_context(self.0.as_ptr(), opener) };
+        self.as_browsing_context_ref()
+            .set_opener_browsing_context(opener.map(CppBrowsingContext::as_browsing_context_ref));
     }
 
     /// https://w3c.github.io/webdriver/#dfn-no-longer-open

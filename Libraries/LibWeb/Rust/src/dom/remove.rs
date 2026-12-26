@@ -39,10 +39,10 @@ use super::steps::removing_steps_do_nothing;
 use super::steps::try_finish_element_removing_steps;
 use super::traversal::run_node_iterator_pre_remove_steps;
 use super::tree::for_each_shadow_including_descendant;
-use super::tree::for_each_shadow_including_inclusive_descendant;
 use super::tree::shadow_including_inclusive_descendants;
 use super::tree_version::bump_dom_tree_version;
 use super::tree_version::dom_tree_version;
+use crate::css::state_invalidation::invalidate_after_form_control_left;
 use crate::css::state_invalidation::invalidate_after_subtree_holding_a_state_source_left;
 use crate::css::state_invalidation::subtree_holds_focus_within_source;
 use crate::css::style::departure_walk::record_first_children_disconnecting;
@@ -407,12 +407,11 @@ pub(super) fn detach_remaining_layout_nodes(main_thread: &mut MainThread<'_>, ro
 //     children are waiting to arrive, and shadow roots. Keep each subtree root as well since removing it
 //     can change the parent's emptiness or the document's hovered element.
 fn push_nodes_to_report(root: NodeRef, nodes: &mut RootedNodes<'_>) {
-    nodes.push(root);
-    for_each_shadow_including_descendant(root, &mut |node| {
-        if descendant_needs_removal_report(node) {
+    for node in shadow_including_inclusive_descendants(root) {
+        if node == root || descendant_needs_removal_report(node) {
             nodes.push(node);
         }
-    });
+    }
 }
 
 fn descendant_needs_removal_report(node: NodeRef) -> bool {
@@ -475,14 +474,14 @@ fn report_removal_of_children(main_thread: &mut MainThread<'_>, parent: NodeRef)
             a_child_contributes_to_layout_tree =
                 a_child_contributes_to_layout_tree || contributes_to_layout_tree(main_thread, child);
             let mut holds_a_navigable_container = false;
-            for_each_shadow_including_inclusive_descendant(child, &mut |node| {
+            for node in shadow_including_inclusive_descendants(child) {
                 if node == child || descendant_needs_removal_report(node) {
                     nodes.push(node);
                 }
                 if node.class_id().is_a(NodeClassId::NavigableContainer) {
                     holds_a_navigable_container = true;
                 }
-            });
+            }
             if holds_a_navigable_container {
                 break;
             }
@@ -611,10 +610,14 @@ fn run_removing_steps_for_subtree(
                 }
             }
         }
+        crate::editing::composition::clear_detached_marked_text(parent.document());
     }
+    // OPTIMIZATION: The controls of the subtree all left the same ancestors, which are looked at once for all controls
+    //               that leave before anything can run script.
+    let mut form_control_left = false;
     if steps_may_do_something(node)
         && (!parent_root.is_connected()
-            || !try_finish_element_removing_steps(main_thread, node, parent, IsSubtreeRoot::Yes))
+            || !try_finish_element_removing_steps(node, IsSubtreeRoot::Yes, &mut form_control_left))
     {
         cancel_animations_and_run_removing_steps(
             main_thread,
@@ -629,6 +632,9 @@ fn run_removing_steps_for_subtree(
     }
     // OPTIMIZATION: The transfer checked these steps already. Only the root checks for pointer lock.
     if descendants == DescendantRemoval::DisconnectOnly {
+        if form_control_left {
+            invalidate_after_form_control_left(main_thread, parent);
+        }
         return;
     }
     let is_parent_connected = parent.is_connected();
@@ -639,9 +645,13 @@ fn run_removing_steps_for_subtree(
     //     2. Run the removing steps with descendant, false, and parent.
     for_each_shadow_including_descendant(node, &mut |descendant| {
         if !steps_may_do_something(descendant)
-            || try_finish_element_removing_steps(main_thread, descendant, parent, IsSubtreeRoot::No)
+            || try_finish_element_removing_steps(descendant, IsSubtreeRoot::No, &mut form_control_left)
         {
             return;
+        }
+        // NB: The removing steps can run script, which must see that the controls so far have left.
+        if core::mem::take(&mut form_control_left) {
+            invalidate_after_form_control_left(main_thread, parent);
         }
         cancel_animations_and_run_removing_steps(
             main_thread,
@@ -653,6 +663,9 @@ fn run_removing_steps_for_subtree(
         );
         enqueue_disconnected_callback_reaction(main_thread, descendant, is_parent_connected);
     });
+    if form_control_left {
+        invalidate_after_form_control_left(main_thread, parent);
+    }
 }
 
 /// Runs the removing steps with `node`, after cancelling the CSS animations and transitions of a tracked element.

@@ -496,6 +496,7 @@ impl Compiler {
             .map(|(index, typed_handler)| {
                 let mut function = ssa::lowering::lower_handler(typed_handler)?;
                 function.exact_u32_arithmetic = self.options.profile == Profile::WebAssembly;
+                function.compares_shifted_tags = self.options.target.architecture == Architecture::Aarch64;
                 ssa::inline::inline_calls(&mut function, &ssa_inline_functions)?;
                 ssa::optimize::resolve_constants(&mut function, &constants);
                 Ok(HandlerTemplate {
@@ -841,6 +842,7 @@ const EXECUTABLE_DISPATCH_TABLE_INDEX = 112
 const VM_DISPATCH_TABLES = 16672
 const DISPATCH_TABLE_INDEX_MASK = 7
 const INT32_TAG = 0x7FFA
+const OBJECT_TAG = 0xFFF9
 const BOOLEAN_TAG = 0x7FF9
 const INT32_TAG_SHIFTED = 0x7FFA000000000000
 const NAN_BASE_TAG = 0x7FF8

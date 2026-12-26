@@ -115,6 +115,14 @@ fn memory_operands() {
 }
 
 #[test]
+#[should_panic(expected = "addresses have no 32-bit index registers")]
+fn index_registers_are_not_32_bits_wide() {
+    let mut address = indexed(RAX, RCX, Scale::One, 0);
+    address.index.as_mut().unwrap().width = IndexWidth::Low32;
+    bytes(|a| a.mov_rm(W64, RAX, &address));
+}
+
+#[test]
 #[should_panic(expected = "rsp cannot be an index register")]
 fn rsp_cannot_be_an_index() {
     bytes(|a| a.mov_rm(W64, RAX, &indexed(RAX, RSP, Scale::One, 0)));
@@ -504,6 +512,9 @@ mod macro_assembler {
     fn operations_are_legalized() {
         assert_encodings!(MacroAssembler, disassembler::x86_64, {
             "add rax, rbx" => |m| m.add64(RAX, RBX, RAX);
+            "lea ecx, [rdx+rsi]" => |m| m.add32(RCX, RDX, RSI);
+            "lea rcx, [rsi+r13]" => |m| m.add64(RCX, R13, RSI);
+            "lea rcx, [rsp+rsi]" => |m| m.add64(RCX, RSI, RSP);
             "mov r11, rbx; sub r11, rax; mov rax, r11" => |m| m.sub64(RAX, RBX, RAX);
             "mov ecx, edx; sub ecx, esi" => |m| m.sub32(RCX, RDX, RSI);
             "lea rax, [rbx+8]" => |m| m.add64_imm(RAX, RBX, 8);

@@ -21,8 +21,10 @@ pub enum LayoutUpdateReason {
     CanvasWidthOrHeightChange,
     DefaultPreferredSizeAttributeChange,
     HTMLVideoElementNaturalDimensionsChange,
+    ImplicitAnchorChange,
     MathMLAttributeChange,
     SVGResourceElementAttributeChange,
+    SVGNaturalSizeChange,
     SVGViewBoxChange,
 }
 
@@ -57,9 +59,9 @@ unsafe extern "C" {
         produces_line_box_fragment_when_empty: bool,
     );
     fn web_dom_set_needs_repaint(node: RawNodeRef);
-    fn web_dom_document_body_element_may_have_changed(document: RawNodeRef, has_body: bool);
     fn web_dom_set_needs_repaint_and_hit_test(node: RawNodeRef);
     fn web_dom_set_subtree_needs_repaint(node: RawNodeRef, backdrop: RepaintBackdrop);
+    fn web_dom_document_set_needs_to_record_display_list_and_hit_test(document: RawNodeRef);
 }
 
 /// Whether `node` has a layout box, or may turn out to have one once the frame in flight lands.
@@ -135,17 +137,15 @@ pub(crate) fn set_needs_repaint(_: &mut MainThread<'_>, node: NodeRef) {
     unsafe { web_dom_set_needs_repaint(node) };
 }
 
-/// Has the container of `document` paint again if the document has a body element now that it did not have before, and that
-/// ends its being render-blocked.
-pub(crate) fn document_body_element_may_have_changed(_: &mut MainThread<'_>, document: NodeRef, has_body: bool) {
-    // SAFETY: The document is live.
-    unsafe { web_dom_document_body_element_may_have_changed(document, has_body) };
-}
-
 /// Has `node` paint again as [`set_needs_repaint`] does, and what it answers hit tests with be recorded again too.
 pub(crate) fn set_needs_repaint_and_hit_test(_: &mut MainThread<'_>, node: NodeRef) {
     // SAFETY: The node is live.
     unsafe { web_dom_set_needs_repaint_and_hit_test(node) };
+}
+
+pub(super) fn set_needs_to_record_display_list_and_hit_test(_: &mut MainThread<'_>, document: NodeRef) {
+    // SAFETY: The document is live.
+    unsafe { web_dom_document_set_needs_to_record_display_list_and_hit_test(document) };
 }
 
 /// Has the box of `node` and all those below it paint again and answer hit tests anew.

@@ -1,5 +1,8 @@
 /*
  * Copyright (c) 2026-present, Shannon Booth <shannon@serenityos.org>
+ * Copyright (c) 2022-2024, Andreas Kling <andreas@ladybird.org>
+ * Copyright (c) 2023-2025, Aliaksandr Kalenik <kalenik.aliaksandr@gmail.com>
+ * Copyright (c) 2025, Luke Wilde <luke@ladybird.org>
  * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
@@ -7,72 +10,127 @@
 
 //! Navigables, https://html.spec.whatwg.org/multipage/document-sequences.html#navigable
 //!
-//! C++ embeds a [`NavigableCore`] in every HTML::Navigable, and keeps the rest of the state of a navigable.
+//! C++ embeds a [`NavigableCore`] in every HTML::Navigable and a [`LocalNavigableCore`] in every HTML::LocalNavigable,
+//! and keeps the rest of the state of a navigable.
 
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libgc_api::Trace;
 use libgc_api::capi::GCVisitor;
+use libgc_api::{ForeignCellRoot, Trace, WeakImpl};
 use liburl_rust::{
     BasicParseOptions, FfiOrigin, RustUrl, Url, basic_parse,
     origin::{OpaqueOriginKind, Origin},
     url::ExcludeFragment,
 };
+use libwebcommon_rust::html::cross_process_id::CrossProcessId;
 use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 
+use super::browsing_context::{BrowsingContextRef, RawNullableBrowsingContextRef};
 use super::navigable_container::{node_navigable, url_matches_about_blank, url_matches_about_srcdoc};
-use super::speculative_html_parser::document_origin;
+use super::web_view_hints::WebViewHints;
+use super::window_proxy::WindowProxyCore;
 use crate::crypto::crypto::generate_random_uuid;
 use crate::dom::bindings::main_thread_and_node as main_thread_and_node_of_call;
+use crate::dom::document::{inclusive_ancestor_navigables, inclusive_descendant_navigables, is_fully_active};
+use crate::dom::document_load_event_delayer::{DocumentLoadEventDelayer, anything_is_delaying_the_load_event};
+use crate::dom::hooks;
 use crate::dom::node::NodeCell;
-use crate::dom::node_core::NodeMember;
+use crate::dom::node_core::{DocumentLoadingFlag, DocumentMember, NodeMember};
 use crate::dom::node_ref::{NodeRef, NullableNodeRef, RawNodeRef, RawNullableNodeRef};
+use crate::dom::prefix::OpaqueCxx;
 use crate::dom::trace::WrappableMember;
 use crate::stage::{MainThread, OnMainThread};
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
 /// Receives a URL::FFI::FfiOrigin or URL::FFI::RustUrl that C++ lends for the call.
-pub(super) type ReceiveLentValue = unsafe extern "C" fn(context: *mut c_void, value: *const c_void);
+pub(crate) type ReceiveLentValue = unsafe extern "C" fn(context: *mut c_void, value: *const c_void);
+
+pub(crate) type ReceiveNavigable = unsafe extern "C" fn(context: *mut c_void, navigable: RawNavigableRef);
 
 unsafe extern "C" {
-    /// The core of `navigable`, which lives as long as the navigable.
-    fn web_html_navigable_core(navigable: RawNavigableRef) -> NonNull<NavigableCore>;
-    /// Whether `navigable` is an HTML::LocalNavigable.
-    fn web_html_navigable_is_local(navigable: RawNavigableRef) -> bool;
     fn web_html_navigable_set_has_been_destroyed(navigable: RawNavigableRef);
-    fn web_html_local_navigable_stop_delaying_load_events(navigable: RawLocalNavigableRef);
-    fn web_html_inform_the_navigation_api_about_child_navigable_destruction(navigable: RawLocalNavigableRef);
-    /// The active document of `navigable`, or null.
-    fn web_html_local_navigable_active_document(navigable: RawLocalNavigableRef) -> RawNullableNodeRef;
-    fn web_html_navigable_inform_the_navigation_api_about_aborting_navigation(navigable: RawLocalNavigableRef);
-    /// The first return value of applying the rules for choosing a navigable, or null. `name` is the raw word of a string.
-    fn web_html_local_navigable_choose_a_navigable(
+    /// `navigable` must be an HTML::RemoteNavigable.
+    fn web_html_remote_navigable_for_each_child_navigable(
+        navigable: RawNavigableRef,
+        context: *mut c_void,
+        receive: ReceiveNavigable,
+    );
+    fn web_html_local_navigable_report_state_to_remote_container(navigable: RawLocalNavigableRef);
+    /// Tells the Hub process that the navigation of `navigable` with the ID `navigation_id`, the raw word of a string,
+    /// stopped.
+    fn web_html_local_navigable_report_navigation_stopped(navigable: RawLocalNavigableRef, navigation_id: usize);
+    fn web_html_local_navigable_should_block_pop_ups(navigable: RawLocalNavigableRef) -> bool;
+    /// Writes `window_type`, and returns a web view to pass to [`web_html_create_a_new_top_level_traversable`] once, or
+    /// returns null. `name` is the raw word of a string.
+    fn web_html_local_navigable_request_a_new_web_view(
         navigable: RawLocalNavigableRef,
         name: usize,
         no_opener: bool,
         activate_tab: ActivateTab,
+        hints: &FfiWebViewHints<'_>,
+        window_type: &mut WindowType,
+    ) -> *mut c_void;
+    fn web_html_create_a_new_top_level_traversable(
+        web_view: NonNull<c_void>,
+        opener: RawNullableBrowsingContextRef,
+        popup_sandboxing_flags: SandboxingFlagSet,
+    ) -> RawLocalNavigableRef;
+    /// `navigable` must be an HTML::LocalTraversableNavigable.
+    fn web_html_local_navigable_set_is_created_by_web_content(
+        navigable: RawLocalNavigableRef,
+        is_created_by_web_content: bool,
+    );
+    /// The target name of `navigable`, a string that the caller owns.
+    fn web_html_navigable_target_name(navigable: RawNavigableRef) -> usize;
+    /// Calls `receive` with the navigable that each top-level browsing context in the group of that of `navigable`, a
+    /// top-level traversable, is active in.
+    fn web_html_navigable_for_each_top_level_navigable_in_browsing_context_group(
+        navigable: RawNavigableRef,
+        context: *mut c_void,
+        receive: ReceiveNavigable,
+    );
+    /// `navigable` must be an HTML::RemoteNavigable.
+    fn web_html_remote_navigable_active_browsing_context_is_auxiliary(navigable: RawNavigableRef) -> bool;
+    /// The navigable that the opener browsing context of the active browsing context of `navigable`, which must be an
+    /// HTML::RemoteNavigable, is active in, or null.
+    fn web_html_remote_navigable_active_browsing_context_opener_navigable(
+        navigable: RawNavigableRef,
     ) -> RawNullableNavigableRef;
-    /// The active HTML::WindowProxy of `navigable`, or null.
-    fn web_html_navigable_active_window_proxy(navigable: RawNavigableRef) -> *mut c_void;
-    fn web_html_navigable_delays_the_load_event_of_its_container(navigable: RawNavigableRef) -> bool;
-    /// Calls `receive` with the URL of the active document of `navigable`, if it has one.
-    fn web_html_navigable_active_document_url(
+    /// The active HTML::WindowProxy of `navigable`, which must be an HTML::RemoteNavigable.
+    fn web_html_remote_navigable_active_window_proxy(navigable: RawNavigableRef) -> *mut c_void;
+    /// `navigable` must be an HTML::RemoteNavigable.
+    fn web_html_remote_navigable_delays_the_load_event_of_its_container(navigable: RawNavigableRef) -> bool;
+    /// Calls `receive` with the URL of the active document of `navigable`, which must be an HTML::RemoteNavigable.
+    fn web_html_remote_navigable_active_document_url(
         navigable: RawNavigableRef,
         context: *mut c_void,
         receive: ReceiveLentValue,
     );
-    /// Calls `receive` with the origin of the active document of `navigable`, if it has one.
-    fn web_html_navigable_active_document_origin(
+    /// Calls `receive` with the origin of the active document of `navigable`, which must be an HTML::RemoteNavigable.
+    fn web_html_remote_navigable_active_document_origin(
         navigable: RawNavigableRef,
         context: *mut c_void,
         receive: ReceiveLentValue,
     );
-    /// The one permitted sandboxed navigator of the active browsing context of `navigable`, or null.
-    fn web_html_navigable_one_permitted_sandboxed_navigator(navigable: RawNavigableRef) -> RawNullableNavigableRef;
+    /// The currently focused area that the focused navigable of the page shows below `navigable`, or null.
+    fn web_html_navigable_currently_focused_area_shown_by_focused_navigable(
+        navigable: RawNavigableRef,
+    ) -> RawNullableNodeRef;
+    /// `navigable` must be an HTML::RemoteNavigable.
+    fn web_html_remote_navigable_active_document_sandboxing_flag_set(navigable: RawNavigableRef) -> SandboxingFlagSet;
+    /// `navigable` must be an HTML::RemoteNavigable.
+    fn web_html_remote_navigable_active_document_has_cross_site_ancestor(navigable: RawNavigableRef) -> bool;
+    /// `navigable` must be an HTML::RemoteNavigable.
+    fn web_html_remote_navigable_active_document_is_fully_active(navigable: RawNavigableRef) -> bool;
+    /// The one permitted sandboxed navigator of the active browsing context of `navigable`, which must be an
+    /// HTML::RemoteNavigable, or null.
+    fn web_html_remote_navigable_one_permitted_sandboxed_navigator(
+        navigable: RawNavigableRef,
+    ) -> RawNullableNavigableRef;
     fn web_html_snapshot_source_snapshot_params(source_document: RawNullableNodeRef) -> SourceSnapshotParams;
     /// Asks the browser process to keep the blob URL entry of `url`, a URL::FFI::RustUrl.
     fn web_html_retain_blob_url_entry(source_document: RawNodeRef, navigable: RawNavigableRef, url: *const c_void);
@@ -92,6 +150,29 @@ pub enum UserNavigationInvolvement {
     BrowserUI,
     Activation,
     None,
+}
+
+/// The windowType that the rules for choosing a navigable return, laid out as HTML::WindowType.
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowType {
+    ExistingOrNone,
+    NewAndUnrestricted,
+    NewWithNoOpener,
+}
+
+#[repr(C)]
+pub struct FfiWebViewHints<'a> {
+    popup: bool,
+    width: Option<&'a i32>,
+    height: Option<&'a i32>,
+    screen_x: Option<&'a i32>,
+    screen_y: Option<&'a i32>,
+}
+
+struct NewWebView {
+    web_view: NonNull<c_void>,
+    window_type: WindowType,
 }
 
 /// Laid out as HTML::ActivateTab.
@@ -254,10 +335,38 @@ impl NavigableMember {
     }
 }
 
+/// C++ reads the field as a GC::WeakImpl const*.
+#[repr(transparent)]
+pub struct WeakNavigableMember(Cell<Option<WeakImpl>>);
+
+impl WeakNavigableMember {
+    pub(crate) const fn null() -> Self {
+        Self(Cell::new(None))
+    }
+
+    pub(crate) fn get(&self) -> Option<LocalNavigableRef> {
+        // SAFETY: Only this module writes the field, never while it is read, and on the main thread.
+        let weak = unsafe { &*self.0.as_ptr() };
+        // SAFETY: The cell of a live weak reference is a live local navigable.
+        weak.as_ref()?
+            .cell()
+            .map(|cell| LocalNavigableRef(unsafe { NavigableRef::from_cell(cell) }))
+    }
+
+    pub(crate) fn set(&self, _: &MainThread<'_>, navigable: Option<LocalNavigableRef>) {
+        // SAFETY: The navigable is a live cell, and the caller is on the main thread, which owns the heap.
+        let weak = navigable.map(|navigable| unsafe { WeakImpl::for_cell(navigable.0.0) });
+        drop(self.0.replace(weak));
+    }
+}
+
 /// The state of a navigable that Rust keeps.
 #[derive(Trace)]
 #[repr(C)]
 pub struct NavigableCore {
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-id
+    #[gc(untraced)]
+    id: Cell<CrossProcessId>,
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-parent
     parent: NavigableMember,
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-container
@@ -265,6 +374,72 @@ pub struct NavigableCore {
     /// https://github.com/whatwg/html/issues/9690
     #[gc(untraced)]
     has_been_destroyed: Cell<bool>,
+    #[gc(untraced)]
+    is_local: Cell<bool>,
+}
+
+/// The start of every HTML::Navigable.
+#[repr(C)]
+pub struct NavigablePrefix {
+    cell: OpaqueCxx<u64, 2>,
+    core: NavigableCore,
+    page: OpaqueCxx<u64, 1>,
+}
+
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#ongoing-navigation
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OngoingNavigation {
+    NavigationId(Utf16String),
+    Traversal,
+}
+
+#[repr(transparent)]
+pub struct OngoingNavigationField(Cell<Option<Box<OngoingNavigation>>>);
+
+const _: () = assert!(size_of::<OngoingNavigationField>() == size_of::<*const c_void>());
+
+impl OngoingNavigationField {
+    fn get(&self) -> Option<OngoingNavigation> {
+        let ongoing_navigation = self.0.take();
+        let copy = ongoing_navigation.as_deref().cloned();
+        self.0.set(ongoing_navigation);
+        copy
+    }
+
+    fn set(&self, ongoing_navigation: Option<OngoingNavigation>) {
+        self.0.set(ongoing_navigation.map(Box::new));
+    }
+}
+
+#[repr(transparent)]
+pub struct LoadEventDelayerField(Cell<Option<Box<DocumentLoadEventDelayer>>>);
+
+const _: () = assert!(size_of::<LoadEventDelayerField>() == size_of::<*const c_void>());
+
+#[derive(Trace)]
+#[repr(C)]
+pub struct LocalNavigableCore {
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-document
+    // AD-HOC: Held here rather than by the active session history entry.
+    active_document: DocumentMember,
+    /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#ongoing-navigation
+    #[gc(untraced)]
+    ongoing_navigation: OngoingNavigationField,
+    #[gc(untraced)]
+    container_document_load_event_delayer: LoadEventDelayerField,
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#delaying-load-events-mode
+    #[gc(untraced)]
+    is_delaying_load_events: Cell<bool>,
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#is-closing
+    #[gc(untraced)]
+    is_closing: Cell<bool>,
+}
+
+/// The start of every HTML::LocalNavigable.
+#[repr(C)]
+pub struct LocalNavigablePrefix {
+    navigable: NavigablePrefix,
+    core: LocalNavigableCore,
 }
 
 impl NavigableRef {
@@ -281,13 +456,24 @@ impl NavigableRef {
     }
 
     fn core(&self) -> &NavigableCore {
-        // SAFETY: The navigable is live, and keeps its core.
-        unsafe { web_html_navigable_core(*self).as_ref() }
+        // SAFETY: The navigable is live, and every Navigable starts with a NavigablePrefix, which Navigable.cpp asserts.
+        unsafe { &self.0.cast::<NavigablePrefix>().as_ref().core }
     }
 
-    pub(super) fn as_local(self) -> Option<LocalNavigableRef> {
-        // SAFETY: The navigable is live.
-        unsafe { web_html_navigable_is_local(self) }.then_some(LocalNavigableRef(self))
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-id
+    pub fn id(self) -> CrossProcessId {
+        self.core().id.get()
+    }
+
+    pub fn as_local(self) -> Option<LocalNavigableRef> {
+        self.core().is_local.get().then_some(LocalNavigableRef(self))
+    }
+
+    /// # Safety
+    ///
+    /// The navigable must be an HTML::LocalNavigable.
+    pub unsafe fn as_local_unchecked(self) -> LocalNavigableRef {
+        LocalNavigableRef(self)
     }
 
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-parent
@@ -309,8 +495,15 @@ impl NavigableRef {
         self.core().container.set(container.map(NodeRef::pointer));
     }
 
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-container-document
+    pub fn container_document(self) -> Option<NodeRef> {
+        // 1. If navigable's container is null, then return null.
+        // 2. Return navigable's container's node document.
+        self.container().map(NodeRef::document)
+    }
+
     /// https://github.com/whatwg/html/issues/9690
-    pub(super) fn has_been_destroyed(self) -> bool {
+    pub fn has_been_destroyed(self) -> bool {
         self.core().has_been_destroyed.get()
     }
 
@@ -321,11 +514,40 @@ impl NavigableRef {
     }
 
     /// The navigable and its ancestors, from the innermost one out.
-    fn inclusive_ancestors(self) -> impl Iterator<Item = NavigableRef> {
+    pub(crate) fn inclusive_ancestors(self) -> impl Iterator<Item = NavigableRef> {
         core::iter::successors(Some(self), |navigable| navigable.parent())
     }
 
-    fn is_ancestor_of(self, other: NavigableRef) -> bool {
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#inclusive-descendant-navigables
+    pub(crate) fn active_document_inclusive_descendant_navigables(self) -> Vec<ForeignCellRoot> {
+        if let Some(navigable) = self.as_local() {
+            // AD-HOC: Skip a navigable that doesn't have an active document.
+            return navigable
+                .active_document()
+                .map_or_else(Vec::new, inclusive_descendant_navigables);
+        }
+
+        // NB: The Hub process replicates the subtree of a navigable that another process hosts.
+        let mut navigables = vec![root_navigable(self)];
+        // SAFETY: The navigable is live, and another process hosts it.
+        let children = root_navigables(|context, receive| unsafe {
+            web_html_remote_navigable_for_each_child_navigable(self, context, receive);
+        });
+        for child in &children {
+            navigables.extend(rooted_navigable(child).active_document_inclusive_descendant_navigables());
+        }
+        navigables
+    }
+
+    pub(crate) fn active_document_is_fully_active(self) -> bool {
+        match self.as_local() {
+            Some(navigable) => navigable.active_document().is_some_and(is_fully_active),
+            // SAFETY: The navigable is live, and another process hosts it.
+            None => unsafe { web_html_remote_navigable_active_document_is_fully_active(self) },
+        }
+    }
+
+    pub(super) fn is_ancestor_of(self, other: NavigableRef) -> bool {
         other.inclusive_ancestors().skip(1).any(|ancestor| ancestor == self)
     }
 
@@ -352,78 +574,607 @@ impl NavigableRef {
     }
 
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#top-level-traversable
-    pub(super) fn is_top_level_traversable(self) -> bool {
+    pub fn is_top_level_traversable(self) -> bool {
         // A top-level traversable is a traversable navigable with a null parent.
         // NB: Every navigable with a null parent is a traversable navigable.
         self.parent().is_none()
     }
 
-    fn active_document_url(self) -> Option<Url> {
-        // SAFETY: The navigable is live.
-        receive_from(|context| unsafe { web_html_navigable_active_document_url(self, context, receive_url) })
+    pub(crate) fn active_document_url(self) -> Option<Url> {
+        match self.as_local() {
+            Some(navigable) => navigable
+                .active_document()
+                .map(|document| Url::clone(&document.document_core().url.get())),
+            // SAFETY: The navigable is live, and another process hosts it.
+            None => receive_from(|context| unsafe {
+                web_html_remote_navigable_active_document_url(self, context, receive_url);
+            }),
+        }
     }
 
     pub fn active_document_origin(self) -> Option<Origin> {
-        // SAFETY: The navigable is live.
-        receive_from(|context| unsafe { web_html_navigable_active_document_origin(self, context, receive_origin) })
+        match self.as_local() {
+            Some(navigable) => navigable
+                .active_document()
+                .map(|document| Origin::clone(&document.document_core().origin.get())),
+            // SAFETY: The navigable is live, and another process hosts it.
+            None => receive_from(|context| unsafe {
+                web_html_remote_navigable_active_document_origin(self, context, receive_origin);
+            }),
+        }
+    }
+
+    pub(super) fn currently_focused_area_shown_by_focused_navigable(self) -> Option<NodeRef> {
+        // SAFETY: The navigable is live, and the document of the focused area keeps it alive.
+        unsafe { web_html_navigable_currently_focused_area_shown_by_focused_navigable(self) }.into()
+    }
+
+    pub(crate) fn active_document_sandboxing_flag_set(self) -> SandboxingFlagSet {
+        match self.as_local() {
+            Some(navigable) => navigable
+                .active_document()
+                .map_or_else(SandboxingFlagSet::default, |document| {
+                    document.document_core().active_sandboxing_flag_set()
+                }),
+            // SAFETY: The navigable is live, and another process hosts it.
+            None => unsafe { web_html_remote_navigable_active_document_sandboxing_flag_set(self) },
+        }
+    }
+
+    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#script-settings-for-window-objects:concept-settings-object-has-cross-site-ancestor
+    // NB: Run with the navigable as window's navigable, which is null while a navigation that reuses the Window of an
+    //     initial about:blank populates its next document, and once the navigable is destroyed.
+    pub fn active_document_has_cross_site_ancestor(self) -> bool {
+        let Some(navigable) = self.as_local() else {
+            // SAFETY: The navigable is live, and another process hosts it.
+            return unsafe { web_html_remote_navigable_active_document_has_cross_site_ancestor(self) };
+        };
+
+        // NB: A navigable whose document was destroyed has no active document, while the navigables of iframes removed as
+        //     that document unloaded still have theirs. Conservatively treat it as a third-party context.
+        let Some(active_document) = navigable.active_document() else {
+            return true;
+        };
+
+        // 1. If window's navigable's parent is null, then return false.
+        let Some(parent) = navigable.parent() else {
+            return false;
+        };
+
+        // 2. Let parentDocument be window's navigable's parent's active document.
+        // 3. If parentDocument's relevant settings object's has cross-site ancestor is true, then return true.
+        if parent.active_document_has_cross_site_ancestor() {
+            return true;
+        }
+
+        // 4. If parentDocument's origin is not same site with window's associated Document's origin, then return true.
+        let parent_document_origin = parent
+            .active_document_origin()
+            .expect("the parent of a navigable has an active document");
+        if !parent_document_origin.is_same_site(&active_document.document_core().origin.get()) {
+            return true;
+        }
+
+        // 5. Return false.
+        false
     }
 
     /// The active HTML::WindowProxy of the navigable, or null.
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-wp
     pub fn active_window_proxy(self) -> *mut c_void {
-        // SAFETY: The navigable is live.
-        unsafe { web_html_navigable_active_window_proxy(self) }
+        match self.as_local() {
+            // A navigable's active WindowProxy is its active browsing context's associated WindowProxy.
+            Some(navigable) => navigable
+                .active_browsing_context()
+                .and_then(BrowsingContextRef::window_proxy)
+                .map_or(core::ptr::null_mut(), NonNull::as_ptr),
+            // SAFETY: The navigable is live, and another process hosts it.
+            None => unsafe { web_html_remote_navigable_active_window_proxy(self) },
+        }
     }
 
+    /// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#potentially-delays-the-load-event
     pub(super) fn delays_the_load_event_of_its_container(self) -> bool {
-        // SAFETY: The navigable is live.
-        unsafe { web_html_navigable_delays_the_load_event_of_its_container(self) }
+        let Some(navigable) = self.as_local() else {
+            // SAFETY: The navigable is live, and another process hosts it.
+            return unsafe { web_html_remote_navigable_delays_the_load_event_of_its_container(self) };
+        };
+
+        // AD-HOC: A destroyed document leaves its navigable without an active document until the next one is activated
+        //         or the navigable itself goes away, which the specification has no state for. A document that does not
+        //         exist is not ready for post-load tasks.
+        let Some(document) = navigable.active_document() else {
+            return true;
+        };
+
+        // - element's content navigable's active document is not ready for post-load tasks;
+        // AD-HOC: A document whose parser was aborted never becomes ready for post-load tasks, since only parsing to the
+        //         end makes it ready, so it would delay its container's load event forever. It stops delaying it instead.
+        if !document.document_core().is_ready_for_post_load_tasks()
+            && !document
+                .document_core()
+                .has_loading_flag(DocumentLoadingFlag::ActiveParserWasAborted)
+        {
+            return true;
+        }
+
+        // - element's content navigable's is delaying load events is true; or
+        if navigable.local_core().is_delaying_load_events.get() {
+            return true;
+        }
+
+        // - anything is delaying the load event of element's content navigable's active document.
+        anything_is_delaying_the_load_event(document)
+    }
+
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-target
+    pub fn target_name(self) -> Utf16String {
+        // SAFETY: The navigable is live, and C++ returns an owned string.
+        unsafe { Utf16String::from_raw_owned(web_html_navigable_target_name(self)) }
+    }
+
+    fn active_browsing_context_is_auxiliary(self) -> bool {
+        match self.as_local() {
+            Some(navigable) => navigable
+                .active_browsing_context()
+                .is_some_and(BrowsingContextRef::is_auxiliary),
+            // SAFETY: The navigable is live, and another process hosts it.
+            None => unsafe { web_html_remote_navigable_active_browsing_context_is_auxiliary(self) },
+        }
+    }
+
+    fn active_browsing_context_opener_navigable(self) -> Option<NavigableRef> {
+        match self.as_local() {
+            Some(navigable) => navigable.active_browsing_context()?.opener_navigable(),
+            // SAFETY: The navigable is live, and another process hosts it.
+            None => unsafe { web_html_remote_navigable_active_browsing_context_opener_navigable(self) }.into(),
+        }
+    }
+
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#familiar-with
+    // AD-HOC: Stated on the navigables whose active browsing contexts are compared, since the browsing context of a
+    //         navigable another process hosts is there, while what the algorithm needs is replicated here.
+    pub fn is_familiar_with(self, other: NavigableRef) -> bool {
+        // A browsing context A is familiar with a second browsing context B if the following algorithm returns true:
+        let a = self;
+        let b = other;
+        let a_origin = a
+            .active_document_origin()
+            .expect("the navigable has an active document");
+
+        // 1. If A's active document's origin is same origin with B's active document's origin, then return true.
+        if b.active_document_origin()
+            .is_some_and(|b_origin| a_origin.is_same_origin(&b_origin))
+        {
+            return true;
+        }
+
+        // 2. If A's top-level browsing context is B, then return true.
+        if a.top_level_traversable() == b {
+            return true;
+        }
+
+        // 3. If B is an auxiliary browsing context and A is familiar with B's opener browsing context, then return true.
+        if b.active_browsing_context_is_auxiliary()
+            && b.active_browsing_context_opener_navigable()
+                .is_some_and(|opener_navigable| a.is_familiar_with(opener_navigable))
+        {
+            return true;
+        }
+
+        // 4. If there exists an ancestor browsing context of B whose active document has the same origin as the active
+        //    document of A, then return true.
+        // NOTE: This includes the case where A is an ancestor browsing context of B.
+
+        // If B's active document is not fully active then it cannot have ancestor browsing context
+        if !b.active_document_is_fully_active() {
+            return false;
+        }
+
+        if b.inclusive_ancestors().skip(1).any(|ancestor| {
+            ancestor
+                .active_document_origin()
+                .expect("the parent of a navigable has an active document")
+                .is_same_origin(&a_origin)
+        }) {
+            return true;
+        }
+
+        // 5. Return false.
+        false
     }
 
     fn one_permitted_sandboxed_navigator(self) -> Option<NavigableRef> {
-        // SAFETY: The navigable is live.
-        unsafe { web_html_navigable_one_permitted_sandboxed_navigator(self) }.into()
+        match self.as_local() {
+            Some(navigable) => navigable
+                .active_browsing_context()?
+                .one_permitted_sandboxed_navigator_navigable(),
+            // SAFETY: The navigable is live, and another process hosts it.
+            None => unsafe { web_html_remote_navigable_one_permitted_sandboxed_navigator(self) }.into(),
+        }
     }
 }
 
 impl LocalNavigableRef {
-    /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-document
-    pub(super) fn active_document(self) -> Option<NodeRef> {
-        // SAFETY: The navigable is live, and keeps its active document alive.
-        unsafe { web_html_local_navigable_active_document(self) }.into()
+    fn local_core(&self) -> &LocalNavigableCore {
+        // SAFETY: The navigable is live, and every LocalNavigable starts with a LocalNavigablePrefix, which
+        //         LocalNavigable.cpp asserts.
+        unsafe { &self.0.0.cast::<LocalNavigablePrefix>().as_ref().core }
     }
 
-    /// The first return value of applying the rules for choosing a navigable given `name`, the navigable and `no_opener`.
-    /// https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
-    pub(super) fn choose_a_navigable(
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-document
+    pub(crate) fn active_document(self) -> Option<NodeRef> {
+        // SAFETY: The navigable keeps its active document alive.
+        self.local_core()
+            .active_document
+            .get()
+            .map(|document| unsafe { NodeRef::from_pointer(document) })
+    }
+
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-bc
+    pub fn active_browsing_context(self) -> Option<BrowsingContextRef> {
+        // A navigable's active browsing context is its active document's browsing context.
+        self.active_document()?.document_core().browsing_context()
+    }
+
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-window
+    pub fn active_window(self) -> Option<NonNull<c_void>> {
+        // A navigable's active window is its active WindowProxy's [[Window]].
+        let window_proxy = self.active_browsing_context()?.window_proxy()?;
+        // SAFETY: The active browsing context of the navigable keeps its WindowProxy alive.
+        unsafe { WindowProxyCore::of(window_proxy) }.window()
+    }
+
+    fn request_a_new_web_view(
         self,
-        _: &mut MainThread<'_>,
         name: &Utf16String,
         no_opener: bool,
         activate_tab: ActivateTab,
-    ) -> Option<NavigableRef> {
-        // SAFETY: The navigable is live, and the name lives for the call.
-        unsafe { web_html_local_navigable_choose_a_navigable(self, name.raw_identity(), no_opener, activate_tab) }
-            .into()
+        hints: &WebViewHints,
+    ) -> Option<NewWebView> {
+        let hints = FfiWebViewHints {
+            popup: hints.popup,
+            width: hints.width.as_ref(),
+            height: hints.height.as_ref(),
+            screen_x: hints.screen_x.as_ref(),
+            screen_y: hints.screen_y.as_ref(),
+        };
+        let mut window_type = WindowType::ExistingOrNone;
+        // SAFETY: The navigable is live, and the name and the hints live for the call.
+        let web_view = unsafe {
+            web_html_local_navigable_request_a_new_web_view(
+                self,
+                name.raw_identity(),
+                no_opener,
+                activate_tab,
+                &hints,
+                &mut window_type,
+            )
+        };
+        NonNull::new(web_view).map(|web_view| NewWebView { web_view, window_type })
     }
 
-    /// Clears the "is delaying load events" flag of the navigable.
-    pub(super) fn stop_delaying_load_events(self) {
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
+    pub(crate) fn choose_a_navigable(
+        self,
+        main_thread: &mut MainThread<'_>,
+        name: &Utf16String,
+        no_opener: bool,
+        activate_tab: ActivateTab,
+        hints: &WebViewHints,
+    ) -> (Option<NavigableRef>, WindowType) {
+        // 1. Let chosen be null.
+        let mut chosen = None;
+
+        // 2. Let windowType be "existing or none".
+        let mut window_type = WindowType::ExistingOrNone;
+
+        // 3. Let sandboxingFlagSet be currentNavigable's active document's active sandboxing flag set.
+        let sandboxing_flag_set = self.active_document_sandboxing_flag_set();
+
+        // 4. If name is the empty string or an ASCII case-insensitive match for "_self", then set chosen to currentNavigable.
+        if name.is_empty() || name.as_units().eq_ignore_ascii_case("_self") {
+            chosen = Some(*self);
+        }
+        // 5. Otherwise, if name is an ASCII case-insensitive match for "_parent", set chosen to currentNavigable's parent,
+        //    if any, and currentNavigable otherwise.
+        else if name.as_units().eq_ignore_ascii_case("_parent") {
+            chosen = Some(self.parent().unwrap_or(*self));
+        }
+        // 6. Otherwise, if name is an ASCII case-insensitive match for "_top", set chosen to currentNavigable's traversable
+        //    navigable.
+        else if name.as_units().eq_ignore_ascii_case("_top") {
+            chosen = Some(self.top_level_traversable());
+        }
+        // 7. Otherwise, if name is not an ASCII case-insensitive match for "_blank", then set chosen to the result of
+        //    finding a navigable by target name given name and currentNavigable.
+        else if !name.as_units().eq_ignore_ascii_case("_blank") {
+            chosen = self.find_a_navigable_by_target_name(name);
+        }
+
+        // 8. If chosen is null, then a new top-level traversable is being requested, and what happens depends on the user
+        //    agent's configuration and abilities — it is determined by the rules given for the first applicable option
+        //    from the following list:
+        if chosen.is_none() {
+            // --> If currentNavigable's active window does not have transient activation and the user agent has been
+            //     configured to not show popups (i.e., the user agent has a "popup blocker" enabled)
+            if let Some(active_window) = self.active_window()
+                && !hooks::has_transient_activation(main_thread, active_window)
+                // SAFETY: The navigable is live.
+                && unsafe { web_html_local_navigable_should_block_pop_ups(self) }
+            {
+                // FIXME: The user agent may inform the user that a popup has been blocked.
+                ak::dbgln!("Pop-up blocked!");
+            }
+            // --> If sandboxingFlagSet has the sandboxed auxiliary navigation browsing context flag set
+            else if sandboxing_flag_set.contains(SandboxingFlagSet::SANDBOXED_AUXILIARY_NAVIGATION) {
+                // FIXME: The user agent may report to a developer console that a popup has been blocked.
+                ak::dbgln!("Pop-up blocked!");
+            }
+            // --> If the user agent has been configured such that in this instance it will create a new top-level traversable
+            // NB: The Hub process runs this branch for the traversable it creates, and returns windowType. The renderer
+            //     runs it too, for its page of the traversable.
+            else if let Some(NewWebView {
+                web_view,
+                window_type: new_window_type,
+            }) = self.request_a_new_web_view(name, no_opener, activate_tab, hints)
+            {
+                // 1. Consume user activation of currentNavigable's active window.
+                let active_window = self.active_window().expect("the navigable has an active window");
+                hooks::consume_user_activation(main_thread, active_window);
+
+                // 2. Set windowType to "new and unrestricted".
+                // NB: The Hub process runs steps 2 to 4, as it creates the traversable with or without an opener, and
+                //     returns windowType.
+                window_type = new_window_type;
+
+                // 3. Let currentDocument be currentNavigable's active document.
+                // 4. If currentDocument's opener policy's value is "same-origin" or "same-origin-plus-COEP", and
+                //    currentDocument's origin is not same origin with currentDocument's relevant settings object's
+                //    top-level origin:
+                //    1. Set noopener to true.
+                //    2. Set name to "_blank".
+                //    3. Set windowType to "new with no opener".
+                // NOTE: In the presence of an opener policy, nested documents that are cross-origin with their top-level
+                //       browsing context's active document always set noopener to true.
+                let no_opener = no_opener || window_type == WindowType::NewWithNoOpener;
+
+                // 5. Let targetName be the empty string.
+                // 6. If name is not an ASCII case-insensitive match for "_blank", then set targetName to name.
+                // NB: The Hub process gives chosen its target name.
+
+                // 9. If sandboxingFlagSet's sandbox propagates to auxiliary browsing contexts flag is set, then all the
+                //    flags that are set in sandboxingFlagSet must be set in chosen's active browsing context's popup
+                //    sandboxing flag set.
+                // AD-HOC: Done as chosen is created, so that its initial about:blank document is sandboxed.
+                //         See https://github.com/whatwg/html/issues/13334
+                let popup_sandboxing_flags = if sandboxing_flag_set
+                    .contains(SandboxingFlagSet::SANDBOX_PROPAGATES_TO_AUXILIARY_BROWSING_CONTEXTS)
+                {
+                    sandboxing_flag_set
+                } else {
+                    SandboxingFlagSet::default()
+                };
+
+                // FIXME: Pass currentNavigable in steps 7 and 8.1, as the openerNavigableForWebDriver parameter.
+                let traversable = if no_opener {
+                    // 7. If noopener is true, then set chosen to the result of creating a new top-level traversable given
+                    //    null, targetName, and currentNavigable.
+                    // SAFETY: The web view is passed once.
+                    unsafe { web_html_create_a_new_top_level_traversable(web_view, None, popup_sandboxing_flags) }
+                } else {
+                    // 8. Otherwise:
+                    //    1. Set chosen to the result of creating a new top-level traversable given currentNavigable's
+                    //       active browsing context, targetName, and currentNavigable.
+                    let opener = self.active_browsing_context();
+                    // SAFETY: The web view is passed once, and the opener is live.
+                    unsafe { web_html_create_a_new_top_level_traversable(web_view, opener, popup_sandboxing_flags) }
+                };
+                chosen = Some(*traversable);
+
+                // 8.2. If sandboxingFlagSet's sandboxed navigation browsing context flag is set, then set chosen's active
+                //      browsing context's one permitted sandboxed navigator to currentNavigable's active browsing context.
+                // AD-HOC: For a noopener popup too, or a sandboxed document could not navigate the popup a target=_blank
+                //         link opens. See https://github.com/whatwg/html/issues/12297
+                if sandboxing_flag_set.contains(SandboxingFlagSet::SANDBOXED_NAVIGATION) {
+                    traversable
+                        .active_browsing_context()
+                        .expect("a new traversable has an active browsing context")
+                        .set_the_one_permitted_sandboxed_navigator(self.active_browsing_context());
+                }
+
+                // 10. Set chosen's is created by web content to true.
+                // SAFETY: The traversable is live.
+                unsafe { web_html_local_navigable_set_is_created_by_web_content(traversable, true) };
+            }
+
+            // FIXME: --> If the user agent has been configured such that in this instance it will choose currentNavigable
+            //            Set chosen to currentNavigable.
+
+            // FIXME: --> If the user agent has been configured such that in this instance it will not find a navigable
+            //            Do nothing.
+        }
+
+        // 9. Return chosen and windowType.
+        (chosen, window_type)
+    }
+
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#find-a-navigable-by-target-name
+    fn find_a_navigable_by_target_name(self, name: &Utf16String) -> Option<NavigableRef> {
+        // 1. Let currentDocument be currentNavigable's active document.
+        let current_document = self.active_document().expect("the navigable has an active document");
+
+        // 2. Let sourceSnapshotParams be the result of snapshotting source snapshot params given currentDocument.
+        // SAFETY: The document is live.
+        let source_snapshot_params = unsafe { web_html_snapshot_source_snapshot_params(Some(current_document).into()) };
+
+        // 3. Let subtreesToSearch be an implementation-defined choice of one of the following:
+        //    - « currentNavigable's traversable navigable, currentNavigable »
+        //    - the inclusive ancestor navigables of currentDocument
+        // FIXME: Decide which to use, or wait until the spec picks one.
+        let subtrees_to_search = inclusive_ancestor_navigables(current_document);
+
+        // 4. For each subtreeToSearch of subtreesToSearch, in reverse order:
+        for subtree_to_search in subtrees_to_search.iter().rev() {
+            // 1. Let documentToSearch be subtreeToSearch's active document.
+            // 2. For each navigable of the inclusive descendant navigables of documentToSearch:
+            // NB: An ancestor's document is in the process hosting it. Its inclusive descendant navigables are the subtree
+            //     the Hub process replicates here, with this page's own navigables among them.
+            for navigable in rooted_navigable(subtree_to_search).active_document_inclusive_descendant_navigables() {
+                let navigable = rooted_navigable(&navigable);
+
+                // 1. If currentNavigable is not allowed by sandboxing to navigate navigable given sourceSnapshotParams,
+                //    then optionally continue.
+                if !allowed_by_sandboxing_to_navigate(*self, navigable, &source_snapshot_params) {
+                    continue;
+                }
+
+                // 2. If navigable's target name is name, then return navigable.
+                if navigable.target_name() == *name {
+                    return Some(navigable);
+                }
+            }
+        }
+
+        // 5. Let currentTopLevelBrowsingContext be currentNavigable's active browsing context's top-level browsing context.
+        let current_top_level_traversable = self.top_level_traversable();
+
+        // 6. Let group be currentTopLevelBrowsingContext's group.
+        // NB: The Hub process holds the group. It represents the group's top-level browsing contexts here by the
+        //     navigables they are active in: those this process hosts, and stand-ins for the rest.
+        // SAFETY: The traversable is live.
+        let group = root_navigables(|context, receive| unsafe {
+            web_html_navigable_for_each_top_level_navigable_in_browsing_context_group(
+                current_top_level_traversable,
+                context,
+                receive,
+            );
+        });
+
+        // 7. For each topLevelBrowsingContext of group's browsing context set, in an implementation-defined order (the user
+        //    agent should pick a consistent ordering, such as the most recently opened, most recently focused, or more
+        //    closely related):
+        for top_level_traversable in &group {
+            let top_level_traversable = rooted_navigable(top_level_traversable);
+
+            // 1. If currentTopLevelBrowsingContext is topLevelBrowsingContext, then continue.
+            if top_level_traversable.id() == current_top_level_traversable.id() {
+                continue;
+            }
+
+            // 2. Let documentToSearch be topLevelBrowsingContext's active document.
+            // 3. For each navigable of the inclusive descendant navigables of documentToSearch:
+            for navigable in top_level_traversable.active_document_inclusive_descendant_navigables() {
+                let navigable = rooted_navigable(&navigable);
+
+                // 1. If currentNavigable's active browsing context is not familiar with navigable's active browsing
+                //    context, then continue.
+                if !self.is_familiar_with(navigable) {
+                    continue;
+                }
+
+                // 2. If currentNavigable is not allowed by sandboxing to navigate navigable given sourceSnapshotParams,
+                //    then optionally continue.
+                if !allowed_by_sandboxing_to_navigate(*self, navigable, &source_snapshot_params) {
+                    continue;
+                }
+
+                // 3. If navigable's target name is name, then return navigable.
+                if navigable.target_name() == *name {
+                    return Some(navigable);
+                }
+            }
+        }
+
+        // 8. Return null.
+        None
+    }
+
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#is-closing
+    pub fn is_closing(self) -> bool {
+        self.local_core().is_closing.get()
+    }
+
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#delaying-load-events-mode
+    pub(super) fn set_delaying_load_events(self, is_delaying_load_events: bool) {
+        self.local_core().is_delaying_load_events.set(is_delaying_load_events);
+
+        // NB: The container document's load event waits on this flag where that document lives: through a delayer when the
+        //     document is here, and through the replicated state when it is in another process.
+        let delayer = if !is_delaying_load_events {
+            None
+        } else if let Some(document) = self.container_document() {
+            Some(Box::new(DocumentLoadEventDelayer::new(document)))
+        } else {
+            assert!(self.parent().is_some_and(|parent| parent.as_local().is_none()));
+            None
+        };
+        self.local_core().container_document_load_event_delayer.0.set(delayer);
         // SAFETY: The navigable is live.
-        unsafe { web_html_local_navigable_stop_delaying_load_events(self) };
+        unsafe { web_html_local_navigable_report_state_to_remote_container(self) };
+    }
+
+    // AD-HOC: The spec leaves "is delaying load events" alone when a superseded navigation is dropped; we clear it there
+    //         so a dropped navigation does not delay the load event forever. The flag is the navigable's, though, so only
+    //         clear it when no newer navigation is ongoing: that one set it as it started and clears it as it ends.
+    fn stop_delaying_load_events_for_navigation(self, navigation_id: &Utf16String) {
+        if let Some(OngoingNavigation::NavigationId(ongoing_navigation_id)) = self.ongoing_navigation()
+            && ongoing_navigation_id != *navigation_id
+        {
+            return;
+        }
+        self.set_delaying_load_events(false);
+    }
+
+    /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#ongoing-navigation
+    pub fn ongoing_navigation(self) -> Option<OngoingNavigation> {
+        self.local_core().ongoing_navigation.get()
+    }
+
+    /// Can run script.
+    /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#set-the-ongoing-navigation
+    fn set_the_ongoing_navigation(self, main_thread: &mut MainThread<'_>, new_value: Option<OngoingNavigation>) {
+        // 1. If navigable's ongoing navigation is equal to newValue, then return.
+        if self.ongoing_navigation() == new_value {
+            return;
+        }
+
+        // 2. Inform the navigation API about aborting navigation given navigable.
+        self.inform_the_navigation_api_about_aborting_navigation(main_thread);
+
+        // 3. Set navigable's ongoing navigation to newValue.
+        self.local_core().ongoing_navigation.set(new_value);
+    }
+
+    /// Can run script. Sets the ongoing navigation to null, and tells the Hub process of a navigation ID that this stops.
+    pub(super) fn stop_ongoing_navigation(self, main_thread: &mut MainThread<'_>) {
+        let stopped_navigation = self.ongoing_navigation();
+        self.set_the_ongoing_navigation(main_thread, None);
+        if let Some(OngoingNavigation::NavigationId(navigation_id)) = stopped_navigation {
+            self.stop_delaying_load_events_for_navigation(&navigation_id);
+            // SAFETY: The navigable is live, and the string lives for the call.
+            unsafe { web_html_local_navigable_report_navigation_stopped(self, navigation_id.raw_identity()) };
+        }
     }
 
     /// Can run script.
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#inform-the-navigation-api-about-aborting-navigation
-    pub(super) fn inform_the_navigation_api_about_aborting_navigation(self, _: &mut MainThread<'_>) {
-        // SAFETY: The navigable is live.
-        unsafe { web_html_navigable_inform_the_navigation_api_about_aborting_navigation(self) };
+    pub(super) fn inform_the_navigation_api_about_aborting_navigation(self, main_thread: &mut MainThread<'_>) {
+        hooks::inform_the_navigation_api_about_aborting_navigation(main_thread, self);
     }
 
     /// Can run script.
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#inform-the-navigation-api-about-child-navigable-destruction
-    pub(super) fn inform_the_navigation_api_about_child_navigable_destruction(self, _: &mut MainThread<'_>) {
-        // SAFETY: The navigable is live.
-        unsafe { web_html_inform_the_navigation_api_about_child_navigable_destruction(self) };
+    pub(super) fn inform_the_navigation_api_about_child_navigable_destruction(self, main_thread: &mut MainThread<'_>) {
+        // 1. Inform the navigation API about aborting navigation in navigable.
+        self.inform_the_navigation_api_about_aborting_navigation(main_thread);
+
+        // FIXME: 2. Let navigation be navigable's active window's navigation API.
+
+        // FIXME: 3. Let traversalAPIMethodTrackers be a clone of navigation's upcoming traverse API method trackers.
+
+        // FIXME: 4. For each apiMethodTracker of traversalAPIMethodTrackers: reject the finished promise for
+        //           apiMethodTracker with a new "AbortError" DOMException created in navigation's relevant realm.
     }
 }
 
@@ -444,13 +1195,58 @@ pub(super) fn receive_from<T>(query: impl FnOnce(*mut c_void)) -> Option<T> {
     value
 }
 
+pub(crate) fn root_navigable(navigable: NavigableRef) -> ForeignCellRoot {
+    // SAFETY: The navigable is live, and no list of navigables outlives the heap.
+    unsafe { ForeignCellRoot::new(navigable.0) }
+}
+
+pub(crate) fn rooted_navigable(root: &ForeignCellRoot) -> NavigableRef {
+    // SAFETY: The root was made from a navigable, and keeps it alive.
+    unsafe { NavigableRef::from_cell(root.cell()) }
+}
+
+pub(super) fn root_navigables(for_each: impl FnOnce(*mut c_void, ReceiveNavigable)) -> Vec<ForeignCellRoot> {
+    unsafe extern "C" fn receive(context: *mut c_void, navigable: RawNavigableRef) {
+        // SAFETY: The context is the list below, which nothing else refers to while the callback runs.
+        let navigables = unsafe { &mut *context.cast::<Vec<ForeignCellRoot>>() };
+        navigables.push(root_navigable(navigable));
+    }
+    let mut navigables: Vec<ForeignCellRoot> = Vec::new();
+    for_each((&raw mut navigables).cast(), receive);
+    navigables
+}
+
+/// # Safety
+///
+/// `receive` must take `context`.
+pub(crate) unsafe fn lend_navigables(navigables: &[ForeignCellRoot], context: *mut c_void, receive: ReceiveNavigable) {
+    for navigable in navigables {
+        // SAFETY: The caller passes the context that the callback takes.
+        unsafe { receive(context, rooted_navigable(navigable)) };
+    }
+}
+
+/// # Safety
+///
+/// `navigable` must be live, `receive` must take `context`, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_navigable_active_document_inclusive_descendant_navigables(
+    navigable: RawNavigableRef,
+    context: *mut c_void,
+    receive: ReceiveNavigable,
+) {
+    let navigables = navigable.active_document_inclusive_descendant_navigables();
+    // SAFETY: Guaranteed by the caller.
+    unsafe { lend_navigables(&navigables, context, receive) };
+}
+
 /// Whether an ancestor of the node navigable of `document` has an active document whose origin is not the same as that of
 /// `document`.
 pub(super) fn has_cross_origin_ancestor(document: NodeRef) -> bool {
     let Some(navigable) = node_navigable(document) else {
         return false;
     };
-    let origin = document_origin(document.cell());
+    let origin = document.document_core().origin.get();
     navigable.inclusive_ancestors().skip(1).any(|ancestor| {
         ancestor
             .active_document_origin()
@@ -627,7 +1423,7 @@ pub(crate) fn navigate(
             }
 
             // 3. Set initiatorOriginSnapshot to sourceDocument's origin.
-            initiator_origin_snapshot = document_origin(source_document.cell());
+            initiator_origin_snapshot = Origin::clone(&source_document.document_core().origin.get());
 
             // 4. Set initiatorBaseURLSnapshot to sourceDocument's document base URL.
             initiator_base_url_snapshot = source_document.document_object().base_url();
@@ -729,6 +1525,170 @@ pub unsafe extern "C" fn rust_html_trace_navigable(core: &NavigableCore, visitor
 
 /// # Safety
 ///
+/// `core` must be the core of a live local navigable, and `visitor` a visitor LibGC passed its visit_edges().
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_trace_local_navigable(core: &LocalNavigableCore, visitor: *mut GCVisitor) {
+    // SAFETY: Guaranteed by the caller.
+    core.trace(&mut unsafe { libgc_api::Visitor::from_raw(visitor) });
+}
+
+/// # Safety
+///
+/// `core` must be the core of a local navigable that is being finalized, on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_finalize_local_navigable(core: &LocalNavigableCore) {
+    core.ongoing_navigation.set(None);
+    core.container_document_load_event_delayer.0.set(None);
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OngoingNavigationKind {
+    Null,
+    Traversal,
+    NavigationId,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FfiOngoingNavigation {
+    kind: OngoingNavigationKind,
+    /// The raw word of a string, if `kind` is NavigationId.
+    navigation_id: usize,
+}
+
+impl FfiOngoingNavigation {
+    /// # Safety
+    ///
+    /// The navigation ID must be live if there is one.
+    unsafe fn to_ongoing_navigation(self) -> Option<OngoingNavigation> {
+        match self.kind {
+            OngoingNavigationKind::Null => None,
+            OngoingNavigationKind::Traversal => Some(OngoingNavigation::Traversal),
+            // SAFETY: Guaranteed by the caller.
+            OngoingNavigationKind::NavigationId => Some(OngoingNavigation::NavigationId(unsafe {
+                Utf16String::from_raw_borrowed(self.navigation_id)
+            })),
+        }
+    }
+}
+
+/// Lends the ongoing navigation until it is set.
+///
+/// # Safety
+///
+/// `navigable` must be a live HTML::LocalNavigable, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_local_navigable_ongoing_navigation(
+    navigable: RawLocalNavigableRef,
+) -> FfiOngoingNavigation {
+    let (kind, navigation_id) = match navigable.ongoing_navigation() {
+        None => (OngoingNavigationKind::Null, 0),
+        Some(OngoingNavigation::Traversal) => (OngoingNavigationKind::Traversal, 0),
+        Some(OngoingNavigation::NavigationId(navigation_id)) => {
+            (OngoingNavigationKind::NavigationId, navigation_id.raw_identity())
+        }
+    };
+    FfiOngoingNavigation { kind, navigation_id }
+}
+
+/// Can run script.
+///
+/// # Safety
+///
+/// As for [`rust_html_local_navigable_ongoing_navigation`], and `new_value` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_local_navigable_set_the_ongoing_navigation(
+    navigable: RawLocalNavigableRef,
+    new_value: FfiOngoingNavigation,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, new_value) = unsafe { (main_thread(), new_value.to_ongoing_navigation()) };
+    navigable.set_the_ongoing_navigation(&mut main_thread, new_value);
+}
+
+/// # Safety
+///
+/// As for [`rust_html_local_navigable_set_the_ongoing_navigation`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_local_navigable_set_ongoing_navigation_without_informing_navigation_api(
+    navigable: RawLocalNavigableRef,
+    new_value: FfiOngoingNavigation,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let new_value = unsafe { new_value.to_ongoing_navigation() };
+    navigable.local_core().ongoing_navigation.set(new_value);
+}
+
+/// Can run script.
+///
+/// # Safety
+///
+/// As for [`rust_html_local_navigable_ongoing_navigation`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_local_navigable_stop_ongoing_navigation(navigable: RawLocalNavigableRef) {
+    // SAFETY: Guaranteed by the caller.
+    navigable.stop_ongoing_navigation(&mut unsafe { main_thread() });
+}
+
+/// Can run script.
+///
+/// # Safety
+///
+/// As for [`rust_html_local_navigable_ongoing_navigation`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_local_navigable_inform_the_navigation_api_about_child_navigable_destruction(
+    navigable: RawLocalNavigableRef,
+) {
+    // SAFETY: Guaranteed by the caller.
+    navigable.inform_the_navigation_api_about_child_navigable_destruction(&mut unsafe { main_thread() });
+}
+
+/// # Safety
+///
+/// As for [`rust_html_local_navigable_ongoing_navigation`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_local_navigable_set_delaying_load_events(
+    navigable: RawLocalNavigableRef,
+    is_delaying_load_events: bool,
+) {
+    navigable.set_delaying_load_events(is_delaying_load_events);
+}
+
+/// # Safety
+///
+/// As for [`rust_html_local_navigable_ongoing_navigation`], and `navigation_id` must be the raw word of a live string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_local_navigable_stop_delaying_load_events_for_navigation(
+    navigable: RawLocalNavigableRef,
+    navigation_id: usize,
+) {
+    // SAFETY: Guaranteed by the caller.
+    navigable.stop_delaying_load_events_for_navigation(&unsafe { Utf16String::from_raw_borrowed(navigation_id) });
+}
+
+/// # Safety
+///
+/// `navigable` must be a live HTML::Navigable, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_navigable_delays_the_load_event_of_its_container(
+    navigable: RawNavigableRef,
+) -> bool {
+    navigable.delays_the_load_event_of_its_container()
+}
+
+/// # Safety
+///
+/// `navigable` must be a live HTML::Navigable, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_navigable_active_document_has_cross_site_ancestor(
+    navigable: RawNavigableRef,
+) -> bool {
+    navigable.active_document_has_cross_site_ancestor()
+}
+
+/// # Safety
+///
 /// `navigable` and `other` must be live HTML::Navigables, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_navigable_is_ancestor_of(
@@ -736,6 +1696,17 @@ pub unsafe extern "C" fn rust_html_navigable_is_ancestor_of(
     other: RawNavigableRef,
 ) -> bool {
     navigable.is_ancestor_of(other)
+}
+
+/// # Safety
+///
+/// As for [`rust_html_navigable_is_ancestor_of`], and `navigable` must have an active document.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_navigable_is_familiar_with(
+    navigable: RawNavigableRef,
+    other: RawNavigableRef,
+) -> bool {
+    navigable.is_familiar_with(other)
 }
 
 /// # Safety

@@ -380,6 +380,14 @@ impl ElementsKind {
             _ => Repr::Tagged,
         }
     }
+
+    /// Where the values of the elements are.
+    pub fn locations(self) -> Locations {
+        match self {
+            ElementsKind::TypedArray(_) => Locations::BUFFER_BYTES,
+            _ => Locations::ELEMENTS,
+        }
+    }
 }
 
 /// An arithmetic or bitwise operation of two operands.
@@ -958,7 +966,7 @@ define_ops! {
         /// address of the typed array, like for `LoadElementAt`. Its value
         /// (but for stores) is the old element as a `Repr::Int32`: the bits of
         /// a Uint32, and the others sign- or zero-extended. It reads the
-        /// elements of buffers and writes `Locations::SYNCHRONIZED`, even a
+        /// bytes of buffers and writes `Locations::SYNCHRONIZED`, even a
         /// load: another thread may have written the elements and changed the
         /// time zone by the time it synchronizes with that thread.
         AtomicsAccess {
@@ -1508,16 +1516,13 @@ define_ops! {
         /// `undefined` where the receiver's prototype and %Object.prototype% after it have no
         /// indexed properties and nothing that may interfere with indexed property access.
         ProbeDirectIndexedGetter { reads_past_end: bool },
-        /// The value of the data property (or, for a missing property,
-        /// `undefined`) that the string or symbol input 1 names on the object in
-        /// input 0, where keyed property lookup cache `cache` of executable
-        /// `executable` or the VM's keyed lookup cache has it, or the empty
-        /// value. Accessors whose getters are among `native_getters` give what
-        /// they give in `ProbePropertyCache`. Where the key is a for-in loop's
-        /// key at an index (see `LoadPropertyIteratorKey`), inputs 2 and 3 are
-        /// its property iterator cache address and that index, and objects of
-        /// the shape the cache has read the property at the offset it has for
-        /// the key first.
+        /// The value of the data property (or, for a missing property, `undefined`) that the string or symbol input 1
+        /// names on the object in input 0, or on the prototype of the number or boolean there, where keyed property
+        /// lookup cache `cache` of executable `executable` or the VM's keyed lookup cache has it, or the empty value.
+        /// Accessors whose getters are among `native_getters` give what they give in `ProbePropertyCache`. Where the
+        /// key is a for-in loop's key at an index (see `LoadPropertyIteratorKey`), inputs 2 and 3 are its property
+        /// iterator cache address and that index, and objects of the shape the cache has read the property at the
+        /// offset it has for the key first.
         ProbeKeyedCache {
             executable: u32,
             cache: u32,
@@ -2536,6 +2541,19 @@ impl<'z> Graph<'z> {
     pub fn constant_value(&self, id: NodeId) -> Option<u64> {
         match self.node(self.unrefined(id)).op {
             Op::Constant(bits) => Some(bits),
+            _ => None,
+        }
+    }
+
+    /// The tag that the tagged value `id` has whenever the code runs, if its node alone tells.
+    pub fn known_tag(&self, id: NodeId) -> Option<u16> {
+        let node = self.node(self.unrefined(id));
+        match node.op {
+            Op::Constant(bits) if node.repr == Some(Repr::Tagged) => Some(value::tag(bits)),
+            Op::AllocateObject { .. } | Op::AllocateArray { .. } | Op::AllocateFunction { .. } => {
+                Some(value::OBJECT_TAG)
+            }
+            Op::LoadPropertyIteratorKey => Some(value::STRING_TAG),
             _ => None,
         }
     }

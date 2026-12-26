@@ -95,7 +95,7 @@ public:
     // Waits for the compositor to say that the sink's frame follows its clock, until the deadline if there is one.
     void bring_video_sink_up_to_date(Compositing::VideoSinkHandle, Optional<MonotonicTime> deadline);
     RefPtr<IPC::ThreadSafeMessagePoster> poster_while_compositor_is_reachable();
-    bool post_canvas_2d_stream_batch_fonts_and_image_frames(ReadonlySpan<Gfx::Font const*>, ReadonlySpan<Gfx::DecodedImageFrame const*>);
+    bool register_fonts_and_image_frames(ReadonlySpan<Gfx::Font const*>, ReadonlySpan<Gfx::DecodedImageFrame const*>);
     void did_fail_to_post_canvas_2d_message();
     bool register_image_frames(ReadonlySpan<Gfx::DecodedImageFrame const*>);
     bool can_send_message_to_compositor() const;
@@ -174,7 +174,7 @@ private:
     IPC::ReplyScope m_still_image_decodes;
     // What the compositor process scrolled since the last rendering update adopted it, per context.
     HashMap<Web::CompositorContextId, Compositing::PendingAsyncScrollUpdates> m_pending_async_scroll_updates;
-    Atomic<u64> m_next_rasterization_token { 1 };
+    Atomic<u64> m_next_snapshot_token { 1 };
     u64 m_serial { 0 };
     bool m_has_lost_compositor { false };
     // The media server whose presentation channel the Compositor holds; a replacement server needs a new channel.

@@ -26,7 +26,7 @@ endpoint CompositorWebContentServer
     [RustReceiver] bring_video_sink_up_to_date(Media::VideoSinkHandle video_sink_handle) => deferred ()
 
     // A channel to the image decoder of this WebContent, which decodes the images it registers.
-    connect_to_image_decoder(IPC::ChannelEnd<ImageDecoderClientEndpoint> end) =|
+    [RustReceiver] connect_to_image_decoder(IPC::ChannelEnd<ImageDecoderClientEndpoint> end) =|
     // Whether the compositor waits for that decoder, which WebContent then keeps although it has no use for it itself.
     [RustReceiver] image_decoder_is_in_use() => async (bool is_in_use)
     // Has an animated image that is registered start over from the time, or stay on the frame it shows without one.
@@ -35,21 +35,21 @@ endpoint CompositorWebContentServer
 
     [RustReceiver] set_parent_context(Web::CompositorContextId context_id, Optional<Web::CompositorContextId> parent_context_id) =|
     [RustReceiver] stop_presenting_to_client(Web::CompositorContextId context_id) =|
-    destroy_context(Web::CompositorContextId context_id) =|
+    [RustReceiver] destroy_context(Web::CompositorContextId context_id) =|
 
     // A font names its typeface by the id the typeface was registered under, until the typeface is unregistered.
-    register_typeface(Compositing::TypefaceRegistration registration) =|
-    unregister_typeface(u64 typeface_id) =|
+    [RustReceiver, RustSender] register_typeface(u64 typeface_id, Gfx::Typeface typeface) =|
+    [RustReceiver] unregister_typeface(u64 typeface_id) =|
 
     // A display list, a visual context tree, a canvas 2D stream and a staged rasterization draw the image frames
     // that are registered under the ids they name. An image frame registered under an id that names another one
     // takes its place.
-    register_image_frames(Vector<Compositing::DisplayListImageFrameResource> image_frames) =|
-    unregister_image_frame(Compositing::ImageFrameResourceId image_frame_id) =|
+    [RustReceiver] register_image_frames(Vector<Compositing::DisplayListImageFrameResource> image_frames) =|
+    [RustReceiver] unregister_image_frame(Compositing::ImageFrameResourceId image_frame_id) =|
     // An encoded image is registered like an image frame. The compositor has it decoded, over the channel to the image
     // decoder, while a display list draws it: a still image at the size its draws need, and the frames of an animated
     // image as their time comes.
-    register_encoded_images(Vector<Compositing::EncodedImageResource> images) =|
+    [RustReceiver] register_encoded_images(Vector<Compositing::EncodedImageResource> images) =|
     // Answers once the image is decoded, or cannot be. The reduction is for an image that no display list draws yet.
     [RustReceiver] decode_still_image(Compositing::ImageFrameResourceId image_id, u8 reduction_denominator) => async (bool is_decoded)
     // The size of the pixels the image has, which is empty for one that has none.
@@ -59,12 +59,10 @@ endpoint CompositorWebContentServer
     [RustReceiver] discard_pixels_of_still_images_for_testing(bool includes_needed_pixels) => (u64 image_count)
     [RustReceiver] set_delay_before_decoding_still_images_smaller_for_testing(Optional<u32> delay_in_milliseconds) =|
 
-    // The fonts that a display list draws go ahead of it, in describe_display_list_fonts. The context keeps the fonts
-    // and the image frames that its display list and its visual context tree draw. Only Rust sends and receives the
-    // display lists, the visual context trees, and the scroll state snapshots. The compositor plans the layers
-    // from these inputs.
-    [RustReceiver, RustSender] update_display_list(Web::CompositorContextId context_id, Compositing::DisplayList display_list, Compositing::VisualContextTree visual_context_tree, Compositing::ScrollStateSnapshot scroll_state, Compositing::KeyboardScrollState keyboard_scroll_state) =|
-    describe_display_list_fonts(Web::CompositorContextId context_id, Vector<Compositing::DisplayListFontDescription> fonts) =|
+    // A display list comes with the fonts that it draws. The context keeps them and the image frames that its display
+    // list and its visual context tree draw. Only Rust sends and receives the display lists, the visual context trees,
+    // and the scroll state snapshots. The compositor plans the layers from these inputs.
+    [RustReceiver, RustSender] update_display_list(Web::CompositorContextId context_id, Vector<Compositing::FontDescription> fonts, Compositing::DisplayList display_list, Compositing::VisualContextTree visual_context_tree, Compositing::ScrollStateSnapshot scroll_state, Compositing::KeyboardScrollState keyboard_scroll_state) =|
     [RustReceiver, RustSender] update_visual_context_tree(Web::CompositorContextId context_id, Compositing::VisualContextTree visual_context_tree, Compositing::ScrollStateSnapshot scroll_state, Compositing::KeyboardScrollState keyboard_scroll_state) =|
     [RustReceiver, RustSender] update_scroll_state(Web::CompositorContextId context_id, u64 visual_context_tree_structural_epoch, Compositing::ScrollStateSnapshot scroll_state, Compositing::KeyboardScrollState keyboard_scroll_state) =|
 
@@ -72,10 +70,8 @@ endpoint CompositorWebContentServer
     [RustReceiver, RustSender] reserve_canvas_ids() => (Compositing::CanvasId first_canvas_id, u64 count)
     // The pixels of the context, and the colors of its commands, are in the color space.
     [RustReceiver, RustSender] create_canvas_2d_context(Compositing::CanvasId canvas_id, Gfx::IntSize size, bool alpha, bool will_read_frequently, Web::Bindings::PredefinedColorSpace color_space) =|
-    // The fonts are those that the segments of the canvas 2D stream that follow draw. The fonts described before that
-    // are not among them are released.
-    describe_canvas_2d_fonts(Vector<Compositing::DisplayListFontDescription> fonts) =|
-    [RustReceiver, RustSender] update_canvas_2d_stream(Vector<Compositing::Canvas2DCommandStreamSegment> segments) =|
+    // The fonts are those that the segments draw.
+    [RustReceiver, RustSender] update_canvas_2d_stream(Vector<Compositing::FontDescription> fonts, Vector<Compositing::Canvas2DCommandStreamSegment> segments) =|
     [RustReceiver, RustSender] destroy_canvas_2d_context(Compositing::CanvasId canvas_id) =|
     // The pixels come back in the color space.
     // Unpremultiplied pixels are RGBA8888 and premultiplied ones BGRA8888, as rows of the size answered.
@@ -96,16 +92,14 @@ endpoint CompositorWebContentServer
     // The pixels come back as premultiplied BGRA8888 rows of the size answered, in sRGB.
     [RustReceiver, RustSender] get_placeholder_canvas_pixels(Compositing::CanvasId canvas_id, Gfx::IntRect rect, Core::AnonymousBuffer pixels) => (Gfx::IntSize size, bool origin_clean)
 
-    // A display list is rasterized with the fonts and the registered image frames staged for it under a token that the
-    // next rasterize_display_list, rasterize_display_list_without_reply or create_snapshot names. The first two rasterize
-    // it into the target bitmap. The bitmap holds the raster for every message that comes after them.
-    stage_rasterization(u64 token, Vector<Compositing::DisplayListFontDescription> fonts, Vector<Compositing::ImageFrameResourceId> image_frame_ids, Optional<Gfx::ShareableBitmap> target_bitmap) =|
-    [RustReceiver, RustSender] rasterize_display_list(u64 token, Compositing::DisplayList display_list, Compositing::VisualContextTree visual_context_tree, Vector<Gfx::FloatPoint> scroll_offsets) => (bool success)
-    [RustReceiver, RustSender] rasterize_display_list_without_reply(u64 token, Compositing::DisplayList display_list, Compositing::VisualContextTree visual_context_tree, Vector<Gfx::FloatPoint> scroll_offsets) =|
+    // A display list is rasterized into the target bitmap, which is premultiplied BGRA8888 and holds the raster for
+    // every message that comes after.
+    [RustReceiver, RustSender] rasterize_display_list(Gfx::ShareableBitmap target_bitmap, Vector<Compositing::FontDescription> fonts, Compositing::DisplayList display_list, Compositing::VisualContextTree visual_context_tree, Vector<Gfx::FloatPoint> scroll_offsets) => (bool success)
+    [RustReceiver, RustSender] rasterize_display_list_without_reply(Gfx::ShareableBitmap target_bitmap, Vector<Compositing::FontDescription> fonts, Compositing::DisplayList display_list, Compositing::VisualContextTree visual_context_tree, Vector<Gfx::FloatPoint> scroll_offsets) =|
     // The compositor rasterizes the display list into a snapshot of the size as this message arrives, and keeps it until
     // release_snapshot names the token. Given `inside_context`, only what the list draws inside that context is
     // rasterized, without the transforms, effects and clips around it.
-    [RustReceiver, RustSender] create_snapshot(u64 token, Gfx::IntSize size, Compositing::DisplayList display_list, Compositing::VisualContextTree visual_context_tree, Vector<Gfx::FloatPoint> scroll_offsets, Optional<Compositing::RasterInsideContext> inside_context) =|
+    [RustReceiver, RustSender] create_snapshot(u64 token, Gfx::IntSize size, Vector<Compositing::FontDescription> fonts, Compositing::DisplayList display_list, Compositing::VisualContextTree visual_context_tree, Vector<Gfx::FloatPoint> scroll_offsets, Optional<Compositing::RasterInsideContext> inside_context) =|
     // Hides the drag image that shows the snapshot, too.
     [RustReceiver, RustSender] release_snapshot(u64 token) =|
 
@@ -116,7 +110,7 @@ endpoint CompositorWebContentServer
     [RustReceiver, RustSender] show_drag_image(Web::CompositorContextId context_id, u64 snapshot_token, Gfx::FloatSize size, Gfx::FloatPoint hot_spot, Gfx::FloatPoint position, u64 input_event_id) =|
     // The rect of the drag image that is shown over the outermost context that the context is nested in, in device
     // pixels of that context, and the color of a pixel of its snapshot.
-    drag_image_for_testing(Web::CompositorContextId context_id, Gfx::IntPoint pixel) => (Optional<Gfx::FloatRect> rect, Optional<Gfx::Color> pixel_color)
+    [RustReceiver] drag_image_for_testing(Web::CompositorContextId context_id, Gfx::IntPoint pixel) => (Optional<Gfx::FloatRect> rect, Optional<Gfx::Color> pixel_color)
 
     // Only Rust sends and receives the messages of WebGL contexts. The commands of a context name the images that they
     // upload by their position among the image sources sent with them.
@@ -142,7 +136,7 @@ endpoint CompositorWebContentServer
     [RustReceiver, RustSender] apply_scroll_requests(Web::CompositorContextId context_id, Vector<Compositing::ScrollRequest> scroll_requests) =|
     [RustReceiver] scroll_state_for_testing(Web::CompositorContextId context_id, Web::AsyncScrollNodeStableID stretched_scroller) => (String scroll_state)
     // Returns once the compositor has handled every message WebContent sent before it.
-    synchronize_for_testing() => ()
+    [RustReceiver] synchronize_for_testing() => ()
     [RustReceiver] route_first_wheel_step_for_testing(Web::CompositorContextId context_id, Gfx::FloatPoint position, Gfx::FloatPoint delta_in_css_pixels) => (Optional<Web::InputRoutingDecision> decision, Optional<Web::AsyncScrollNodeStableID> scroller, Optional<Web::UniqueNodeID> document_id)
     [RustReceiver] begin_input_trace_for_testing(Web::CompositorContextId context_id) => ()
     [RustReceiver] clear_per_test_input_state_for_testing(Web::CompositorContextId context_id) => ()
@@ -155,8 +149,8 @@ endpoint CompositorWebContentServer
     [RustReceiver, RustSender] present_frame(Web::CompositorContextId context_id, Gfx::IntRect viewport_rect, u64 generation) =|
     // For the screenshot the Browser asked for, has the processes that own the context's descendants in other processes
     // paint them, and answers once the compositor has their frames.
-    prepare_remote_descendants_for_screenshot(Compositing::ScreenshotRequestId request_id, Web::CompositorContextId context_id) => async ()
+    [RustReceiver] prepare_remote_descendants_for_screenshot(Compositing::ScreenshotRequestId request_id, Web::CompositorContextId context_id) => async ()
     // The frames of the screenshot the Browser asked for have been handed over. The screenshot is of the context's
     // area of the given size, whose top left corner is at origin, in device pixels from the viewport's.
-    screenshot_frame_ready(Compositing::ScreenshotRequestId request_id, Web::CompositorContextId context_id, Gfx::IntSize size, Gfx::IntPoint origin) =|
+    [RustReceiver] screenshot_frame_ready(Compositing::ScreenshotRequestId request_id, Web::CompositorContextId context_id, Gfx::IntSize size, Gfx::IntPoint origin) =|
 }

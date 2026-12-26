@@ -23,7 +23,6 @@
 #include <LibGC/WeakHashSet.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/Compositor/NavigablePresenter.h>
-#include <LibWeb/DOM/DocumentLoadEventDelayer.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/ApplyHistoryStep.h>
@@ -39,7 +38,6 @@
 #include <LibWeb/HTML/SourceSnapshotParams.h>
 #include <LibWeb/HTML/StructuredSerializeTypes.h>
 #include <LibWeb/HTML/TargetSnapshotParams.h>
-#include <LibWeb/HTML/TokenizedFeatures.h>
 #include <LibWeb/InvalidateDisplayList.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Painting/ScrollSnap.h>
@@ -47,7 +45,6 @@
 #include <LibWeb/XHR/FormDataEntry.h>
 #include <LibWebCommon/Bindings/CSS.h>
 #include <LibWebCommon/Bindings/Navigation.h>
-#include <LibWebCommon/HTML/ActivateTab.h>
 #include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
 #include <LibWebCommon/HTML/InitialInsertion.h>
@@ -58,8 +55,6 @@
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 #include <LibWebCommon/HTML/UserAgentInitiated.h>
 #include <LibWebCommon/HTML/VisibilityState.h>
-#include <LibWebCommon/HTML/WebViewHints.h>
-#include <LibWebCommon/HTML/WindowType.h>
 #include <LibWebCommon/PixelUnits.h>
 
 namespace Web::Painting {
@@ -129,7 +124,7 @@ public:
     void set_root_container_state(ReplicatedContainerState);
     void set_parent_compositor_context(Optional<Web::CompositorContextId>);
 
-    bool is_closing() const { return m_closing; }
+    bool is_closing() const { return m_local_core.is_closing; }
     void set_closing(bool value);
     void report_hosted_state();
     void report_opener_browsing_context();
@@ -142,7 +137,7 @@ public:
 
     void set_delaying_load_events(bool value);
     void stop_delaying_load_events_for_navigation(Utf16String const& navigation_id);
-    bool is_delaying_load_events() const { return m_is_delaying_load_events; }
+    bool is_delaying_load_events() const { return m_local_core.is_delaying_load_events; }
 
     RefPtr<SessionHistoryEntry> active_session_history_entry() const;
     void set_active_session_history_entry(RefPtr<SessionHistoryEntry>);
@@ -167,20 +162,15 @@ public:
 
     virtual Optional<URL::URL> active_document_url() const override;
     virtual Optional<URL::Origin> active_document_origin() const override;
-    virtual SandboxingFlagSet active_document_sandboxing_flag_set() const override;
-    virtual bool active_document_is_fully_active() const override;
     virtual bool active_window_has_sticky_activation() const override;
     virtual bool active_document_is_completely_loaded() const override;
     virtual bool active_document_is(DOM::Document const&) const override;
-    virtual Vector<GC::Root<Navigable>> active_document_inclusive_descendant_navigables() override;
     virtual Optional<URL::URL> active_document_top_level_creation_url() const override;
     virtual Optional<URL::Origin> active_document_top_level_origin() const override;
-    virtual bool active_document_has_cross_site_ancestor() const override;
+    bool active_document_has_cross_site_ancestor() const;
     virtual OpenerPolicy const& active_document_opener_policy() const override;
     virtual Optional<u64> browsing_context_group_id() const override;
     virtual bool active_browsing_context_is_auxiliary() const override;
-    virtual GC::Ptr<Navigable> active_browsing_context_opener_navigable() const override;
-    virtual GC::Ptr<Navigable> active_browsing_context_one_permitted_sandboxed_navigator() const override;
     virtual ReplicatedContainerState container_state() const override;
     ReplicatedNavigableState replicated_state() const;
     HostedNavigableState hosted_state() const;
@@ -198,25 +188,13 @@ public:
     // What currently_focused_area() would be with system focus.
     [[nodiscard]] GC::Ptr<DOM::Node> focused_area_regardless_of_system_focus();
 
-    struct ChosenNavigable {
-        GC::Ptr<Navigable> navigable;
-        WindowType window_type;
-    };
-
-    ChosenNavigable choose_a_navigable(Utf16View name, TokenizedFeature::NoOpener no_opener, ActivateTab = ActivateTab::Yes, WebViewHints const& = {});
-
-    GC::Ptr<Navigable> find_a_navigable_by_target_name(Utf16View name);
-    bool is_familiar_with(Navigable&);
-
-    void inform_the_navigation_api_about_aborting_navigation();
-
     enum class Traversal {
         Tag
     };
 
-    Variant<Empty, Traversal, Utf16String> ongoing_navigation() const { return m_ongoing_navigation; }
-    void set_ongoing_navigation(Variant<Empty, Traversal, Utf16String> ongoing_navigation);
-    void set_ongoing_navigation_without_informing_navigation_api(Variant<Empty, Traversal, Utf16String> ongoing_navigation);
+    Variant<Empty, Traversal, Utf16String> ongoing_navigation() const;
+    void set_ongoing_navigation(Variant<Empty, Traversal, Utf16String> const&);
+    void set_ongoing_navigation_without_informing_navigation_api(Variant<Empty, Traversal, Utf16String> const&);
     // Sets the ongoing navigation to null, and tells the UI process of a navigation ID that this stops.
     void stop_ongoing_navigation();
     void clear_ongoing_history_traversal();
@@ -254,8 +232,6 @@ public:
     NavigationOrHistoryUpdatePermission allowed_to_perform_a_navigation_or_history_update();
     void exhaust_navigation_or_history_update_rate_limit_for_testing();
     void reset_navigation_or_history_update_rate_limit_for_testing();
-
-    virtual bool is_local_navigable() const override { return true; }
 
     CSSPixelPoint to_page_position(CSSPixelPoint);
     CSSPixelRect to_page_rect(CSSPixelRect const&);
@@ -445,10 +421,10 @@ protected:
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void finalize() override;
 
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#ongoing-navigation
-    Variant<Empty, Traversal, Utf16String> m_ongoing_navigation;
-
 private:
+    // NB: libweb_rust defines this state, see Rust/src/html/navigable.rs.
+    DOM::RustFFI::LocalNavigableCore m_local_core {};
+
     // The hooks of the scrolls in Rust store scroll offsets and ask for repaints as the navigable does.
     friend struct NavigableScrollingHooks;
     static Badge<LocalNavigable> scrolling_hooks_badge() { return {}; }
@@ -499,17 +475,6 @@ private:
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-active-history-entry
     RefPtr<SessionHistoryEntry> m_active_session_history_entry;
-
-    // AD-HOC: Direct reference to the active document, decoupled from session history.
-    //         This is the authoritative source for active_document().
-    GC::Ptr<DOM::Document> m_active_document;
-
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#is-closing
-    bool m_closing { false };
-
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#delaying-load-events-mode
-    bool m_is_delaying_load_events { false };
-    Optional<DOM::DocumentLoadEventDelayer> m_container_document_load_event_delayer;
 
     NavigationObserver::NavigationObserversList m_navigation_observers;
 
@@ -572,6 +537,7 @@ GC::ForeignCell* web_navigable_scrolling_create(LocalNavigable&, DOM::Document* 
 void web_navigable_scrolling_set_active_document(GC::ForeignCell&, DOM::Document*);
 bool web_navigable_scrolling_store_scroll_offset(GC::ForeignCell&, Web::AsyncScrollNodeStableID, CSSPixelPoint, Painting::CompositorScrollRequest);
 void web_navigable_scrolling_did_store_viewport_scroll_offset(GC::ForeignCell&, Web::AsyncScrollNodeStableID, Painting::CompositorScrollRequest, bool moved);
+bool web_navigable_scrolling_box_may_leave_its_offset(GC::ForeignCell&, Web::AsyncScrollNodeStableID);
 bool web_navigable_scrolling_re_snap(GC::ForeignCell&, DOM::Document&, u32 slot, DOM::Node const* focused_node, DOM::Node const* targeted_element);
 void web_navigable_scrolling_extend_user_scroll_gesture_of(GC::ForeignCell&, Web::AsyncScrollNodeStableID);
 void web_navigable_scrolling_snap_user_scroll_gestures_that_awaited_layout(GC::ForeignCell&);

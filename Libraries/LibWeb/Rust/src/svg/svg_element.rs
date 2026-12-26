@@ -27,6 +27,7 @@ use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::editing::document_editing::WeakNode;
+use crate::fast_hash::FastMap;
 use crate::html::html_or_svg_element;
 use crate::html::microsyntaxes::code_units;
 use crate::html::presentational_hints::in_quirks_mode;
@@ -73,7 +74,7 @@ fn state(element: &NodeRef) -> &SvgElementState {
 /// The property that the attribute whose qualified name is `name` sets on an element of the class `class`, if it is a
 /// presentation attribute there.
 /// https://svgwg.org/svg2-draft/styling.html#PresentationAttributes
-fn presentation_attribute_property(class: NodeClassId, name: usize) -> Option<u16> {
+pub(super) fn presentation_attribute_property(class: NodeClassId, name: usize) -> Option<u16> {
     let is_ellipse_or_circle = matches!(class, NodeClassId::SVGCircleElement | NodeClassId::SVGEllipseElement);
     let is_ellipse_or_rect = matches!(class, NodeClassId::SVGEllipseElement | NodeClassId::SVGRectElement);
     let is_gradient = class.is_a(NodeClassId::SVGGradientElement);
@@ -173,12 +174,13 @@ const MAXIMUM_PARSED_VALUES: usize = 4096;
 const MAXIMUM_LENGTH_OF_KEPT_VALUE: usize = 256;
 
 /// What each text of an attribute parses to, which is nothing if it is invalid.
-type ValuesByText = HashMap<Box<[u16]>, Option<StyleValueArc>>;
+// NB: The page picks the texts, so the hasher is seeded.
+type ValuesByText = HashMap<Box<[u16]>, Option<StyleValueArc>, foldhash::quality::RandomState>;
 
 #[derive(Default)]
 struct ParsedValues {
     /// By the property and whether the document is in quirks mode.
-    by_property: HashMap<(u16, bool), ValuesByText>,
+    by_property: FastMap<(u16, bool), ValuesByText>,
     count: usize,
 }
 
@@ -188,7 +190,7 @@ thread_local! {
 
 /// As parse_presentation_attribute(), sharing the value with the other attributes that hold the same.
 // OPTIMIZATION: Every copy of an icon repeats its presentation attributes.
-fn shared_presentation_attribute_value(quirks: bool, property: u16, value: &[u16]) -> Option<StyleValueArc> {
+pub(super) fn shared_presentation_attribute_value(quirks: bool, property: u16, value: &[u16]) -> Option<StyleValueArc> {
     // NB: A CSS function may parse differently in another document of the same mode.
     let depends_on_document =
         !matches!(property, property_id::D | property_id::TRANSFORM) && value.contains(&u16::from(b'('));
@@ -346,6 +348,16 @@ pub(crate) fn attribute_change_steps(
         )
     {
         set_needs_layout_update(main_thread, element, LayoutUpdateReason::SVGViewBoxChange);
+    }
+
+    // NB: The width and height of an <svg> element give its box its natural size, also where author style overrides the
+    //     presentational hints they map to, so that no style changes.
+    if !has_namespace
+        && value_changed
+        && element.class_id() == NodeClassId::SVGSVGElement
+        && matches!(local_name, ak::fly_string_raw!("width") | ak::fly_string_raw!("height"))
+    {
+        set_needs_layout_update(main_thread, element, LayoutUpdateReason::SVGNaturalSizeChange);
     }
 
     // NB: The boxes that reference a <mask>, <clipPath> or <marker> are laid out by its area and coordinate systems.

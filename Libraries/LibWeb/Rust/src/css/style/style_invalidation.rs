@@ -594,6 +594,11 @@ fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: Comput
     ) {
         return StyleInvalidation::rebuild_layout_tree_from(REBUILD_ROOT_SELF);
     }
+    // NB: Only the content of a pseudo-element opens or closes quotes, which spells the quotation marks its style names.
+    if property == property_id::QUOTES && (old.content_opens_or_closes_quotes() || new.content_opens_or_closes_quotes())
+    {
+        return StyleInvalidation::rebuild_layout_tree_from(REBUILD_ROOT_SELF);
+    }
     if matches!(
         property,
         property_id::LIST_STYLE_TYPE | property_id::LIST_STYLE_IMAGE | property_id::LIST_STYLE_POSITION
@@ -700,8 +705,16 @@ fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: Comput
         if (old.visibility() == collapse) != (new.visibility() == collapse) {
             result.ensure_level(INVALIDATION_RELAYOUT);
         }
-        // Only a visible box has its backdrop filtered.
         let visible = crate::css::css_enums::visibility::VISIBLE;
+        // https://drafts.csswg.org/css-anchor-position-1/#valdef-position-visibility-anchor-visible
+        // NB: A box whose default anchor box is invisible is hidden as it is laid out, so it is laid out again as an
+        //     anchor becomes visible or invisible.
+        if (old.visibility() == visible) != (new.visibility() == visible)
+            && (!old.anchor().anchor_names.as_slice().is_empty() || !new.anchor().anchor_names.as_slice().is_empty())
+        {
+            result.ensure_level(INVALIDATION_RELAYOUT);
+        }
+        // Only a visible box has its backdrop filtered.
         if (old.visibility() == visible) != (new.visibility() == visible)
             && (old.effects().backdrop_filter.operations.length != 0
                 || new.effects().backdrop_filter.operations.length != 0)
@@ -723,6 +736,15 @@ fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: Comput
         // https://drafts.csswg.org/css-shapes-1/#shapes-from-box-values
         // NB: The corners of the float area of a float whose shape-outside is a box take the box's border-radius, so
         //     the line boxes beside the float are laid out again.
+        result.ensure_level(INVALIDATION_RELAYOUT);
+    }
+    // https://drafts.csswg.org/css-shapes-1/#shapes-from-image
+    // NB: The float area of a float whose shape-outside is a gradient follows the colors of the gradient, which may be
+    //     currentcolor or depend on the color scheme, so the line boxes beside the float are laid out again.
+    if matches!(property, property_id::COLOR | property_id::COLOR_SCHEME)
+        && (crate::css::computed_values::has_gradient_float_shape(old)
+            || crate::css::computed_values::has_gradient_float_shape(new))
+    {
         result.ensure_level(INVALIDATION_RELAYOUT);
     }
     if property_metadata::property_affects_scrollable_overflow(property)

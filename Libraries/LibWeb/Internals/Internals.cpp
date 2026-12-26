@@ -31,9 +31,7 @@
 #include <LibThreading/Thread.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleSheetState.h>
@@ -74,7 +72,6 @@
 #include <LibWeb/HTML/SharedResourceRequest.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
-#include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/Internals/Internals.h>
@@ -408,7 +405,7 @@ static void spoof_current_url(HTML::Window& window, Utf16String const& url_strin
 
     window.associated_document().set_url(url.value());
     window.associated_document().set_origin(origin);
-    HTML::relevant_settings_object(window.associated_document()).creation_url = url.release_value();
+    HTML::relevant_settings_object(window.associated_document()).set_creation_url(url.release_value());
     window.page().client().page_did_spoof_document_origin_for_testing(window.associated_document().relevant_settings_object(), origin);
 }
 
@@ -809,7 +806,7 @@ static void set_highlighted_node(HTML::Window& window, GC::Ptr<DOM::Node> node)
 
 static void set_environments_top_level_url(HTML::Window& window, Utf16String const& url)
 {
-    window.associated_document().relevant_settings_object().top_level_creation_url = URL::Parser::basic_parse(url.utf16_view());
+    window.associated_document().relevant_settings_object().set_top_level_creation_url(URL::Parser::basic_parse(url.utf16_view()));
 }
 
 static Utf16String permission_state_to_string(PermissionsAPI::PermissionState state)
@@ -1146,18 +1143,9 @@ void web_internals_active_media_session_state(HTML::Window&, void* context, WebD
 void web_internals_now_playing_state_for_testing(HTML::Window&, void* context, WebDriver::JSONNodeSteps);
 FlatPtr web_internals_json_text(void* context, WebDriver::JSONCloneSteps);
 FlatPtr web_internals_devtools_properties_text(void* context, DevToolsPropertiesSteps, bool with_prototype);
-GC::Cell* web_internals_world_realm_execution_context(HTML::Window&, FlatPtr world_name);
 GC::Cell* web_internals_create_world_script(HTML::EnvironmentSettingsObject&, GC::Cell& world_realm, FlatPtr source);
 bool web_internals_has_pending_activity(Bindings::Wrappable&, DOM::Document*, HTML::EnvironmentSettingsObject&);
-HTML::Window* web_internals_window_of(HTML::WindowProxy*, Bindings::Wrappable*);
 bool web_internals_window_has_destroyed_document(Bindings::Wrappable&);
-}
-
-// The realm execution context of the realm that the window has in the world of the name, made on first use.
-GC::Cell* web_internals_world_realm_execution_context(HTML::Window& window, FlatPtr world_name)
-{
-    auto& wrapper_world = HTML::relevant_agent(window).extension_world(Utf16String::from_raw(world_name));
-    return Bindings::realm_execution_context_of_wrapper_world_for_window(window, wrapper_world).ptr();
 }
 
 // A classic script of the source, which the caller gives up, of the realm that the global object of the settings object
@@ -1175,13 +1163,6 @@ bool web_internals_has_pending_activity(Bindings::Wrappable& wrappable, DOM::Doc
     if (document)
         return document->window() && HTML::has_pending_activity(document->window()->relevant_settings_object(), *target);
     return HTML::has_pending_activity(relevant_settings_object, *target);
-}
-
-HTML::Window* web_internals_window_of(HTML::WindowProxy* window_proxy, Bindings::Wrappable* wrappable)
-{
-    if (window_proxy)
-        return window_proxy->window().ptr();
-    return wrappable ? as_if<HTML::Window>(*wrappable) : nullptr;
 }
 
 bool web_internals_window_has_destroyed_document(Bindings::Wrappable& global)

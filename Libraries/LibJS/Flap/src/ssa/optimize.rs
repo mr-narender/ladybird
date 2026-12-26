@@ -20,7 +20,7 @@ use crate::frontend::layout::{LayoutConstants, LayoutValue};
 use crate::hash::{HashMap, HashSet};
 #[cfg(test)]
 use crate::identity::ExternalSymbol;
-use crate::intrinsic::{BytecodeOperation, FieldWidth, OperandLoad, OperandStore};
+use crate::intrinsic::{BranchOperation, BytecodeOperation, FieldWidth, OperandLoad, OperandStore};
 use crate::types::Type;
 use crate::{CompileError, CompileStage};
 use std::rc::Rc;
@@ -1014,6 +1014,62 @@ fn block_uses_value(function: &Function, block_index: usize, value: ValueId) -> 
             .is_some_and(|terminator| terminator.inputs().contains(&value))
 }
 
+/// How often blocks that are not cold use a value.
+fn hot_use_count(function: &Function, value: ValueId) -> usize {
+    function
+        .blocks
+        .iter()
+        .filter(|block| block.layout != BlockLayout::Cold)
+        .map(|block| {
+            let instruction_uses = block
+                .instructions
+                .iter()
+                .flat_map(|instruction| function.instructions[instruction.0].inputs.iter())
+                .filter(|input| **input == value)
+                .count();
+            let terminator_uses = block.terminator.as_ref().map_or(0, |terminator| {
+                terminator.inputs().iter().filter(|input| **input == value).count()
+            });
+            instruction_uses + terminator_uses
+        })
+        .sum()
+}
+
+/// Whether blocks that are not cold use an integer, and only to compare it with others of its type.
+fn is_only_compared_in_hot_blocks(function: &Function, value: ValueId) -> bool {
+    let ty = &function.values[value.0].ty;
+    let hot_blocks = || function.blocks.iter().filter(|block| block.layout != BlockLayout::Cold);
+    let compared = hot_blocks()
+        .flat_map(|block| &block.instructions)
+        .map(|instruction| &function.instructions[instruction.0])
+        .filter(|instruction| {
+            matches!(
+                instruction.operation,
+                Operation::Intrinsic(Intrinsic::IntegerComparison(_))
+            )
+        })
+        .map(|instruction| instruction.inputs.as_slice());
+    let compared_by_branches =
+        hot_blocks().filter_map(|block| match &block.terminator {
+            Some(Terminator::CheckedOperation {
+                operation:
+                    Operation::Intrinsic(Intrinsic::Branch(
+                        BranchOperation::Equality { .. } | BranchOperation::Ordered { .. },
+                    )),
+                inputs,
+                ..
+            }) => Some(inputs.as_slice()),
+            _ => None,
+        });
+    let comparisons = compared
+        .chain(compared_by_branches)
+        .filter(|inputs| inputs.iter().all(|input| function.values[input.0].ty == *ty))
+        .flatten()
+        .filter(|input| **input == value)
+        .count();
+    comparisons > 0 && comparisons == hot_use_count(function, value)
+}
+
 fn rematerialize_cold_values(function: &mut Function, _: &mut AnalysisManager) -> bool {
     let candidates = function
         .instructions
@@ -1052,6 +1108,18 @@ fn rematerialize_cold_values(function: &mut Function, _: &mut AnalysisManager) -
                             }) => inputs.contains(result),
                             _ => false,
                         }) =>
+                {
+                    Intrinsic::Value(ValueOperation::UnboxInt32 { rematerialized: true }).into()
+                }
+                // A comparison that needs no tag in a register for others shifts it out of the value itself.
+                Operation::Intrinsic(Intrinsic::Value(ValueOperation::ExtractTag { rematerialized: false }))
+                    if function.compares_shifted_tags && hot_use_count(function, *result) == 1 =>
+                {
+                    instruction.operation.clone()
+                }
+                // A 32-bit comparison needs no sign extension of its inputs.
+                Operation::Intrinsic(Intrinsic::Value(ValueOperation::UnboxInt32 { rematerialized: false }))
+                    if is_only_compared_in_hot_blocks(function, *result) =>
                 {
                     Intrinsic::Value(ValueOperation::UnboxInt32 { rematerialized: true }).into()
                 }
