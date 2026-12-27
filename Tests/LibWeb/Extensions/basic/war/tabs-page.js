@@ -78,6 +78,15 @@ addEventListener("message", async event => {
         `query: by URL ${byUrl.filter(each => each.id === tab.id).length}, by title ${byTitle.map(each => each.id === tab.id)}`
     );
 
+    const properties = ["status"];
+    const statusUpdates = [];
+    const onStatus = (tabId, changes) => {
+        if (tabId === tab.id) statusUpdates.push(changes);
+    };
+    browser.tabs.onUpdated.addListener(onStatus, { properties });
+    properties.push("mutedInfo");
+    chrome.tabs.onUpdated.addListener(onStatus);
+
     const updated = await browser.tabs.update(tab.id, { url: second });
     report(`update: ${updated.id === tab.id}`);
     report(`updated: ${(await complete(tab.id, second)).tab.title.replace(id, "ID")}`);
@@ -132,6 +141,29 @@ addEventListener("message", async event => {
             browser.tabs.setZoomSettings(tab.id, { mode: "manual" })
         )}`
     );
+    // A listener editing its copy of the update must not change which filters match it.
+    browser.tabs.onUpdated.addListener((tabId, changes, updatedTab) => {
+        if (tabId !== tab.id || !changes.mutedInfo) return;
+        updatedTab.url = first;
+        changes.mutedInfo.muted = false;
+    });
+    const matchingUpdates = new Set();
+    const listen = (name, filter) =>
+        browser.tabs.onUpdated.addListener((tabId, changes) => {
+            if (tabId === tab.id && changes.mutedInfo) matchingUpdates.add(name);
+        }, filter);
+    listen("tab", { tabId: tab.id });
+    listen("other tab", { tabId: current.id });
+    listen("current window", { windowId: browser.windows.WINDOW_ID_CURRENT });
+    listen("window", { windowId: tab.windowId });
+    listen("other window", { windowId: tab.windowId + 1 });
+    listen("store", { cookieStoreId: tab.cookieStoreId });
+    listen("other store", { cookieStoreId: "firefox-private" });
+    listen("url", { urls: [first, "*://a.webrequest.localhost/*/tab-second-*"], properties: ["mutedInfo"] });
+    listen("other url", { urls: [first] });
+    listen("wrong tab for url", { urls: [second], tabId: current.id });
+    listen("combined", { tabId: tab.id, windowId: tab.windowId, properties: ["mutedInfo"] });
+    listen("wrong property", { tabId: tab.id, properties: ["status"] });
     const muted = await browser.tabs.update(tab.id, { muted: true });
     const mutedTabs = await browser.tabs.query({ muted: true });
     report(`muted: ${muted.mutedInfo.muted}, query ${mutedTabs.some(each => each.id === tab.id)}`);
@@ -139,6 +171,31 @@ addEventListener("message", async event => {
         (name, tabId, details) => name === "onUpdated" && tabId === tab.id && "mutedInfo" in details.changeInfo
     );
     report(`onUpdated mutedInfo: ${JSON.stringify(mutedUpdate.changeInfo.mutedInfo)}`);
+
+    report(
+        `onUpdated properties: complete ${statusUpdates.some(change => change.status === "complete")}, only status ${statusUpdates.every(change => Object.keys(change).join() === "status")}`
+    );
+    report(
+        `onUpdated current window: ${matchingUpdates.delete("current window") === (current.windowId === tab.windowId)}`
+    );
+    report(`onUpdated filters: ${[...matchingUpdates].sort().join(", ")}`);
+    browser.tabs.onUpdated.removeListener(onStatus);
+    for (const [description, filter] of [
+        ["invalid property", { properties: ["bogus"] }],
+        ["invalid URL", { urls: [42] }],
+        ["empty properties", { properties: [] }],
+        ["empty URLs", { urls: [] }],
+        ["unknown key", { url: [first] }],
+    ]) {
+        try {
+            browser.tabs.onUpdated.addListener(onStatus, filter);
+        } catch (error) {
+            report(
+                `onUpdated ${description}: ${error.name}, registered ${browser.tabs.onUpdated.hasListener(onStatus)}`
+            );
+        }
+        browser.tabs.onUpdated.removeListener(onStatus);
+    }
 
     const copy = await browser.tabs.duplicate(tab.id, { active: false });
     ownTabs.add(copy.id);
@@ -160,6 +217,8 @@ addEventListener("message", async event => {
     report(`print: ${printed}, moveInSuccession: ${await describe(browser.tabs.moveInSuccession([tab.id]))}`);
 
     // NB: The extension has no host permission for the URL of this tab.
+    const urlMatches = new Set();
+    browser.tabs.onUpdated.addListener(tabId => urlMatches.add(tabId), { urls: ["<all_urls>"] });
     const hiddenTab = await browser.tabs.create({ url: hidden, active: false });
     ownTabs.add(hiddenTab.id);
     await waitFor(
@@ -172,6 +231,7 @@ addEventListener("message", async event => {
     report(
         `hidden updates: ${hiddenUpdates.some(each => "url" in each.details.changeInfo || "title" in each.details.changeInfo)}`
     );
+    report(`hidden URL matched an onUpdated filter: ${urlMatches.has(hiddenTab.id)}`);
     report(`hidden query: ${(await browser.tabs.query({ title: `${id} *` })).some(each => each.id === hiddenTab.id)}`);
 
     const removed = Promise.all(

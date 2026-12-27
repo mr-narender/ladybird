@@ -33,6 +33,7 @@
 #include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/XHR/XMLHttpRequest.h>
 #include <LibWebCommon/WebExtensions/MatchPatternSet.h>
+#include <LibWebCommon/WebView/HostDisplay.h>
 
 namespace Web::WebExtensions {
 
@@ -125,6 +126,13 @@ public:
     {
         if (!m_handler)
             return;
+        // A frame may have been detached since the Hub sent the event or answer. Web IDL cannot call the
+        // handler then. Answer any event that the Hub is still waiting for as having no listeners.
+        if (!m_document->is_fully_active()) {
+            if (delivery.token != 0)
+                reply(delivery.token, false, false, {}, {});
+            return;
+        }
         auto raw = [](Optional<String> const& string) -> FlatPtr { return string.has_value() ? Utf16String::from_utf8(*string).into_raw() : 0; };
         if (delivery.on_response)
             web_extensions_call_handler(*delivery.on_response, 0, 0, raw(delivery.error_or_event_name), raw(delivery.json));
@@ -291,6 +299,7 @@ void web_extensions_reply(ExtensionContext&, double token, bool has_listeners, b
 void web_extensions_set_handler(ExtensionContext&, WebIDL::CallbackType&);
 void web_extensions_control_response_filter(ExtensionContext&, u8 command, double filter_id, double argument, ReadonlyBytes data);
 u8 web_extensions_public_suffix(u8 query, FlatPtr hostname, u8 options, FlatPtr* result);
+u64 web_extensions_current_window_id(ExtensionContext&);
 void web_extensions_views(ExtensionContext&, u8 type, i64 tab_id, i64 window_id, void* ctx, void (*on_view)(void*, HTML::WindowProxy*, u8 type, i64 tab_id, i64 window_id, u64 document_namespace_id, u64 document_local_id));
 }
 
@@ -346,6 +355,7 @@ enum class PublicSuffixAnswer : u8 {
 static constexpr u8 public_suffix_allow_ip_address = 1 << 0;
 static constexpr u8 public_suffix_allow_plain_suffix = 1 << 1;
 static constexpr u8 public_suffix_allow_unknown_suffix = 1 << 2;
+static constexpr u8 public_suffix_display_encoding = 1 << 3;
 
 u8 web_extensions_public_suffix(u8 raw_query, FlatPtr raw_hostname, u8 options, FlatPtr* result)
 {
@@ -386,20 +396,30 @@ u8 web_extensions_public_suffix(u8 raw_query, FlatPtr raw_hostname, u8 options, 
         if (auto suffix = PublicSuffixData::find_matching_public_suffix(*host, No); suffix.has_value())
             return answer_string(*suffix);
         return answer(Null);
-    case PublicSuffixQuery::GetDomain:
-        // FIXME: Give the domain in Unicode for the "display" encoding, once there is a way to turn punycode back.
+    case PublicSuffixQuery::GetDomain: {
+        auto answer_domain = [&](String domain) {
+            if (options & public_suffix_display_encoding)
+                return answer_string(WebView::host_for_display(URL::Host { move(domain) }));
+            return answer_string(domain);
+        };
         if (auto domain = PublicSuffixData::find_matching_registrable_domain(*host, No); domain.has_value())
-            return answer_string(*domain);
+            return answer_domain(domain.release_value());
         if (PublicSuffixData::is_matching_public_suffix(*host, No))
-            return (options & public_suffix_allow_plain_suffix) ? answer_string(host->serialize()) : answer(Null);
+            return (options & public_suffix_allow_plain_suffix) ? answer_domain(host->serialize()) : answer(Null);
         if (!(options & public_suffix_allow_unknown_suffix))
             return answer(Null);
         // NB: The suffix of a host without a known one is its last label, as by the default rule of the list.
         if (auto domain = PublicSuffixData::find_matching_registrable_domain(*host, Yes); domain.has_value())
-            return answer_string(*domain);
-        return (options & public_suffix_allow_plain_suffix) ? answer_string(host->serialize()) : answer(Null);
+            return answer_domain(domain.release_value());
+        return (options & public_suffix_allow_plain_suffix) ? answer_domain(host->serialize()) : answer(Null);
+    }
     }
     return answer(InvalidHostname);
+}
+
+u64 web_extensions_current_window_id(ExtensionContext& context)
+{
+    return context.document().page().extension_window_id().value_or(0);
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/extension#method-getViews
@@ -419,7 +439,7 @@ void web_extensions_views(ExtensionContext& context, u8 raw_type, i64 tab_id, i6
     //     that acts from no window, as when there is none, has none whose views it could ask for.
     Optional<u64> wanted_window;
     if (window_id == -2)
-        wanted_window = context.document().page().extension_window_id().value_or(0);
+        wanted_window = web_extensions_current_window_id(context);
     else if (window_id >= 0)
         wanted_window = static_cast<u64>(window_id);
     // NB: The WindowProxy of each view is at the same index of the rooted list, which keeps it alive while the callbacks

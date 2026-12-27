@@ -14,7 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 
 use super::arrivals;
-use super::boundary::{self, StyleChange};
+use super::boundary::StyleChange;
 use super::bridge::FfiElementArrival;
 use super::dom_inputs::{self, ElementArrivals};
 use super::element_facts;
@@ -73,8 +73,6 @@ unsafe extern "C" {
 pub const ARRIVAL_ASKS_SYNCHRONIZE_ATTRIBUTES: u8 = 1 << 0;
 pub const ARRIVAL_ASKS_LOCAL_LINK: u8 = 1 << 1;
 pub const ARRIVAL_ASKS_MEDIA_STATES: u8 = 1 << 2;
-pub const ARRIVAL_ASKS_NOTE_LOCAL_LINK_WITHHELD: u8 = 1 << 3;
-pub const ARRIVAL_ASKS_NOTE_VALIDITY_WITHHELD: u8 = 1 << 4;
 
 pub const ARRIVAL_ANSWERS_NOSCRIPT_WITHOUT_BOX: u16 = 1 << 0;
 pub const ARRIVAL_ANSWERS_HINTS_FROM_CONTEXT: u16 = 1 << 1;
@@ -174,13 +172,14 @@ fn set_element_style_node_id(main_thread: &mut MainThread<'_>, element: NodeRef,
 /// Takes the identity off `element`, if it has one.
 pub(super) fn clear_element_style_node_id(main_thread: &mut MainThread<'_>, element: NodeRef) {
     set_element_style_node_id(main_thread, element, None);
+    // NB: The arena tells a node about its boxes through its identity, so it cannot name this one anymore.
+    element.cpp_flags().set_box_presence(false, false);
 }
 
-/// Takes the identity `style_node` off `text`, a text node that holds it.
-pub(super) fn clear_text_style_node_id(host: &DocumentHost, text: NodeRef, style_node: StyleNodeID) {
+/// Takes the identity off `text`, a text node.
+pub(super) fn clear_text_style_node_id(text: NodeRef) {
     text.set_style_node_id(None);
-    crate::layout::layout_changes::style_node_changed(host, Some(style_node), None, &[]);
-    // NB: The arena tells a node about its boxes through its identity, so it cannot name this one anymore.
+    // NB: As for an element.
     text.cpp_flags().set_box_presence(false, false);
 }
 
@@ -977,15 +976,11 @@ fn record_subtree_arrivals_with(
                             let is_queried_container = style_flags & ELEMENT_STYLE_IS_SIZE_QUERY_CONTAINER != 0;
                             let depends_on_container = style_flags & ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY != 0;
                             if is_queried_container || depends_on_container {
-                                // SAFETY: The values are plain.
-                                unsafe {
-                                    boundary::set_element_size_container_query_facts(
-                                        host,
-                                        style_node.raw(),
-                                        is_queried_container,
-                                        depends_on_container,
-                                    );
-                                }
+                                host.queue_change(ArenaChange::Style(StyleChange::SetElementSizeContainerQueryFacts {
+                                    node: style_node,
+                                    is_queried_container,
+                                    depends_on_size_container_query: depends_on_container,
+                                }));
                             }
                         } else {
                             let style_node = shadows.next().unwrap();

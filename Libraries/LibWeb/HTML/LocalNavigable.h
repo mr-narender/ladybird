@@ -47,7 +47,6 @@
 #include <LibWebCommon/Bindings/Navigation.h>
 #include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
-#include <LibWebCommon/HTML/InitialInsertion.h>
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
 #include <LibWebCommon/HTML/POSTResource.h>
 #include <LibWebCommon/HTML/PostedMessageDescriptor.h>
@@ -133,7 +132,7 @@ public:
     bool is_script_closable();
 
     void stop_loading();
-    void cancel_queued_javascript_url_navigations() { m_queued_javascript_url_navigations.clear(); }
+    void cancel_queued_javascript_url_navigations();
 
     void set_delaying_load_events(bool value);
     void stop_delaying_load_events_for_navigation(Utf16String const& navigation_id);
@@ -205,7 +204,7 @@ public:
     void adopt_navigation_started_in_ui_process(Utf16String navigation_id);
     void adopt_navigation_held_in_ui_process(Utf16String navigation_id);
     bool is_superseded_by_newer_navigation(Utf16String const& navigation_id) const;
-    void navigate_to_a_javascript_url_from_ui_process(URL::URL const&, HistoryHandlingBehavior, URL::Origin const& initiator_origin, NavigationSourceSnapshot const&, UserNavigationInvolvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id);
+    void navigate_to_a_javascript_url_from_ui_process(JavaScriptURLTarget const& target, URL::URL const&, HistoryHandlingBehavior, URL::Origin const& initiator_origin, NavigationSourceSnapshot const&, UserNavigationInvolvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id);
     void navigate_to_a_fragment(URL::URL const&, HistoryHandlingBehavior, UserNavigationInvolvement, GC::Ptr<DOM::Element> source_element, Optional<StorageSerializationRecord> navigation_api_state, Utf16String navigation_id, GC::Ptr<NavigationAPIMethodTracker> api_method_tracker, Optional<URL::Origin> initiator_origin);
     void deliver_posted_message_from_another_process(MessageDescriptor);
     bool take_text_directive_user_activation();
@@ -217,9 +216,7 @@ public:
     bool can_reuse_window_for_population(NavigationPopulation const&) const;
     ErrorOr<GC::Ptr<PendingDocument>> prepare_navigation_population(NavigationPopulation);
 
-    GC::Ptr<PendingDocument> evaluate_javascript_url(URL::URL const&, URL::Origin const& new_document_origin, Utf16String navigation_id);
-
-    void reload(Optional<StorageSerializationRecord> navigation_api_state = {}, UserNavigationInvolvement = UserNavigationInvolvement::None, GC::Ptr<NavigationAPIMethodTracker> api_method_tracker = {});
+    GC::Ptr<PendingDocument> evaluate_javascript_url(URL::URL const&, URL::Origin const& new_document_origin, TargetSnapshotParams const& target_snapshot_params, Utf16String navigation_id);
 
     virtual void set_has_been_destroyed() override;
     void remove_from_all_local_navigables();
@@ -243,10 +240,11 @@ public:
     Gfx::IntSize viewport_size_in_device_pixels() const;
     Gfx::IntRect present_viewport_rect() const;
 
-    // A size the window takes as a rendering update is in flight waits for that update to end: the update flies for
-    // the size it began with, and a new size would make the main thread wait for the flight and lay out again.
-    void set_viewport_size_after_rendering_update_in_flight(CSSPixelSize);
-    void take_viewport_size_held_for_rendering_update_in_flight();
+    // Coalesce window resizes at the next rendering opportunity. A document waiting for
+    // its first frame still takes its initial size immediately.
+    void set_viewport_size_for_next_frame(CSSPixelSize);
+    bool has_held_viewport_size() const { return m_held_viewport_size.has_value(); }
+    void take_held_viewport_size();
 
     // The part of the viewport of a local root another process embeds that the top-level viewport shows, in this
     // viewport's coordinates, as its embedder last reported. None of it until then.
@@ -267,12 +265,6 @@ public:
         return m_scrolling_work->middle_button_scroll_origin;
     }
     u64 compositor_user_input_scroll_count() const { return m_scrolling_work ? m_scrolling_work->compositor_user_input_scroll_count : 0; }
-    Optional<Web::AsyncScrollNodeStableID> wheel_latched_scroller() const
-    {
-        if (!m_scrolling_work || !m_scrolling_work->has_wheel_latched_scroller)
-            return {};
-        return m_scrolling_work->wheel_latched_scroller;
-    }
     void adopt_pending_async_scroll_offsets(Compositing::AsyncScrollUpdateFreshness = Compositing::AsyncScrollUpdateFreshness::Pushed);
     void run_scrolls_for_rendering_update();
 
@@ -451,30 +443,11 @@ private:
 
     Optional<CSSPixelRect> to_local_root_viewport_rect(CSSPixelRect);
 
-    // A navigation the UI process is to continue: it checks unloading, then creates the navigation params.
-    struct NavigationParkedForPopulation {
-        Utf16String navigation_id;
-        // The document this process checked if unloading is canceled for, which leaves step 25.3 of navigate to it.
-        Optional<CrossProcessId> document_checked_for_unloading;
-    };
-
-    void begin_navigation(PreparedNavigation);
     virtual void continue_navigation_in_active_document_agent(PreparedNavigation) override;
-    void park_navigation_for_population(Utf16String navigation_id, Optional<CrossProcessId> document_checked_for_unloading = {});
-    void clear_parked_navigations();
-    Optional<NavigationParkedForPopulation> take_navigation_parked_for_population(Utf16String const& navigation_id);
-    void navigate_to_a_javascript_url(NonnullRefPtr<Fetch::Infrastructure::Request>, SourceSnapshotParams const&, HistoryHandlingBehavior, URL::Origin const& initiator_origin, UserNavigationInvolvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, InitialInsertion, Utf16String navigation_id);
-
     void reset_cursor_blink_cycle();
 
     void clear_parent_compositor_context();
     void destroy_compositor_context();
-
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-current-history-entry
-    RefPtr<SessionHistoryEntry> m_current_session_history_entry;
-
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-active-history-entry
-    RefPtr<SessionHistoryEntry> m_active_session_history_entry;
 
     NavigationObserver::NavigationObserversList m_navigation_observers;
 
@@ -488,7 +461,7 @@ private:
     CSS::SizeWithAspectRatio m_natural_size_of_active_document;
 
     CSSPixelSize m_viewport_size;
-    Optional<CSSPixelSize> m_viewport_size_held_for_rendering_update_in_flight;
+    Optional<CSSPixelSize> m_held_viewport_size;
     Optional<CSSPixelRect> m_viewport_intersection;
     CSSPixelPoint m_viewport_scroll_offset;
     struct PendingPersistedStateRestoration {
@@ -499,11 +472,6 @@ private:
     Optional<PendingPersistedStateRestoration> m_pending_persisted_state_restoration;
 
     Web::EventHandler m_event_handler;
-
-    Vector<NavigationParkedForPopulation> m_navigations_parked_for_population;
-
-    // The navigation IDs of javascript: URL navigations whose navigate to a javascript: URL task is queued.
-    Vector<Utf16String> m_queued_javascript_url_navigations;
 
     bool m_is_svg_page { false };
     bool m_stats_ancestors_displayed { false };
@@ -609,9 +577,6 @@ void apply_history_entry_updates(SessionHistoryEntry&, HistoryEntryUpdates const
 WEB_API GC::WeakHashSet<LocalNavigable>& all_local_navigables();
 WEB_API GC::Ptr<LocalNavigable> local_navigable_with_id(CrossProcessId);
 
-bool navigation_must_be_a_replace(URL::URL const& url, DOM::Document const& document);
 void finalize_a_cross_document_navigation(GC::Ref<LocalNavigable>, UserNavigationInvolvement, RefPtr<SessionHistoryEntry>, GC::Ptr<PendingDocument> pending_document, Utf16String navigation_id, Optional<JavaScriptURLHistoryEntry> = {});
-
-void perform_url_and_history_update_steps(DOM::Document& document, URL::URL new_url, Optional<StorageSerializationRecord> = {}, HistoryHandlingBehavior history_handling = HistoryHandlingBehavior::Replace, SameDocumentNavigationKind = SameDocumentNavigationKind::URLAndHistoryUpdate);
 
 }

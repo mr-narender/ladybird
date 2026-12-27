@@ -614,7 +614,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn load8_sign_extend(&mut self, dst: Gpr, address: &Address) {
-        self.assembler.movsx8_rm(W64, dst, address);
+        self.assembler.movsx8_rm(W32, dst, address);
     }
 
     fn load16(&mut self, dst: Gpr, address: &Address) {
@@ -622,7 +622,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn load16_sign_extend(&mut self, dst: Gpr, address: &Address) {
-        self.assembler.movsx16_rm(W64, dst, address);
+        self.assembler.movsx16_rm(W32, dst, address);
     }
 
     fn load32(&mut self, dst: Gpr, address: &Address) {
@@ -715,6 +715,10 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         assert_ne!(temp, base, "the copy of the index would overwrite the base");
         self.move32(temp, index);
         Address::indexed(base, temp, scale, displacement)
+    }
+
+    fn address_with_extended_index32(base: Gpr, index: Gpr, scale: Scale, displacement: i32) -> Address {
+        Address::indexed(base, index, scale, displacement)
     }
 
     fn load_effective_address(&mut self, dst: Gpr, address: &Address) {
@@ -892,6 +896,10 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.bit_count(BitCount::Lzcnt, W32, dst, src);
     }
 
+    fn set_high16(&mut self, dst: Gpr, src: Gpr, high: u16) {
+        self.or64_imm(dst, src, u64::from(high) << 48);
+    }
+
     fn byte_swap32(&mut self, dst: Gpr, src: Gpr) {
         // NB: The 32-bit bswap zero-extends, like the 32-bit move.
         self.mov_if_needed(W32, dst, src);
@@ -908,7 +916,13 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn shl32_imm(&mut self, dst: Gpr, src: Gpr, amount: u8) {
-        self.shift_imm(ShiftOp::Shl, W32, dst, src, amount);
+        // OPTIMIZATION: LEA takes the place of a move and a shift, but is longer than a shift alone.
+        match amount {
+            1 if dst != src => self.add(W32, dst, src, src),
+            2 if dst != src => self.assembler.lea_scaled(W32, dst, src, Scale::Four),
+            3 if dst != src => self.assembler.lea_scaled(W32, dst, src, Scale::Eight),
+            _ => self.shift_imm(ShiftOp::Shl, W32, dst, src, amount),
+        }
     }
 
     fn shl64(&mut self, dst: Gpr, src: Gpr, amount: Gpr) {
@@ -978,6 +992,11 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         });
     }
 
+    fn branch32_unless_below_both(&mut self, value: Gpr, first: Gpr, second: Gpr, target: Label) {
+        self.branch32(Condition::AboveOrEqual, value, first, target);
+        self.branch32(Condition::AboveOrEqual, value, second, target);
+    }
+
     fn branch32_imm(&mut self, condition: Condition, lhs: Gpr, imm: i32, target: Label) {
         self.branch_group(|m| {
             m.compare_imm(W32, lhs, i64::from(imm));
@@ -1001,6 +1020,21 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
             m.compare_imm(W64, lhs, imm);
             m.assembler.jcc(condition_code(condition), target);
         });
+    }
+
+    fn branch_high16(&mut self, condition: Condition, value: Gpr, imm: u16, temp: Gpr, target: Label) {
+        assert!(matches!(condition, Condition::Equal | Condition::NotEqual));
+        // The tags of all cells are immediates of a byte, so it is enough to move the tag to the low word to compare it.
+        if let Ok(imm) = i8::try_from(imm.cast_signed()) {
+            self.assembler.rorx(W64, temp, value, 48);
+            self.branch_group(|m| {
+                m.assembler.cmp16_ri8(temp, imm);
+                m.assembler.jcc(condition_code(condition), target);
+            });
+        } else {
+            self.shr64_imm(temp, value, 48);
+            self.branch32_imm(condition, temp, i32::from(imm), target);
+        }
     }
 
     fn branch64_cell(&mut self, condition: Condition, lhs: Gpr, cell: CellConstant, target: Label) {
@@ -1363,6 +1397,15 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn truncate_double_to_int64(&mut self, dst: Gpr, src: Fpr) {
         self.assembler.cvttsd2si(W64, dst, src);
+    }
+
+    fn branch_double_to_int32_modular(&mut self, dst: Gpr, src: Fpr, large: Label) -> bool {
+        // NB: Conversions that fail give the smallest int64, the only one from which subtracting 1 overflows.
+        self.assembler.cvttsd2si(W64, dst, src);
+        self.assembler.cmp_ri(W64, dst, 1);
+        self.assembler.jcc(Cond::Overflow, large);
+        self.assembler.mov_rr(W32, dst, dst);
+        true
     }
 
     fn branch_double(&mut self, condition: DoubleCondition, lhs: Fpr, rhs: Fpr, target: Label) {

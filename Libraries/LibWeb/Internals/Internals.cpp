@@ -9,6 +9,7 @@
 #include <AK/JsonObject.h>
 #include <AK/JsonParser.h>
 #include <AK/NumericLimits.h>
+#include <AK/QuickSort.h>
 #include <AK/Utf16String.h>
 #include <AK/Utf16StringBuilder.h>
 #include <LibAudio/ClientConnection.h>
@@ -37,8 +38,7 @@
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/Compositor/CompositorConnection.h>
 #include <LibWeb/Compositor/CompositorHost.h>
-#include <LibWeb/Compositor/EncodedImage.h>
-#include <LibWeb/Compositor/RenderClock.h>
+#include <LibWeb/Compositor/CompositorRustFFI.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/EventTarget.h>
@@ -217,7 +217,9 @@ static String decoded_image_frame_size(DOM::Element& element)
     auto frame = shown_image->current_frame();
     auto size = frame.has_value() ? frame->size() : Gfx::IntSize {};
     if (auto* compositor = compositor_connection_of(image->document().page()); compositor && shown_image->data) {
-        if (auto size_in_compositor = compositor->still_image_pixels_for_testing(shown_image->data->still_image_id()); size_in_compositor.width() > size.width())
+        Gfx::IntSize size_in_compositor;
+        Compositor::RustFFI::compositor_connection_still_image_pixels_for_testing(compositor, shown_image->data->still_image_id(), &size_in_compositor);
+        if (size_in_compositor.width() > size.width())
             size = size_in_compositor;
     }
     if (size.is_empty())
@@ -316,9 +318,9 @@ static Optional<CSSPixelRect> drag_image_for_testing(HTML::Window& window, Gfx::
 {
     auto& document = window.associated_document();
     auto navigable = document.navigable();
-    if (!navigable || !navigable->has_compositor_context() || !document.page().has_compositor_host())
+    if (!navigable || !navigable->has_compositor_context())
         return {};
-    auto rect = document.page().compositor_host().drag_image_for_testing(navigable->compositor_context().id(), pixel, pixel_color);
+    auto rect = navigable->compositor_context().drag_image_for_testing(pixel, pixel_color);
     if (!rect.has_value())
         return {};
     auto device_pixels_per_css_pixel = document.page().client().device_pixels_per_css_pixel();
@@ -1058,19 +1060,18 @@ static WebIDL::ExceptionOr<JsonObject> image_animation_state_for_url(HTML::Windo
 
     JsonObject object;
 
-    auto const& image = *static_cast<Compositor::EncodedImage const*>(facts.image);
-    Compositor::AnimatedImageState state;
+    Compositor::RustFFI::AnimatedImageState state {};
     if (auto* compositor = compositor_connection_of(document.page()))
-        state = compositor->animated_image_state_for_testing(image);
+        Compositor::RustFFI::compositor_connection_animated_image_state_for_testing(compositor, facts.image, &state);
     object.set("isAnimating"sv, state.is_animating);
-    object.set("imageID"sv, static_cast<double>(image.id()));
+    object.set("imageID"sv, static_cast<double>(state.image_id));
     object.set("frameIndex"sv, state.frame_index);
     object.set("shownFrameIndex"sv, state.shown_frame_index);
-    object.set("frameCount"sv, image.animation().frame_durations_in_milliseconds.size());
+    object.set("frameCount"sv, facts.frame_count);
     object.set("loopsCompleted"sv, state.loops_completed);
     object.set("isOpenInDecoder"sv, state.is_open_in_decoder);
     object.set("shownFrameSize"sv, MUST(String::formatted("{}x{}", state.shown_frame_size.width(), state.shown_frame_size.height())));
-    object.set("loopCount"sv, image.animation().loop_count);
+    object.set("loopCount"sv, facts.loop_count);
     object.set("clientCount"sv, facts.client_count);
 
     return object;
@@ -1887,10 +1888,10 @@ void web_internals_set_manual_rendering_opportunities(HTML::Window& window, bool
 {
     // A test that injects its rendering opportunities injects its clock ticks too: the clock lanes tick with the display
     // no more, and the frame in flight reaches the compositor first.
-    Compositor::RenderClock::the().set_manual_for_testing(enabled);
+    Compositor::RustFFI::render_clock_set_ticked_by_hand_for_testing(enabled);
     if (enabled) {
         // A lane armed before ticks with the display until it declines a tick, at the compositor's own scroll offsets.
-        Compositor::RenderClock::the().disarm_all_for_testing();
+        Compositor::RustFFI::render_clock_disarm_all_for_testing();
         if (auto* navigable = as_if<HTML::LocalNavigable>(window.associated_document().navigable().ptr()))
             (void)navigable->presenter();
     }
@@ -2185,7 +2186,7 @@ void web_internals_send_mismatched_visual_context_tree_update_to_compositor(HTML
 u64 web_internals_discard_pixels_of_still_images(HTML::Window& window, bool includes_needed_pixels)
 {
     auto* compositor = compositor_connection_of(window.page());
-    return compositor ? compositor->discard_pixels_of_still_images_for_testing(includes_needed_pixels) : 0;
+    return compositor ? Compositor::RustFFI::compositor_connection_discard_pixels_of_still_images_for_testing(compositor, includes_needed_pixels) : 0;
 }
 
 void web_internals_set_delay_before_decoding_still_images_smaller(HTML::Window& window, u32 milliseconds)
@@ -2204,7 +2205,7 @@ bool web_internals_has_pending_image_loads(HTML::Window& window)
     }
     // An image that is decoded once it is drawn is shown once it is decoded.
     auto* compositor = compositor_connection_of(window.associated_document().page());
-    return compositor && compositor->still_images_await_pixels_for_testing();
+    return compositor && Compositor::RustFFI::compositor_connection_still_images_await_pixels_for_testing(compositor);
 }
 
 u64 web_internals_describe_owners_of_visual_context_nodes(HTML::Window& window)

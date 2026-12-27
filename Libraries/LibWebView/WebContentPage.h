@@ -104,6 +104,10 @@ public:
         WeakPtr<BrowsingSession> session;
         MayReadLocalFile may_read_local_file;
         RefPtr<Extension> hosted_extension;
+        bool is_page_of_the_browser { false };
+
+        // Only the user and the browser's own pages open the browser's pages, such as about:settings.
+        bool may_navigate_to(URL::URL const&) const;
 
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#snapshotting-source-snapshot-params
         // allows downloading: false if sourceDocument's active sandboxing flag set has the sandboxed downloads browsing
@@ -153,6 +157,7 @@ public:
 
     Optional<bool> hosted_environment_is_cross_origin_isolated(Web::HTML::EnvironmentId const& environment_id) const;
     bool hosts_an_environment_with_storage_key(Web::StorageAPI::StorageKey const&) const;
+    bool hosts_the_top_level_document_created_at(Utf16String const& url) const;
     void for_each_hosted_environment(Function<IterationDecision(CanonicalEnvironmentSettingsObject const&)> const&) const;
     Optional<CanonicalNavigable const&> navigable_of_hosted_environment(Web::HTML::EnvironmentId const&) const;
     void spoof_document_origin_for_testing(Web::HTML::EnvironmentId const& environment_id, URL::Origin);
@@ -205,6 +210,7 @@ public:
     // The extension with the UUID unloaded, so the messages of its documents and content scripts that wait for an answer
     // fail, and the documents they went to wait for nothing.
     static void extension_did_unload(String const& extension_uuid);
+    static void user_scripts_revoked(String const& context_id);
     // Whether a page of the origin asked for a prompt to unload, which tests ask.
     static bool has_requested_before_unload_prompt_for_testing(StringView origin);
     static String hold_before_unload_prompts_for_testing(String origin);
@@ -369,7 +375,6 @@ private:
     virtual void webdriver_did_set_current_browsing_context(u64 command_id, Web::HTML::CrossProcessId navigable_id) override;
     virtual void webdriver_bidi_event(Web::HTML::CrossProcessId navigable_id, String name, JsonValue params) override;
     virtual void webdriver_bidi_navigation_event(Web::HTML::CrossProcessId navigable_id, String name, Optional<Utf16String> navigation_id, URL::URL url) override;
-    virtual void did_update_resource_count(i32 count_waiting) override;
     virtual void did_request_restore_window() override;
     virtual void did_request_reposition_window(Gfx::IntPoint position, IPC::Reply<> reply) override;
     virtual void did_request_resize_window(Gfx::IntSize size, IPC::Reply<> reply) override;

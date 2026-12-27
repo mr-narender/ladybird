@@ -8,8 +8,10 @@
 //! reads and writes in place.
 
 use crate::css::style::scope_sheets::{STYLE_SCOPE_INITIAL_FLAGS, StyleScopeField};
+use ak::time::Duration;
 use core::cell::Cell;
 use core::ffi::c_void;
+use core::mem::MaybeUninit;
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
 use std::rc::Rc;
@@ -42,6 +44,7 @@ use super::trace::ForeignCellMember;
 use super::trace::WrappableMember;
 use super::visual_viewport::VisualViewportState;
 use super::weak_cells::WeakCoreListField;
+use crate::css::style::document_style::DocumentStyleField;
 use crate::css::style::tree::StyleNodeID;
 use crate::css::style::tree::TreeScopeID;
 use crate::editing::document_editing::DocumentEditingField;
@@ -53,6 +56,7 @@ use crate::html::hover_link::HoverLinksField;
 use crate::html::navigable::WeakNavigableMember;
 use crate::html::parser::HtmlParser;
 use crate::html::parser::HtmlParserMember;
+use crate::html::session_history_entry::SessionHistoryEntryField;
 use crate::html::the_end::EndStateField;
 use crate::render_state::DocumentHost;
 use crate::stage::MainThread;
@@ -89,6 +93,7 @@ pub struct OptionalSharedField<T>(Cell<Option<Rc<T>>>);
 
 pub type OptionalUrlField = OptionalSharedField<Url>;
 pub type OptionalOriginListField = OptionalSharedField<Vec<Origin>>;
+pub type OptionalBytesField = OptionalSharedField<Vec<u8>>;
 
 const _: () = assert!(size_of::<OptionalUrlField>() == 8);
 
@@ -116,11 +121,20 @@ pub struct SharedField<T>(Cell<Option<Rc<T>>>);
 
 pub type UrlField = SharedField<Url>;
 pub type OriginField = SharedField<Origin>;
+pub type BytesField = SharedField<Vec<u8>>;
 
 const _: () = assert!(size_of::<UrlField>() == 8 && size_of::<OriginField>() == 8);
 
+/// # Safety
+///
+/// The field that holds `bytes` must outlive the uses of the span, and not be set before them.
+pub(crate) unsafe fn lend_until_set(bytes: &Rc<Vec<u8>>) -> ak::Span<'static, u8> {
+    // SAFETY: Guaranteed by the caller.
+    ak::Span::new(unsafe { ak::slice_from_raw_parts(bytes.as_ptr(), bytes.len()) })
+}
+
 impl<T> SharedField<T> {
-    fn new(value: T) -> Self {
+    pub(crate) fn new(value: T) -> Self {
         Self(Cell::new(Some(Rc::new(value))))
     }
 
@@ -130,8 +144,78 @@ impl<T> SharedField<T> {
         value
     }
 
-    pub(super) fn set(&self, value: impl Into<Rc<T>>) {
+    pub(crate) fn set(&self, value: impl Into<Rc<T>>) {
         self.0.set(Some(value.into()));
+    }
+}
+
+/// A field that holds a reference to a value or null, laid out as C++'s RefPtr of the class that C++ sees the value as.
+#[repr(transparent)]
+pub struct RefPtrField<T>(Cell<Option<NonNull<T>>>);
+
+const _: () = assert!(size_of::<RefPtrField<u8>>() == 8);
+
+impl<T> RefPtrField<T> {
+    pub(crate) const fn null() -> Self {
+        Self(Cell::new(None))
+    }
+
+    pub(crate) fn new(value: Rc<T>) -> Self {
+        let field = Self::null();
+        field.set(Some(value));
+        field
+    }
+
+    pub(crate) fn get(&self) -> Option<Rc<T>> {
+        self.0.get().map(|value| {
+            // SAFETY: The field holds a reference to the value, which Rc::into_raw() or C++'s RefPtr put in it.
+            unsafe {
+                Rc::increment_strong_count(value.as_ptr());
+                Rc::from_raw(value.as_ptr())
+            }
+        })
+    }
+
+    pub(crate) fn set(&self, value: Option<Rc<T>>) {
+        let value = value.and_then(|value| NonNull::new(Rc::into_raw(value).cast_mut()));
+        if let Some(old_value) = self.0.replace(value) {
+            // SAFETY: The field held a reference to the value, which passes to this.
+            drop(unsafe { Rc::from_raw(old_value.as_ptr()) });
+        }
+    }
+}
+
+impl<T> Drop for RefPtrField<T> {
+    fn drop(&mut self) {
+        self.set(None);
+    }
+}
+
+/// A field that holds a value or none, laid out as C++'s AK::Optional<T>, which is what C++ sees it as.
+#[repr(C)]
+pub struct OptionalField<T> {
+    value: Cell<MaybeUninit<T>>,
+    has_value: Cell<bool>,
+}
+
+impl<T: Copy> OptionalField<T> {
+    pub(crate) const fn none() -> Self {
+        Self {
+            value: Cell::new(MaybeUninit::uninit()),
+            has_value: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<T> {
+        // SAFETY: The field holds a value.
+        self.has_value.get().then(|| unsafe { self.value.get().assume_init() })
+    }
+
+    pub(crate) fn set(&self, value: Option<T>) {
+        self.has_value.set(value.is_some());
+        if let Some(value) = value {
+            self.value.set(MaybeUninit::new(value));
+        }
     }
 }
 
@@ -422,9 +506,33 @@ pub struct TimerMember(WrappableMember);
 unsafe extern "C" {
     fn web_platform_timer_start(timer: NonNull<c_void>);
     fn web_platform_timer_stop(timer: NonNull<c_void>);
+    fn web_platform_timer_restart(timer: NonNull<c_void>, nanoseconds: i64);
+    fn web_platform_timer_is_active(timer: NonNull<c_void>) -> bool;
 }
 
 impl TimerMember {
+    pub(crate) const fn null() -> Self {
+        Self(WrappableMember::null())
+    }
+
+    pub(crate) fn is_set(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        // SAFETY: The field keeps the timer alive.
+        self.0
+            .get()
+            .is_some_and(|timer| unsafe { web_platform_timer_is_active(timer) })
+    }
+
+    pub(crate) fn restart(&self, delay: Duration) {
+        if let Some(timer) = self.0.get() {
+            // SAFETY: The field keeps the timer alive.
+            unsafe { web_platform_timer_restart(timer, delay.to_nanoseconds()) };
+        }
+    }
+
     pub(crate) fn set(&self, timer: NonNull<c_void>) {
         self.0.set(timer);
     }
@@ -674,7 +782,8 @@ pub const DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE: u8 = 1 << 5;
 pub const DOCUMENT_EXTRA_HAS_FORM_OR_FIELDSET_ELEMENT: u8 = 1 << 7;
 
 // The flags of a document's core that concern document.open(), document.write(), the loads of iframes and the expect
-// links that may block its rendering, and its keyboard scroll state, a bit each in its open flags byte.
+// links that may block its rendering, its keyboard scroll state and its SVG paint resources, a bit each in its open
+// flags byte.
 /// Whether a nested document.write() went past the limit of nested writes, which suppresses further writes until the
 /// outermost one returns.
 pub const DOCUMENT_OPEN_WRITE_LIMIT_REACHED: u8 = 1 << 0;
@@ -689,6 +798,9 @@ pub const DOCUMENT_OPEN_HAS_EXPECT_LINK: u8 = 1 << 4;
 /// Whether the page ever gave the compositor a keyboard scroll state made from the document, which changes of its tree
 /// may have to invalidate. Only the active document of a top-level traversable has one.
 pub const DOCUMENT_OPEN_HAS_HAD_KEYBOARD_SCROLL_STATE: u8 = 1 << 5;
+/// Whether an SVG element that describes a paint server or a filter was ever inserted in the document. Its insertion
+/// steps set this before those of the elements inside it. Removing the element leaves the bit set.
+pub const DOCUMENT_OPEN_HAS_HAD_SVG_PAINT_RESOURCE: u8 = 1 << 6;
 
 // The values of a document's visibility state, which C++ sets, laid out as Bindings::DocumentVisibilityState.
 // https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
@@ -1014,6 +1126,9 @@ pub struct DocumentCore {
     style_environment_version: Cell<u64>,
     /// The style sheets of the document, see css/style/scope_sheets.rs.
     style_scope: StyleScopeField,
+    /// What the document keeps for its style, see css/style/document_style.rs.
+    #[gc(untraced = "it holds no cells")]
+    style: DocumentStyleField,
     /// The Picture-in-Picture element of the document, which C++ sets.
     /// https://w3c.github.io/picture-in-picture/#picture-in-picture-element
     picture_in_picture_element: ElementMember,
@@ -1117,6 +1232,9 @@ pub struct DocumentCore {
     #[gc(untraced = "the document holds the navigable weakly")]
     navigable_awaiting_activation: WeakNavigableMember,
     full_activity_epoch: Cell<u64>,
+    /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#latest-entry
+    #[gc(untraced = "a session history entry holds no cells")]
+    pub(crate) latest_entry: SessionHistoryEntryField,
 }
 
 /// The number of attribute types whose changes DocumentCore counts for the collections.
@@ -1130,7 +1248,7 @@ const _: () = assert!(
 );
 // NB: The unload counter, the depth of document.write() calls, the open flags, the visibility state, the lifecycle flags
 //     and the number of things delaying the load event take what was padding.
-const _: () = assert!(size_of::<DocumentCore>() == 744);
+const _: () = assert!(size_of::<DocumentCore>() == 760);
 
 impl DocumentCore {
     pub(super) const CURRENT_SCRIPT_OFFSET: usize = core::mem::offset_of!(DocumentCore, current_script);
@@ -1204,13 +1322,14 @@ impl DocumentCore {
             view_transitions: ForeignCellMember::null(),
             browsing_context: BrowsingContextMember::null(),
             deferred_parser_start: ParserStartMember(WrappableMember::null()),
-            parser_start_hold_cap: TimerMember(WrappableMember::null()),
-            active_refresh_timer: TimerMember(WrappableMember::null()),
+            parser_start_hold_cap: TimerMember::null(),
+            active_refresh_timer: TimerMember::null(),
             load_timing_info: Cell::default(),
             previous_document_unload_timing: Cell::default(),
             style_sheet_set_generation: Cell::new(0),
             style_environment_version: Cell::new(0),
             style_scope: StyleScopeField::new(),
+            style: DocumentStyleField::null(),
             picture_in_picture_element: ElementMember::new(None),
             number_of_things_delaying_the_load_event: Cell::new(0),
             number_of_pending_style_sheet_requests: Cell::new(0),
@@ -1257,6 +1376,7 @@ impl DocumentCore {
             node_navigable: WeakNavigableMember::null(),
             navigable_awaiting_activation: WeakNavigableMember::null(),
             full_activity_epoch: Cell::new(0),
+            latest_entry: SessionHistoryEntryField::null(),
         }
     }
 
@@ -1517,6 +1637,8 @@ impl DocumentCore {
         // SAFETY: As above.
         unsafe { self.accessibility.release() };
         // SAFETY: As above.
+        unsafe { self.style.release() };
+        // SAFETY: As above.
         unsafe { self.hover_links.release() };
         // SAFETY: Nothing reads the strings of a document that is being destroyed.
         unsafe {
@@ -1536,6 +1658,10 @@ impl DocumentCore {
 
     pub(crate) fn accessibility(&self) -> &DocumentAccessibilityField {
         &self.accessibility
+    }
+
+    pub(crate) fn style(&self) -> &DocumentStyleField {
+        &self.style
     }
 
     /// The field that owns the document's find-in-page matches and custom highlights.
@@ -1866,6 +1992,10 @@ impl DocumentCore {
             .set(self.style_sheet_set_generation.get() + 1);
     }
 
+    pub(crate) fn style_environment_version(&self) -> u64 {
+        self.style_environment_version.get()
+    }
+
     pub(crate) fn bump_style_environment_version(&self) {
         self.style_environment_version
             .set(self.style_environment_version.get() + 1);
@@ -1997,6 +2127,13 @@ impl DocumentCore {
     pub(crate) fn set_image_map_areas_need_publication(&self) {
         self.extra_flags
             .set(self.extra_flags.get() | DOCUMENT_EXTRA_IMAGE_MAP_AREAS_NEED_PUBLICATION);
+    }
+
+    pub(crate) fn take_needs_registered_properties_cache_update(&self) -> bool {
+        let flags = self.extra_flags.get();
+        self.extra_flags
+            .set(flags & !DOCUMENT_EXTRA_NEEDS_REGISTERED_PROPERTIES_CACHE_UPDATE);
+        flags & DOCUMENT_EXTRA_NEEDS_REGISTERED_PROPERTIES_CACHE_UPDATE != 0
     }
 
     pub(crate) fn set_needs_registered_properties_cache_update(&self) {

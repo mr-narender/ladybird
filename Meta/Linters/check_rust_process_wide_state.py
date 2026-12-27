@@ -174,13 +174,11 @@ def render_state_entries(reason, entries, crate=RENDER_STATE_CRATE):
 
 RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/css/cascaded_properties.rs:STORE_POOL": SCRATCH,
-    f"{CSS_SYNTAX_CRATE}/src/serialize.rs:SERIALIZATION_SINK": SCRATCH,
     f"{CSS_SYNTAX_CRATE}/src/standalone.rs:FLY_STRINGS": "the standalone compiler and test binaries intern their own fly strings",
     **render_state_entries(
         SCRATCH,
         [
             "css/parser/syntax_parser/structure.rs:CHILDREN",
-            "css/parser/value_parser.rs:UNRESOLVED_SOURCE",
         ],
         CSS_PARSER_CRATE,
     ),
@@ -216,6 +214,7 @@ RENDER_STATE_ALLOWED = {
             "animations/timeline.rs:NEXT",
             "cow_column.rs:NEXT",
             "css/style/font_computer.rs:NEXT_ENVIRONMENT_GENERATION",
+            "css/style/style_computer.rs:LAST_STYLE_CHANGE_GENERATION",
             "css/style_compute/working_set.rs:NEXT_OVERLAY_IDENTITY",
             "css/style_sheet.rs:NEXT_SHEET_IDENTITY",
             "dom/element.rs:LAST_ANIMATION_STYLE_GENERATION",
@@ -365,6 +364,11 @@ RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/stage_thread.rs:THREAD_SETUP": "set once before the first stage thread starts, which runs it; read-only after",
     f"{RENDER_STATE_CRATE}/src/stage_thread.rs:FLIGHT_FINISHED": "set once before the first job is submitted, which a stage thread calls when one finishes; read-only after",
     f"{RENDER_STATE_CRATE}/src/stage_thread.rs:RENDER_THREAD": "the process's one Render thread, which every thread hands its jobs to",
+    f"{RENDER_STATE_CRATE}/src/render_state/clock/render_clock.rs:CLOCK": "the render clock, which only the jobs of its own thread reach",
+    f"{RENDER_STATE_CRATE}/src/render_state/clock/render_clock.rs:CLOCK_THREAD": "the process's one render clock thread, which every thread hands its jobs to",
+    f"{RENDER_STATE_CRATE}/src/render_state/clock/render_clock.rs:IS_TICKED_BY_HAND": "atomic flag that a test sets while it ticks the clock lanes of the process by hand",
+    f"{RENDER_STATE_CRATE}/src/compositor/connection.rs:LAST_SERIAL": "atomic counter that numbers the connections of all threads to the compositor, so that a later one has a higher number",
+    f"{RENDER_STATE_CRATE}/src/compositor/registered_resources.rs:COMPOSITORS": "what each compositor that the process is connected to holds of the typefaces and images that every thread draws, behind a mutex, which also orders what the threads post",
     f"{RENDER_STATE_CRATE}/src/paint_stage.rs:PAINT_THREAD": "the process's one Paint thread, which every thread hands its jobs to, and the stage only its own jobs reach",
     f"{RENDER_STATE_CRATE}/src/stage_thread.rs:THREAD": "test only",
     f"{WEB_AUDIO_CRATE}/src/rendering/render_nodes.rs:COEFFICIENTS": BUILT_ONCE,

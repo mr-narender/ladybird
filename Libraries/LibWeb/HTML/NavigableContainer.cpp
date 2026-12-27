@@ -252,10 +252,10 @@ static CSSPixelRect visible_part_in_document_viewport(Layout::Node const& layout
 // The bounding box, in the coordinates of the content box's document, of a rect in that document's viewport.
 static CSSPixelRect transform_rect_to_local(Layout::Node const& layout_node, CSSPixelRect const& rect)
 {
-    auto top_left = Painting::point_to_local(layout_node, rect.top_left(), Layout::RustFFI::ViewportSpace::VisualViewport);
+    auto top_left = Painting::point_to_page(layout_node, rect.top_left(), Layout::RustFFI::ViewportSpace::VisualViewport);
     auto bottom_right = top_left;
     for (auto corner : { rect.top_right(), rect.bottom_left(), rect.bottom_right() }) {
-        auto local = Painting::point_to_local(layout_node, corner, Layout::RustFFI::ViewportSpace::VisualViewport);
+        auto local = Painting::point_to_page(layout_node, corner, Layout::RustFFI::ViewportSpace::VisualViewport);
         top_left = { min(top_left.x(), local.x()), min(top_left.y(), local.y()) };
         bottom_right = { max(bottom_right.x(), local.x()), max(bottom_right.y(), local.y()) };
     }
@@ -410,15 +410,6 @@ void web_html_navigable_container_report_state(Node* node)
 {
     auto& container = as<HTML::NavigableContainer>(*node);
     container.document().page().client().page_did_change_navigable_container_state(HTML::content_navigable(container)->id(), HTML::replicated_container_state(container));
-}
-
-void web_html_navigable_container_perform_url_and_history_update_steps(Node* container, void const* raw_url)
-{
-    URL::URL url;
-    url.set_from_rust(*static_cast<URL::FFI::RustUrl const*>(raw_url));
-    // NB: A newly inserted element's content navigable was created in this process.
-    auto& content_navigable = as<HTML::LocalNavigable>(*HTML::content_navigable(as<HTML::NavigableContainer>(*container)));
-    perform_url_and_history_update_steps(*content_navigable.active_document(), url, {}, HTML::HistoryHandlingBehavior::Replace, SameDocumentNavigationKind::URLAndHistoryUpdateOfCreation);
 }
 
 HTML::LocalNavigable* web_html_create_and_initialize_a_child_navigable(Node* node, size_t target_name, HTML::LocalNavigable* parent)

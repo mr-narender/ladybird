@@ -74,6 +74,7 @@
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
 #include <LibWebCommon/WebDriver/Input.h>
 #include <LibWebCommon/WebView/Debugger.h>
+#include <LibWebCommon/WebView/PageTitle.h>
 #include <LibWebCommon/WebView/ZoomLevel.h>
 #include <WebContent/ConnectionFromClient.h>
 #include <WebContent/DevToolsIndexedDB.h>
@@ -490,14 +491,14 @@ void PageClient::navigate_to_a_fragment(Web::HTML::CrossProcessId navigable_id, 
     navigable->navigate_to_a_fragment(url, history_handling, user_involvement, nullptr, {}, move(navigation_id), nullptr, {});
 }
 
-void PageClient::navigate_to_a_javascript_url(Web::HTML::CrossProcessId navigable_id, URL::URL const& url, Web::HTML::HistoryHandlingBehavior history_handling, URL::Origin const& initiator_origin, Web::HTML::NavigationSourceSnapshot const& source_snapshot_params, Web::HTML::UserNavigationInvolvement user_involvement, Web::ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id)
+void PageClient::navigate_to_a_javascript_url(Web::HTML::CrossProcessId navigable_id, Web::HTML::JavaScriptURLTarget const& target, URL::URL const& url, Web::HTML::HistoryHandlingBehavior history_handling, URL::Origin const& initiator_origin, Web::HTML::NavigationSourceSnapshot const& source_snapshot_params, Web::HTML::UserNavigationInvolvement user_involvement, Web::ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id)
 {
     auto* navigable = as_if<Web::HTML::LocalNavigable>(page().navigable_with_id(navigable_id).ptr());
     if (!navigable) {
         navigation_population_failed(navigable_id, navigation_id, Web::HTML::ResponseBodyAdopted::No);
         return;
     }
-    navigable->navigate_to_a_javascript_url_from_ui_process(url, history_handling, initiator_origin, source_snapshot_params, user_involvement, csp_navigation_type, move(navigation_id));
+    navigable->navigate_to_a_javascript_url_from_ui_process(target, url, history_handling, initiator_origin, source_snapshot_params, user_involvement, csp_navigation_type, move(navigation_id));
 }
 
 void PageClient::page_did_change_hosted_navigable_state(Web::HTML::CrossProcessId navigable_id, Web::HTML::HostedNavigableState const& state)
@@ -726,7 +727,7 @@ void PageClient::set_viewport(Web::DevicePixelSize const& size, double device_pi
     // remote. The page takes the viewport again once it displays the tab anew.
     if (page().has_local_traversable()) {
         if (invalidate == Web::InvalidateDisplayList::No)
-            page().local_traversable()->set_viewport_size_after_rendering_update_in_flight(page().device_to_css_size(size));
+            page().local_traversable()->set_viewport_size_for_next_frame(page().device_to_css_size(size));
         else
             page().local_traversable()->set_viewport_size(page().device_to_css_size(size), invalidate);
     }
@@ -1164,7 +1165,7 @@ void PageClient::set_maximum_frames_per_second(double maximum_frames_per_second)
 
 void PageClient::page_did_change_title(Utf16String const& title)
 {
-    client().async_did_change_title(m_id, title);
+    client().async_did_change_title(m_id, WebView::truncate_page_title(title));
 }
 
 void PageClient::page_did_update_editing_history_state(bool can_undo, bool can_redo)
@@ -2197,11 +2198,6 @@ void PageClient::page_did_post_message_to_service_worker(Web::ServiceWorker::Ser
     client().async_did_post_message_to_service_worker(m_id, source, service_worker_id, move(message));
 }
 
-void PageClient::page_did_update_resource_count(i32 count_waiting)
-{
-    client().async_did_update_resource_count(m_id, count_waiting);
-}
-
 PageClient::NewWebViewResult PageClient::page_did_request_new_web_view(Web::HTML::ActivateTab activate_tab, Web::HTML::WebViewHints hints, Web::HTML::CrossProcessId current_navigable_id, Utf16String const& name, Web::HTML::TokenizedFeature::NoOpener no_opener, Optional<URL::URL> current_document_base_url)
 {
     // FIXME: Create an abstraction to let this WebContent process know about a new process we create?
@@ -2520,6 +2516,16 @@ Optional<Web::FileAPI::SerializedBlobURLEntry> PageClient::page_did_request_blob
         return {};
     }
     return response->take_entry();
+}
+
+Optional<URL::Origin> PageClient::page_did_request_blob_url_entry_origin(Utf16String const& url)
+{
+    auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidRequestBlobUrlEntryOrigin>(url);
+    if (!response) {
+        dbgln("WebContent client disconnected during DidRequestBlobUrlEntryOrigin");
+        return {};
+    }
+    return response->take_origin();
 }
 
 void PageClient::page_did_request_color_picker(Color current_color)

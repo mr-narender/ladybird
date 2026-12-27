@@ -122,7 +122,7 @@ pub(crate) fn referenced_element(element: NodeRef, pseudo_element: u8) -> Option
     Some(unsafe { NodeRef::from_pointer(referenced) })
 }
 
-fn installed_style<'a>(element: NodeRef, pseudo_element: u8) -> Option<&'a InstalledStyleField> {
+pub(super) fn installed_style<'a>(element: NodeRef, pseudo_element: u8) -> Option<&'a InstalledStyleField> {
     if let Some(referenced) = referenced_element(element, pseudo_element) {
         let style: *const InstalledStyleField = referenced
             .element_core()
@@ -207,9 +207,7 @@ pub(super) fn publish_scroll_offsets(main_thread: &MainThread<'_>, element: Node
 }
 
 /// The synthetic pseudo-elements of `element`, as a bit for the number of each.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_synthetic_pseudo_elements(element: EntryNode<'_>) -> u32 {
-    let (_, element) = element.enter();
+fn synthetic_pseudo_element_bits(element: NodeRef) -> u32 {
     pseudo_elements(element).map_or(0, |elements| {
         elements
             .synthetic
@@ -219,15 +217,25 @@ pub extern "C" fn rust_dom_element_synthetic_pseudo_elements(element: EntryNode<
     })
 }
 
-/// The style of the synthetic pseudo-element `pseudo_element` of `element`, which it is given if it has none yet.
+pub(super) fn synthetic_pseudo_elements(element: NodeRef) -> impl Iterator<Item = u8> {
+    let bits = synthetic_pseudo_element_bits(element);
+    (0..GENERATED_FOR_LAST_SYNTHETIC).filter(move |pseudo_element| bits & 1 << pseudo_element != 0)
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_ensure_synthetic_pseudo_element(
-    element: EntryNode<'_>,
+pub extern "C" fn rust_dom_element_synthetic_pseudo_elements(element: EntryNode<'_>) -> u32 {
+    let (_, element) = element.enter();
+    synthetic_pseudo_element_bits(element)
+}
+
+/// The style of the synthetic pseudo-element `pseudo_element` of `element`, which it is given if it has none yet.
+pub(super) fn ensure_synthetic_pseudo_element<'a>(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
     pseudo_element: u8,
-) -> NonNull<InstalledStyleField> {
+) -> &'a InstalledStyleField {
     assert!(pseudo_element < GENERATED_FOR_LAST_SYNTHETIC);
-    let (mut main_thread, element) = element.enter();
-    let elements = ensure_pseudo_elements(&mut main_thread, element);
+    let elements = ensure_pseudo_elements(main_thread, element);
     if elements.synthetic(pseudo_element).is_none() {
         element
             .element_core()
@@ -236,7 +244,7 @@ pub extern "C" fn rust_dom_element_ensure_synthetic_pseudo_element(
         elements.synthetic.borrow_mut().push((pseudo_element, Box::default()));
     }
     let synthetic = elements.synthetic(pseudo_element).expect("the pseudo-element was made");
-    NonNull::from(&synthetic.installed_style)
+    &synthetic.installed_style
 }
 
 /// The style of the pseudo-element `pseudo_element` of `element`, or null if it has no such pseudo-element.

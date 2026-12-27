@@ -155,8 +155,10 @@ bool WebContentClient::has_hosted_only_tabs_like(CanonicalDocument const& docume
         && m_hosted_tabs_are_origin_keyed == document.relevant_global_object().agent().agent_cluster_is_origin_keyed();
 }
 
-bool WebContentClient::has_hosted_only_tabs_unlike(CanonicalDocument const& document) const
+bool WebContentClient::has_hosted_documents_unlike(CanonicalDocument const& document) const
 {
+    if (m_has_hosted_more_than_tabs_of_one_origin)
+        return true;
     // NB: The user may want no tabs to share a process, which makes every other tab unlike the tabs of a process.
     if (Application::the().tab_processes() == TabProcesses::PerTab)
         return m_origin_of_hosted_tabs.has_value();
@@ -195,15 +197,58 @@ Optional<CanonicalEnvironmentSettingsObject const&> WebContentClient::hosted_env
     return environment;
 }
 
+bool WebContentClient::may_have_blob_url_entries_of(URL::Origin const& origin)
+{
+    return hosts_an_environment_with_storage_key(Web::StorageAPI::obtain_a_storage_key_for_non_storage_purposes(origin));
+}
+
+void WebContentClient::rebind_named_blob_url_entry(URL::URL& url)
+{
+    (void)rebind_blob_url_entry_named_by_process(m_session->blob_url_store.ptr(), url, [&](URL::Origin const& origin) {
+        return may_have_blob_url_entries_of(origin);
+    });
+}
+
 void WebContentClient::did_retain_blob_url_token(Web::HTML::CrossProcessId navigable_id, URL::BlobURLEntry::Token token)
 {
+    auto entry_origin = m_session->blob_url_store->origin_of_entry(token);
+    if (!entry_origin.has_value() || !may_have_blob_url_entries_of(*entry_origin))
+        return;
+
     if (auto navigable = hosted_navigable(navigable_id); navigable.has_value())
         navigable->retain_blob_url_token(token);
 }
 
 Messages::WebContentClient::DidRequestBlobUrlEntryResponse WebContentClient::did_request_blob_url_entry(Utf16String url, Optional<URL::BlobURLEntry::Token> token)
 {
-    return m_session->blob_url_store->resolve(url, token);
+    auto entry = m_session->blob_url_store->resolve(url, token);
+    if (!entry.has_value())
+        return entry;
+
+    // https://w3c.github.io/FileAPI/#blob-url-obtain-object
+    // 2. If environment is an environment, then set isAuthorized to the result of checking for same-partition blob URL
+    //    usage with blobUrlEntry and environment.
+    // NB: A process can name any environment it hosts, so the check is for all of them. A top-level document may also
+    //     fetch its own URL, whatever its origin.
+    if (!may_have_blob_url_entries_of(entry->origin)
+        && !hosts_the_top_level_document_created_at(url))
+        return Optional<Web::FileAPI::SerializedBlobURLEntry> {};
+    return entry;
+}
+
+Messages::WebContentClient::DidRequestBlobUrlEntryOriginResponse WebContentClient::did_request_blob_url_entry_origin(Utf16String url)
+{
+    return m_session->blob_url_store->resolve(url, {}).map([](auto const& entry) { return entry.origin; });
+}
+
+bool WebContentClient::hosts_the_top_level_document_created_at(Utf16String const& url)
+{
+    bool hosts_it = false;
+    for_each_page([&](WebContentPage& page) {
+        hosts_it = page.hosts_the_top_level_document_created_at(url);
+        return hosts_it ? IterationDecision::Break : IterationDecision::Continue;
+    });
+    return hosts_it;
 }
 
 ErrorOr<void> WebContentClient::connect_test_endpoint()
@@ -1072,6 +1117,13 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
     auto view_id = view ? Optional<u64> { view->view_id() } : Optional<u64> {};
     // NB: An extension that unloads may close pages of this process, so the change happens after this message.
     Core::deferred_invoke([action = move(action), argument = move(argument), answer = move(answer), view_id] mutable {
+        if (action.is_one_of("vertical-tabs"sv, "horizontal-tabs"sv)) {
+            auto tabs = Application::settings().tab_settings();
+            tabs.vertical_tabs_enabled = action == "vertical-tabs"sv;
+            Application::settings().set_tab_settings(tabs);
+            answer(String {});
+            return;
+        }
         if (action.is_one_of("click-action"sv, "action-state"sv)) {
             auto view = view_id.has_value() ? ViewImplementation::find_view_by_id(*view_id) : Optional<ViewImplementation&> {};
             if (!view.has_value()) {
@@ -1152,8 +1204,8 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
             answer(extension ? extension->uninstall_url().value_or({}) : "No loaded extension has the ID"_string);
             return;
         }
-        if (action == "unload"sv) {
-            auto result = Application::the().unload_extension(argument);
+        if (action.is_one_of("unload"sv, "enable"sv)) {
+            auto result = action == "unload"sv ? Application::the().disable_extension(argument) : Application::the().enable_extension_for_testing(argument);
             answer(result.is_error() ? result.release_error() : String {});
             return;
         }

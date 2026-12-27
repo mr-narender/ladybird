@@ -296,6 +296,8 @@ fn conditional_select_and_condition_codes() {
         "csinc w0, w1, w2, ne" => |a| a.csinc(W32, X0, X1, X2, Cond::Ne);
         "csinv x0, x1, x2, lt" => |a| a.csinv(W64, X0, X1, X2, Cond::Lt);
         "csneg x0, x1, x2, ge" => |a| a.csneg(W64, X0, X1, X2, Cond::Ge);
+        "ccmp x0, x1, #0x0, eq" => |a| a.ccmp(W64, X0, X1, 0, Cond::Eq);
+        "ccmp w3, w4, #0x2, lo" => |a| a.ccmp(W32, X3, X4, 2, Cond::Lo);
         "cset w0, lt" => |a| a.cset(W32, X0, Cond::Lt);
         "csetm x0, hi" => |a| a.csetm(W64, X0, Cond::Hi);
     });
@@ -787,6 +789,7 @@ mod macro_assembler {
     use super::super::super::GprSet;
     use super::super::super::PortableMacroAssembler;
     use super::super::super::Scale;
+    use super::super::macro_assembler::HAS_JSCVT;
     use super::*;
     use crate::asm::StoreAddress;
 
@@ -851,7 +854,7 @@ mod macro_assembler {
             "mov x16, #0x10; add x16, x1, x16, uxtx; ldr x0, [x16, w2, uxtw #0x3]" => |m| { let a = m.address_with_index32(X1, X2, X3, Scale::Eight, 16); m.load64(X0, &a); };
             "mov x16, #0x3; add x16, x1, x16, uxtx; add x16, x16, w2, uxtw #0x2; ldrb w0, [x16]" => |m| { let a = m.address_with_index32(X1, X2, X3, Scale::Four, 3); m.load8(X0, &a); };
             "add x0, x1, w2, uxtw #0x3; add x0, x0, #0x18" => |m| { let a = m.address_with_index32(X1, X2, X3, Scale::Eight, 24); m.load_effective_address(X0, &a); };
-            "ldrsh x3, [x4, #0x2]" => |m| m.load16_sign_extend(X3, &base(X4, 2));
+            "ldrsh w3, [x4, #0x2]" => |m| m.load16_sign_extend(X3, &base(X4, 2));
             "str xzr, [sp, #0x8]" => |m| m.store_imm64(&crate::asm::StoreAddress::outside_heap(base(SP, 8)), 0);
             "mov w17, #0x5; str w17, [x0]" => |m| m.store_imm32(&crate::asm::StoreAddress::outside_heap(base(X0, 0)), 5);
             "mov w17, #0x41; strb w17, [x0, #0x3]" => |m| m.store_imm8(&crate::asm::StoreAddress::outside_heap(base(X0, 3)), 0x41);
@@ -948,17 +951,41 @@ mod macro_assembler {
             "ldr x17, [x1, #0x8]; cmp sp, x17; b.lo 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_if_stack_pointer_below(&base(X1, 8), l));
             "fcmp d0, d1; b.eq 0x0; b.vs 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_double(DoubleCondition::EqualOrUnordered, D0, D1, l));
             "fcmp d0, d1; b.mi 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_double(DoubleCondition::LessThan, D0, D1, l));
-            "mov x2, x3; fcvtzs w0, d1; scvtf d31, w0; fcmp d31, d1; b.vs 0x0; b.ne 0x4; cbnz w0, 0x24; fmov x17, d1; tbnz x17, #0x3f, 0x4" => |m| {
-                let (nan, fail) = (m.new_label(), m.new_label());
-                m.bind(nan);
-                m.move64(X2, X3);
-                m.bind(fail);
-                m.branch_convert_double_to_int32_or_nan(X0, D1, fail, nan);
-            };
-            "fcvtzs w0, d1; scvtf d31, w0; fcmp d31, d1; b.ne 0x0; cbnz w0, 0x1c; fmov x17, d1; tbnz x17, #0x3f, 0x0" => |m| {
-                backward!(m, |m: &mut MacroAssembler, l| m.branch_convert_double_to_int32(X0, D1, l));
-            };
         });
+    }
+
+    #[test]
+    fn conversions_of_doubles_to_int32() {
+        fn exact_or_nan(m: &mut MacroAssembler) {
+            let (nan, fail) = (m.new_label(), m.new_label());
+            m.bind(nan);
+            m.move64(X2, X3);
+            m.bind(fail);
+            m.branch_convert_double_to_int32_or_nan(X0, D1, fail, nan);
+        }
+        fn exact(m: &mut MacroAssembler) {
+            let fail = m.new_label();
+            m.bind(fail);
+            m.branch_convert_double_to_int32(X0, D1, fail);
+        }
+        fn modular(m: &mut MacroAssembler) {
+            let large = m.new_label();
+            m.bind(large);
+            assert_eq!(m.branch_double_to_int32_modular(X0, D1, large), !HAS_JSCVT);
+        }
+        if HAS_JSCVT {
+            assert_encodings!(MacroAssembler, disassembler::aarch64, {
+                "mov x2, x3; fjcvtzs w0, d1; b.eq 0x18; fcmp d1, d1; b.vc 0x4; b 0x0" => |m| exact_or_nan(&mut m);
+                "fjcvtzs w0, d1; b.ne 0x0" => |m| exact(&mut m);
+                "fjcvtzs w0, d1" => |m| modular(&mut m);
+            });
+        } else {
+            assert_encodings!(MacroAssembler, disassembler::aarch64, {
+                "mov x2, x3; fcvtzs w0, d1; scvtf d31, w0; fcmp d31, d1; b.vs 0x0; b.ne 0x4; cbnz w0, 0x24; fmov x17, d1; tbnz x17, #0x3f, 0x4" => |m| exact_or_nan(&mut m);
+                "fcvtzs w0, d1; scvtf d31, w0; fcmp d31, d1; b.ne 0x0; cbnz w0, 0x1c; fmov x17, d1; tbnz x17, #0x3f, 0x0" => |m| exact(&mut m);
+                "fcvtzs x0, d1; cmp x0, #0x1; ccmn x0, #0x1, #0x1, vc; b.vs 0x0; mov w0, w0" => |m| modular(&mut m);
+            });
+        }
     }
 
     #[test]

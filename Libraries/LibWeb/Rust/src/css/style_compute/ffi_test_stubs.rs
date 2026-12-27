@@ -7,15 +7,8 @@
 //! The standalone cargo test binary has no C++ side, so release callbacks are
 //! stubbed out here.
 
-use crate::css::style::reaction_application::{HostElement, HostStyleReactionApplication};
+use crate::css::style::reaction_application::HostStyleReactionApplication;
 
-#[unsafe(no_mangle)]
-extern "C" fn web_css_style_reaction_element(
-    _application: *mut HostStyleReactionApplication,
-    _node: u32,
-) -> crate::css::style::reaction_application::FfiReactionElement {
-    unreachable!("no unit test applies style reactions");
-}
 #[unsafe(no_mangle)]
 extern "C" fn web_css_run_style_update(_application: *mut HostStyleReactionApplication, _flown: bool) {
     unreachable!("no unit test applies style reactions");
@@ -30,13 +23,6 @@ extern "C" fn web_css_note_style_update_has_reactions(_application: *mut HostSty
 }
 #[unsafe(no_mangle)]
 extern "C" fn web_css_sample_animations_for_style_update(_application: *mut HostStyleReactionApplication) {
-    unreachable!("no unit test applies style reactions");
-}
-#[unsafe(no_mangle)]
-extern "C" fn web_css_sample_undisplayed_animations_for_read(
-    _application: *mut HostStyleReactionApplication,
-    _element: *mut HostElement,
-) {
     unreachable!("no unit test applies style reactions");
 }
 #[unsafe(no_mangle)]
@@ -59,6 +45,11 @@ unsafe extern "C" fn ladybird_gfx_decoded_image_frame_retain(
 }
 #[unsafe(no_mangle)]
 extern "C" fn ladybird_gfx_decoded_image_frame_release(_frame: *mut std::ffi::c_void) {}
+#[unsafe(no_mangle)]
+extern "C" fn ladybird_gfx_decoded_image_frame_allocate_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 #[unsafe(no_mangle)]
 extern "C" fn ladybird_gfx_process_next_structural_epoch() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

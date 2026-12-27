@@ -59,6 +59,8 @@ use crate::runtime::iterator::get_iterator_values;
 use crate::runtime::math_object;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::property_attributes::DEFAULT_ATTRIBUTES;
+use crate::runtime::property_key::PropertyKey;
+use crate::runtime::proxy_object::ProxyObject;
 use crate::runtime::reflect_object;
 use crate::runtime::shared_function_instance_data::{ConstructorKind, FunctionKind, ThisMode};
 use crate::runtime::symbol_prototype::SymbolPrototype;
@@ -1023,14 +1025,15 @@ pub unsafe extern "C" fn libjs_jit_call_forwarding_arguments(
 }
 
 /// `i64 libjs_jit_finish_direct_call(VM*, ExecutionContext* frame, u32 pc, u64 status)`: finishes a direct call made
-/// for the Call instruction at `pc` of `frame` that did not return to JIT code: `status` is the `EntryStatus` the
-/// callee's JIT code returned (Resume or ExitInterpreter), or Returned if JIT code did not enter the callee's frame,
-/// which is the running execution context. Runs the callee's frame to completion in the interpreter as needed, and
-/// returns a slow path control word for the call, whose result is in its destination slot.
+/// for the Call instruction (or for the accessor of the GetById or PutById) at `pc` of `frame` that did not return to
+/// JIT code: `status` is the `EntryStatus` the callee's JIT code returned (Resume or ExitInterpreter), or Returned if
+/// JIT code did not enter the callee's frame, which is the running execution context. Runs the callee's frame to
+/// completion in the interpreter as needed, and returns a slow path control word for the call, whose result is in its
+/// destination slot.
 ///
 /// # Safety
 ///
-/// JIT code calls this with its VM and frame, and the pc of the Call instruction.
+/// JIT code calls this with its VM and frame, and the pc of the instruction.
 #[jit_abi]
 pub unsafe extern "C" fn libjs_jit_finish_direct_call(
     vm: *const Vm,
@@ -1044,18 +1047,25 @@ pub unsafe extern "C" fn libjs_jit_finish_direct_call(
     let frame_ref = frame_of(frame);
     let executable = Executable::from_head(frame_ref.executable.get().expect("the frame runs an executable"));
     // NB: The call stub makes the calls of CallWithRestArguments instructions too.
-    let (length, dst) = if executable.bytecode()[pc as usize] == OpCode::CallWithRestArguments as u8 {
+    let opcode = executable.bytecode()[pc as usize];
+    let (length, dst) = if opcode == OpCode::CallWithRestArguments as u8 {
         let call = instruction_at::<op::CallWithRestArguments>(&executable, pc);
-        (op::CallWithRestArguments::LENGTH, call.dst)
+        (op::CallWithRestArguments::LENGTH, call.dst.0.into())
+    } else if opcode == OpCode::GetById as u8 {
+        let get = instruction_at::<op::GetById>(&executable, pc);
+        (op::GetById::LENGTH, get.dst.0.into())
+    } else if opcode == OpCode::PutById as u8 {
+        // NB: Nothing reads a setter's result.
+        (op::PutById::LENGTH, Register::ACCUMULATOR.0)
     } else {
         let call = instruction_at::<op::Call>(&executable, pc);
-        (call.length(), call.dst)
+        (call.length(), call.dst.0.into())
     };
     let site = JitCallSite {
         frame,
         pc,
         return_pc: pc + length,
-        dst: dst.0.into(),
+        dst,
     };
     finish_direct_call_frames(vm, frame, &site, status).to_bits()
 }
@@ -1095,6 +1105,13 @@ fn finish_direct_call_frames(
     site: &JitCallSite,
     status: u64,
 ) -> SlowPathControl {
+    run_direct_call_frames(vm, frame, status);
+    finish_call_from_jit(vm, frame, site.pc, site.return_pc)
+}
+
+/// Runs the callee frame of a direct call or construct from JIT code running `frame` that did not return to it to
+/// completion, as needed (see `libjs_jit_finish_direct_call()`).
+pub(super) fn run_direct_call_frames(vm: &Vm, frame: NonNull<ExecutionContext>, status: u64) {
     // NB: The callee's frame, and the frames of the calls it inlined that its exit materialized, run in the
     //     interpreter from now on.
     visit_frames_above(vm, frame, |callee_frame| {
@@ -1108,7 +1125,6 @@ fn finish_direct_call_frames(
         }
         vm.run_running_frame_in_interpreter();
     }
-    finish_call_from_jit(vm, frame, site.pc, site.return_pc)
 }
 
 /// The call site of the CallConstruct, SuperCall or SuperCallWithForwardedArguments instruction at `pc` of `frame`.
@@ -1353,6 +1369,52 @@ pub unsafe extern "C" fn libjs_jit_throw_call_stack_size_exceeded(
     let vm = unsafe { &*vm };
     assert_eq!(vm.running_execution_context(), NonNull::new(frame));
     throw_call_stack_size_exceeded(vm, pc).to_bits()
+}
+
+/// `u64 libjs_jit_proxy_get_may_report_any_value(u64 target, u64 property_name)`: 1 if the `get` trap of a proxy of the
+/// object value `target` may report any value for the property with the name (a fly string's word, which is the word of
+/// its property key), so that [[Get]] needs no check of it, or 0.
+#[jit_abi]
+pub extern "C" fn libjs_jit_proxy_get_may_report_any_value(target: u64, property_name: u64) -> u64 {
+    // SAFETY: The code that names the property keeps its key alive, and the borrow is not dropped.
+    let property_key = unsafe { &*core::ptr::from_ref(&property_name).cast::<PropertyKey>() };
+    let target = Value::from_bits(target).as_object();
+    u64::from(ProxyObject::get_trap_may_report_any_value(target, property_key))
+}
+
+/// `i64 libjs_jit_check_proxy_get_result(VM*, ExecutionContext* frame, u32 pc, u64 target, u64 result)`: goes on with
+/// the GetById at `pc` of the frame, the running execution context, after JIT code called the `get` trap of a proxy of
+/// the object value `target`, which returned `result`: throws if the target does not allow the trap to report that
+/// value, or puts it in the destination. Returns the slow path control word.
+///
+/// # Safety
+///
+/// JIT code calls this with its VM, its frame and the pc of a GetById.
+#[jit_abi]
+pub unsafe extern "C" fn libjs_jit_check_proxy_get_result(
+    vm: *const Vm,
+    frame: *mut ExecutionContext,
+    pc: u32,
+    target: u64,
+    result: u64,
+) -> i64 {
+    // SAFETY: JIT code passes live pointers.
+    let vm = unsafe { &*vm };
+    let frame = NonNull::new(frame).expect("JIT code passes its frame");
+    assert_eq!(vm.running_execution_context(), Some(frame));
+    let frame = frame_of(frame);
+    let executable = Executable::from_head(frame.executable.get().expect("the frame runs an executable"));
+    assert_eq!(executable.bytecode()[pc as usize], OpCode::GetById as u8);
+    let instruction = instruction_at::<op::GetById>(&executable, pc);
+    // NB: The runtime moved it on if it finished the call of the trap.
+    frame.program_counter.set(pc);
+    let (target, result) = (Value::from_bits(target).as_object(), Value::from_bits(result));
+    let property_key = executable.get_property_key(&instruction.property);
+    if let Err(throw) = ProxyObject::check_get_trap_result(vm, target, property_key, result) {
+        return handle_asm_exception(vm, pc, throw.value()).to_bits();
+    }
+    frame.slots()[instruction.dst.0 as usize].set(result);
+    SlowPathControl::continue_at(pc + op::GetById::LENGTH).to_bits()
 }
 
 /// `i64 libjs_jit_construct_result_error(VM*, ExecutionContext* frame, u32 pc, u64 result)`: throws the error of a

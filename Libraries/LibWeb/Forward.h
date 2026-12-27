@@ -71,7 +71,6 @@ struct RemoteInputEventTarget;
 namespace Web::Compositor {
 
 class CompositorConnection;
-class EncodedImage;
 class CompositorContextHandle;
 class CompositorHost;
 class NavigablePresenter;
@@ -191,7 +190,6 @@ namespace Web::CSS {
 enum class ElementBoxKind : u8;
 
 class CustomPropertyData;
-enum class IsAnimationOverlay : bool;
 class ColorStyleValue;
 class ComputedValues;
 class ComputedStyleRecordView;
@@ -275,7 +273,6 @@ enum class TransitionBehavior : u8;
 enum class WritingMode : u8;
 
 struct ColorResolutionStyle;
-struct CustomPropertyRegistration;
 struct LogicalAliasMappingContext;
 struct RequiredInvalidationAfterStyleChange;
 struct StyleProperty;

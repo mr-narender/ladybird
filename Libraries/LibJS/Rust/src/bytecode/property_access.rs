@@ -658,6 +658,9 @@ pub(crate) fn get_after_property_cache_miss_as<A: AccessorCalls>(
                     entry.property_offset = cacheable_metadata
                         .property_offset
                         .expect("cacheable metadata has an offset");
+                    entry.base_is_object = this_is_base
+                        && this_value.is_object()
+                        && !base_obj.get_direct(entry.property_offset).is_accessor();
                 });
             }
             CacheableGetPropertyMetadataType::GetPropertyInPrototypeChain => {
@@ -1014,14 +1017,28 @@ pub fn put_by_property_key_as<A: AccessorCalls>(
             );
 
             if let Some(caches) = caches
-                && from_shape != object.shape()
                 && !object.shape().is_dictionary()
+                && !object.has_global_object_flag()
+                && let Some(property) = object.shape().lookup(name)
             {
-                caches.update(PropertyLookupCacheEntryType::AddOwnProperty, |cache| {
+                // NB: A property that kept the shape had the same attributes before. It was writable, so no object of
+                //     the shape has an accessor in its place.
+                let entry_type = if from_shape == object.shape() {
+                    // NB: Nothing may rely on the value of a slot once a cache may write to it.
+                    from_shape.note_slot_written_by_caches(vm, property.offset);
+                    PropertyLookupCacheEntryType::ChangeOwnProperty
+                } else {
+                    PropertyLookupCacheEntryType::AddOwnProperty
+                };
+                caches.update(entry_type, |cache| {
                     cache.key = cache_key;
                     cache.shape = Some(ShapeKey::of(from_shape));
-                    cache.new_shape = Some(object.shape());
-                    cache.property_offset = object.shape().lookup(name).expect("the property was just added").offset;
+                    cache.property_offset = property.offset;
+                    if entry_type == PropertyLookupCacheEntryType::AddOwnProperty {
+                        cache.new_shape = Some(object.shape());
+                    } else {
+                        cache.writes_data_property = true;
+                    }
                 });
             }
         }

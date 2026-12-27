@@ -525,6 +525,8 @@ public:
     void get_source();
     bool can_view_source() const;
     void did_start_showing_page_source();
+    // Whether the navigation loads HTML that the browser itself wrote, such as an error page, and not a page's source.
+    bool is_navigation_to_browser_html(Utf16String const& navigation_id) const { return m_navigation_id_of_browser_html == navigation_id; }
 
     bool can_report_website_issue() const;
     void report_website_issue();
@@ -839,7 +841,6 @@ public:
     Function<void(u64 request_id, u32 status_code, Optional<String> const&, Vector<HTTP::Header> const&, Requests::CacheState)> on_network_response_headers_received;
     Function<void(u64 request_id, ByteBuffer)> on_network_response_body_received;
     Function<void(u64 request_id, u64 body_size, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const&)> on_network_request_finished;
-    Function<void(i32 count_waiting)> on_resource_status_change;
     Function<void()> on_restore_window;
     Function<void(Gfx::IntPoint)> on_reposition_window;
     Function<void(Gfx::IntSize)> on_resize_window;
@@ -1374,6 +1375,8 @@ protected:
     // document state, which a fragment navigation keeps and history traversal brings back.
     bool m_page_source_pending { false };
     Optional<Web::HTML::CrossProcessId> m_page_source_document_state;
+
+    Optional<Utf16String> m_navigation_id_of_browser_html;
 
     size_t m_crash_count = 0;
     RefPtr<Core::Timer> m_repeated_crash_timer;

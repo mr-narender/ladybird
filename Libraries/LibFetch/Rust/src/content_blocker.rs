@@ -5,6 +5,10 @@
  */
 
 use crate::rust_panic::abort_on_panic;
+use adblock::lists::FilterSet;
+use adblock::lists::ParseOptions;
+use adblock::lists::ParsedLine;
+use adblock::lists::parse_filter;
 use adblock::request::Request;
 use adblock::request::RequestError;
 use adblock::resources::MimeType;
@@ -372,6 +376,75 @@ impl GenericSelectorListRules {
     }
 }
 
+/// Whether `text` leaves no string or bracket open, and has no braces, at-keywords, comments or unquoted URLs outside its
+/// strings. So, in a style sheet, it can't end the rule that it's part of, or change what the rules after it mean.
+fn is_self_contained(text: &str) -> bool {
+    let mut open_brackets = Vec::new();
+    let mut quote = None;
+    // NB: What follows "url(" isn't tokenized as usual: A quote in it needn't start a string.
+    let mut name = String::new();
+    let mut name_has_escape = false;
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\\' {
+            if characters.next().is_none() {
+                return false;
+            }
+            name_has_escape = true;
+            continue;
+        }
+        if matches!(character, '\n' | '\r' | '\u{c}') {
+            return false;
+        }
+        if quote.is_some() {
+            if quote == Some(character) {
+                quote = None;
+            }
+            continue;
+        }
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') || !character.is_ascii() {
+            name.push(character);
+            continue;
+        }
+        if name_has_escape && matches!(character, ' ' | '\t') {
+            // NB: A space can be the end of an escape, rather than of the name.
+            continue;
+        }
+        match character {
+            '"' | '\'' => quote = Some(character),
+            '(' if name_has_escape || name.eq_ignore_ascii_case("url") => return false,
+            '(' => open_brackets.push(')'),
+            '[' => open_brackets.push(']'),
+            ')' | ']' if open_brackets.pop() != Some(character) => return false,
+            '{' | '}' | '@' => return false,
+            '/' if characters.peek() == Some(&'*') => return false,
+            '<' if characters.peek() == Some(&'!') => return false,
+            _ => {}
+        }
+        name.clear();
+        name_has_escape = false;
+    }
+    quote.is_none() && open_brackets.is_empty()
+}
+
+/// Whether a style sheet can have a rule with this selector and style from a filter list. Filter lists can restyle an
+/// element, but can't make the page load anything.
+fn is_cosmetic_rule_allowed(selector: &str, style: &str) -> bool {
+    const LOADING_FUNCTIONS: [&str; 4] = ["url(", "src(", "image(", "image-set("];
+    // NB: Escapes could spell the name of any function.
+    if style.contains('\\') || !is_self_contained(selector) || !is_self_contained(style) {
+        return false;
+    }
+    // The page's own style can use a custom property in a function that loads what a string names.
+    // A value can have semicolons of its own, so a string anywhere in the style counts.
+    let sets_custom_property = style.split(';').any(|part| part.trim_start().starts_with("--"));
+    if sets_custom_property && style.contains(['"', '\'']) {
+        return false;
+    }
+    let style = style.to_ascii_lowercase();
+    !LOADING_FUNCTIONS.iter().any(|function| style.contains(function))
+}
+
 fn cosmetic_css_for_url(engine: &ContentBlockerEngine, url: &str, classes: &[&str], ids: &[&str]) -> String {
     let resources = engine.engine.url_cosmetic_resources(url);
     let mut selectors = resources.hide_selectors;
@@ -404,6 +477,7 @@ fn cosmetic_css_for_url(engine: &ContentBlockerEngine, url: &str, classes: &[&st
         }
     }
 
+    selector_styles.retain(|(selector, style)| is_cosmetic_rule_allowed(selector, style));
     selector_styles.sort_unstable();
     selector_styles.dedup();
 
@@ -470,6 +544,36 @@ fn redirect_resources() -> [Resource; 6] {
     ]
 }
 
+/// Whether the rule adds a policy to a page that has the page's violations reported somewhere. Filter lists can restrict
+/// what a page does, but can't have reports about it sent.
+fn adds_policy_with_reports(line: &str) -> bool {
+    // OPTIMIZATION: Few rules add a policy, and parsing every rule twice is expensive.
+    if !line.contains("csp") {
+        return false;
+    }
+    let Ok(ParsedLine::Network(filter)) = parse_filter(line, false, ParseOptions::default()) else {
+        return false;
+    };
+    filter.is_csp()
+        && filter.modifier_option.is_some_and(|policies| {
+            policies
+                .split([',', ';'])
+                .filter_map(|directive| directive.split_ascii_whitespace().next())
+                .any(|name| name.eq_ignore_ascii_case("report-uri") || name.eq_ignore_ascii_case("report-to"))
+        })
+}
+
+fn network_and_cosmetic_filters(rules: &str) -> FilterSet {
+    let mut allowed_rules = String::with_capacity(rules.len());
+    for line in rules.lines().filter(|line| !adds_policy_with_reports(line)) {
+        allowed_rules.push_str(line);
+        allowed_rules.push('\n');
+    }
+    let mut filter_set = FilterSet::new(false);
+    filter_set.add_filter_list(allowed_rules, ParseOptions::default());
+    filter_set
+}
+
 /// The compiled form of `rules`, which C++ frees with `rust_content_blocker_free_string`. Empty where the rules are not
 /// UTF-8.
 #[unsafe(no_mangle)]
@@ -492,8 +596,7 @@ pub extern "C" fn rust_content_blocker_compile(rules: ak::Span<'_, u8>) -> Conte
             return ContentBlockerString::default();
         };
 
-        let mut filter_set = adblock::lists::FilterSet::new(false);
-        filter_set.add_filter_list(rules.to_string(), adblock::lists::ParseOptions::default());
+        let filter_set = network_and_cosmetic_filters(rules);
         let serialized_engine = adblock::engine::Engine::new_with_filter_set(filter_set).serialize();
 
         let mut compiled_rules = Vec::with_capacity(serialized_engine_offset + serialized_engine.len());
@@ -724,10 +827,79 @@ pub unsafe extern "C" fn rust_content_blocker_free_string(data: *mut u8, length:
 
 #[cfg(test)]
 mod tests {
-    use super::redirect_resources;
+    use super::{adds_policy_with_reports, is_cosmetic_rule_allowed, redirect_resources};
     use adblock::engine::Engine;
     use adblock::lists::FilterSet;
     use adblock::request::Request;
+
+    #[test]
+    fn cosmetic_rules_stay_within_their_own_rule() {
+        for (selector, allowed) in [
+            ("#a > .b, c::before", true),
+            (r#"a[title="}{ /* ( "]:not([href='"'])"#, true),
+            (r"#a\{b", true),
+            ("a[href*='@']", true),
+            (r"a\@b", true),
+            ("a { color: red } b", false),
+            (r#"@import "style.css"; a"#, false),
+            ("a[style*='url(']:not(.b)", true),
+            (r".a\:b:not(.c\(d)", true),
+            (r#"a:is(url(b"){} c{}"))"#, false),
+            (r#"a:is(URL(b"){} c{}"))"#, false),
+            (r#"a:is(u\72 l(b"){} c{}"))"#, false),
+            (r#"<!--url(b"){} c{}")"#, false),
+            ("a /* b", false),
+            ("a:not(.b", false),
+            ("a[b]]", false),
+            ("a[b)", false),
+            (r#"a[b="c]"#, false),
+            (r"a\", false),
+        ] {
+            assert_eq!(is_cosmetic_rule_allowed(selector, "color: red"), allowed, "{selector}");
+        }
+    }
+
+    #[test]
+    fn cosmetic_rules_do_not_set_custom_properties_to_strings() {
+        for (style, allowed) in [
+            ("--width: 0 !important", true),
+            ("content: 'text'", true),
+            ("width: var(--width, 0)", true),
+            ("--image: 'image.png'", false),
+            ("color: red;\t--image: \"image.png\" 1x", false),
+            ("color: red; --image: 1x, 'image.png'; width: 0", false),
+            ("--image: if(media(print): 1; else: 'image.png')", false),
+        ] {
+            assert_eq!(is_cosmetic_rule_allowed("a", style), allowed, "{style}");
+        }
+    }
+
+    #[test]
+    fn rules_cannot_add_policies_with_reports() {
+        for (rule, adds_reports) in [
+            ("||example.com^$csp=script-src 'none'", false),
+            ("||example.com^$csp=report-uri https://example.org/", true),
+            (
+                "||example.com^$csp=script-src 'none'; report-uri https://example.org/",
+                true,
+            ),
+            ("||example.com^$csp=script-src 'none';REPORT-TO group", true),
+            ("||example.com^$csp=script-src 'none';\treport-uri\t/reports", true),
+            (
+                "||example.com^$third-party,csp=img-src 'none'; report-to group,domain=example.net",
+                true,
+            ),
+            ("  ||example.com^$csp=report-uri /reports  ", true),
+            ("@@||example.com^$csp=report-uri /reports", true),
+            ("||example.com^$csp=script-src report-uri.example.org", false),
+            ("||example.com^$csp=script-src 'report-sample'", false),
+            ("||example.com/csp/report-uri^", false),
+            ("||example.com^$csp", false),
+            ("example.com###csp-report-uri", false),
+        ] {
+            assert_eq!(adds_policy_with_reports(rule), adds_reports, "{rule}");
+        }
+    }
 
     #[test]
     fn redirect_resource_names_and_mime_types() {

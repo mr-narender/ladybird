@@ -20,7 +20,7 @@ use crate::ir::NodeId;
 
 impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// Falls through or jumps to `yes` if the property iterator cache `keys` still holds the
-    /// keys of the object `receiver`: the cache has a fast path, the
+    /// keys of the object at `object`: the cache has a fast path, the
     /// receiver has the shape (and for dictionaries, its generation) the
     /// keys were taken from, as many packed indexed properties if the keys
     /// include those, and the prototype chain is unchanged if the cache
@@ -28,16 +28,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     pub(in crate::codegen) fn emit_property_iterator_cache_test(
         &mut self,
         node: NodeId,
-        receiver: Gpr,
+        object: Gpr,
         keys: Gpr,
         yes: Label,
         no: Label,
     ) {
         let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
-        let (object, temp) = (self.temp(node, 0), self.temp(node, 1));
-
-        self.emit_unbox_cell(object, receiver);
+        let temp = self.temp(node, 0);
 
         // The receiver's shape, and for dictionaries its generation.
         // OPTIMIZATION: Both shapes are compressed, so they compare before the receiver's decodes.
@@ -117,14 +115,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// an index below their number.
     pub(in crate::codegen) fn emit_load_property_iterator_key(&mut self, node: NodeId) {
         let (keys, index, output) = (self.input(node, 0), self.input(node, 1), self.output(node));
-        let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
         self.masm.load64(
             output,
             &Address::new(keys, layout.property_iterator_property_values as i32),
         );
-        // NB: Int32 values only have their low 32 bits defined.
-        let value = self.masm.address_with_index32(output, index, scratch, Scale::Eight, 0);
+        let value = M::address_with_extended_index32(output, index, Scale::Eight, 0);
         self.masm.load64(output, &value);
     }
 }

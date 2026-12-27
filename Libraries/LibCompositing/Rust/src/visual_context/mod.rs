@@ -18,8 +18,8 @@ use std::collections::HashMap;
 use crate::node_slot_id::NodeSlotId;
 use crate::visual_animation::VisualAnimation;
 use libgfx_rust::{
-    CompositingAndBlendingOperator, CornerRadii, FloatMatrix4x4, FloatPoint, FloatRect, FloatSize, IntRect, MaskKind,
-    WindingRule, translation_matrix,
+    CompositingAndBlendingOperator, CornerRadii, FloatMatrix4x4, FloatPoint, FloatRect, FloatSize, IntPoint, IntRect,
+    MaskKind, WindingRule, translation_matrix,
 };
 use libipc_rust::wire::{Decode, Encode};
 use scroll_state::{NO_SCROLL_STATE_SLOT, ScrollStateSlot};
@@ -39,16 +39,20 @@ pub use world_transforms::{
     WorldTransformsWorkedOutAsRead,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
 #[repr(u8)]
 pub enum TransformDataRole {
+    #[default]
     CssTransform,
     SvgViewportTransform,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Encode, Decode)]
 pub struct TransformData {
+    /// Where the origin of the node's space lies in the space of its parent, before the matrix applies.
+    pub position: IntPoint,
     pub matrix: FloatMatrix4x4,
+    /// The point in the node's space that the matrix applies around.
     pub origin: FloatPoint,
     pub sorting_context_root_index: Option<SpatialNodeIndex>,
     pub flattens_inherited_transform: bool,
@@ -63,10 +67,14 @@ pub struct TransformData {
 impl TransformData {
     pub fn matrix_including_origin(&self) -> FloatMatrix4x4 {
         // A translation moves content alike around every origin, and working it out around one would round it.
+        let (x, y) = (self.position.x as f32, self.position.y as f32);
         if self.matrix.is_2d_affine() && self.matrix.extract_2d_affine().is_identity_or_translation() {
-            return self.matrix;
+            let mut matrix = self.matrix;
+            matrix.elements[0][3] += x;
+            matrix.elements[1][3] += y;
+            return matrix;
         }
-        translation_matrix(self.origin.x, self.origin.y, 0.0)
+        translation_matrix(x + self.origin.x, y + self.origin.y, 0.0)
             .multiplied(self.matrix)
             .multiplied(translation_matrix(-self.origin.x, -self.origin.y, 0.0))
     }
@@ -979,16 +987,7 @@ impl VisualContextTree {
     }
 
     pub fn create_identity() -> Self {
-        Self::create(TransformData {
-            matrix: libgfx_rust::FloatMatrix4x4::identity(),
-            origin: libgfx_rust::FloatPoint::default(),
-            sorting_context_root_index: None,
-            flattens_inherited_transform: false,
-            role: TransformDataRole::CssTransform,
-            synthetic_plane: false,
-            establishes_sorting_context: false,
-            bounds: libgfx_rust::FloatRect::default(),
-        })
+        Self::create(TransformData::default())
     }
 
     /// A tree over decoded arrays: no slot is free or quarantined, the live counts are recounted.
@@ -1683,13 +1682,7 @@ pub(crate) mod test_nodes {
     pub(crate) fn transform(matrix: FloatMatrix4x4) -> TransformData {
         TransformData {
             matrix,
-            origin: FloatPoint::default(),
-            sorting_context_root_index: None,
-            flattens_inherited_transform: false,
-            role: TransformDataRole::CssTransform,
-            synthetic_plane: false,
-            establishes_sorting_context: false,
-            bounds: FloatRect::default(),
+            ..Default::default()
         }
     }
 

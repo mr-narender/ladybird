@@ -31,7 +31,6 @@ use super::{DocumentHost, RenderState};
 use crate::animations::snapshot::ScrollProgress;
 use crate::animations::timeline::ScrollTimelineSnapshot;
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels};
-use crate::css::ffi_support::OwnedArc;
 use crate::css::style::animations::AnimationTimelineSamples;
 use crate::css::style::engine_sample::{DependentRestyle, NeedsHost, TickShownRecords};
 use crate::css::style::tree::StyleNodeID;
@@ -41,7 +40,7 @@ use crate::layout::tree_update_marks::{FfiLayoutTreeUpdateMark, layout_tree_upda
 use crate::layout::{ClockRound, ClockRoundDeclined, HostStyle, LayoutNodeArena};
 use crate::paint_stage::Presenting;
 use crate::painting::paint_passes::{ClockTickVisualContexts, VisualContextsNeedHost, prepare_for_clock_tick};
-use crate::painting::paintable_geometry::absolute_border_box_rect;
+use crate::painting::paintable_geometry::page_border_box_rect;
 use crate::painting::presentation::Presentation;
 use crate::painting::published_frame::{HeldFrame, PublishedFrame};
 use crate::painting::record::change_ticks::RowPaintChange;
@@ -1703,7 +1702,7 @@ impl Lane {
                 .filter_map(|element| {
                     let row = arena.bound_row(element);
                     rows.paintable_row_is_populated(row)
-                        .then(|| (element, absolute_border_box_rect(&rows, row)))
+                        .then(|| (element, page_border_box_rect(&rows, row).on_page()))
                 }),
         );
         self.presented_scroll_offsets.clear();
@@ -1977,19 +1976,6 @@ impl ClockRecorder {
         self.structural_epoch_on_screen = None;
         self.presented = TickPresented::LeftToHost;
     }
-}
-
-/// Gives up the reference `ticks` holds.
-#[unsafe(no_mangle)]
-pub extern "C" fn clock_ticks_release(ticks: OwnedArc<ClockTicks>) {
-    drop(ticks);
-}
-
-/// A reference to the ticks the render clock hands the lanes of `host`'s document, which the caller releases with
-/// `clock_ticks_release`.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_clock_ticks(host: &DocumentHost) -> *const ClockTicks {
-    Arc::into_raw(Arc::clone(host.clock_ticks()))
 }
 
 /// Drops the plan of the lane of the frame `host`'s document presented last, for the rendering update with the serial

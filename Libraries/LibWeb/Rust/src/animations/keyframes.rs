@@ -240,6 +240,7 @@ enum KeyframeSource {
         accumulate: bool,
         additive: bool,
         transform: Option<crate::svg::animation::TransformAnimation>,
+        base_value: Option<RetainedStyleValueData>,
     },
 }
 
@@ -393,12 +394,14 @@ impl KeyframeSet {
         accumulate: bool,
         additive: bool,
         transform: Option<crate::svg::animation::TransformAnimation>,
+        base_value: Option<RetainedStyleValueData>,
     ) {
-        if accumulate || additive || transform.is_some() {
+        if accumulate || additive || transform.is_some() || base_value.is_some() {
             self.source = Some(Box::new(KeyframeSource::Smil {
                 accumulate,
                 additive,
                 transform,
+                base_value,
             }));
         }
     }
@@ -415,6 +418,13 @@ impl KeyframeSet {
             self.source.as_deref(),
             Some(KeyframeSource::Smil { additive: true, .. })
         )
+    }
+
+    pub(crate) fn smil_base_value(&self) -> Option<&RetainedStyleValueData> {
+        match self.source.as_deref()? {
+            KeyframeSource::Smil { base_value, .. } => base_value.as_ref(),
+            KeyframeSource::StyleSheet { .. } => None,
+        }
     }
 
     pub(crate) fn smil_transform(&self) -> Option<&crate::svg::animation::TransformAnimation> {
@@ -812,14 +822,15 @@ impl KeyframeSet {
     ) -> Self {
         use crate::css::property_metadata::{property_id, property_is_inherited};
 
-        let mut declarations = Vec::new();
+        // NB: Most keyframes declare one property that is not custom, as both of a transition do.
+        let keyframes = keyframes.into_iter();
+        let mut declarations = Vec::with_capacity(keyframes.size_hint().0);
         let mut custom_declarations = Vec::new();
         let mut animates_what_a_tick_cannot = false;
         let mut animates_an_inherited_property = false;
         let mut has_additive_keyframe = false;
         let index = declaration_index;
         let keyframes = keyframes
-            .into_iter()
             .map(|keyframe| {
                 has_additive_keyframe |= matches!(
                     keyframe.composite,
@@ -854,7 +865,7 @@ impl KeyframeSet {
             })
             .collect();
 
-        let mut target_properties: Vec<u16> = Vec::new();
+        let mut target_properties: Vec<u16> = Vec::with_capacity(animated_properties.len());
         let mut target_custom_properties = Vec::new();
         for property in animated_properties {
             match property {
@@ -997,6 +1008,13 @@ impl KeyframeSet {
     #[must_use]
     pub(crate) fn has_additive_keyframe(&self) -> bool {
         self.has_additive_keyframe
+    }
+
+    /// Whether an endpoint takes its value from the element or the effect below it.
+    pub(crate) fn has_implicit_keyframe(&self) -> bool {
+        self.declarations
+            .iter()
+            .any(|declaration| matches!(declaration.value, KeyframeValue::ElementValue))
     }
 
     /// Every value the keyframes declare or run their easing by.

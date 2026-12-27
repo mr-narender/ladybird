@@ -45,6 +45,9 @@ const ADDRESS_SCRATCH: Gpr = X16;
 const VALUE_SCRATCH: Gpr = X17;
 const FP_SCRATCH: Fpr = D31;
 
+/// Whether the machine converts doubles to int32 values like JavaScript does (FEAT_JSCVT), which all Apple silicon does.
+pub(super) const HAS_JSCVT: bool = cfg!(target_feature = "jsconv");
+
 /// The macro assembler for AArch64. Wraps an `Assembler`, which stays
 /// available for architecture specific code.
 ///
@@ -757,7 +760,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn load8_sign_extend(&mut self, dst: Gpr, address: &Address) {
-        self.load_store(MemOp::LdrsbX, dst.0, address);
+        self.load_store(MemOp::LdrsbW, dst.0, address);
     }
 
     fn load16(&mut self, dst: Gpr, address: &Address) {
@@ -765,7 +768,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn load16_sign_extend(&mut self, dst: Gpr, address: &Address) {
-        self.load_store(MemOp::LdrshX, dst.0, address);
+        self.load_store(MemOp::LdrshW, dst.0, address);
     }
 
     fn load32(&mut self, dst: Gpr, address: &Address) {
@@ -852,6 +855,10 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn address_with_index32(&mut self, base: Gpr, index: Gpr, temp: Gpr, scale: Scale, displacement: i32) -> Address {
         assert_ne!(temp, base, "x86-64 would overwrite the base with a copy of the index");
+        Self::address_with_extended_index32(base, index, scale, displacement)
+    }
+
+    fn address_with_extended_index32(base: Gpr, index: Gpr, scale: Scale, displacement: i32) -> Address {
         Address {
             base,
             index: Some(Index {
@@ -1023,6 +1030,11 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.movk(W64, dst, high, 48);
     }
 
+    fn set_high16(&mut self, dst: Gpr, src: Gpr, high: u16) {
+        self.move64(dst, src);
+        self.assembler.movk(W64, dst, high, 48);
+    }
+
     fn byte_swap32(&mut self, dst: Gpr, src: Gpr) {
         self.assembler.rev(W32, dst, src);
     }
@@ -1114,6 +1126,14 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     fn branch32(&mut self, condition: Condition, lhs: Gpr, rhs: Gpr, target: Label) {
         self.assembler.cmp(W32, lhs, rhs);
         self.assembler.b_cond(condition_code(condition), target);
+    }
+
+    fn branch32_unless_below_both(&mut self, value: Gpr, first: Gpr, second: Gpr, target: Label) {
+        // NB: Where the value is not below the first number, the flags say the same of the second one.
+        const CARRY: u32 = 0b0010;
+        self.assembler.cmp(W32, value, first);
+        self.assembler.ccmp(W32, value, second, CARRY, Cond::Lo);
+        self.assembler.b_cond(Cond::Hs, target);
     }
 
     fn branch32_imm(&mut self, condition: Condition, lhs: Gpr, imm: i32, target: Label) {
@@ -1376,6 +1396,21 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn branch_convert_double_to_int32_or_nan(&mut self, dst: Gpr, src: Fpr, fail: Label, nan: Label) {
+        if HAS_JSCVT {
+            // NB: This sets Z if the conversion was exact, which it is not for NaN and -0.
+            self.assembler.fjcvtzs(dst, src);
+            if nan == fail {
+                self.assembler.b_cond(Cond::Ne, fail);
+                return;
+            }
+            let done = self.assembler.new_label();
+            self.assembler.b_cond(Cond::Eq, done);
+            self.assembler.fcmp(src, src);
+            self.assembler.b_cond(Cond::Vc, fail);
+            self.assembler.b(nan);
+            self.assembler.bind(done);
+            return;
+        }
         // fcvtzs saturates and turns NaN into 0, so converting back and
         // comparing catches every inexact case ("ne" includes unordered).
         self.assembler.fcvtzs(W32, dst, src);
@@ -1394,6 +1429,22 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn truncate_double_to_int64(&mut self, dst: Gpr, src: Fpr) {
         self.assembler.fcvtzs(W64, dst, src);
+    }
+
+    fn branch_double_to_int32_modular(&mut self, dst: Gpr, src: Fpr, large: Label) -> bool {
+        if HAS_JSCVT {
+            self.assembler.fjcvtzs(dst, src);
+            return false;
+        }
+        // NB: The conversion saturates, and subtracting 1 from the smallest int64 or -1 from the largest one overflows.
+        //     NaN gives 0, like ToInt32.
+        self.assembler.fcvtzs(W64, dst, src);
+        const V: u32 = 1;
+        self.assembler.cmp_imm(W64, dst, 1, false);
+        self.assembler.ccmn_imm(W64, dst, 1, V, Cond::Vc);
+        self.assembler.b_cond(Cond::Vs, large);
+        self.assembler.mov(W32, dst, dst);
+        true
     }
 
     fn branch_double(&mut self, condition: DoubleCondition, lhs: Fpr, rhs: Fpr, target: Label) {

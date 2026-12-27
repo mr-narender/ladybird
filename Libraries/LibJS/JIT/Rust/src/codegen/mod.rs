@@ -359,6 +359,8 @@ struct Codegen<'a, 'c, M: PortableMacroAssembler> {
     block_labels: &'a [Label],
     /// Where control that goes to each block lands (see `landing_blocks()`).
     landing_blocks: &'a [BlockId],
+    /// The block whose code follows that of each block (see `code_order()`).
+    next_blocks: &'a [Option<BlockId>],
     exit_stub: Label,
     resume: Label,
     /// Where the prologues resume in the interpreter.
@@ -379,9 +381,10 @@ struct Codegen<'a, 'c, M: PortableMacroAssembler> {
     deferred_direct_calls: ZoneVec<'a, call::DeferredDirectCall<'a>>,
     deferred_allocations: ZoneVec<'a, allocation::DeferredAllocation<'a>>,
     deferred_storage_growths: ZoneVec<'a, named_storage::DeferredStorageGrowth>,
-    deferred_equality_calls: ZoneVec<'a, (NodeId, Label, Label)>,
+    deferred_equality_calls: ZoneVec<'a, (NodeId, Label, ComparisonUse)>,
     /// The `LoadElementsCapacity` nodes, with where they go without storage and where they go on.
     deferred_missing_elements: ZoneVec<'a, (NodeId, Label, Label)>,
+    deferred_large_conversions: ZoneVec<'a, (NodeId, Label, Label)>,
     /// `InitializeNamed` nodes whose constant the allocation of their object
     /// stored already.
     absorbed_initializations: ZoneVec<'a, NodeId>,
@@ -423,6 +426,10 @@ struct Codegen<'a, 'c, M: PortableMacroAssembler> {
     /// emitted, which the probe branches to itself where it finds nothing
     /// (see `fused_probe_branch()`).
     fused_probe_failure: Option<Label>,
+    /// The targets of the branch on the result of the comparison being
+    /// emitted, if the comparison goes to them itself (see
+    /// `fused_comparison_branch()`).
+    fused_comparison: Option<(BlockId, BlockId)>,
     /// The no-ops of `AssumeValid` nodes, with the exits that the jumps
     /// replacing them go to once the code is invalidated.
     invalidation_points: ZoneVec<'a, (usize, Label)>,
@@ -512,6 +519,11 @@ pub fn generate<'a, M: PortableMacroAssembler>(
     masm.forbid_untyped_cells(embedded);
     let block_labels = work.alloc_slice_from_iter(graph.blocks.iter().map(|_| masm.new_label()));
     let landing_blocks = landing_blocks(graph, allocation, work);
+    let code_order = code_order(graph, landing_blocks, work);
+    let next_blocks = work.alloc_slice_from_iter(graph.blocks.iter().map(|_| None));
+    for pair in code_order.windows(2) {
+        next_blocks[pair[0].index()] = Some(pair[1]);
+    }
     let exit_stub = masm.new_label();
     let resume = masm.new_label();
     let entry_resume = masm.new_label();
@@ -537,6 +549,7 @@ pub fn generate<'a, M: PortableMacroAssembler>(
         fpr_dump_count,
         block_labels,
         landing_blocks,
+        next_blocks,
         exit_stub,
         resume,
         entry_resume,
@@ -553,6 +566,7 @@ pub fn generate<'a, M: PortableMacroAssembler>(
         deferred_storage_growths: ZoneVec::new_in(work),
         deferred_equality_calls: ZoneVec::new_in(work),
         deferred_missing_elements: ZoneVec::new_in(work),
+        deferred_large_conversions: ZoneVec::new_in(work),
         absorbed_initializations: ZoneVec::new_in(work),
         inline_initializations: ZoneSet::new_in(work),
         leave_arguments: ZoneVec::new_in(work),
@@ -571,6 +585,7 @@ pub fn generate<'a, M: PortableMacroAssembler>(
         spare_bytes: ZoneVec::new_in(work),
         invalidation_points: ZoneVec::new_in(work),
         fused_probe_failure: None,
+        fused_comparison: None,
         verify: verify || cfg!(debug_assertions),
         emitting: None,
         requested_temps: work.alloc_slice_from_iter(graph.nodes.iter().map(|_| core::cell::Cell::new(0))),
@@ -578,12 +593,8 @@ pub fn generate<'a, M: PortableMacroAssembler>(
     };
     codegen.lay_out_frame()?;
     codegen.emit_prologue();
-    for index in 0..graph.blocks.len() {
-        let block = BlockId::from_index(index);
-        // NB: Nothing jumps to a block that only jumps on, nor falls into it.
-        if codegen.landing_blocks[index] == block {
-            codegen.emit_block(block)?;
-        }
+    for block in &code_order {
+        codegen.emit_block(*block)?;
     }
     codegen.emit_deferred_code()?;
     codegen.emit_tails();
@@ -801,7 +812,8 @@ impl core::fmt::Display for CodeDump<'_> {
 /// the result is not live into the branch's target for failure: the branch,
 /// that target and the target for success. The probe branches to the target
 /// for failure itself, without producing a value, and the branch only
-/// continues at the target for success.
+/// continues at the target for success. The result of a store, which is
+/// whether it stored, is not live into that target either.
 fn fused_probe_branch(graph: &Graph, allocation: &Allocation, block: BlockId) -> Option<(NodeId, BlockId, BlockId)> {
     let data = graph.block(block);
     let probe = *data.body.last()?;
@@ -833,10 +845,84 @@ fn fused_probe_branch(graph: &Graph, allocation: &Allocation, block: BlockId) ->
                 if_true,
                 if_false,
             },
-        ) => (*if_false, *if_true),
+        ) if !allocation.is_live_in(*if_true, probe) => (*if_false, *if_true),
         _ => return None,
     };
     (!allocation.is_live_in(failure, probe)).then_some((control, failure, success))
+}
+
+/// Where the code of `probe` in `block` may go where it knows that the result
+/// is `answer`, true or false, if `fused_probe_branch()` is about that probe:
+/// the target for that of the branch on whether the result is true that is
+/// all there is at the target for success, if the result is not live into it.
+fn target_of_probe_answer(
+    graph: &Graph,
+    allocation: &Allocation,
+    landing_blocks: &[BlockId],
+    block: BlockId,
+    probe: NodeId,
+    answer: bool,
+) -> Option<BlockId> {
+    let (control, _, success) = fused_probe_branch(graph, allocation, block)?;
+    if graph.node(control).inputs[0] != probe {
+        return None;
+    }
+    let success = landing_blocks[success.index()];
+    let data = graph.block(success);
+    if !data.phis.is_empty() || !data.body.is_empty() || !allocation.block_end_moves(success).is_empty() {
+        return None;
+    }
+    let branch = graph.node(data.control?);
+    let Op::Branch {
+        condition: BranchCondition::TaggedEquals { equal },
+        if_true,
+        if_false,
+    } = branch.op
+    else {
+        return None;
+    };
+    if branch.inputs[0] != probe || graph.constant_value(branch.inputs[1]) != Some(value::TRUE) {
+        return None;
+    }
+    let target = if answer == equal { if_true } else { if_false };
+    (!allocation.is_live_in(target, probe)).then_some(target)
+}
+
+/// What the code of a comparison does with its result.
+#[derive(Clone, Copy)]
+enum ComparisonUse {
+    /// Puts it into its output as a `Repr::Bool`, and goes on at `done`.
+    Value { done: Label },
+    /// Goes to one of these blocks, like the branch it fused with.
+    Branch { if_true: BlockId, if_false: BlockId },
+}
+
+/// For a block that ends in a comparison that goes through several steps and
+/// a branch on its result, which nothing else uses: the targets of the
+/// branch where the result is true and where it is false. The comparison goes
+/// to them itself, without producing a value.
+fn fused_comparison_branch(graph: &Graph, allocation: &Allocation, block: BlockId) -> Option<(BlockId, BlockId)> {
+    let data = graph.block(block);
+    let comparison = *data.body.last()?;
+    let control = data.control?;
+    let Op::Branch {
+        condition: BranchCondition::Bool,
+        if_true,
+        if_false,
+    } = graph.node(control).op
+    else {
+        return None;
+    };
+    let is_comparison = matches!(
+        graph.node(comparison).op,
+        Op::StringsEqual { .. } | Op::StringEqualsValue { .. } | Op::SameValue
+    );
+    (is_comparison
+        && graph.node(control).inputs[0] == comparison
+        && ![if_true, if_false]
+            .iter()
+            .any(|target| allocation.is_live_in(*target, comparison)))
+    .then_some((if_true, if_false))
 }
 
 /// Where control that goes to each block lands: blocks that only jump on, like the edges the builder splits off
@@ -870,6 +956,61 @@ fn landing_blocks<'a>(graph: &Graph, allocation: &Allocation, work: &'a Zone) ->
     }))
 }
 
+/// The order of the code of the blocks: their own, without the ones that only jump on (nothing jumps to them, nor falls
+/// into them).
+///
+/// OPTIMIZATION: The code of a block that jumps back to the header of a loop comes right before the code of that header,
+///     where it falls into it. This saves a jump in each iteration, for one over that block where the loop is entered.
+///     Only the first such block of a header moves, no cold one does, and none does where that would add a jump to it.
+fn code_order<'a>(graph: &Graph, landing_blocks: &[BlockId], work: &'a Zone) -> ZoneVec<'a, BlockId> {
+    let block_count = graph.blocks.len();
+    let has_code = |block: &BlockId| landing_blocks[block.index()] == *block;
+    let blocks = ZoneVec::from_iter_in((0..block_count).map(BlockId::from_index).filter(has_code), work);
+    let lands_in = |target: &BlockId, block: BlockId| landing_blocks[target.index()] == block;
+    // The block that moves before each header, and whether a block moves.
+    let mut latches = ZoneVec::from_elem_in(None, block_count, work);
+    let mut moves = ZoneVec::from_elem_in(false, block_count, work);
+    for (position, &latch) in blocks.iter().enumerate().skip(1) {
+        let Op::Jump { target } = graph.control(latch).op else {
+            continue;
+        };
+        let header = landing_blocks[target.index()];
+        // NB: The prologue falls into the first block.
+        if header >= latch || header.index() == 0 || graph.block(latch).is_cold || latches[header.index()].is_some() {
+            continue;
+        }
+        // Where the block before the latch goes on to it, it must branch to the latch or to the block after it, so that
+        // it falls into the one that it does not branch to.
+        let previous = graph.successors(blocks[position - 1]);
+        if previous.iter().any(|successor| lands_in(successor, latch)) {
+            let falls_into_next = blocks
+                .get(position + 1)
+                .is_some_and(|next| previous.iter().any(|successor| lands_in(successor, *next)));
+            if previous.len() != 2 || !falls_into_next {
+                continue;
+            }
+        }
+        latches[header.index()] = Some(latch);
+        moves[latch.index()] = true;
+    }
+    let mut order = ZoneVec::with_capacity_in(blocks.len(), work);
+    for &block in &blocks {
+        if moves[block.index()] {
+            continue;
+        }
+        // A block that moves may be the header of another loop, whose latch comes before it.
+        let start = order.len();
+        let mut next = Some(block);
+        while let Some(block) = next {
+            order.push(block);
+            next = latches[block.index()];
+        }
+        order[start..].reverse();
+    }
+    debug_assert_eq!(order.len(), blocks.len());
+    order
+}
+
 fn checked_i32(value: u64) -> Result<i32, CompileFailure> {
     i32::try_from(value).map_err(|_| CompileFailure::CodeGeneration)
 }
@@ -897,6 +1038,10 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             match lowering_info::lowering_info(node).record {
                 lowering_info::Record::None => {}
                 lowering_info::Record::Bytes(bytes) => record_bytes = record_bytes.max(bytes),
+                // NB: The inputs before the arguments are the callee and the `this` value.
+                lowering_info::Record::CallArguments => {
+                    outgoing_bytes = outgoing_bytes.max(8 * (node.inputs.len() as u32).saturating_sub(2));
+                }
                 lowering_info::Record::SlowPathOperands => {
                     let (Op::Generic {
                         opcode, executable, pc, ..
@@ -1491,9 +1636,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
 
     /// The block emitted after the one being emitted.
     fn next_block(&self) -> Option<BlockId> {
-        (self.block.index() + 1..self.graph.blocks.len())
-            .map(BlockId::from_index)
-            .find(|block| self.landing_blocks[block.index()] == *block)
+        self.next_blocks[self.block.index()]
     }
 
     fn jump_to(&mut self, target: BlockId) {
@@ -1527,17 +1670,24 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             }
         }
         let fused = fused_probe_branch(self.graph, self.allocation, block);
+        let fused_comparison = fused_comparison_branch(self.graph, self.allocation, block);
         for node in &block_data.body {
             if let Some((_, failure, _)) = fused
                 && Some(node) == block_data.body.last()
             {
                 self.fused_probe_failure = Some(self.label(failure));
             }
+            if Some(node) == block_data.body.last() {
+                self.fused_comparison = fused_comparison;
+            }
             self.emit_node(*node)?;
         }
         if let Some((control, _, success)) = fused {
             self.annotate(CodeAnnotation::Node(control));
             self.jump_to(success);
+            return Ok(());
+        }
+        if fused_comparison.is_some() {
             return Ok(());
         }
         let end_moves = self.allocation.block_end_moves(block);
@@ -1798,7 +1948,6 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 }
             }
             Op::CellAddress => {
-                // NB: Only objects get their cell addresses taken.
                 let (output, input) = (self.output(node_id), self.input(node_id, 0));
                 self.emit_unbox_cell(output, input);
             }
@@ -1826,6 +1975,21 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             Op::CheckTypedArray => self.emit_check_typed_array(node_id),
             Op::CheckArray => self.emit_check_array(node_id),
             Op::CheckDate => self.emit_check_date(node_id),
+            Op::LoadProxyHandler => {
+                let exit = self.exit_site(node_id);
+                let (proxy, output) = (self.input(node_id, 0), self.output(node_id));
+                let layout = self.runtime.layout;
+                let revoked = Address::new(proxy, layout.proxy_is_revoked as i32);
+                self.masm.branch_test8_memory(Condition::NonZero, &revoked, exit);
+                self.emit_load_compressed_cell(output, &Address::new(proxy, layout.proxy_handler as i32));
+                self.box_object(output);
+            }
+            Op::LoadProxyTarget => {
+                let (proxy, output) = (self.input(node_id, 0), self.output(node_id));
+                let target = Address::new(proxy, self.runtime.layout.proxy_target as i32);
+                self.emit_load_compressed_cell(output, &target);
+                self.box_object(output);
+            }
             Op::LoadDateValue => self.emit_load_date_value(node_id),
             Op::CheckPropertyAbsenceCacheable => {
                 let exit = self.exit_site(node_id);
@@ -1875,6 +2039,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 }
             }
             Op::CheckBounds => self.emit_check_bounds(node_id),
+            Op::CheckBothBounds => self.emit_check_both_bounds(node_id),
             Op::LoadElementAt { kind } => self.emit_load_element_at(node_id, *kind),
             Op::StoreElementAt { kind } => self.emit_store_element_at(node_id, *kind),
             Op::LoadDataViewValue { element } => self.emit_load_data_view_value(node_id, *element),
@@ -2031,10 +2196,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             Op::Unreachable => self.masm.unreachable(),
             Op::CheckValue { expected, .. } => {
                 let exit = self.exit_site(node_id);
-                let scratch = self.pinned.scratch;
-                self.move_value(scratch, *expected);
-                self.masm
-                    .branch64(Condition::NotEqual, self.input(node_id, 0), scratch, exit);
+                self.branch64_value(Condition::NotEqual, self.input(node_id, 0), *expected, exit);
             }
             Op::CheckInitialized => {
                 let exit = self.exit_site(node_id);
@@ -2263,8 +2425,8 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             Op::Float64ToUint8Clamped => self.emit_float64_to_uint8_clamped(node_id),
             Op::Uint32ShiftRight => self.emit_uint32_shift_right(node_id),
             Op::Uint32ToFloat64 => self.emit_uint32_to_float64(node_id),
-            Op::StringsEqual { equal } => self.emit_strings_equal(node_id, *equal, false),
-            Op::StringEqualsValue { equal } => self.emit_strings_equal(node_id, *equal, true),
+            Op::StringsEqual { equal } => self.emit_strings_equal(node_id, *equal, false, false),
+            Op::StringEqualsValue { equal, interned } => self.emit_strings_equal(node_id, *equal, true, *interned),
             Op::ConcatenateStrings { key } => self.emit_concatenate_strings(node_id, *key)?,
             Op::IntegerToString => self.emit_integer_to_string(node_id),
             Op::StringAddress => {
@@ -2304,6 +2466,11 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             } => self.emit_slow_path_call_on_values(node_id, *opcode, *executable, *pc)?,
         }
 
+        if node.repr == Some(Repr::Int32)
+            && let Some(Location::Register(register)) = allocation.output
+        {
+            self.extend_int32_output(node_id, Gpr(register));
+        }
         if let (Some(Location::Register(register)), Some(slot)) = (allocation.output, allocation.spill_slot) {
             self.emit_move(&Move {
                 from: Location::Register(register),
@@ -2311,6 +2478,20 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             });
         }
         Ok(())
+    }
+
+    /// Makes the high 32 bits of `output`, the `Repr::Int32` output of `node`, zero, as those of every value of this
+    /// representation are, unless its lowering does that (see `lowering_info::zero_extends_int32_output()`).
+    fn extend_int32_output(&mut self, node: NodeId, output: Gpr) {
+        if !lowering_info::zero_extends_int32_output(&self.graph.node(node).op) {
+            self.masm.move32(output, output);
+        } else if self.verify {
+            let (scratch, extended) = (self.pinned.scratch, self.masm.new_label());
+            self.masm.shr64_imm(scratch, output, 32);
+            self.masm.branch_test64(Condition::Zero, scratch, u64::MAX, extended);
+            self.masm.unreachable();
+            self.masm.bind(extended);
+        }
     }
 
     /// Makes `leave_arguments` the slots of the compiled function's frame,
@@ -2898,6 +3079,15 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 let count = self.input(node, 1);
                 self.masm.branch32(when(Condition::Below), input, count, target);
             }
+            BranchCondition::IndexInBothBounds => {
+                let (first, second) = (self.input(node, 1), self.input(node, 2));
+                let outside = if invert { target } else { self.masm.new_label() };
+                self.masm.branch32_unless_below_both(input, first, second, outside);
+                if !invert {
+                    self.masm.jump(target);
+                    self.masm.bind(outside);
+                }
+            }
             BranchCondition::Shape(_) => unreachable!("only refinements of shape switch cases test one shape"),
             BranchCondition::Float64(_) => unreachable!("float64 comparisons branch above"),
             BranchCondition::ArrayIterator => self.emit_branch_on_array_iterator(input, target, invert),
@@ -3266,8 +3456,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         // NB: The runtime's call helper and the call stub read the operands
         //     of calls from the frame, and calls leave their result there.
         if is_js_call {
-            self.emit_store_operand_inputs(node, &operands, &registers)?;
-            self.emit_generic(opcode, executable, pc, self.generic_call_of(node))?;
+            self.emit_js_call_on_values(node, opcode, executable, pc, &operands, &registers)?;
             if let (Some(destination), Some(Location::Register(output))) =
                 (ssa_outputs.first(), self.allocation.output(node))
             {
@@ -3358,8 +3547,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             //     operands of calls from the frame, and calls leave their
             //     result there.
             if slow_path_call(opcode) == Some(SlowPathCall::JitCall) {
-                self.emit_store_operand_inputs(node, &operands, registers)?;
-                self.emit_generic(opcode, executable, pc, self.generic_call_of(node))?;
+                self.emit_js_call_on_values(node, opcode, executable, pc, &operands, registers)?;
                 let destination = ssa_outputs.first().copied();
                 (self.spare_operands, self.slow_path_ssa_outputs) = (operands, ssa_outputs);
                 let Some(destination) = destination else {
@@ -3396,7 +3584,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
 
     /// Loads the boxed value of input `index` of `node` into `dst`, with its
     /// inputs in registers where `registers` says.
-    fn load_input(&mut self, dst: Gpr, node: NodeId, index: usize, registers: &InputRegisters) {
+    pub(super) fn load_input(&mut self, dst: Gpr, node: NodeId, index: usize, registers: &InputRegisters) {
         let input = self.graph.node(node).inputs[index];
         let repr = self.graph.node(input).repr.unwrap_or(crate::code::Repr::Tagged);
         match self.allocation.inputs(node)[index] {

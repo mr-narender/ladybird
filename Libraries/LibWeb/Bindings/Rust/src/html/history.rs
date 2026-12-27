@@ -10,9 +10,12 @@
 
 use core::cell::Cell;
 use core::ffi::c_void;
+use std::rc::Rc;
 
 use ak::Utf16String;
 use libjs_rust::api::{RecordedCell, Trace, Value, Vm};
+use libweb_rust::html::session_history_entry::{ScrollRestorationMode, SessionHistoryEntry};
+use libwebcommon_rust::html::url_length::is_url_too_long_to_navigate_to;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
@@ -22,20 +25,20 @@ use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::dom::document::CppDocument;
+use crate::html::navigable::{SameDocumentNavigationKind, perform_url_and_history_update_steps};
 use crate::html::navigate_event::dom_exception;
 use crate::html::navigation::{
-    SameDocumentNavigationKind, UserNavigationInvolvement, can_have_its_url_rewritten, navigation_of_window,
-    perform_url_and_history_update_steps, structured_serialize_session_history_state,
+    UserNavigationInvolvement, can_have_its_url_rewritten, navigation_of_window,
+    structured_serialize_session_history_state,
 };
 use crate::html::navigation_type::NavigationType;
 
 unsafe extern "C" {
     fn web_html_history_document_window(document: *mut c_void) -> *mut c_void;
     fn web_html_history_navigation_or_history_update_is_blocked(document: *mut c_void) -> bool;
-    fn web_html_history_reload(document: *mut c_void);
     fn web_html_history_traverse_the_history_by_delta(document: *mut c_void, delta: i32);
-    fn web_html_history_scroll_restoration_is_auto(document: *mut c_void) -> bool;
-    fn web_html_history_set_scroll_restoration(document: *mut c_void, is_auto: bool);
+    #[expect(improper_ctypes, reason = "C++ reads the entry through its own declaration")]
+    fn web_html_history_report_scroll_restoration_mode_update(document: *mut c_void, entry: *const SessionHistoryEntry);
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#scrollrestoration
@@ -46,10 +49,21 @@ pub(crate) enum ScrollRestoration {
 }
 
 // https://html.spec.whatwg.org/multipage/history.html#history-handling-behavior
+// NB: Laid out as HTML::HistoryHandlingBehavior.
+#[repr(i32)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HistoryHandlingBehavior {
     Push,
     Replace,
+}
+
+impl From<HistoryHandlingBehavior> for NavigationType {
+    fn from(history_handling: HistoryHandlingBehavior) -> Self {
+        match history_handling {
+            HistoryHandlingBehavior::Push => Self::Push,
+            HistoryHandlingBehavior::Replace => Self::Replace,
+        }
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-history-interface
@@ -82,8 +96,18 @@ impl History {
     }
 
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-history-index
+    pub(crate) fn index(&self) -> u64 {
+        self.index.get()
+    }
+
+    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-history-index
     pub(crate) fn set_index(&self, index: u64) {
         self.index.set(index);
+    }
+
+    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-history-length
+    pub(crate) fn length_as_u64(&self) -> u64 {
+        self.length.get()
     }
 
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-history-length
@@ -136,7 +160,7 @@ impl History {
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#delta-traverse
-    fn delta_traverse(&self, delta: i32) -> WebIdlResult<()> {
+    fn delta_traverse(&self, vm: &Vm, delta: i32) -> WebIdlResult<()> {
         // 1. Let document be history's relevant global object's associated Document.
         let document = &self.document;
 
@@ -156,8 +180,10 @@ impl History {
 
         // 4. If delta is 0, then reload document's node navigable, and return.
         if delta == 0 {
-            // SAFETY: The Document is live.
-            unsafe { web_html_history_reload(document.as_ptr()) };
+            document
+                .navigable()
+                .expect("a fully active document has a node navigable")
+                .reload(vm, None, UserNavigationInvolvement::None, None);
             return Ok(());
         }
 
@@ -171,21 +197,21 @@ impl History {
     }
 
     // https://html.spec.whatwg.org/multipage/history.html#dom-history-go
-    pub(crate) fn go(&self, _: &BrandedCallContext<'_>, delta: i32) -> WebIdlResult<()> {
+    pub(crate) fn go(&self, cx: &BrandedCallContext<'_>, delta: i32) -> WebIdlResult<()> {
         // The go(delta) method steps are to delta traverse this given delta.
-        self.delta_traverse(delta)
+        self.delta_traverse(cx.vm(), delta)
     }
 
     // https://html.spec.whatwg.org/multipage/history.html#dom-history-back
-    pub(crate) fn back(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    pub(crate) fn back(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // The back() method steps are to delta traverse this given −1.
-        self.delta_traverse(-1)
+        self.delta_traverse(cx.vm(), -1)
     }
 
     // https://html.spec.whatwg.org/multipage/history.html#dom-history-forward
-    pub(crate) fn forward(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    pub(crate) fn forward(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // The forward() method steps are to delta traverse this given +1.
-        self.delta_traverse(1)
+        self.delta_traverse(cx.vm(), 1)
     }
 
     // https://html.spec.whatwg.org/multipage/history.html#dom-history-pushstate
@@ -259,6 +285,14 @@ impl History {
             };
             new_url = parsed_url;
 
+            // AD-HOC: See is_url_too_long_to_navigate_to().
+            if is_url_too_long_to_navigate_to(&new_url) {
+                return Err(dom_exception(
+                    "SecurityError",
+                    "Cannot pushState or replaceState to a URL that is too long",
+                ));
+            }
+
             // 3. If document cannot have its URL rewritten to newURL, then throw a "SecurityError" DOMException.
             if !can_have_its_url_rewritten(document, &new_url) {
                 return Err(dom_exception(
@@ -305,14 +339,22 @@ impl History {
         // 10. Run the URL and history update steps given document and newURL, with serializedData set to
         //     serializedData and historyHandling set to historyHandling.
         perform_url_and_history_update_steps(
+            cx.vm(),
             document,
-            &new_url,
+            new_url,
             Some(&serialized_data),
             history_handling,
             SameDocumentNavigationKind::UrlAndHistoryUpdate,
         );
 
         Ok(())
+    }
+
+    fn active_session_history_entry(&self) -> Rc<SessionHistoryEntry> {
+        self.document
+            .navigable()
+            .and_then(|navigable| navigable.active_session_history_entry())
+            .expect("a fully active document's navigable has an active session history entry")
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scroll-restoration
@@ -326,11 +368,9 @@ impl History {
         }
 
         // 2. Return this's relevant global object's navigable's active session history entry's scroll restoration mode.
-        // SAFETY: The Document is live.
-        if unsafe { web_html_history_scroll_restoration_is_auto(self.document.as_ptr()) } {
-            Ok(ScrollRestoration::Auto)
-        } else {
-            Ok(ScrollRestoration::Manual)
+        match self.active_session_history_entry().scroll_restoration_mode() {
+            ScrollRestorationMode::Auto => Ok(ScrollRestoration::Auto),
+            ScrollRestorationMode::Manual => Ok(ScrollRestoration::Manual),
         }
     }
 
@@ -350,11 +390,17 @@ impl History {
 
         // 2. Set this's relevant global object's navigable's active session history entry's scroll restoration mode to
         //    the given value.
-        // SAFETY: The Document is live.
+        let active_session_history_entry = self.active_session_history_entry();
+        active_session_history_entry.set_scroll_restoration_mode(match scroll_restoration {
+            ScrollRestoration::Auto => ScrollRestorationMode::Auto,
+            ScrollRestoration::Manual => ScrollRestorationMode::Manual,
+        });
+
+        // SAFETY: The Document and the entry are live.
         unsafe {
-            web_html_history_set_scroll_restoration(
+            web_html_history_report_scroll_restoration_mode_update(
                 self.document.as_ptr(),
-                scroll_restoration == ScrollRestoration::Auto,
+                Rc::as_ptr(&active_session_history_entry),
             );
         }
 
@@ -387,10 +433,4 @@ pub extern "C" fn web_rust_history_length(history: &InterfaceCell) -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_history_set_length(history: &InterfaceCell, length: u64) {
     history.implementation::<History>().set_length(length);
-}
-
-/// Sets the history object's state to null.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_history_set_state_to_null(history: &InterfaceCell) {
-    history.implementation::<History>().set_state(StoredValue::NULL);
 }

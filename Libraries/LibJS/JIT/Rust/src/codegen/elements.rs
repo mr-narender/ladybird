@@ -22,6 +22,14 @@ use crate::ir::NodeId;
 use crate::ir::TypedArrayElement;
 use crate::ir::value;
 
+/// Whether a `StoreElementAt` of `kind` takes a temp, for the address of the elements or of the element.
+pub(super) fn store_takes_temp(kind: ElementsKind) -> bool {
+    match kind {
+        ElementsKind::Packed | ElementsKind::Holey => true,
+        ElementsKind::TypedArray(element) => element == TypedArrayElement::Uint8Clamped,
+    }
+}
+
 pub(super) fn scale(element: TypedArrayElement) -> Scale {
     match element {
         TypedArrayElement::Uint8 | TypedArrayElement::Uint8Clamped | TypedArrayElement::Int8 => Scale::One,
@@ -125,9 +133,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
 
     pub(super) fn emit_check_elements(&mut self, node: NodeId, kind: ElementsKind) {
         let exit = self.exit_site(node);
-        let object = self.temp(node, 0);
-        self.unbox_object_input_or_branch(object, node, 0, exit);
-        self.branch_unless_elements_kind(object, kind, exit);
+        self.branch_unless_input_has_tag(node, 0, value::OBJECT_TAG, exit);
+        self.branch_unless_elements_kind(self.input(node, 1), kind, exit);
     }
 
     /// A `CheckTypedArray` node.
@@ -142,8 +149,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// created and never changes, regardless of its elements storage kind.
     pub(super) fn emit_check_array(&mut self, node: NodeId) {
         let exit = self.exit_site(node);
-        let (object, scratch) = (self.temp(node, 0), self.pinned.scratch);
-        self.unbox_object_input_or_branch(object, node, 0, exit);
+        let (object, scratch) = (self.input(node, 1), self.pinned.scratch);
+        self.branch_unless_input_has_tag(node, 0, value::OBJECT_TAG, exit);
         self.masm
             .load16(scratch, &Address::new(object, self.runtime.offsets.object_flags as i32));
         self.masm.branch_test32(
@@ -163,14 +170,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         target: Label,
         invert: bool,
     ) {
-        let object = self.temp(node, 0);
+        let object = self.input(node, 1);
         if invert {
-            self.unbox_object_input_or_branch(object, node, 0, target);
+            self.branch_unless_input_has_tag(node, 0, value::OBJECT_TAG, target);
             self.branch_unless_elements_kind(object, kind, target);
             return;
         }
         let other = self.masm.new_label();
-        self.unbox_object_input_or_branch(object, node, 0, other);
+        self.branch_unless_input_has_tag(node, 0, value::OBJECT_TAG, other);
         self.branch_unless_elements_kind(object, kind, other);
         self.masm.jump(target);
         self.masm.bind(other);
@@ -228,6 +235,21 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         }
     }
 
+    /// A `CheckBothBounds` node.
+    pub(super) fn emit_check_both_bounds(&mut self, node: NodeId) {
+        let exit = self.exit_site(node);
+        let (first, second) = (self.input(node, 1), self.input(node, 2));
+        match self.input_value(node, 0) {
+            InputValue::Register(index) => self.masm.branch32_unless_below_both(index, first, second, exit),
+            InputValue::Constant(index) => {
+                for count in [first, second] {
+                    self.masm
+                        .branch32_imm(Condition::BelowOrEqual, count, index as i32, exit);
+                }
+            }
+        }
+    }
+
     /// A `CheckNotHole` node.
     pub(super) fn emit_check_not_hole(&mut self, node: NodeId) {
         let exit = self.exit_site(node);
@@ -236,10 +258,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             .branch64_imm(Condition::Equal, value, value::EMPTY as i64, exit);
     }
 
-    /// The address of the element a load or store accesses. Uses `temp`
-    /// and the scratch register, folding constant indices into offsets.
+    /// The address of the element a load or store accesses, folding constant indices into offsets. Uses `temp`, which
+    /// holds no input.
     fn element_address(&mut self, node: NodeId, temp: Gpr, kind: ElementsKind) -> Address {
-        let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
         let storage = self.input(node, 0);
         let index = self.input_value(node, 1);
@@ -248,9 +269,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 self.masm
                     .load64(temp, &Address::new(storage, layout.object_indexed_elements as i32));
                 match index {
-                    InputValue::Register(index) => {
-                        self.masm.address_with_index32(temp, index, scratch, Scale::Eight, 0)
-                    }
+                    InputValue::Register(index) => M::address_with_extended_index32(temp, index, Scale::Eight, 0),
                     InputValue::Constant(index) => {
                         let offset = u64::from(index as u32) << Scale::Eight.log2();
                         if let Ok(offset) = i32::try_from(offset) {
@@ -264,41 +283,38 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             }
             // NB: The storage is a `TypedArrayDataAddress`, from which the
             //     zero-extended index stays within the cage or its guard.
-            ElementsKind::TypedArray(element) => {
-                match index {
-                    // NB: Stores use the scratch register for their values.
-                    InputValue::Register(index) => {
-                        self.masm.address_with_index32(storage, index, temp, scale(element), 0)
-                    }
-                    InputValue::Constant(index) => {
-                        let offset = u64::from(index as u32) << scale(element).log2();
-                        if let Ok(offset) = i32::try_from(offset) {
-                            Address::new(storage, offset)
-                        } else {
-                            self.masm.add64_imm(temp, storage, offset as i64);
-                            Address::new(temp, 0)
-                        }
+            ElementsKind::TypedArray(element) => match index {
+                InputValue::Register(index) => M::address_with_extended_index32(storage, index, scale(element), 0),
+                InputValue::Constant(index) => {
+                    let offset = u64::from(index as u32) << scale(element).log2();
+                    if let Ok(offset) = i32::try_from(offset) {
+                        Address::new(storage, offset)
+                    } else {
+                        self.masm.add64_imm(temp, storage, offset as i64);
+                        Address::new(temp, 0)
                     }
                 }
-            }
+            },
         }
     }
 
     /// A `LoadElementAt` node.
     pub(super) fn emit_load_element_at(&mut self, node: NodeId, kind: ElementsKind) {
-        let temp = self.temp(node, 0);
-        let address = self.element_address(node, temp, kind);
         let ElementsKind::TypedArray(element) = kind else {
+            // NB: The output, which is in no input, holds the address of the elements first.
             let output = self.output(node);
+            let address = self.element_address(node, output, kind);
             self.masm.load64(output, &address);
             return;
         };
+        let scratch = self.pinned.scratch;
+        let address = self.element_address(node, scratch, kind);
         if kind.loaded_repr() == Repr::Float64 {
             let output = self.float_output(node);
             match element {
                 TypedArrayElement::Uint32 => {
-                    self.masm.load32(temp, &address);
-                    self.masm.convert_int64_to_double(output, temp);
+                    self.masm.load32(scratch, &address);
+                    self.masm.convert_int64_to_double(output, scratch);
                 }
                 TypedArrayElement::Float32 => self.masm.load_float_as_double(output, &address),
                 _ => self.masm.load_double(output, &address),
@@ -317,8 +333,13 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
 
     /// A `StoreElementAt` node.
     pub(super) fn emit_store_element_at(&mut self, node: NodeId, kind: ElementsKind) {
-        let temp = self.temp(node, 0);
         let scratch = self.pinned.scratch;
+        // NB: Stores of cells and clamped values use the scratch register for them.
+        let temp = if store_takes_temp(kind) {
+            self.temp(node, 0)
+        } else {
+            scratch
+        };
         let slot = self.element_address(node, temp, kind);
         let ElementsKind::TypedArray(element) = kind else {
             self.store_input_in_cell(&slot, node, 2);

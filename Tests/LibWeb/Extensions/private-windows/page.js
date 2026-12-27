@@ -15,12 +15,22 @@ const calls = {
         const tab = await browser.tabs.get(tabId);
         return { incognito: tab.incognito, cookieStoreId: tab.cookieStoreId };
     },
+    queryStore: async ({ cookieStoreId, normalTab, privateTab }) => {
+        const tabs = await browser.tabs.query({ cookieStoreId });
+        return { normal: tabs.some(tab => tab.id === normalTab), private: tabs.some(tab => tab.id === privateTab) };
+    },
     windows: async () => (await browser.windows.getAll()).map(window => window.incognito),
     update: async ({ tabId, url }) => (await browser.tabs.update(tabId, { url })).id === tabId,
     stores: async () => (await browser.cookies.getAllCookieStores()).map(store => `${store.id} ${store.incognito}`),
     createWindow: async () => (await browser.windows.create({ incognito: true })).incognito,
     windowOf: async tabId => (await browser.tabs.get(tabId)).windowId,
     move: async ({ tabId, windowId }) => (await browser.tabs.move(tabId, { windowId, index: 0 })).length,
+    download: async options => {
+        const id = await browser.downloads.download({ url: "data:,test", ...options });
+        const [item] = await browser.downloads.search({ id });
+        await browser.downloads.erase({ id });
+        return [item.incognito, item.cookieStoreId];
+    },
     openOptionsPage: async () => (await browser.runtime.openOptionsPage()) === undefined,
     remove: async tabId => (await browser.tabs.remove(tabId)) === undefined,
 };

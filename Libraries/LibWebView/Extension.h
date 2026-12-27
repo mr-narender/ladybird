@@ -75,6 +75,7 @@ struct ExtensionAPIAnswer {
         Reload,
         // The browser looks up the hostname in the value, and the call resolves with dns_record().
         ResolveHost,
+        Notification,
         LaunchWebAuthFlow,
         // The browser asks the user for the permissions, as JSON in the value, and the call resolves with whether
         // they were granted.
@@ -113,6 +114,8 @@ struct ExtensionDownloadsAnswer {
         Error,
         // The Hub starts the download of the JSON { "url", "filename" }, and the call resolves with its ID.
         Start,
+        Pause,
+        Resume,
         // The Hub cancels the download of the JSON ID, and the call resolves.
         Cancel,
         // The Hub forgets the downloads of the JSON list of IDs, and the call resolves with it.
@@ -491,16 +494,17 @@ public:
     // The JSON of the item of a download that the extension started, for downloads.onCreated. Appends the IDs of the
     // downloads that the extension no longer keeps to `evicted_ids`.
     // A private download gives the ID of its private session, which is never 0.
-    Optional<String> download_created(u64 id, StringView url, StringView path, Optional<u64> total_size, Optional<u64> private_session_id, Vector<u64>& evicted_ids) const;
+    Optional<String> download_created(u64 id, StringView url, StringView path, StringView mime_type, Optional<u64> total_size, Optional<u64> private_session_id, Vector<u64>& evicted_ids) const;
     // Forgets the downloads of the private session with the ID, which ended, and gives their IDs.
     Vector<u64> forget_private_downloads(u64 private_session_id) const;
     enum class DownloadState : u8 {
         InProgress,
+        Paused,
         Interrupted,
         Complete,
     };
     // The JSON of the delta of the download for downloads.onChanged, if anything that the event tells of changed.
-    Optional<String> download_changed(u64 id, DownloadState, StringView error, StringView path, u64 received_size, Optional<u64> total_size) const;
+    Optional<String> download_changed(u64 id, DownloadState, StringView error, StringView path, StringView mime_type, StringView redirected_url, u64 received_size, Optional<u64> total_size) const;
     bool download_erased(u64 id) const;
     // The save dialog of a download closed. Whether the download may start.
     bool download_save_as_ended() const;
@@ -614,6 +618,10 @@ public:
     // Tells this load of the extension apart from its other loads, as each load has a greater serial than those before.
     // An extension that loads again keeps its UUID, but not what was given to it before.
     u64 load_serial() const { return m_load_serial; }
+    u64 user_script_serial() const { return m_user_script_serial; }
+    static constexpr auto user_script_prefix = "user-script:"sv;
+    String user_script_context_id() const;
+    Optional<Web::WebExtensions::ContentScriptsOfExtension> user_scripts_of_document(URL::URL const&, bool is_top_level, bool& messaging) const;
     static u64 last_load_serial();
     // Whether any content script of the manifest of the extension goes into the document with the URL.
     bool content_scripts_run_in_document(URL::URL const&, Optional<URL::URL> const& principal_url, bool is_top_level) const;
@@ -659,6 +667,7 @@ private:
     bool m_is_new_to_profile { false };
     bool m_private_browsing_allowed { false };
     Optional<String> m_previous_version;
+    u64 m_user_script_serial { 0 };
     u64 m_load_serial { 0 };
     Optional<URL::URL> m_background_page_url;
     bool m_has_browser_action { false };

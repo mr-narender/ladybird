@@ -180,6 +180,17 @@ impl DescriptorArray {
 
     /// The first `descriptor_count` properties of `other`, in its insertion order.
     pub fn create_copy(vm: &Vm, other: &DescriptorArray, descriptor_count: u32) -> Gc<DescriptorArray> {
+        // OPTIMIZATION: A copy of all the entries is sorted and indexed as they are.
+        if descriptor_count == other.size() {
+            return vm.heap().allocate(|defer_gc| {
+                Self::from_parts(
+                    defer_gc,
+                    other.key_filter.get(),
+                    other.entries.borrow().clone(),
+                    other.entry_indices_by_enum_index.borrow().clone(),
+                )
+            });
+        }
         Self::create_from_properties(vm, descriptor_count, |add| {
             other.for_each_in_insertion_order(
                 |property_key, metadata| {
@@ -251,6 +262,12 @@ impl DescriptorArray {
         let entries = self.entries.borrow();
         let entry = &entries[self.entry_index(entries.len(), enum_index)];
         (entry.property_key.clone(), entry.metadata())
+    }
+
+    /// The metadata of the property with the given enum index.
+    pub fn metadata_at_enum_index(&self, enum_index: u32) -> PropertyMetadata {
+        let entries = self.entries.borrow();
+        entries[self.entry_index(entries.len(), enum_index)].metadata()
     }
 
     /// Whether the property with the given enum index has the key and the attributes.

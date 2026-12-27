@@ -30,6 +30,7 @@
 #include <LibURL/InternalURLs.h>
 #include <LibWebCommon/CSS/SystemColor.h>
 #include <LibWebCommon/Geolocation/GeolocationPositionErrorCode.h>
+#include <LibWebCommon/HTML/URLLength.h>
 #include <LibWebCommon/Infra/Strings.h>
 #include <LibWebCommon/Loader/ContentBlocking.h>
 #include <LibWebCommon/Loader/DownloadFilename.h>
@@ -1106,6 +1107,14 @@ void ViewImplementation::load(Web::HTML::PreparedNavigationDescriptor navigation
         if (!source.has_value() || source->may_read_local_file == MayReadLocalFile::No)
             return;
     }
+    if (source.has_value() && !source->may_navigate_to(navigation.url))
+        return;
+
+    // AD-HOC: See is_url_too_long_to_navigate_to(). The navigation only fails, and the view stays as it is.
+    if (Web::HTML::is_url_too_long_to_navigate_to(navigation.url)) {
+        traversable().begin_navigation(move(navigation));
+        return;
+    }
 
     if (on_before_browser_initiated_navigation)
         on_before_browser_initiated_navigation();
@@ -1149,6 +1158,8 @@ void ViewImplementation::open_url_in_new_tab(URL::URL const& url, Web::HTML::Act
 
 void ViewImplementation::open_navigation_in_new_tab(WebContentPage::NavigationFromPage navigation, Web::HTML::ActivateTab activate_tab)
 {
+    if (!navigation.source.may_navigate_to(navigation.descriptor.url))
+        return;
     if (!is_url_handled_internally(navigation.descriptor.url)) {
         handle_external_url_from_user_input(navigation.descriptor.url);
         return;
@@ -1164,6 +1175,8 @@ void ViewImplementation::open_navigation_in_new_tab(WebContentPage::NavigationFr
 
 void ViewImplementation::open_navigation_in_new_window(WebContentPage::NavigationFromPage navigation, IsPrivate is_private)
 {
+    if (!navigation.source.may_navigate_to(navigation.descriptor.url))
+        return;
     if (!is_url_handled_internally(navigation.descriptor.url)) {
         handle_external_url_from_user_input(navigation.descriptor.url);
         return;
@@ -1194,7 +1207,10 @@ void ViewImplementation::load_html(StringView html)
 
     prepare_for_navigation_after_crash();
     m_last_stopped_navigation.clear();
-    traversable().navigate(URL::about_srcdoc(), Utf16String::from_utf8(html));
+    auto navigation = traversable().prepare_navigation(URL::about_srcdoc(), Utf16String::from_utf8(html));
+    if (!m_page_source_pending)
+        m_navigation_id_of_browser_html = navigation.navigation_id;
+    traversable().begin_navigation(move(navigation));
     if (traversable().has_uncommitted_navigation())
         set_loading_state(true);
 }
@@ -3661,6 +3677,9 @@ void ViewImplementation::request_style_sheet_source(Web::CSS::StyleSheetIdentifi
 // was blocked is kept short, each host and kind listed once.
 static constexpr size_t MAX_BLOCKED_RESOURCES = 100;
 
+// DNS allows no longer name, even with a trailing dot, so nothing loads from such a host.
+static constexpr size_t MAX_BLOCKED_RESOURCE_HOST_LENGTH = 254;
+
 static StringView known_blocked_resource_kind(StringView kind)
 {
     static constexpr Array kinds { "Script"sv, "Image"sv, "Stylesheet"sv, "Font"sv, "Media"sv, "Frame"sv, "Request"sv };
@@ -3679,7 +3698,7 @@ void ViewImplementation::did_block_resource(Badge<WebContentPage>, URL::URL cons
     auto host = MUST(String::from_utf8(url.serialized_host()));
     auto resource_kind = known_blocked_resource_kind(kind);
     auto is_listed = any_of(m_blocked_resources, [&](auto const& resource) { return resource.host == host && resource.kind == resource_kind; });
-    if (host.is_empty() || is_listed)
+    if (host.is_empty() || host.byte_count() > MAX_BLOCKED_RESOURCE_HOST_LENGTH || is_listed)
         return;
 
     m_blocked_resources.append({ move(host), MUST(String::from_utf8(resource_kind)) });
@@ -5526,6 +5545,7 @@ SessionHistorySnapshot ViewImplementation::session_history_snapshot() const
         .used_steps = session_history.used_steps(),
         .current_used_step_index = session_history.current_used_step_index(),
         .document_states_holding_local_file_content = session_history.document_states_holding_local_file_content(),
+        .document_states_with_browser_html = session_history.document_states_with_browser_html(),
     };
 }
 

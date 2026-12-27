@@ -9,6 +9,7 @@
 //! function is.
 
 use super::Codegen;
+use super::ComparisonUse;
 use crate::asm::Address;
 use crate::asm::Condition;
 use crate::asm::Gpr;
@@ -42,17 +43,24 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// are interned or if their lengths differ. Compare short strings by their
     /// storage words. For longer strings, check for shared storage or a mismatch
     /// in the first word before calling out. With `check_rhs`, input 1 need
-    /// not be a string.
-    pub(in crate::codegen) fn emit_strings_equal(&mut self, node: NodeId, equal: bool, check_rhs: bool) {
+    /// not be a string. Input 0 is known to be interned if `lhs_is_interned`.
+    pub(in crate::codegen) fn emit_strings_equal(
+        &mut self,
+        node: NodeId,
+        equal: bool,
+        check_rhs: bool,
+        lhs_is_interned: bool,
+    ) {
         let (lhs, rhs, output) = (self.input(node, 0), self.input(node, 1), self.output(node));
         let left = self.temp(node, 0);
         let right = self.temp(node, 1);
-        let (same, different, slow, done) = (
-            self.masm.new_label(),
-            self.masm.new_label(),
-            self.masm.new_label(),
-            self.masm.new_label(),
-        );
+        let (comparison_use, if_true, if_false) = self.comparison_use();
+        let (same, different) = if equal {
+            (if_true, if_false)
+        } else {
+            (if_false, if_true)
+        };
+        let slow = self.masm.new_label();
         self.masm.branch64(Condition::Equal, lhs, rhs, same);
         if check_rhs {
             self.branch_on_tag(Condition::NotEqual, rhs, value::STRING_TAG, right, different);
@@ -62,17 +70,26 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let is_interned = layout.primitive_string_is_interned as i32;
         let interned_mask = u32::from(layout.primitive_string_interned_mask);
         let contents = self.masm.new_label();
-        self.emit_unbox_cell(left, lhs);
+        if !lhs_is_interned {
+            self.emit_unbox_cell(left, lhs);
+        }
         self.emit_unbox_cell(right, rhs);
-        self.masm.load8(scratch, &Address::new(left, is_interned));
-        self.masm
-            .branch_test32(Condition::Zero, scratch, interned_mask, contents);
+        if !lhs_is_interned {
+            self.masm.load8(scratch, &Address::new(left, is_interned));
+            self.masm
+                .branch_test32(Condition::Zero, scratch, interned_mask, contents);
+        }
         self.masm.load8(scratch, &Address::new(right, is_interned));
         self.masm
             .branch_test32(Condition::NonZero, scratch, interned_mask, different);
 
         self.masm.bind(contents);
-        self.branch_if_string_is_deferred(left, slow);
+        if lhs_is_interned {
+            // NB: Interned strings are never deferred.
+            self.emit_unbox_cell(left, lhs);
+        } else {
+            self.branch_if_string_is_deferred(left, slow);
+        }
         self.branch_if_string_is_deferred(right, slow);
         let length = layout.primitive_string_length as i32;
         self.masm.load32(scratch, &Address::new(left, length));
@@ -86,9 +103,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.branch_test32(Condition::Zero, left, short_flag, long);
         self.masm.branch_test32(Condition::Zero, right, short_flag, slow);
         self.masm.branch64(Condition::NotEqual, left, right, different);
-        self.masm.bind(same);
-        self.masm.move_imm64(output, u64::from(equal));
-        self.masm.jump(done);
+        match comparison_use {
+            ComparisonUse::Value { done } => {
+                self.masm.bind(same);
+                self.masm.move_imm64(output, u64::from(equal));
+                self.masm.jump(done);
+            }
+            ComparisonUse::Branch { .. } => self.masm.jump(same),
+        }
 
         // Only nonzero words without the short flag are pointers.
         self.masm.bind(long);
@@ -113,10 +135,27 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.load32(scratch, &Address::new(left, bytes));
         self.masm
             .branch32_memory(Condition::Equal, &Address::new(right, bytes), scratch, slow);
-        self.masm.bind(different);
-        self.masm.move_imm64(output, u64::from(!equal));
-        self.masm.bind(done);
-        self.deferred_equality_calls.push((node, slow, done));
+        match comparison_use {
+            ComparisonUse::Value { done } => {
+                self.masm.bind(different);
+                self.masm.move_imm64(output, u64::from(!equal));
+                self.masm.bind(done);
+            }
+            ComparisonUse::Branch { if_true, if_false } => self.jump_to(if equal { if_false } else { if_true }),
+        }
+        self.deferred_equality_calls.push((node, slow, comparison_use));
+    }
+
+    /// What the comparison being emitted does with its result, and the
+    /// labels it goes to where it is true and where it is false.
+    fn comparison_use(&mut self) -> (ComparisonUse, Label, Label) {
+        if let Some((if_true, if_false)) = self.fused_comparison.take() {
+            let branch = ComparisonUse::Branch { if_true, if_false };
+            return (branch, self.label(if_true), self.label(if_false));
+        }
+        let done = self.masm.new_label();
+        let (if_true, if_false) = (self.masm.new_label(), self.masm.new_label());
+        (ComparisonUse::Value { done }, if_true, if_false)
     }
 
     /// Object.is of unchanged values needs only a bit comparison. Different objects and
@@ -125,35 +164,47 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     pub(super) fn emit_same_value(&mut self, node: NodeId) {
         let (lhs, rhs, output) = (self.input(node, 0), self.input(node, 1), self.output(node));
         let scratch = self.pinned.scratch;
-        let equal = self.masm.new_label();
-        let different = self.masm.new_label();
+        let (comparison_use, equal, different) = self.comparison_use();
         let slow = self.masm.new_label();
-        let done = self.masm.new_label();
 
         self.masm.branch64(Condition::Equal, lhs, rhs, equal);
         self.extract_and_branch_on_tag(Condition::Equal, lhs, value::OBJECT_TAG, scratch, different);
         self.masm
             .branch32_imm(Condition::NotEqual, scratch, i32::from(value::INT32_TAG), slow);
         self.branch_on_tag(Condition::NotEqual, rhs, value::INT32_TAG, scratch, slow);
-        self.masm.bind(different);
-        self.masm.move_imm64(output, 0);
-        self.masm.jump(done);
-        self.masm.bind(equal);
-        self.masm.move_imm64(output, 1);
-        self.masm.bind(done);
-        self.deferred_equality_calls.push((node, slow, done));
+        match comparison_use {
+            ComparisonUse::Value { done } => {
+                self.masm.bind(different);
+                self.masm.move_imm64(output, 0);
+                self.masm.jump(done);
+                self.masm.bind(equal);
+                self.masm.move_imm64(output, 1);
+                self.masm.bind(done);
+            }
+            ComparisonUse::Branch { if_false, .. } => self.jump_to(if_false),
+        }
+        self.deferred_equality_calls.push((node, slow, comparison_use));
     }
 
     pub(super) fn emit_deferred_equality_calls(&mut self) {
-        for (node, slow, done) in self.deferred_equality_calls.take() {
+        for (node, slow, comparison_use) in self.deferred_equality_calls.take() {
             self.annotate(super::CodeAnnotation::Deferred(node));
             self.masm.bind(slow);
             match self.graph.node(node).op {
                 // Loosely equal strings are strictly equal too.
-                Op::StringsEqual { equal } | Op::StringEqualsValue { equal } => self.emit_strictly_equals(node, equal),
+                Op::StringsEqual { equal } | Op::StringEqualsValue { equal, .. } => {
+                    self.emit_strictly_equals(node, equal);
+                }
                 _ => self.emit_same_value_call(node),
             }
-            self.masm.jump(done);
+            match comparison_use {
+                ComparisonUse::Value { done } => self.masm.jump(done),
+                ComparisonUse::Branch { if_true, if_false } => {
+                    let (output, if_true, if_false) = (self.output(node), self.label(if_true), self.label(if_false));
+                    self.masm.branch_test64(Condition::NonZero, output, 1, if_true);
+                    self.masm.jump(if_false);
+                }
+            }
         }
     }
 
@@ -242,27 +293,18 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             wide,
         );
         let units = layout.utf16_string_data_storage as i32;
-        let unit = self
-            .masm
-            .address_with_index32(code_unit, index, scratch, Scale::One, units);
+        let unit = M::address_with_extended_index32(code_unit, index, Scale::One, units);
         self.masm.load8(code_unit, &unit);
         self.masm.jump(done);
         self.masm.bind(wide);
-        let unit = self
-            .masm
-            .address_with_index32(code_unit, index, scratch, Scale::Two, units);
+        let unit = M::address_with_extended_index32(code_unit, index, Scale::Two, units);
         self.masm.load16(code_unit, &unit);
         self.masm.jump(done);
 
         // The bytes of inline strings are in the cell.
         self.masm.bind(inline);
-        let unit = self.masm.address_with_index32(
-            string,
-            index,
-            scratch,
-            Scale::One,
-            layout.primitive_string_inline_storage as i32,
-        );
+        let unit =
+            M::address_with_extended_index32(string, index, Scale::One, layout.primitive_string_inline_storage as i32);
         self.masm.load8(code_unit, &unit);
         self.masm.jump(done);
 
@@ -288,9 +330,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         }
 
         // The bytes of short strings follow their count in the storage word.
-        let unit = self
-            .masm
-            .address_with_index32(string, index, scratch, Scale::One, storage + 1);
+        let unit = M::address_with_extended_index32(string, index, Scale::One, storage + 1);
         self.masm.load8(code_unit, &unit);
         self.masm.bind(done);
     }
@@ -367,12 +407,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     pub(super) fn emit_single_character_string(&mut self, node: NodeId) {
         let (code_unit, output) = (self.input(node, 0), self.output(node));
         let scratch = self.pinned.scratch;
-        // NB: Int32 values only have their low 32 bits defined.
-        self.masm.move32(output, code_unit);
         self.masm
             .move_imm64(scratch, self.runtime.layout.single_ascii_character_strings);
-        self.masm
-            .load64(output, &Address::indexed(scratch, output, Scale::Eight, 0));
+        let string = M::address_with_extended_index32(scratch, code_unit, Scale::Eight, 0);
+        self.masm.load64(output, &string);
         self.box_cell_with_tag(output, output, value::STRING_TAG);
     }
 

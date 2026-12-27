@@ -14,6 +14,7 @@ use crate::cow_map::{CowMap, CowSet};
 use crate::css::computed_values::StyleGroupImageValues;
 use crate::css::css_pixels::{CssPixelPoint, FfiCssPixelPoint};
 use crate::css::style::bridge::{REBUILD_LEVEL, RELAYOUT_LEVEL};
+use crate::css::style::element_map::ElementMap;
 use crate::css::style::fast_hash::{FastMap as HashMap, FastSet as HashSet};
 use crate::css::style::tree::{StyleNodeID, TableSpans};
 use crate::css::style::{
@@ -1244,7 +1245,7 @@ struct StyleNodeTables {
     /// The maps are borrowed for writing only by the publication entry points, which can run while a
     /// tree build is under way: an element styled on the build's behalf replaces its style record,
     /// which republishes the resources its style names. No reader holds a borrow across a host call.
-    svg_attribute_facts: CowMap<StyleNodeID, super::svg_formatting_context::SvgAttributeFacts>,
+    svg_attribute_facts: ElementMap<super::svg_formatting_context::SvgAttributeFacts>,
     /// The parsed MathML attributes each MathML element published, keyed by its style node.
     math_attribute_facts: CowMap<StyleNodeID, super::math_formatting_context::MathAttributeFacts>,
     /// The `points` list each <polyline> and <polygon> published beside its facts.
@@ -1335,6 +1336,17 @@ enum ArenaStylePin {
     PinnedAfterHost,
 }
 
+/// Which style record of a row the host pinned for its readers of the row.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum HostStylePin {
+    #[default]
+    None,
+    /// The record the row shows.
+    ShownRecord,
+    /// A record the row showed earlier, which `LayoutNodeArena::earlier_style_records_pinned_by_host` holds.
+    EarlierRecord,
+}
+
 /// What a sample a clock tick shows in a box samples: the animations the host runs on the box's element, or transitions
 /// a hover beside the host started on it, which leave a record the host pinned for its own readers theirs until the
 /// host starts the transitions in its turn.
@@ -1396,6 +1408,9 @@ impl MathLayoutFacts {
     }
 }
 
+/// The flags that tell that a node needs layout, which its commit clears.
+const LAYOUT_UPDATE_FLAGS: u32 = NodeFlag::NeedsLayoutUpdate as u32 | NodeFlag::NeedsOwnGeometryUpdate as u32;
+
 #[derive(Clone)]
 pub(crate) struct LayoutNodeArena {
     chunks: ForkVec<Box<Chunk>>,
@@ -1430,12 +1445,13 @@ pub(crate) struct LayoutNodeArena {
     image_resources_owed: ForkVec<bool>,
     style_record_pins: ForkVec<ArenaStylePin>,
     /// The style record the host pinned for its readers of a row that outlive the row's place in
-    /// the tree (a detached box is read until its row is freed), or zero. A pin is counted, so this
-    /// is a pin of its own beside the arena's, and it names the record it took rather than whichever
-    /// record the row holds when it goes. Few rows hold one, so a row says only whether it does, and
-    /// `host_pinned_style_records` holds the record by slot index for those that do.
-    style_records_pinned_by_host: ForkVec<bool>,
-    host_pinned_style_records: CowMap<u32, u64>,
+    /// the tree (a detached box is read until its row is freed). A pin is counted, so this is a pin
+    /// of its own beside the arena's, and it names the record it took rather than whichever record
+    /// the row holds when it goes. Most rows that hold one leave the tree and never take another
+    /// record, so `earlier_style_records_pinned_by_host` holds the record by slot index only for
+    /// those that did.
+    style_records_pinned_by_host: ForkVec<HostStylePin>,
+    earlier_style_records_pinned_by_host: CowMap<u32, u64>,
     derived_styles_shown_before_host_installs: CowMap<NodeSlotId, DerivedStyleRecord>,
     /// The StyleNodeID of the element or text node each row is bound to, or of the element it is
     /// generated for. Rows carrying one identity are chained through `next_rows_with_same_style_node`
@@ -1482,6 +1498,8 @@ pub(crate) struct LayoutNodeArena {
     verifies_reused_layouts: bool,
     /// How many layouts were committed, full and partial.
     layout_commit_count: u64,
+    /// How many layout passes ended. A partial relayout is one pass, which commits each of its boundaries.
+    layout_pass_count: u64,
     /// Per slot, which fragment held the box's committed link when a commit last met it.
     committed_link_holders: ForkVec<CommittedLinkHolder>,
     /// The boxes whose committed links a full commit met at the top of its pass, which no fragment holds.
@@ -1556,8 +1574,9 @@ pub(crate) struct LayoutNodeArena {
     // Reuse workspace allocations without making recording scratch part of the committed paint state.
     pub(crate) scrollable_overflow: crate::painting::scrollable_overflow::ScrollableOverflowState,
     pub(crate) partial_relayout_boundary_roots: super::partial_relayout::PartialRelayoutBoundaryRoots,
+    /// The nodes that got a layout update flag since a commit of the whole tree cleared them. It has all nodes with such
+    /// a flag, but may also have nodes that lost theirs or were freed, and nodes more than once.
     nodes_with_layout_update_flags: Vec<NodeSlotId>,
-    layout_update_flag_node_indices: CowMap<NodeSlotId, usize>,
     /// Layout inputs for new absolutely positioned boxes that the build confined to themselves.
     /// They stand in for the committed inputs such a box does not have yet.
     pub(crate) confined_abspos_layout_inputs: CowMap<NodeSlotId, AbsposLayoutInputs>,
@@ -1698,7 +1717,7 @@ impl LayoutNodeArena {
             + self.image_resources_owed.row_bytes()
             + self.style_record_pins.row_bytes()
             + self.style_records_pinned_by_host.row_bytes()
-            + self.host_pinned_style_records.heap_size()
+            + self.earlier_style_records_pinned_by_host.heap_size()
     }
 
     pub(crate) fn new() -> Self {
@@ -1716,7 +1735,7 @@ impl LayoutNodeArena {
             image_resources_owed: ForkVec::default(),
             style_record_pins: ForkVec::default(),
             style_records_pinned_by_host: ForkVec::default(),
-            host_pinned_style_records: CowMap::default(),
+            earlier_style_records_pinned_by_host: CowMap::default(),
             derived_styles_shown_before_host_installs: Default::default(),
             style_nodes: ForkVec::default(),
             next_rows_with_same_style_node: ForkVec::default(),
@@ -1736,6 +1755,7 @@ impl LayoutNodeArena {
             forces_parallel_layout: false,
             verifies_reused_layouts: false,
             layout_commit_count: 0,
+            layout_pass_count: 0,
             committed_link_holders: ForkVec::default(),
             pass_level_committed_links: Vec::new(),
             links_held_apart_from_their_containing_blocks: Default::default(),
@@ -1776,7 +1796,6 @@ impl LayoutNodeArena {
             scrollable_overflow: Default::default(),
             partial_relayout_boundary_roots: Default::default(),
             nodes_with_layout_update_flags: Vec::new(),
-            layout_update_flag_node_indices: Default::default(),
             confined_abspos_layout_inputs: Default::default(),
             child_list_changes_await_build: false,
             may_have_counters_without_boxes: false,
@@ -1853,6 +1872,14 @@ impl LayoutNodeArena {
         self.layout_commit_count += 1;
     }
 
+    pub(crate) fn layout_pass_count(&self) -> u64 {
+        self.layout_pass_count
+    }
+
+    pub(crate) fn note_layout_pass_ended(&mut self) {
+        self.layout_pass_count += 1;
+    }
+
     /// What writes did to the boxes the layout stage's run memos hold entries of since the stage last took it.
     pub(crate) fn take_memo_invalidations(&mut self) -> super::memo_invalidations::MemoInvalidations {
         for state in self.text_slots.released_states.take_rows() {
@@ -1881,7 +1908,7 @@ impl LayoutNodeArena {
                 self.data(id).fragment_cache_epoch == validity.fragment_cache_epoch
             },
             |box_, entry| entry.holds_committed_fragments(self, box_),
-            self.layout_commit_count(),
+            self.layout_pass_count(),
         );
     }
 
@@ -2066,7 +2093,7 @@ impl LayoutNodeArena {
             self.style_records.push(0);
             self.image_resources_owed.push(false);
             self.style_record_pins.push(ArenaStylePin::None);
-            self.style_records_pinned_by_host.push(false);
+            self.style_records_pinned_by_host.push(HostStylePin::None);
             self.style_nodes.push(None);
             self.next_rows_with_same_style_node.push(NodeSlotId::INVALID);
             self.next_rows_built_for_same_node.push(NodeSlotId::INVALID);
@@ -2284,7 +2311,6 @@ impl LayoutNodeArena {
         self.replace_style_record(index as usize, 0);
         self.image_resources_owed[index as usize] = false;
         self.style_record_pins[index as usize] = ArenaStylePin::None;
-        self.take_style_record_pinned_by_host(index as usize);
 
         if let Some(slot) = self.default_scroll_shift_anchors.get_mut(index as usize) {
             *slot = DefaultScrollShiftAnchorSlot::default();
@@ -2304,7 +2330,6 @@ impl LayoutNodeArena {
         self.owned_image_providers.remove(&id);
         self.text_wrappers.remove(&id);
         self.memo_invalidations.note_slot_freed(index);
-        self.remove_layout_update_flag_node(id);
         self.math_layout_facts.remove(&id);
         if self.replaced_paint_facts.contains_key(&id) {
             Arc::make_mut(&mut self.replaced_paint_facts).remove(&id);
@@ -2664,53 +2689,6 @@ impl LayoutNodeArena {
     pub(crate) fn unbind_row(&mut self, id: NodeSlotId) {
         if let Some(node) = self.bound_node_of(id) {
             self.replace_bound_row(node, id, NodeSlotId::INVALID);
-        }
-    }
-
-    /// Records a new identity for the node bound to `id`, on every row that shares its DOM node.
-    pub(crate) fn set_style_node_of_rows_sharing_dom_node_with(
-        &mut self,
-        id: NodeSlotId,
-        style_node: Option<StyleNodeID>,
-    ) {
-        let mut cursor = Some(id);
-        while let Some(row) = cursor {
-            cursor = self.next_row_sharing_dom_node_with(id, row);
-            self.set_node_style_node(row, style_node);
-        }
-    }
-
-    /// Moves the rows of the node bound under `old_style_node`, and the binding with them, to `new_style_node`.
-    pub(crate) fn move_bound_rows_to_style_node(&mut self, old_style_node: StyleNodeID, new_style_node: StyleNodeID) {
-        let bound_row = self.bound_row(old_style_node);
-        if !bound_row.is_invalid() {
-            self.set_style_node_of_rows_sharing_dom_node_with(bound_row, Some(new_style_node));
-        }
-    }
-
-    /// Records a new identity for the generator of a pseudo-element box, on the box and the
-    /// generated content inside it.
-    pub(crate) fn set_style_node_of_generated_subtree(&mut self, root: NodeSlotId, style_node: Option<StyleNodeID>) {
-        let mut cursor = Some(root);
-        while let Some(row) = cursor {
-            if self.data(row).generated_for.get() != 0 && !self.node_is_dom_backed(row) {
-                self.set_node_style_node(row, style_node);
-            }
-            cursor = self.next_node_in_layout_subtree_in_pre_order(root, row);
-        }
-    }
-
-    /// Moves the box of the pseudo-element of kind `generated_for` bound under `old_generator`, the
-    /// generated content inside it and the binding to `new_generator`.
-    pub(crate) fn move_bound_pseudo_element_rows_to_style_node(
-        &mut self,
-        old_generator: StyleNodeID,
-        generated_for: u8,
-        new_generator: StyleNodeID,
-    ) {
-        let bound_row = self.bound_pseudo_element_row(old_generator, generated_for);
-        if !bound_row.is_invalid() {
-            self.set_style_node_of_generated_subtree(bound_row, Some(new_generator));
         }
     }
 
@@ -3272,14 +3250,15 @@ impl LayoutNodeArena {
         crate::css::computed_values::style_payloads_layout_inputs_equal(previous, new, is_svg_box)
     }
 
-    /// Whether the box `slot` is one the host has work for as its style moves. Replaced content, form controls, list
-    /// items, tables and SVG take facts from their element the host publishes as it styles them, and a box that holds a
-    /// style of the arena's or one the host pins is styled in a way of its own. So is a table box, whose wrapper may
-    /// take properties of it and so give it a style of the arena's, which its layout node hears of only as the host
-    /// installs its record.
+    /// Whether the box `slot` is one the host has work for as its style moves. The host styles the boxes the render side
+    /// does not (see [`Self::box_takes_style_moves`]), and publishes the paint facts that images and media take from
+    /// their element. A box that holds a style of the arena's or one the host pins is styled in a way of its own. So is
+    /// a table box, whose wrapper may take properties of it and so give it a style of the arena's, which its layout node
+    /// hears of only as the host installs its record.
     fn box_is_styled_by_host(&self, slot: NodeSlotId) -> bool {
         let parent = self.data(slot).parent.get();
-        !kind_is_plain_box(self.data(slot).kind.get())
+        !self.box_takes_style_moves(slot)
+            || super::node_facts::kind_takes_paint_facts_from_element(self.data(slot).kind.get())
             || self.node_style_record_is_derived(slot)
             || self.node_style_record_pinned_by_host(slot) != 0
             || (!parent.is_invalid() && self.data(parent).kind.get() == NodeKind::TableWrapper)
@@ -3800,6 +3779,10 @@ impl LayoutNodeArena {
     fn replace_style_record(&mut self, index: usize, record: u64) -> u64 {
         let previous = std::mem::replace(&mut self.style_records[index], record);
         if previous != record {
+            if self.style_records_pinned_by_host[index] == HostStylePin::ShownRecord {
+                self.style_records_pinned_by_host[index] = HostStylePin::EarlierRecord;
+                self.earlier_style_records_pinned_by_host.insert(index as u32, previous);
+            }
             self.image_resources_owed[index] = false;
             self.rows_naming_uninstalled_records += u32::from(crate::css::style::names_an_uninstalled_record(record));
             self.rows_naming_uninstalled_records -= u32::from(crate::css::style::names_an_uninstalled_record(previous));
@@ -3864,8 +3847,7 @@ impl LayoutNodeArena {
         let index = id.slot_index() as usize;
         let pinned = self.node_style_record_pinned_by_host(id);
         if pinned == 0 {
-            self.style_records_pinned_by_host[index] = true;
-            self.host_pinned_style_records.insert(index as u32, record);
+            self.note_style_record_pinned_by_host(index, record);
             self.with_style_engine(|engine| engine.pin_layout_style_record(record));
             return;
         }
@@ -3876,6 +3858,15 @@ impl LayoutNodeArena {
             self.style_record_pins[index] = ArenaStylePin::PinnedAfterHost;
             self.with_style_engine(|engine| engine.pin_layout_style_record(record));
         }
+    }
+
+    fn note_style_record_pinned_by_host(&mut self, index: usize, record: u64) {
+        self.style_records_pinned_by_host[index] = if self.style_records[index] == record {
+            HostStylePin::ShownRecord
+        } else {
+            self.earlier_style_records_pinned_by_host.insert(index as u32, record);
+            HostStylePin::EarlierRecord
+        };
     }
 
     /// Releases the pin the host holds on `id`'s style record, if it holds one.
@@ -3889,21 +3880,32 @@ impl LayoutNodeArena {
     /// The style record the host pinned for `id`, or zero.
     pub(crate) fn node_style_record_pinned_by_host(&self, id: NodeSlotId) -> u64 {
         let index = id.slot_index() as usize;
-        if !self.style_records_pinned_by_host[index] {
-            return 0;
+        match self.style_records_pinned_by_host[index] {
+            HostStylePin::None => 0,
+            HostStylePin::ShownRecord => self.style_records[index],
+            HostStylePin::EarlierRecord => self
+                .earlier_style_records_pinned_by_host
+                .get(&(index as u32))
+                .copied()
+                .unwrap_or(0),
         }
-        self.host_pinned_style_records
-            .get(&(index as u32))
-            .copied()
-            .unwrap_or(0)
     }
 
     /// Clears the host's pin of the row at `index` without releasing it, and answers the record it named, or zero.
     fn take_style_record_pinned_by_host(&mut self, index: usize) -> u64 {
-        if !std::mem::replace(&mut self.style_records_pinned_by_host[index], false) {
-            return 0;
+        match self.style_records_pinned_by_host[index] {
+            HostStylePin::None => 0,
+            HostStylePin::ShownRecord => {
+                self.style_records_pinned_by_host[index] = HostStylePin::None;
+                self.style_records[index]
+            }
+            HostStylePin::EarlierRecord => {
+                self.style_records_pinned_by_host[index] = HostStylePin::None;
+                self.earlier_style_records_pinned_by_host
+                    .remove(&(index as u32))
+                    .unwrap_or(0)
+            }
         }
-        self.host_pinned_style_records.remove(&(index as u32)).unwrap_or(0)
     }
 
     pub(crate) fn set_style_engine(&mut self, style_engine: crate::css::style::StyleEngineHandle) {
@@ -5748,19 +5750,8 @@ impl LayoutNodeArena {
         } else {
             updated &= !(flag as u32);
         }
-        if value
-            && matches!(flag, NodeFlag::NeedsLayoutUpdate | NodeFlag::NeedsOwnGeometryUpdate)
-            && previous & (NodeFlag::NeedsLayoutUpdate as u32 | NodeFlag::NeedsOwnGeometryUpdate as u32) == 0
-        {
-            let nodes = &mut self.nodes_with_layout_update_flags;
-            let previous = self.layout_update_flag_node_indices.insert(id, nodes.len());
-            debug_assert!(previous.is_none());
-            nodes.push(id);
-        } else if !value
-            && matches!(flag, NodeFlag::NeedsLayoutUpdate | NodeFlag::NeedsOwnGeometryUpdate)
-            && updated & (NodeFlag::NeedsLayoutUpdate as u32 | NodeFlag::NeedsOwnGeometryUpdate as u32) == 0
-        {
-            self.remove_layout_update_flag_node(id);
+        if value && flag as u32 & LAYOUT_UPDATE_FLAGS != 0 && previous & LAYOUT_UPDATE_FLAGS == 0 {
+            self.note_node_with_layout_update_flag(id);
         }
         // A shape writer would save the whole chunk for readers of a fork before
         // noticing that the flag already has this value.
@@ -5849,30 +5840,34 @@ impl LayoutNodeArena {
         None
     }
 
-    fn remove_layout_update_flag_node(&mut self, node: NodeSlotId) {
-        let indices = &mut self.layout_update_flag_node_indices;
-        let Some(index) = indices.remove(&node) else {
-            return;
-        };
-        let nodes = &mut self.nodes_with_layout_update_flags;
-        nodes.swap_remove(index);
-        if let Some(&moved_node) = nodes.get(index) {
-            *indices.get_mut(&moved_node).unwrap() = index;
+    fn has_layout_update_flag(&self, node: NodeSlotId) -> bool {
+        self.node_data_if_live(node)
+            .is_some_and(|data| data.flags.get() & LAYOUT_UPDATE_FLAGS != 0)
+    }
+
+    fn note_node_with_layout_update_flag(&mut self, node: NodeSlotId) {
+        if self.nodes_with_layout_update_flags.len() == self.nodes_with_layout_update_flags.capacity() {
+            // NB: Partial relayouts leave the nodes whose flags they clear in the list, so drop those before it grows.
+            let mut nodes = std::mem::take(&mut self.nodes_with_layout_update_flags);
+            nodes.retain(|&node| self.has_layout_update_flag(node));
+            nodes.sort_unstable_by_key(|node| node.slot_index());
+            nodes.dedup();
+            nodes.reserve(nodes.len().max(16));
+            self.nodes_with_layout_update_flags = nodes;
         }
+        self.nodes_with_layout_update_flags.push(node);
     }
 
     pub(crate) fn reset_layout_update_flags_in_subtree(&mut self, root: NodeSlotId) {
-        let flags_to_clear = NodeFlag::NeedsLayoutUpdate as u32 | NodeFlag::NeedsOwnGeometryUpdate as u32;
         if self.data(root).kind.get() != NodeKind::Viewport {
             // NB: A partial-relayout batch commits each independent boundary separately.
             // Scanning the document's dirty list per boundary would make cleanup quadratic.
             let mut cursor = Some(root);
             while let Some(node) = cursor {
                 let flags = self.data(node).flags.get();
-                if flags & flags_to_clear != 0 {
-                    self.write_shape(node).set_flags(flags & !flags_to_clear);
+                if flags & LAYOUT_UPDATE_FLAGS != 0 {
+                    self.write_shape(node).set_flags(flags & !LAYOUT_UPDATE_FLAGS);
                 }
-                self.remove_layout_update_flag_node(node);
                 cursor = self.next_node_in_layout_subtree_in_pre_order(root, node);
             }
             return;
@@ -5884,25 +5879,30 @@ impl LayoutNodeArena {
         membership.insert(root, true);
         membership.insert(NodeSlotId::INVALID, false);
         let mut ancestors = Vec::new();
-        let mut index = 0;
-        while let Some(node) = self.nodes_with_layout_update_flags.get(index).copied() {
-            let mut ancestor = node;
-            while !membership.contains_key(&ancestor) {
+        let mut nodes = std::mem::take(&mut self.nodes_with_layout_update_flags);
+        nodes.retain(|&node| {
+            if !self.has_layout_update_flag(node) {
+                return false;
+            }
+            let data = self.data(node);
+            let flags = data.flags.get();
+            let mut ancestor = if node == root { root } else { data.parent.get() };
+            let is_in_subtree = loop {
+                if let Some(&is_in_subtree) = membership.get(&ancestor) {
+                    break is_in_subtree;
+                }
                 ancestors.push(ancestor);
                 ancestor = self.data(ancestor).parent.get();
-            }
-            let is_in_subtree = membership[&ancestor];
+            };
             for ancestor in ancestors.drain(..) {
                 membership.insert(ancestor, is_in_subtree);
             }
-            if !is_in_subtree {
-                index += 1;
-                continue;
+            if is_in_subtree {
+                self.write_shape(node).set_flags(flags & !LAYOUT_UPDATE_FLAGS);
             }
-            let mut data = self.write_shape(node);
-            data.set_flags(data.flags.get() & !flags_to_clear);
-            self.remove_layout_update_flag_node(node);
-        }
+            !is_in_subtree
+        });
+        self.nodes_with_layout_update_flags = nodes;
     }
 
     /// Returns whether the node's ancestor facts changed.
@@ -8233,15 +8233,11 @@ mod tests {
         assert_eq!(arena.node_style_node(rows[2]), None);
         assert_eq!(arena.node_style_node(generated), None);
 
-        let reconnected = StyleNodeID::element(1);
-        arena.set_style_node_of_generated_subtree(generated, Some(reconnected));
-        assert_eq!(arena.node_style_node(generated), Some(reconnected));
         for row in [rows[0], rows[2], generated] {
             arena
                 .free_subtree(row)
                 .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
         }
-        arena.forget_style_node(reconnected);
     }
 
     #[test]
@@ -8393,12 +8389,7 @@ mod tests {
             record,
         )));
 
-        let owed = LayoutChange::StyleNodeChanged {
-            old: element,
-            new: None,
-            generated_for: Default::default(),
-        }
-        .apply_owing(&mut arena);
+        let owed = LayoutChange::ForgetStyleNodes(smallvec::smallvec![element]).apply_owing(&mut arena);
         assert!(reports.is_empty(), "the change tells the host nothing while it applies");
         assert!(!owed.is_empty());
         owed.pay(&crate::stage::MainThread::for_test());
@@ -8433,22 +8424,16 @@ mod tests {
         arena.note_rows_share_dom_node(new_row, slice_row);
         assert_eq!(arena.bound_row(element), new_row);
 
-        // A changed identity carries the binding along.
-        let changed = StyleNodeID::element(4);
-        arena.set_style_node_of_rows_sharing_dom_node_with(new_row, Some(changed));
-        assert!(arena.bound_row(element).is_invalid());
-        assert_eq!(arena.bound_row(changed), new_row);
-
         // Freeing the bound row binds the node to a row that still shares it.
         arena
             .free_subtree(new_row)
             .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
-        assert_eq!(arena.bound_row(changed), old_row);
+        assert_eq!(arena.bound_row(element), old_row);
         arena.unbind_row(old_row);
-        assert!(arena.bound_row(changed).is_invalid());
+        assert!(arena.bound_row(element).is_invalid());
         arena.bind_row(slice_row);
-        arena.forget_style_node(changed);
-        assert!(arena.bound_row(changed).is_invalid());
+        arena.forget_style_node(element);
+        assert!(arena.bound_row(element).is_invalid());
 
         let viewport = arena.allocate(test_construction_facts_with_kind(NodeKind::Viewport));
         arena.bind_row(viewport);
@@ -8487,13 +8472,9 @@ mod tests {
         arena.unbind_row(content);
         assert_eq!(arena.bound_pseudo_element_row(generator, 1), principal_box);
 
-        // A changed generator carries the binding along; a retired one clears it.
-        let changed = StyleNodeID::element(3);
-        arena.set_style_node_of_generated_subtree(principal_box, Some(changed));
+        // A retired generator clears the binding.
+        arena.forget_style_node(generator);
         assert!(arena.bound_pseudo_element_row(generator, 1).is_invalid());
-        assert_eq!(arena.bound_pseudo_element_row(changed, 1), principal_box);
-        arena.forget_style_node(changed);
-        assert!(arena.bound_pseudo_element_row(changed, 1).is_invalid());
 
         arena.set_node_generated_for(principal_box, 1, Some(generator));
         arena.bind_row(principal_box);
@@ -8555,7 +8536,7 @@ mod tests {
         assert_eq!(arena.node_style_node(text_row), None);
         assert_eq!(arena.node_style_node(element_row), Some(element));
 
-        arena.set_style_node_of_rows_sharing_dom_node_with(text_row, Some(StyleNodeID::text(5)));
+        arena.set_node_style_node(text_row, Some(StyleNodeID::text(5)));
         assert_eq!(arena.node_style_node(text_row), Some(StyleNodeID::text(5)));
         for row in [element_row, text_row] {
             arena
@@ -8929,9 +8910,15 @@ mod tests {
     fn freeing_a_row_releases_the_style_record_its_host_pinned_once() {
         let mut arena = LayoutNodeArena::new();
         let element = arena.allocate(test_construction_facts_with_kind(NodeKind::InlineNode));
+        let index = element.slot_index() as usize;
+        arena.replace_style_record(index, 11);
         // The host's pin, as pin_node_style_record_for_host takes it, without an engine to count it.
-        arena.style_records_pinned_by_host[element.slot_index() as usize] = true;
-        arena.host_pinned_style_records.insert(element.slot_index(), 11);
+        arena.note_style_record_pinned_by_host(index, 11);
+        assert_eq!(arena.node_style_record_pinned_by_host(element), 11);
+        // The pin names the record it took, whatever the row shows later.
+        arena.replace_style_record(index, 12);
+        assert_eq!(arena.node_style_record_pinned_by_host(element), 11);
+        arena.replace_style_record(index, 11);
         assert_eq!(arena.node_style_record_pinned_by_host(element), 11);
 
         let freed = arena.free_subtree(element);
@@ -9325,19 +9312,29 @@ mod tests {
             arena.reset_layout_update_flags_in_subtree(boundary.slot);
             assert_eq!(arena.data(boundary.slot).flags.get(), 0);
             assert_eq!(arena.data(child.slot).flags.get(), 0);
-            assert_eq!(arena.nodes_with_layout_update_flags.len(), (31 - index) * 2);
-            assert_eq!(arena.layout_update_flag_node_indices.len(), (31 - index) * 2);
-            // Re-enrollment after removal must not leave duplicates or stale indices.
-            arena.set_node_flag(child.slot, NodeFlag::NeedsLayoutUpdate, true);
-            arena.set_node_flag(child.slot, NodeFlag::NeedsLayoutUpdate, false);
+            for (boundary, child) in &boundaries[index + 1..] {
+                assert!(arena.has_layout_update_flag(boundary.slot));
+                assert!(arena.has_layout_update_flag(child.slot));
+            }
         }
-        assert!(arena.nodes_with_layout_update_flags.is_empty());
+        // Without a commit of the whole tree, the list does not grow with nodes that get and lose their flags.
+        for _ in 0..1000 {
+            arena.set_node_flag(boundaries[1].1.slot, NodeFlag::NeedsLayoutUpdate, true);
+            arena.reset_layout_update_flags_in_subtree(boundaries[1].0.slot);
+        }
+        assert!(arena.nodes_with_layout_update_flags.len() <= 128);
         arena.set_node_flag(boundaries[0].0.slot, NodeFlag::NeedsLayoutUpdate, true);
         arena
             .free_subtree(viewport.slot)
             .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+        // Freed nodes in the list are not looked at.
+        let viewport = arena.allocate_for_test();
+        arena.write_shape(viewport.slot).set_kind(NodeKind::Viewport);
+        arena.reset_layout_update_flags_in_subtree(viewport.slot);
         assert!(arena.nodes_with_layout_update_flags.is_empty());
-        assert!(arena.layout_update_flag_node_indices.is_empty());
+        arena
+            .free_subtree(viewport.slot)
+            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
     }
 
     #[test]
@@ -9448,16 +9445,16 @@ mod tests {
         let mut arena = LayoutNodeArena::new();
         let row = arena.allocate_for_test().slot;
         arena.populate_paintable_row(row);
-        let epoch = arena.absolute_rect_memo_epoch();
+        let epoch = arena.page_rect_memo_epoch();
         arena.clear_committed_box(row);
-        assert_ne!(arena.absolute_rect_memo_epoch(), epoch);
+        assert_ne!(arena.page_rect_memo_epoch(), epoch);
 
         arena.populate_paintable_row(row);
-        let epoch = arena.absolute_rect_memo_epoch();
+        let epoch = arena.page_rect_memo_epoch();
         arena
             .free_subtree(row)
             .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
-        assert_ne!(arena.absolute_rect_memo_epoch(), epoch);
+        assert_ne!(arena.page_rect_memo_epoch(), epoch);
     }
 
     #[test]

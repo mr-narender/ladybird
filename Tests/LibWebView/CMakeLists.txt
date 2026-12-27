@@ -71,6 +71,7 @@ if (BUILD_TESTING AND NOT WIN32)
     ladybird_python_test(test-webdriver-settings-changes.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-settings-save-failure.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-site-zoom.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-user-scripts.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 180)
     ladybird_python_test(test-webdriver-web-ui-pages-share-a-process.py ARGS $<TARGET_FILE:WebDriver>)
 
     ladybird_python_test(test-webdriver-session-history.py
@@ -186,7 +187,9 @@ if (NOT WIN32)
         TestApplicationDestruction.cpp
         TestAutocomplete.cpp
         TestBeforeUnload.cpp
+        TestBlockedResources.cpp
         TestBrowserHistoryTraversal.cpp
+        TestBrowserPageNavigation.cpp
         TestChildFrameReports.cpp
         TestCompositorRelaunchFailure.cpp
         TestCompositorStartup.cpp

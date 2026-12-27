@@ -192,8 +192,10 @@ pub trait PortableMacroAssembler: Sized {
 
     // Memory.
     fn load8(&mut self, dst: Gpr, address: &Address);
+    /// Extends the sign to 32 bits, and those with zeros.
     fn load8_sign_extend(&mut self, dst: Gpr, address: &Address);
     fn load16(&mut self, dst: Gpr, address: &Address);
+    /// Extends the sign to 32 bits, and those with zeros.
     fn load16_sign_extend(&mut self, dst: Gpr, address: &Address);
     fn load32(&mut self, dst: Gpr, address: &Address);
     fn load64(&mut self, dst: Gpr, address: &Address);
@@ -224,6 +226,9 @@ pub trait PortableMacroAssembler: Sized {
     /// be `index` but not `base`, if the machine has no such operands. The address is good until `index` or `temp`
     /// changes.
     fn address_with_index32(&mut self, base: Gpr, index: Gpr, temp: Gpr, scale: Scale, displacement: i32) -> Address;
+    /// `[base + index * scale + displacement]` for `index`, whose high 32 bits are zero (like those of every value of
+    /// `Repr::Int32`). Targets whose machines can ignore these bits do.
+    fn address_with_extended_index32(base: Gpr, index: Gpr, scale: Scale, displacement: i32) -> Address;
     fn load_effective_address(&mut self, dst: Gpr, address: &Address);
     fn load_double(&mut self, dst: Fpr, address: &Address);
     fn store_double(&mut self, address: &StoreAddress, src: Fpr);
@@ -279,6 +284,8 @@ pub trait PortableMacroAssembler: Sized {
         self.move32(dst, src);
         self.or64_imm(dst, dst, u64::from(high) << 48);
     }
+    /// `dst` = `src`, whose high 32 bits are zero, with `high` in the high 16 bits.
+    fn set_high16(&mut self, dst: Gpr, src: Gpr, high: u16);
     /// Reverses the order of the 4 low bytes of `src`, zero-extending.
     fn byte_swap32(&mut self, dst: Gpr, src: Gpr);
     /// Reverses the order of the 8 bytes of `src`.
@@ -294,6 +301,8 @@ pub trait PortableMacroAssembler: Sized {
 
     // Compares, tests and branches.
     fn branch32(&mut self, condition: Condition, lhs: Gpr, rhs: Gpr, target: Label);
+    /// Branches to `target` unless `value` is below both `first` and `second` as unsigned numbers.
+    fn branch32_unless_below_both(&mut self, value: Gpr, first: Gpr, second: Gpr, target: Label);
     fn branch32_imm(&mut self, condition: Condition, lhs: Gpr, imm: i32, target: Label);
     fn branch64(&mut self, condition: Condition, lhs: Gpr, rhs: Gpr, target: Label);
     /// Branches to `target` if the stack pointer is below the 64-bit limit
@@ -302,11 +311,7 @@ pub trait PortableMacroAssembler: Sized {
     fn branch64_imm(&mut self, condition: Condition, lhs: Gpr, imm: i64, target: Label);
     /// Compares the high 16 bits of the value with an immediate for equality or
     /// inequality. May clobber `temp`, which can be the value register.
-    fn branch_high16(&mut self, condition: Condition, value: Gpr, imm: u16, temp: Gpr, target: Label) {
-        assert!(matches!(condition, Condition::Equal | Condition::NotEqual));
-        self.shr64_imm(temp, value, 48);
-        self.branch32_imm(condition, temp, i32::from(imm), target);
-    }
+    fn branch_high16(&mut self, condition: Condition, value: Gpr, imm: u16, temp: Gpr, target: Label);
     /// Compares `lhs` with `cell`, which the code holds where `finish()` lists it.
     fn branch64_cell(&mut self, condition: Condition, lhs: Gpr, cell: CellConstant, target: Label);
     /// Compares the 32-bit value at `address` with `imm`.
@@ -420,6 +425,10 @@ pub trait PortableMacroAssembler: Sized {
     /// Truncates toward zero. The result for NaN and out of range inputs is
     /// unspecified.
     fn truncate_double_to_int64(&mut self, dst: Gpr, src: Fpr);
+    /// `dst` = ToInt32 of `src`. Branches to `large`, with anything in `dst`, for NaN and doubles out of the int64 range
+    /// (and maybe for ones at its ends), unless the machine converts these too. Returns whether it may branch there.
+    #[must_use]
+    fn branch_double_to_int32_modular(&mut self, dst: Gpr, src: Fpr, large: Label) -> bool;
     fn branch_double(&mut self, condition: DoubleCondition, lhs: Fpr, rhs: Fpr, target: Label);
     fn compare_double_set(&mut self, condition: DoubleCondition, dst: Gpr, lhs: Fpr, rhs: Fpr);
 

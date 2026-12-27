@@ -12,6 +12,7 @@ use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use ak::Utf16String;
 use libgc_api::visitor::EdgeStores;
@@ -22,8 +23,14 @@ use libjs_rust::api::{
 use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{RustUrl, Url};
 use libweb_rust::dom::bindings::{self as dom_bindings, HookException, OnMainThreadByContract};
+use libweb_rust::dom::node_directory::unique_id_of;
 use libweb_rust::html::navigable::is_document_too_deeply_nested_to_load;
 pub(crate) use libweb_rust::html::navigable::{NavigationHistoryBehavior, UserNavigationInvolvement};
+use libweb_rust::html::session_history_entry::SessionHistoryEntry;
+use libwebcommon_rust::html::serialization_records::{
+    storage_serialization_record_for_null, storage_serialization_record_for_undefined,
+};
+use libwebcommon_rust::html::url_length::is_url_too_long_to_navigate_to;
 
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
@@ -32,11 +39,12 @@ use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{
-    InterfaceCell, Ref, Wrappable, allocate, cell_from_abi, cell_into_abi, with_temporary_execution_context,
+    InterfaceCell, Ref, Wrappable, allocate, cell_into_abi, with_temporary_execution_context,
     with_temporary_execution_context_and_callbacks, wrap,
 };
 use crate::bindings::promise::{TaskSource, create_promise, exception_value, queue_a_global_task, wait_for_all};
 use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::on_main_thread;
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{StoredPromise, StoredValue};
 use crate::bindings::{Exception, WebIdlResult};
@@ -48,6 +56,9 @@ use crate::dom::event::EventInit;
 use crate::dom::event::EventInterface;
 use crate::html::exception_reporting::extract_error_information;
 use crate::html::history::HistoryHandlingBehavior;
+use crate::html::navigable::{
+    SameDocumentNavigationKind, navigation_must_be_a_replace, perform_url_and_history_update_steps,
+};
 use crate::html::navigate_event::{InterceptionState, NavigateEvent, NavigateEventFields, dom_exception};
 use crate::html::navigation_activation::NavigationActivation;
 use crate::html::navigation_current_entry_change_event::NavigationCurrentEntryChangeEvent;
@@ -56,13 +67,11 @@ use crate::html::navigation_history_entry::NavigationHistoryEntry;
 use crate::html::navigation_precommit_controller::NavigationPrecommitController;
 use crate::html::navigation_transition::NavigationTransition;
 use crate::html::navigation_type::NavigationType;
-use crate::html::session_history_entry::SessionHistoryEntry;
 use crate::html::structured_serialize::structured_serialize_for_storage;
 use crate::webidl::quota_exceeded_error;
 use crate::xhr::form_data::FormData;
 
 unsafe extern "C" {
-    fn web_html_navigation_must_be_a_replace(document: *mut c_void, url: *const RustUrl) -> bool;
     fn web_html_navigation_can_have_its_url_rewritten(document: *mut c_void, url: *const RustUrl) -> bool;
     fn web_html_navigation_navigate(
         exception: *mut HookException,
@@ -72,11 +81,6 @@ unsafe extern "C" {
         navigation_api_state: ak::Span<'_, u8>,
         api_method_tracker: *mut c_void,
     ) -> bool;
-    fn web_html_navigation_reload(
-        document: *mut c_void,
-        navigation_api_state: ak::Span<'_, u8>,
-        api_method_tracker: *mut c_void,
-    );
     fn web_html_navigation_request_traversal(
         navigation: *mut c_void,
         document: *mut c_void,
@@ -91,17 +95,13 @@ unsafe extern "C" {
         namespace_id: &mut u64,
         local_id: &mut u64,
     );
-    fn web_html_navigation_perform_url_and_history_update_steps(
-        document: *mut c_void,
-        url: *const RustUrl,
-        has_serialized_data: bool,
-        serialized_data: ak::Span<'_, u8>,
-        is_push: bool,
-        kind: SameDocumentNavigationKind,
-    );
-    fn web_html_navigation_active_session_history_entry(window: *mut c_void) -> *mut c_void;
     fn web_html_navigation_navigable_is_top_level_traversable(window: *mut c_void) -> bool;
-    fn web_html_navigation_report_navigation_api_state_update(document: *mut c_void, entry: *mut c_void);
+    #[expect(improper_ctypes, reason = "C++ reads the entry through its own declaration")]
+    fn web_html_navigation_report_navigation_api_state_update(
+        document: *mut c_void,
+        entry: *const SessionHistoryEntry,
+        navigation_api_state: ak::Span<'_, u8>,
+    );
 }
 
 /// The dictionary NavigationUpdateCurrentEntryOptions of HTML/Navigation.idl.
@@ -208,7 +208,7 @@ fn tracker_into_abi(tracker: Option<TrackerRef>) -> *mut c_void {
 /// # Safety
 ///
 /// `tracker` must be null or a live NavigationAPIMethodTracker.
-unsafe fn tracker_from_abi(tracker: *mut c_void) -> Option<TrackerRef> {
+pub(crate) unsafe fn tracker_from_abi(tracker: *mut c_void) -> Option<TrackerRef> {
     // SAFETY: The caller passes a live tracker, or null.
     NonNull::new(tracker.cast::<EmbedderCell<NavigationApiMethodTracker>>())
         .map(|tracker| unsafe { Gc::from_non_null(tracker) })
@@ -289,36 +289,6 @@ pub(crate) fn can_have_its_url_rewritten(document: &CppDocument, target_url: &Ur
     unsafe { web_html_navigation_can_have_its_url_rewritten(document.as_ptr(), &raw const target_url) }
 }
 
-/// The kinds of a Web::SameDocumentNavigationKind that the URL and history update steps take.
-#[derive(Clone, Copy)]
-#[repr(u8)]
-pub(crate) enum SameDocumentNavigationKind {
-    UrlAndHistoryUpdate = 1,
-    UrlAndHistoryUpdateOfCreation = 2,
-}
-
-/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
-pub(crate) fn perform_url_and_history_update_steps(
-    document: &CppDocument,
-    new_url: &Url,
-    serialized_data: Option<&[u8]>,
-    history_handling: HistoryHandlingBehavior,
-    kind: SameDocumentNavigationKind,
-) {
-    let new_url = RustUrl::from_url(new_url);
-    // SAFETY: The Document is live, and the URL and the serialized data are lent for the call.
-    unsafe {
-        web_html_navigation_perform_url_and_history_update_steps(
-            document.as_ptr(),
-            &raw const new_url,
-            serialized_data.is_some(),
-            ak::Span::new(serialized_data.unwrap_or_default()),
-            history_handling == HistoryHandlingBehavior::Push,
-            kind,
-        );
-    }
-}
-
 /// StructuredSerializeForStorage of the state of a session history entry.
 pub(crate) fn structured_serialize_session_history_state(
     cx: &BrandedCallContext<'_>,
@@ -338,11 +308,6 @@ pub(crate) fn structured_serialize_session_history_state(
         return Err(Exception::Thrown(Throw::new(Value::from_object(error))));
     }
     Ok(serialized)
-}
-
-fn serialize_null_or_undefined_for_storage(vm: &Vm, realm: Gc<Realm>, value: Value) -> Vec<u8> {
-    with_call_context(vm, realm, |cx| structured_serialize_for_storage(cx, value))
-        .unwrap_or_else(|_| unreachable!("null and undefined always serialize"))
 }
 
 impl Navigation {
@@ -484,7 +449,7 @@ impl Navigation {
         // 4. Set current's session history entry's navigation API state to serializedState.
         current
             .session_history_entry()
-            .set_navigation_api_state(&serialized_state);
+            .set_navigation_api_state(serialized_state);
 
         // NB: Canonical session history needs to observe updateCurrentEntry() state changes so replacement WebContent
         //     processes can reconstruct Navigation API state.
@@ -492,7 +457,8 @@ impl Navigation {
         unsafe {
             web_html_navigation_report_navigation_api_state_update(
                 self.document().as_ptr(),
-                current.session_history_entry().as_ptr(),
+                Rc::as_ptr(current.session_history_entry()),
+                ak::Span::new(&current.session_history_entry().navigation_api_state()),
             );
         }
 
@@ -604,10 +570,7 @@ impl Navigation {
 
         // 5. If options["history"] is "push", and the navigation must be a replace given urlRecord and document,
         //    then return an early error result for a "NotSupportedError" DOMException.
-        // SAFETY: The Document is live, and the URL is lent for the call.
-        if options.history == NavigationHistoryBehavior::Push
-            && unsafe { web_html_navigation_must_be_a_replace(document.as_ptr(), &raw const rust_url) }
-        {
+        if options.history == NavigationHistoryBehavior::Push && navigation_must_be_a_replace(&url_record, &document) {
             return Ok(self.early_error_result(
                 vm,
                 dom_exception(
@@ -639,7 +602,10 @@ impl Navigation {
             return Ok(self.early_error_result(vm, dom_exception("InvalidStateError", "Document already unloaded")));
         }
 
-        // AD-HOC: navigate() ignores this navigation, which would leave the promises unsettled.
+        // AD-HOC: navigate() ignores these navigations, which would leave the promises unsettled.
+        if is_url_too_long_to_navigate_to(&url_record) {
+            return Ok(self.early_error_result(vm, dom_exception("AbortError", "URL is too long")));
+        }
         if is_document_too_deeply_nested_to_load(cx, document.cell(), &url_record) {
             return Ok(self.early_error_result(vm, dom_exception("AbortError", "Frame is nested too deeply")));
         }
@@ -695,7 +661,7 @@ impl Navigation {
         let document = self.document();
 
         // 2. Let serializedState be StructuredSerializeForStorage(undefined).
-        let mut serialized_state = serialize_null_or_undefined_for_storage(vm, self.realm(), Value::UNDEFINED);
+        let mut serialized_state = storage_serialization_record_for_undefined();
 
         // 3. If options["state"] exists, then set serializedState to StructuredSerializeForStorage(options["state"]). If
         //    this throws an exception, then return an early error result for that exception.
@@ -712,7 +678,7 @@ impl Navigation {
             // 1. Let current be the current entry of self.
             // 2. If current is not null, then set serializedState to current's session history entry's navigation API state.
             if let Some(current) = self.current_entry_of() {
-                serialized_state = current.session_history_entry().navigation_api_state();
+                serialized_state = (*current.session_history_entry().navigation_api_state()).clone();
             }
         }
 
@@ -736,14 +702,15 @@ impl Navigation {
 
         // 9. Reload document's node navigable with navigationAPIState set to serializedState and apiMethodTracker set to
         //    apiMethodTracker.
-        // SAFETY: The Document and the tracker are live, and the state is lent for the call.
-        unsafe {
-            web_html_navigation_reload(
-                document.as_ptr(),
-                ak::Span::new(&serialized_state),
-                tracker_into_abi(Some(api_method_tracker)),
+        document
+            .navigable()
+            .expect("a fully active document has a node navigable")
+            .reload(
+                vm,
+                Some(serialized_state),
+                UserNavigationInvolvement::None,
+                Some(api_method_tracker),
             );
-        }
 
         // 10. Return a navigation API method tracker-derived result for apiMethodTracker.
         Ok(self.navigation_api_method_tracker_derived_result(vm, api_method_tracker))
@@ -886,7 +853,7 @@ impl Navigation {
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#getting-the-navigation-api-entry-index
-    pub(crate) fn get_the_navigation_api_entry_index(&self, she: &SessionHistoryEntry) -> i64 {
+    pub(crate) fn get_the_navigation_api_entry_index(&self, she: &Rc<SessionHistoryEntry>) -> i64 {
         // To get the navigation API entry index of a session history entry she within a Navigation navigation:
 
         // 1. Let index be 0.
@@ -897,7 +864,7 @@ impl Navigation {
         self.entry_list
             .borrow()
             .iter()
-            .position(|nhe| nhe.session_history_entry() == she)
+            .position(|nhe| Rc::ptr_eq(nhe.session_history_entry(), she))
             .map_or(-1, |index| i64::try_from(index).expect("an entry index fits an i64"))
     }
 
@@ -1272,7 +1239,7 @@ impl Navigation {
         //       Implementations might want to clear it out to avoid keeping it alive for the lifetime of the navigation API method tracker.
         let serialized_state = api_method_tracker.serialized_state.borrow_mut().take();
         if let Some(serialized_state) = serialized_state {
-            nhe.session_history_entry().set_navigation_api_state(&serialized_state);
+            nhe.session_history_entry().set_navigation_api_state(serialized_state);
         }
 
         // 3. Resolve apiMethodTracker's committed promise with nhe.
@@ -1801,14 +1768,15 @@ impl Navigation {
                         let null_state;
                         let serialized_data = match event.classic_history_api_state() {
                             None if navigation_type == NavigationType::Push => {
-                                null_state = serialize_null_or_undefined_for_storage(vm, window.realm(), Value::NULL);
+                                null_state = storage_serialization_record_for_null();
                                 Some(null_state.as_slice())
                             }
                             state => state,
                         };
                         perform_url_and_history_update_steps(
+                            vm,
                             &document,
-                            &event.destination_object().raw_url(),
+                            event.destination_object().raw_url(),
                             serialized_data,
                             if navigation_type == NavigationType::Push {
                                 HistoryHandlingBehavior::Push
@@ -1823,13 +1791,10 @@ impl Navigation {
                     //   Update the navigation API entries for a same-document navigation given navigation, navigable's active session
                     //   history entry, and "reload".
                     NavigationType::Reload => {
-                        // SAFETY: The Window is live, and LibWeb returns the live active session history entry of its
-                        //         navigable.
-                        let active_entry = unsafe {
-                            SessionHistoryEntry::from_raw(web_html_navigation_active_session_history_entry(
-                                window.as_ptr(),
-                            ))
-                        };
+                        let active_entry = document
+                            .navigable()
+                            .and_then(|navigable| navigable.active_session_history_entry())
+                            .expect("the navigable has an active session history entry");
                         self.update_the_navigation_api_entries_for_a_same_document_navigation(
                             vm,
                             active_entry,
@@ -1877,7 +1842,7 @@ impl Navigation {
     fn fire_a_traverse_navigate_event(
         &self,
         vm: &Vm,
-        destination_she: SessionHistoryEntry,
+        destination_she: Rc<SessionHistoryEntry>,
         user_involvement: UserNavigationInvolvement,
         paused_traversal_check_id: Option<(u64, u64)>,
     ) -> bool {
@@ -1895,7 +1860,7 @@ impl Navigation {
             .entry_list
             .borrow()
             .iter()
-            .find(|nhe| *nhe.session_history_entry() == destination_she)
+            .find(|nhe| Rc::ptr_eq(nhe.session_history_entry(), &destination_she))
             .copied();
 
         // 6. If destinationNHE is non-null, then:
@@ -1905,15 +1870,16 @@ impl Navigation {
         //    1. Set destination's entry to null.
         //    2. Set destination's state to StructuredSerializeForStorage(null).
         let state = match destination_nhe {
-            Some(_) => destination_she.navigation_api_state(),
-            None => serialize_null_or_undefined_for_storage(vm, self.realm(), Value::NULL),
+            Some(_) => (*destination_she.navigation_api_state()).clone(),
+            None => storage_serialization_record_for_null(),
         };
 
         // 8. Set destination's is same document to true if destinationSHE's document is equal to
         //    navigation's relevant global object's associated Document; otherwise false.
-        let is_same_document = destination_she.document_is(&self.document());
+        let is_same_document =
+            destination_she.document_id() == Some(unique_id_of(on_main_thread(vm), self.document().cell()));
 
-        let destination = NavigationDestination::create(vm, url, destination_nhe, state, is_same_document);
+        let destination = NavigationDestination::create(vm, (*url).clone(), destination_nhe, state, is_same_document);
 
         // 9. Return the result of performing the inner navigate event firing algorithm given navigation, "traverse",
         //    event, destination, userInvolvement, sourceElement, null, and null.
@@ -1948,8 +1914,7 @@ impl Navigation {
         mut api_method_tracker: Option<TrackerRef>,
     ) -> bool {
         // This fulfills the entry requirement: an optional serialized state navigationAPIState (default StructuredSerializeForStorage(null))
-        let navigation_api_state = navigation_api_state
-            .unwrap_or_else(|| serialize_null_or_undefined_for_storage(vm, self.realm(), Value::NULL));
+        let navigation_api_state = navigation_api_state.unwrap_or_else(storage_serialization_record_for_null);
 
         // 1. Let document be navigation's relevant global object's associated Document.
         let document = self.document();
@@ -2029,7 +1994,7 @@ impl Navigation {
         // 5. Set destination's entry to null.
         // 6. Set destination's state to StructuredSerializeForStorage(null).
         // 7. Set destination's is same document to false.
-        let state = serialize_null_or_undefined_for_storage(vm, self.realm(), Value::NULL);
+        let state = storage_serialization_record_for_null();
         let destination = NavigationDestination::create(vm, destination_url, None, state, false);
 
         // 8. Return the result of performing the inner navigate event firing algorithm given navigation,
@@ -2053,8 +2018,8 @@ impl Navigation {
     pub(crate) fn initialize_the_navigation_api_entries_for_a_new_document(
         &self,
         vm: &Vm,
-        new_shes: &[*mut c_void],
-        initial_she: &SessionHistoryEntry,
+        new_shes: &[*const SessionHistoryEntry],
+        initial_she: &Rc<SessionHistoryEntry>,
     ) {
         // 1. Assert: navigation's entry list is empty.
         assert!(self.entry_list.borrow().is_empty());
@@ -2092,7 +2057,7 @@ impl Navigation {
     pub(crate) fn update_the_navigation_api_entries_for_a_same_document_navigation(
         &self,
         vm: &Vm,
-        destination_she: SessionHistoryEntry,
+        destination_she: Rc<SessionHistoryEntry>,
         navigation_type: NavigationType,
     ) {
         let realm = self.realm();
@@ -2234,13 +2199,13 @@ impl Navigation {
 pub extern "C" fn web_rust_navigation_for_each_entry(
     navigation: &InterfaceCell,
     context: *mut c_void,
-    callback: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    callback: unsafe extern "C" fn(*mut c_void, *const SessionHistoryEntry),
 ) {
     let navigation = navigation.object::<Navigation>();
     if navigation.has_entries_and_events_disabled() {
         return;
     }
-    let entries: Vec<SessionHistoryEntry> = navigation
+    let entries: Vec<Rc<SessionHistoryEntry>> = navigation
         .entry_list
         .borrow()
         .iter()
@@ -2248,7 +2213,7 @@ pub extern "C" fn web_rust_navigation_for_each_entry(
         .collect();
     for entry in entries {
         // SAFETY: LibWeb passes a callback that takes the context and a live session history entry.
-        unsafe { callback(context, entry.as_ptr()) };
+        unsafe { callback(context, Rc::as_ptr(&entry)) };
     }
 }
 
@@ -2296,7 +2261,7 @@ pub extern "C" fn web_rust_navigation_set_was_initial_about_blank_opened(navigat
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_navigation_fire_a_traverse_navigate_event(
     navigation: &InterfaceCell,
-    destination_she: *mut c_void,
+    destination_she: *const SessionHistoryEntry,
     user_involvement: UserNavigationInvolvement,
     has_paused_traversal_check_id: bool,
     check_namespace_id: u64,
@@ -2312,45 +2277,6 @@ pub extern "C" fn web_rust_navigation_fire_a_traverse_navigate_event(
         user_involvement,
         paused_traversal_check_id,
     )
-}
-
-#[allow(clippy::too_many_arguments, reason = "C++ passes each parameter of the algorithm")]
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_navigation_fire_a_push_replace_reload_navigate_event(
-    navigation: &InterfaceCell,
-    navigation_type: u8,
-    destination_url: &RustUrl,
-    is_same_document: bool,
-    user_involvement: UserNavigationInvolvement,
-    source_element: Option<&LentCppCell<cpp_class::Element>>,
-    form_data: *mut c_void,
-    has_navigation_api_state: bool,
-    navigation_api_state: ak::Span<'_, u8>,
-    has_classic_history_api_state: bool,
-    classic_history_api_state: ak::Span<'_, u8>,
-    api_method_tracker: *mut c_void,
-) -> bool {
-    let vm = navigation.vm();
-    // SAFETY: LibWeb lends a URL for the call.
-    let destination_url = unsafe { destination_url.to_url() };
-    // SAFETY: LibWeb passes the cell of a live FormData, or null.
-    let form_data = (!form_data.is_null()).then(|| unsafe { cell_from_abi::<FormData>(form_data) });
-    // SAFETY: LibWeb passes a live tracker, or null.
-    let api_method_tracker = unsafe { tracker_from_abi(api_method_tracker) };
-    navigation
-        .object::<Navigation>()
-        .fire_a_push_replace_reload_navigate_event(
-            vm,
-            navigation_type_from_u8(navigation_type),
-            destination_url,
-            is_same_document,
-            user_involvement,
-            source_element.map(CppCell::from_lent),
-            form_data,
-            has_navigation_api_state.then(|| navigation_api_state.as_slice().to_vec()),
-            has_classic_history_api_state.then(|| classic_history_api_state.as_slice().to_vec()),
-            api_method_tracker,
-        )
 }
 
 #[unsafe(no_mangle)]
@@ -2378,8 +2304,8 @@ pub extern "C" fn web_rust_navigation_fire_a_download_request_navigate_event(
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_navigation_initialize_the_navigation_api_entries_for_reconstructed_session_history(
     navigation: &InterfaceCell,
-    new_shes: ak::Span<'_, *mut c_void>,
-    initial_she: *mut c_void,
+    new_shes: ak::Span<'_, *const SessionHistoryEntry>,
+    initial_she: *const SessionHistoryEntry,
 ) {
     let vm = navigation.vm();
     let navigation = navigation.object::<Navigation>();
@@ -2388,24 +2314,6 @@ pub extern "C" fn web_rust_navigation_initialize_the_navigation_api_entries_for_
     // SAFETY: LibWeb passes a live session history entry.
     let initial_she = unsafe { SessionHistoryEntry::from_raw(initial_she) };
     navigation.initialize_the_navigation_api_entries_for_a_new_document(vm, new_shes.as_slice(), &initial_she);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_navigation_update_the_navigation_api_entries_for_a_same_document_navigation(
-    navigation: &InterfaceCell,
-    destination_she: *mut c_void,
-    navigation_type: u8,
-) {
-    let vm = navigation.vm();
-    // SAFETY: LibWeb passes a live session history entry.
-    let destination_she = unsafe { SessionHistoryEntry::from_raw(destination_she) };
-    navigation
-        .object::<Navigation>()
-        .update_the_navigation_api_entries_for_a_same_document_navigation(
-            vm,
-            destination_she,
-            navigation_type_from_u8(navigation_type),
-        );
 }
 
 /// The steps of performing a navigation API traversal for when its traversal finds no target entry, or one that is

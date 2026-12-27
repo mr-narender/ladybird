@@ -159,9 +159,6 @@ public:
     // The StyleNodeID of the element or text node this row is bound to, or of the element it is
     // generated for, or 0.
     CSS::StyleNodeID style_node_id() const;
-    // The StyleNodeID a row bound to this DOM node records, or 0 for a node that has none.
-    static CSS::StyleNodeID style_node_of(DOM::Node const*);
-    static void dom_node_style_node_changed(DOM::Node&, CSS::StyleNodeID old_style_node);
 
     DOM::Document& document();
     DOM::Document const& document() const;
@@ -302,8 +299,9 @@ public:
     void apply_style(CSS::InstalledStyle const&);
     void apply_animated_style(CSS::InstalledStyle const&, CSS::StyleEngineFFI::FfiAnimationInvalidation const&);
     void attach_style_resources();
-    // Like attach_style_resources(), where the style engine answered whether `style_record` holds image values.
-    void attach_style_resources(CSS::StyleRecordID style_record, Painting::StyleHoldsImageValues);
+    // Like attach_style_resources(), where the style engine answered whether `style_record` holds image values, and the
+    // caller knows the dom_node().
+    void attach_style_resources(CSS::StyleRecordID style_record, Painting::StyleHoldsImageValues, DOM::Node* dom_node);
 
     Gfx::Font const& first_available_font() const;
 

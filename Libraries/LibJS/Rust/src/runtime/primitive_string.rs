@@ -7,6 +7,7 @@
 use core::cell::{Cell, UnsafeCell};
 use core::hash::BuildHasher;
 use core::mem::ManuallyDrop;
+use core::ops::ControlFlow;
 
 use ak::{Utf16FlyString, Utf16String, Utf16StringUnits};
 use libgc_api::Trace;
@@ -281,6 +282,9 @@ impl PrimitiveString {
     /// Creates a string of ASCII characters.
     pub fn create_from_ascii(vm: &Vm, characters: &[u8]) -> Gc<PrimitiveString> {
         debug_assert!(characters.is_ascii());
+        if let &[character] = characters {
+            return vm.single_ascii_character_string(character);
+        }
         if characters.len() < size_of::<usize>() || characters.len() > INLINE_STRING_CAPACITY {
             return Self::create(vm, Utf16String::from_ascii(characters));
         }
@@ -389,6 +393,7 @@ impl PrimitiveString {
     }
 
     /// The caller has already handled the empty string and single ASCII characters.
+    #[inline]
     fn create_from_nontrivial_fly_string(vm: &Vm, string: &Utf16FlyString) -> Gc<PrimitiveString> {
         let cache_slot = Self::fly_string_cache_slot(vm, string);
         if let Some(cached_string) = cache_slot.get()
@@ -398,7 +403,15 @@ impl PrimitiveString {
         {
             return cached_string;
         }
+        Self::create_from_uncached_fly_string(vm, string, cache_slot)
+    }
 
+    #[inline(never)]
+    fn create_from_uncached_fly_string(
+        vm: &Vm,
+        string: &Utf16FlyString,
+        cache_slot: &Cell<Option<Gc<PrimitiveString>>>,
+    ) -> Gc<PrimitiveString> {
         // Prefer the interned string, so that comparisons with constants are pointer comparisons.
         let interned_string = vm.interned_strings().borrow().get(&string.raw_identity()).copied();
         if let Some(interned_string) = interned_string {
@@ -564,25 +577,39 @@ impl PrimitiveString {
             return string;
         }
 
-        if code_unit_length == 1 {
-            let code_unit = string.utf16_string_view().code_unit_at(code_unit_offset);
-            if is_ascii(code_unit) {
-                return vm.single_ascii_character_string(code_unit as u8);
-            }
-        }
-
         // OPTIMIZATION: A few ASCII characters are copied rather than kept in their source, which a substring would keep
         //               alive and copy out of when resolved.
         if code_unit_length <= INLINE_STRING_CAPACITY
             && let Some(characters) = string.flat_ascii_characters()
         {
             let characters = &characters[code_unit_offset..];
+            if code_unit_length == 1 {
+                return vm.single_ascii_character_string(characters[0]);
+            }
             if code_unit_length < size_of::<usize>() {
                 return Self::create_from_short_ascii(vm, characters, code_unit_length);
             }
             let mut copied_characters = [0; INLINE_STRING_CAPACITY];
             copy_few_bytes(&mut copied_characters, &characters[..code_unit_length]);
             return Self::create_from_inline_characters(vm, copied_characters, code_unit_length);
+        }
+
+        Self::create_from_part_of_string(vm, string, code_unit_offset, code_unit_length)
+    }
+
+    /// The part of `string` that create_from_substring() did not copy out of it. It is neither empty nor all of it.
+    #[inline(never)]
+    fn create_from_part_of_string(
+        vm: &Vm,
+        string: Gc<PrimitiveString>,
+        code_unit_offset: usize,
+        code_unit_length: usize,
+    ) -> Gc<PrimitiveString> {
+        if code_unit_length == 1 {
+            let code_unit = string.utf16_string_view().code_unit_at(code_unit_offset);
+            if is_ascii(code_unit) {
+                return vm.single_ascii_character_string(code_unit as u8);
+            }
         }
 
         if string.deferred_kind() == DeferredKind::Substring {
@@ -1044,6 +1071,31 @@ impl RopeString {
         }
     }
 
+    fn concatenate_pieces(&self) -> Utf16String {
+        // OPTIMIZATION: The length of the string is known, so ASCII pieces go straight to their places as we find them.
+        //               Only a string with other pieces has to see them all first, to choose its storage.
+        if let Some(mut writer) = Utf16String::write_ascii_in_reverse(self.base.length_in_utf16_code_units()) {
+            let walk = self.for_each_piece_in_reverse(|piece| {
+                let Utf16StringUnits::Ascii(units) = piece else {
+                    return ControlFlow::Break(());
+                };
+                writer.prepend(units);
+                ControlFlow::Continue(())
+            });
+            if walk.is_continue() {
+                return writer.finish();
+            }
+        }
+
+        let mut pieces = SmallVec::<[Utf16StringUnits<'_>; 16]>::new();
+        let _ = self.for_each_piece_in_reverse(|piece| {
+            pieces.push(piece);
+            ControlFlow::Continue(())
+        });
+        Utf16String::from_units_concatenation(pieces.iter().rev().copied())
+    }
+
+    /// Calls `visit` with the strings this rope is made of, from the last one to the first, until it breaks.
     #[cfg_attr(
         ladybird_gc_lints,
         expect(
@@ -1051,37 +1103,36 @@ impl RopeString {
             reason = "nothing here allocates a cell, and this rope keeps its pieces alive"
         )
     )]
-    fn concatenate_pieces(&self) -> Utf16String {
-        // Visit the right side first so that a left-associated chain like a + b + c
-        // needs only one pending subtree. Keep short chains entirely on the stack.
-        let pieces_in_reverse = || {
-            let mut pending = SmallVec::<[Gc<PrimitiveString>; 8]>::new();
-            let mut next = Some(Gc::from_ref(&self.base));
-            core::iter::from_fn(move || {
-                let mut current = next.take().or_else(|| pending.pop())?;
-                while current.deferred_kind() == DeferredKind::Rope {
-                    let (lhs, rhs) = current.as_rope_string().halves();
-                    // In a chain of appends the right side is already flat. Keep the left
-                    // side at hand and only stack it if we descend into another rope.
-                    if let Some(left) = next.replace(lhs) {
-                        pending.push(left);
-                    }
-                    current = rhs;
-                }
-                // SAFETY: The rope keeps its pieces alive until it resolves, and getting
-                // a view of one of them cannot collect garbage.
-                let piece = unsafe { current.as_non_null().as_ref() };
-                Some(piece.utf16_string_view().as_units())
-            })
-        };
+    fn for_each_piece_in_reverse<'a>(
+        &'a self,
+        mut visit: impl FnMut(Utf16StringUnits<'a>) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        // SAFETY: The rope keeps its pieces alive until it resolves, and getting a view of one of them cannot collect
+        //         garbage.
+        let units_of =
+            |piece: Gc<PrimitiveString>| unsafe { piece.as_non_null().as_ref() }.utf16_string_view().as_units();
 
-        // OPTIMIZATION: The length of the string is known, so ASCII pieces go straight to their places as we find them.
-        //               Only a string with other pieces has to see them all first, to choose its storage.
-        let length = self.base.length_in_utf16_code_units();
-        Utf16String::from_ascii_pieces_in_reverse(length, pieces_in_reverse()).unwrap_or_else(|| {
-            let pieces: SmallVec<[Utf16StringUnits<'_>; 16]> = pieces_in_reverse().collect();
-            Utf16String::from_units_concatenation(pieces.iter().rev().copied())
-        })
+        // NB: Only a rope on the right side of another one leaves a left side to come back to. A chain of appends like
+        //     a + b + c has none.
+        let mut pending = SmallVec::<[Gc<PrimitiveString>; 8]>::new();
+        let mut current = Gc::from_ref(&self.base);
+        loop {
+            while current.deferred_kind() == DeferredKind::Rope {
+                let (lhs, rhs) = current.as_rope_string().halves();
+                if rhs.deferred_kind() == DeferredKind::Rope {
+                    pending.push(lhs);
+                    current = rhs;
+                } else {
+                    visit(units_of(rhs))?;
+                    current = lhs;
+                }
+            }
+            visit(units_of(current))?;
+            let Some(left) = pending.pop() else {
+                return ControlFlow::Continue(());
+            };
+            current = left;
+        }
     }
 }
 

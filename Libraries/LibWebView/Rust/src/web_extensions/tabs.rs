@@ -20,7 +20,7 @@ use libwebcommon_rust::web_extensions::match_pattern::MatchPatternSet;
 use serde_json::{Map, Value, json};
 
 use super::api::{self, MAX_ARGUMENTS_LENGTH};
-use super::cookies::{DEFAULT_STORE_ID, PRIVATE_STORE_ID};
+use super::cookies;
 use super::manifest::{ContentScriptWorld, Manifest, RunAt};
 use super::parse_url;
 use super::window_model::{Window, WindowState};
@@ -766,22 +766,18 @@ impl TabAccess {
         object.insert("audible".to_owned(), json!(tab.audible));
         object.insert("mutedInfo".to_owned(), json!({ "muted": tab.muted }));
         object.insert("sharingState".to_owned(), tab.sharing_state());
-        // NB: The browser hides no tab, has no reader mode, draws no attention to a tab, and keeps no successor of one.
-        object.insert("hidden".to_owned(), json!(false));
+        for (key, value) in SHARED_TAB_FLAGS {
+            object.insert(key.to_owned(), json!(value));
+        }
+        for key in UNASSIGNED_TAB_IDS {
+            object.insert(key.to_owned(), json!(-1));
+        }
+        // NB: The browser has no reader mode and keeps no successor of a tab.
         object.insert("isArticle".to_owned(), json!(false));
         object.insert("isInReaderMode".to_owned(), json!(false));
-        object.insert("attention".to_owned(), json!(false));
         object.insert("successorTabId".to_owned(), json!(-1));
-        object.insert("discarded".to_owned(), json!(false));
         object.insert("incognito".to_owned(), json!(tab.incognito));
-        object.insert(
-            "cookieStoreId".to_owned(),
-            json!(if tab.incognito {
-                PRIVATE_STORE_ID
-            } else {
-                DEFAULT_STORE_ID
-            }),
-        );
+        object.insert("cookieStoreId".to_owned(), json!(cookies::store_id(tab.incognito)));
         object.insert(
             "status".to_owned(),
             json!(if tab.loading { "loading" } else { "complete" }),
@@ -1391,6 +1387,17 @@ impl TabAccess {
         let pinned = optional_bool(query_info, "pinned")?;
         let audible = optional_bool(query_info, "audible")?;
         let muted = optional_bool(query_info, "muted")?;
+        let stores = match query_info.get("cookieStoreId") {
+            Some(Value::String(id)) => Some(vec![id.as_str()]),
+            _ => optional_strings(query_info, "cookieStoreId")?,
+        };
+        let matches_store = |private| {
+            stores
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&cookies::store_id(private)))
+        };
+        let include_normal = matches_store(false);
+        let include_private = matches_store(true);
         let camera = optional_bool(query_info, "camera")?;
         let microphone = optional_bool(query_info, "microphone")?;
         let screen = ScreenQuery::parse(query_info)?;
@@ -1452,6 +1459,7 @@ impl TabAccess {
 
         Ok(tabs
             .iter()
+            .filter(|tab| if tab.incognito { include_private } else { include_normal })
             .filter(|tab| active.is_none_or(|active| tab.active == active))
             .filter(|tab| highlighted.is_none_or(|highlighted| tab.active == highlighted))
             .filter(|tab| current_window.is_none_or(|current| is_in_current_window(tab) == current))
@@ -1482,13 +1490,23 @@ impl TabAccess {
     }
 }
 
+// These properties have the same value for every tab, both in Tab objects and in tabs.query().
+// FIXME: Tell extensions which tabs are discarded.
+const SHARED_TAB_FLAGS: [(&str, bool); 5] = [
+    ("attention", false),
+    ("autoDiscardable", true),
+    ("discarded", false),
+    ("frozen", false),
+    ("hidden", false),
+];
+const UNASSIGNED_TAB_IDS: [&str; 2] = ["groupId", "splitViewId"];
+
 fn matches_shared_tab_properties(query: &Map<String, Value>) -> Result<bool, String> {
-    let mut matches = optional_bool(query, "autoDiscardable")? != Some(false);
-    // FIXME: Tell extensions which tabs are discarded.
-    for key in ["attention", "discarded", "frozen", "hidden"] {
-        matches &= optional_bool(query, key)? != Some(true);
+    let mut matches = true;
+    for (key, value) in SHARED_TAB_FLAGS {
+        matches &= optional_bool(query, key)?.is_none_or(|wanted| wanted == value);
     }
-    for key in ["groupId", "splitViewId"] {
+    for key in UNASSIGNED_TAB_IDS {
         if let Some(value) = query.get(key).filter(|value| !value.is_null()) {
             let id = value
                 .as_i64()
@@ -1497,10 +1515,6 @@ fn matches_shared_tab_properties(query: &Map<String, Value>) -> Result<bool, Str
             matches &= id == -1;
         }
     }
-    matches &= match query.get("cookieStoreId") {
-        Some(Value::String(id)) => id == DEFAULT_STORE_ID,
-        _ => optional_strings(query, "cookieStoreId")?.is_none_or(|ids| ids.contains(&DEFAULT_STORE_ID)),
-    };
     Ok(matches)
 }
 

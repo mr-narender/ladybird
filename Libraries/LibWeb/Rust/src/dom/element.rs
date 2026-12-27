@@ -36,6 +36,10 @@ use super::element_core::ELEMENT_STATE_STYLE_ATTRIBUTE_AWAITS_CONTENT_SECURITY_P
 use super::element_core::ELEMENT_STYLE_IS_INTERSECTION_OBSERVER_ROOT;
 use super::element_core::ElementCore;
 use super::element_core::ElementRareCore;
+use super::element_style::{
+    clear_styles, invalidate_style_after_children_changed, play_or_cancel_animations_after_display_property_change,
+    record_partial_relayout_escape,
+};
 use super::fullscreen;
 use super::hooks;
 use super::hooks::IsSubtreeRoot;
@@ -61,6 +65,7 @@ use super::prefix::CUSTOM_ELEMENT_STATE_UNDEFINED;
 use super::prefix::ElementPrefix;
 use super::prefix::prefix_of;
 use super::pseudo_element;
+use super::pseudo_element::synthetic_pseudo_elements;
 use super::qualified_name::QualifiedNameImpl;
 use super::rare_extras::ensure_rare_extras;
 use super::rare_extras::rare_extras;
@@ -76,9 +81,9 @@ use crate::css::style::arrivals::ElementInputChange;
 use crate::css::style::arrivals::record_element_input_changed;
 use crate::css::style::arrivals::record_waiting_element_classes_changed;
 use crate::css::style::arrivals::web_css_record_element_id_changed;
-use crate::css::style::boundary::set_held_pseudo_style_record;
-use crate::css::style::bridge::retain_host_record;
+use crate::css::style::boundary::StyleChange;
 use crate::css::style::bridge::style_engine_record_identity;
+use crate::css::style::document_style::mark_style_attribute_dirty;
 use crate::css::style::engine_calls::park_element_random_base_values;
 use crate::css::style::engine_calls::unpark_element_random_base_values;
 use crate::css::style::index::StyleAtomID;
@@ -103,12 +108,12 @@ use crate::html::table;
 use crate::layout::layout_changes;
 use crate::painting::paint_changes;
 use crate::painting::paint_changes::PaintChange;
+use crate::render_state::ArenaChange;
 use crate::stage::MainThread;
 use crate::stage::OnMainThread;
 
 unsafe extern "C" {
     /// Has the children of `element` whose style reads their place among their siblings restyled.
-    fn web_dom_element_invalidate_style_after_children_changed(element: RawNodeRef);
 
     /// `value` is a raw word, or 0 where the element takes no declarations from the attribute.
     fn web_dom_element_set_inline_style_from_attribute(element: RawNodeRef, value: usize);
@@ -129,16 +134,7 @@ unsafe extern "C" {
 
     fn web_layout_restamp_table_spans(element: RawNodeRef);
 
-    fn web_dom_element_mark_style_attribute_dirty(element: RawNodeRef);
-
     fn web_dom_element_require_namespace_style_sheet(element: RawNodeRef);
-
-    fn web_dom_element_play_or_cancel_animations(element: RawNodeRef);
-
-    fn web_dom_element_unregister_anchor_names(element: RawNodeRef, tree_root: RawNodeRef);
-
-    /// Drops the styles of `element`, its synthetic pseudo-elements and its custom highlights.
-    fn web_dom_element_clear_styles(element: RawNodeRef);
 }
 
 /// An element of the DOM, borrowed on the main thread for `'a`, during which the DOM does not change. Made from a node
@@ -520,8 +516,7 @@ pub(super) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
     if inserted_node.is_connected() {
         check_awaiting_style_attribute(main_thread, inserted_node);
         if core.style_attribute_is_dirty() {
-            // SAFETY: The element is live.
-            unsafe { web_dom_element_mark_style_attribute_dirty(inserted_node) };
+            mark_style_attribute_dirty(main_thread, inserted_node);
         }
         // NB: An HTMLElement is always in the HTML namespace.
         if !inserted_node.class_id().is_a(NodeClassId::HTMLElement) {
@@ -538,8 +533,7 @@ pub(super) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
 
         // SAFETY: The element is live, and its prefix does not change during the call.
         if unsafe { element_prefix(&inserted_node).has_animations() } {
-            // SAFETY: The element is live.
-            unsafe { web_dom_element_play_or_cancel_animations(inserted_node) };
+            play_or_cancel_animations_after_display_property_change(main_thread, inserted_node);
         }
     }
 
@@ -636,7 +630,7 @@ pub(super) fn removing_steps(
             // NB: An element that left with its shadow host still has its shadow root, which holds its anchor names.
             let root = removed_node.root();
             let anchor_name_root = if root.is_shadow_root() { root } else { old_root };
-            unregister_anchor_names_before_leaving_tree_scope(removed_node, anchor_name_root);
+            unregister_anchor_names_before_leaving_tree_scope(main_thread, removed_node, anchor_name_root);
         }
     }
 
@@ -651,12 +645,10 @@ pub(super) fn removing_steps(
         unsafe { web_dom_element_run_pointer_lock_removing_steps(removed_node.cell().into()) };
     }
 
-    // NB: The styles of synthetic pseudo-elements and custom highlights live in rare data.
-    // SAFETY: The element is live, and its prefix does not change during the call.
-    if has_installed_style || unsafe { element_prefix(&removed_node).has_rare_data() } {
-        // SAFETY: The element is live.
-        unsafe { web_dom_element_clear_styles(removed_node) };
+    if has_installed_style || synthetic_pseudo_elements(removed_node).next().is_some() {
+        clear_styles(main_thread, removed_node);
     }
+    clear_custom_highlight_styles(removed_node);
 
     // A shadow root's counter style names pass on to the scope its host is in, which a move of the host can change.
     if let Some(shadow_root) = removed_node.shadow_root() {
@@ -672,8 +664,7 @@ pub(super) fn removing_steps(
 pub(super) fn children_changed_steps(main_thread: &mut MainThread<'_>, element: NodeRef) {
     let core = element.element_core().expect("the node is an element");
     if element.style_node_id().is_some() || core.flags() & ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION != 0 {
-        // SAFETY: The element is live.
-        unsafe { web_dom_element_invalidate_style_after_children_changed(element) };
+        invalidate_style_after_children_changed(main_thread, element);
     }
 
     // NB: Option labels include descendant text, so mutations below a wrapper must update their cached labels too.
@@ -685,9 +676,16 @@ pub(super) fn children_changed_steps(main_thread: &mut MainThread<'_>, element: 
 }
 
 /// Unregisters the anchor names `element` registered in the tree scope `tree_root` is the root of.
-pub(super) fn unregister_anchor_names_before_leaving_tree_scope(element: NodeRef, tree_root: NodeRef) {
-    // SAFETY: The nodes are live.
-    unsafe { web_dom_element_unregister_anchor_names(element, tree_root) };
+pub(super) fn unregister_anchor_names_before_leaving_tree_scope(
+    main_thread: &MainThread<'_>,
+    element: NodeRef,
+    tree_root: NodeRef,
+) {
+    // Positioned boxes in the scope left behind may hold geometry resolved against these names, which the partial
+    // relayout planner's subtree check can no longer see.
+    if anchor_name_map::unregister_names_of(main_thread, element, tree_root) {
+        record_partial_relayout_escape(main_thread, element, "AnchorNamesUnregisteredByElementRemoval");
+    }
 }
 
 /// https://dom.spec.whatwg.org/#concept-node-move-ext
@@ -990,9 +988,7 @@ pub extern "C" fn rust_dom_element_animation_style_generation(element: EntryNode
     generation.get()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_note_style_moved_for_animations(element: EntryNode<'_>) {
-    let (_, element) = element.enter();
+pub(super) fn note_style_moved_for_animations(element: NodeRef) {
     if let Some(style) = style_extras(element)
         && style.animation_style_generation.get() != 0
     {
@@ -1001,9 +997,7 @@ pub extern "C" fn rust_dom_element_note_style_moved_for_animations(element: Entr
 }
 
 /// Moves the animation subtree style generation of `element` and its ancestors to `generation`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_note_subtree_style_moved(element: EntryNode<'_>, generation: u64) {
-    let (_, element) = element.enter();
+pub(super) fn set_subtree_style_generation(element: NodeRef, generation: u64) {
     // NB: Within an installation, an ancestor that holds its generation already had its own ancestors take it too.
     let mut current = Some(element);
     while let Some(element) = current {
@@ -1021,22 +1015,14 @@ pub extern "C" fn rust_dom_element_has_custom_highlight_styles(element: EntryNod
     style_extras(element).is_some_and(|style| !style.custom_highlight_styles.borrow().is_empty())
 }
 
-/// Installs `record` as the style of the custom highlight `name` of `element`, or none for null.
-///
-/// # Safety
-///
-/// `record` must be null or a style record that the caller holds a reference to.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_swap_in_custom_highlight_style(
-    element: EntryNode<'_>,
-    name: u32,
-    record: *const c_void,
+pub(crate) fn swap_in_custom_highlight_style(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    name: StyleAtomID,
+    record: Option<Arc<Record>>,
 ) {
-    let (mut main_thread, element) = element.enter();
-    let name = StyleAtomID(name);
-    // SAFETY: Guaranteed by the caller.
-    if let Some(record) = unsafe { retain_host_record(record) } {
-        ensure_style_extras(&mut main_thread, element)
+    if let Some(record) = record {
+        ensure_style_extras(main_thread, element)
             .custom_highlight_styles
             .borrow_mut()
             .insert(name, record);
@@ -1046,9 +1032,7 @@ pub unsafe extern "C" fn rust_dom_element_swap_in_custom_highlight_style(
 }
 
 /// Drops the styles of the custom highlights of `element`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_clear_custom_highlight_styles(element: EntryNode<'_>) {
-    let (_, element) = element.enter();
+pub(super) fn clear_custom_highlight_styles(element: NodeRef) {
     let Some(style) = style_extras(element) else {
         return;
     };
@@ -1061,24 +1045,18 @@ pub extern "C" fn rust_dom_element_clear_custom_highlight_styles(element: EntryN
         return;
     };
     for (name, record) in &styles {
-        // SAFETY: The record is live, and the change takes a reference of its own.
-        unsafe {
-            set_held_pseudo_style_record(
-                host,
-                style_node.raw(),
-                PseudoElementType::Highlight as u8,
-                name.0,
-                0,
-                Arc::as_ptr(record).cast(),
-            );
-        }
+        host.queue_change(ArenaChange::Style(StyleChange::SetHeldPseudoStyleRecord {
+            node: style_node,
+            pseudo_kind: PseudoElementType::Highlight as u8,
+            highlight_name: *name,
+            style_record: 0,
+            released: Some(record.clone()).into(),
+        }));
     }
 }
 
 /// Gives the styles of the custom highlights of `element` to its document's painting.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_sync_custom_highlight_styles(element: EntryNode<'_>) {
-    let (_, element) = element.enter();
+pub(super) fn sync_custom_highlight_styles(element: NodeRef) {
     let document = element.document();
     let (Some(style_node), Some(host)) = (element.style_node_id(), document.document_core().style_engine_host()) else {
         return;

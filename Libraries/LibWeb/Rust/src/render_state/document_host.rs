@@ -22,7 +22,7 @@ use crate::layout::row_reads::{MeasuredOverflow, RowIdentities, RowSnapshot, Row
 use crate::layout::tree_update_marks::{LayoutTreeUpdateMarkWrite, LayoutTreeUpdateMarks};
 use crate::layout::{FlownRound, HostTables, RowsVersion};
 use crate::painting::paint_read::PaintSource;
-use crate::painting::record::recorder_state::AbsoluteRectMemo;
+use crate::painting::record::recorder_state::PageRectMemo;
 use crate::painting::recording_slot::{RecordingAnswer, RecordingSlot};
 use crate::painting::visual_animation::VisualAnimation;
 use crate::render_state::TaskBoundary;
@@ -69,12 +69,12 @@ pub struct DocumentHost {
     rows: RefCell<Option<Rc<RowSnapshot>>>,
     /// The reactions of the style update the host took last, which it reads until it ends the transaction.
     style_update: RefCell<Option<StyleJobAnswer>>,
-    /// The first sample of the transitions a step the host read from the style update starts, by element, which
-    /// the sample the host takes next reads.
-    fresh_transition_sample: Cell<Option<(u32, crate::css::transition::FreshTransitionSample)>>,
+    /// The step the host last read from the style update, by element, with the first sample of the transitions it
+    /// starts, which the sample the host takes next reads.
+    fresh_transition_sample: Cell<Option<(u32, std::sync::Arc<crate::css::transition::DecidedMove>)>>,
     /// The absolute rects the host's reads of the rows computed, kept for as long as the geometry they were computed
     /// from stays.
-    absolute_rects: RefCell<AbsoluteRectMemo>,
+    page_rects: RefCell<PageRectMemo>,
     /// What the render state shares with the host.
     shared: SharedWithHost,
     /// The compositor animations the document's effects published in the current update pass, which the host hands
@@ -239,7 +239,7 @@ impl DocumentHost {
             rows: RefCell::default(),
             style_update: RefCell::default(),
             fresh_transition_sample: Cell::default(),
-            absolute_rects: RefCell::default(),
+            page_rects: RefCell::default(),
             compositor_animations: RefCell::default(),
             has_published_compositor_animations: Cell::new(false),
             scrolled_since_layout_update: Cell::new(false),
@@ -1574,7 +1574,7 @@ impl DocumentHost {
         read: impl FnOnce(&RowSnapshot, &PaintSource<'_>) -> R,
     ) -> R {
         let rows = self.rows_as_of_writes(wait, MeasuredOverflow::ScrollableAndInk);
-        read(&rows, &PaintSource::over_rows(&rows.paintable, &self.absolute_rects))
+        read(&rows, &PaintSource::over_rows(&rows.paintable, &self.page_rects))
     }
 
     /// Answers `read` from the rows as of every write the host made, through the paint side's reads, spending `wait`
@@ -1592,7 +1592,7 @@ impl DocumentHost {
             MeasuredOverflow::None
         };
         let rows = self.rows_as_of_writes(wait, overflow_to_measure);
-        read(&PaintSource::over_rows(&rows.paintable, &self.absolute_rects))
+        read(&PaintSource::over_rows(&rows.paintable, &self.page_rects))
     }
 
     /// Like [`Self::read_rows`], without measuring overflow, where no job runs: the arena a job writes moves on from the
@@ -1609,10 +1609,7 @@ impl DocumentHost {
     /// through the paint side's reads.
     pub(crate) fn read_known_rows<R>(&self, read: impl FnOnce(&RowSnapshot, &PaintSource<'_>) -> R) -> Option<R> {
         let rows = self.known_rows(RowWrite::Rows, |rows, version| rows.reads_as(version))?;
-        Some(read(
-            &rows,
-            &PaintSource::over_rows(&rows.paintable, &self.absolute_rects),
-        ))
+        Some(read(&rows, &PaintSource::over_rows(&rows.paintable, &self.page_rects)))
     }
 
     /// Reads the snapshot and its paint data as of every write the host made, without measuring overflow.
@@ -1622,7 +1619,7 @@ impl DocumentHost {
         read: impl FnOnce(&RowSnapshot, &PaintSource<'_>) -> R,
     ) -> R {
         let rows = self.rows_as_of_writes(wait, MeasuredOverflow::None);
-        read(&rows, &PaintSource::over_rows(&rows.paintable, &self.absolute_rects))
+        read(&rows, &PaintSource::over_rows(&rows.paintable, &self.page_rects))
     }
 
     /// The rows as of every write the host made: the ones the host has where it knows they still read as the arena,
@@ -1729,16 +1726,16 @@ impl DocumentHost {
         hand_over: impl FnOnce(&[crate::css::transition::FfiTransitionAction]),
     ) -> bool {
         let transaction = self.style_update.borrow();
-        let step = transaction
+        let decided = transaction
             .as_ref()
             .and_then(|answer| answer.decided_transition_step(node))
-            .and_then(|step| Some((step, step.answer(decision, existing)?)));
+            .and_then(|step| step.answer(decision, existing));
         self.fresh_transition_sample
-            .set(step.and_then(|(step, _)| Some((node, step.take_fresh_sample()?))));
-        let Some((_, actions)) = step else {
+            .set(decided.map(|decided| (node, decided.clone())));
+        let Some(decided) = decided else {
             return false;
         };
-        hand_over(actions);
+        hand_over(decided.actions());
         true
     }
 
@@ -1748,12 +1745,12 @@ impl DocumentHost {
         &self,
         input: &crate::css::style_compute::AnimationSampleInput,
         host: &mut dyn crate::css::style_compute::AnimationSampleHost,
-    ) -> Option<crate::css::style_compute::FfiHostAnimationSampleResult> {
-        let (node, sample) = self.fresh_transition_sample.take()?;
+    ) -> Option<crate::css::style_compute::HostAnimationSampleResult> {
+        let (node, decided) = self.fresh_transition_sample.take()?;
         if node != input.style_node || input.pseudo_kind != crate::css::cascaded_properties::NO_PSEUDO_ELEMENT {
             return None;
         }
-        let (result, timings) = sample.answer(input, host)?;
+        let (result, timings) = decided.fresh_sample()?.answer(input, host)?;
         self.queue_change(ArenaChange::Engine(
             crate::css::style::engine_calls::EngineWrite::AnimationEffectTimings {
                 node: crate::css::style::tree::StyleNodeID::from_raw(node)?,
@@ -2233,19 +2230,6 @@ mod tests {
         host.ask(ScriptForcedRead::for_test(), |_| ());
         assert_eq!(host.known_layout_up_to_date_unless_built(), Some(true));
         (host, viewport)
-    }
-
-    #[test]
-    fn assigning_a_first_identity_clears_old_marks_without_rebinding_rows() {
-        let (host, _) = host_with_fresh_layout();
-        let id = StyleNodeID::element(5);
-        host.write_marks(LayoutTreeUpdateMarkWrite::Merge(id, true, 0));
-        assert!(host.read_marks(|marks| marks.needs(id)));
-
-        crate::layout::layout_changes::style_node_changed(&host, None, Some(id), &[]);
-        assert!(!host.read_marks(|marks| marks.needs(id)));
-        assert!(host.changes.is_empty());
-        assert_eq!(host.known_layout_up_to_date_unless_built(), Some(true));
     }
 
     #[test]

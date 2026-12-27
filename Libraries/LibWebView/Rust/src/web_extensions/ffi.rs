@@ -72,6 +72,7 @@ pub struct FfiExtension {
     tabs: TabAccess,
     content_scripts: ContentScripts,
     registered_content_scripts: Option<RegisteredContentScripts>,
+    user_scripts: Option<registered_content_scripts::UserScripts>,
     action: Option<ActionState>,
     sidebar: Option<super::sidebar::Sidebar>,
     /// The items of the context menus, with the menus or contextMenus permission.
@@ -268,7 +269,30 @@ fn ffi_extension_of(registry: &ExtensionRegistry, extension: Extension) -> *mut 
     tabs.private_browsing_allowed = extension.private_browsing_allowed;
     let content_scripts = ContentScripts::new(extension.content_scripts.iter().map(|script| &script.entry));
     let action = ActionState::new(&extension);
+    let user_scripts = (extension.manifest.manifest_version == 3
+        && extension.manifest.optional_permissions.has("userScripts"))
+    .then(|| {
+        registered_content_scripts::UserScripts::load(
+            registry.storage_directory(&extension.uuid),
+            &extension.manifest.version,
+            registry.ownership(),
+            &FilesOfExtension {
+                extension: &extension,
+                tabs: &tabs,
+            },
+        )
+    });
+    if user_scripts.is_none()
+        && let Some(directory) = registry.storage_directory(&extension.uuid)
+    {
+        registered_content_scripts::UserScripts::forget_other_versions(
+            &directory,
+            &extension.manifest.version,
+            registry.ownership(),
+        );
+    }
     let mut extension = FfiExtension {
+        user_scripts,
         extension,
         base_url,
         background_page_url_path,
@@ -321,7 +345,11 @@ fn permissions_did_change(registry: &ExtensionRegistry, ffi_extension: &mut FfiE
     update(
         &mut ffi_extension.rules,
         declarative_net_request::permitted(permissions),
-        || Some(Rules::new(registry.storage_directory(&extension.uuid))),
+        || {
+            let mut rules = Rules::new(registry.storage_directory(&extension.uuid));
+            rules.load_static(extension);
+            Some(rules)
+        },
     );
     if let Some(rules) = &mut ffi_extension.rules {
         rules.permissions_did_change();
@@ -407,6 +435,7 @@ fn permissions_did_change(registry: &ExtensionRegistry, ffi_extension: &mut FfiE
         ffi_extension.downloads = ExtensionDownloads::default();
     }
     ffi_extension.downloads.private_browsing_allowed = extension.private_browsing_allowed;
+    ffi_extension.downloads.has_cookies_permission = permissions.has("cookies");
     // NB: An extension that loses the sessions permission loses the session IDs that it was given.
     if !permissions.has("sessions") {
         ffi_extension.session_ids = SessionIds::default();
@@ -449,6 +478,7 @@ pub unsafe extern "C" fn web_extensions_registry_permission_prompt(
             "title": format!("Allow \u{201c}{}\u{201d} more access?", sanitize_ui_text(&name, MAX_NAME_LENGTH)),
             "intro": "It will also be able to:",
             "groups": permission_text::groups_json(&permissions::prompt_groups(
+                extension.extension.manifest.manifest_version,
                 &extension.extension.manifest.permissions,
                 &asked
             )),
@@ -823,11 +853,30 @@ pub unsafe extern "C" fn web_extensions_registry_installed(
                     "installTime": extension.install_time,
                     "updateTime": extension.update_time,
                     "privateBrowsingAllowed": extension.private_browsing_allowed,
+                    "userScriptsAllowed": registry.installed_user_scripts_allowed(extension),
+                    "userScriptsWarning": permission_text::USER_SCRIPTS_WARNING,
                     "privateBrowsingRefused": registry.is_installed_private_browsing_refused(&extension.id),
                 })
             })
             .collect();
         report(ctx, on_list, &serde_json::Value::Array(list).to_string());
+    });
+}
+
+/// # Safety
+/// `registry` must be live and `id` must lend its bytes for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_registry_store_user_scripts_allowed(
+    registry: &mut ExtensionRegistry,
+    id: FfiBytes,
+    allowed: bool,
+) {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let id = unsafe { id.to_string_lossy() };
+        if let Err(error) = registry.store_user_scripts_allowed(&id, allowed) {
+            eprintln!("Could not change the userScripts permission of {id}: {error}");
+        }
     });
 }
 
@@ -855,6 +904,9 @@ pub unsafe extern "C" fn web_extensions_registry_folder_extension(
             "enabled": true,
             "loaded": true,
             "privateBrowsingAllowed": extension.private_browsing_allowed,
+            "userScriptsAllowed": (extension.manifest.manifest_version == 3 && extension.manifest.optional_permissions.has("userScripts"))
+                .then(|| extension.manifest.permissions.has("userScripts")),
+            "userScriptsWarning": permission_text::USER_SCRIPTS_WARNING,
             "privateBrowsingRefused": registry.is_private_browsing_refused(&extension.id),
             "permissions": permission_text::groups_json(&permission_text::describe_permissions(&extension.manifest)),
         });
@@ -1414,16 +1466,24 @@ pub unsafe extern "C" fn web_extensions_extension_api_bootstrap(
     extension: &FfiExtension,
     browser_name: FfiBytes,
     browser_version: FfiBytes,
+    build_id: FfiBytes,
     incognito: bool,
     ctx: *mut c_void,
     on_bootstrap: OnString,
 ) {
     abort_on_panic(|| {
         // SAFETY: The caller lends the bytes.
-        let (name, version) = unsafe { (browser_name.to_string_lossy(), browser_version.to_string_lossy()) };
+        let (name, version, build_id) = unsafe {
+            (
+                browser_name.to_string_lossy(),
+                browser_version.to_string_lossy(),
+                build_id.to_string_lossy(),
+            )
+        };
         let browser = api::BrowserInfo {
             name: &name,
             version: &version,
+            build_id: &build_id,
         };
         report(
             ctx,
@@ -1525,6 +1585,7 @@ pub enum FfiAnswerKind {
     DisconnectPort,
     Reload,
     ResolveHost,
+    Notification,
     LaunchWebAuthFlow,
     RequestPermissions,
     RemovePermissions,
@@ -1876,6 +1937,8 @@ pub enum FfiDownloadsAnswerKind {
     /// The Hub starts the download of the JSON `{ "url", "filename" }`, the file name being null to name the file
     /// after the URL, and the call resolves with its ID.
     Start,
+    Pause,
+    Resume,
     /// The Hub cancels the download of the JSON ID, and the call resolves.
     Cancel,
     /// The Hub forgets the downloads of the JSON list of IDs, and the call resolves with it.
@@ -1914,10 +1977,17 @@ pub unsafe extern "C" fn web_extensions_extension_downloads_request(
             Ok(downloads::Outcome::Result(value)) => (FfiDownloadsAnswerKind::Result, value.to_string(), false),
             Ok(downloads::Outcome::Start(request)) => (
                 FfiDownloadsAnswerKind::Start,
-                serde_json::json!({ "url": request.url, "filename": request.filename, "incognito": request.incognito })
-                    .to_string(),
+                serde_json::json!({
+                    "url": request.url,
+                    "filename": request.filename,
+                    "incognito": request.incognito,
+                    "allowHttpErrors": request.allow_http_errors,
+                })
+                .to_string(),
                 request.save_as,
             ),
+            Ok(downloads::Outcome::Pause(id)) => (FfiDownloadsAnswerKind::Pause, id.to_string(), false),
+            Ok(downloads::Outcome::Resume(id)) => (FfiDownloadsAnswerKind::Resume, id.to_string(), false),
             Ok(downloads::Outcome::Cancel(id)) => (FfiDownloadsAnswerKind::Cancel, id.to_string(), false),
             Ok(downloads::Outcome::Erase(ids)) => (FfiDownloadsAnswerKind::Erase, Value::from(ids).to_string(), false),
             Err(error) => (FfiDownloadsAnswerKind::Error, error, false),
@@ -1940,6 +2010,7 @@ pub unsafe extern "C" fn web_extensions_extension_downloads_created(
     id: u64,
     url: FfiBytes,
     filename: FfiBytes,
+    mime_type: FfiBytes,
     total_bytes: i64,
     private_session: u64,
     ctx: *mut c_void,
@@ -1948,13 +2019,24 @@ pub unsafe extern "C" fn web_extensions_extension_downloads_created(
 ) {
     abort_on_panic(|| {
         // SAFETY: The caller lends the bytes.
-        let (url, filename) = unsafe { (url.to_string_lossy(), filename.to_string_lossy()) };
+        let (url, filename, mime_type) = unsafe {
+            (
+                url.to_string_lossy(),
+                filename.to_string_lossy(),
+                mime_type.to_string_lossy(),
+            )
+        };
         let total_bytes = u64::try_from(total_bytes).ok();
         let private_session = (private_session != 0).then_some(private_session);
-        let (item, evicted) =
-            extension
-                .downloads
-                .created(id, &url, &filename, total_bytes, private_session, alarms::now());
+        let (item, evicted) = extension.downloads.created(
+            id,
+            &url,
+            &filename,
+            &mime_type,
+            total_bytes,
+            private_session,
+            alarms::now(),
+        );
         report(ctx, on_json, &item.to_string());
         for id in evicted {
             // SAFETY: The caller passes a callback for `ctx`.
@@ -1967,6 +2049,7 @@ pub unsafe extern "C" fn web_extensions_extension_downloads_created(
 #[repr(u8)]
 pub enum FfiDownloadState {
     InProgress,
+    Paused,
     Interrupted,
     Complete,
 }
@@ -1985,6 +2068,8 @@ pub unsafe extern "C" fn web_extensions_extension_downloads_changed(
     state: FfiDownloadState,
     error: FfiBytes,
     filename: FfiBytes,
+    mime_type: FfiBytes,
+    redirected_url: FfiBytes,
     bytes_received: u64,
     total_bytes: i64,
     ctx: *mut c_void,
@@ -1992,22 +2077,33 @@ pub unsafe extern "C" fn web_extensions_extension_downloads_changed(
 ) -> bool {
     abort_on_panic(|| {
         // SAFETY: The caller lends the bytes.
-        let (error, filename) = unsafe { (error.to_string_lossy(), filename.to_string_lossy()) };
+        let (error, filename, mime_type, redirected_url) = unsafe {
+            (
+                error.to_string_lossy(),
+                filename.to_string_lossy(),
+                mime_type.to_string_lossy(),
+                redirected_url.to_string_lossy(),
+            )
+        };
         if extension.downloads.item(id).is_none() {
             return false;
         }
-        let state = match state {
-            FfiDownloadState::InProgress => downloads::State::InProgress,
-            FfiDownloadState::Interrupted => downloads::State::Interrupted,
-            FfiDownloadState::Complete => downloads::State::Complete,
+        let (state, paused) = match state {
+            FfiDownloadState::InProgress => (downloads::State::InProgress, false),
+            FfiDownloadState::Paused => (downloads::State::InProgress, true),
+            FfiDownloadState::Interrupted => (downloads::State::Interrupted, false),
+            FfiDownloadState::Complete => (downloads::State::Complete, false),
         };
         let error = (!error.is_empty()).then_some(error.as_str());
         let total_bytes = u64::try_from(total_bytes).ok();
         let progress = downloads::Progress {
             state,
+            paused,
             error,
             filename: &filename,
             bytes_received,
+            mime_type: &mime_type,
+            redirected_url: (!redirected_url.is_empty()).then_some(redirected_url.as_str()),
             total_bytes,
         };
         if let Some(delta) = extension.downloads.changed(id, &progress, alarms::now()) {
@@ -2117,15 +2213,28 @@ pub unsafe extern "C" fn web_extensions_extension_cookie_changed(
 /// last call, see browser_settings::take_changed().
 ///
 /// # Safety
-/// The URL and owner ID must lend their bytes for the call, and `on_setting` must be safe to call with `ctx`.
+/// The settings, URL and owner ID must lend their bytes for the call, and `on_setting` must be safe to call with `ctx`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_extensions_take_changed_settings(
+    settings: FfiUserSettings,
     page: FfiBytes,
     owner: FfiBytes,
     ctx: *mut c_void,
     on_setting: OnString,
 ) {
     abort_on_panic(|| {
+        let user = browser_settings::UserSettings {
+            content_blocking: settings.content_blocking,
+            global_privacy_control: settings.global_privacy_control,
+            // SAFETY: The caller lends the bytes of both settings.
+            homepage: unsafe { settings.homepage.to_string_lossy() },
+            vertical_tabs: settings.vertical_tabs,
+            color_scheme: unsafe { settings.color_scheme.to_string_lossy() },
+            cache_enabled: settings.cache_enabled,
+        };
+        for setting in browser_settings::update_user_settings(user) {
+            report(ctx, on_setting, &setting);
+        }
         // SAFETY: The caller lends the URL and extension ID for the call.
         let (page, owner) = unsafe { (page.to_string_lossy(), owner.to_string_lossy()) };
         if browser_settings::update_new_tab_page(page, owner) {
@@ -2169,7 +2278,7 @@ pub extern "C" fn web_extensions_network_prediction_enabled() -> bool {
 pub struct FfiUserSettings {
     pub content_blocking: bool,
     pub global_privacy_control: bool,
-    pub new_tab_page: FfiBytes,
+    pub homepage: FfiBytes,
     pub vertical_tabs: bool,
     pub color_scheme: FfiBytes,
     pub cache_enabled: bool,
@@ -2181,9 +2290,8 @@ pub struct FfiUserSettings {
 /// `extension` must be live, the strings must lend their bytes for the call, and `on_answer` must be safe to call with
 /// `ctx`. A StorageChanged answer has no bytes if nothing changed. The port ID is that of PostPortMessage and
 /// DisconnectPort, and 0 for any other answer. `is_content_script` says whether the request comes from a content script,
-/// in the process of a web page, as the Hub knows from the process that sent it. `user_settings` may be null, and must
-/// lend its bytes for the call otherwise. `native_messaging_directories` has the paths of the directories with the
-/// manifests of native messaging hosts, with a NUL after each.
+/// in the process of a web page, as the Hub knows from the process that sent it. `native_messaging_directories` has
+/// the paths of the directories with the manifests of native messaging hosts, with a NUL after each.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_extensions_extension_handle_api_request(
     extension: &mut FfiExtension,
@@ -2193,7 +2301,6 @@ pub unsafe extern "C" fn web_extensions_extension_handle_api_request(
     namespace: FfiBytes,
     function: FfiBytes,
     arguments_json: FfiBytes,
-    user_settings: *const FfiUserSettings,
     system_languages: FfiBytes,
     native_messaging_directories: FfiBytes,
     ctx: *mut c_void,
@@ -2215,26 +2322,6 @@ pub unsafe extern "C" fn web_extensions_extension_handle_api_request(
                 system_languages.to_string_lossy(),
             )
         };
-        // SAFETY: The caller lends the settings and their bytes, if it gives any.
-        let user_settings_strings = unsafe { user_settings.as_ref() }.map(|settings| unsafe {
-            (
-                settings,
-                settings.new_tab_page.to_string_lossy(),
-                settings.color_scheme.to_string_lossy(),
-            )
-        });
-        let user_settings = user_settings_strings
-            .as_ref()
-            .map(
-                |(settings, new_tab_page, color_scheme)| browser_settings::UserSettings {
-                    content_blocking: settings.content_blocking,
-                    global_privacy_control: settings.global_privacy_control,
-                    new_tab_page,
-                    vertical_tabs: settings.vertical_tabs,
-                    cache_enabled: settings.cache_enabled,
-                    color_scheme,
-                },
-            );
         let files = FilesOfExtension {
             extension: &extension.extension,
             tabs: &extension.tabs,
@@ -2244,11 +2331,15 @@ pub unsafe extern "C" fn web_extensions_extension_handle_api_request(
             document: (document_namespace_id, document_local_id),
             is_content_script,
             storage: extension.storage.as_mut(),
-            rules: extension.rules.as_mut(),
+            rules: extension.rules.as_mut().map(|rules| (rules, &extension.extension)),
             web_requests: extension.web_requests.as_mut(),
             alarms: extension.alarms.as_mut(),
             menus: extension.menus.as_mut(),
             web_navigation: extension.web_navigation.as_mut(),
+            user_scripts: extension
+                .user_scripts
+                .as_mut()
+                .map(|scripts| (scripts, &files as &dyn ExtensionFileSource)),
             registered_content_scripts: extension
                 .registered_content_scripts
                 .as_mut()
@@ -2258,7 +2349,6 @@ pub unsafe extern "C" fn web_extensions_extension_handle_api_request(
             permissions: &extension.extension.manifest.permissions,
             optional_permissions: &extension.extension.manifest.optional_permissions,
             granted_optional_permissions: &extension.extension.granted_optional_permissions,
-            user_settings: user_settings.as_ref(),
             system_languages: &system_languages,
             uninstall_url: Some(&mut extension.uninstall_url),
             native_messaging_directories: &native_messaging_directories,
@@ -2277,6 +2367,7 @@ pub unsafe extern "C" fn web_extensions_extension_handle_api_request(
             }
             api::Answer::DisconnectPort(port_id) => (FfiAnswerKind::DisconnectPort, port_id, String::new()),
             api::Answer::Reload => (FfiAnswerKind::Reload, 0, String::new()),
+            api::Answer::Notification(json) => (FfiAnswerKind::Notification, 0, json),
             // NB: Each lookup that starts ends with a call of web_extensions_extension_dns_record().
             api::Answer::ResolveHost(_) if extension.pending_dns_lookups >= dns::MAX_PENDING_LOOKUPS => (
                 FfiAnswerKind::Error,
@@ -4346,6 +4437,65 @@ pub unsafe extern "C" fn web_extensions_extension_tab_updated_event(
             report(ctx, on_arguments, &arguments);
         }
     });
+}
+
+/// # Safety
+/// The URL must lend its bytes for the call, and the callbacks must accept the context and borrow their arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_user_scripts_of_document(
+    extension: &FfiExtension,
+    url: FfiBytes,
+    is_top_level: bool,
+    ctx: *mut c_void,
+    on_world: OnString,
+    on_file: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        injection: ContentScriptInjection,
+        main: bool,
+        path: FfiBytes,
+        contents: FfiBytes,
+    ),
+) -> bool {
+    abort_on_panic(|| {
+        let Some(scripts) = &extension.user_scripts else {
+            return false;
+        };
+        // SAFETY: The caller lends the URL.
+        let url = unsafe { url.to_string_lossy() };
+        if !extension.extension.manifest.permissions.has("userScripts")
+            || !extension.tabs.may_inject_into(&url, None, false, None)
+        {
+            return false;
+        }
+        let mut shared = false;
+        scripts.for_each_file_of_document(&url, is_top_level, |injection, world, file| {
+            let main = world == ContentScriptWorld::Main;
+            shared |= !main;
+            // SAFETY: The files live throughout the call.
+            unsafe {
+                on_file(
+                    ctx,
+                    injection,
+                    main,
+                    FfiBytes::from_slice(file.path.as_bytes()),
+                    FfiBytes::from_slice(file.contents.as_bytes()),
+                );
+            };
+        });
+        if !shared {
+            return false;
+        }
+        report(
+            ctx,
+            on_world,
+            &json!({
+                "id":extension.extension.id, "manifest":{"manifest_version":3}, "messages":{},
+                "userScriptWorld": scripts.world,
+            })
+            .to_string(),
+        );
+        scripts.world["messaging"] == true
+    })
 }
 
 /// An empty `principal_url` is none. A file of a user script has the number of its registration, which is not 0, and the

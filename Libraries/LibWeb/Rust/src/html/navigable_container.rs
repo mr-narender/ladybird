@@ -20,8 +20,9 @@ use std::collections::HashSet;
 
 use ak::Utf16View;
 use libgc_api::Trace;
-use liburl_rust::{BasicParseOptions, RustUrl, Url, basic_parse};
+use liburl_rust::{BasicParseOptions, Url, basic_parse};
 use libwebcommon_rust::high_resolution_time::clocks::coarsened_shared_current_time;
+use libwebcommon_rust::html::url_length::is_url_too_long_to_navigate_to;
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
 use super::event_loop::task::{TaskSource, queue_an_element_task};
@@ -51,9 +52,6 @@ unsafe extern "C" {
     fn web_html_navigable_container_viewport_scrolling_changed(container: RawNodeRef);
     /// Reports the state of `container`, which has a content navigable, to the UI process.
     fn web_html_navigable_container_report_state(container: RawNodeRef);
-    /// Performs the URL and history update steps given the active document of the content navigable of `container` and
-    /// `url`, a URL::FFI::RustUrl, for the creation of the navigable.
-    fn web_html_navigable_container_perform_url_and_history_update_steps(container: RawNodeRef, url: *const c_void);
     /// Returns a new navigable, initialized given a new document state and `parent`. `target_name` is the raw
     /// word of the navigable target name, or 0 for null.
     fn web_html_create_and_initialize_a_child_navigable(
@@ -362,7 +360,8 @@ pub(super) fn shared_attribute_processing_steps(
         let maybe_url = container.document_object().encoding_parse_url(src.units());
 
         // 2. If maybeURL is not failure, then set url to maybeURL.
-        if let Some(maybe_url) = maybe_url {
+        // AD-HOC: A URL that's too long counts as failure, so that the element still gets a load event.
+        if let Some(maybe_url) = maybe_url.filter(|url| !is_url_too_long_to_navigate_to(url)) {
             url = maybe_url;
         }
     }
@@ -378,11 +377,12 @@ pub(super) fn shared_attribute_processing_steps(
     // 4. If url matches about:blank and initialInsertion is true, then perform the URL and history update steps given
     //    element's content navigable's active document and url.
     if url_matches_about_blank(&url) && initial_insertion == InitialInsertion::Yes {
-        let url = RustUrl::from_url(&url);
-        // SAFETY: The container is live, and the URL lives for the call.
-        unsafe {
-            web_html_navigable_container_perform_url_and_history_update_steps(container, (&raw const url).cast());
-        }
+        // NB: A newly inserted element's content navigable was created in this process.
+        let active_document = content_navigable(container)
+            .and_then(NavigableRef::as_local)
+            .and_then(LocalNavigableRef::active_document)
+            .expect("a newly inserted element's content navigable has an active document");
+        hooks::perform_url_and_history_update_steps_of_creation(main_thread, active_document, &url);
     }
 
     // 5. Return url.

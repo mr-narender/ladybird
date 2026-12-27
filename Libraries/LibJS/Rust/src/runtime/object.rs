@@ -918,8 +918,9 @@ impl Object {
     }
 
     pub fn unsafe_set_shape(&self, shape: Gc<Shape>) {
+        let old_shape = self.shape();
         self.shape.set(shape);
-        self.ensure_named_storage_capacity(shape.property_count());
+        self.make_room_for_added_properties(old_shape);
     }
 
     /// Gives an object that is about to get its properties a dictionary shape, which no other object has and which
@@ -3818,7 +3819,7 @@ impl Object {
                 .set(shape.create_put_transition(vm, property_key, attributes));
         }
         let new_offset = self.shape().property_count() - 1;
-        self.ensure_named_storage_capacity(self.shape().property_count());
+        self.make_room_for_added_properties(shape);
         self.initialize_direct(new_offset, value);
         Some(new_offset)
     }
@@ -4790,6 +4791,25 @@ impl Object {
         self.move_named_storage_out_of_line(old_capacity, new_capacity);
     }
 
+    /// Grows the storage if it has no room for the properties of the object's shape, which it got after `old_shape`.
+    #[inline(always)]
+    fn make_room_for_added_properties(&self, old_shape: Gc<Shape>) {
+        let old_capacity = self.named_storage_capacity();
+        if self.shape().property_count() > old_capacity {
+            self.grow_named_storage_for_added_properties(old_shape, old_capacity);
+        }
+    }
+
+    #[inline(never)]
+    fn grow_named_storage_for_added_properties(&self, old_shape: Gc<Shape>, old_capacity: u32) {
+        let shape = self.shape();
+        // NB: The first storage of an object without any has not been outgrown.
+        if old_capacity != 0 && old_shape.property_count() + 1 == shape.property_count() {
+            old_shape.note_object_outgrew_storage();
+        }
+        self.move_named_storage_out_of_line(old_capacity, shape.capacity_for_storage_growth(old_capacity));
+    }
+
     /// NB: The capacity of the storage never shrinks, which JIT code that added properties to an object it allocated
     ///     relies on.
     #[inline(never)]
@@ -5652,9 +5672,10 @@ impl Object {
     /// The first `count` elements of the packed storage, at most as many as its span has, in a rooted list.
     pub fn indexed_packed_elements_prefix<'vm>(&self, vm: &'vm Vm, count: u32) -> MarkedVec<'vm, Value> {
         let count = count.min(self.indexed_packed_elements_span_size());
-        let elements = MarkedVec::with_capacity(vm, count as usize);
-        for index in 0..count {
-            elements.push(self.indexed_element(index));
+        let elements = MarkedVec::new(vm);
+        // SAFETY: Copying the elements runs no code.
+        unsafe {
+            self.with_indexed_packed_elements_from(0, |values| elements.extend_from_slice(&values[..count as usize]));
         }
         elements
     }
@@ -5710,9 +5731,19 @@ impl Object {
         //         code that could write it.
         let elements = unsafe { ak::slice_from_raw_parts(self.indexed_elements.get(), count as usize) };
         let elements = &elements[start as usize..];
-        // OPTIMIZATION: IsStrictlyEqual and SameValueZero compare undefined, null, Booleans, Symbols and Objects by
-        //               their bits.
-        let offset = if value.is_number() || value.is_string() || value.is_bigint() {
+        // OPTIMIZATION: IsStrictlyEqual and SameValueZero only differ in whether NaN equals itself. They compare
+        //               undefined, null, Booleans, Symbols and Objects by their bits.
+        let offset = if value.is_string() {
+            let string = value.as_string();
+            elements
+                .iter()
+                .position(|element| element.is_string() && *element.as_string() == *string)
+        } else if value.is_number() && !value.is_nan() {
+            let number = value.as_f64();
+            elements
+                .iter()
+                .position(|element| element.is_number() && element.as_f64() == number)
+        } else if value.is_number() || value.is_bigint() {
             elements.iter().position(|element| equal(value, *element))
         } else {
             elements.iter().position(|element| element.0 == value.0)
@@ -5791,15 +5822,23 @@ fn create_data_property_for_set(
     value: Value,
     cacheable_metadata: Option<&mut CacheableSetPropertyMetadata>,
 ) -> ThrowCompletionOr<SetResult> {
-    let no_existing_descriptor = None;
     let mut new_property_offset = None;
-    let succeeded = receiver.create_data_property(
-        vm,
-        property_key,
-        value,
-        Some(&mut new_property_offset),
-        Some(&no_existing_descriptor),
-    )?;
+    let succeeded = if receiver.has_ordinary_property_methods() && receiver.extensible() {
+        // OPTIMIZATION: With the ordinary internal methods, CreateDataProperty of a property that an extensible object
+        //               does not have adds it.
+        new_property_offset =
+            receiver.storage_add(vm, property_key, ValueAndAttributes::new(value, DEFAULT_ATTRIBUTES));
+        true
+    } else {
+        let no_existing_descriptor = None;
+        receiver.create_data_property(
+            vm,
+            property_key,
+            value,
+            Some(&mut new_property_offset),
+            Some(&no_existing_descriptor),
+        )?
+    };
     if let Some(cacheable_metadata) = cacheable_metadata
         && let Some(new_property_offset) = new_property_offset
         && !receiver.shape().is_dictionary()

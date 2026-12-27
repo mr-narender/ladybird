@@ -45,7 +45,7 @@ pub(crate) use libweb_css_parser::css::style::atoms;
 pub(crate) mod boundary;
 pub mod bridge;
 pub mod cascade;
-mod column;
+pub(crate) mod column;
 pub mod compiler;
 pub(crate) mod component_matching;
 mod computed;
@@ -54,8 +54,10 @@ mod container_queries;
 pub(in crate::css) use libweb_css_parser::css::style::kept_past_release;
 pub(crate) mod selector_analysis;
 pub(crate) use container_queries::ContainerUnitBases;
+mod computation_inputs;
 mod custom_property_cascade;
-mod custom_property_environments;
+pub(crate) mod custom_property_environments;
+pub(crate) mod document_style;
 pub mod dom_inputs;
 mod dom_reads;
 mod dom_tree_relations;
@@ -64,6 +66,7 @@ pub(crate) mod effect_descriptions;
 mod element_declarations;
 pub(crate) mod element_facts;
 mod element_host_facts;
+pub(crate) mod element_map;
 pub(crate) mod element_parts;
 mod engine;
 pub mod engine_calls;
@@ -120,7 +123,8 @@ pub(crate) mod shared_sheets;
 pub mod sheet_fonts;
 pub mod sheet_input;
 pub(crate) mod sheet_owners;
-mod style_invalidation;
+pub(crate) mod style_computer;
+pub(crate) mod style_invalidation;
 pub(crate) mod style_nodes;
 pub(crate) use style_invalidation::{SampleBounds, style_value_is_none};
 pub(crate) mod pipeline;
@@ -132,7 +136,7 @@ pub(crate) use computed::{
 };
 pub(crate) use process_style::ProcessStyle;
 pub(crate) use publication::RecordDemand;
-pub(crate) use transition_baselines::{InheritedAnimatedValue, TransitionBaselines};
+pub(crate) use transition_baselines::{InheritedAnimatedValue, TransitionBaseline, TransitionBaselines};
 pub mod input_types;
 pub mod selector;
 pub mod selector_evaluation;
@@ -158,8 +162,7 @@ use std::sync::Mutex;
 pub(crate) type SelectorAttributeNames = Arc<HashSet<StyleAtomID>>;
 
 /// The style record each pseudo-element of an element holds.
-type HeldPseudoStyleRecords =
-    crate::cow_map::CowMap<StyleNodeID, smallvec::SmallVec<[(pipeline::PseudoElementTarget, u64); 1]>>;
+type HeldPseudoStyleRecords = element_map::ElementMap<smallvec::SmallVec<[(pipeline::PseudoElementTarget, u64); 1]>>;
 
 /// What an element's arrival has to carry to reach the anchor of a `:has()` argument: a name whose raw identity is
 /// among `names` as its tag, ID, class or attribute name, or a state among `states`. Where an argument can be reached

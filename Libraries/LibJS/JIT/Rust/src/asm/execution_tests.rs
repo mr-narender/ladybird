@@ -462,7 +462,7 @@ fn evaluate_comparison(condition: Condition, width: Width, lhs: u64, rhs: u64) -
 #[test]
 fn branches_on_the_high_word() {
     for condition in [Condition::Equal, Condition::NotEqual] {
-        for tag in [0u16, 0x7ff9, 0xfffa, 0xffff] {
+        for tag in [0u16, 0x7ff9, 0xff7f, 0xff80, 0xfff9, 0xfffa, 0xffff] {
             for temp in [RAX, RDI] {
                 let code = assemble(|masm| {
                     let taken = masm.new_label();
@@ -870,6 +870,33 @@ fn bit_tests_and_select() {
 }
 
 #[test]
+fn branch_unless_below_both() {
+    let code = assemble(|masm| {
+        let outside = masm.new_label();
+        masm.branch32_unless_below_both(RDI, RSI, RDX, outside);
+        masm.move_imm32(RAX, 1);
+        masm.ret();
+        masm.bind(outside);
+        masm.move_imm32(RAX, 0);
+        masm.ret();
+    });
+    // SAFETY: The code takes three arguments and returns an integer.
+    let function: extern "sysv64" fn(u64, u64, u64) -> u64 = unsafe { code.function() };
+    for value in VALUES {
+        for first in VALUES {
+            for second in VALUES {
+                let below = |count| evaluate_comparison(Condition::Below, Width::W32, value, count);
+                assert_eq!(
+                    function(value, first, second),
+                    u64::from(below(first) && below(second)),
+                    "{value:#x} {first:#x} {second:#x}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn loads_and_stores() {
     type Access = extern "sysv64" fn(*mut u8, u64) -> u64;
     let mut memory = [0u8; 64];
@@ -905,8 +932,9 @@ fn loads_and_stores() {
                     let offset = (16 + index as i64 * scale_bytes + i64::from(displacement)) as usize;
                     let mut expected = read(&memory, offset, size);
                     if sign_extend {
-                        let shift = 64 - 8 * size;
-                        expected = (((expected << shift) as i64) >> shift) as u64;
+                        // NB: These loads extend to 32 bits, with zeros above.
+                        let shift = 32 - 8 * size;
+                        expected = u64::from((((expected as u32) << shift).cast_signed() >> shift).cast_unsigned());
                     }
                     // SAFETY: Offsets stay inside `memory`.
                     let base = unsafe { memory.as_mut_ptr().add(16) };
@@ -1246,6 +1274,40 @@ fn double_conversions() {
         assert_eq!(to_bits(value), value.to_bits());
         if value.is_finite() && value.abs() < 9e18 {
             assert_eq!(truncate(value), value.trunc() as i64 as u64, "{value}");
+        }
+    }
+
+    let code = assemble(|masm| {
+        let large = masm.new_label();
+        let may_branch = masm.branch_double_to_int32_modular(RAX, XMM0, large);
+        masm.move_imm64(RDX, 0);
+        masm.ret();
+        assert!(may_branch);
+        masm.bind(large);
+        masm.move_imm64(RAX, 0);
+        masm.move_imm64(RDX, 1);
+        masm.ret();
+    });
+    // SAFETY: The code implements `FromDoublePair`.
+    let to_int32: FromDoublePair = unsafe { code.function() };
+    let int64_end = 2f64.powi(63);
+    let ends = [
+        int64_end,
+        -int64_end,
+        int64_end.next_down(),
+        -int64_end.next_down(),
+        int64_end * 2.0,
+    ];
+    for value in DOUBLES.iter().copied().chain(ends) {
+        let result = to_int32(value);
+        if value.abs() < int64_end {
+            assert_eq!(
+                (result.value, result.status),
+                (u64::from(value as i64 as u32), 0),
+                "{value}"
+            );
+        } else {
+            assert_eq!(result.status, 1, "{value}");
         }
     }
 

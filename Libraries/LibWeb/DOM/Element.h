@@ -35,18 +35,6 @@
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 #include <LibWebCommon/WebIDL/Types.h>
 
-namespace Web::Animations {
-
-struct AnimationUpdateContext;
-
-}
-
-namespace Web::CSS {
-
-enum class MainEffects : u32;
-
-}
-
 namespace Web::DOM {
 
 class Element;
@@ -190,65 +178,7 @@ public:
     void set_inline_style_declarations_from_text(Utf16View text, bool text_is_value);
     void tell_style_engine_of_attribute_change(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_);
 
-    // Whether an element's display is none, with its animations and ignoring them.
-    struct DisplayNoneState {
-        bool display_is_none { true };
-        bool display_ignoring_animations_is_none { true };
-
-        static DisplayNoneState of(CSS::ComputedValues const&, CSS::InstalledStyle const&);
-    };
-    // None for an element without style.
-    [[nodiscard]] Optional<DisplayNoneState> display_none_state() const;
-    // Terminates or resumes the animations of a subtree whose display, ignoring animations, left or entered none since
-    // `before`, and clears the styles of a subtree that became display:none.
-    void apply_display_none_change(DisplayNoneState before);
-    // Terminates the animations of what is below the element in the flat tree, which its animations display no more.
-    void cancel_animations_of_hidden_flat_tree_descendants();
-    void play_or_cancel_animations_after_display_property_change();
-    // Terminates or resumes the animations of the element and of what is below it in the flat tree.
-    void play_or_cancel_animations_of_flat_tree_subtree();
-    // As above, for a subtree that may have entered the flat tree, whose animations a record that did not move has yet
-    // to plan.
-    void settle_animations_of_flat_tree_subtree(Layout::BegunRead const&, Function<void(Element&)> const& compose_element);
-    void clear_styles();
-    // Clears the style of a descendant of a display:none element, which has no box: a CSSOM read or the subtree's
-    // reveal materializes it again. The style of an SVG element visible content can reference is computed again.
-    void clear_computed_style_below_display_none(Layout::BegunRead const& read);
-    // The custom-property environment an engine-computed record was published with: the one the
-    // element inherits, or one the engine resolved over it. Nothing when it cannot be installed.
-    [[nodiscard]] RefPtr<CSS::CustomPropertyData const> custom_property_environment_of_engine_record(Layout::BegunRead const& read, u64 environment, bool& installable) const;
-    // Swaps in the style record the render side installed for the element, or for one of its synthetic
-    // pseudo-elements, in its box too. The side effects of the move are left to apply_style_main_effects().
-    void swap_in_style_record(Layout::BegunRead const& read, Optional<CSS::PseudoElement>, CSS::StyleEngineFFI::Record const* record);
     [[nodiscard]] bool has_custom_highlight_styles() const;
-    void swap_in_custom_highlight_style_record(CSS::StyleAtomID, CSS::StyleEngineFFI::Record const* record);
-    // Moves the animation subtree style generation of the element and its ancestors.
-    void note_subtree_style_moved();
-    [[nodiscard]] RefPtr<CSS::CustomPropertyData const> style_custom_property_environment(Layout::BegunRead const& read, CSS::InstalledStyle const&) const;
-    // Performs the main-side effects of the element's move from `old_style_record`, if it held one, to the style
-    // record it holds, which damages `invalidation`.
-    void apply_style_main_effects(Layout::BegunRead const& read, CSS::MainEffects, CSS::LayoutTreeRebuildRoot, CSS::RequiredInvalidationAfterStyleChange const& invalidation, CSS::InstalledStyle const& old_style);
-    // The pseudo-elements the style engine computes beside their element.
-    static constexpr Array<CSS::PseudoElement, 9> computed_pseudo_elements {
-        CSS::PseudoElement::Before,
-        CSS::PseudoElement::After,
-        CSS::PseudoElement::FirstLetter,
-        CSS::PseudoElement::Selection,
-        CSS::PseudoElement::SearchText,
-        CSS::PseudoElement::SearchTextCurrent,
-        CSS::PseudoElement::SpellingError,
-        CSS::PseudoElement::Backdrop,
-        CSS::PseudoElement::Marker,
-    };
-    // Composes the style records swapped in for those of the element's pseudo-elements the `composed` mask names, a
-    // bit at each kind: applies the plan each record decides, samples the animations over it, and runs the transition
-    // step for those the `transition_steps` mask names, against the record each held before, which
-    // `before_change_style_records` names in the order of `computed_pseudo_elements`. A pseudo-element the
-    // `displayed_before` mask names, which was displayed before its record was swapped in, ends the CSS animations and
-    // transitions it owns where the record is `display: none`.
-    CSS::RequiredInvalidationAfterStyleChange compose_style_pseudo_element_records(Layout::BegunRead const& read, u16 composed, u16 transition_steps, Array<CSS::InstalledStyle, computed_pseudo_elements.size()> const& before_change_styles, u16 displayed_before);
-
-    void set_needs_layout_tree_rebuild(Layout::BegunRead const& read, SetNeedsLayoutTreeUpdateReason, CSS::LayoutTreeRebuildRoot);
 
     Optional<CSS::PseudoElement> associated_shadow_host_pseudo_element() const;
 
@@ -292,13 +222,6 @@ public:
             return nullptr;
         return &CSS::style_record_inherited_values(groups);
     }
-    void set_computed_style(Layout::BegunRead const&, Optional<CSS::PseudoElement>, CSS::InstalledStyle);
-    // Installs `style`, which the engine just published for the element or a pseudo-element of it, without asking the
-    // engine for it.
-    void refresh_computed_style(Layout::BegunRead const&, Optional<CSS::PseudoElement>, CSS::InstalledStyle);
-    // Install the custom properties beside a pseudo-element record the style engine derived.
-    void install_engine_pseudo_element_custom_property_data(Layout::BegunRead const& read, CSS::PseudoElement, u64 environment);
-    void update_animated_properties(Badge<Web::Animations::EffectRef> const&, Optional<CSS::PseudoElement>, Web::Animations::EffectRef const&, Web::Animations::AnimationUpdateContext&);
 
     // The element that an element-reference pseudo-element of this element stands for.
     GC::Ptr<Element> referenced_element(CSS::PseudoElement) const;
@@ -357,8 +280,6 @@ public:
     inline GC::Ptr<HTML::HTMLSlotElement> assigned_slot_internal() const;
     Element* assigned_slot_in_core() const { return m_element_core.assigned_slot.ptr(); }
 
-    void set_custom_property_data(Optional<CSS::PseudoElement>, RefPtr<CSS::CustomPropertyData const>);
-    void replace_custom_property_data(Optional<CSS::PseudoElement>, RefPtr<CSS::CustomPropertyData const>, CSS::IsAnimationOverlay);
     [[nodiscard]] RefPtr<CSS::CustomPropertyData const> custom_property_data(Optional<CSS::PseudoElement>) const;
     // Whether the environment `custom_property_data()` answers is the overlay of what the element's or the
     // pseudo-element's own animations sample.
@@ -368,63 +289,19 @@ public:
     // engine reads the environment the element holds.
 
     bool style_uses_attr_css_function() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_USES_ATTR_CSS_FUNCTION); }
-    void set_style_uses_attr_css_function() { set_element_style_flag(RustFFI::ELEMENT_STYLE_USES_ATTR_CSS_FUNCTION); }
-    // A tree-counting function is answered from the element's position among its siblings, so what
-    // has to be remembered is on the parent: a child list mutation there moves the answer.
-    void set_style_uses_tree_counting_function()
-    {
-        set_element_style_flag(RustFFI::ELEMENT_STYLE_USES_TREE_COUNTING_FUNCTION);
-        if (auto parent = parent_element())
-            parent->set_child_style_uses_tree_counting_function();
-    }
     // Whether this element's own style read its place among its siblings, which is what makes its
     // computed values its own rather than a function of what decides for it.
     bool style_uses_tree_counting_function() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_USES_TREE_COUNTING_FUNCTION); }
     // Whether this element's style resolution called a custom function. Which one is not reported by
     // the substitution machinery, so an `@function` change reaches the elements that called any.
-    void set_style_uses_custom_function();
     bool style_uses_custom_function() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_USES_CUSTOM_FUNCTION); }
 
     bool style_uses_if_css_function() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_USES_IF_CSS_FUNCTION); }
-    void set_style_uses_if_css_function();
     bool style_depends_on_viewport_metrics() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_DEPENDS_ON_VIEWPORT_METRICS); }
-    void set_style_depends_on_viewport_metrics();
-    void record_engine_container_query_effects(Layout::BegunRead const&);
     bool style_depends_on_size_container_query() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY); }
-    void set_style_depends_on_size_container_query()
-    {
-        if (has_element_style_flag(RustFFI::ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY))
-            return;
-        set_element_style_flag(RustFFI::ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY);
-        publish_size_container_query_facts();
-    }
-    bool style_depends_on_style_container_query() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_DEPENDS_ON_STYLE_CONTAINER_QUERY); }
-    void set_style_depends_on_style_container_query()
-    {
-        if (has_element_style_flag(RustFFI::ELEMENT_STYLE_DEPENDS_ON_STYLE_CONTAINER_QUERY))
-            return;
-        set_element_style_flag(RustFFI::ELEMENT_STYLE_DEPENDS_ON_STYLE_CONTAINER_QUERY);
-    }
-    // Set on the element a container query selected as its query container, so a change on it knows
-    // whether anything under it was ever asking. Neither is ever cleared: a dependent that stops
-    // asking republishes nothing, and answering "maybe" costs the scan the element used to pay
-    // unconditionally.
-    void set_is_style_query_container() { set_element_style_flag(RustFFI::ELEMENT_STYLE_IS_STYLE_QUERY_CONTAINER); }
     bool is_size_query_container() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_IS_SIZE_QUERY_CONTAINER); }
-    void set_is_size_query_container()
-    {
-        if (has_element_style_flag(RustFFI::ELEMENT_STYLE_IS_SIZE_QUERY_CONTAINER))
-            return;
-        set_element_style_flag(RustFFI::ELEMENT_STYLE_IS_SIZE_QUERY_CONTAINER);
-        publish_size_container_query_facts();
-    }
-    // Tell the style engine what this element's styles asked of size query containers, which is what
-    // finds the dependents a container's new box moves.
-    void publish_size_container_query_facts();
-    void invalidate_descendant_styles_depending_on_style_container_query();
 
     bool child_style_uses_tree_counting_function() const { return has_element_core_flag(RustFFI::ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION); }
-    void set_child_style_uses_tree_counting_function() { set_element_core_flag(RustFFI::ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION, true); }
 
     HTML::TaskID queue_an_element_task(HTML::Task::Source, GC::Ref<GC::Function<void()>>, GC::Ptr<GC::Function<void()>> discard_steps = {});
 
@@ -520,7 +397,6 @@ public:
 
     bool has_element_core_flag(u8 flag) const { return m_element_core.flags & flag; }
     bool has_element_style_flag(u16 flag) const { return m_element_core.style_flags & flag; }
-    void set_element_style_flag(u16 flag) { m_element_core.style_flags |= flag; }
 
 protected:
     // Which principal box an element of a class whose box kind is in C++ asks for, before its computed style has a
@@ -546,9 +422,6 @@ protected:
     struct RareData;
 
 private:
-    void clear_custom_highlight_styles();
-
-    void install_custom_property_data(Layout::BegunRead const& read, Optional<CSS::PseudoElement>, RefPtr<CSS::CustomPropertyData const>, CSS::IsAnimationOverlay);
     void synchronize_style_attribute() const;
     bool style_attribute_is_watched_as_it_changes() const;
     Optional<size_t> find_attribute_index(Utf16FlyString const& qualified_name) const;
@@ -557,11 +430,6 @@ private:
     virtual OwnPtr<Node::RareData> create_rare_data() const override;
     RareData* element_rare_data();
     RareData const* element_rare_data() const;
-
-    void apply_computed_style_to_layout_node_if_needed(Layout::BegunRead const& read, CSS::RequiredInvalidationAfterStyleChange const&);
-    void apply_computed_pseudo_element_styles_to_layout_nodes_if_needed(Layout::BegunRead const& read, CSS::RequiredInvalidationAfterStyleChange const&);
-    void update_anchor_name_registry(CSS::ComputedValues const* old_computed_values, CSS::ComputedValues const& new_computed_values);
-    void replace_installed_style(Layout::BegunRead const&, CSS::InstalledStyle);
 
     void enqueue_an_element_on_the_appropriate_element_queue();
 
@@ -572,19 +440,10 @@ private:
         RustFFI::ElementCore m_element_core;
     };
 
-    void note_style_moved_for_animations();
-
     // The synthetic pseudo-elements of the element, as a bit for each type.
     u32 synthetic_pseudo_elements() const;
     // The style of a pseudo-element, or null if the element has no such pseudo-element.
     CSS::InstalledStyle* pseudo_element_style(CSS::PseudoElement) const;
-    // NB: The style engine already knows of a style that it installed itself.
-    enum class TellStyleEngine {
-        No,
-        Yes,
-    };
-    void replace_synthetic_pseudo_element_style(Layout::BegunRead const&, CSS::PseudoElement, CSS::InstalledStyle, TellStyleEngine);
-    void clear_synthetic_pseudo_element_style(CSS::PseudoElement);
 
     friend struct RustAttributeHooks;
     friend struct RustElementObjectHooks;

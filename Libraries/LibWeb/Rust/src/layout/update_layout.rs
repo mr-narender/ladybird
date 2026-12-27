@@ -10,7 +10,7 @@
 
 use super::commit::{CommitNotifications, FfiCommitMessageKind};
 use super::committed_layout_reads::CommittedRect;
-use super::formatting_context::{FfiLayoutHostCallbacks, LayoutStageFacts, lay_out_boundary, lay_out_root};
+use super::formatting_context::{FfiLayoutHostCallbacks, LayoutStageFacts, lay_out_boundaries, lay_out_root};
 use super::host_tables::ShellFacts;
 use super::layout_changes::{LayoutChange, LayoutWrite};
 use super::layout_node_arena::{OwedImageResources, sync_enrolled_content_for_layout};
@@ -37,6 +37,7 @@ use crate::painting::recording_slot::FlightLicense;
 use crate::painting::style_queries::{handle_value, is_abstract_image};
 use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
 use crate::stage::MainThread;
+use crate::stage_thread::StopWord;
 use std::ffi::c_void;
 
 mod main_thread_entries;
@@ -758,7 +759,8 @@ pub(crate) struct SealedRound {
 impl SealedRound {
     /// Runs the round over `state` in the frame's flight, where its layout is not up to date. The flight reaches nothing
     /// of the host, so a length only the host resolves leaves the layout for the host to lay out again.
-    pub(crate) fn run(self, state: &mut ArenaHandle) -> Option<FlownRound> {
+    /// A host that waits for the frame, as `stop` says, updates the visual contexts itself.
+    pub(crate) fn run(self, state: &mut ArenaHandle, stop: &StopWord) -> Option<FlownRound> {
         if state
             .arena()
             .layout_is_up_to_date(self.job.facts.document_needs_layout_tree_build)
@@ -767,6 +769,9 @@ impl SealedRound {
         }
         let mut answer = self.job.run(state);
         answer.prepare_committed_layout_for_rendering(state.arena_mut());
+        if !stop.is_said() && answer.committed_layout_of_the_same_tree() {
+            crate::painting::paint_passes::update_visual_contexts_in_flight(state.arena_mut());
+        }
         let rebuilds_tree = self.rebuilds_tree || answer.build.is_some();
         Some(FlownRound { answer, rebuilds_tree })
     }
@@ -1025,9 +1030,7 @@ impl LayoutRoundJob {
                 // NB: A build whose changes left no box to lay out again lays nothing out.
                 if !planned.is_empty() {
                     sync_enrolled_content_for_layout(state.arena_mut());
-                    for boundary in planned {
-                        answer.commits.push(lay_out_boundary(state, boundary, stage));
-                    }
+                    lay_out_boundaries(state, planned, stage, &mut answer.commits);
                 }
                 answer.end = LayoutRoundEnd::PartialLayout;
                 return answer;
@@ -1120,6 +1123,16 @@ impl LayoutRoundAnswer {
         self.commits
             .iter()
             .any(CommitNotifications::awaits_container_query_evaluation)
+    }
+
+    /// Whether the round committed a layout, of a tree whose viewport the round's build did not replace: the host
+    /// resets the paint state of a replaced tree.
+    fn committed_layout_of_the_same_tree(&self) -> bool {
+        matches!(self.end, LayoutRoundEnd::PartialLayout | LayoutRoundEnd::FullLayout)
+            && self
+                .build
+                .as_ref()
+                .is_none_or(|(replaced_viewport, built)| *replaced_viewport == built.outcome.viewport)
     }
 
     /// Prepares `arena` for rendering where the round committed a layout, as the host's commit of it asks, so that the

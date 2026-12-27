@@ -72,6 +72,7 @@ use crate::runtime::function_environment::{
 };
 use crate::runtime::object::{ObjectMethods, PropertyKind};
 use crate::runtime::proxy_object::ProxyObject;
+use crate::runtime::shape::{ROOM_FOR_MORE_PROPERTIES, shape_flag};
 use crate::runtime::value_storage;
 
 // JIT code compresses and decodes the compressed cell pointers of cells like the runtime does.
@@ -222,6 +223,9 @@ fn runtime_layout() -> RuntimeLayout {
         //     elements.
         named_properties_capacity: -(INDEXED_ELEMENTS_HEADER_SIZE as i32),
         shape_property_count: offset(offset_of!(Shape, property_count)),
+        shape_flags: offset(offset_of!(Shape, flags)),
+        shape_flag_objects_outgrow_storage: shape_flag::OBJECTS_OUTGROW_STORAGE,
+        room_for_more_properties: ROOM_FOR_MORE_PROPERTIES as u8,
         typed_array_cached_data_offset: offset(offset_of!(TypedArrayBase, window.cached_data_offset)),
         typed_array_cached_data_offset_invalid: TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID as u64,
         typed_array_array_length: offset(offset_of!(TypedArrayBase, window.length.length)),
@@ -285,6 +289,9 @@ fn runtime_layout() -> RuntimeLayout {
         array_iterator_kind: offset(offset_of!(ArrayIterator, iteration_kind)),
         array_iterator_kind_value: PropertyKind::Value as u8,
         proxy_object_class: core::ptr::from_ref(ProxyObject::CLASS) as u64,
+        proxy_target: offset(ProxyObject::TARGET_OFFSET),
+        proxy_handler: offset(ProxyObject::HANDLER_OFFSET),
+        proxy_is_revoked: offset(ProxyObject::IS_REVOKED_OFFSET),
         date_class: core::ptr::from_ref(Date::CLASS) as u64,
         date_value: offset(offset_of!(Date, date_value)),
         data_view_class: core::ptr::from_ref(DataView::CLASS) as u64,
@@ -545,6 +552,8 @@ pub fn runtime_info(
         finish_async_call: jit_function_address!(super::calls::libjs_jit_finish_async_call),
         prepare_construct: jit_function_address!(super::calls::libjs_jit_prepare_construct),
         construct_result_error: jit_function_address!(super::calls::libjs_jit_construct_result_error),
+        proxy_get_may_report_any_value: jit_function_address!(super::calls::libjs_jit_proxy_get_may_report_any_value),
+        check_proxy_get_result: jit_function_address!(super::calls::libjs_jit_check_proxy_get_result),
         finish_direct_construct: jit_function_address!(super::calls::libjs_jit_finish_direct_construct),
         construct_stub: 0,
         construct_this: jit_function_address!(super::calls::libjs_jit_construct_this),

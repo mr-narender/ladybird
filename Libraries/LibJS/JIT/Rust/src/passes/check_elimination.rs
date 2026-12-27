@@ -646,13 +646,13 @@ fn visit_value_branch<'f>(
 /// (or shape) the node accesses, and nothing else.
 fn accesses_properties(op: &Op, index: usize) -> bool {
     match op {
-        Op::CheckObject | Op::CellAddress | Op::InitializeNamed { .. } => index == 0,
+        Op::CheckObject | Op::CellAddress => index == 0,
         Op::CheckShape { .. }
         | Op::ShapeSwitch { .. }
         | Op::LoadNamed { .. }
         | Op::CheckAccessorFunction { .. }
         | Op::LoadAccessorFunction { .. } => true,
-        Op::StoreNamed { .. } | Op::AddNamed { .. } => index != 1,
+        Op::InitializeNamed { .. } | Op::StoreNamed { .. } | Op::AddNamed { .. } => index != 1,
         _ => false,
     }
 }
@@ -748,10 +748,11 @@ fn visit_node(graph: &mut Graph, node_id: NodeId, facts: &mut Facts, decisions: 
                 || facts.is_checked_value(value, expected) && can_remove_check(facts, value, Some(Established::Value));
             if !remove {
                 facts.set_checked_value(value, expected);
-                // A checked load of a property or a global binding makes it
-                // known to hold the constant.
-                if let Some(location @ (Location::Named { .. } | Location::GlobalBinding { .. })) =
-                    loaded_location(graph, decisions, value)
+                // A checked load of a property or a binding makes it known
+                // to hold the constant.
+                if let Some(
+                    location @ (Location::Named { .. } | Location::GlobalBinding { .. } | Location::Binding { .. }),
+                ) = loaded_location(graph, decisions, value)
                     && facts.contents(location) == Some(value)
                 {
                     let constant = graph.constant(expected);

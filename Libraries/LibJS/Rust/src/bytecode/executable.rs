@@ -9,7 +9,7 @@ use core::cell::{Cell, OnceCell, RefCell};
 use core::ptr::NonNull;
 use std::collections::HashMap;
 use std::io::Write;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use ak::Utf16FlyString;
@@ -56,6 +56,7 @@ use crate::layout::value::Value;
 use crate::layout_forward::FlyStringSlot;
 use crate::runtime::array::Array;
 use crate::runtime::big_int::{BigInt, SignedBigInteger};
+use crate::runtime::ecmascript_regex::EcmaScriptRegex;
 use crate::runtime::environment_shape::EnvironmentShape;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_key::PropertyKey;
@@ -76,6 +77,8 @@ pub struct PropertyLookupCacheEntryData {
     pub entry_type: PropertyLookupCacheEntryType,
     pub property_offset: u32,
     pub writes_data_property: bool,
+    /// See PropertyLookupCacheEntry::base_is_object.
+    pub base_is_object: bool,
     pub new_shape: Option<Gc<Shape>>,
     pub shape: Option<ShapeKey>,
     pub prototype: Option<Gc<Object>>,
@@ -91,6 +94,7 @@ impl Default for PropertyLookupCacheEntryData {
             entry_type: PropertyLookupCacheEntryType::Empty,
             property_offset: 0,
             writes_data_property: false,
+            base_is_object: false,
             new_shape: None,
             shape: None,
             prototype: None,
@@ -119,7 +123,8 @@ impl PropertyLookupCacheEntryData {
             PropertyLookupCacheEntryType::ChangeOwnProperty
             | PropertyLookupCacheEntryType::GetOwnProperty
             | PropertyLookupCacheEntryType::GetMissingProperty
-            | PropertyLookupCacheEntryType::MissingOwnProperty => same_shape,
+            | PropertyLookupCacheEntryType::MissingOwnProperty
+            | PropertyLookupCacheEntryType::GetThroughProxy => same_shape,
             PropertyLookupCacheEntryType::ChangePropertyInPrototypeChain
             | PropertyLookupCacheEntryType::GetPropertyInPrototypeChain => {
                 same_shape && self.prototype == other.prototype
@@ -153,6 +158,7 @@ impl PropertyLookupCacheEntry {
             property_offset: Cell::new(0),
             shape_dictionary_generation: Cell::new(0),
             writes_data_property: Cell::new(false),
+            base_is_object: Cell::new(false),
             new_shape: Cell::new(None),
             shape: Cell::new(None),
             prototype: Cell::new(None),
@@ -168,6 +174,7 @@ impl PropertyLookupCacheEntry {
             property_offset: Cell::new(data.property_offset),
             shape_dictionary_generation: Cell::new(data.shape.map_or(0, |key| key.dictionary_generation)),
             writes_data_property: Cell::new(data.writes_data_property),
+            base_is_object: Cell::new(data.base_is_object),
             new_shape: Cell::new(data.new_shape),
             shape: Cell::new(data.shape.map(|key| key.shape)),
             prototype: Cell::new(data.prototype),
@@ -182,6 +189,7 @@ impl PropertyLookupCacheEntry {
             entry_type: self.entry_type.get(),
             property_offset: self.property_offset.get(),
             writes_data_property: self.writes_data_property.get(),
+            base_is_object: self.base_is_object.get(),
             new_shape: self.new_shape.get(),
             shape: self.shape_key(),
             prototype: self.prototype.get(),
@@ -197,6 +205,7 @@ impl PropertyLookupCacheEntry {
         self.shape_dictionary_generation
             .set(data.shape.map_or(0, |key| key.dictionary_generation));
         self.writes_data_property.set(data.writes_data_property);
+        self.base_is_object.set(data.base_is_object);
         self.new_shape.set(data.new_shape);
         self.shape.set(data.shape.map(|key| key.shape));
         self.prototype.set(data.prototype);
@@ -565,7 +574,11 @@ impl PropertyLookupCache {
 
         if let Some(data) = self.monomorphic_data() {
             let old_entry = data.entry.get();
-            if old_entry.entry_type == PropertyLookupCacheEntryType::Empty {
+            // NB: An entry for proxies makes way for any other, so only monomorphic caches have one.
+            if matches!(
+                old_entry.entry_type,
+                PropertyLookupCacheEntryType::Empty | PropertyLookupCacheEntryType::GetThroughProxy
+            ) {
                 data.entry.set(new_entry);
                 return;
             }
@@ -1390,6 +1403,10 @@ struct ExecutableRareData {
     /// The breakpoints of the debugger at the offsets of the instructions it pauses before.
     #[gc(untraced)]
     debugger_breakpoint_sites: RefCell<HashMap<u32, DebuggerBreakpointSite, foldhash::fast::RandomState>>,
+    /// The compiled regexes of the regular expression literals evaluated more than once, at the offsets of their
+    /// instructions. Only the RegExp objects and the VM's cache of regexes keep them.
+    #[gc(untraced)]
+    regexes_of_literals: RefCell<HashMap<u32, Weak<EcmaScriptRegex>, foldhash::fast::RandomState>>,
     template_object_caches: ThinSlice<Gc<TemplateObjectCache>>,
     object_property_iterator_caches: ThinSlice<ObjectPropertyIteratorCache>,
     class_blueprints: ThinSlice<ClassBlueprint>,
@@ -2055,6 +2072,25 @@ impl Executable {
         self.rare_data.get_or_init(ExecutableRareData::default)
     }
 
+    /// The compiled regex of the regular expression literal at `bytecode_offset`: the one it had the last time, as long
+    /// as something keeps it, or else what `find` returns.
+    pub(crate) fn regex_of_literal(
+        &self,
+        bytecode_offset: u32,
+        find: impl FnOnce() -> Option<Rc<EcmaScriptRegex>>,
+    ) -> Option<Rc<EcmaScriptRegex>> {
+        let known = self.rare_data.get().and_then(|rare_data| {
+            let regexes = rare_data.regexes_of_literals.borrow();
+            regexes.get(&bytecode_offset).and_then(Weak::upgrade)
+        });
+        known.or_else(|| {
+            let regex = find()?;
+            let mut regexes = self.rare_data().regexes_of_literals.borrow_mut();
+            regexes.insert(bytecode_offset, Rc::downgrade(&regex));
+            Some(regex)
+        })
+    }
+
     pub fn add_debugger_breakpoint(&self, bytecode_offset: u32, breakpoint_id: BreakpointID) {
         let mut sites = self.rare_data().debugger_breakpoint_sites.borrow_mut();
         let site = sites.entry(bytecode_offset).or_default();
@@ -2557,6 +2593,20 @@ fn constant_value(vm: &Vm, constant: &ConstantValue) -> Value {
             let function = match operation {
                 AbstractOperationKind::ArraySpeciesCreate => {
                     return Value::from_object(intrinsics.array_species_create_abstract_operation_function(vm));
+                }
+                AbstractOperationKind::CloseArrayIteratorAndThrow => {
+                    return Value::from_object(
+                        intrinsics.close_array_iterator_and_throw_abstract_operation_function(vm),
+                    );
+                }
+                AbstractOperationKind::CopyPackedArray => {
+                    return Value::from_object(intrinsics.copy_packed_array_abstract_operation_function(vm));
+                }
+                AbstractOperationKind::TypedArraySpeciesCreate => {
+                    return Value::from_object(intrinsics.typed_array_species_create_abstract_operation_function(vm));
+                }
+                AbstractOperationKind::ValidateTypedArray => {
+                    return Value::from_object(intrinsics.validate_typed_array_abstract_operation_function(vm));
                 }
                 AbstractOperationKind::AsyncIteratorClose => {
                     intrinsics.async_iterator_close_abstract_operation_function(vm)

@@ -16,7 +16,6 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use ak::{Utf16FlyString, Utf16String};
 use indexmap::IndexSet;
-use libfetch_rust::infrastructure::http::request::ReferrerPolicy as RequestReferrerPolicy;
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, GcWeak, MarkedVec, PropertyDescriptor, PropertyKey,
     RecordedCell, Trace, Value, Vm, is_host_instance_of,
@@ -36,6 +35,8 @@ use libweb_rust::html::tokenized_features::{
 };
 use libweb_rust::html::web_view_hints::web_view_hints_from_tokenized_features;
 use libweb_rust::html::window::WindowCore;
+use libwebcommon_rust::html::url_length::is_url_too_long_to_navigate_to;
+use libwebcommon_rust::referrer_policy::ReferrerPolicy as RequestReferrerPolicy;
 
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::conversions::{CppInterface, UsvString};
@@ -76,10 +77,11 @@ use crate::html::message_event::{MessageEvent, MessageEventInit, MessageEventSou
 use crate::html::message_port::{MessagePort, StructuredSerializeOptions};
 use crate::html::mime_type::MimeType;
 use crate::html::navigable::{
-    CppNavigable, NavigablesByTargetName, document_tree_child_navigable_target_name_property_set,
+    CppNavigable, NavigablesByTargetName, SameDocumentNavigationKind,
+    document_tree_child_navigable_target_name_property_set, perform_url_and_history_update_steps,
 };
 use crate::html::navigable_scrolling::{ScrollBehavior, window_scroll};
-use crate::html::navigation::{Navigation, SameDocumentNavigationKind, perform_url_and_history_update_steps};
+use crate::html::navigation::Navigation;
 use crate::html::navigator::Navigator;
 use crate::html::plugin::Plugin;
 use crate::html::scripts::about_blank;
@@ -1753,7 +1755,10 @@ pub(crate) fn window_open_steps(
         // NB: The hints that the rules for choosing a navigable take do this as the top-level traversable is created.
 
         // 3. If urlRecord is null, then set urlRecord to a URL record representing about:blank.
-        let url_record = url_record.unwrap_or_else(about_blank);
+        // AD-HOC: Do the same for a URL that's too long.
+        let url_record = url_record
+            .filter(|url| !is_url_too_long_to_navigate_to(url))
+            .unwrap_or_else(about_blank);
 
         // 4. If urlRecord matches about:blank, then perform the URL and history update steps given targetNavigable's active document and urlRecord.
         if url_matches_about_blank(&url_record) {
@@ -1770,8 +1775,9 @@ pub(crate) fn window_open_steps(
             );
 
             perform_url_and_history_update_steps(
+                vm,
                 &active_document,
-                &url_record,
+                url_record,
                 None,
                 HistoryHandlingBehavior::Replace,
                 SameDocumentNavigationKind::UrlAndHistoryUpdateOfCreation,

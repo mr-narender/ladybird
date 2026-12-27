@@ -540,15 +540,6 @@ bool Node::needs_layout_tree_update() const
     return identity != 0 && marks && Layout::RustFFI::render_state_needs_layout_tree_update(marks, identity.value());
 }
 
-u8 Node::layout_tree_update_reuse_reasons() const
-{
-    auto identity = style_node_id();
-    auto* marks = layout_tree_update_marks_of(document());
-    if (identity == 0 || !marks)
-        return 0;
-    return Layout::RustFFI::render_state_layout_tree_update_reuse_reasons(marks, identity.value());
-}
-
 // Whether the reason describes a mutation that only affects the node's children and can never
 // change the node's own box kind, so a rebuild on a partial relayout boundary stays confined
 // to its subtree. Reasons not classified here forfeit partial relayout for their mutations.
@@ -1146,6 +1137,8 @@ void RustFFI::web_dom_set_needs_layout_update(Node* node, LayoutUpdateReason rea
             return SetNeedsLayoutReason::HTMLVideoElementNaturalDimensionsChanged;
         case LayoutUpdateReason::ImplicitAnchorChange:
             return SetNeedsLayoutReason::ImplicitAnchorChange;
+        case LayoutUpdateReason::KeyframeEffect:
+            return SetNeedsLayoutReason::KeyframeEffect;
         case LayoutUpdateReason::MathMLAttributeChange:
             return SetNeedsLayoutReason::MathMLAttributeChange;
         case LayoutUpdateReason::SVGResourceElementAttributeChange:
@@ -1165,14 +1158,22 @@ void RustFFI::web_dom_set_needs_layout_tree_update(Node* node, LayoutTreeUpdateR
         switch (reason) {
         case LayoutTreeUpdateReason::CharacterDataReplaceData:
             return SetNeedsLayoutTreeUpdateReason::CharacterDataReplaceData;
+        case LayoutTreeUpdateReason::KeyframeEffect:
+            return SetNeedsLayoutTreeUpdateReason::KeyframeEffect;
         case LayoutTreeUpdateReason::NodeInsertBefore:
             return SetNeedsLayoutTreeUpdateReason::NodeInsertBefore;
         case LayoutTreeUpdateReason::NodeInsertBeforeWithDisplayContents:
             return SetNeedsLayoutTreeUpdateReason::NodeInsertBeforeWithDisplayContents;
         case LayoutTreeUpdateReason::NodeRemove:
             return SetNeedsLayoutTreeUpdateReason::NodeRemove;
+        case LayoutTreeUpdateReason::PseudoElementChange:
+            return SetNeedsLayoutTreeUpdateReason::PseudoElementChange;
+        case LayoutTreeUpdateReason::SVGResourceReferenceChange:
+            return SetNeedsLayoutTreeUpdateReason::SVGResourceReferenceChange;
         case LayoutTreeUpdateReason::StyleChange:
             return SetNeedsLayoutTreeUpdateReason::StyleChange;
+        case LayoutTreeUpdateReason::StyleRebuild:
+            return SetNeedsLayoutTreeUpdateReason::StyleRebuild;
         case LayoutTreeUpdateReason::TableCellSpanAttribute:
             return SetNeedsLayoutTreeUpdateReason::TableCellSpanAttribute;
         case LayoutTreeUpdateReason::WhitespaceTextBoxChange:
@@ -2103,7 +2104,11 @@ void web_html_canvas_element_finalize(Node* canvas);
 extern "C" Node* web_html_create_the_browsing_context_and_document_of_a_container(Node* embedder);
 
 // Defined in Bindings/Rust/src/html/navigable.rs.
-extern "C" void web_html_inform_the_navigation_api_about_aborting_navigation(HTML::LocalNavigable*);
+extern "C" {
+void web_html_inform_the_navigation_api_about_aborting_navigation(HTML::LocalNavigable*);
+void web_html_perform_url_and_history_update_steps_of_creation(Node* document, URL::FFI::RustUrl const*);
+void web_html_local_navigable_reload(HTML::LocalNavigable*);
+}
 
 // Defined in Bindings/Rust/src/html/window.rs.
 extern "C" {
@@ -2266,6 +2271,8 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .finalize_canvas = web_html_canvas_element_finalize,
         .create_a_new_browsing_context_and_document = web_html_create_the_browsing_context_and_document_of_a_container,
         .inform_the_navigation_api_about_aborting_navigation = web_html_inform_the_navigation_api_about_aborting_navigation,
+        .perform_url_and_history_update_steps_of_creation = web_html_perform_url_and_history_update_steps_of_creation,
+        .reload = web_html_local_navigable_reload,
         .has_transient_activation = web_html_has_transient_activation,
         .consume_user_activation = web_html_consume_user_activation,
     },

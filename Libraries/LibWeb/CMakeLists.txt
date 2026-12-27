@@ -11,7 +11,6 @@ set(SOURCES
     Bindings/Wrappable.cpp
     Bindings/WrapperWorld.cpp
     Clipboard/Clipboard.cpp
-    Compositor/Canvas2DStreamFFI.cpp
     Compositor/CompositorConnection.cpp
     Compositor/CompositorHost.cpp
     Compositor/NavigablePresenter.cpp
@@ -24,7 +23,6 @@ set(SOURCES
     CSS/ComputedValues.cpp
     CSS/RustDeclarationBlock.cpp
     CSS/CountersSet.cpp
-    CSS/CustomPropertyRegistration.cpp
     CSS/CSS.cpp
     CSS/CSSStyleProperties.cpp
     CSS/CustomPropertyData.cpp
@@ -153,6 +151,7 @@ set(SOURCES
     HTML/CustomElements/CustomElementRegistry.cpp
     HTML/DecodedImageData.cpp
     HTML/DedicatedWorkerGlobalScope.cpp
+    HTML/DirectiveState.cpp
     HTML/DocumentState.cpp
     HTML/DOMParser.cpp
     HTML/DragDataStore.cpp
@@ -510,7 +509,7 @@ generate_rust_ffi_headers(
         StyleEngineRustFFI.h
         Layout/TreeBuilderRustFFI.h
         Layout/LayoutRustFFI.h
-        Compositor/RenderClockRustFFI.h
+        Compositor/CompositorRustFFI.h
         Animations/RustFFI.h
         DOM/RustFFI.h
         DOM/Attr.h

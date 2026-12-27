@@ -36,11 +36,13 @@ saw into speculation, and leaves to the interpreter wherever a speculation fails
 
 ## 3. The IR
 
-A `Graph` is a list of blocks in linear order. Every block has phis, a body of nodes and exactly
-one control node. Nodes live in one arena and are named by `NodeId`. Constants belong to no block
-and are rematerialized at every use. Every value has a representation (`Repr`): tagged, int32,
-float64, bool or pointer. Cold blocks hold code that rarely runs (slow paths of checks); they come last
-in the final block order.
+A `Graph` is a list of blocks in linear order. Every block has phis, a body of nodes and exactly one
+control node. Nodes live in one arena and are named by `NodeId`. Constants belong to no block and
+are rematerialized at every use. Every value has a representation (`Repr`): tagged, int32, float64,
+bool or pointer. The register of an int32 has zeros above its low 32 bits, so it is an index as it
+is: lowerings whose code leaves something else there extend their output (see
+`lowering_info::zero_extends_int32_output()`), and `verify-ir` checks every one at run time. Cold
+blocks hold code that rarely runs (slow paths of checks); they come last in the final block order.
 
 Blocks without predecessors are entries: block 0, the on-stack replacement entries, the resume
 entries of generators (section 4.1) and the catch entries of exception handlers (section 4.2). Every
@@ -205,6 +207,7 @@ names every op.
 | CheckNoAlias | Exits if two tagged values have the same bits. Loop invariant code motion uses it to keep a store from changing a hoisted load. |
 | Refine | Input 0, refined by the edge of a branch on the same condition and inputs: at the head of the block only that edge reaches (section 3.2). Never moved; gone before register allocation. |
 | CheckBounds | Exits unless the index (input 0) is below the count (input 1), unsigned. The value is the index, refined. |
+| CheckBothBounds | Like `CheckBounds`, with two counts (inputs 1 and 2), which the index must both be below. |
 | CheckTypedArrayStorage | Exits unless the storage offset of a typed array (input 0) is valid. Typed arrays whose length the snapshot knows to be fixed use it as a constant past this check, so accesses with a constant index rely on it alone. The value is the offset, refined. |
 | CheckNotHole | Exits at holes (the empty value). The value is input 0, refined. |
 | CheckInitialized | Exits unless the binding or local variable (input 0) is initialized (not the empty value). The value is input 0, refined. |
@@ -217,6 +220,8 @@ names every op.
 | AddNamed | Adds a property to a fresh object and gives it the new shape. |
 | LoadAccessorFunction | The getter or setter of an accessor property. |
 | LoadDirectGetter | Reads a field after checking the getter and receiver class. Exits where the getter needs to run. After an exit at the access, `CallNativeAccessor` tries the same load with a native call as its fallback. |
+| LoadProxyHandler | The handler of a proxy as an object value. Exits if the proxy is revoked, which any code may do to it. |
+| LoadProxyTarget | The target of a proxy as an object value, which never changes. |
 | HasInPrototypeChain | Whether input 1 is on input 0's prototype chain (the loop of OrdinaryHasInstance and of `Object.prototype.isPrototypeOf`). |
 | LoadElementAt, StoreElementAt | An element of a known elements kind at an index in bounds, without checks; holes load as the empty value. Typed arrays load int32 or float64 and store int32 (integer kinds) or float64; their accesses take the `TypedArrayDataAddress` of the typed array in place of the object, and address their element at it plus the zero-extended index, scaled. They also take the address of the typed array as their last input, which no code reads: it keeps the typed array alive up to the access (see 3.5). |
 | LoadDataViewValue | A value of a known type in the bytes of a DataView, from a byte index in bounds back to its first byte, without checks, in the byte order of a flag input (big-endian where it is zero): its bytes are swapped where the order is not that of the target, behind a branch where the flag is not constant. Integers load as the int32 of their bits, floats as float64. It takes the `TypedArrayDataAddress` and the address of the DataView, like typed array element accesses. |
@@ -287,7 +292,7 @@ names every op.
 | SlowPathOutput | A further output of the `CallSlowPath` right before it, which is its input (the verifier checks that it follows it). |
 | Generic | One instruction through its slow path, on frame memory only. Left for instructions that read the whole frame (`eval`, `CreateArguments`, ...) and reads of an arguments object never created. |
 | **Control** | |
-| Jump, Branch, BranchTruthy, BranchOnPc | Unconditional and conditional control flow. `Branch` conditions include `ElementsKind` (as `CheckElements` checks), `IndexInBounds` (as `CheckBounds` checks), `MagicalLength`, `Extensible`, `ArrayIterator` (whether an object is an array iterator over values), `ProxyObject`, `Date` (as `CheckDate` checks), `DataView` and `TypedArray` (as `CheckTypedArray` checks). Code generation fuses a probe with the branch on its result where the result is not live into the branch's target for failure. |
+| Jump, Branch, BranchTruthy, BranchOnPc | Unconditional and conditional control flow. `Branch` conditions include `ElementsKind` (as `CheckElements` checks), `IndexInBounds` (as `CheckBounds` checks), `IndexInBothBounds` (as `CheckBothBounds` checks), `MagicalLength`, `Extensible`, `ArrayIterator` (whether an object is an array iterator over values), `ProxyObject`, `Date` (as `CheckDate` checks), `DataView` and `TypedArray` (as `CheckTypedArray` checks). Code generation fuses a probe with the branch on its result where the result is not live into the branch's target for failure. |
 | ShapeSwitch | Continues at the case of the object's shape; exits for other shapes. Each case starts with a `Refine` on `Shape` of the object. |
 | Return | Returns input 0. |
 | Exit | Exits to the interpreter unconditionally. |
@@ -352,7 +357,7 @@ object or a virtual object to create), and the virtual objects.
 | `Exit(reason)` | exits | Writes the frames (Full mode), records the reason so recompiles do not repeat the speculation, and resumes in the interpreter. |
 | `Leave` | a slow path or call that did not continue in compiled code (a throw, a return through the interpreter) | Writes the frames that are still on the stack; nothing is counted. |
 | `Publish` | a slow path or call in an inlined callee that runs in the inlined frames, where compiled code cannot write a header value itself | Pushes the inlined frames with their headers only (Header mode: function, `this`, arguments, pc), uninitialized; the slow path runs in the innermost one, and compiled code pops them if it continues. Compiled code publishes the same headers inline everywhere else. |
-| `Call` | a call in an inlined callee, which runs without the inlined frames | Describes the inlined frames for stack walks (View mode); materializes them for the call's slow paths (Full mode). |
+| `Call` | a call in an inlined callee, which runs without the inlined frames | Describes the inlined frames for stack walks (View mode), also while the interpreter runs the callee; materializes them for the call's slow paths, and once the callee threw (Full mode). |
 
 The **translator** (`jit/translate.rs`) is the only code that turns compiled state into
 interpreter state. Full mode writes interpreter frames; Header mode pushes the frames of inlined
@@ -510,6 +515,7 @@ unreachable. Each one keeps the graph valid (`passes/verify.rs`), and IR tests i
 | Refinement removal | Every use of a refined value becomes a use of the value itself; `Refine` nodes go away and checks lose their values; value numbering then merges what differed only in refinements (section 3.2), and dead code elimination removes what only the merged checks' frame states kept alive. |
 | Frame initialization | Moves `InitializeFrame` to the first node that observes the frame's slots on each path, and puts `PublishFrame` before nodes that only need the frame visible (allocations, calls in inlined callees) where it may not be yet. |
 | Frame state cleanup | Drops the frame states no node uses. |
+| Bounds fusion | A check of an index against the smaller of two bounds, which nothing else uses, compares the index with each of them, which takes one comparison less than finding the smaller one. |
 | Cold block layout | Moves the cold blocks after all others. |
 
 ## 7. Register allocation
@@ -522,15 +528,14 @@ or anywhere, its stack slot included), where its output goes (a register or the 
 how many temps it takes (with a comment saying what each is for), what its code clobbers beyond
 those (nothing; the caller-saved registers that hold no value living across it, for nodes whose out
 of line code calls the runtime saving the registers of both classes that do; or every caller-saved
-register, for calls), whether its
-output may take the register of its first input where that dies, and which parts of the JIT frame it
-uses (the saves area, the operand record). The register allocator, its verifier and the frame layout
-read it instead of keeping lists of ops of their own. In debug builds and with `verify-ir`, code
-generation checks the lowerings against it: each lowering takes exactly the temps it declares
-(through `Codegen::temp()`, also on paths that do not use them), and only nodes that declare it use
-the saves area. The verifier of the allocation checks that every node got the temps it declares,
-that inputs of a fixed register are in it, and that no value an exit needs is in the node's output
-register.
+register, for calls), whether its output may take the register of its first input, or of either
+operand, where that dies, and which parts of the JIT frame it uses (the saves area, the operand
+record). The register allocator, its verifier and the frame layout read it instead of keeping lists
+of ops of their own. In debug builds and with `verify-ir`, code generation checks the lowerings
+against it: each lowering takes exactly the temps it declares (through `Codegen::temp()`, also on
+paths that do not use them), and only nodes that declare it use the saves area. The verifier of the
+allocation checks that every node got the temps it declares, that inputs of a fixed register are in
+it, and that no value an exit needs is in the node's output register.
 
 A value loaded from one of `Graph::unwritten_slots` has that frame slot as its home
 (`regalloc::frame_home()`): it gets no spill slot and no store after its definition, and wherever
@@ -540,10 +545,18 @@ reads it through the compiled function's frame the entry saved, since the frame 
 holds another frame. The verifier names the value of such a slot by the slot, which holds it
 everywhere, and reports stores to it.
 
+A loop leaves values that it only carries through in their stack slots, where they have one anyway or
+where the values live in the loop do not all fit in the registers. Otherwise each iteration would
+store or load them for nothing.
+
 To be written: the forward walk, spills at definition, merges and their state predecessor, cold
 blocks, the verifier.
 
 ## 8. Code generation and the runtime interface
+
+The code of blocks is in their linear order, but that of one block that jumps back to a loop header,
+if it is not cold, comes right before the code of the header and falls into it where possible
+(`codegen::code_order()`), which saves a jump in each iteration.
 
 To be written: per-op lowering, slow path calling conventions and the operand record, the call
 stub, cache probes, the allocation contract, the entry and exit stubs.

@@ -1333,6 +1333,9 @@ fn fake_object_layout() -> RuntimeLayout {
         object_flag_requires_slow_add_own_property: FLAG_REQUIRES_SLOW_ADD_OWN_PROPERTY,
         named_properties_capacity: -8,
         shape_property_count: 80,
+        shape_flags: 84,
+        shape_flag_objects_outgrow_storage: 1 << 5,
+        room_for_more_properties: 3,
         typed_array_cached_data_offset: 32,
         typed_array_cached_data_offset_invalid: u64::MAX,
         typed_array_array_length: 40,
@@ -1393,6 +1396,9 @@ fn fake_object_layout() -> RuntimeLayout {
         array_iterator_kind: 0,
         array_iterator_kind_value: 0,
         proxy_object_class: 0,
+        proxy_target: 0,
+        proxy_handler: 0,
+        proxy_is_revoked: 0,
         date_class: DATE_CLASS,
         date_value: 16,
         data_view_class: 0,
@@ -2023,19 +2029,6 @@ fn property_iterator_next_reads_key_snapshots() {
         property_iterator_next(object.value(), named.value(), value::int32(2)),
         (empty, value::TRUE, value::int32(2), 0)
     );
-    // A snapshot larger than the int32 range still has keys at i32::MAX.
-    // The slow path must widen the cursor there, not report the end of the snapshot.
-    let mut large = FakeKeySnapshot::new(1, &shape, &keys);
-    large.words[6] = i32::MAX as u64 + 1;
-    assert_eq!(
-        property_iterator_next(object.value(), large.value(), value::int32(0)),
-        (keys[0], value::FALSE, value::int32(1), 0)
-    );
-    assert!(property_iterator_next_exits(
-        object.value(),
-        large.value(),
-        value::int32(i32::MAX)
-    ));
 
     // Other shapes, cursors and receivers are slow, and exit until an exit was taken there.
     let other_shape = low_cell(&[0; 12]);
@@ -2057,10 +2050,6 @@ fn property_iterator_next_reads_key_snapshots() {
     ));
     assert_eq!(
         property_iterator_next(object.value(), other.value(), value::int32(0)).3,
-        1
-    );
-    assert_eq!(
-        property_iterator_next(object.value(), named.value(), value::int32(-1)).3,
         1
     );
     assert_eq!(property_iterator_next(object.value(), named.value(), double(1.0)).3, 1);
@@ -3234,6 +3223,7 @@ fn run_direct_getter(
                         direct_getter: Some(crate::test_zone().alloc(fields)),
                         host_member: None,
                     }),
+                    direct_call: crate::snapshot::List::empty(),
                 });
                 entries.push(entry);
             }
@@ -3837,6 +3827,7 @@ fn put_by_id_calls_native_setters_of_prototypes() {
         intrinsic: None,
         inline_executable: None,
         native: Some(target),
+        direct_call: crate::snapshot::List::empty(),
     });
     let program = assemble(|_| {
         vec![

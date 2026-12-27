@@ -25,20 +25,20 @@
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibFetch/Loader/GeneratedPagesLoader.h>
 #include <LibGC/RootVector.h>
+#include <LibURL/RustIntegration.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/FontComputer.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/PseudoElement.h>
 #include <LibWeb/CSS/SerializationMode.h>
 #include <LibWeb/Compositor/CompositorHost.h>
-#include <LibWeb/Compositor/RenderClock.h>
+#include <LibWeb/Compositor/CompositorRustFFI.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentFragment.h>
 #include <LibWeb/DOM/DocumentLoading.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ElementFactory.h>
-#include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/Editing/EditingHistory.h>
@@ -51,7 +51,6 @@
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/DocumentState.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLBRElement.h>
 #include <LibWeb/HTML/HTMLHtmlElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
@@ -93,7 +92,6 @@
 #include <LibWeb/Platform/Timer.h>
 #include <LibWeb/Selection/Selection.h>
 #include <LibWeb/UIEvents/EventNames.h>
-#include <LibWeb/WebDriver/BiDi/BiDi.h>
 #include <LibWeb/WebDriver/BiDi/Network.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/WebIDL/Promise.h>
@@ -118,8 +116,39 @@ namespace Web::HTML {
 
 GC_DEFINE_ALLOCATOR(LocalNavigable);
 
+// Laid out as the enum of the same name in Bindings/Rust/src/html/navigable.rs.
+enum class DocumentResourceKind : u8 {
+    Null,
+    Srcdoc,
+    Post,
+};
+
+// Laid out as the struct of the same name in Bindings/Rust/src/html/navigable.rs.
+struct FfiPreparedNavigation {
+    PreparedNavigation const* prepared_navigation;
+    URL::FFI::RustUrl const* url;
+    DocumentResourceKind document_resource;
+    bool has_response;
+    u8 history_handling;
+    u8 user_involvement;
+    DOM::RustFFI::CspNavigationType csp_navigation_type;
+    bool initial_insertion;
+    ReadonlyBytes const* navigation_api_state;
+    FlatPtr raw_navigation_id;
+    GC::Ptr<DOM::Element> source_element;
+    GC::Ptr<NavigationAPIMethodTracker> api_method_tracker;
+    GC::Ptr<SourceSnapshotParams> source_snapshot_params;
+    SandboxingFlagSet source_sandboxing_flags;
+    URL::FFI::FfiOrigin const* initiator_origin_snapshot;
+};
+
 // Defined in Bindings/Rust/src/html/navigable.rs.
-extern "C" void web_html_inform_the_navigation_api_about_aborting_navigation(LocalNavigable*);
+extern "C" {
+void web_html_inform_the_navigation_api_about_aborting_navigation(LocalNavigable*);
+void web_html_local_navigable_navigate_to_a_fragment(LocalNavigable*, URL::FFI::RustUrl const*, HistoryHandlingBehavior, u8 user_involvement, DOM::Element* source_element, ReadonlyBytes const* navigation_api_state, FlatPtr raw_navigation_id, NavigationAPIMethodTracker*, URL::FFI::FfiOrigin const* initiator_origin);
+void web_html_local_navigable_begin_navigation(LocalNavigable*, FfiPreparedNavigation const*);
+void web_html_local_navigable_navigate_to_a_javascript_url_from_hub_process(LocalNavigable*, URL::FFI::RustUrl const*, HistoryHandlingBehavior, URL::FFI::FfiOrigin const* initiator_origin, SourceSnapshotParams*, SandboxingFlagSet source_sandboxing_flags, TargetSnapshotParams const*, u8 user_involvement, DOM::RustFFI::CspNavigationType, FlatPtr raw_navigation_id);
+}
 
 // AD-HOC: Stopping the network transport of an adopted body is an implementation hook for tearing down a network body
 //         when no spec consumer remains.
@@ -359,22 +388,22 @@ void LocalNavigable::stop_delaying_load_events_for_navigation(Utf16String const&
 
 RefPtr<SessionHistoryEntry> LocalNavigable::active_session_history_entry() const
 {
-    return m_active_session_history_entry;
+    return m_local_core.active_session_history_entry;
 }
 
 void LocalNavigable::set_active_session_history_entry(RefPtr<SessionHistoryEntry> entry)
 {
-    m_active_session_history_entry = move(entry);
+    m_local_core.active_session_history_entry = move(entry);
 }
 
 RefPtr<SessionHistoryEntry> LocalNavigable::current_session_history_entry() const
 {
-    return m_current_session_history_entry;
+    return m_local_core.current_session_history_entry;
 }
 
 void LocalNavigable::set_current_session_history_entry(RefPtr<SessionHistoryEntry> entry)
 {
-    m_current_session_history_entry = move(entry);
+    m_local_core.current_session_history_entry = move(entry);
 }
 
 // The page the Hub selected to host the navigation's document continues it here.
@@ -534,10 +563,10 @@ void LocalNavigable::initialize_navigable(NonnullRefPtr<DocumentState> document_
     document_state->set_document_id(document->unique_id());
 
     // 3. Set navigable's current session history entry to entry.
-    m_current_session_history_entry = entry;
+    m_local_core.current_session_history_entry = entry;
 
     // 4. Set navigable's active session history entry to entry.
-    m_active_session_history_entry = entry;
+    m_local_core.active_session_history_entry = entry;
     m_local_core.active_document = document;
     if (m_scrolling)
         web_navigable_scrolling_set_active_document(*m_scrolling, document.ptr());
@@ -595,8 +624,12 @@ void LocalNavigable::activate_history_entry(NonnullRefPtr<SessionHistoryEntry> e
     // 4. Set navigable's active session history entry to entry.
     // NB: Which also makes newDocument the active document, and records it as entry's document state's document, which
     //     a reconstructed entry only knows by ID.
-    m_active_session_history_entry = entry;
+    m_local_core.active_session_history_entry = entry;
     set_active_document(new_document);
+
+    // AD-HOC: A window size that waits for the next rendering update is newDocument's from its start, rather than one
+    //         that it is resized to.
+    take_held_viewport_size();
 
     // 5. Make active newDocument.
     new_document->make_active();
@@ -914,7 +947,7 @@ OpenerPolicy const& LocalNavigable::active_document_opener_policy() const
 ReplicatedNavigableState LocalNavigable::replicated_state() const
 {
     VERIFY(active_document());
-    VERIFY(m_active_session_history_entry);
+    VERIFY(m_local_core.active_session_history_entry);
     auto& settings = relevant_settings_object(*active_document());
     auto const& browsing_context = *active_document()->browsing_context();
     return {
@@ -1035,6 +1068,7 @@ void LocalNavigable::set_active_document(GC::Ptr<DOM::Document> document)
     if (is_top_level_traversable() && active_document() != document)
         page().invalidate_compositor_keyboard_scroll_state();
     if (active_document() && active_document() != document) {
+        cancel_queued_javascript_url_navigations();
         // The outgoing document's frame in flight reaches the compositor before any of the new one's.
         (void)presenter();
         // The pending post-scroll hover refresh and scrollend settlement belong to the outgoing document; drop them.
@@ -1060,11 +1094,11 @@ void LocalNavigable::set_active_document(GC::Ptr<DOM::Document> document)
     update_force_dark_for_active_document();
     set_needs_to_record_display_list();
 
-    VERIFY(m_active_session_history_entry);
+    VERIFY(m_local_core.active_session_history_entry);
     Optional<UniqueNodeID> document_id;
     if (document)
         document_id = document->unique_id();
-    m_active_session_history_entry->document_state()->set_document_id(document_id);
+    m_local_core.active_session_history_entry->document_state()->set_document_id(document_id);
 }
 
 static constexpr u32 max_navigation_or_history_updates_in_rate_limit_window = 200;
@@ -1197,39 +1231,14 @@ void LocalNavigable::clear_ongoing_history_traversal()
         set_ongoing_navigation_without_informing_navigation_api({});
 }
 
-void LocalNavigable::clear_parked_navigations()
-{
-    if (m_navigations_parked_for_population.is_empty())
-        return;
-    m_navigations_parked_for_population.clear();
-    set_delaying_load_events(false);
-}
-
-void LocalNavigable::park_navigation_for_population(Utf16String navigation_id, Optional<CrossProcessId> document_checked_for_unloading)
-{
-    // An overlapping navigation supersedes the previous one, but the previous navigation's
-    // population dispatch can still be in flight. Keep it parked until its response or
-    // cancellation arrives so that it can release any load-event delay it owns.
-    m_navigations_parked_for_population.remove_all_matching([&](auto const& parked) { return parked.navigation_id == navigation_id; });
-    m_navigations_parked_for_population.append({
-        .navigation_id = move(navigation_id),
-        .document_checked_for_unloading = document_checked_for_unloading,
-    });
-}
-
 bool LocalNavigable::has_navigation_parked_for_population(Utf16String const& navigation_id) const
 {
-    return any_of(m_navigations_parked_for_population, [&](auto const& parked) { return parked.navigation_id == navigation_id; });
+    return DOM::RustFFI::rust_html_local_navigable_has_navigation_parked_for_population(const_cast<LocalNavigable*>(this), navigation_id.raw_identity());
 }
 
-Optional<LocalNavigable::NavigationParkedForPopulation> LocalNavigable::take_navigation_parked_for_population(Utf16String const& navigation_id)
+void LocalNavigable::cancel_queued_javascript_url_navigations()
 {
-    auto index = m_navigations_parked_for_population.find_first_index_if([&](auto const& parked) {
-        return parked.navigation_id == navigation_id;
-    });
-    if (!index.has_value())
-        return {};
-    return m_navigations_parked_for_population.take(*index);
+    DOM::RustFFI::rust_html_local_navigable_cancel_queued_javascript_url_navigations(this);
 }
 
 GC_DEFINE_ALLOCATOR(PendingDocument);
@@ -1514,128 +1523,64 @@ void LocalNavigable::continue_navigation_in_active_document_agent(PreparedNaviga
     if (!active_window())
         return;
 
-    begin_navigation(move(navigation));
+    auto document_resource = navigation.document_resource.visit(
+        [](Empty) { return DocumentResourceKind::Null; },
+        [](Utf16String const&) { return DocumentResourceKind::Srcdoc; },
+        [](POSTResource const&) { return DocumentResourceKind::Post; });
+    Optional<ReadonlyBytes> navigation_api_state;
+    if (navigation.navigation_api_state.has_value())
+        navigation_api_state = navigation.navigation_api_state->data.bytes();
+    auto url = navigation.url.to_rust();
+    URL::RustIntegration::lend_origin_to_ffi(navigation.initiator_origin_snapshot, [&](auto const& initiator_origin) {
+        FfiPreparedNavigation prepared_navigation {
+            .prepared_navigation = &navigation,
+            .url = &url,
+            .document_resource = document_resource,
+            .has_response = navigation.response != nullptr,
+            .history_handling = static_cast<u8>(navigation.history_handling),
+            .user_involvement = static_cast<u8>(navigation.user_involvement),
+            .csp_navigation_type = static_cast<DOM::RustFFI::CspNavigationType>(navigation.csp_navigation_type),
+            .initial_insertion = navigation.initial_insertion == InitialInsertion::Yes,
+            .navigation_api_state = navigation_api_state.has_value() ? &*navigation_api_state : nullptr,
+            .raw_navigation_id = navigation.navigation_id.raw_identity(),
+            .source_element = navigation.source_element,
+            .api_method_tracker = navigation.api_method_tracker,
+            .source_snapshot_params = navigation.source_snapshot_params,
+            .source_sandboxing_flags = navigation.source_snapshot_params->sandboxing_flags,
+            .initiator_origin_snapshot = &initiator_origin,
+        };
+        web_html_local_navigable_begin_navigation(this, &prepared_navigation);
+    });
 }
 
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-// AD-HOC: The spec checks this in parallel, firing beforeunload in tasks it queues. Other engines fire it while the
-//         navigation starts, before the method that started it returns, at the documents they host. We do too where
-//         every document of navigable's active document's inclusive descendant navigables is hosted here and none of
-//         them could show an unload prompt, so that the check cannot be canceled. Answers whether it was checked.
-static bool check_if_unloading_is_canceled_without_a_prompt(LocalNavigable& navigable)
-{
-    Vector<GC::Root<DOM::Document>> documents_to_fire_beforeunload;
-    for (auto const& descendant : navigable.active_document_inclusive_descendant_navigables()) {
-        auto* local_descendant = as_if<LocalNavigable>(*descendant);
-        if (!local_descendant || local_descendant->is_provisional())
-            return false;
-        auto document = local_descendant->active_document();
-        if (!document || !document->window())
-            return false;
-        // NB: A navigation that a beforeunload handler starts leaves the check to the UI process, so that handlers
-        //     do not fire again inside one another.
-        if (document->unload_counter() > 0)
-            return false;
-        // NB: Firing beforeunload only shows an unload prompt where the document's relevant global object has sticky
-        //     activation and its active sandboxing flag set does not have its sandboxed modals flag set.
-        if (document->window()->has_sticky_activation()
-            && !has_flag(document->active_sandboxing_flag_set(), SandboxingFlagSet::SandboxedModals))
-            return false;
-        documents_to_fire_beforeunload.append(*document);
-    }
-
-    for (auto const& document : documents_to_fire_beforeunload) {
-        // NB: An earlier document's beforeunload handler may have removed this one.
-        if (document->has_been_destroyed() || !document->is_fully_active())
-            continue;
-        // NB: Passing unloadPromptShown as true keeps the document from showing a prompt, which none of them could.
-        (void)document->steps_to_fire_beforeunload(true, {});
-    }
-    return true;
-}
-
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-// NB: The UI process runs navigate for a navigation from the browser's UI, from a sourceDocument in another process, or
-//     of a document that was lost, but for the steps that need navigable's container or active document. This process
-//     runs those, then the unload check and the first steps of population it is asked for.
 bool LocalNavigable::is_superseded_by_newer_navigation(Utf16String const& navigation_id) const
 {
-    auto ongoing_navigation = this->ongoing_navigation();
-    auto const* ongoing_navigation_id = ongoing_navigation.get_pointer<Utf16String>();
-    return ongoing_navigation_id && *ongoing_navigation_id != navigation_id
-        && (has_navigation_parked_for_population(*ongoing_navigation_id) || m_queued_javascript_url_navigations.contains_slow(*ongoing_navigation_id));
+    return DOM::RustFFI::rust_html_local_navigable_is_superseded_by_newer_navigation(const_cast<LocalNavigable*>(this), navigation_id.raw_identity());
 }
 
-// AD-HOC: A navigation the UI process held while another activated a document here does not replace one this process
-//         started meanwhile. The UI process ends the held one when it hears of the newer one.
 void LocalNavigable::adopt_navigation_held_in_ui_process(Utf16String navigation_id)
 {
-    if (is_superseded_by_newer_navigation(navigation_id))
-        return;
-    adopt_navigation_started_in_ui_process(move(navigation_id));
+    DOM::RustFFI::rust_html_local_navigable_adopt_navigation_held_in_hub_process(this, navigation_id.raw_identity());
 }
 
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
 void LocalNavigable::adopt_navigation_started_in_ui_process(Utf16String navigation_id)
 {
-    if (has_been_destroyed() || !active_window())
-        return;
-
-    // 11. Let container be navigable's container.
-    auto container = this->container();
-
-    // 12. If container is an iframe element and will lazy load element steps given container returns true,
-    //     then stop intersection-observing a lazy loading element container and set container's lazy load resumption steps to null.
-    if (container && container->is_html_iframe_element()) {
-        if (DOM::RustFFI::rust_html_iframe_element_will_lazy_load(container.ptr()))
-            DOM::RustFFI::rust_html_iframe_element_stop_lazy_loading(container.ptr());
-    }
-
-    // 17. If navigable's parent is non-null, then set navigable's is delaying load events to true.
-    if (parent())
-        set_delaying_load_events(true);
-
-    // 21. Set the ongoing navigation for navigable to navigationId.
-    set_ongoing_navigation(navigation_id);
-
-    park_navigation_for_population(navigation_id);
+    DOM::RustFFI::rust_html_local_navigable_adopt_navigation_started_in_hub_process(this, navigation_id.raw_identity());
 }
 
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-// NB: The UI process ran the steps of a navigation from the browser's UI to a javascript: URL before step 21.
-void LocalNavigable::navigate_to_a_javascript_url_from_ui_process(URL::URL const& url, HistoryHandlingBehavior history_handling, URL::Origin const& initiator_origin, NavigationSourceSnapshot const& source_snapshot, UserNavigationInvolvement user_involvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id)
+void LocalNavigable::navigate_to_a_javascript_url_from_ui_process(JavaScriptURLTarget const& target, URL::URL const& url, HistoryHandlingBehavior history_handling, URL::Origin const& initiator_origin, NavigationSourceSnapshot const& source_snapshot, UserNavigationInvolvement user_involvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id)
 {
-    auto window = active_window();
-    if (has_been_destroyed() || !window) {
+    if (has_been_destroyed() || !active_window() || active_document()->id() != target.document_id) {
         page().client().navigation_population_failed(id(), navigation_id, ResponseBodyAdopted::No);
         return;
     }
 
-    // 21. Set the ongoing navigation for navigable to navigationId.
-    set_ongoing_navigation(navigation_id);
-
-    // 22. If url's scheme is "javascript":
-    //     1. Let request be a new request, with
-    //        URL: url
-    //        client: sourceSnapshotParams's fetch client
-    //        policy container: sourceSnapshotParams's source policy container
+    auto rust_url = url.to_rust();
     auto source_snapshot_params = create_source_snapshot_params_from_navigation_source_snapshot(source_snapshot);
-    auto request = Fetch::Infrastructure::Request::create();
-    request->set_url(url);
-    request->set_policy_container(source_snapshot_params->source_policy_container);
-
-    if (source_snapshot_params->fetch_client.has_value())
-        request->set_client(Fetch::Fetching::request_client(*source_snapshot_params->fetch_client));
-
-    //     2. Queue a global task on the navigation and traversal task source given navigable's active window to navigate
-    //        to a javascript: URL given navigable, request, historyHandling, initiatorOriginSnapshot, userInvolvement,
-    //        cspNavigationType, initialInsertion, and navigationId.
-    // NB: initialInsertion is false for a navigation the UI process runs: it never inserts a container.
-    // NB: sourceSnapshotParams holds request's client until the task runs.
-    m_queued_javascript_url_navigations.append(navigation_id);
-    queue_global_task(Task::Source::NavigationAndTraversal, relevant_settings_object(*window), GC::create_function(heap(), GC::captures(*this, request, source_snapshot_params, history_handling, initiator_origin, user_involvement, csp_navigation_type, move(navigation_id)), [](auto& self, auto& request, auto& source_snapshot_params, auto& history_handling, auto& initiator_origin, auto& user_involvement, auto& csp_navigation_type, auto& navigation_id) {
-        self.navigate_to_a_javascript_url(request, source_snapshot_params, history_handling, initiator_origin, user_involvement, csp_navigation_type, InitialInsertion::No, navigation_id);
-    }));
+    URL::RustIntegration::lend_origin_to_ffi(initiator_origin, [&](auto const& initiator_origin) {
+        web_html_local_navigable_navigate_to_a_javascript_url_from_hub_process(this, &rust_url, history_handling, &initiator_origin, source_snapshot_params.ptr(),
+            source_snapshot_params->sandboxing_flags, &target.target_snapshot_params, to_underlying(user_involvement), static_cast<DOM::RustFFI::CspNavigationType>(csp_navigation_type), navigation_id.raw_identity());
+    });
 }
 
 // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
@@ -1658,272 +1603,6 @@ void LocalNavigable::deliver_posted_message_from_another_process(MessageDescript
     window->queue_posted_message(move(message.serialize_with_transfer_result), message.target_origin, message.source_origin, source);
 }
 
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-void LocalNavigable::begin_navigation(PreparedNavigation navigation)
-{
-    // AD-HOC: Not in the spec but we should not navigate a navigable that has been destroyed.
-    //         This can happen when a session history traversal step for creating a child navigable
-    //         runs after the navigable has been destroyed (e.g. an iframe is removed before its
-    //         post-connection steps finish processing). Without this check, we would call
-    //         set_delaying_load_events(true) below, creating a DocumentLoadEventDelayer on the
-    //         parent document that is never cleared.
-    if (has_been_destroyed())
-        return;
-
-    // AD-HOC: Not in the spec but subsequent steps will fail if the navigable doesn't have an active window.
-    if (!active_window())
-        return;
-
-    // AD-HOC: An SVG image's page has no UI process to navigate in, so its navigables keep their initial documents.
-    if (active_browsing_context()->page().client().is_svg_page_client())
-        return;
-
-    // NB: A provisional navigable's document stands in for one another page hosts, which the navigation navigates.
-    VERIFY(!is_provisional());
-
-    auto url = navigation.url;
-    auto document_resource = navigation.document_resource;
-    auto response = navigation.response;
-    auto history_handling = navigation.history_handling;
-    auto navigation_api_state = navigation.navigation_api_state;
-    auto form_data_entry_list = navigation.form_data_entry_list;
-    auto referrer_policy = navigation.referrer_policy;
-    auto user_involvement = navigation.user_involvement;
-    auto source_element = navigation.source_element;
-    auto initial_insertion = navigation.initial_insertion;
-    auto api_method_tracker = navigation.api_method_tracker;
-    auto& active_document = *this->active_document();
-    auto csp_navigation_type = navigation.csp_navigation_type;
-    auto source_snapshot_params = navigation.source_snapshot_params;
-    auto initiator_origin_snapshot = navigation.initiator_origin_snapshot;
-    auto initiator_base_url_snapshot = navigation.initiator_base_url_snapshot;
-
-    auto navigation_id = navigation.navigation_id;
-
-    // 10. If navigable's active document's unload counter is greater than 0,
-    //     then invoke WebDriver BiDi navigation failed with navigable and a WebDriver BiDi navigation status whose id
-    //     is navigationId, status is "canceled", and url is url, and return.
-    if (active_document.unload_counter() > 0) {
-        if (WebDriver::BiDi::is_active())
-            WebDriver::BiDi::navigation_event(*this, "browsingContext.navigationFailed"sv, navigation_id, url);
-        return;
-    }
-
-    // 11. Let container be navigable's container.
-    auto container = this->container();
-
-    // 12. If container is an iframe element and will lazy load element steps given container returns true,
-    //     then stop intersection-observing a lazy loading element container and set container's lazy load resumption steps to null.
-    if (container && container->is_html_iframe_element()) {
-        if (DOM::RustFFI::rust_html_iframe_element_will_lazy_load(container.ptr()))
-            DOM::RustFFI::rust_html_iframe_element_stop_lazy_loading(container.ptr());
-    }
-
-    // FIXME: 13. If navigable's allowed to perform a navigation or history update returns blocked, then invoke
-    //            WebDriver BiDi navigation failed with navigable and a WebDriver BiDi navigation status whose
-    //            id is navigationId, status is "canceled", and url is url, and return.
-
-    // 14. If historyHandling is "auto":
-    if (history_handling == Bindings::NavigationHistoryBehavior::Auto) {
-        // 1. If url equals navigable's active document's URL, and either userInvolvement is "browser UI" or
-        //    initiatorOriginSnapshot is same origin with navigable's active document's origin, then set
-        //    historyHandling to "replace".
-        // INTEROP: Other engines push a form submission that sends a body, so that each submission has an entry.
-        if (url == active_document.url()
-            && !document_resource.has<POSTResource>()
-            && (user_involvement == UserNavigationInvolvement::BrowserUI || initiator_origin_snapshot.is_same_origin(active_document.origin()))) {
-            history_handling = Bindings::NavigationHistoryBehavior::Replace;
-        }
-
-        // 2. Otherwise, set historyHandling to "push".
-        else {
-            history_handling = Bindings::NavigationHistoryBehavior::Push;
-        }
-    }
-
-    // 15. If the navigation must be a replace given url and navigable's active document, then set historyHandling to
-    //     "replace".
-    if (navigation_must_be_a_replace(url, active_document))
-        history_handling = Bindings::NavigationHistoryBehavior::Replace;
-
-    // 16. If all of the following are true:
-    //     - documentResource is null;
-    //     - response is null;
-    //     - url equals navigable's active session history entry's URL with exclude fragments set to true; and
-    //     - url's fragment is non-null,
-    //     then:
-    if (document_resource.has<Empty>()
-        && !response
-        && url.equals(active_session_history_entry()->url(), URL::ExcludeFragment::Yes)
-        && url.fragment().has_value()) {
-        // 1. Navigate to a fragment given navigable, url, historyHandling, userInvolvement, sourceElement,
-        //    navigationAPIState, and navigationId.
-        // AD-HOC: Pass the prepared navigation's API method tracker to the navigate event so the promises of
-        //         navigation.navigate() to a fragment settle.
-        navigate_to_a_fragment(url, to_history_handling_behavior(history_handling), user_involvement, source_element, navigation_api_state, navigation_id, api_method_tracker, initiator_origin_snapshot);
-
-        // 2. Return.
-        return;
-    }
-
-    // 17. If navigable's parent is non-null, then set navigable's is delaying load events to true.
-    if (parent() != nullptr)
-        set_delaying_load_events(true);
-
-    // 18. Let targetSnapshotParams be the result of snapshotting target snapshot params given navigable.
-    auto target_snapshot_params = snapshot_target_snapshot_params(*this);
-
-    // 19. Invoke WebDriver BiDi navigation started with navigable and a new WebDriver BiDi navigation status whose id is
-    //     navigationId, status is "pending", and url is url.
-    if (WebDriver::BiDi::is_active())
-        WebDriver::BiDi::navigation_event(*this, "browsingContext.navigationStarted"sv, navigation_id, url);
-
-    // 20. If navigable's ongoing navigation is "traversal":
-    if (ongoing_navigation().has<Traversal>()) {
-        // 1. Invoke WebDriver BiDi navigation failed with navigable and a new WebDriver BiDi navigation status whose id
-        //    is navigationId, status is "canceled", and url is url.
-        if (WebDriver::BiDi::is_active())
-            WebDriver::BiDi::navigation_event(*this, "browsingContext.navigationFailed"sv, navigation_id, url);
-
-        // 2. Return.
-        return;
-    }
-
-    // 21. Set the ongoing navigation for navigable to navigationId.
-    set_ongoing_navigation(navigation_id);
-
-    // 22. If url's scheme is "javascript":
-    if (url.scheme() == "javascript"sv) {
-        active_browsing_context()->page().client().request_navigation_start(*this, url, navigation_id, {});
-
-        // 1. Let request be a new request, with
-        //    URL: url
-        //    client: sourceSnapshotParams's fetch client
-        //    policy container: sourceSnapshotParams's source policy container
-        // NB: This is a synthetic request, needed because the Content Security Policy check in navigate to a javascript:
-        //     URL operates on a request. It will never hit the network.
-        auto request = Fetch::Infrastructure::Request::create();
-        request->set_url(url);
-        if (source_snapshot_params->fetch_client.has_value())
-            request->set_client(Fetch::Fetching::request_client(*source_snapshot_params->fetch_client));
-        request->set_policy_container(source_snapshot_params->source_policy_container);
-
-        // 2. Queue a global task on the navigation and traversal task source given navigable's active window to navigate
-        //    to a javascript: URL given navigable, request, historyHandling, initiatorOriginSnapshot, userInvolvement,
-        //    cspNavigationType, initialInsertion, and navigationId.
-        // NB: sourceSnapshotParams holds request's client until the task runs.
-        VERIFY(active_window());
-        m_queued_javascript_url_navigations.append(navigation_id);
-        queue_global_task(Task::Source::NavigationAndTraversal, HTML::relevant_settings_object(*active_window()), GC::create_function(heap(), GC::captures(*this, request, source_snapshot_params, history_handling, initiator_origin_snapshot, user_involvement, csp_navigation_type, initial_insertion, navigation_id), [](auto& self, auto& request, auto& source_snapshot_params, auto& history_handling, auto& initiator_origin_snapshot, auto& user_involvement, auto& csp_navigation_type, auto& initial_insertion, auto& navigation_id) {
-            self.navigate_to_a_javascript_url(request, source_snapshot_params, to_history_handling_behavior(history_handling), initiator_origin_snapshot, user_involvement, csp_navigation_type, initial_insertion, navigation_id);
-        }));
-
-        // 3. Return.
-        return;
-    }
-
-    // 23. If all of the following are true:
-    //     - userInvolvement is not "browser UI";
-    //     - navigable's active document's origin is same origin-domain with sourceDocument's origin;
-    //     - navigable's active document's is initial about:blank is false; and
-    //     - url's scheme is a fetch scheme,
-    //     then:
-    if (user_involvement != UserNavigationInvolvement::BrowserUI && active_document.origin().is_same_origin_domain(initiator_origin_snapshot) && !active_document.is_initial_about_blank() && Fetch::Infrastructure::is_fetch_scheme(url.scheme())) {
-        // 1. Let navigation be navigable's active window's navigation API.
-        VERIFY(active_window());
-        auto navigation = active_window()->navigation();
-
-        // 2. Let entryListForFiring be formDataEntryList if documentResource is a POST resource; otherwise, null.
-        auto entry_list_for_firing = [&]() -> Optional<GC::RootVector<XHR::FormDataEntry>> {
-            if (document_resource.has<POSTResource>())
-                return GC::RootVector { form_data_entry_list.value() };
-            return {};
-        }();
-
-        // 3. Let navigationAPIStateForFiring be navigationAPIState if navigationAPIState is not null; otherwise,
-        //    StructuredSerializeForStorage(undefined).
-        // NB: StructuredSerializeForStorage(undefined) is the record of undefined, which needs no VM.
-        auto navigation_api_state_for_firing = navigation_api_state.value_or(storage_serialization_record_for_undefined());
-
-        // 4. Let continue be the result of firing a push/replace/reload navigate event at navigation with navigationType
-        //    set to historyHandling, isSameDocument set to false, userInvolvement set to userInvolvement, sourceElement
-        //    set to sourceElement, formDataEntryList set to entryListForFiring, destinationURL set to url,
-        //    navigationAPIState set to navigationAPIStateForFiring, and apiMethodTracker set to apiMethodTracker.
-        auto navigation_type = [](Bindings::NavigationHistoryBehavior history_handling) {
-            switch (history_handling) {
-            case Bindings::NavigationHistoryBehavior::Push:
-                return Bindings::NavigationType::Push;
-            case Bindings::NavigationHistoryBehavior::Replace:
-                return Bindings::NavigationType::Replace;
-            case Bindings::NavigationHistoryBehavior::Auto:
-            default:
-                VERIFY_NOT_REACHED();
-            }
-        }(history_handling);
-        auto continue_ = navigation->fire_a_push_replace_reload_navigate_event(navigation_type, url, false, user_involvement, source_element, entry_list_for_firing, navigation_api_state_for_firing, {}, api_method_tracker);
-
-        // 5. If continue is false, then return.
-        if (!continue_) {
-            // AD-HOC: This navigation is over: the navigate event either canceled it, or intercepted it and already
-            //         committed it as a same-document navigation. In the spec, an intercepted navigation's queued
-            //         same-document finalize sets the navigable's ongoing navigation to null moments later; our
-            //         synchronous same-document commit replaces that queued step but deliberately preserves foreign
-            //         navigation IDs, so clear our own ID here. Leaving it stamped makes later same-document
-            //         traversals treat themselves as superseded and lets WebDriver wait forever for this navigation
-            //         to finish. Preserve the Navigation API state: an intercepted navigate event stays ongoing
-            //         until its handlers settle.
-            if (ongoing_navigation() == navigation_id)
-                set_ongoing_navigation_without_informing_navigation_api(Empty {});
-            return;
-        }
-    }
-
-    // FIXME: 24. If sourceDocument is navigable's container document, then reserve deferred fetch quota for navigable's
-    //            container given url's origin.
-
-    // 25. In parallel, run these steps:
-    // 25.1. Let unloadPromptCanceled be the result of checking if unloading is canceled for navigable's active
-    //       document's inclusive descendant navigables.
-    auto checked_if_unloading_is_canceled = check_if_unloading_is_canceled_without_a_prompt(*this);
-    if (checked_if_unloading_is_canceled) {
-        // 25.2. If unloadPromptCanceled is not "continue", or navigable's ongoing navigation is no longer navigationId:
-        // NB: A beforeunload handler may also have removed navigable's container.
-        if (has_been_destroyed() || this->active_document().ptr() != &active_document || !active_window() || ongoing_navigation() != navigation_id) {
-            // 1. Invoke WebDriver BiDi navigation failed with navigable and a new WebDriver BiDi navigation status whose
-            //    id is navigationId, status is "canceled", and url is url.
-            if (WebDriver::BiDi::is_active())
-                WebDriver::BiDi::navigation_event(*this, "browsingContext.navigationFailed"sv, navigation_id, url);
-
-            // 2. Abort these steps.
-            stop_delaying_load_events_for_navigation(navigation_id);
-            return;
-        }
-
-        // NB: Step 25.3 runs once the UI process takes the navigation on, as it may still refuse it.
-    }
-
-    auto source_snapshot = create_navigation_source_snapshot(source_snapshot_params);
-    source_snapshot.browsing_context_group_has_multiple_contexts = active_document.browsing_context_group_has_multiple_contexts();
-    source_snapshot.browsing_context_group_has_remote_contexts = active_document.browsing_context_group_has_remote_contexts();
-
-    auto start_request = NavigationStartRequest {
-        .document_resource = document_resource,
-        .request_referrer_policy = referrer_policy,
-        .initiator_origin = initiator_origin_snapshot,
-        .initiator_base_url = initiator_base_url_snapshot,
-        .source_snapshot_params = move(source_snapshot),
-        .target_snapshot_params = target_snapshot_params,
-        .csp_navigation_type = csp_navigation_type,
-        .history_handling = to_history_handling_behavior(history_handling),
-        .user_involvement = user_involvement,
-        .checked_if_unloading_is_canceled = checked_if_unloading_is_canceled,
-    };
-    park_navigation_for_population(navigation_id, checked_if_unloading_is_canceled ? Optional<CrossProcessId> { active_document.id() } : OptionalNone {});
-
-    active_browsing_context()->page().client().request_navigation_start(*this, url, navigation_id, move(start_request));
-    return;
-}
-
 // https://wicg.github.io/scroll-to-text-fragment/#restricting-the-text-fragment
 // NB: Creating navigation params by fetching sets request's text directive user activation to navigable's active
 //     document's, then sets the document's to false. This process holds that document, and the Hub asks it for the
@@ -1938,181 +1617,34 @@ bool LocalNavigable::take_text_directive_user_activation()
 
 void LocalNavigable::navigation_ended(Utf16String const& navigation_id)
 {
-    (void)take_navigation_parked_for_population(navigation_id);
-    if (ongoing_navigation() == navigation_id)
-        set_ongoing_navigation({});
-    stop_delaying_load_events_for_navigation(navigation_id);
+    DOM::RustFFI::rust_html_local_navigable_navigation_ended(this, navigation_id.raw_identity());
 }
 
 void LocalNavigable::navigation_params_creation_started(Utf16String const& navigation_id)
 {
-    auto parked = take_navigation_parked_for_population(navigation_id);
-    if (!parked.has_value())
-        return;
-    if (has_been_destroyed() || !active_window()) {
-        set_delaying_load_events(false);
-        return;
-    }
-    if (ongoing_navigation() != navigation_id) {
-        stop_delaying_load_events_for_navigation(navigation_id);
-        return;
-    }
-
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-    // 25.3. Queue a global task on the navigation and traversal task source given navigable's active window to abort a
-    //       document and its descendants given navigable's active document.
-    // NB: The UI process took the navigation on, and runs this step itself where it checked if unloading is canceled.
-    //     Another navigation may have made a new document active since this process checked, which stays.
-    if (parked->document_checked_for_unloading.has_value() && active_document()->id() == *parked->document_checked_for_unloading) {
-        queue_global_task(Task::Source::NavigationAndTraversal, relevant_settings_object(*active_window()), GC::create_function(heap(), GC::captures(*active_document()), [](auto& document) {
-            document.abort_a_document_and_its_descendants();
-        }));
-    }
+    DOM::RustFFI::rust_html_local_navigable_navigation_params_creation_started(this, navigation_id.raw_identity());
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-fragid
 void LocalNavigable::navigate_to_a_fragment(URL::URL const& url, HistoryHandlingBehavior history_handling, UserNavigationInvolvement user_involvement, GC::Ptr<DOM::Element> source_element, Optional<StorageSerializationRecord> navigation_api_state, Utf16String navigation_id, GC::Ptr<NavigationAPIMethodTracker> api_method_tracker, Optional<URL::Origin> initiator_origin)
 {
-    // https://wicg.github.io/scroll-to-text-fragment/#extracting-the-fragment-directive
-    auto directive_state = active_session_history_entry()->directive_state();
-    auto stripped_url = url;
-    auto fragment_directive = remove_the_fragment_directive(stripped_url);
-    auto const has_fragment_directive = fragment_directive.has_value();
-    if (fragment_directive.has_value())
-        directive_state = DirectiveState::create({}, move(fragment_directive));
+    auto rust_url = url.to_rust();
+    Optional<ReadonlyBytes> navigation_api_state_bytes;
+    if (navigation_api_state.has_value())
+        navigation_api_state_bytes = navigation_api_state->data.bytes();
 
-    // 1. Let navigation be navigable's active window's navigation API.
-    VERIFY(active_window());
-    auto navigation = active_window()->navigation();
-
-    // 2. Let destinationNavigationAPIState be navigable's active session history entry's navigation API state.
-    // 3. If navigationAPIState is not null, then set destinationNavigationAPIState to navigationAPIState.
-    auto destination_navigation_api_state = navigation_api_state.has_value() ? *navigation_api_state : active_session_history_entry()->navigation_api_state();
-
-    // 4. Let continue be the result of firing a push/replace/reload navigate event at navigation with navigationType
-    //    set to historyHandling, isSameDocument set to true, userInvolvement set to userInvolvement, sourceElement set
-    //    to sourceElement, destinationURL set to url, and navigationAPIState set to destinationNavigationAPIState.
-    // AD-HOC: Also pass apiMethodTracker, see the caller.
-    auto navigation_type = history_handling == HistoryHandlingBehavior::Push ? Bindings::NavigationType::Push : Bindings::NavigationType::Replace;
-    bool const continue_ = navigation->fire_a_push_replace_reload_navigate_event(navigation_type, stripped_url, true, user_involvement, source_element, {}, destination_navigation_api_state, {}, api_method_tracker);
-
-    // 5. If continue is false, then return.
-    if (!continue_)
-        return;
-
-    if (!has_fragment_directive && source_element) {
-        // AD-HOC: A trusted in-page link dismisses the current indication without changing the
-        //         directive state's identity in session history.
-        DOM::RustFFI::rust_html_dismiss_text_fragment_indication(active_document().ptr());
-    }
-
-    save_persisted_state_to_active_session_history_entry();
-    auto active_entry = active_session_history_entry();
-    auto previous_entry_persisted_state = create_session_history_entry_persisted_state(*active_entry);
-
-    // 6. Let historyEntry be a new session history entry, with
-    //      URL: url
-    //      document state: navigable's active session history entry's document state
-    //      navigation API state: destinationNavigationAPIState
-    //      scroll restoration mode: navigable's active session history entry's scroll restoration mode
-    auto history_entry = SessionHistoryEntry::create(directive_state);
-    history_entry->set_url(stripped_url);
-    history_entry->set_document_state(active_entry->document_state());
-    history_entry->set_navigation_api_state(destination_navigation_api_state);
-    history_entry->set_scroll_restoration_mode(active_entry->scroll_restoration_mode());
-    history_entry->set_scroll_position_data(active_entry->scroll_position_data());
-
-    // 7. Let entryToReplace be navigable's active session history entry if historyHandling is "replace", otherwise null.
-    auto entry_to_replace = history_handling == HistoryHandlingBehavior::Replace ? active_entry : nullptr;
-
-    // 8. If entryToReplace is non-null, then set historyEntry's navigation API key to entryToReplace's navigation API key.
-    if (entry_to_replace)
-        history_entry->set_navigation_api_key(entry_to_replace->navigation_api_key());
-
-    // 9. Let history be navigable's active document's history object.
-    auto history = active_document()->history();
-
-    // 10. Let scriptHistoryIndex be history's index.
-    auto script_history_index = history->index();
-
-    // 11. Let scriptHistoryLength be history's length.
-    auto script_history_length = history->length();
-
-    // 12. If historyHandling is "push", then:
-    if (history_handling == HistoryHandlingBehavior::Push) {
-        // 1. Set history's state to null.
-        history->set_state_to_null();
-
-        // 2. Increment scriptHistoryIndex.
-        script_history_index++;
-
-        // 3. Set scriptHistoryLength to scriptHistoryIndex + 1.
-        script_history_length = script_history_index + 1;
-    }
-
-    // 13. Set navigable's active document's URL to url.
-    active_document()->set_url(stripped_url);
-
-    // 14. Set navigable's active session history entry to historyEntry.
-    m_active_session_history_entry = history_entry;
-
-    // AD-HOC: The spec sets a document's latest entry only in "update document for history step application" and in the
-    //         URL and history update steps, and an initial about:blank gets one only once something runs the latter on
-    //         it — as the window open steps and the shared attribute processing steps for iframe and frame elements do
-    //         when they're given about:blank. Thus, the initial about:blank of a fresh top-level traversable, or of a
-    //         popup or iframe whose first navigation is still loading, reaches this step with no latest entry. The
-    //         update below would then take it for a new document ("Let documentIsNew be true if document's latest entry
-    //         is null"), and fail "Assert: entriesForNavigationAPI is given".
-    //         https://github.com/whatwg/html/issues/13041
-    //         So instead, we set its latest entry to the entry it's displayed by — as the URL and history update steps
-    //         would have. The update then runs as a same-document navigation — which fires popstate and hashchange.
-    if (!active_document()->latest_entry()) {
-        VERIFY(active_document()->is_initial_about_blank());
-        active_document()->set_latest_entry(active_entry);
-    }
-
-    // 15. Update document for history step application given navigable's active document, historyEntry, true,
-    //     scriptHistoryLength, scriptHistoryIndex, and historyHandling.
-    active_document()->update_for_history_step_application(*history_entry, true, script_history_length, script_history_index, navigation_type);
-
-    // https://wicg.github.io/scroll-to-text-fragment/#restricting-the-text-fragment
-    // 18. Let allow text directive scroll be the result of checking if a text directive can be scrolled, given
-    //     navigable's active document, initiator origin, and user involvement.
-    auto allow_text_directive_scroll = active_document()->check_if_a_text_directive_can_be_scrolled(initiator_origin, user_involvement);
-
-    // 19. Scroll to the fragment given navigable's active document, and allow text directive scroll.
-    if (active_document()->parser() && !active_document()->parser()->stopped()) {
-        // AD-HOC: A same-document navigation can run from a parser-inserted script before the
-        //         directive's target has been parsed. In that case, use the parser-aware retry lifecycle
-        //         also used for a newly-created Document.
-        DOM::RustFFI::rust_html_try_to_scroll_to_the_fragment(active_document().ptr(), allow_text_directive_scroll);
-    } else {
-        DOM::RustFFI::rust_html_scroll_to_the_fragment(active_document().ptr(), allow_text_directive_scroll);
-        // https://wicg.github.io/scroll-to-text-fragment/#invoking-text-directives
-        // 20. Set navigable's active document's pending text directives to null.
-        auto const text_fragment_was_found = DOM::RustFFI::rust_html_has_text_fragment_ranges(active_document().ptr());
-        DOM::RustFFI::rust_html_clear_pending_text_directives(active_document().ptr());
-
-        // https://wicg.github.io/scroll-to-text-fragment/#scroll-on-navigation
-        // If a UA chooses not to scroll automatically, it must scroll a fallback element-id into
-        // view, if provided, regardless of whether a text fragment was matched.
-        if (!text_fragment_was_found || !allow_text_directive_scroll)
-            DOM::RustFFI::rust_html_scroll_to_the_fragment(active_document().ptr(), false);
-    }
-
-    // Append the following session history synchronous navigation steps involving navigable to its traversable:
-    // 1. Finalize a same-document navigation given traversable, navigable, historyEntry, entryToReplace,
-    //    historyHandling, and userInvolvement.
-    page().history_executor().finalize_same_document_navigation(*this, history_entry, entry_to_replace, history_handling, user_involvement, move(previous_entry_persisted_state), SameDocumentNavigationKind::Fragment);
-
-    // Invoke WebDriver BiDi fragment navigated with navigable and a new WebDriver BiDi navigation status whose id is
-    // navigationId, url is url, and status is "complete".
-    if (WebDriver::BiDi::is_active())
-        WebDriver::BiDi::navigation_event(*this, "browsingContext.fragmentNavigated"sv, navigation_id, url);
+    auto navigate = [&](URL::FFI::FfiOrigin const* initiator_origin) {
+        web_html_local_navigable_navigate_to_a_fragment(this, &rust_url, history_handling, to_underlying(user_involvement), source_element.ptr(),
+            navigation_api_state_bytes.has_value() ? &*navigation_api_state_bytes : nullptr, navigation_id.raw_identity(), api_method_tracker.ptr(), initiator_origin);
+    };
+    if (initiator_origin.has_value())
+        URL::RustIntegration::lend_origin_to_ffi(*initiator_origin, [&](auto const& origin) { navigate(&origin); });
+    else
+        navigate(nullptr);
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#evaluate-a-javascript:-url
-GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const& url, URL::Origin const& new_document_origin, Utf16String navigation_id)
+GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const& url, URL::Origin const& new_document_origin, TargetSnapshotParams const& target_snapshot_params, Utf16String navigation_id)
 {
     VERIFY(active_window());
 
@@ -2131,8 +1663,10 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
     // 4. Let baseURL be settings's API base URL.
     auto base_url = settings.api_base_url();
 
-    // 5. Let script be the result of creating a classic script given scriptSource, settings, baseURL, and the default classic script fetch options.
+    // 5. Let script be the result of creating a classic script given scriptSource, settings, baseURL, and the default script fetch options.
     auto script = HTML::ClassicScript::create("(javascript url)", script_source, settings, base_url);
+
+    auto document_before_evaluation = active_document();
 
     // 6. Let evaluationStatus be the result of running the classic script script.
     // 7. Let result be null.
@@ -2146,7 +1680,7 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
     // AD-HOC: As navigate_to_a_javascript_url() goes on for a navigation that a later one superseded, that one can be the
     //         ongoing navigation here, or one the script itself began. It is what the navigable ends on, so the script's
     //         result makes no document.
-    if (!ongoing_navigation().has<Empty>())
+    if (has_been_destroyed() || active_document() != document_before_evaluation || !ongoing_navigation().has<Empty>())
         return nullptr;
 
     // 10. Let response be a new response with
@@ -2162,11 +1696,8 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
     // 11. Let policyContainer be targetNavigable's active document's policy container.
     auto const& policy_container = active_document()->policy_container();
 
-    // AD-HOC: Get the target snapshot params. This is missing from the spec, see https://github.com/whatwg/html/issues/12563
-    auto target_snapshot_params = snapshot_target_snapshot_params(*this);
-
     // 12. Let finalSandboxFlags be policyContainer's CSP list's CSP-derived sandboxing flags.
-    // AD-HOC: Include targetSnapshotParams's sandboxing flags, as every other navigation does.
+    // AD-HOC: Include the target's sandbox at navigation start. See https://github.com/whatwg/html/issues/12563
     auto final_sandbox_flags = target_snapshot_params.sandboxing_flags | policy_container->csp_list.csp_derived_sandboxing_flags();
 
     // 13. Let coop be targetNavigable's active document's opener policy.
@@ -2254,211 +1785,6 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
     return load_document(navigation_params, DocumentLoadingAlgorithm::HTML, MimeSniff::MimeType::create("text"_string, "html"_string));
 }
 
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-javascript:-url
-void LocalNavigable::navigate_to_a_javascript_url(NonnullRefPtr<Fetch::Infrastructure::Request> request, SourceSnapshotParams const& source_snapshot_params, HistoryHandlingBehavior history_handling, URL::Origin const& initiator_origin, UserNavigationInvolvement user_involvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, InitialInsertion initial_insertion, Utf16String navigation_id)
-{
-    // AD-HOC: These return paths do not run finalize_a_cross_document_navigation(). Clear a child navigable's
-    //         load-event delay and tell the UI that the admitted navigation produced no document.
-    auto finish_loading_without_navigation = [&] {
-        stop_delaying_load_events_for_navigation(navigation_id);
-        active_browsing_context()->page().client().navigation_population_failed(id(), navigation_id, ResponseBodyAdopted::No);
-    };
-
-    // 1. Assert: historyHandling is "replace".
-    VERIFY(history_handling == HistoryHandlingBehavior::Replace);
-
-    // 2. If targetNavigable's ongoing navigation is no longer navigationId, then return.
-    // AD-HOC: Browsers return here only for a navigation that was stopped or that a form submission cancelled, not for
-    //         one any other later navigation superseded; see https://github.com/whatwg/html/issues/12120. Stopping
-    //         loading and planning a form submission's navigation forget the navigation's queued task.
-    if (!m_queued_javascript_url_navigations.remove_first_matching([&](auto const& id) { return id == navigation_id; })) {
-        finish_loading_without_navigation();
-        return;
-    }
-
-    // 3. Set the ongoing navigation for targetNavigable to null.
-    // AD-HOC: As step 2 goes on for a navigation a later one superseded, the ongoing navigation can be that later one.
-    bool const superseded = ongoing_navigation() != navigation_id;
-    if (!superseded)
-        set_ongoing_navigation({});
-
-    // 4. If initiatorOrigin is not same origin-domain with targetNavigable's active document's origin, then return.
-    if (!initiator_origin.is_same_origin_domain(active_document()->origin())) {
-        finish_loading_without_navigation();
-        return;
-    }
-
-    // 5. If the result of should navigation request of type be blocked by Content Security Policy? given request and cspNavigationType is "Blocked", then return.
-    // NB: This can change request's URL, as the require-trusted-types-for pre-navigation check passes the script source
-    //     through the default policy.
-    if (ContentSecurityPolicy::navigation_request_is_blocked(request, csp_navigation_type, page())) {
-        finish_loading_without_navigation();
-        return;
-    }
-
-    // 6. Let newDocument be the result of evaluating a javascript: URL given targetNavigable, request's URL, initiatorOrigin, userInvolvement, and navigationId.
-    // AD-HOC: The script would run in targetNavigable's active document, which can allow scripts even if the Document that
-    //         initiated the navigation does not. See https://github.com/whatwg/html/pull/13479
-    GC::Ptr<PendingDocument> new_document;
-    if (!has_flag(source_snapshot_params.sandboxing_flags, SandboxingFlagSet::SandboxedScripts))
-        new_document = evaluate_javascript_url(request->url(), initiator_origin, navigation_id);
-
-    // 7. If newDocument is null:
-    if (!new_document) {
-        // 1. Let container be targetNavigable's container.
-        auto container = this->container();
-
-        // 2. If initialInsertion is true, container is non-null, and targetNavigable's active document's is initial
-        //    about:blank is true:
-        // NOTE: container can be null if author code, such as the Trusted Types default policy or
-        //       javascript:frameElement.remove(), removed it.
-        // AD-HOC: A navigation a later one superseded would have returned at step 2, and that one is still to replace the
-        //         document, so nothing has loaded yet.
-        if (!superseded && initial_insertion == InitialInsertion::Yes && container && active_document()->is_initial_about_blank()) {
-            // 1. If container is an iframe element, then run the iframe load event steps given container.
-            if (container->is_html_iframe_element()) {
-                DOM::RustFFI::rust_html_iframe_element_run_load_event_steps(container.ptr());
-            }
-            // 2. Otherwise, fire an event named load at container.
-            else {
-                container->dispatch_event(DOM::Event::create(EventNames::load, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*container))));
-            }
-        }
-
-        finish_loading_without_navigation();
-
-        // 3. Return.
-        // NOTE: In this case, some JavaScript code was executed, but no new Document was created, so we will not perform a navigation.
-        return;
-    }
-
-    // 8. Assert: initiatorOrigin is newDocument's origin.
-    VERIFY(initiator_origin == new_document->origin());
-
-    // 9. Let entryToReplace be targetNavigable's active session history entry.
-    auto entry_to_replace = active_session_history_entry();
-
-    // 10. Let oldDocState be entryToReplace's document state.
-    auto old_doc_state = entry_to_replace->document_state();
-
-    // 11. Let documentState be a new document state with
-    //     document: newDocument
-    //     history policy container: a clone of the oldDocState's history policy container if it is non-null; null otherwise
-    //     request referrer: oldDocState's request referrer
-    //     request referrer policy: oldDocState's request referrer policy
-    //     initiator origin: initiatorOrigin
-    //     origin: initiatorOrigin
-    //     about base URL: oldDocState's about base URL
-    //     resource: null
-    //     ever populated: true
-    //     navigable target name: oldDocState's navigable target name
-    auto document_state = DocumentState::create(page().client().allocate_cross_process_id());
-    document_state->set_history_policy_container(old_doc_state->history_policy_container());
-    document_state->set_request_referrer(old_doc_state->request_referrer());
-    document_state->set_request_referrer_policy(old_doc_state->request_referrer_policy());
-    document_state->set_initiator_origin(initiator_origin);
-    document_state->set_origin(initiator_origin);
-    document_state->set_about_base_url(old_doc_state->about_base_url());
-    document_state->set_ever_populated(true);
-    document_state->set_navigable_target_name(old_doc_state->navigable_target_name());
-    // NB: Not one of the spec's document state fields. The entry keeps its URL, so it keeps what its fetch recorded.
-    document_state->set_user_agent_initiated(old_doc_state->user_agent_initiated());
-    document_state->set_navigation_same_site_status(old_doc_state->navigation_same_site_status());
-    // AD-HOC: newDocument is created once the active document is unloaded, and sets documentState's document when it
-    //         is made active.
-
-    // 12. Let historyEntry be a new session history entry, with
-    //     URL: entryToReplace's URL
-    //     document state: documentState
-    auto history_entry = SessionHistoryEntry::create(DirectiveState::create(page().client().allocate_cross_process_id()));
-    history_entry->set_url(entry_to_replace->url());
-    history_entry->set_document_state(document_state);
-
-    // 13. Append session history traversal steps to targetNavigable's traversable navigable to finalize a cross-document navigation with targetNavigable, historyHandling, userInvolvement, and historyEntry.
-    // NB: The navigation ID lets the Hub match this to the navigation it admitted. It is not compared with the
-    //     ongoing navigation, which step 3 set to null.
-    finalize_a_cross_document_navigation(*this, user_involvement, history_entry, new_document, navigation_id,
-        JavaScriptURLHistoryEntry {
-            .initiator_origin = initiator_origin,
-            .entry_to_replace = session_history_entry_identity(*entry_to_replace),
-            .document_state_id = document_state->cross_process_id(),
-            .navigation_api_key = history_entry->navigation_api_key(),
-            .navigation_api_id = history_entry->navigation_api_id(),
-            .directive_state_id = history_entry->directive_state()->cross_process_id(),
-        });
-}
-
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload
-void LocalNavigable::reload(Optional<StorageSerializationRecord> navigation_api_state, UserNavigationInvolvement user_involvement, GC::Ptr<NavigationAPIMethodTracker> api_method_tracker)
-{
-    // NB: A provisional navigable's document stands in for one another page hosts, which the reload reloads.
-    VERIFY(!is_provisional());
-
-    // 1. If userInvolvement is not "browser UI", then:
-    if (user_involvement != UserNavigationInvolvement::BrowserUI) {
-        // 1. Let navigation be navigable's active window's navigation API.
-        auto active_window = this->active_window();
-        VERIFY(active_window);
-        auto navigation = active_window->navigation();
-
-        // 2. Let destinationNavigationAPIState be navigable's active session history entry's navigation API state.
-        auto destination_navigation_api_state = active_session_history_entry()->navigation_api_state();
-
-        // 3. If navigationAPIState is not null, then set destinationNavigationAPIState to navigationAPIState.
-        if (navigation_api_state.has_value())
-            destination_navigation_api_state = *navigation_api_state;
-
-        // 4. Let continue be the result of firing a push/replace/reload navigate event at navigation with
-        //    navigationType set to "reload", isSameDocument set to false, userInvolvement set to userInvolvement,
-        //    destinationURL set to navigable's active session history entry's URL, navigationAPIState set to
-        //    destinationNavigationAPIState, and apiMethodTracker set to apiMethodTracker.
-        auto continue_ = navigation->fire_a_push_replace_reload_navigate_event(Bindings::NavigationType::Reload, active_session_history_entry()->url(), false, user_involvement, nullptr, {}, destination_navigation_api_state, {}, api_method_tracker);
-
-        // 5. If continue is false, then return.
-        if (!continue_)
-            return;
-    }
-
-    // 1. If navigationAPIState is not null, then set navigable's active session history entry's navigation API state
-    //    to navigationAPIState.
-    if (navigation_api_state.has_value())
-        active_session_history_entry()->set_navigation_api_state(*navigation_api_state);
-
-    // 2. Set navigable's active session history entry's document state's reload pending to true.
-    // NB: The UI process does both steps for its copy of the entry as it receives the reload.
-    auto reloading_entry = active_session_history_entry();
-    reloading_entry->document_state()->set_reload_pending(true);
-
-    // 3. Let traversable be navigable's traversable navigable.
-    // 4. Append the following session history traversal steps to traversable:
-    // 1. Apply the reload history step to traversable given userInvolvement.
-    page().history_executor().request_history_operation(
-        ReloadHistoryOperationParameters {
-            .navigable_id = id(),
-            .entry = session_history_entry_identity(*reloading_entry),
-            .navigation_api_state = move(navigation_api_state),
-            .user_involvement = user_involvement,
-        },
-        {
-            .on_complete = GC::create_function(heap(), GC::captures(reloading_entry), [](auto& reloading_entry, HistoryOperationOutcome outcome) {
-                auto const* result = outcome.get_pointer<HistoryStepResult>();
-                if (result && *result == HistoryStepResult::Applied)
-                    return;
-
-                // AD-HOC: The spec leaves reload pending set when the reload does not apply, so a later history step would
-                //         reload the document anyway. The UI process clears its own, and ends a reload with no result
-                //         once the navigable no longer displays the document that asked for it.
-                reloading_entry->document_state()->set_reload_pending(false);
-            }),
-        });
-}
-
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#the-navigation-must-be-a-replace
-bool navigation_must_be_a_replace(URL::URL const& url, DOM::Document const& document)
-{
-    return url.scheme() == "javascript"sv || document.is_initial_about_blank();
-}
-
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
 // NB: The UI process appends the steps finalizing the navigation, and runs them, once this process reports that
 //     populating historyEntry's document is over.
@@ -2507,92 +1833,152 @@ void finalize_a_cross_document_navigation(GC::Ref<LocalNavigable> navigable, Use
         });
 }
 
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
-void perform_url_and_history_update_steps(DOM::Document& document, URL::URL new_url, Optional<StorageSerializationRecord> serialized_data, HistoryHandlingBehavior history_handling, SameDocumentNavigationKind kind)
+// Laid out as the struct of the same name in Bindings/Rust/src/html/navigable.rs.
+struct FfiNavigationStart {
+    PreparedNavigation const* prepared_navigation;
+    GC::Ptr<DOM::Document> active_document;
+    TargetSnapshotParams target_snapshot_params;
+    HistoryHandlingBehavior history_handling;
+    bool checked_if_unloading_is_canceled;
+};
+
+// Called by Bindings/Rust/src/html/navigable.rs.
+extern "C" {
+void web_html_local_navigable_save_persisted_state(LocalNavigable*);
+void web_html_local_navigable_finalize_a_same_document_navigation(LocalNavigable*, SessionHistoryEntry* target_entry, SessionHistoryEntry* entry_to_replace, HistoryHandlingBehavior, u8 user_involvement, SessionHistoryEntry* previous_entry, SameDocumentNavigationKind);
+void web_html_local_navigable_apply_the_reload_history_step(LocalNavigable*, SessionHistoryEntry* reloading_entry, ReadonlyBytes const* navigation_api_state, u8 user_involvement);
+bool web_html_navigable_is_of_an_svg_page(LocalNavigable*);
+void web_html_snapshot_target_snapshot_params(LocalNavigable*, TargetSnapshotParams*);
+bool web_html_is_fetch_scheme(ReadonlyBytes);
+XHR::FormData* web_html_prepared_navigation_create_form_data(PreparedNavigation const*);
+void web_html_local_navigable_request_navigation_start(LocalNavigable*, URL::FFI::RustUrl const*, FlatPtr raw_navigation_id, FfiNavigationStart const*);
+void web_html_local_navigable_navigation_population_failed(LocalNavigable*, FlatPtr raw_navigation_id);
+Fetch::Infrastructure::Request* web_html_create_a_javascript_url_request(URL::FFI::RustUrl const*, SourceSnapshotParams*);
+bool web_html_navigation_request_is_blocked_by_content_security_policy(Fetch::Infrastructure::Request*, DOM::RustFFI::CspNavigationType, LocalNavigable*);
+PendingDocument* web_html_evaluate_a_javascript_url(LocalNavigable*, URL::FFI::RustUrl const*, URL::FFI::FfiOrigin const* new_document_origin, TargetSnapshotParams const* target_snapshot_params, FlatPtr raw_navigation_id);
+bool web_html_pending_document_origin_is(PendingDocument*, URL::FFI::FfiOrigin const*);
+void web_html_finalize_a_javascript_url_navigation(LocalNavigable*, u8 user_involvement, SessionHistoryEntry* history_entry, PendingDocument*, FlatPtr raw_navigation_id, URL::FFI::FfiOrigin const* initiator_origin, SessionHistoryEntry* entry_to_replace);
+}
+
+void web_html_local_navigable_save_persisted_state(LocalNavigable* navigable)
 {
-    // 1. Let navigable be document's node navigable.
-    auto navigable = document.navigable();
-
-    // 2. Let activeEntry be navigable's active session history entry.
-    auto active_entry = navigable->active_session_history_entry();
     navigable->save_persisted_state_to_active_session_history_entry();
-    auto previous_entry_persisted_state = create_session_history_entry_persisted_state(*active_entry);
+}
 
-    // https://wicg.github.io/scroll-to-text-fragment/#the-fragment-directive
-    // Keep the directive in session history state while exposing only the stripped URL to the document.
-    auto directive_state = active_entry->directive_state();
-    bool has_fragment_directive = false;
-    if (auto const& fragment = new_url.fragment(); fragment.has_value())
-        has_fragment_directive = fragment->find(":~:"sv).has_value();
-    auto directive_state_value = remove_the_fragment_directive(new_url);
-    if (has_fragment_directive)
-        directive_state = DirectiveState::create({}, move(directive_state_value));
+void web_html_local_navigable_finalize_a_same_document_navigation(LocalNavigable* navigable, SessionHistoryEntry* target_entry, SessionHistoryEntry* entry_to_replace, HistoryHandlingBehavior history_handling, u8 user_involvement, SessionHistoryEntry* previous_entry, SameDocumentNavigationKind kind)
+{
+    navigable->page().history_executor().finalize_same_document_navigation(*navigable, *target_entry, entry_to_replace, history_handling, static_cast<UserNavigationInvolvement>(user_involvement), create_session_history_entry_persisted_state(*previous_entry), kind);
+}
 
-    // 3. Let newEntry be a new session history entry, with
-    //      URL: newURL
-    //      serialized state: if serializedData is not null, serializedData; otherwise activeEntry's classic history API state
-    //      document state: activeEntry's document state
-    //      scroll restoration mode: activeEntry's scroll restoration mode
-    // FIXME: persisted user state: activeEntry's persisted user state
-    auto new_entry = SessionHistoryEntry::create(directive_state);
-    new_entry->set_url(new_url);
-    new_entry->set_classic_history_api_state(serialized_data.value_or(active_entry->classic_history_api_state()));
-    new_entry->set_document_state(active_entry->document_state());
-    new_entry->set_scroll_restoration_mode(active_entry->scroll_restoration_mode());
-    new_entry->set_scroll_position_data(active_entry->scroll_position_data());
+void web_html_local_navigable_apply_the_reload_history_step(LocalNavigable* navigable, SessionHistoryEntry* entry, ReadonlyBytes const* navigation_api_state, u8 user_involvement)
+{
+    NonnullRefPtr<SessionHistoryEntry> reloading_entry { *entry };
+    navigable->page().history_executor().request_history_operation(
+        ReloadHistoryOperationParameters {
+            .navigable_id = navigable->id(),
+            .entry = session_history_entry_identity(*reloading_entry),
+            .navigation_api_state = navigation_api_state ? Optional<StorageSerializationRecord> { StorageSerializationRecord { MUST(ByteBuffer::copy(*navigation_api_state)) } } : OptionalNone {},
+            .user_involvement = static_cast<UserNavigationInvolvement>(user_involvement),
+        },
+        {
+            .on_complete = GC::create_function(navigable->heap(), GC::captures(reloading_entry), [](auto& reloading_entry, HistoryOperationOutcome outcome) {
+                auto const* result = outcome.get_pointer<HistoryStepResult>();
+                if (result && *result == HistoryStepResult::Applied)
+                    return;
 
-    // 4. If document's is initial about:blank is true, then set historyHandling to "replace".
-    if (document.is_initial_about_blank()) {
-        history_handling = HistoryHandlingBehavior::Replace;
+                // AD-HOC: The spec leaves reload pending set when the reload does not apply, so a later history step would
+                //         reload the document anyway. The Hub process clears its own, and ends a reload with no result
+                //         once the navigable no longer displays the document that asked for it.
+                reloading_entry->document_state()->set_reload_pending(false);
+            }),
+        });
+}
+
+bool web_html_navigable_is_of_an_svg_page(LocalNavigable* navigable)
+{
+    return navigable->active_browsing_context()->page().client().is_svg_page_client();
+}
+
+void web_html_snapshot_target_snapshot_params(LocalNavigable* navigable, TargetSnapshotParams* target_snapshot_params)
+{
+    *target_snapshot_params = snapshot_target_snapshot_params(*navigable);
+}
+
+bool web_html_is_fetch_scheme(ReadonlyBytes scheme)
+{
+    return Fetch::Infrastructure::is_fetch_scheme(StringView { scheme });
+}
+
+XHR::FormData* web_html_prepared_navigation_create_form_data(PreparedNavigation const* navigation)
+{
+    return XHR::FormData::create(GC::RootVector { navigation->form_data_entry_list.value() }).ptr();
+}
+
+void web_html_local_navigable_request_navigation_start(LocalNavigable* navigable, URL::FFI::RustUrl const* rust_url, FlatPtr raw_navigation_id, FfiNavigationStart const* start)
+{
+    Optional<NavigationStartRequest> start_request;
+    if (start) {
+        auto const& navigation = *start->prepared_navigation;
+        auto source_snapshot = create_navigation_source_snapshot(navigation.source_snapshot_params);
+        source_snapshot.browsing_context_group_has_multiple_contexts = start->active_document->browsing_context_group_has_multiple_contexts();
+        source_snapshot.browsing_context_group_has_remote_contexts = start->active_document->browsing_context_group_has_remote_contexts();
+        start_request = NavigationStartRequest {
+            .document_resource = navigation.document_resource,
+            .request_referrer_policy = navigation.referrer_policy,
+            .initiator_origin = navigation.initiator_origin_snapshot,
+            .initiator_base_url = navigation.initiator_base_url_snapshot,
+            .source_snapshot_params = move(source_snapshot),
+            .target_snapshot_params = start->target_snapshot_params,
+            .csp_navigation_type = navigation.csp_navigation_type,
+            .history_handling = start->history_handling,
+            .user_involvement = navigation.user_involvement,
+            .checked_if_unloading_is_canceled = start->checked_if_unloading_is_canceled,
+        };
     }
+    navigable->active_browsing_context()->page().client().request_navigation_start(*navigable, URL::RustIntegration::url_from_ffi(*rust_url), Utf16String::from_raw(raw_navigation_id), move(start_request));
+}
 
-    // 5. Let entryToReplace be activeEntry if historyHandling is "replace", otherwise null.
-    auto entry_to_replace = history_handling == HistoryHandlingBehavior::Replace ? active_entry : nullptr;
+void web_html_local_navigable_navigation_population_failed(LocalNavigable* navigable, FlatPtr raw_navigation_id)
+{
+    navigable->page().client().navigation_population_failed(navigable->id(), Utf16String::from_raw(raw_navigation_id), ResponseBodyAdopted::No);
+}
 
-    // 6. If entryToReplace is non-null, then set newEntry's navigation API key to entryToReplace's navigation API key.
-    if (entry_to_replace)
-        new_entry->set_navigation_api_key(entry_to_replace->navigation_api_key());
+Fetch::Infrastructure::Request* web_html_create_a_javascript_url_request(URL::FFI::RustUrl const* url, SourceSnapshotParams* source_snapshot_params)
+{
+    auto request = Fetch::Infrastructure::Request::create();
+    request->set_url(URL::RustIntegration::url_from_ffi(*url));
+    if (source_snapshot_params->fetch_client.has_value())
+        request->set_client(Fetch::Fetching::request_client(*source_snapshot_params->fetch_client));
+    request->set_policy_container(source_snapshot_params->source_policy_container);
+    return &request.leak_ref();
+}
 
-    // 7. If historyHandling is "push", then:
-    if (history_handling == HistoryHandlingBehavior::Push) {
-        // 1. Increment document's history object's index.
-        document.history()->set_index(document.history()->index() + 1);
+bool web_html_navigation_request_is_blocked_by_content_security_policy(Fetch::Infrastructure::Request* request, DOM::RustFFI::CspNavigationType navigation_type, LocalNavigable* navigable)
+{
+    return ContentSecurityPolicy::navigation_request_is_blocked(*request, static_cast<ContentSecurityPolicy::Directives::Directive::NavigationType>(navigation_type), navigable->page());
+}
 
-        // 2. Set document's history object's length to its index + 1.
-        document.history()->set_length(document.history()->index() + 1);
-    }
+PendingDocument* web_html_evaluate_a_javascript_url(LocalNavigable* navigable, URL::FFI::RustUrl const* url, URL::FFI::FfiOrigin const* new_document_origin, TargetSnapshotParams const* target_snapshot_params, FlatPtr raw_navigation_id)
+{
+    return navigable->evaluate_javascript_url(URL::RustIntegration::url_from_ffi(*url), URL::RustIntegration::origin_from_ffi(*new_document_origin), *target_snapshot_params, Utf16String::from_raw(raw_navigation_id)).ptr();
+}
 
-    // 8. If serializedData is not null, then restore the history object state given document and newEntry.
-    if (serialized_data.has_value())
-        document.restore_the_history_object_state(new_entry);
+bool web_html_pending_document_origin_is(PendingDocument* pending_document, URL::FFI::FfiOrigin const* origin)
+{
+    return pending_document->origin() == URL::RustIntegration::origin_from_ffi(*origin);
+}
 
-    // 9. Set the URL given document to newURL.
-    document.set_url(new_url);
-
-    // 10. Set document's latest entry to newEntry.
-    document.set_latest_entry(new_entry);
-
-    // 11. Set navigable's active session history entry to newEntry.
-    navigable->set_active_session_history_entry(new_entry);
-
-    // 12. Update the navigation API entries for a same-document navigation given document's relevant global object's navigation API, newEntry, and historyHandling.
-    // In the wrapper architecture the relevant global object is a JS wrapper,
-    // not the internal Window itself. Use the document's owning Window directly.
-    VERIFY(document.window());
-    auto& relevant_global_object = *document.window();
-    auto navigation_type = history_handling == HistoryHandlingBehavior::Push ? Bindings::NavigationType::Push : Bindings::NavigationType::Replace;
-    relevant_global_object.navigation()->update_the_navigation_api_entries_for_a_same_document_navigation(new_entry, navigation_type);
-
-    // 13. Let traversable be navigable's traversable navigable.
-    // 14. Append the following session history synchronous navigation steps involving navigable to traversable:
-    // 1. Finalize a same-document navigation given traversable, navigable, newEntry, entryToReplace,
-    //    historyHandling, and "none".
-    navigable->page().history_executor().finalize_same_document_navigation(*navigable, new_entry, entry_to_replace, history_handling, UserNavigationInvolvement::None, move(previous_entry_persisted_state), kind);
-
-    // 2. Invoke WebDriver BiDi history updated with navigable.
-    // NB: The browser process names the navigable and its URL, which is its active document's URL.
-    if (WebDriver::BiDi::is_active())
-        WebDriver::BiDi::navigation_event(*navigable, "browsingContext.historyUpdated"sv, {}, document.url());
+void web_html_finalize_a_javascript_url_navigation(LocalNavigable* navigable, u8 user_involvement, SessionHistoryEntry* history_entry, PendingDocument* pending_document, FlatPtr raw_navigation_id, URL::FFI::FfiOrigin const* initiator_origin, SessionHistoryEntry* entry_to_replace)
+{
+    finalize_a_cross_document_navigation(*navigable, static_cast<UserNavigationInvolvement>(user_involvement), *history_entry, pending_document, Utf16String::from_raw(raw_navigation_id),
+        JavaScriptURLHistoryEntry {
+            .initiator_origin = URL::RustIntegration::origin_from_ffi(*initiator_origin),
+            .entry_to_replace = session_history_entry_identity(*entry_to_replace),
+            .document_state_id = history_entry->document_state()->cross_process_id(),
+            .navigation_api_key = history_entry->navigation_api_key(),
+            .navigation_api_id = history_entry->navigation_api_id(),
+            .directive_state_id = history_entry->directive_state()->cross_process_id(),
+        });
 }
 
 bool LocalNavigable::is_local_root() const
@@ -2750,26 +2136,36 @@ Optional<CSSPixelRect> LocalNavigable::to_local_root_viewport_rect(CSSPixelRect 
     return CSSPixelRect { top_left, { bottom_right.x() - top_left.x(), bottom_right.y() - top_left.y() } };
 }
 
-void LocalNavigable::set_viewport_size_after_rendering_update_in_flight(CSSPixelSize size)
+void LocalNavigable::set_viewport_size_for_next_frame(CSSPixelSize size)
 {
-    if (!HTML::main_thread_event_loop().has_rendering_update_in_flight()) {
+    // Give a new document its initial viewport immediately. A hidden page may not have a
+    // rendering opportunity to pick up a resize.
+    auto document = active_document();
+    if (!document || !document->has_been_rendered() || document->hidden()) {
         set_viewport_size(size);
         return;
     }
-    // NB: Only the newest size counts. The sizes between are never shown.
-    m_viewport_size_held_for_rendering_update_in_flight = size;
+
+    // Tasks between frames can read the geometry of the previous frame, even when the
+    // resize arrived after layout finished. Only the next rendering update needs the new size.
+    if (size == m_viewport_size) {
+        m_held_viewport_size.clear();
+        return;
+    }
+    m_held_viewport_size = size;
+    page().client().request_frame();
 }
 
-void LocalNavigable::take_viewport_size_held_for_rendering_update_in_flight()
+void LocalNavigable::take_held_viewport_size()
 {
-    if (auto size = m_viewport_size_held_for_rendering_update_in_flight; size.has_value())
+    if (auto size = m_held_viewport_size; size.has_value())
         set_viewport_size(*size);
 }
 
 void LocalNavigable::set_viewport_size(CSSPixelSize size, InvalidateDisplayList invalidate_display_list)
 {
     // NB: A size set now is newer than any held one.
-    m_viewport_size_held_for_rendering_update_in_flight.clear();
+    m_held_viewport_size.clear();
 
     if (m_viewport_size == size && invalidate_display_list == InvalidateDisplayList::No)
         return;
@@ -2954,26 +2350,6 @@ struct FfiNavigableFacts {
     CSSPixelRect viewport_rect;
 };
 
-// Laid out as FfiAsyncScrollUpdates in Bindings/Rust/src/html/navigable_scrolling/adopt.rs.
-struct FfiAsyncScrollUpdates {
-    bool has_document_id;
-    i64 document_id;
-    u64 context_user_input_scroll_count;
-    bool has_wheel_latched_scroller;
-    Web::AsyncScrollNodeStableID wheel_latched_scroller;
-    ReadonlySpan<Compositing::AsyncScrollOffset> scroll_offsets;
-    ReadonlySpan<u64> completed_operation_ids;
-    ReadonlySpan<u64> operation_ids_taken_over_by_user_input;
-    ReadonlySpan<Compositing::AppliedScrollRequest> applied_scroll_requests;
-    ReadonlySpan<Web::AsyncScrollNodeStableID> boxes_in_user_scroll_gesture;
-    ReadonlySpan<Web::AsyncScrollNodeStableID> boxes_whose_user_scroll_gesture_ended;
-    ReadonlyBytes encoded_started_user_scrolls;
-};
-
-static_assert(sizeof(Compositing::AsyncScrollOffset) == 64 && offsetof(Compositing::AsyncScrollOffset, visual_viewport_scale) == 40 && offsetof(Compositing::AsyncScrollOffset, user_input_scroll_count) == 56);
-static_assert(sizeof(Compositing::AppliedScrollRequest) == 32 && offsetof(Compositing::AppliedScrollRequest, moved_the_box) == 24);
-static_assert(sizeof(Compositing::SnapAreaIdentity) == 16);
-
 static FfiNavigableFacts scroll_facts(LocalNavigable& navigable)
 {
     return {
@@ -2983,55 +2359,11 @@ static FfiNavigableFacts scroll_facts(LocalNavigable& navigable)
     };
 }
 
-// Takes the scroll updates of the compositor, and hands `adopt` those that change something the scrolls of the
-// navigable know of, or none.
-template<typename Callback>
-static void take_async_scroll_updates(LocalNavigable& navigable, Compositing::AsyncScrollUpdateFreshness freshness, Callback adopt)
-{
-    if (!navigable.has_compositor_context())
-        return adopt(nullptr);
-    auto updates = navigable.compositor_context().take_pending_async_scroll_updates(freshness);
-    bool changes_nothing = !navigable.has_scrolling_work(ScrollingWork::AdoptsEveryUpdate)
-        && updates.context_user_input_scroll_count <= navigable.compositor_user_input_scroll_count()
-        && updates.wheel_latched_scroller == navigable.wheel_latched_scroller()
-        && updates.scroll_offsets.is_empty()
-        && updates.completed_operation_ids.is_empty()
-        && updates.operation_ids_taken_over_by_user_input.is_empty()
-        && updates.started_user_scrolls.is_empty()
-        && updates.applied_scroll_requests.is_empty()
-        && updates.boxes_in_user_scroll_gesture.is_empty()
-        && updates.boxes_whose_user_scroll_gesture_ended.is_empty();
-    if (changes_nothing)
-        return adopt(nullptr);
-    // NB: The scrolls the compositor started are rare, and only they cross encoded.
-    Optional<IPC::MessageBuffer> started_user_scrolls;
-    if (!updates.started_user_scrolls.is_empty()) {
-        started_user_scrolls = IPC::MessageBuffer {};
-        IPC::Encoder encoder { *started_user_scrolls };
-        MUST(encoder.encode(updates.started_user_scrolls));
-    }
-    FfiAsyncScrollUpdates ffi_updates {
-        .has_document_id = updates.document_id.has_value(),
-        .document_id = updates.document_id.value_or({}).value(),
-        .context_user_input_scroll_count = updates.context_user_input_scroll_count,
-        .has_wheel_latched_scroller = updates.wheel_latched_scroller.has_value(),
-        .wheel_latched_scroller = updates.wheel_latched_scroller.value_or({}),
-        .scroll_offsets = updates.scroll_offsets,
-        .completed_operation_ids = updates.completed_operation_ids,
-        .operation_ids_taken_over_by_user_input = updates.operation_ids_taken_over_by_user_input,
-        .applied_scroll_requests = updates.applied_scroll_requests,
-        .boxes_in_user_scroll_gesture = updates.boxes_in_user_scroll_gesture,
-        .boxes_whose_user_scroll_gesture_ended = updates.boxes_whose_user_scroll_gesture_ended,
-        .encoded_started_user_scrolls = started_user_scrolls.has_value() ? started_user_scrolls->data().span() : ReadonlyBytes {},
-    };
-    adopt(&ffi_updates);
-}
-
 extern "C" {
 
 // Defined in Bindings/Rust/src/html/navigable_scrolling/exports.rs.
-void web_navigable_scrolling_adopt_async_scroll_updates(GC::ForeignCell&, FfiNavigableFacts const&, FfiAsyncScrollUpdates const&);
-void web_navigable_scrolling_run_scrolls_for_rendering_update(GC::ForeignCell&, FfiNavigableFacts const&, FfiAsyncScrollUpdates const*);
+void web_navigable_scrolling_adopt_async_scroll_updates(GC::ForeignCell&, Compositor::CompositorConnection const*, u64 context_id, Compositing::AsyncScrollUpdateFreshness);
+void web_navigable_scrolling_run_scrolls_for_rendering_update(GC::ForeignCell&, Compositor::CompositorConnection const*, u64 context_id);
 
 // Called by Bindings/Rust/src/html/navigable_scrolling.
 void web_navigable_scrolling_facts(LocalNavigable&, FfiNavigableFacts*);
@@ -3046,20 +2378,16 @@ void LocalNavigable::adopt_pending_async_scroll_offsets(Compositing::AsyncScroll
 {
     if (auto document = active_document())
         main_thread_event_loop().observe_intersections_in_layout_in_flight_of(*document);
-    take_async_scroll_updates(*this, freshness, [&](FfiAsyncScrollUpdates const* updates) {
-        if (updates)
-            web_navigable_scrolling_adopt_async_scroll_updates(scrolling(), scroll_facts(*this), *updates);
-    });
+    if (has_compositor_context())
+        web_navigable_scrolling_adopt_async_scroll_updates(scrolling(), compositor_context().connection(), compositor_context().id().value(), freshness);
 }
 
-// NB: The scroll updates are taken ahead of this navigable's own smooth scrolls, which take nothing from the
-//     compositor.
 void LocalNavigable::run_scrolls_for_rendering_update()
 {
-    take_async_scroll_updates(*this, Compositing::AsyncScrollUpdateFreshness::Pushed, [&](FfiAsyncScrollUpdates const* updates) {
-        if (updates || has_scrolling_work(ScrollingWork::RunsScrollsForRenderingUpdate))
-            web_navigable_scrolling_run_scrolls_for_rendering_update(scrolling(), scroll_facts(*this), updates);
-    });
+    if (has_compositor_context())
+        web_navigable_scrolling_run_scrolls_for_rendering_update(scrolling(), compositor_context().connection(), compositor_context().id().value());
+    else if (has_scrolling_work(ScrollingWork::RunsScrollsForRenderingUpdate))
+        web_navigable_scrolling_run_scrolls_for_rendering_update(scrolling(), nullptr, 0);
 }
 
 void web_navigable_scrolling_facts(LocalNavigable& navigable, FfiNavigableFacts* facts)
@@ -3358,10 +2686,10 @@ void LocalNavigable::stop_loading()
     auto document = active_document();
 
     // NB: A navigation waiting for the UI process to continue it is not continued.
-    clear_parked_navigations();
+    DOM::RustFFI::rust_html_local_navigable_clear_parked_navigations(this);
 
     // NB: This is what makes step 2 of navigate to a javascript: URL return for a navigation this stops.
-    m_queued_javascript_url_navigations.clear();
+    cancel_queued_javascript_url_navigations();
 
     // 2. If document's unload counter is 0, and navigable's ongoing navigation is a navigation ID, then set the ongoing navigation for navigable to null.
     // AD-HOC: Inform the navigation API about aborting navigation in navigable first, even when its ongoing navigation
@@ -3690,8 +3018,8 @@ bool LocalNavigable::active_document_opts_out_of_force_dark() const
         return false;
     Layout::ForcedReadScope read { *document };
 
-    auto has_dark_theme = [&](ReadonlySpan<Utf16FlyString> schemes) {
-        if (!lists_a_dark_scheme(schemes) && !document->has_matching_dark_color_scheme_query())
+    auto has_dark_theme = [&](bool lists_a_dark_scheme) {
+        if (!lists_a_dark_scheme && !document->has_matching_dark_color_scheme_query())
             return false;
         if (!m_cached_document_is_already_dark.has_value())
             m_cached_document_is_already_dark = visible_page_background_is_dark(*document, read);
@@ -3703,14 +3031,12 @@ bool LocalNavigable::active_document_opts_out_of_force_dark() const
             return true;
         auto schemes = layout_node.color_schemes();
         if (!schemes.is_empty())
-            return has_dark_theme(schemes);
+            return has_dark_theme(lists_a_dark_scheme(schemes));
     }
 
     if (document->supported_color_schemes_are_only())
         return true;
-    if (auto supported = document->supported_color_schemes(); supported.has_value())
-        return has_dark_theme(supported->span());
-    return has_dark_theme({});
+    return has_dark_theme(document->supports_color_scheme(CSS::preferred_color_scheme_to_utf16_fly_string(CSS::PreferredColorScheme::Dark)));
 }
 
 bool LocalNavigable::force_dark_applies_to_active_document() const
@@ -3844,7 +3170,7 @@ void LocalNavigable::arm_clock_lane(TickNow tick_now)
 {
     // A test injects its ticks itself. The lanes of a same-process iframe's document still hear of the pointer moves the
     // lane of the document around it hands them, which wait for a tick the test injects.
-    bool const manual = Compositor::RenderClock::the().is_manual_for_testing();
+    bool const manual = Compositor::RustFFI::render_clock_is_ticked_by_hand_for_testing();
     if (manual && is_local_root())
         return;
     auto document = active_document();
@@ -3853,11 +3179,10 @@ void LocalNavigable::arm_clock_lane(TickNow tick_now)
     auto* arena = document->layout_node_arena_if_created();
     if (!arena)
         return;
-    auto handle = adopt_ref(*new Compositor::ClockTicksHandle { Layout::RustFFI::document_host_clock_ticks(arena->host()) });
     Optional<i64> tick_now_at;
     if (tick_now == TickNow::Yes && !manual)
         tick_now_at = static_cast<i64>(HighResolutionTime::unsafe_shared_current_time() * 1'000'000.0);
-    Compositor::RenderClock::the().arm_lane(compositor_context().id(), page().client().maximum_frames_per_second(), move(handle), tick_now_at);
+    Compositor::RustFFI::render_clock_arm_lane(arena->host(), compositor_context().id().value(), page().client().maximum_frames_per_second(), tick_now_at.has_value() ? &*tick_now_at : nullptr);
 }
 
 // Seals what a frame of `document` reads of the document and this navigable where the frame begins: the frame is built
@@ -4104,7 +3429,7 @@ void LocalNavigable::commit_screenshot_frame(ScreenshotFrame const& frame, Funct
         render_screenshot_frame_once_compositor_reconnects(frame, move(callback));
     };
     if (!commit_frame(frame.paint_config)) {
-        if (!compositor_context().has_compositor_connection()) {
+        if (!compositor_context().connection()) {
             wait_for_lost_compositor();
             return;
         }
@@ -4169,6 +3494,20 @@ bool LocalNavigable::has_inclusive_ancestor_with_visibility_hidden() const
         }
     }
     return false;
+}
+
+}
+
+namespace Web::DOM {
+
+bool RustFFI::web_html_local_navigable_is_provisional(HTML::LocalNavigable* navigable)
+{
+    return navigable->is_provisional();
+}
+
+void RustFFI::web_html_document_cross_process_id(Node* document, HTML::CrossProcessId* id)
+{
+    *id = as<Document>(*document).id();
 }
 
 }

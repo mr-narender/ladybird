@@ -88,6 +88,7 @@
 #include <LibWebView/NoOpCaptureAuthorizer.h>
 #include <LibWebView/NoOpDefaultBrowser.h>
 #include <LibWebView/NoOpNotificationBackend.h>
+#include <LibWebView/NotificationManager.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/PictureInPictureManager.h>
@@ -174,6 +175,7 @@ struct ApplicationSettingsObserver final : public SettingsObserver {
     virtual void appearance_changed() override
     {
         Application::the().appearance_changed({});
+        Application::the().extension_settings_may_have_changed();
     }
 
     virtual void new_tab_page_url_changed() override
@@ -184,6 +186,7 @@ struct ApplicationSettingsObserver final : public SettingsObserver {
     virtual void tab_settings_changed() override
     {
         Application::the().tab_settings_changed({});
+        Application::the().extension_settings_may_have_changed();
     }
 
     virtual void languages_changed() override
@@ -194,6 +197,7 @@ struct ApplicationSettingsObserver final : public SettingsObserver {
     virtual void global_privacy_control_changed() override
     {
         Application::the().global_privacy_control_changed({});
+        Application::the().extension_settings_may_have_changed();
     }
 
     virtual void dns_settings_changed() override
@@ -209,6 +213,7 @@ struct ApplicationSettingsObserver final : public SettingsObserver {
     virtual void content_blocker_settings_changed() override
     {
         Application::the().content_blocker_settings_changed({});
+        Application::the().extension_settings_may_have_changed();
     }
 
     virtual void permission_settings_changed(Web::Permissions::PermissionName) override
@@ -996,18 +1001,74 @@ void Application::initialize_extensions(ProfileOwnership ownership)
     }
 }
 
+// Use the same ExtensionInfo as management.get(), including for disabled packages. Take the snapshot
+// before removal, while the registry still knows about the extension.
+static Optional<JsonObject> management_info(StringView id)
+{
+    auto& registry = Application::extension_registry();
+    for (auto const& observer : registry.extensions()) {
+        if (!observer->is_loaded() || observer->id() == id || !observer->has_api_permission("management"sv))
+            continue;
+        JsonArray arguments;
+        arguments.must_append(MUST(String::from_utf8(id)));
+        auto answer = registry.management_request(*observer, "get"sv, arguments.serialized());
+        if (answer.error.has_value())
+            return {};
+        auto info = JsonValue::from_string(answer.result_json);
+        if (!info.is_error() && info.value().is_object())
+            return move(info.release_value().as_object());
+        break;
+    }
+    return {};
+}
+
+static void fire_management_event(String const& name, Optional<JsonObject> info)
+{
+    if (!info.has_value())
+        return;
+    auto id = info->get_string("id"sv).value();
+    JsonArray arguments;
+    arguments.must_append(info.release_value());
+    auto json = arguments.serialized();
+    for (auto const& observer : Application::extension_registry().extensions()) {
+        if (!observer->is_loaded() || observer->id() == id || !observer->has_api_permission("management"sv))
+            continue;
+        WebContentPage::for_each_extension_document(*observer, [&](WebContentPage& page, Web::HTML::CrossProcessId document_id) { page.async_deliver_extension_event(document_id, {}, 0, name, json); }, WebContentPage::IncludeDocumentsToCommit::Yes);
+    }
+}
+
 ErrorOr<NonnullRefPtr<Extension>, String> Application::load_extension(StringView directory)
 {
     auto extension = TRY(m_extension_registry->load(directory));
-    did_load_extension(extension);
+    did_load_extension(extension, ExtensionLoadEvent::Installed);
     return extension;
 }
 
 ErrorOr<NonnullRefPtr<Extension>, String> Application::load_extension_with_new_id_for_testing(StringView directory)
 {
     auto extension = TRY(m_extension_registry->load_with_new_id_for_testing(directory));
-    did_load_extension(extension);
+    did_load_extension(extension, ExtensionLoadEvent::Installed);
     return extension;
+}
+
+ErrorOr<void, String> Application::disable_extension(StringView id)
+{
+    // Capture the manifest while the extension is still loaded.
+    auto info = management_info(id);
+    TRY(unload_extension(id));
+    if (info.has_value()) {
+        info->set("enabled"sv, false);
+        info->set("disabledReason"sv, "unknown"sv);
+        fire_management_event("management.onDisabled"_string, move(info));
+    }
+    return {};
+}
+
+ErrorOr<void, String> Application::enable_extension_for_testing(StringView id)
+{
+    auto extension = TRY(m_extension_registry->load_again(id));
+    did_load_extension(extension, ExtensionLoadEvent::Enabled);
+    return {};
 }
 
 ErrorOr<void, String> Application::unload_extension(StringView id)
@@ -1036,14 +1097,18 @@ ErrorOr<void, String> Application::unload_extension(StringView id)
     // NB: What waits for the extension fails before its pages go away, as a page that closes would settle some of it as
     //     if it had been answered.
     ExtensionIdentity::cancel_for_extension(uuid);
+    NotificationManager::the().close_extension_notifications(*extension);
     ExtensionPorts::extension_did_unload(uuid);
     WebContentPage::extension_did_unload(uuid);
     deny_extension_permission_prompts_if([&](auto const& pending) { return pending.extension == extension; });
     // NB: A frame of the extension in a page of another origin stays, and the process that hosts it no longer acts with
     //     the permissions of the extension.
     WebContentClient::for_each_client([&](WebContentClient& client) {
-        if (client.is_open())
+        if (client.is_open()) {
             client.async_extension_did_unload(extension->load_serial(), client.hosted_extension_uuid() == uuid);
+            if (extension->user_script_serial())
+                client.async_extension_did_unload(extension->user_script_serial(), false);
+        }
         return IterationDecision::Continue;
     });
     ExtensionWebRequests::extension_did_unload(*extension);
@@ -1138,7 +1203,7 @@ ErrorOr<void, String> Application::reload_extension(StringView id)
         warnln("Unable to load the extension {} again: {}", id, extension.error());
         return extension.release_error();
     }
-    did_load_extension(extension.value());
+    did_load_extension(extension.value(), ExtensionLoadEvent::Installed);
     return {};
 }
 
@@ -1160,14 +1225,16 @@ ErrorOr<NonnullRefPtr<Extension>, String> Application::forget_extension_and_load
     if (!extension)
         return MUST(String::formatted("No extension with the ID {} is loaded", id));
     auto uuid = extension->uuid();
+    auto info = management_info(id);
     TRY(unload_extension(id));
     auto forgotten = m_extension_registry->forget(id);
     clear_site_data_of_forgotten_extensions();
     if (forgotten.is_error())
         return forgotten.release_error();
+    fire_management_event("management.onUninstalled"_string, move(info));
     TRY(m_extension_registry->pin_uuid_for_testing(id, uuid));
     auto loaded = TRY(m_extension_registry->load_again(id));
-    did_load_extension(loaded);
+    did_load_extension(loaded, ExtensionLoadEvent::Installed);
     return loaded;
 }
 
@@ -1180,7 +1247,7 @@ ErrorOr<void, String> Application::start_extension_background_page_for_testing(S
     return {};
 }
 
-void Application::did_load_extension(NonnullRefPtr<Extension> const& extension)
+void Application::did_load_extension(NonnullRefPtr<Extension> const& extension, ExtensionLoadEvent event)
 {
     // NB: An extension that loads again sets the URL anew, if it sets one.
     m_uninstall_urls_of_removed_extensions.remove(extension->id());
@@ -1209,6 +1276,12 @@ void Application::did_load_extension(NonnullRefPtr<Extension> const& extension)
     }
     ExtensionWebRequests::listeners_may_have_changed();
     extensions_did_change();
+    if (m_loads_extensions_at_start)
+        return;
+    if (event == ExtensionLoadEvent::Installed)
+        fire_management_event("management.onInstalled"_string, management_info(extension->id()));
+    else if (event == ExtensionLoadEvent::Enabled)
+        fire_management_event("management.onEnabled"_string, management_info(extension->id()));
 }
 
 // NB: The user is told what went wrong in one short sentence. The details, which may name paths and IDs, go to the
@@ -1338,6 +1411,22 @@ void Application::deny_extension_permission_prompts_if(Function<bool(PendingExte
     }
 }
 
+void Application::set_user_scripts_allowed(Badge<ExtensionsUI>, StringView id, bool from_folder, bool allowed)
+{
+    auto extension = m_extension_registry->find_by_id(id);
+    auto folders = m_extension_registry->folder_extensions();
+    bool is_folder = any_of(folders, [&](auto const& row) { return row.get_string("id"sv) == id; });
+    if (extension && extension->is_loaded() && is_folder == from_folder && extension->manifest_version() == 3
+        && extension->has_api_permission("userScripts"sv) != allowed) {
+        auto permissions = R"({"permissions":["userScripts"],"origins":[]})"_string;
+        if (extension_permissions_did_change(*extension, permissions, allowed ? "permissions.onAdded"sv : "permissions.onRemoved"sv))
+            return;
+    } else if (!from_folder) {
+        m_extension_registry->store_user_scripts_allowed(id, allowed);
+    }
+    ExtensionsUI::installed_extensions_changed();
+}
+
 bool Application::remove_extension_permissions(Extension& extension, String const& permissions_json)
 {
     return extension_permissions_did_change(extension, permissions_json, "permissions.onRemoved"sv);
@@ -1357,6 +1446,8 @@ void Application::answer_next_extension_permission_prompt_for_testing(String ext
 //     of the pages they create from now on with them too, and the open pages hear of the change and rebuild theirs.
 bool Application::extension_permissions_did_change(Extension& extension, String const& permissions_json, StringView event_name)
 {
+    auto user_script_serial = extension.user_script_serial();
+    auto had_user_scripts = extension.has_api_permission("userScripts"sv);
     auto had_side_panel_permission = extension.has_side_panel_permission();
     auto changed = m_extension_registry->change_granted_permissions(extension, permissions_json, event_name == "permissions.onAdded"sv);
     if (changed.is_error())
@@ -1364,15 +1455,26 @@ bool Application::extension_permissions_did_change(Extension& extension, String 
     if (changed.value().is_empty())
         return true;
     WebContentClient::for_each_client([&](WebContentClient& client) {
+        if (client.is_open() && user_script_serial && !extension.user_script_serial())
+            client.async_extension_did_unload(user_script_serial, false);
         if (client.is_open() && client.hosted_extension() == &extension)
             client.async_set_hosted_extension(extension.uuid(), extension.api_bootstrap_json(client.is_private()));
         return IterationDecision::Continue;
     });
+    if (user_script_serial && !extension.user_script_serial()) {
+        auto context_id = extension.user_script_context_id();
+        ExtensionPorts::user_scripts_revoked(context_id);
+        WebContentPage::user_scripts_revoked(context_id);
+    }
     if (!extension.has_api_permission("identity"sv))
         ExtensionIdentity::cancel_for_extension(extension.uuid());
+    if (!extension.has_api_permission("notifications"sv))
+        NotificationManager::the().close_extension_notifications(extension);
     if (!extension.has_api_permission("nativeMessaging"sv))
         ExtensionPorts::close_native_ports(extension.uuid(), "The extension no longer has the nativeMessaging permission"sv);
     ExtensionWebRequests::extension_permissions_did_change(extension);
+    if (had_user_scripts != extension.has_api_permission("userScripts"sv))
+        ExtensionsUI::installed_extensions_changed();
     if (had_side_panel_permission != extension.has_side_panel_permission()) {
         if (!extension.has_sidebar())
             m_extension_sidebars_to_open_on_activation.remove_all_matching([&](auto, auto const& id) { return id == extension.id(); });
@@ -1418,6 +1520,7 @@ void Application::answer_extension_install(u64 request_id, bool accepted)
         return;
     case InstalledExtensionChange::Done:
         // NB: A new install is always enabled, so this is an update of an extension that the user disabled.
+        fire_management_event("management.onInstalled"_string, management_info(answer.value().id));
         show_extension_notice("Extension updated"_string, "It’s still disabled. You can enable it in about:extensions."_string);
         return;
     case InstalledExtensionChange::UnloadNow:
@@ -1432,17 +1535,17 @@ void Application::answer_extension_install(u64 request_id, bool accepted)
         (void)unload_extension(answer.value().id);
         [[fallthrough]];
     case InstalledExtensionChange::LoadNow:
-        load_installed_extension(answer.value().id, "Extension installed, but it couldn’t start"_string);
+        load_installed_extension(answer.value().id, "Extension installed, but it couldn’t start"_string, ExtensionLoadEvent::Installed);
         return;
     }
 }
 
-void Application::load_installed_extension(StringView id, String const& error_title)
+void Application::load_installed_extension(StringView id, String const& error_title, ExtensionLoadEvent event)
 {
     if (auto extension = m_extension_registry->load_installed(id); extension.is_error())
         show_extension_error(*this, error_title, extension.error());
     else
-        did_load_extension(extension.value());
+        did_load_extension(extension.value(), event);
 }
 
 void Application::set_installed_extension_enabled(StringView id, bool enabled)
@@ -1454,9 +1557,9 @@ void Application::set_installed_extension_enabled(StringView id, bool enabled)
         return;
     }
     if (change.value() == InstalledExtensionChange::LoadNow)
-        load_installed_extension(id, "Couldn’t start extension"_string);
+        load_installed_extension(id, "Couldn’t start extension"_string, ExtensionLoadEvent::Enabled);
     else if (change.value() == InstalledExtensionChange::UnloadNow)
-        (void)unload_extension(id);
+        (void)disable_extension(id);
 }
 
 void Application::allow_unsigned_extensions_setting_changed(Badge<ApplicationSettingsObserver>)
@@ -1468,7 +1571,7 @@ void Application::allow_unsigned_extensions_setting_changed(Badge<ApplicationSet
     Core::deferred_invoke([this] {
         auto ids = m_extension_registry->disable_blocked_unsigned();
         for (auto const& id : ids)
-            (void)unload_extension(id);
+            (void)disable_extension(id);
         ExtensionsUI::installed_extensions_changed();
     });
 }
@@ -1503,6 +1606,7 @@ ErrorOr<void, String> Application::did_change_private_browsing_allowed(StringVie
 void Application::remove_installed_extension(StringView id)
 {
     ScopeGuard update_pages = [] { ExtensionsUI::installed_extensions_changed(); };
+    auto info = management_info(id);
     auto change = m_extension_registry->remove_installed(id);
     // NB: A loaded extension stops first, so that what it keeps can be deleted with it. Only a running extension can
     //     have set the URL to open once it is removed, as in other browsers.
@@ -1525,6 +1629,7 @@ void Application::remove_installed_extension(StringView id)
     // NB: A removal that waits for the next start, as in a browser that does not own the profile, opens nothing.
     if (change.value() != InstalledExtensionChange::Done)
         return;
+    fire_management_event("management.onUninstalled"_string, move(info));
     // NB: The Hub checked that the URL is an http or https URL as it was set. The tab is never private.
     auto url = uninstall_url.has_value() ? URL::Parser::basic_parse(*uninstall_url) : Optional<URL::URL> {};
     if (!url.has_value())
@@ -1687,24 +1792,7 @@ static ErrorOr<IPC::File> create_read_only_file(ReadonlyBytes bytes)
     TRY(Core::System::fcntl(file.fd(), F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE | F_SEAL_SEAL));
     return file;
 #elif defined(AK_OS_WINDOWS)
-    // Filled through a view that is gone before any other process gets the memory, and handed out by a handle that can
-    // only map it for reading.
-    auto section_size = static_cast<u64>(max(bytes.size(), 1uz));
-    HANDLE writable_section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, static_cast<DWORD>(section_size >> 32), static_cast<DWORD>(section_size & 0xFFFFFFFF), nullptr);
-    if (!writable_section)
-        return Error::from_windows_error();
-    ScopeGuard close_writable_section = [&] { CloseHandle(writable_section); };
-    if (!bytes.is_empty()) {
-        void* view = MapViewOfFile(writable_section, FILE_MAP_WRITE, 0, 0, bytes.size());
-        if (!view)
-            return Error::from_windows_error();
-        bytes.copy_to({ static_cast<u8*>(view), bytes.size() });
-        UnmapViewOfFile(view);
-    }
-    HANDLE read_only_section = nullptr;
-    if (!DuplicateHandle(GetCurrentProcess(), writable_section, GetCurrentProcess(), &read_only_section, FILE_MAP_READ, FALSE, 0))
-        return Error::from_windows_error();
-    return IPC::File::adopt_handle(Core::Handle::adopt(read_only_section));
+    return IPC::File::create_immutable(bytes);
 #else
     // A descriptor that was opened read-only, for a file that nobody else can open. The pages of a mapped file, unlike
     // those of shared memory, do not count against every process that maps them.
@@ -4231,9 +4319,14 @@ void Application::process_did_exit(Process&& process, Optional<int> exit_status)
     CrashReportOutbox::the().reports_changed();
 }
 
+ErrorOr<ByteString> Application::default_download_directory() const
+{
+    return ensure_downloads_directory();
+}
+
 ErrorOr<LexicalPath> Application::default_path_for_downloaded_file(ByteString const& file) const
 {
-    auto downloads_directory = TRY(ensure_downloads_directory());
+    auto downloads_directory = TRY(default_download_directory());
     return m_file_downloader.free_destination(downloads_directory, Web::sanitize_suggested_download_filename(file));
 }
 
@@ -4704,7 +4797,7 @@ void Application::extension_settings_may_have_changed()
 {
     if (!m_extension_registry)
         return;
-    auto changed = m_extension_registry->take_changed_settings(settings().new_tab_page_url());
+    auto changed = m_extension_registry->take_changed_settings();
     if (changed.is_empty())
         return;
     if (auto enabled = ExtensionRegistry::network_prediction_enabled(); enabled != m_network_prediction_enabled) {

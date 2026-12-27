@@ -21,6 +21,7 @@
 #include <AK/Weakable.h>
 #include <LibCore/Forward.h>
 #include <LibHTTP/Cookie/Cookie.h>
+#include <LibHTTP/NetworkIsolationKey.h>
 #include <LibRequests/Forward.h>
 #include <LibRequests/RequestTimingInfo.h>
 #include <LibURL/URL.h>
@@ -74,10 +75,14 @@ public:
         Optional<u64> private_session_id {};
         URL::URL url;
         LexicalPath destination;
+        String redirected_url {};
         DownloadStatus status { DownloadStatus::InProgress };
+        String mime_type {};
         u64 downloaded_size { 0 };
         Optional<u64> total_size;
         Optional<String> error;
+        Optional<u32> http_error_status {};
+        bool failed_to_save { false };
 
         // Private partial files cannot be restored after the browser quits.
         bool can_resume_after_quit() const { return is_private == IsPrivate::No && can_resume; }
@@ -101,6 +106,12 @@ public:
         Yes,
     };
 
+    enum class HTTPResponsePolicy : u8 {
+        Default,
+        RequireContent,
+        AllowErrors,
+    };
+
     enum class RequestCredentials : u8 {
         Omit,
         SameOrigin,
@@ -117,7 +128,9 @@ public:
         RefPtr<BrowsingSession> private_session;
     };
 
-    u64 download_file(DownloadSource const&, URL::URL const&, LexicalPath, MayReplaceDestination = MayReplaceDestination::No);
+    // When the destination is inside subdirectories named by an extension, keep the partial file in the
+    // downloads directory and create the subdirectories only when the file is complete.
+    u64 download_file(DownloadSource const&, URL::URL const&, LexicalPath, MayReplaceDestination = MayReplaceDestination::No, HTTPResponsePolicy = HTTPResponsePolicy::Default, StringView temporary_directory = {});
     using ResponseFinished = Function<void(u64 decoded_body_size, Requests::RequestTimingInfo const*,
         Optional<StringView> error)>;
     // Whether an adopted download may make requests of its own.
@@ -125,8 +138,8 @@ public:
         No,
         Yes,
     };
-    u64 adopt_download(BrowsingSession&, URL::URL const&, LexicalPath, Optional<u64> total_size, HTTP::Cookie::SameSiteContext, int request_server_client_id, u64 request_server_request_id, int owner_client_id, MayIssueOwnRequests, Optional<RequestCredentials> retry_credentials = {}, ResponseFinished = {}, MayReplaceDestination = MayReplaceDestination::No);
-    u64 start_download(DownloadSource const&, URL::URL const&, LexicalPath, Optional<u64> total_size = {}, MayReplaceDestination = MayReplaceDestination::No);
+    u64 adopt_download(BrowsingSession&, URL::URL const&, LexicalPath, Optional<u64> total_size, HTTP::Cookie::SameSiteContext, Optional<HTTP::NetworkIsolationKey>, int request_server_client_id, u64 request_server_request_id, int owner_client_id, MayIssueOwnRequests, Optional<RequestCredentials> retry_credentials = {}, ResponseFinished = {}, MayReplaceDestination = MayReplaceDestination::No);
+    u64 start_download(DownloadSource const&, URL::URL const&, LexicalPath, Optional<u64> total_size = {}, MayReplaceDestination = MayReplaceDestination::No, StringView temporary_directory = {});
     // Lists a download that failed before any of it was received.
     u64 add_failed_download(DownloadSource const&, URL::URL const&, LexicalPath, String error);
     // A hyperlink download starts before the response determines its filename and destination.
@@ -178,6 +191,8 @@ private:
         // A transfer can outlive its private windows. Keep the original network context for redirects and ranges.
         RefPtr<BrowsingSession> detached_session;
         OwnPtr<UIRequestSession> request_session;
+        // That of the request that started a download in a page, unless it was a top-level navigation.
+        Optional<HTTP::NetworkIsolationKey> network_isolation_key;
         // NB: The one who adopted a response is told about the end of the download, not that of the response.
         ResponseFinished on_response_finished;
         Optional<Requests::RequestTimingInfo> response_timing;

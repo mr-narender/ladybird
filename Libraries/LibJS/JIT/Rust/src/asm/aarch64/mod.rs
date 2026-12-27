@@ -655,6 +655,12 @@ impl<'a> Assembler<'a> {
         self.adds_imm(width, XZR, rn_, imm12, shift12);
     }
 
+    /// `ccmn rn, #imm5, #nzcv, cond`: compares like `cmn` where `cond` holds, and sets the flags to `nzcv` elsewhere.
+    pub fn ccmn_imm(&mut self, width: Width, rn_: Gpr, imm5: u32, nzcv: u32, cond: Cond) {
+        assert!(imm5 < 32 && nzcv < 16);
+        self.emit(0x3a40_0800 | sf(width) | (imm5 << 16) | ((cond as u32) << 12) | rn(rn_) | nzcv);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn shifted_register(&mut self, opcode: u32, width: Width, rd_: Gpr, rn_: Gpr, rm_: Gpr, shift: Shift, amount: u8) {
         assert!(u32::from(amount) < width.bits(), "shift amount out of range");
@@ -992,6 +998,12 @@ impl<'a> Assembler<'a> {
     /// `csneg rd, rn, rm, cond`: cond ? rn : -rm.
     pub fn csneg(&mut self, width: Width, rd_: Gpr, rn_: Gpr, rm_: Gpr, cond: Cond) {
         self.conditional_select(0x5a80_0400, width, rd_, rn_, rm_, cond);
+    }
+
+    /// `ccmp rn, rm, #flags, cond`: sets the flags like `cmp rn, rm` if cond, and to `flags` (NZCV) otherwise.
+    pub fn ccmp(&mut self, width: Width, rn_: Gpr, rm_: Gpr, flags: u32, cond: Cond) {
+        assert!(flags < 16);
+        self.emit(0x7a40_0000 | sf(width) | rm(rm_) | ((cond as u32) << 12) | rn(rn_) | flags);
     }
 
     /// `cset rd, cond`: cond ? 1 : 0.

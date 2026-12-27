@@ -35,7 +35,6 @@
 #include <LibWeb/CSS/Invalidation/AttributeInvalidator.h>
 #include <LibWeb/CSS/Invalidation/ElementStateInvalidator.h>
 #include <LibWeb/CSS/Invalidation/PseudoClassInvalidator.h>
-#include <LibWeb/CSS/MainEffects.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/StyleComputer.h>
@@ -109,7 +108,6 @@
 #include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/SVG/AttributeNames.h>
 #include <LibWeb/SVG/SVGAElement.h>
-#include <LibWeb/SVG/SVGGraphicsElement.h>
 #include <LibWeb/SVG/SVGMaskElement.h>
 #include <LibWeb/SVG/SVGPatternElement.h>
 #include <LibWeb/SVG/SVGSVGElement.h>
@@ -495,31 +493,6 @@ bool Element::is_viewport_propagation_source() const
         && document_element->first_child_of_type<HTML::HTMLBodyElement>() == this;
 }
 
-void Element::set_needs_layout_tree_rebuild(Layout::BegunRead const& read, SetNeedsLayoutTreeUpdateReason reason, CSS::LayoutTreeRebuildRoot rebuild_root)
-{
-    // The element's box is built again as an entry of the child list of its layout parent, which the layout tree build
-    // plans again around it: the viewport's for a member of the top layer.
-    // NB: Called outside layout tree construction.
-    // A newly inserted element already has its entire subtree scheduled for construction. Its
-    // initial style computation cannot require rebuilding an existing principal box, so keep
-    // the insertion-specific invalidation on its parent instead of widening it to StyleChange.
-    // An existing display:none element can have the same marker after a child insertion; its box
-    // presence change must still schedule the new box for insertion into the retained parent.
-    if (may_reuse_layout_node_for_child_list_insertion()
-        && rebuild_root != CSS::LayoutTreeRebuildRoot::BoxPresenceChange
-        && (!may_have_layout_box() || !unsafe_layout_node(read)))
-        return;
-    if (rebuild_root == CSS::LayoutTreeRebuildRoot::PseudoElements) {
-        set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::PseudoElementChange);
-        return;
-    }
-    // A style change leaves the box in place where a fresh build gives the element a box of the same kind. The boxes of
-    // SVG elements, which lend their resources to others, are built again.
-    if (reason == SetNeedsLayoutTreeUpdateReason::StyleChange && !is_svg_element())
-        reason = SetNeedsLayoutTreeUpdateReason::StyleRebuild;
-    set_needs_layout_tree_update(true, reason);
-}
-
 // Repaints the box of `layout_node` as a style change with `invalidation` asks. The render side repainted a box it
 // installed the record of itself, which leaves the document to record its display list again.
 static void repaint_layout_node_after_style_change(Layout::NodeWithStyle const& layout_node, CSS::RequiredInvalidationAfterStyleChange const& invalidation)
@@ -533,555 +506,14 @@ static void repaint_layout_node_after_style_change(Layout::NodeWithStyle const& 
         Painting::repaint_after_style_change(layout_node, invalidation);
 }
 
-static void apply_display_contents_style_to_text_boxes(Element& element, CSS::RequiredInvalidationAfterStyleChange const& invalidation)
-{
-    if (invalidation.is_none())
-        return;
-    if (auto* arena = element.document().layout_node_arena_if_created())
-        Layout::RustFFI::render_state_reinherit_display_contents_text(arena->host(), element.style_node_id().value());
-}
-
-void Element::apply_computed_style_to_layout_node_if_needed(Layout::BegunRead const& read, CSS::RequiredInvalidationAfterStyleChange const& invalidation)
-{
-    if (invalidation.needs_layout_tree_rebuild()) {
-        // NB: A build of only the pseudo-elements of a `display: contents` element keeps the boxes of its texts, which
-        //     take its new style as they do where nothing is built again.
-        if (invalidation.layout_tree_rebuild_root() == CSS::LayoutTreeRebuildRoot::PseudoElements && !unsafe_layout_node(read)) {
-            if (auto style = computed_style(); style && style->display().is_contents())
-                apply_display_contents_style_to_text_boxes(*this, invalidation);
-        }
-        return;
-    }
-
-    auto* layout_node = unsafe_layout_node(read);
-    if (!layout_node) {
-        if (auto style = computed_style(); style && style->display().is_contents())
-            apply_display_contents_style_to_text_boxes(*this, invalidation);
-        apply_computed_pseudo_element_styles_to_layout_nodes_if_needed(read, invalidation);
-        return;
-    }
-
-    // If we're keeping the layout tree, we can just apply the new style to the existing layout tree.
-    VERIFY(has_style());
-    layout_node->apply_style(installed_style());
-    repaint_layout_node_after_style_change(*layout_node, invalidation);
-
-    apply_computed_pseudo_element_styles_to_layout_nodes_if_needed(read, invalidation);
-}
-
-void Element::apply_computed_pseudo_element_styles_to_layout_nodes_if_needed(Layout::BegunRead const& read, CSS::RequiredInvalidationAfterStyleChange const& invalidation)
-{
-    if (invalidation.needs_layout_tree_rebuild())
-        return;
-
-    if (invalidation.repaint_highlights) {
-        Painting::push_highlight_pseudo_styles(*this);
-        // NB: A display:contents element has no box of its own. Invalidate the nearest
-        //     painted ancestor's subtree so cached text commands take the new highlight.
-        for (Node const* node = this; node; node = node->parent_or_shadow_host()) {
-            if (auto* layout_node = node->unsafe_layout_node(read); layout_node && Painting::has_committed_box(*layout_node)) {
-                Painting::set_needs_repaint_in_subtree(*layout_node);
-                break;
-            }
-        }
-    }
-
-    for_each_synthetic_pseudo_element([&](CSS::PseudoElement pseudo_element_type) {
-        if (!has_style(pseudo_element_type))
-            return;
-
-        if (auto node_with_style = pseudo_element_unsafe_layout_node(read, pseudo_element_type)) {
-            node_with_style->apply_style(installed_style(pseudo_element_type));
-            repaint_layout_node_after_style_change(*node_with_style, invalidation);
-        }
-    });
-}
-
-void Element::set_style_uses_if_css_function()
-{
-    if (has_element_style_flag(RustFFI::ELEMENT_STYLE_USES_IF_CSS_FUNCTION))
-        return;
-    set_element_style_flag(RustFFI::ELEMENT_STYLE_USES_IF_CSS_FUNCTION);
-    document().add_element_with_viewport_dependent_style(*this);
-}
-
-// A custom function's declarations may be gated by @media conditions, which a viewport change
-// moves, as it moves an if() condition.
-void Element::set_style_uses_custom_function()
-{
-    if (has_element_style_flag(RustFFI::ELEMENT_STYLE_USES_CUSTOM_FUNCTION))
-        return;
-    set_element_style_flag(RustFFI::ELEMENT_STYLE_USES_CUSTOM_FUNCTION);
-    document().add_element_with_viewport_dependent_style(*this);
-}
-
-void Element::publish_size_container_query_facts()
-{
-    auto style_node = style_node_id();
-    if (style_node == 0)
-        return;
-    CSS::StyleEngineFFI::style_engine_set_element_size_container_query_facts(document().style_computer().style_engine().host(), style_node, has_element_style_flag(RustFFI::ELEMENT_STYLE_IS_SIZE_QUERY_CONTAINER), has_element_style_flag(RustFFI::ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY));
-}
-
-void Element::set_style_depends_on_viewport_metrics()
-{
-    if (has_element_style_flag(RustFFI::ELEMENT_STYLE_DEPENDS_ON_VIEWPORT_METRICS))
-        return;
-    set_element_style_flag(RustFFI::ELEMENT_STYLE_DEPENDS_ON_VIEWPORT_METRICS);
-    document().add_element_with_viewport_dependent_style(*this);
-}
-
-static bool unregister_current_anchor_names(Element& element, Node& tree_root)
-{
-    auto const* anchor_values = element.style_group<CSS::ComputedValues::AnchorValues>();
-    if (!anchor_values || anchor_values->anchor_names_span().is_empty())
-        return false;
-
-    RustFFI::rust_dom_unregister_anchor_names(&element, &tree_root, anchor_values->anchor_names_span());
-    return true;
-}
-
-// https://drafts.csswg.org/css-anchor-position-1/#determining
-// Update the anchor name registry when anchor-name changes, from whichever record the element installs.
-void Element::update_anchor_name_registry(CSS::ComputedValues const* old_computed_values, CSS::ComputedValues const& new_computed_values)
-{
-    if (!is_connected())
-        return;
-    bool element_had_registered_anchor_names = old_computed_values && !old_computed_values->anchor_names().is_empty();
-    if (element_had_registered_anchor_names)
-        RustFFI::rust_dom_unregister_anchor_names(this, &root(), old_computed_values->anchor_names());
-    bool element_has_anchor_names = !new_computed_values.anchor_names().is_empty();
-    if (element_has_anchor_names)
-        RustFFI::rust_dom_register_anchor_names(this, &root(), new_computed_values.anchor_names());
-
-    // Anchor names that vanish here become invisible to the partial relayout planner's
-    // subtree check, while positioned boxes anywhere may hold geometry resolved against them.
-    if (element_had_registered_anchor_names && !element_has_anchor_names)
-        document().record_partial_relayout_escape(PartialRelayoutEscapeReason::AnchorNamesUnregisteredByStyleChange);
-}
-
-RefPtr<CSS::CustomPropertyData const> Element::custom_property_environment_of_engine_record(Layout::BegunRead const& read, u64 identity, bool& installable) const
-{
-    auto& style_computer = document().style_computer();
-    RefPtr<CSS::CustomPropertyData const> inherited_data;
-    if (auto parent = DOM::AbstractElement { const_cast<Element&>(*this) }.element_to_inherit_style_from(); parent.has_value()) {
-        if (auto parent_data = parent->custom_property_data())
-            inherited_data = parent_data->inheritable(read, document());
-    }
-    installable = true;
-    if (identity == (inherited_data ? inherited_data->identity() : 0))
-        return inherited_data;
-    auto data = style_computer.engine_custom_property_environment(read, identity, inherited_data);
-    installable = data != nullptr;
-    return data;
-}
-
-// What the container conditions the style engine decided for the record read of the containers.
-void Element::record_engine_container_query_effects(Layout::BegunRead const& read)
-{
-    auto& style_computer = document().style_computer();
-    auto taken = CSS::StyleEngineFFI::style_engine_take_container_effects(style_computer.style_engine().host(), &read, style_node_id().value(), this, [](void* context, CSS::StyleEngineFFI::FfiContainerEffect effect) {
-        auto& element = *static_cast<Element*>(context);
-        auto& document = element.document();
-        auto container = document.style_computer().element_for_style_node(CSS::StyleNodeID { effect.node });
-        if (!container)
-            return;
-        switch (effect.kind) {
-        case CSS::StyleEngineFFI::FfiContainerEffectKind::SizeContainerUsage:
-            container->set_is_size_query_container();
-            break;
-        // A style query's value may resolve against the root, as `style(--length: 10rem)` does.
-        case CSS::StyleEngineFFI::FfiContainerEffectKind::StyleContainerUsage:
-            container->set_is_style_query_container();
-            if (auto* root = document.document_element())
-                root->set_is_style_query_container();
-            break;
-        case CSS::StyleEngineFFI::FfiContainerEffectKind::ScrollStateContainerUsage:
-            RustFFI::rust_css_scroll_state_container_queried(container.ptr());
-            break;
-        case CSS::StyleEngineFFI::FfiContainerEffectKind::NeedsEvaluationAfterLayout:
-            if (!document.layout_is_up_to_date())
-                document.set_needs_container_query_evaluation_after_layout(*container);
-            break;
-        // A running partial relayout reports layout as up to date, but a container with no box yet still needs the
-        // post-layout evaluation, which routes the follow-up pass to the full layout that sizes the container.
-        case CSS::StyleEngineFFI::FfiContainerEffectKind::UnitsNeedEvaluationAfterLayout:
-            if (!document.layout_is_up_to_date() || document.is_running_update_layout())
-                document.set_needs_container_query_evaluation_after_layout(*container);
-            break;
-        case CSS::StyleEngineFFI::FfiContainerEffectKind::SubjectViewportDependency:
-            element.set_style_depends_on_viewport_metrics();
-            break;
-        }
-    });
-    if (taken.depends_on_size)
-        set_style_depends_on_size_container_query();
-    if (taken.depends_on_style)
-        set_style_depends_on_style_container_query();
-}
-
 u64 Element::animation_style_generation() const
 {
     return RustFFI::rust_dom_element_animation_style_generation(this);
 }
 
-void Element::note_style_moved_for_animations()
-{
-    if (rare_data())
-        RustFFI::rust_dom_element_note_style_moved_for_animations(this);
-}
-
-// NB: The render side noted that the element holds the record as it published it, so the swap tells it nothing, but
-//     where the installation cleared the element's styles before, which the render side learns after the swap. The
-//     generations of the element's ancestors move with its main-side effects, as only those move what an animation
-//     reads of the subtree beside its own element.
-void Element::note_subtree_style_moved()
-{
-    RustFFI::rust_dom_element_note_subtree_style_moved(this, document().style_computer().subtree_style_generation_for_move());
-}
-
-void Element::swap_in_style_record(Layout::BegunRead const& read, Optional<CSS::PseudoElement> pseudo_element, CSS::StyleEngineFFI::Record const* record)
-{
-    if (pseudo_element.has_value()) {
-        VERIFY(is_synthetic_pseudo_element(*pseudo_element));
-        // NB: The compositor animations of a pseudo-element keep the values they took from its style for as long as
-        //     the generation of its element stays the same.
-        note_style_moved_for_animations();
-        if (record) {
-            replace_synthetic_pseudo_element_style(read, *pseudo_element, CSS::InstalledStyle { record }, TellStyleEngine::No);
-            return;
-        }
-        clear_synthetic_pseudo_element_style(*pseudo_element);
-        // https://drafts.csswg.org/css-animations-2/#owning-element-section
-        // If the display property of an element is set to none and its display value would compute to none when
-        // ignoring the Transitions and Animations cascade origins, then terminate running animations with this owning
-        // element.
-        // NB: A pseudo-element that holds no style any more is no longer rendered, as an element under display: none
-        //     is not.
-        cancel_css_animations_and_transitions_of(*pseudo_element);
-        return;
-    }
-    note_style_moved_for_animations();
-    VERIFY(record);
-    m_element_core.installed_style = CSS::InstalledStyle { record };
-    // A new style can change the states and the text formatting the accessibility tree reports for the element.
-    if (document().page().accessibility_interested())
-        RustFFI::rust_accessibility_invalidate_after_style_change(this);
-    // The render side installed the record in a box it styles itself, which the box adopts.
-    // On the first style installation there is usually no box yet. A frame in flight can
-    // have built one since the host last heard of the element's box.
-    if (may_have_layout_box()) {
-        if (auto* layout_node = unsafe_layout_node(read))
-            layout_node->set_style_record_identity(m_element_core.installed_style, *this);
-    }
-}
-
 bool Element::has_custom_highlight_styles() const
 {
     return rare_data() && RustFFI::rust_dom_element_has_custom_highlight_styles(this);
-}
-
-void Element::swap_in_custom_highlight_style_record(CSS::StyleAtomID name, CSS::StyleEngineFFI::Record const* record)
-{
-    RustFFI::rust_dom_element_swap_in_custom_highlight_style(this, name.value(), record);
-}
-
-void Element::clear_custom_highlight_styles()
-{
-    if (rare_data())
-        RustFFI::rust_dom_element_clear_custom_highlight_styles(this);
-}
-
-// The custom-property environment of a style record: what the element inherits, or its own custom declarations over
-// that.
-RefPtr<CSS::CustomPropertyData const> Element::style_custom_property_environment(Layout::BegunRead const& read, CSS::InstalledStyle const& style) const
-{
-    auto const identity = style.custom_property_environment();
-    bool installable = false;
-    auto data = custom_property_environment_of_engine_record(read, identity, installable);
-    if (installable)
-        return data;
-    // NB: Where the animations of the element's parent sample custom properties, the parent holds their composition
-    //     over the environment the style engine resolved the element's over. The element inherits the composition, and
-    //     its own declarations stand over it, as when the animations move the parent's environment.
-    // NB: An environment names the environment it was resolved over last, which a descendant holding the store can have
-    //     moved. So this also comes to the root, whose declarations stand over nothing.
-    auto parent = DOM::AbstractElement { const_cast<Element&>(*this) }.element_to_inherit_style_from();
-    auto& style_computer = document().style_computer();
-    auto& style_engine = style_computer.style_engine();
-    RefPtr<CSS::CustomPropertyData const> inherited_data;
-    if (parent.has_value()) {
-        if (auto parent_data = parent->custom_property_data())
-            inherited_data = parent_data->inheritable(read, document());
-        auto const parent_identity = parent->installed_style().custom_property_environment();
-        if (identity == CSS::StyleEngineFFI::style_engine_inheritable_custom_property_environment(style_engine.host(), &read, parent_identity))
-            return inherited_data;
-    }
-    auto declarations = style_computer.engine_custom_property_declarations_over(read, identity, inherited_data);
-    VERIFY(declarations);
-    return declarations;
-}
-
-CSS::RequiredInvalidationAfterStyleChange Element::compose_style_pseudo_element_records(Layout::BegunRead const& read, u16 composed, u16 transition_steps, Array<CSS::InstalledStyle, computed_pseudo_elements.size()> const& before_change_styles, u16 displayed_before)
-{
-    auto& style_computer = document().style_computer();
-    CSS::RequiredInvalidationAfterStyleChange invalidation;
-    for (size_t i = 0; i < computed_pseudo_elements.size(); ++i) {
-        auto pseudo_element = computed_pseudo_elements[i];
-        auto bit = static_cast<u16>(1 << to_underlying(pseudo_element));
-        if (!(composed & bit) || !has_style(pseudo_element))
-            continue;
-        // The transition step of a pseudo-element runs where its record is installed, against the record it moved
-        // away from, or its starting style where it held none.
-        auto const& before_change = before_change_styles[i];
-        style_computer.compose_installed_engine_record(read, { *this, pseudo_element }, before_change);
-        if (transition_steps & bit) {
-            if (auto sample = style_computer.sample_transition_step_for_installed_record(read, { *this, pseudo_element }, before_change); sample.has_value())
-                invalidation |= style_computer.publish_transition_steps(read, { &sample.value(), 1 });
-        }
-        // https://drafts.csswg.org/css-animations-2/#owning-element-section
-        // If the display property of an element is set to none and its display value would compute to none when
-        // ignoring the Transitions and Animations cascade origins, then terminate running animations with this owning
-        // element.
-        // NB: As for an element, this applies once the record holds the pseudo-element's animations and its transition
-        //     step has run, and only as its display turns to none: a transition of display that starts from there keeps
-        //     the pseudo-element displayed until it ends.
-        if ((displayed_before & bit) && installed_style(pseudo_element).display_is_none_ignoring_animations() && (has_css_defined_animations(pseudo_element) || has_existing_transitions(pseudo_element))) {
-            cancel_css_animations_and_transitions_of(pseudo_element);
-            // NB: The animations and transitions this terminated compose no more over the record.
-            style_computer.compose_installed_engine_record(read, { *this, pseudo_element }, {});
-        }
-    }
-    apply_computed_pseudo_element_styles_to_layout_nodes_if_needed(read, invalidation);
-    return invalidation;
-}
-
-void Element::apply_style_main_effects(Layout::BegunRead const& read, CSS::MainEffects effects, CSS::LayoutTreeRebuildRoot rebuild_root, CSS::RequiredInvalidationAfterStyleChange const& invalidation, CSS::InstalledStyle const& old_style)
-{
-    auto& style_computer = document().style_computer();
-    if (has_flag(effects, CSS::MainEffects::ContainerEffects))
-        record_engine_container_query_effects(read);
-
-    // A style change that needs a relayout can change which nodes render and what generated content they have, and so
-    // the accessible names that come from them. Of the changes that need just a repaint, only one of visibility can:
-    // Content that isn't visible is left out of a name that comes from content.
-    if (document().page().accessibility_interested()) {
-        if (invalidation.needs_relayout() || (old_style && style_computer.computed_style_record_view(old_style)->visibility() != computed_style()->visibility()))
-            RustFFI::rust_accessibility_invalidate(this);
-    }
-
-    // The environment the record was published with: what the element inherits, or what the engine resolved its own
-    // custom declarations to over that, and those of the pseudo-elements over the element's.
-    if (has_flag(effects, CSS::MainEffects::CustomProperties)) {
-        auto current_environment = custom_property_data({});
-        if (current_environment && custom_property_data_is_animation_overlay({}))
-            current_environment = current_environment->parent();
-        auto const current_identity = current_environment ? current_environment->identity() : 0;
-        if (!old_style || current_identity != installed_style().custom_property_environment())
-            set_custom_property_data({}, style_custom_property_environment(read, installed_style()));
-        for (auto pseudo_element : computed_pseudo_elements) {
-            if (auto const& pseudo_style = installed_style(pseudo_element); pseudo_style)
-                install_engine_pseudo_element_custom_property_data(read, pseudo_element, pseudo_style.custom_property_environment());
-        }
-    }
-
-    if (has_flag(effects, CSS::MainEffects::AnchorNames)) {
-        auto old_values = style_computer.computed_style_record_view(old_style);
-        update_anchor_name_registry(old_values ? &*old_values : nullptr, *computed_style());
-    }
-
-    // Root-relative units read document-global font metrics rather than inherited style.
-    if (has_flag(effects, CSS::MainEffects::RootFontMetrics))
-        document().bump_style_environment_version();
-
-    // Children that wait to arrive in a display:none subtree may be revealed as the element stops being display:none.
-    if (has_flag(effects, CSS::MainEffects::RevealWaiting) && (child_style_arrivals_wait() || descendant_style_arrival_pending())
-        && !m_element_core.installed_style.display_is_none())
-        CSS::StyleEngineFFI::style_engine_record_waiting_children_may_be_revealed(this);
-
-    if (has_flag(effects, CSS::MainEffects::SvgReferences)) {
-        // The resources an SVG graphics element's `mask`, `clip-path`, `fill` and `stroke` name are published beside its
-        // attributes for the layout tree build to resolve, so they follow every record the element takes.
-        if (Layout::RustFFI::rust_svg_publish_style_references(document().layout_node_arena().host(), this, old_style.groups()))
-            set_needs_layout_tree_rebuild(read, SetNeedsLayoutTreeUpdateReason::SVGResourceReferenceChange, CSS::LayoutTreeRebuildRoot::Self);
-    }
-
-    if (has_any_flag(effects, CSS::MainEffects::SvgReferences | CSS::MainEffects::HostBoxFacts)) {
-        if (is_svg_element()) {
-            RustFFI::rust_svg_element_style_changed(this);
-            if (has_flag(effects, CSS::MainEffects::SvgReferences))
-                RustFFI::rust_svg_update_boxes_clipped_by_enclosing_clip_path(this, &read, old_style.groups(), m_element_core.installed_style.groups());
-        }
-    }
-
-    // https://drafts.csswg.org/scroll-animations-1/#timeline-scoping
-    if (has_flag(effects, CSS::MainEffects::Timelines))
-        document().did_change_timeline_declarations();
-
-    if (has_flag(effects, CSS::MainEffects::FormControl) && is_html_element())
-        RustFFI::rust_dom_run_class_computed_properties_change_steps(this);
-
-    // The host styles the boxes of the element and its pseudo-elements the render side left to it.
-    if (has_flag(effects, CSS::MainEffects::HostBoxFacts)) {
-        apply_computed_style_to_layout_node_if_needed(read, invalidation);
-        return;
-    }
-
-    if (has_flag(effects, CSS::MainEffects::ScrollSnap) && invalidation.needs_scroll_container_resnap)
-        document().schedule_scroll_container_resnap();
-
-    if (has_flag(effects, CSS::MainEffects::Rebuild))
-        set_needs_layout_tree_rebuild(read, SetNeedsLayoutTreeUpdateReason::StyleChange, rebuild_root);
-
-    if (has_flag(effects, CSS::MainEffects::Images)) {
-        if (may_have_layout_box()) {
-            if (auto* layout_node = unsafe_layout_node(read))
-                layout_node->attach_style_resources();
-        }
-        for_each_synthetic_pseudo_element([&](CSS::PseudoElement pseudo_element) {
-            if (auto* layout_node = pseudo_element_unsafe_layout_node(read, pseudo_element))
-                layout_node->attach_style_resources();
-        });
-    }
-
-    if (has_flag(effects, CSS::MainEffects::Highlights) && invalidation.repaint_highlights && !invalidation.needs_layout_tree_rebuild()) {
-        Painting::push_highlight_pseudo_styles(*this);
-        // NB: A display:contents element has no box of its own. Invalidate the nearest painted ancestor's subtree so
-        //     cached text commands take the new highlight.
-        for (Node const* node = this; node; node = node->parent_or_shadow_host()) {
-            if (auto* layout_node = node->unsafe_layout_node(read); layout_node && Painting::has_committed_box(*layout_node)) {
-                Painting::set_needs_repaint_in_subtree(*layout_node);
-                break;
-            }
-        }
-    }
-}
-
-Element::DisplayNoneState Element::DisplayNoneState::of(CSS::ComputedValues const& computed_values, CSS::InstalledStyle const& style)
-{
-    return { computed_values.display().is_none(), style.display_is_none_ignoring_animations() };
-}
-
-Optional<Element::DisplayNoneState> Element::display_none_state() const
-{
-    auto computed_values = computed_style();
-    if (!computed_values)
-        return {};
-    return DisplayNoneState::of(*computed_values, installed_style());
-}
-
-// Visits `root` and the elements below it in the flat tree, where `display: none` reaches: a host's slottables are below
-// the slots they are assigned to, and not reached from the host.
-template<typename Callback>
-static void for_each_inclusive_descendant_element_in_flat_tree(Element& root, Callback callback)
-{
-    root.for_each_shadow_including_inclusive_descendant([&](Node& node) {
-        auto* element = as_if<Element>(node);
-        if (!element)
-            return TraversalDecision::Continue;
-        if (element != &root && element->has_assigned_slot())
-            return TraversalDecision::SkipChildrenAndContinue;
-        auto decision = callback(*element);
-        if (decision != TraversalDecision::Continue)
-            return decision;
-        if (auto* slot = as_if<HTML::HTMLSlotElement>(*element)) {
-            for (auto const& assigned_node : HTML::assigned_nodes_internal(*slot)) {
-                if (auto* assigned_element = as_if<Element>(*assigned_node))
-                    for_each_inclusive_descendant_element_in_flat_tree(*assigned_element, callback);
-            }
-        }
-        return TraversalDecision::Continue;
-    });
-}
-
-void Element::apply_display_none_change(DisplayNoneState before)
-{
-    auto after = display_none_state();
-    VERIFY(after.has_value());
-    if (before.display_ignoring_animations_is_none == after->display_ignoring_animations_is_none)
-        return;
-    // NB: A transition that displays the element until it ends keeps the animations below it running, but not its own.
-    if (after->display_ignoring_animations_is_none)
-        cancel_css_animations_and_transitions();
-    play_or_cancel_animations_of_flat_tree_subtree();
-}
-
-void Element::cancel_animations_of_hidden_flat_tree_descendants()
-{
-    for_each_inclusive_descendant_element_in_flat_tree(*this, [&](Element& element) {
-        if (&element != this)
-            element.play_or_cancel_animations_after_display_property_change();
-        return TraversalDecision::Continue;
-    });
-}
-
-void Element::play_or_cancel_animations_of_flat_tree_subtree()
-{
-    for_each_inclusive_descendant_element_in_flat_tree(*this, [](Element& element) {
-        element.play_or_cancel_animations_after_display_property_change();
-        return TraversalDecision::Continue;
-    });
-}
-
-void Element::settle_animations_of_flat_tree_subtree(Layout::BegunRead const& read, Function<void(Element&)> const& compose_element)
-{
-    auto const& style_computer = document().style_computer();
-    for_each_inclusive_descendant_element_in_flat_tree(*this, [&](Element& element) {
-        element.play_or_cancel_animations_after_display_property_change();
-        if (element.has_style()) {
-            AbstractElement abstract_element { element };
-            style_computer.apply_settled_animation_plan(read, abstract_element);
-            compose_element(element);
-        }
-        return TraversalDecision::Continue;
-    });
-}
-
-void Element::clear_computed_style_below_display_none(Layout::BegunRead const& read)
-{
-    if (!has_style())
-        return;
-
-    // Anchor names are registered outside the style record, so unregister them before discarding the only record
-    // that identifies them. Rematerializing the element's style will register its current names again.
-    if (is_connected() && unregister_current_anchor_names(*this, root()))
-        document().record_partial_relayout_escape(PartialRelayoutEscapeReason::AnchorNamesUnregisteredByStyleChange);
-
-    // The layout tree is torn down after the style update. Keep its style alive until then without
-    // retaining the record as the descendant's current computed style.
-    if (auto* layout_node = unsafe_layout_node(read))
-        layout_node->pin_style_record_for_cxx_consumers();
-    auto const held_before = exchange(m_element_core.installed_style, {});
-    if (!is_svg_element() && held_before.may_name_svg_resource())
-        Layout::RustFFI::rust_svg_publish_style_references(document().layout_node_arena().host(), this, held_before.groups());
-
-    // NB: SVG resources can still affect rendering when a DOM ancestor has display:none.
-    //     Restore their styles in this style update, so painting never needs to materialize
-    //     styles for referenced resources. The engine still holds their records and settles
-    //     the reaction from them.
-    if (is_svg_element() && RustFFI::rust_svg_element_is_referenceable_in_display_none_subtree(this))
-        document().style_computer().style_engine().record_derived_element_style_input_change(style_node_id(), CSS::StyleEngine::PublishedStyle | CSS::StyleEngine::RecomputeStyle);
-
-    for_each_synthetic_pseudo_element([&](CSS::PseudoElement pseudo_element) {
-        clear_synthetic_pseudo_element_style(pseudo_element);
-    });
-    clear_custom_highlight_styles();
-}
-
-void Element::invalidate_descendant_styles_depending_on_style_container_query()
-{
-    // Only an element some style container query resolved against can be what a dependent under it
-    // was asking about, and most documents have no style container queries at all.
-    if (!has_element_style_flag(RustFFI::ELEMENT_STYLE_IS_STYLE_QUERY_CONTAINER))
-        return;
-
-    for_each_shadow_including_descendant([](auto& node) {
-        auto* element = as_if<Element>(node);
-        if (!element || !element->style_depends_on_style_container_query())
-            return TraversalDecision::Continue;
-        element->document().style_computer().style_engine().record_container_query_input_change(element->style_node_id());
-        return TraversalDecision::Continue;
-    });
 }
 
 GC::Ref<DOMTokenList> Element::class_list()
@@ -1215,7 +647,7 @@ void Element::did_update_inline_style()
         RustFFI::rust_editing_history_notify_dom_mutation(&document());
 
     if (!has_element_state_flag(RustFFI::ELEMENT_STATE_STYLE_ATTRIBUTE_IS_DIRTY))
-        document().mark_style_attribute_dirty(*this);
+        CSS::StyleEngineFFI::style_engine_mark_style_attribute_dirty(this);
     set_element_state_flag(RustFFI::ELEMENT_STATE_STYLE_ATTRIBUTE_IS_DIRTY, true);
     // The style attribute is appended when it is next synchronized, but a selector query may skip this subtree before.
     add_to_subtree_name_filter(name_filter_bit(HTML::AttributeNames::style));
@@ -1392,11 +824,6 @@ void RustFFI::web_dom_element_clone_inline_style(Node* node, Node* copy)
     as<Element>(*copy).clone_inline_style_from(as<Element>(*node));
 }
 
-void RustFFI::web_dom_element_mark_style_attribute_dirty(Node* element)
-{
-    element->document().mark_style_attribute_dirty(as<Element>(*element));
-}
-
 void RustFFI::web_dom_element_require_namespace_style_sheet(Node* node)
 {
     auto& element = as<Element>(*node);
@@ -1406,53 +833,86 @@ void RustFFI::web_dom_element_require_namespace_style_sheet(Node* node)
         element.document().require_namespace_style_sheet(CSS::NamespaceStyleSheets::MathML);
 }
 
-void RustFFI::web_dom_element_play_or_cancel_animations(Node* element)
-{
-    as<Element>(*element).play_or_cancel_animations_after_display_property_change();
-}
-
 void RustFFI::web_dom_element_cancel_css_animations_and_transitions(Node* element)
 {
     as<Element>(*element).cancel_css_animations_and_transitions();
 }
 
-void RustFFI::web_dom_element_unregister_anchor_names(Node* element, Node* tree_root)
+void RustFFI::web_dom_element_cancel_css_animations_and_transitions_of(Node* element, u8 pseudo_element)
 {
-    // Positioned boxes in the scope left behind may hold geometry resolved against these names, which the partial
-    // relayout planner's subtree check can no longer see.
-    if (unregister_current_anchor_names(as<Element>(*element), *tree_root))
-        element->document().record_partial_relayout_escape(PartialRelayoutEscapeReason::AnchorNamesUnregisteredByElementRemoval);
+    as<Element>(*element).cancel_css_animations_and_transitions_of(static_cast<CSS::PseudoElement>(pseudo_element));
 }
 
-void RustFFI::web_dom_element_clear_styles(Node* element)
+void RustFFI::web_dom_element_play_or_pause_css_animations(Node* element)
 {
-    as<Element>(*element).clear_styles();
+    as<Element>(*element).play_or_pause_css_animations_as_their_play_state_asks();
 }
 
-void Element::clear_styles()
+static Optional<CSS::PseudoElement> pseudo_element_from_rust(u8 pseudo_element)
 {
-    if (m_element_core.installed_style) {
-        Layout::ForcedReadScope read { document() };
-        replace_installed_style(read, {});
-    }
-    for_each_synthetic_pseudo_element([&](CSS::PseudoElement pseudo_element) {
-        note_subtree_style_moved();
-        clear_synthetic_pseudo_element_style(pseudo_element);
-    });
-    clear_custom_highlight_styles();
+    if (pseudo_element == NumericLimits<u8>::max())
+        return {};
+    return static_cast<CSS::PseudoElement>(pseudo_element);
 }
 
-void RustFFI::web_dom_element_invalidate_style_after_children_changed(Node* node)
+static Layout::NodeWithStyle* unsafe_layout_node_from_rust(Node& node, u8 pseudo_element, Layout::BegunRead const& read)
+{
+    auto& element = as<Element>(node);
+    if (auto pseudo_element_type = pseudo_element_from_rust(pseudo_element); pseudo_element_type.has_value())
+        return element.pseudo_element_unsafe_layout_node(read, *pseudo_element_type);
+    return element.unsafe_layout_node(read);
+}
+
+void RustFFI::web_dom_layout_node_take_installed_style(Node* node, u8 pseudo_element, Layout::BegunRead const* read)
 {
     auto& element = as<Element>(*node);
-    auto& style_engine = element.document().style_computer().style_engine();
+    if (auto* layout_node = unsafe_layout_node_from_rust(element, pseudo_element, *read))
+        layout_node->set_style_record_identity(element.installed_style(pseudo_element_from_rust(pseudo_element)), element);
+}
 
-    // NB: The style update that flew counted the children as they were when it was sealed, and a child whose
-    //     style it found to read its place among them is known to only once its drain installs that style.
-    if (element.document().has_flown_style_update()) [[unlikely]]
-        style_engine.note_children_changed_beside_flown_transaction(element.style_node_id());
-    if (element.child_style_uses_tree_counting_function())
-        style_engine.restyle_children_reading_sibling_position(element);
+void RustFFI::web_dom_layout_node_pin_style_record(Node* node, u8 pseudo_element, Layout::BegunRead const* read)
+{
+    if (auto* layout_node = unsafe_layout_node_from_rust(*node, pseudo_element, *read))
+        layout_node->pin_style_record_for_cxx_consumers();
+}
+
+void RustFFI::web_dom_layout_node_apply_style(Node* node, u8 pseudo_element, Layout::BegunRead const* read, u32 damage)
+{
+    auto& element = as<Element>(*node);
+    if (auto* layout_node = unsafe_layout_node_from_rust(element, pseudo_element, *read)) {
+        layout_node->apply_style(element.installed_style(pseudo_element_from_rust(pseudo_element)));
+        repaint_layout_node_after_style_change(*layout_node, CSS::decode_style_invalidation(damage));
+    }
+}
+
+void RustFFI::web_dom_layout_node_attach_style_resources(Node* node, u8 pseudo_element, Layout::BegunRead const* read)
+{
+    if (auto* layout_node = unsafe_layout_node_from_rust(*node, pseudo_element, *read))
+        layout_node->attach_style_resources();
+}
+
+bool RustFFI::web_dom_repaint_committed_box_subtree(Node* node, Layout::BegunRead const* read)
+{
+    auto* layout_node = node->unsafe_layout_node(*read);
+    if (!layout_node || !Painting::has_committed_box(*layout_node))
+        return false;
+    Painting::set_needs_repaint_in_subtree(*layout_node);
+    return true;
+}
+
+void RustFFI::web_dom_document_add_element_with_viewport_dependent_style(Node* element)
+{
+    element->document().add_element_with_viewport_dependent_style(as<Element>(*element));
+}
+
+void RustFFI::web_dom_document_did_change_timeline_declarations(Node* document)
+{
+    as<Document>(*document).did_change_timeline_declarations();
+}
+
+void RustFFI::web_dom_document_schedule_scroll_container_resnap(Node* document)
+{
+    as<Document>(*document).schedule_scroll_container_resnap();
 }
 
 void Element::record_style_environment_change()
@@ -1470,13 +930,10 @@ void Element::set_style_node_id(CSS::StyleNodeID style_node_id)
 {
     if (m_core.style_node_id == style_node_id)
         return;
+    // An element gives its identity up as it leaves the document, before it can take another one.
+    VERIFY(m_core.style_node_id == 0 || style_node_id == 0);
     forget_published_effect_descriptions();
-    auto old_style_node_id = m_core.style_node_id;
     m_core.style_node_id = style_node_id;
-    // The arrival walk clears marks on reused identities when it mints them. Only an element that
-    // already had an identity may have bindings to update or box presence to commit.
-    if (old_style_node_id != 0)
-        Layout::Node::dom_node_style_node_changed(*this, old_style_node_id);
     // NB: A newly minted identity holds no style on the render side, whatever the element and its pseudo-elements
     //     still hold: the render side styles the element as it arrives, and swaps in what it computed.
 }
@@ -1775,132 +1232,6 @@ CSS::InstalledStyle const& Element::installed_style(Optional<CSS::PseudoElement>
     return m_element_core.installed_style;
 }
 
-void Element::update_animated_properties(Badge<Web::Animations::EffectRef> const&, Optional<CSS::PseudoElement> pseudo_element_type, Web::Animations::EffectRef const& effect, Web::Animations::AnimationUpdateContext& context)
-{
-    if (!has_style(pseudo_element_type))
-        return;
-    context.add_effect({ *this, pseudo_element_type }, effect);
-}
-
-// The animation style group of an installed style, which holds the timelines it declares by name.
-static CSS::ComputedValues::AnimationValues const* installed_animation_values(CSS::InstalledStyle const& style)
-{
-    auto const* groups = style.groups();
-    if (!groups)
-        return nullptr;
-    return &CSS::style_record_group<CSS::ComputedValues::AnimationValues>(groups);
-}
-
-// Whether two installed styles differ in the timelines they declare by name, or the timeline names they scope.
-static bool timeline_declarations_differ(CSS::InstalledStyle const& old_style, CSS::InstalledStyle const& new_style)
-{
-    auto const* old_values = installed_animation_values(old_style);
-    auto const* new_values = installed_animation_values(new_style);
-    if (old_values == new_values)
-        return false;
-    bool const old_declares = old_values && CSS::ComputedValuesFFI::rust_animation_values_declare_timelines(old_values);
-    bool const new_declares = new_values && CSS::ComputedValuesFFI::rust_animation_values_declare_timelines(new_values);
-    if (!old_declares && !new_declares)
-        return false;
-    if (old_declares != new_declares)
-        return true;
-    return !CSS::ComputedValuesFFI::rust_animation_values_timeline_declarations_equal(old_values, new_values);
-}
-
-void Element::replace_installed_style(Layout::BegunRead const& read, CSS::InstalledStyle style)
-{
-    auto const style_record_identity = style.record();
-    VERIFY(!style_record_identity || style_node_id() != 0);
-    if (m_element_core.installed_style.record() == style_record_identity)
-        return;
-    auto held_before = exchange(m_element_core.installed_style, move(style));
-    // Every new style, an animation's included, can change the states and the text formatting the accessibility tree
-    // reports for the element.
-    if (document().page().accessibility_interested())
-        RustFFI::rust_accessibility_invalidate_after_style_change(this);
-    // The element holds the record it installed before until the engine takes the new one in, so the layout node reads
-    // what it moves from, and everything below that compares against the old record is read from it, before the
-    // element lets go of it. The engine keeps the old record until it takes the new one in.
-    if (auto* layout_node = unsafe_layout_node(read))
-        layout_node->set_style_record_identity(m_element_core.installed_style, *this);
-    bool const was_display_none = !held_before || held_before.display_is_none();
-    // https://drafts.csswg.org/scroll-animations-1/#timeline-scoping
-    bool const timeline_declarations_changed = timeline_declarations_differ(held_before, m_element_core.installed_style);
-    if (style_node_id() != 0)
-        CSS::StyleEngineFFI::style_engine_set_held_style_record(document().style_computer().style_engine().host(), style_node_id(), m_element_core.installed_style.record_pointer());
-    // Children that wait to arrive in a display:none subtree may be revealed as the subtree's root, or an element
-    // between it and them, stops being display:none.
-    if ((child_style_arrivals_wait() || descendant_style_arrival_pending()) && m_element_core.installed_style && !m_element_core.installed_style.display_is_none()
-        && was_display_none)
-        CSS::StyleEngineFFI::style_engine_record_waiting_children_may_be_revealed(this);
-    // The resources an SVG graphics element's `mask`, `clip-path`, `fill` and `stroke` name are published beside its
-    // attributes for the layout tree build to resolve, so they follow every record the element takes.
-    // OPTIMIZATION: An SVG element that takes no record, as one that leaves the tree, publishes none, so the records it
-    //               held are not read for that. A CSS box that named a mask or a clip path stops referring to it.
-    if ((is<SVG::SVGGraphicsElement>(*this) ? !!style_record_identity : (!is_svg_element() && (held_before.may_name_svg_resource() || m_element_core.installed_style.may_name_svg_resource())))
-        && Layout::RustFFI::rust_svg_publish_style_references(document().layout_node_arena().host(), this, held_before.groups()))
-        set_needs_layout_tree_rebuild(read, SetNeedsLayoutTreeUpdateReason::SVGResourceReferenceChange, CSS::LayoutTreeRebuildRoot::Self);
-    if (is_svg_element())
-        RustFFI::rust_svg_update_boxes_clipped_by_enclosing_clip_path(this, &read, held_before.groups(), m_element_core.installed_style.groups());
-    if (timeline_declarations_changed)
-        document().did_change_timeline_declarations();
-}
-
-// What C++ installs beside a pseudo-element it computes: its element's inheritable environment, or the one its own
-// custom declarations resolved to over that.
-void Element::install_engine_pseudo_element_custom_property_data(Layout::BegunRead const& read, CSS::PseudoElement pseudo_element, u64 environment)
-{
-    auto& style_computer = document().style_computer();
-    auto element_data = custom_property_data({});
-    auto inherited = element_data ? element_data->inheritable(read, document()) : nullptr;
-    auto data = inherited;
-    if (style_computer.style_engine().is_engine_custom_property_environment(read, environment) && environment != (inherited ? inherited->identity() : 0)) {
-        data = style_computer.engine_custom_property_environment(read, environment, inherited);
-        // NB: Where the engine resolved the environment over another one than the pseudo-element inherits now, as a
-        //     store shared with an element under another parent names the one it was resolved over last, its
-        //     declarations stand over what the pseudo-element inherits, as for an element.
-        if (!data)
-            data = style_computer.engine_custom_property_declarations_over(read, environment, inherited);
-    }
-    set_custom_property_data(pseudo_element, move(data));
-}
-
-void Element::set_computed_style(Layout::BegunRead const& read, Optional<CSS::PseudoElement> pseudo_element_type, CSS::InstalledStyle style)
-{
-    note_subtree_style_moved();
-    if (pseudo_element_type.has_value()) {
-        VERIFY(is_synthetic_pseudo_element(*pseudo_element_type));
-        // NB: As for a pseudo-element's style record, see swap_in_style_record().
-        note_style_moved_for_animations();
-        if (style)
-            replace_synthetic_pseudo_element_style(read, *pseudo_element_type, move(style), TellStyleEngine::Yes);
-        else
-            clear_synthetic_pseudo_element_style(*pseudo_element_type);
-        return;
-    }
-    note_style_moved_for_animations();
-    replace_installed_style(read, move(style));
-    if (is_html_element())
-        RustFFI::rust_dom_run_class_computed_properties_change_steps(this);
-}
-
-void Element::refresh_computed_style(Layout::BegunRead const& read, Optional<CSS::PseudoElement> pseudo_element_type, CSS::InstalledStyle style)
-{
-    VERIFY(style);
-    if (pseudo_element_type.has_value()) {
-        if (CSS::is_element_reference_pseudo_element(*pseudo_element_type)) {
-            auto referenced_element = this->referenced_element(*pseudo_element_type);
-            VERIFY(referenced_element);
-            referenced_element->refresh_computed_style(read, {}, move(style));
-            return;
-        }
-        VERIFY(pseudo_element_style(*pseudo_element_type));
-        replace_synthetic_pseudo_element_style(read, *pseudo_element_type, move(style), TellStyleEngine::Yes);
-        return;
-    }
-    replace_installed_style(read, move(style));
-}
-
 Optional<CSS::PseudoElement> Element::associated_shadow_host_pseudo_element() const
 {
     auto pseudo_element_plus_one = rare_data() ? RustFFI::rust_dom_element_associated_shadow_host_pseudo_element_plus_one(this) : 0;
@@ -1924,46 +1255,6 @@ GC::Ptr<Element> Element::referenced_element(CSS::PseudoElement type) const
     return rare_data() ? as_if<Element>(RustFFI::rust_dom_element_referenced_element(this, to_underlying(type))) : nullptr;
 }
 
-static void republish_clip_path_references_if_needed(Element& originating_element, CSS::PseudoElement type, CSS::InstalledStyle const& old_style, CSS::InstalledStyle const& new_style)
-{
-    if (type != CSS::PseudoElement::Before && type != CSS::PseudoElement::After)
-        return;
-    if (!old_style.may_name_svg_resource() && !new_style.may_name_svg_resource())
-        return;
-    Layout::RustFFI::rust_svg_publish_pseudo_element_clip_paths(originating_element.document().layout_node_arena().host(), &originating_element, old_style.groups(),
-        originating_element.style_record_groups(CSS::PseudoElement::Before), originating_element.style_record_groups(CSS::PseudoElement::After));
-}
-
-void Element::replace_synthetic_pseudo_element_style(Layout::BegunRead const& read, CSS::PseudoElement type, CSS::InstalledStyle style, TellStyleEngine tell_style_engine)
-{
-    VERIFY(style);
-    auto& installed_style = *RustFFI::rust_dom_element_ensure_synthetic_pseudo_element(this, to_underlying(type));
-    if (installed_style.record() == style.record())
-        return;
-    // The pseudo-element holds the record it installed before until the engine takes the new one in, so the layout node
-    // reads what it moves from before the pseudo-element lets go of it.
-    auto held_before = exchange(installed_style, move(style));
-    if (auto* layout_node = pseudo_element_unsafe_layout_node(read, type))
-        layout_node->set_style_record_identity(installed_style, *this);
-    if (tell_style_engine == TellStyleEngine::Yes && style_node_id() != 0)
-        CSS::StyleEngineFFI::style_engine_set_held_pseudo_style_record(document().style_computer().style_engine().host(), style_node_id(), to_underlying(type), {}, installed_style.record().value(), held_before.record_pointer());
-    republish_clip_path_references_if_needed(*this, type, held_before, installed_style);
-}
-
-void Element::clear_synthetic_pseudo_element_style(CSS::PseudoElement type)
-{
-    auto* installed_style = pseudo_element_style(type);
-    if (!installed_style)
-        return;
-    Layout::ForcedReadScope read { document() };
-    if (auto* layout_node = pseudo_element_unsafe_layout_node(read, type))
-        layout_node->pin_style_record_for_cxx_consumers();
-    if (style_node_id() != 0 && *installed_style)
-        CSS::StyleEngineFFI::style_engine_set_held_pseudo_style_record(document().style_computer().style_engine().host(), style_node_id(), to_underlying(type), {}, 0, installed_style->record_pointer());
-    auto held_before = exchange(*installed_style, {});
-    republish_clip_path_references_if_needed(*this, type, held_before, *installed_style);
-}
-
 bool Element::supports_dimension_attributes() const
 {
     // https://html.spec.whatwg.org/multipage/input.html#image-button-state-(type=image):dimension-attributes
@@ -1974,125 +1265,22 @@ bool Element::supports_dimension_attributes() const
     return is<HTML::HTMLImageElement>(*this) || is<HTML::HTMLVideoElement>(*this) || is_html_iframe_element();
 }
 
-void Element::set_custom_property_data(Optional<CSS::PseudoElement> pseudo_element, RefPtr<CSS::CustomPropertyData const> data)
+static u8 pseudo_element_for_rust(Optional<CSS::PseudoElement> pseudo_element)
 {
-    Layout::ForcedReadScope read { document() };
-    // The element's animations keep sampling their values over whatever its style resolves to.
-    if (custom_property_data_is_animation_overlay(pseudo_element)) {
-        auto current = custom_property_data(pseudo_element);
-        if (current == data) {
-            install_custom_property_data(read, pseudo_element, move(data), CSS::IsAnimationOverlay::Yes);
-            return;
-        }
-        if (current->parent() == data)
-            return;
-        install_custom_property_data(read, pseudo_element, current->animation_overlay_laid_over(data), CSS::IsAnimationOverlay::Yes);
-        return;
-    }
-    install_custom_property_data(read, pseudo_element, move(data), CSS::IsAnimationOverlay::No);
-}
-
-void Element::replace_custom_property_data(Optional<CSS::PseudoElement> pseudo_element, RefPtr<CSS::CustomPropertyData const> data, CSS::IsAnimationOverlay is_animation_overlay)
-{
-    Layout::ForcedReadScope read { document() };
-    install_custom_property_data(read, pseudo_element, move(data), is_animation_overlay);
-}
-
-// An element and its synthetic pseudo-elements hold the custom-property environment of their records. The style engine
-// keeps the ones lying over that; the element keeps no copy of its own. This is the only place they move.
-void Element::install_custom_property_data(Layout::BegunRead const& read, Optional<CSS::PseudoElement> pseudo_element, RefPtr<CSS::CustomPropertyData const> data, CSS::IsAnimationOverlay is_animation_overlay)
-{
-    VERIFY(data || is_animation_overlay == CSS::IsAnimationOverlay::No);
-    if (pseudo_element.has_value() && !CSS::is_known_pseudo_element_type(pseudo_element.value()))
-        return;
-
-    if (!pseudo_element.has_value() || is_synthetic_pseudo_element(pseudo_element.value())) {
-        auto style_node = style_node_id();
-        VERIFY(style_node != 0 || !data);
-        if (style_node == 0)
-            return;
-        // NB: What the record holds already lies over nothing.
-        if (is_animation_overlay == CSS::IsAnimationOverlay::No && data && data->identity() == installed_style(pseudo_element).custom_property_environment())
-            data = nullptr;
-        auto& style_engine = document().style_computer().style_engine();
-        if (!pseudo_element.has_value()) {
-            style_engine.set_element_custom_property_data(read, *this, data.ptr(), is_animation_overlay);
-            return;
-        }
-        if (data)
-            RustFFI::rust_dom_element_ensure_synthetic_pseudo_element(this, to_underlying(pseudo_element.value()));
-        // An animation overlay names the environment it lies over, which the engine resolves the pseudo-element's own
-        // custom properties over as the animated values replace theirs.
-        auto const* base = is_animation_overlay == CSS::IsAnimationOverlay::Yes ? data->parent().ptr() : nullptr;
-        auto note = [&](CSS::CustomPropertyData const& environment) {
-            if (!document().style_computer().custom_property_environment_needs_note(environment))
-                return;
-            auto inheritable = environment.inheritable(read, document());
-            CSS::StyleEngineFFI::style_engine_note_custom_property_environment(style_engine.host(), environment.identity(), environment.rust_store(),
-                inheritable ? inheritable->identity() : 0, inheritable ? inheritable->rust_store() : nullptr);
-        };
-        if (base)
-            note(*base);
-        if (is_animation_overlay == CSS::IsAnimationOverlay::Yes)
-            note(*data);
-        CSS::StyleEngineFFI::style_engine_set_pseudo_element_custom_property_data(style_engine.host(), style_node.value(), to_underlying(pseudo_element.value()), data.ptr(), data ? data->identity() : 0,
-            is_animation_overlay == CSS::IsAnimationOverlay::Yes, base ? base->identity() : 0);
-        return;
-    }
-
-    // FIXME: In the case that an originating element doesn't support a given element-reference pseudo-element
-    //        we will end up here, we can't create an element-reference pseudo-element on demand to store the
-    //        custom property data so we just ignore it.
-    //
-    //        The issue with this is it means the relevant custom properties aren't included in
-    //        getComputedStyle, which would be fixed if we stored CustomPropertyData on the computed style
-    //        instead of on the Element/PseudoElement directly. Chrome displays this same (presumably broken)
-    //        behavior whereas Firefox includes the properties in getComputedStyle.
-    if (auto referenced_element = this->referenced_element(pseudo_element.value()))
-        referenced_element->install_custom_property_data(read, {}, move(data), is_animation_overlay);
+    return pseudo_element.has_value() ? to_underlying(*pseudo_element) : NumericLimits<u8>::max();
 }
 
 RefPtr<CSS::CustomPropertyData const> Element::custom_property_data(Optional<CSS::PseudoElement> pseudo_element) const
 {
-    if (pseudo_element.has_value() && !CSS::is_known_pseudo_element_type(pseudo_element.value()))
+    auto const* data = RustFFI::rust_dom_element_custom_property_data(this, pseudo_element_for_rust(pseudo_element));
+    if (!data)
         return nullptr;
-
-    if (!pseudo_element.has_value() || is_synthetic_pseudo_element(pseudo_element.value())) {
-        auto style_node = style_node_id();
-        if (style_node == 0)
-            return nullptr;
-        auto const& style_engine = document().style_computer().style_engine();
-        auto const* lying_over = static_cast<CSS::CustomPropertyData const*>(pseudo_element.has_value()
-                ? CSS::StyleEngineFFI::style_engine_pseudo_element_custom_property_data(style_engine.host(), style_node.value(), to_underlying(pseudo_element.value()))
-                : CSS::StyleEngineFFI::style_engine_element_custom_property_data(style_engine.host(), style_node.value()));
-        if (lying_over)
-            return lying_over;
-        // NB: The identity of an environment is the address of its store, which the record holds a reference to.
-        return reinterpret_cast<CSS::CustomPropertyData const*>(static_cast<FlatPtr>(installed_style(pseudo_element).custom_property_environment()));
-    }
-
-    if (auto referenced_element = this->referenced_element(pseudo_element.value()))
-        return referenced_element->custom_property_data({});
-
-    return nullptr;
+    return CSS::CustomPropertyData::adopt(data);
 }
 
 bool Element::custom_property_data_is_animation_overlay(Optional<CSS::PseudoElement> pseudo_element) const
 {
-    if (pseudo_element.has_value() && !CSS::is_known_pseudo_element_type(pseudo_element.value()))
-        return false;
-
-    if (!pseudo_element.has_value() || is_synthetic_pseudo_element(pseudo_element.value())) {
-        auto style_node = style_node_id();
-        if (style_node == 0)
-            return false;
-        return CSS::StyleEngineFFI::style_engine_custom_property_data_is_animation_overlay(document().style_computer().style_engine().host(), style_node.value(), pseudo_element.has_value() ? to_underlying(pseudo_element.value()) : NumericLimits<u8>::max());
-    }
-
-    if (auto referenced_element = this->referenced_element(pseudo_element.value()))
-        return referenced_element->custom_property_data_is_animation_overlay({});
-
-    return false;
+    return RustFFI::rust_dom_element_custom_property_data_is_animation_overlay(this, pseudo_element_for_rust(pseudo_element));
 }
 
 bool Element::after_pseudo_element_style_depends_on_list_item_counter() const
@@ -2350,40 +1538,6 @@ Utf16FlyString const& Element::html_uppercased_qualified_name() const
     return m_element_core.qualified_name.ascii_uppercased_as_string();
 }
 
-void Element::play_or_cancel_animations_after_display_property_change()
-{
-    // OPTIMIZATION: We don't care about animations in disconnected subtrees. This is checked first, as it is a flag of
-    //               the node, while the check below asks the element's animations, which every removed element would.
-    if (!is_connected())
-        return;
-
-    // OPTIMIZATION: We don't care about elements with no CSS animations or transitions.
-    if (!has_css_animations_or_transitions())
-        return;
-
-    // https://drafts.csswg.org/css-animations-2/#owning-element-section
-    // If the display property of an element is set to none and its display value would compute to none when ignoring
-    // the Transitions and Animations cascade origins, then terminate running animations with this owning element. If
-    // an element has a display of none and its display value had computed to none when ignoring the Transitions and
-    // Animations cascade origins, updating display to a value other than none will start all animations applied to
-    // the element by the animation-name property.
-
-    // FIXME: What does it mean that "is set to none" is separate from "would compute to none...", do we need to check
-    //        the cascaded value as well?
-
-    // AD-HOC: Other browsers also check for ancestors which meet the above criteria, so we do that as well.
-    // FIXME: Do we need to open a spec issue for this?
-
-    auto has_inclusive_ancestor_hidden_by_display_none = CSS::StyleEngineFFI::rust_css_has_inclusive_ancestor_hidden_by_display_none(this);
-
-    if (has_inclusive_ancestor_hidden_by_display_none) {
-        cancel_css_animations_and_transitions();
-        return;
-    }
-
-    play_or_pause_css_animations_as_their_play_state_asks();
-}
-
 bool Element::is_focusable() const
 {
     return RustFFI::rust_html_is_focusable(this);
@@ -2454,8 +1608,8 @@ void web_dom_document_blob_url_entry_origin(Node* document, void const* rust_url
 {
     URL::URL url;
     url.set_from_rust(*static_cast<URL::FFI::RustUrl const*>(rust_url));
-    if (auto entry = FileAPI::blob_url_entry_in_the_user_agent_store(as<Document>(*document).page(), url); entry.has_value())
-        URL::RustIntegration::lend_origin_to_ffi(entry->origin, [&](auto const& ffi_origin) { receive(context, &ffi_origin); });
+    if (auto origin = FileAPI::blob_url_entry_origin(as<Document>(*document).page(), url); origin.has_value())
+        URL::RustIntegration::lend_origin_to_ffi(*origin, [&](auto const& ffi_origin) { receive(context, &ffi_origin); });
 }
 
 bool web_html_fire_a_download_request_navigate_event(Node* source_element, void const* rust_url, UserNavigationInvolvement user_involvement, size_t filename)

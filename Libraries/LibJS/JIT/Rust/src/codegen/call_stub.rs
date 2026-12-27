@@ -140,10 +140,9 @@ fn generate_stub<M: PortableMacroAssembler>(
             runtime,
             // NB: Stubs are shared by all code, and embed no cells.
             cell_encoding: super::cell_encoding(runtime),
-            embedded: zone.alloc(crate::relocation::EmbeddedCells::new_in(
+            embedded: zone.alloc(crate::relocation::EmbeddedCells::new(
                 &[],
                 super::cell_encoding(runtime),
-                &zone,
             )),
             stress: crate::snapshot::StressOptions::default(),
             pinned,
@@ -153,6 +152,7 @@ fn generate_stub<M: PortableMacroAssembler>(
             fpr_dump_count: 0,
             block_labels: &[],
             landing_blocks: &[],
+            next_blocks: &[],
             exit_stub,
             resume,
             entry_resume: resume,
@@ -180,11 +180,13 @@ fn generate_stub<M: PortableMacroAssembler>(
             spare_bytes: ZoneVec::new_in(&zone),
             invalidation_points: ZoneVec::new_in(&zone),
             fused_probe_failure: None,
+            fused_comparison: None,
             deferred_direct_calls: ZoneVec::new_in(&zone),
             deferred_allocations: ZoneVec::new_in(&zone),
             deferred_storage_growths: ZoneVec::new_in(&zone),
             deferred_equality_calls: ZoneVec::new_in(&zone),
             deferred_missing_elements: ZoneVec::new_in(&zone),
+            deferred_large_conversions: ZoneVec::new_in(&zone),
             absorbed_initializations: ZoneVec::new_in(&zone),
             inline_initializations: ZoneSet::new_in(&zone),
             // NB: The stub lowers no nodes.

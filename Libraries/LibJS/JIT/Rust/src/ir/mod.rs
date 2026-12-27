@@ -143,13 +143,17 @@ pub enum BranchCondition {
     Object,
     /// The input is a tagged value: is it an int32 that is not negative?
     NonNegativeInt32,
-    /// The input is a tagged value: is it an object whose elements are of
-    /// this kind, like `Op::CheckElements` checks?
+    /// Input 0 is a tagged value and input 1 its `CellAddress`: is it an
+    /// object whose elements are of this kind, like `Op::CheckElements`
+    /// checks?
     ElementsKind(ElementsKind),
     /// The `Repr::Int32` input 0, as an unsigned number, is below the
     /// `Repr::Int32` input 1: is it an index within that count, like
     /// `Op::CheckBounds` checks?
     IndexInBounds,
+    /// Like `IndexInBounds`, with two counts, the `Repr::Int32` inputs 1 and
+    /// 2: is the index within both?
+    IndexInBothBounds,
     /// The input is the `Repr::Pointer` of an object: does it have a
     /// magical length, like an array?
     MagicalLength,
@@ -228,7 +232,7 @@ pub enum BranchCondition {
     /// The input is a tagged value: is it the function object of the builtin
     /// function, of any realm?
     Builtin(Builtin),
-    /// Input 0 is an object, input 1 the address of the property iterator cache of a for-in
+    /// Input 0 is the address of an object, input 1 that of the property iterator cache of a for-in
     /// loop over it (`ObjectPropertyIteratorCacheData`): are the keys the
     /// cache holds still those of the object, because it has the shape (and
     /// packed indexed properties) the cache was made for and its prototype
@@ -707,7 +711,7 @@ define_ops! {
         /// where its slow paths materialize them.
         ///
         /// The node's inputs are the callee, the `this` value and the arguments,
-        /// in registers (see `codegen::DIRECT_CALL_MAX_INPUTS`), or with
+        /// in registers or as constants (see `codegen::DIRECT_CALL_MAX_INPUTS`), or with
         /// `stores_operands`, all of the instruction's operands (callee, `this`,
         /// arguments) anywhere, which its code stores to their frame slots before
         /// it reads them from there.
@@ -717,12 +721,18 @@ define_ops! {
         /// `Generic` node.
         ///
         /// The callee it calls is the graph's `direct_call_targets[target]`.
+        ///
+        /// With `is_proxy_get`, the callee is the `get` trap of a proxy, whose
+        /// arguments are the proxy's target, the key and the receiver. The node
+        /// checks the trap's result against the target like the proxy's
+        /// \[\[Get]] does before anything can leave the code.
         CallDirect {
             executable: u32,
             pc: u32,
             inlined_frame_bytes: u32,
             stores_operands: bool,
             target: u32,
+            is_proxy_get: bool,
         },
         /// The `Call` instruction at `pc` of `executable`, like `Generic`, but
         /// calling the graph's `native_call_targets[target]` directly, in the
@@ -839,6 +849,7 @@ define_ops! {
         /// Exits with `ExitKind::BadElements` unless input 0 is an object with
         /// elements of `kind`. An array without indexed storage qualifies
         /// as packed with zero capacity. For `ElementsKind::Holey`, packed ones qualify too.
+        /// Input 1 is the `CellAddress` of input 0.
         CheckElements {
             kind: ElementsKind,
         },
@@ -846,7 +857,8 @@ define_ops! {
         /// of any kind.
         CheckTypedArray,
         /// Exits with `ExitKind::BadType` unless input 0 is an object with
-        /// the magical length property of an array.
+        /// the magical length property of an array. Input 1 is its
+        /// `CellAddress`.
         CheckArray,
         /// Exits with `ExitKind::BadType` unless input 0 is a Date object,
         /// one with a `[[DateValue]]` internal slot, of any realm.
@@ -889,6 +901,12 @@ define_ops! {
         /// The `TypedArrayBase::Kind` of the typed array at the
         /// `Repr::Pointer` input 0, as a `Repr::Int32`, which never changes.
         LoadTypedArrayKind,
+        /// The handler of the proxy at the `Repr::Pointer` input 0, whose shape
+        /// is checked, as an object value. Exits if the proxy is revoked.
+        LoadProxyHandler,
+        /// The target of the proxy at the `Repr::Pointer` input 0, whose shape
+        /// is checked, as an object value, which never changes.
+        LoadProxyTarget,
         /// The `[[DateValue]]` of the Date object at the `Repr::Pointer` input
         /// 0, the address of what a `CheckDate` or a branch on
         /// `BranchCondition::Date` checked, as a `Repr::Float64`: a time
@@ -912,6 +930,9 @@ define_ops! {
         /// `Repr::Int32` count input 1 (as an unsigned number) from here on.
         /// Exits with `ExitKind::OutOfBounds` where it is not.
         CheckBounds,
+        /// Like `CheckBounds`, with two counts, the `Repr::Int32` inputs 1 and
+        /// 2, which the index must both be below.
+        CheckBothBounds,
         /// Element input 1 (a `Repr::Int32` index, which must be below the
         /// object's `LoadElementsLength` and `LoadElementsCapacity`, or its
         /// `LoadTypedArrayLength`) of the object at the `Repr::Pointer` input 0,
@@ -984,7 +1005,8 @@ define_ops! {
         /// is known to be initialized (not the empty value) from here on. Exits
         /// with `ExitKind::Uninitialized` where it is not.
         CheckInitialized,
-        /// The address of the cell in the tagged input 0, as a `Repr::Pointer`.
+        /// The address of the cell in the tagged input 0, as a `Repr::Pointer`,
+        /// or any address in the heap region if it holds none.
         /// Nodes accessing an object take it as an extra input, so that one
         /// decoding of the tagged value serves all of them.
         CellAddress,
@@ -1004,7 +1026,8 @@ define_ops! {
         /// 0, made by an `AllocateObject` with a shape that has the property as
         /// a writable data property, and seen by nothing but the code
         /// initializing it (an object literal's own `InitObjectLiteralProperty`
-        /// instructions), so its shape is still that one.
+        /// instructions), so its shape is still that one. Input 2 may be the
+        /// `CellAddress` of input 0.
         InitializeNamed {
             offset: u32,
         },
@@ -1381,8 +1404,10 @@ define_ops! {
             equal: bool,
         },
         /// `StringsEqual` for string 0 and value 1, which need not be a string.
+        /// String 0 is known to be interned if `interned`.
         StringEqualsValue {
             equal: bool,
+            interned: bool,
         },
         /// The concatenation of the strings 0 and 1, or the empty value where
         /// only the slow path makes it. An empty string concatenates to the
@@ -1409,7 +1434,8 @@ define_ops! {
         /// extensible array with a writable length, no proxy target, with packed
         /// indexed storage or none yet, whose prototype chain is the realm's
         /// default one (`%Array.prototype%` and `%Object.prototype%`, without
-        /// indexed properties). The node's value is input 0, refined.
+        /// indexed properties). Input 1 is the `CellAddress` of input 0. The
+        /// node's value is input 0, refined.
         CheckAppendableArray,
         /// The number of indexed elements of the object at the `Repr::Pointer`
         /// input 0 (its array-like size), as a `Repr::Int32`.
@@ -2080,6 +2106,8 @@ pub struct Graph<'z> {
     /// every iteration of their loop runs, which exit with
     /// `ExitKind::Hoisted` instead of their own kind of exit.
     pub speculatively_hoisted: ZoneVec<'z, NodeId>,
+    /// The slots of the compiled function's arguments, which always hold values, never the empty value.
+    pub argument_slots: core::ops::Range<u32>,
     /// The argument slots of the compiled function that its legacy
     /// `arguments` shows. Empty for functions without legacy `arguments`.
     pub legacy_arguments: core::ops::Range<u32>,
@@ -2121,6 +2149,7 @@ impl<'z> Graph<'z> {
             slow_paths_initializing_frame: ZoneVec::new_in(zone),
             exit_sites: ZoneVec::new_in(zone),
             speculatively_hoisted: ZoneVec::new_in(zone),
+            argument_slots: 0..0,
             legacy_arguments: 0..0,
             legacy_arguments_guards: ZoneVec::new_in(zone),
             unwritten_slots: ak::ZoneBitSet::new_in(0, zone),
@@ -2157,6 +2186,7 @@ impl<'z> Graph<'z> {
             slow_paths_initializing_frame,
             exit_sites,
             speculatively_hoisted,
+            argument_slots,
             legacy_arguments,
             legacy_arguments_guards,
             unwritten_slots,
@@ -2221,6 +2251,7 @@ impl<'z> Graph<'z> {
             slow_paths_initializing_frame: list(slow_paths_initializing_frame),
             exit_sites: ZoneVec::from_slice_in(exit_sites, zone),
             speculatively_hoisted: list(speculatively_hoisted),
+            argument_slots: argument_slots.clone(),
             legacy_arguments: legacy_arguments.clone(),
             legacy_arguments_guards: ZoneVec::from_iter_in(
                 legacy_arguments_guards
@@ -2278,30 +2309,48 @@ impl<'z> Graph<'z> {
         &self.nodes[id.index()]
     }
 
-    /// Whether `node` never is the empty value. `arguments` are the slots
-    /// of the compiled function's arguments, which always hold values.
-    pub fn is_known_non_empty(&self, node: NodeId, arguments: core::ops::Range<u32>, work: &Zone) -> bool {
-        // NB: Only phis lead to other nodes, so only they are kept in `seen`.
+    /// Whether `node` never is the empty value, which it or a value it refines tells alone: never of a phi, whose
+    /// inputs may not be complete while the graph is built.
+    pub fn is_never_empty(&self, mut node: NodeId) -> bool {
+        loop {
+            let data = self.node(node);
+            if data.op.never_empty() || data.repr.is_some_and(|repr| repr != Repr::Tagged) {
+                return true;
+            }
+            match data.op {
+                Op::Constant(bits) => return bits != value::EMPTY,
+                Op::LoadSlot { slot } => return self.argument_slots.contains(&slot),
+                // NB: The slow path of a value that is empty is on the other edge of such a branch.
+                Op::Refine {
+                    condition: BranchCondition::TaggedEquals { equal },
+                    holds,
+                } if equal != holds && self.constant_value(data.inputs[1]) == Some(value::EMPTY) => return true,
+                _ => {}
+            }
+            let Some(index) = data.op.refined_input() else {
+                return false;
+            };
+            node = data.inputs[index];
+        }
+    }
+
+    /// Whether `node` never is the empty value, in a graph that is built: also of phis none of whose inputs is.
+    pub fn is_known_non_empty(&self, node: NodeId, work: &Zone) -> bool {
         let mut pending = ZoneVec::new_in(work);
+        // NB: Only phis lead to other nodes, so only they are kept in `seen`.
         let mut seen = ZoneVec::new_in(work);
         let mut next = Some(node);
         while let Some(node) = next.take().or_else(|| pending.pop()) {
-            if seen.contains(&node) {
+            if self.is_never_empty(node) {
                 continue;
             }
-            let data = self.node(node);
-            if data.repr.is_some_and(|repr| repr != Repr::Tagged) {
-                continue;
+            let node = self.unrefined(node);
+            if self.node(node).op != Op::Phi {
+                return false;
             }
-            match &data.op {
-                Op::Constant(bits) if *bits != value::EMPTY => {}
-                Op::LoadSlot { slot } if arguments.contains(&crate::bytecode::Operand::from_raw(*slot).raw()) => {}
-                Op::Phi => {
-                    seen.push(node);
-                    pending.extend(data.inputs.iter().copied());
-                }
-                op if op.never_empty() => {}
-                _ => return false,
+            if !seen.contains(&node) {
+                seen.push(node);
+                pending.extend(self.node(node).inputs.iter().copied());
             }
         }
         true

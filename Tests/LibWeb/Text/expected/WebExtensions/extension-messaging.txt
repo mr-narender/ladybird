@@ -5,6 +5,7 @@ promise: "answered with a promise"
 later: "answered later"
 reject: error: the listener rejected
 second listener: "answered by the second listener"
+late callback: "kept open"
 no answer: undefined
 own ID: "answered with a promise"
 other ID: error: Could not establish connection. Receiving end does not exist.
@@ -27,6 +28,7 @@ unknown option: TypeError
 invalid option without ID: TypeError
 invalid option: TypeError
 response too long: error: The response is too long
+read then: {"reads":1,"receiver":true}
 throwing then: undefined
 throwing message: error: An unexpected error occurred
 receiver: "received without the iterator of arrays"

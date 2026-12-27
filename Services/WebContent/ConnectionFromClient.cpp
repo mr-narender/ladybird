@@ -42,6 +42,7 @@
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/Compositor/CompositorConnection.h>
 #include <LibWeb/Compositor/CompositorHost.h>
+#include <LibWeb/Compositor/RenderClock.h>
 #include <LibWeb/CookieStore/CookieStore.h>
 #include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/CharacterData.h>
@@ -366,10 +367,10 @@ void ConnectionFromClient::navigate_to_a_fragment(Web::PageId page_id, Web::HTML
         page->navigate_to_a_fragment(navigable_id, url, history_handling, user_involvement, move(navigation_id));
 }
 
-void ConnectionFromClient::navigate_to_a_javascript_url(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior history_handling, URL::Origin initiator_origin, Web::HTML::NavigationSourceSnapshot source_snapshot_params, Web::HTML::UserNavigationInvolvement user_involvement, Web::ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id)
+void ConnectionFromClient::navigate_to_a_javascript_url(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::JavaScriptURLTarget target, URL::URL url, Web::HTML::HistoryHandlingBehavior history_handling, URL::Origin initiator_origin, Web::HTML::NavigationSourceSnapshot source_snapshot_params, Web::HTML::UserNavigationInvolvement user_involvement, Web::ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id)
 {
     if (auto page = this->page(page_id); page.has_value()) {
-        page->navigate_to_a_javascript_url(navigable_id, url, history_handling, initiator_origin, source_snapshot_params, user_involvement, csp_navigation_type, move(navigation_id));
+        page->navigate_to_a_javascript_url(navigable_id, target, url, history_handling, initiator_origin, source_snapshot_params, user_involvement, csp_navigation_type, move(navigation_id));
         return;
     }
     async_did_fail_navigation_population(page_id, navigable_id, move(navigation_id), Web::HTML::ResponseBodyAdopted::No);
@@ -532,13 +533,13 @@ void ConnectionFromClient::set_window_handle(Web::PageId page_id, String handle)
     }
 }
 
-// A WebDriver command sees what the commands before it did, such as the viewport they set. The sizes that the windows
-// took while a rendering update was in flight become their sizes before the command runs.
+// A WebDriver command sees what the commands before it did, including window resizes
+// that are waiting for the next rendering opportunity.
 static void take_viewport_sizes_held_for_webdriver_command(PageHost& page_host)
 {
     page_host.for_each_page([](PageClient& page_client) {
         if (page_client.page().has_local_traversable())
-            page_client.page().local_traversable()->take_viewport_size_held_for_rendering_update_in_flight();
+            page_client.page().local_traversable()->take_held_viewport_size();
     });
 }
 
@@ -610,37 +611,42 @@ void ConnectionFromClient::disconnect_from_image_decoder()
 void ConnectionFromClient::connect_to_compositor_process(IPC::ChannelEnd<CompositorWebContentClientEndpoint> end, IPC::ChannelEnd<RenderClockClientEndpoint> render_clock_end, u64 last_keyboard_dispatch_id)
 {
     m_compositor_connection_replaced_another = !m_compositor_connection.is_null();
-    if (m_compositor_connection) {
-        m_compositor_connection->on_compositor_lost = nullptr;
-        m_compositor_connection->on_keyboard_scroll_finished = nullptr;
-        m_compositor_connection->on_mouse_event = nullptr;
-        m_compositor_connection->on_pinch_event = nullptr;
-    }
+    if (m_compositor_connection)
+        m_compositor_connection->stop_telling_client();
     // A nested event loop can leave keys in an older Hub batch. The new connection cannot
     // answer those keys, and its pointer events must still follow them.
     m_last_key_before_compositor_connection = max(m_last_key_before_compositor_connection, last_keyboard_dispatch_id);
     m_last_keyboard_scroll_result_id = m_last_key_before_compositor_connection;
-    m_compositor_connection = MUST(end.connect<Web::Compositor::CompositorConnection>());
-    m_compositor_connection->on_mouse_event = [this](Web::PageId page_id, Web::MouseEvent event) {
-        mouse_event(page_id, {}, move(event), m_last_keyboard_scroll_result_id);
-    };
-    m_compositor_connection->on_keyboard_scroll_finished = [this](u64 dispatch_id, bool performed_default_action, Optional<u64> scroll_count) {
-        finish_keyboard_scroll(dispatch_id, { performed_default_action, scroll_count });
-    };
-    m_compositor_connection->on_pinch_event = [this](Web::PageId page_id, Web::PinchEvent event) {
-        pinch_event(page_id, {}, event, m_last_keyboard_scroll_result_id);
-    };
-    m_compositor_connection->on_compositor_lost = [this] {
-        m_page_host->compositor_process_lost();
-        dispatch_ready_input();
-    };
-    m_compositor_connection->on_request_video_presentation_channel = [this] {
-        async_request_video_presentation_channel();
-    };
-
-    m_compositor_connection->attach_render_clock(render_clock_end);
-    m_compositor_connection->hand_poster_to_paint_thread();
+    m_compositor_connection = MUST(Web::Compositor::CompositorConnection::create(end, *this));
+    Web::Compositor::attach_render_clock(render_clock_end);
+    m_compositor_connection->present_frames();
     dispatch_ready_input();
+}
+
+void ConnectionFromClient::compositor_was_lost()
+{
+    m_page_host->compositor_process_lost();
+    dispatch_ready_input();
+}
+
+void ConnectionFromClient::compositor_forwarded_mouse_event(Web::PageId page_id, Web::MouseEvent event)
+{
+    mouse_event(page_id, {}, move(event), m_last_keyboard_scroll_result_id);
+}
+
+void ConnectionFromClient::compositor_forwarded_pinch_event(Web::PageId page_id, Web::PinchEvent event)
+{
+    pinch_event(page_id, {}, event, m_last_keyboard_scroll_result_id);
+}
+
+void ConnectionFromClient::compositor_finished_keyboard_scroll(u64 dispatch_id, bool performed_default_action, Optional<u64> user_input_scroll_count_with_nothing_to_scroll)
+{
+    finish_keyboard_scroll(dispatch_id, { performed_default_action, user_input_scroll_count_with_nothing_to_scroll });
+}
+
+void ConnectionFromClient::request_video_presentation_channel()
+{
+    async_request_video_presentation_channel();
 }
 
 void ConnectionFromClient::compositor_process_reconnected()
@@ -1068,7 +1074,7 @@ void ConnectionFromClient::dispatch_ready_input()
             return;
         if (!pending->value.scroll_result.has_value()
             && m_next_keyboard_dispatch_id > m_last_key_before_compositor_connection
-            && m_compositor_connection && m_compositor_connection->can_send_message_to_compositor())
+            && m_compositor_connection && m_compositor_connection->can_reach_compositor())
             return;
 
         auto page_id = pending->value.page_id;
@@ -3826,6 +3832,9 @@ void ConnectionFromClient::update_visibility_state(Web::PageId page_id, Web::HTM
     // 2. Queue a global task on the user interaction task source given document's relevant global object
     //    to update the visibility state of document with newState.
     Web::HTML::queue_global_task(Web::HTML::Task::Source::UserInteraction, Web::HTML::relevant_settings_object(*document), GC::create_function(GC::Heap::the(), GC::captures(visibility_state, document), [](auto& visibility_state, auto& document) {
+        // NB: A window size that waits for the next rendering update would wait until the document is shown again.
+        if (auto navigable = document->navigable(); navigable && visibility_state == Web::HTML::VisibilityState::Hidden)
+            navigable->take_held_viewport_size();
         document->update_the_visibility_state(visibility_state);
     }));
 }

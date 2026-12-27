@@ -18,6 +18,7 @@ use ak::Utf16FlyString;
 use libgc_api::ForeignCellRoot;
 use liburl_rust::Url;
 use liburl_rust::origin::Origin;
+use libwebcommon_rust::html::cross_process_id::CrossProcessId;
 use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 
 use super::adopt::adopt;
@@ -291,6 +292,7 @@ use crate::html::html_track_element;
 pub use crate::html::html_track_element::TrackElementAttribute;
 pub use crate::html::html_video_element::VideoFrameCallbackMetadata;
 use crate::html::hyperlink;
+use crate::html::iframe;
 use crate::html::image_button;
 use crate::html::inner_text;
 pub use crate::html::inner_text::OuterTextException;
@@ -303,6 +305,7 @@ pub use crate::html::key_input::InputType;
 pub use crate::html::key_input::TargetRange;
 pub use crate::html::key_input::produces_keypress;
 use crate::html::label;
+use crate::html::lazy_loading_element;
 use crate::html::legend;
 use crate::html::marquee;
 pub use crate::html::media::{HAVE_ENOUGH_DATA, HAVE_NOTHING, MediaException, MediaProviderKind, MediaStreamPlayback};
@@ -312,7 +315,8 @@ pub use crate::html::media_data::{
 };
 use crate::html::named_properties;
 use crate::html::navigable::{
-    self as html_navigable, ActivateTab, LocalNavigableRef, NavigableRef, NavigateParams, SecurityError, WindowType,
+    self as html_navigable, ActivateTab, LocalNavigableRef, NavigableRef, NavigateParams, OngoingNavigation,
+    SecurityError, WindowType,
 };
 use crate::html::navigable_container::node_navigable;
 use crate::html::option;
@@ -334,6 +338,7 @@ use crate::html::script;
 use crate::html::select;
 use crate::html::select_rendering;
 pub use crate::html::select_rendering::ShowPickerException;
+use crate::html::session_history_entry::SessionHistoryEntry;
 use crate::html::table;
 pub use crate::html::table::TableException;
 use crate::html::template;
@@ -1063,6 +1068,28 @@ pub fn check_if_a_text_directive_can_be_scrolled(
 pub fn try_to_scroll_to_the_fragment(cx: impl OnMainThread, document: &NodeCell, allow_text_directive_scroll: bool) {
     let (mut main_thread, document) = main_thread_and_node(cx, document);
     fragment_scrolling::try_to_scroll_to_the_fragment(&mut main_thread, document, allow_text_directive_scroll);
+}
+
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-the-fragment-identifier
+pub fn scroll_to_the_fragment(cx: impl OnMainThread, document: &NodeCell, allow_text_directive_scroll: bool) {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    fragment_scrolling::scroll_to_the_fragment(&mut main_thread, document, allow_text_directive_scroll);
+}
+
+pub fn has_text_fragment_ranges(cx: impl OnMainThread, document: &NodeCell) -> bool {
+    fragment_scrolling::has_text_fragment_ranges(node(cx, document))
+}
+
+/// https://wicg.github.io/scroll-to-text-fragment/#invoking-text-directives
+pub fn clear_pending_text_directives(cx: impl OnMainThread, document: &NodeCell) {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    fragment_scrolling::clear_pending_text_directives(&mut main_thread, document);
+}
+
+/// https://wicg.github.io/scroll-to-text-fragment/#indicating-the-text-match
+pub fn dismiss_text_fragment_indication(cx: impl OnMainThread, document: &NodeCell) {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    fragment_scrolling::dismiss_text_fragment_indication(&mut main_thread, document);
 }
 
 /// https://html.spec.whatwg.org/multipage/semantics.html#dom-base-href
@@ -2220,6 +2247,11 @@ impl DocumentParser {
         self.parser().is_paused()
     }
 
+    /// https://html.spec.whatwg.org/multipage/parsing.html#stop-parsing
+    pub fn is_stopped(self) -> bool {
+        self.parser().is_stopped()
+    }
+
     pub fn is_input_stream_closed(self) -> bool {
         self.parser().is_input_stream_closed()
     }
@@ -2579,6 +2611,16 @@ pub fn set_document_internal_ancestor_origin_objects_list(cx: impl OnMainThread,
 /// https://html.spec.whatwg.org/multipage/dom.html#concept-document-about-base-url
 pub fn set_document_about_base_url(cx: impl OnMainThread, this: &NodeCell, url: Option<Url>) {
     node(cx, this).document_core().about_base_url.set(url.map(Rc::new));
+}
+
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#latest-entry
+pub fn document_latest_entry(cx: impl OnMainThread, this: &NodeCell) -> Option<Rc<SessionHistoryEntry>> {
+    node(cx, this).document_core().latest_entry.get()
+}
+
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#latest-entry
+pub fn set_document_latest_entry(cx: impl OnMainThread, this: &NodeCell, entry: Rc<SessionHistoryEntry>) {
+    node(cx, this).document_core().latest_entry.set(Some(entry));
 }
 
 /// https://html.spec.whatwg.org/multipage/browsers.html#active-sandboxing-flag-set
@@ -4916,6 +4958,11 @@ pub fn document_is_fully_active(cx: impl OnMainThread, document: &NodeCell) -> b
     super::document::is_fully_active(node(cx, document))
 }
 
+/// https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-loaded
+pub fn document_is_completely_loaded(cx: impl OnMainThread, document: &NodeCell) -> bool {
+    crate::html::fragment_scrolling::is_completely_loaded(node(cx, document))
+}
+
 /// https://html.spec.whatwg.org/multipage/document-sequences.html#node-navigable
 #[inline]
 pub fn document_node_navigable(cx: impl OnMainThread, document: &NodeCell) -> Option<NavigableRef> {
@@ -5237,6 +5284,44 @@ pub fn navigate(
 ) -> Result<(), SecurityError> {
     let (mut main_thread, source_document) = main_thread_and_node(cx, source_document);
     html_navigable::navigate(&mut main_thread, navigable, url, Some(source_document), params)
+}
+
+/// Can run script.
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#set-the-ongoing-navigation
+pub fn set_the_ongoing_navigation(
+    cx: impl OnMainThread,
+    navigable: LocalNavigableRef,
+    new_value: Option<OngoingNavigation>,
+) {
+    navigable.set_the_ongoing_navigation(&mut main_thread(cx), new_value);
+}
+
+/// Runs script.
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+pub fn check_if_unloading_is_canceled_without_a_prompt(cx: impl OnMainThread, navigable: LocalNavigableRef) -> bool {
+    navigable.check_if_unloading_is_canceled_without_a_prompt(&mut main_thread(cx))
+}
+
+/// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#will-lazy-load-element-steps
+pub fn will_lazy_load_element(cx: impl OnMainThread, element: &NodeCell) -> bool {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    lazy_loading_element::will_lazy_load_element(&mut main_thread, element)
+}
+
+pub fn stop_lazy_loading(cx: impl OnMainThread, iframe: &NodeCell) {
+    let (mut main_thread, iframe) = main_thread_and_node(cx, iframe);
+    iframe::stop_lazy_loading(&mut main_thread, iframe);
+}
+
+/// Runs script.
+/// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-event-steps
+pub fn run_iframe_load_event_steps(cx: impl OnMainThread, iframe: &NodeCell) {
+    let (mut main_thread, iframe) = main_thread_and_node(cx, iframe);
+    iframe::run_iframe_load_event_steps(&mut main_thread, iframe);
+}
+
+pub fn document_cross_process_id(cx: impl OnMainThread, document: &NodeCell) -> CrossProcessId {
+    html_navigable::document_cross_process_id(node(cx, document))
 }
 
 /// Runs "the end" for `document`, which the user agent acts as if it had stopped parsing. Can run script.

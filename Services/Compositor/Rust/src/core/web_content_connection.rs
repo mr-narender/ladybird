@@ -10,9 +10,9 @@
 use super::CompositorCore;
 use super::messages::MessagesFromWebContent;
 use crate::host::WebContentClientId;
-use crate::hosted_connection::HostedConnection;
 use crate::prepared_web_content::PreparedWebContentMessage;
 use libcompositing_rust::ipc_types::{compositor_web_content_client, compositor_web_content_server};
+use libipc_rust::hosted_connection::HostedConnection;
 use libipc_rust::transport::ReceivedMessage;
 use libipc_rust::wire::EncodedMessage;
 use libipc_rust::{ChannelEnd, DecodeError, DispatchError, Endpoint, MessageHeader, ReplyTo};
@@ -46,8 +46,8 @@ impl Endpoint for WebContentServer {
             let prepared = messages.core.client_work_queues.take_completed(messages.client_id);
             return messages.commit_prepared_message(prepared.expect("the message is prepared"));
         }
-        let (bytes, attachments) = message.into_parts();
-        compositor_web_content_server::dispatch(messages, bytes.as_ref(), attachments, reply_to)
+        let message = compositor_web_content_server::Endpoint::decode(message)?;
+        compositor_web_content_server::handle(messages, message, reply_to)
     }
 
     fn peer_disconnected(messages: &mut Self::Handler) {

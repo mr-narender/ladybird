@@ -90,6 +90,8 @@ pub struct ExecutableSnapshot {
     pub layout: FrameLayout,
     /// NaN-boxed constant values, in constant slot order.
     pub constants: List<u64>,
+    /// Whether every string in `constants` is interned.
+    pub string_constants_are_interned: bool,
     pub exception_handlers: List<ExceptionHandler>,
     /// Places where speculation already failed. The compiler never repeats a
     /// speculation of the same kind at the same pc.
@@ -495,13 +497,13 @@ impl CallFeedbackSnapshot {
     /// makes the dynamic call. The builder embeds the cells and reserves
     /// the frame for every `Call` and `CallConstruct` instruction this gives
     /// one for. A `CallConstruct` constructs it (see `NativeCallTarget`).
-    pub fn native_call_of_generic_call(&self) -> Option<(NativeCallTarget, Option<CellId>)> {
+    pub fn native_call_of_generic_call(&self, snapshot: &Snapshot) -> Option<(NativeCallTarget, Option<CellId>)> {
         if let Some(native) = self.native_call.filter(|native| native.entry.is_some()) {
             return Some((native, None));
         }
         let call_function = self.function_prototype_call_target()?;
-        let native = self
-            .forwarded
+        let native = snapshot
+            .optional(self.forwarded)
             .filter(|forwarded| forwarded.forwarding == Forwarding::Call)?
             .native_call
             .filter(|native| native.entry.is_some())?;
@@ -563,13 +565,13 @@ pub struct CallFeedbackSnapshot {
     /// an inlining candidate.
     pub inline_executable: Option<u32>,
     /// `target`, if JIT code can call it directly.
-    pub direct_call: Option<DirectCallTarget>,
+    pub direct_call: OptionalRow<DirectCallTarget>,
     /// `target`, if it is a raw native function. JIT code can call it directly if it has an `entry`, and can replace
     /// a call of it with an intrinsic either way.
     pub native_call: Option<NativeCallTarget>,
     /// How `target` forwarded the calls of this site, if it always forwarded
     /// them the same way to the same function.
-    pub forwarded: Option<ForwardedCallSnapshot>,
+    pub forwarded: OptionalRow<ForwardedCallSnapshot>,
     /// Which intrinsic `target` is, if it is one the compiler knows.
     pub target_intrinsic: Option<Intrinsic>,
     /// The callee a site that saw several callees called last, as far as
@@ -685,7 +687,7 @@ pub struct ForwardedCallSnapshot {
     /// directly if it has an `entry` (see `Op::CallNative`).
     pub native_call: Option<NativeCallTarget>,
     /// For callbacks: `target`, if JIT code can call it directly.
-    pub direct_call: Option<DirectCallTarget>,
+    pub direct_call: OptionalRow<DirectCallTarget>,
 }
 
 impl ForwardedCallSnapshot {
@@ -855,6 +857,27 @@ pub struct PropertyCacheSnapshot {
     pub entries: List<PropertyCacheEntrySnapshot>,
     /// The method the cache only ever found for strings or for numbers, if it did (see `PrimitiveMethodSnapshot`).
     pub primitive_method: Option<PrimitiveMethodSnapshot>,
+    /// How the only proxies the cache saw get the property, if it saw nothing else.
+    pub proxy_get: OptionalRow<ProxyGetSnapshot>,
+}
+
+/// A property that a `GetById` got from proxies whose handlers have or inherit a `get` trap that JIT code may call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProxyGetSnapshot {
+    /// The shape proxies have.
+    pub shape: CellId,
+    /// The shape of the handler of the first proxy, and its dictionary generation if it is a dictionary.
+    pub handler_shape: CellId,
+    pub handler_dictionary_generation: Option<u32>,
+    /// The prototype that handlers of the shape inherit the trap from, with the validity cell of their prototype
+    /// chain, or `None` if they have it as an own property.
+    pub trap_holder: Option<(CellId, CellId)>,
+    /// Where its holder has the trap.
+    pub trap_offset: u32,
+    pub trap: DirectCallTarget,
+    /// The property's key, a string value, and its cell.
+    pub key: u64,
+    pub key_cell: CellId,
 }
 
 /// The primitives whose methods compiled code takes as constants.
@@ -939,7 +962,7 @@ pub struct PropertyCacheEntrySnapshot {
     /// whose calls need no function environment: code that calls the
     /// property's value as a constant can call it directly without feedback
     /// for it.
-    pub prototype_property_direct_call: Option<DirectCallTarget>,
+    pub prototype_property_direct_call: OptionalRow<DirectCallTarget>,
     /// The `WatchpointSet` cell that stays valid while `prototype` keeps
     /// `prototype_property` in the property and its shape (see
     /// `Shape::watch_slot_for_replacements()` in the runtime), if there is
@@ -976,6 +999,9 @@ pub struct AccessorFunctionSnapshot {
     /// The function as a raw native function that JIT code may call
     /// directly, if it is one.
     pub native: Option<NativeCallTarget>,
+    /// The function as an ECMAScript function that JIT code may call
+    /// directly, if it is one that needs no function environment.
+    pub direct_call: OptionalRow<DirectCallTarget>,
 }
 
 // NB: Positions and ends past the end of the string clamp to its length, like the ones absent arguments stand for.
@@ -2054,6 +2080,16 @@ pub struct RuntimeInfo {
     /// u32 pc, u64 result)`: throws the error of a construct whose derived
     /// constructor's frame returned `result`, which is not an object.
     pub construct_result_error: u64,
+    /// `u64 libjs_jit_proxy_get_may_report_any_value(u64 target, u64
+    /// property_name)`: 1 if the `get` trap of a proxy of the object value
+    /// `target` may report any value for the property, or 0. Runs no code.
+    pub proxy_get_may_report_any_value: u64,
+    /// `i64 libjs_jit_check_proxy_get_result(VM*, ExecutionContext* frame,
+    /// u32 pc, u64 target, u64 result)`: finishes the `GetById` at `pc` of
+    /// `frame`, for which JIT code called the `get` trap of a proxy of
+    /// `target` that returned `result`: checks it against the target (which
+    /// may run code and throw) and puts it in the destination.
+    pub check_proxy_get_result: u64,
     /// `i64 libjs_jit_finish_direct_construct(VM*, ExecutionContext* frame,
     /// u32 pc, u64 status, u64 value)`: like `finish_direct_call` for a
     /// construct whose frame did not return to the construct stub, with the
@@ -2075,11 +2111,13 @@ pub struct RuntimeInfo {
     /// the code running `frame`, from the JIT frame at `frame_pointer`, and
     /// returns the innermost one, which runs.
     pub push_inlined_call_frames: u64,
-    /// `i64 libjs_jit_finish_inlined_direct_call(VM*, ExecutionContext*
-    /// frame, u32 site, u64 frame_pointer, u64 status)`: like
-    /// `finish_direct_call` for a direct call at an inlined call `site`,
-    /// once it materialized the frames of its inlined calls below the
-    /// callee's frame.
+    /// `JitResult libjs_jit_finish_inlined_direct_call(VM*,
+    /// ExecutionContext* frame, u32 site, u64 frame_pointer, u64 status)`:
+    /// runs the callee of a direct call at an inlined call `site` to
+    /// completion. Returns its value like the callee's code would, or with
+    /// another status a slow path control word like `finish_direct_call`,
+    /// once it materialized the frames of the inlined calls of `site` below
+    /// the callee's frame.
     pub finish_inlined_direct_call: u64,
     /// `i64 libjs_jit_inlined_raw_native_exception(VM*, ExecutionContext*
     /// frame, u32 site, u64 frame_pointer, u64 exception)`: like
@@ -2689,6 +2727,10 @@ pub struct StressOptions {
 /// the snapshot it was added to.
 pub type List<T> = ak::RowList<T>;
 
+/// A large part that few rows have: a list with one row, or none (see `Snapshot::optional()`). It takes no room in the
+/// rows that do not have it, which are written and copied for every property lookup cache and call site.
+pub type OptionalRow<T> = List<T>;
+
 /// A list of a snapshot that is being written row by row (see `SnapshotWriter::begin()`).
 #[must_use]
 pub struct ListStart<T> {
@@ -2780,6 +2822,9 @@ rows! {
     property_caches: PropertyCacheSnapshot,
     property_cache_entries: PropertyCacheEntrySnapshot,
     call_feedback: CallFeedbackSnapshot,
+    direct_call_targets: DirectCallTarget,
+    forwarded_calls: ForwardedCallSnapshot,
+    proxy_gets: ProxyGetSnapshot,
     keyed_feedback: KeyedFeedbackSnapshot,
     captured_bindings: (EnvironmentCoordinate, GlobalValueSnapshot),
     imports: ImportSnapshot,
@@ -2871,6 +2916,16 @@ impl Snapshot {
             List::empty()
         })
     }
+
+    /// Adds `row`, if there is one.
+    pub fn add_optional<T: Row>(&mut self, row: Option<T>) -> OptionalRow<T> {
+        self.add(row.as_slice())
+    }
+
+    /// The row that `add_optional()` added, if there was one.
+    pub fn optional<T: Row>(&self, row: OptionalRow<T>) -> Option<T> {
+        self[row].first().copied()
+    }
 }
 
 impl Default for Snapshot {
@@ -2925,6 +2980,14 @@ impl<'a> SnapshotWriter<'a> {
     pub fn push<T: Row>(&mut self, row: T) {
         assert!(self.lists.open[T::INDEX], "no list of this type is being written");
         if T::open_mut(&mut self.lists).try_push(row).is_err() {
+            self.snapshot.overflowed = true;
+        }
+    }
+
+    /// Adds rows to the list of their type that is being written.
+    pub fn extend<T: Row>(&mut self, rows: impl ExactSizeIterator<Item = T>) {
+        assert!(self.lists.open[T::INDEX], "no list of this type is being written");
+        if T::open_mut(&mut self.lists).try_extend(rows).is_err() {
             self.snapshot.overflowed = true;
         }
     }
@@ -3054,6 +3117,12 @@ pub struct RuntimeLayout {
     pub named_properties_capacity: i32,
     /// `Shape::property_count` (u32).
     pub shape_property_count: u32,
+    /// `Shape::flags` (u8).
+    pub shape_flags: u32,
+    /// The flag of shapes whose objects are known to outgrow their named property storage.
+    pub shape_flag_objects_outgrow_storage: u8,
+    /// How many more properties named property storage has room for where it grows to such a shape.
+    pub room_for_more_properties: u8,
     /// `TypedArrayBase::cached_data_offset` (u64): the offset of the
     /// element data in the primitive storage cage, or
     /// `typed_array_cached_data_offset_invalid`.
@@ -3192,6 +3261,12 @@ pub struct RuntimeLayout {
     pub array_iterator_kind_value: u8,
     /// The class (pointer) of `ProxyObject`s, which has no subclasses.
     pub proxy_object_class: u64,
+    /// `ProxyObject::target` and `ProxyObject::handler` (compressed cell
+    /// pointers), which never change.
+    pub proxy_target: u32,
+    pub proxy_handler: u32,
+    /// `ProxyObject::is_revoked` (bool).
+    pub proxy_is_revoked: u32,
     /// The class (pointer) of `Date`s, which has no subclasses.
     pub date_class: u64,
     /// `Date::date_value` (f64): `[[DateValue]]`.

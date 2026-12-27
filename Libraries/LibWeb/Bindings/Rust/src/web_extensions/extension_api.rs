@@ -14,18 +14,21 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use ak::Utf16String;
 use libjs_rust::api::{
     Array, ArrayBuffer, ArrayBufferShared, ErrorKind, MarkedVec, NativeFunction, Object, PrimitiveString, PropertyKey,
-    ThrowCompletionOr, TypedArrayBase, TypedArrayKind, Value, Vm, call,
+    RawNativeFunction, ThrowCompletionOr, Trace, TypedArrayBase, TypedArrayKind, Value, Visitor, Vm, call,
+    create_list_from_array_like,
 };
 use libweb_rust::dom::node_class::NodeClassId;
+use libwebcommon_rust::web_extensions::match_pattern::MatchPatternSet;
 
 use crate::bindings::Exception;
 use crate::bindings::callback::CallbackFunction;
-use crate::bindings::conversions::{BufferSource, window_proxy_of_realm};
+use crate::bindings::conversions::{BufferSource, to_usv_string, window_proxy_of_realm};
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::environment_settings_object::current_settings_object;
 use crate::bindings::realm_data::{realm_data, weak_map_in};
 use crate::bindings::world::with_call_context;
+use crate::bindings::world_boundary::web_native;
 use crate::html::exception_reporting::report_the_exception;
 use crate::html::scripts::javascript_state_of;
 use crate::html::structured_serialize::{serialize_storage_record, structured_deserialize_for_storage};
@@ -68,6 +71,9 @@ unsafe extern "C" {
     /// Answers a query of the publicSuffix API about the hostname, which the caller gives up, with the options of
     /// getDomain() as bits. Gives a string, which the callee gives up, through `result` for an answer that has one.
     fn web_extensions_public_suffix(query: u8, hostname: usize, options: u8, result: *mut usize) -> u8;
+
+    /// The window of the page, or zero when it has none.
+    fn web_extensions_current_window_id(context: *mut c_void) -> u64;
 
     /// Calls `on_view` with each main-world HTML::WindowProxy of the top-level pages of the extension that the
     /// context's document can reach, of the type, in the tab, if it is not negative, and in the window, if it is not
@@ -265,6 +271,46 @@ fn control_filter(vm: &Vm, context: &CppCell) -> ThrowCompletionOr<Value> {
     Ok(Value::UNDEFINED)
 }
 
+// Compile a tabs.onUpdated URL filter once, using the same match patterns as tabs.query().
+fn compile_tab_url_filter(vm: &Vm) -> ThrowCompletionOr<Value> {
+    struct Filter(MatchPatternSet);
+
+    // SAFETY: Match patterns contain no GC cells.
+    unsafe impl Trace for Filter {
+        fn trace(&self, _: &mut Visitor) {}
+    }
+
+    let urls = create_list_from_array_like(vm, vm.argument(0), None)?;
+    let mut patterns = Vec::with_capacity(urls.len());
+    for &url in urls.values().iter() {
+        if !url.is_string() {
+            return vm.throw_completion_with_utf16_message(
+                ErrorKind::TypeError,
+                Utf16String::from_utf8("A URL pattern is not a string"),
+            );
+        }
+        patterns.push(to_usv_string(vm, url)?.to_utf8());
+    }
+    let host = to_usv_string(vm, vm.argument(1))?.to_utf8();
+    let patterns = match MatchPatternSet::parse_documents(patterns.iter().map(String::as_str), &host) {
+        Ok(patterns) => patterns,
+        Err(error) => {
+            return vm.throw_completion_with_utf16_message(ErrorKind::TypeError, Utf16String::from_utf8(&error));
+        }
+    };
+    let matches = NativeFunction::create_anonymous(
+        vm,
+        Filter(patterns),
+        |vm, filter| {
+            let url = to_usv_string(vm, vm.argument(0))?.to_utf8();
+            let url = liburl_rust::basic_parse(&url, liburl_rust::BasicParseOptions::new());
+            Ok(Value::from_bool(url.is_some_and(|url| filter.0.matches(&url))))
+        },
+        1,
+    );
+    Ok(Value::from_object(matches.upcast::<Object>()))
+}
+
 // nextMenuItemId(): the ID of a menu item that a page made without one. The pages of an extension run in one process,
 // whose IDs are unique among those of the extension, as the Hub keeps one list of the items of each extension.
 // NB: The counter stops at its end rather than wrap around, so that no ID is given twice.
@@ -287,7 +333,7 @@ fn public_suffix(vm: &Vm, _context: &CppCell) -> ThrowCompletionOr<Value> {
     let hostname = vm.argument(1).to_utf16_string(vm)?;
     if !(0.0..=2.0).contains(&query)
         || query.fract() != 0.0
-        || !(0.0..=7.0).contains(&options)
+        || !(0.0..=15.0).contains(&options)
         || options.fract() != 0.0
     {
         return vm.throw_completion_with_utf16_message(
@@ -615,7 +661,7 @@ pub unsafe extern "C" fn web_extensions_run_surface_script(
         arguments.push(Value::from_object(encode_message.upcast::<Object>()));
         let decode_message = NativeFunction::create(
             vm,
-            context,
+            context.clone(),
             decode_message,
             1,
             &PropertyKey::from_utf8("decodeMessage"),
@@ -627,6 +673,29 @@ pub unsafe extern "C" fn web_extensions_run_surface_script(
         if is_content_script {
             let sites = weak_map_in(vm, realm, &realm_data(vm, realm).extension_request_sites);
             arguments.push(Value::from_object(sites.upcast::<Object>()));
+        } else {
+            arguments.push(Value::UNDEFINED);
+            let current_window_id = NativeFunction::create_anonymous(
+                vm,
+                context,
+                |_, context| {
+                    // SAFETY: The function keeps the context alive.
+                    Ok(Value::from_f64(
+                        unsafe { web_extensions_current_window_id(context.as_ptr()) } as f64,
+                    ))
+                },
+                0,
+            );
+            arguments.push(Value::from_object(current_window_id.upcast::<Object>()));
+            arguments.push(Value::from_object(RawNativeFunction::create(
+                vm,
+                web_native!(compile_tab_url_filter),
+                2,
+                &PropertyKey::from_utf8("compileTabUrlFilter"),
+                Some(realm),
+                None,
+                None,
+            )));
         }
         call(vm, function, Value::UNDEFINED, &arguments.values())
     });

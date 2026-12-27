@@ -29,6 +29,11 @@ pub enum PropertyLookupCacheEntryType {
     /// of the shape have no own property of the name, whatever their prototypes have. Own property checks
     /// (`hasOwnProperty`, `in`) look for these; property gets ignore them.
     MissingOwnProperty,
+    /// Only in the caches of GetById instructions that saw nothing but proxies: `shape` is the shape of proxies,
+    /// `prototype` the handler of the first one, and `property_offset` the instruction's index in the property key
+    /// table. Nothing but the JIT compiler reads it: without a `prototype_chain_validity`, every other reader of the
+    /// cache takes it for an entry that no longer applies.
+    GetThroughProxy,
 }
 
 /// One cached property access. The shapes and objects are not traced; the VM's sweep callback clears entries whose
@@ -39,6 +44,10 @@ pub struct PropertyLookupCacheEntry {
     pub property_offset: Cell<u32>,
     pub shape_dictionary_generation: Cell<u32>,
     pub writes_data_property: Cell<bool>,
+    /// For an own data property found by GetById, whether the base was only ever the object itself. The entries for
+    /// primitives look the same otherwise, as they are for own properties of the prototypes of these. Never set for
+    /// accessors, whose entries do not tell whether primitives used them later.
+    pub base_is_object: Cell<bool>,
     pub new_shape: Cell<Option<Gc<Shape>>>,
     pub shape: Cell<Option<Gc<Shape>>>,
     pub prototype: Cell<Option<Gc<Object>>>,
