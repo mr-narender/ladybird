@@ -1080,10 +1080,16 @@ void CanonicalTraversable::reconstruct_the_history_to_step(i32 step)
 
 ErrorOr<URL::URL> CanonicalTraversable::restore_session_history_from_ui_snapshot(SessionHistorySnapshot snapshot)
 {
-    TRY(m_session_history.restore_from_ui_snapshot(move(snapshot.entries), move(snapshot.used_steps), snapshot.current_used_step_index, [] { return Application::the().allocate_ui_process_cross_process_id(); }, snapshot.document_states_holding_local_file_content, snapshot.document_states_with_browser_html));
+    TRY(m_session_history.restore_from_ui_snapshot(move(snapshot.entries), move(snapshot.used_steps), snapshot.current_used_step_index, [] { return Application::the().allocate_ui_process_cross_process_id(); }, snapshot.document_states_holding_local_file_content));
     session_history_changed();
 
     return m_session_history.current_entry().url;
+}
+
+void CanonicalTraversable::copy_session_history_from(CanonicalTraversable const& source)
+{
+    m_session_history = source.m_session_history.copy_with_fresh_ids([] { return Application::the().allocate_ui_process_cross_process_id(); });
+    session_history_changed();
 }
 
 void CanonicalTraversable::reset_session_history_for_testing(
@@ -1318,9 +1324,21 @@ RefPtr<WebContentPage> CanonicalTraversable::page_hosting(CanonicalNavigable con
 
     // NB: The traversable is the view's root navigable; the process hosting its documents is the view's client
     //     rather than a reporting client recorded in the tree.
-    if (&navigable == this)
-        return display_page();
+    if (&navigable == this) {
+        // An unloaded tab retains the closed page's identity until it needs another page.
+        if (auto page = display_page(); page && page->is_open())
+            return page;
+    }
     return {};
+}
+
+// NB: A history step that was running when the display page closed can go on until crash recovery repeats it. What it
+//     sends to the closed page gets no reply.
+RefPtr<WebContentPage> CanonicalTraversable::page_hosting_or_closed_display_page(CanonicalNavigable const& navigable) const
+{
+    if (auto page = page_hosting(navigable))
+        return page;
+    return &navigable == this ? display_page() : nullptr;
 }
 
 void CanonicalTraversable::did_lose_page(WebContentPage& page, WebContentProcessLost process_lost)
@@ -1458,7 +1476,8 @@ void CanonicalTraversable::did_receive_changing_navigable_history_job_reached_po
     // AD-HOC: The redirects reach targetEntry when its document is activated.
     // NB: A traversal loads the files of an extension only as the entry's document state held them, see
     //     extension_navigation_access().
-    auto started = loader->attempt_to_populate_the_history_entrys_document(*changing_navigable->target_entry, navigable, source_page, source, allow_POST ? AllowPOST::Yes : AllowPOST::No, may_read_local_file, StartedInBrowserUI::No,
+    auto initiator = source.has_value() ? WebContentPage::NavigationInitiator { source.release_value() } : WebContentPage::NavigationInitiator { WebContentPage::UserAgent {} };
+    auto started = loader->attempt_to_populate_the_history_entrys_document(*changing_navigable->target_entry, navigable, source_page, initiator, allow_POST ? AllowPOST::Yes : AllowPOST::No, may_read_local_file,
         [this, operation_id, navigable_id, job_page = NonnullRefPtr { source_page }](RefPtr<WebContentPage> host) {
             continue_history_navigation_population(operation_id, navigable_id, job_page, move(host));
         });
@@ -1717,13 +1736,14 @@ void CanonicalTraversable::deactivate_a_document_for_cross_document_navigation(H
 
 // The process running a changing navigable's job activated targetEntry's document and applied the continuation's
 // remaining steps.
-void CanonicalTraversable::did_activate_history_entry(HistoryOperation& operation, ChangingNavigable& changing_navigable, NonnullRefPtr<WebContentPage> source_page, Web::HTML::HostedNavigableState activated_navigable_state)
+void CanonicalTraversable::did_activate_history_entry(HistoryOperation& operation, ChangingNavigable& changing_navigable, NonnullRefPtr<WebContentPage> source_page, Web::HTML::HostedNavigableState activated_navigable_state, RefPtr<NavigationLoader> population_loader)
 {
     auto& navigable = changing_navigable.navigable();
     auto& target_entry = *changing_navigable.target_entry;
 
     Optional<Utf16String const&> navigation_id;
-    if (auto navigation = finalized_navigation(operation))
+    auto navigation = finalized_navigation(operation);
+    if (navigation)
         navigation_id = navigation->navigation_id;
     else if (auto reload = m_reload_navigation_ids.find(operation.operation_id); reload != m_reload_navigation_ids.end() && navigable.is_top_level_traversable()) {
         navigation_id = reload->value.id;
@@ -1733,11 +1753,15 @@ void CanonicalTraversable::did_activate_history_entry(HistoryOperation& operatio
     auto replaced_document_id = replaced_document->id();
     // NB: A traversal to another document that it did not have to load starts no navigation either, so extensions learn of
     //     its start as the document becomes active.
-    if (!finalized_navigation(operation) && !changing_navigable.extensions_saw_load_start && target_entry.document_state->populated_document && target_entry.document_state->populated_document.ptr() != replaced_document)
+    if (!navigation && !changing_navigable.extensions_saw_load_start && target_entry.document_state->populated_document && target_entry.document_state->populated_document.ptr() != replaced_document)
         ExtensionWebNavigation::navigation_did_start(navigable, target_entry.url);
     // NB: The page that activated the document hosts it: the job's, which hosts the document the job populated, or else
     //     the navigable's.
-    navigable.did_commit_navigation(target_entry, changing_navigable.history_entry_updates, move(activated_navigable_state), operation.sequence_number, navigation_id, move(source_page));
+    CanonicalNavigable::NavigationTransition transition {
+        .type = operation.algorithm->navigation_type(),
+        .loader = navigation ? navigation->loader() : move(population_loader),
+    };
+    navigable.did_commit_navigation(target_entry, changing_navigable.history_entry_updates, move(activated_navigable_state), operation.sequence_number, navigation_id, move(source_page), move(transition));
 
     // NB: Another operation's job for the document this replaced cannot run: destroying the document drops its tasks.
     //     This operation's job has ended already.
@@ -1910,7 +1934,7 @@ RefPtr<WebContentPage> CanonicalTraversable::changing_job_endpoint(CanonicalNavi
 {
     if (auto const& populated_document = target_document_state.populated_document; populated_document && populated_document->host())
         return populated_document->host();
-    return page_hosting(navigable);
+    return page_hosting_or_closed_display_page(navigable);
 }
 
 // NB: A pending job's navigable is in the tree, so its document's page, or the page holding its container, is there: a
@@ -1984,7 +2008,7 @@ void CanonicalTraversable::check_if_unloading_is_canceled(ApplyHistoryStep& run,
 
 void CanonicalTraversable::queue_navigation_api_state_clear_task(ApplyHistoryStep& run, ChangingNavigable& changing_navigable)
 {
-    auto endpoint = page_hosting(changing_navigable.navigable());
+    auto endpoint = page_hosting_or_closed_display_page(changing_navigable.navigable());
     VERIFY(endpoint);
     add_history_operation_completion_endpoint(run.operation(), *endpoint);
     endpoint->async_queue_navigation_api_state_clear_task(changing_navigable.id);
@@ -3206,6 +3230,16 @@ void CanonicalTraversable::definitely_close_top_level_traversable(bool prompt_to
         after_check(Web::HTML::CheckIfUnloadingIsCanceledResult::Continue);
 }
 
+Vector<Web::HTML::CrossProcessId> CanonicalTraversable::active_document_ids() const
+{
+    Vector<Web::HTML::CrossProcessId> ids;
+    for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
+        ids.append(navigable.active_document().id());
+        return IterationDecision::Continue;
+    });
+    return ids;
+}
+
 // https://html.spec.whatwg.org/multipage/document-sequences.html#definitely-close-a-top-level-traversable
 void CanonicalTraversable::request_close_preflight(Function<void(bool)> on_complete)
 {
@@ -3464,13 +3498,15 @@ void CanonicalTraversable::did_receive_changing_navigable_continuation_applied(W
     if (auto* changing_navigable = operation ? operation->pending_changing_job(navigable_id) : nullptr) {
         auto& navigable = changing_navigable->navigable();
         auto document = move(changing_navigable->populated_document);
+        // Ending the job clears its loader. Retain the transition details for reloads and history loads.
+        auto population_loader = changing_navigable->population_loader();
         // The job ends first, so that activating its document does not end it as one for the document it replaces.
         // NB: A load whose document becomes active does not end with an error for extensions.
         auto extensions_saw_load_start = activated_navigable_state.has_value() && exchange(changing_navigable->extensions_saw_load_start, false);
         operation->algorithm->end_changing_navigable_job(*changing_navigable);
         changing_navigable->extensions_saw_load_start = extensions_saw_load_start;
         if (activated_navigable_state.has_value())
-            did_activate_history_entry(*operation, *changing_navigable, source_page, activated_navigable_state.release_value());
+            did_activate_history_entry(*operation, *changing_navigable, source_page, activated_navigable_state.release_value(), move(population_loader));
         else if (document)
             navigable.abandon_populated_document(changing_navigable->target_entry->document_state, *document);
         if (changing_navigable->hold_parser_start)

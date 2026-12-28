@@ -34,6 +34,7 @@
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPalette>
 #include <QResizeEvent>
 #include <QStyle>
@@ -66,6 +67,62 @@ static void set_panel_open(QToolButton& button, bool open)
     button.style()->polish(&button);
     button.update();
 }
+
+// The pill is smaller than its hit area, which spans the full height of the field.
+class ZoomButton final : public QToolButton {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    explicit ZoomButton(QWidget* parent)
+        : QToolButton(parent)
+    {
+        setFocusPolicy(Qt::TabFocus);
+        auto label_font = font();
+        label_font.setPointSizeF(11.5 * 72 / logicalDpiY());
+        label_font.setWeight(QFont::Medium);
+        label_font.setFeature(QFont::Tag("tnum"), 1);
+        setFont(label_font);
+    }
+
+private:
+    virtual void paintEvent(QPaintEvent*) override
+    {
+        auto palette = Theme::chrome_palette(*this);
+        auto const& chrome = Theme::chrome(palette);
+        auto dark = Theme::is_dark(palette);
+        auto contrast = Theme::has_increased_contrast();
+        auto pressed = isDown() || property(PANEL_OPEN_PROPERTY).toBool();
+        auto fill = dark ? QColor(0x434347) : QColor(0xfafafa);
+        auto ink = dark ? QColor(0xe6e6eb) : QColor(0x39393f);
+        if (contrast) {
+            fill = chrome.toolbar;
+            ink = chrome.text;
+        }
+        if (pressed)
+            fill = Theme::panel(palette).pressed;
+        else if (underMouse())
+            fill = ChromeStyle::mix(fill, chrome.icon, 0.09);
+
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        QRectF pill(1, (height() - 18) / 2.0, width() - 2, 18);
+        QPainterPath shape;
+        shape.addRoundedRect(pill, 9, 9);
+        if (!pressed && !contrast) {
+            painter.fillPath(shape.translated(0, 0.5), QColor(0, 0, 0, dark ? 84 : 33));
+            painter.fillPath(shape, fill);
+            painter.fillPath(shape.subtracted(shape.translated(0, 1)), QColor(255, 255, 255, dark ? 33 : 255));
+        } else {
+            painter.fillPath(shape, fill);
+            if (contrast)
+                painter.strokePath(shape, QPen(ink, 1));
+        }
+        if (hasFocus())
+            painter.strokePath(shape, QPen(Theme::focus_edge(), 2));
+        painter.setPen(ink);
+        painter.drawText(rect(), Qt::AlignCenter, text());
+    }
+};
 
 class LocationActionButton final : public QToolButton {
 public:
@@ -213,8 +270,7 @@ static constexpr int LOCATION_SITE_SETTINGS_BUTTON_WIDTH = 26;
 static constexpr int LOCATION_TRAILING_ACTION_HEIGHT = 22;
 static constexpr int LOCATION_PILL_HEIGHT = 22;
 static constexpr int LOCATION_PILL_HORIZONTAL_PADDING = 16;
-// The zoom chip is at least wide enough for any zoom level up to 999%, so it keeps its width as the level changes.
-static constexpr int LOCATION_ZOOM_CHIP_MIN_WIDTH = 54;
+static constexpr int LOCATION_ZOOM_CHIP_MIN_WIDTH = 46;
 static constexpr int LOCATION_ZOOM_CHIP_GAP = 3;
 // The translate button's pulse while a download runs: one breath, and how far it fades.
 static constexpr int TRANSLATE_PULSE_DURATION_MS = 1600;
@@ -445,12 +501,8 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, Nonnull
     m_completion_title->setFont(completion_title_font);
     m_completion_title->hide();
 
-    m_zoom_indicator_button = new QToolButton(this);
+    m_zoom_indicator_button = new ZoomButton(this);
     m_zoom_indicator_button->setObjectName("LadybirdLocationZoomIndicator");
-    m_zoom_indicator_button->setToolButtonStyle(Qt::ToolButtonTextOnly);
-    m_zoom_indicator_button->setFixedHeight(LOCATION_PILL_HEIGHT);
-    m_zoom_indicator_button->setAutoRaise(true);
-    m_zoom_indicator_button->setFocusPolicy(Qt::NoFocus);
     m_zoom_indicator_button->setCursor(Qt::ArrowCursor);
     m_zoom_indicator_button->hide();
     m_zoom_indicator_opacity = new QGraphicsOpacityEffect(m_zoom_indicator_button);
@@ -563,16 +615,13 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, Nonnull
         auto ctrl_held = QApplication::keyboardModifiers() & Qt::ControlModifier;
         auto append_tld = ctrl_held ? WebView::AppendTLD::Yes : WebView::AppendTLD::No;
 
-        auto url = WebView::url_for_omnibox_destination(input, destination_kind, m_settings.search_engine_settings().engine, append_tld);
-        auto classified_input = WebView::classify_user_input(input, append_tld);
-        if (destination_kind == WebView::OmniboxDestinationKind::Search
-            || classified_input.classification != WebView::UserInputClassification::ExternalURL)
-            set_url(url);
-
-        if (append_tld == WebView::AppendTLD::Yes && classified_input.classification == WebView::UserInputClassification::InternalURL)
-            destination_kind = WebView::OmniboxDestinationKind::URL;
+        auto destination = WebView::resolve_omnibox_destination(input, destination_kind, m_settings.search_engine_settings().engine, append_tld);
+        destination.visit(
+            [&](auto const& destination) { set_url(destination.url); },
+            [](WebView::OmniboxExternalURL const&) { },
+            [&](Empty) { set_url({}); });
         if (on_navigation)
-            on_navigation(input, AK::move(url), destination_kind);
+            on_navigation(AK::move(input), AK::move(destination));
     };
 
     connect(m_autocomplete, &Autocomplete::suggestion_clicked, this, [this](int suggestion_index) {
@@ -650,6 +699,11 @@ static void follow_panel(LocationEdit& edit, QWidget& panel, QToolButton& button
 void LocationEdit::follow_bookmark_popover(QWidget& popover)
 {
     follow_panel(*this, popover, *m_trailing_action_button);
+}
+
+void LocationEdit::follow_zoom_popover(QWidget& popover)
+{
+    follow_panel(*this, popover, *m_zoom_indicator_button);
 }
 
 void LocationEdit::follow_translation_menu(QWidget& menu)
@@ -775,7 +829,6 @@ void LocationEdit::set_url_is_hidden(bool url_is_hidden)
         return;
 
     m_url_is_hidden = url_is_hidden;
-    m_has_user_edited_hidden_url = false;
 
     if (m_url_is_hidden)
         set_text_and_restart_editing({});
@@ -819,6 +872,13 @@ bool LocationEdit::event(QEvent* event)
         set_field_hovered(false);
     else if (event->type() == QEvent::DynamicPropertyChange && static_cast<QDynamicPropertyChangeEvent*>(event)->propertyName() == "autocompleteOpen" && m_is_editing_location)
         show_focus_ring_at_once();
+
+    // NB: No event tells the field that the focus went elsewhere in the window while the window was inactive.
+    if (event->type() == QEvent::WindowActivate && window()->focusWidget() != this && !m_omnibox.is_editing()) {
+        m_has_user_edited_text = false;
+        if (exchange(m_url_changed_under_edited_text, false) && m_url.has_value())
+            setText(display_url());
+    }
     return QLineEdit::event(event);
 }
 
@@ -977,7 +1037,8 @@ void LocationEdit::focusInEvent(QFocusEvent* event)
         return;
     }
 
-    auto should_defer_full_url = event->reason() == Qt::MouseFocusReason
+    m_focused_by_mouse = event->reason() == Qt::MouseFocusReason;
+    auto should_defer_full_url = m_focused_by_mouse
         && m_url.has_value()
         && text() == display_url();
 
@@ -989,6 +1050,7 @@ void LocationEdit::focusInEvent(QFocusEvent* event)
         setText(editing_url());
 
     m_omnibox.begin_editing(ak_string_from_qstring(text()));
+    m_has_user_edited_text = !m_url_is_hidden && !should_defer_full_url && m_url.has_value() && text() != editing_url();
 
     highlight_location();
     show_focus_ring();
@@ -1019,13 +1081,20 @@ void LocationEdit::focusOutEvent(QFocusEvent* event)
 
     m_omnibox.end_editing();
     m_should_show_full_url_on_mouse_release = false;
-
-    if (m_url_is_hidden) {
-        set_url_is_hidden(false);
-        if (text().isEmpty() && m_url.has_value())
-            setText(display_url());
-    } else if (m_url.has_value() && (text() == editing_url() || text() == serialized_url())) {
+    // Edited text outlasts a switch to another window, from which the user may bring the rest of it.
+    auto keeps_edited_text = event->reason() == Qt::ActiveWindowFocusReason;
+    auto shows_url = m_url.has_value()
+        && (m_url_is_hidden
+                ? text().isEmpty()
+                : text() == editing_url() || text() == serialized_url() || (m_url_changed_under_edited_text && !keeps_edited_text));
+    set_url_is_hidden(false);
+    if (shows_url) {
         setText(display_url());
+        keeps_edited_text = false;
+    }
+    if (!keeps_edited_text) {
+        m_has_user_edited_text = false;
+        m_url_changed_under_edited_text = false;
     }
 
     deselect();
@@ -1055,7 +1124,7 @@ void LocationEdit::show_focus_ring()
 // While the field lists suggestions, it is part of their surface, and the ring goes around the whole surface instead.
 qreal LocationEdit::focus_ring_opacity_while_editing() const
 {
-    return property("autocompleteOpen").toBool() ? 0 : 1;
+    return m_focused_by_mouse || property("autocompleteOpen").toBool() ? 0 : 1;
 }
 
 void LocationEdit::animate_focus_ring()
@@ -1335,6 +1404,7 @@ void LocationEdit::update_trailing_item_positions()
     auto completion_title_size = m_completion_title->size();
     m_completion_title->move(width() - LOCATION_TRAILING_EDGE_MARGIN - LOCATION_TEXT_PADDING - completion_title_size.width(), (height() - completion_title_size.height()) / 2);
 
+    m_zoom_indicator_button->setFixedHeight(height());
     auto zoom_button_size = m_zoom_indicator_button->size();
     auto zoom_y = (height() - zoom_button_size.height()) / 2;
     m_zoom_indicator_button->move(items_x - LOCATION_ZOOM_CHIP_GAP - zoom_button_size.width(), zoom_y);
@@ -1578,10 +1648,11 @@ void LocationEdit::update_zoom_indicator()
     }
 
     m_zoom_indicator_button->setText(m_zoom_action->text());
+    m_zoom_indicator_button->setAccessibleName(tr("Page zoom, %1").arg(m_zoom_action->text()));
     m_zoom_indicator_button->setToolTip(m_zoom_action->toolTip());
 
-    auto width = max(LOCATION_ZOOM_CHIP_MIN_WIDTH, m_zoom_indicator_button->fontMetrics().horizontalAdvance(m_zoom_indicator_button->text()) + LOCATION_PILL_HORIZONTAL_PADDING);
-    m_zoom_indicator_button->setFixedSize(width, LOCATION_PILL_HEIGHT);
+    auto width = max(LOCATION_ZOOM_CHIP_MIN_WIDTH, m_zoom_indicator_button->fontMetrics().horizontalAdvance(m_zoom_indicator_button->text()) + 14);
+    m_zoom_indicator_button->setFixedSize(width + 2, height());
     if (m_zoom_indicator_button->isHidden() || m_zoom_indicator_fade->endValue().toReal() == 0) {
         if (m_zoom_indicator_button->isHidden())
             m_zoom_indicator_opacity->setOpacity(0);
@@ -1698,6 +1769,8 @@ void LocationEdit::highlight_location()
 void LocationEdit::set_text_and_restart_editing(QString const& text)
 {
     setText(text);
+    m_has_user_edited_text = false;
+    m_url_changed_under_edited_text = false;
     // Qt ends a composition here without sending an event. The text was not highlighted while it lasted.
     if (exchange(m_is_composing, false))
         highlight_location();
@@ -1718,16 +1791,30 @@ void LocationEdit::set_text_and_restart_editing(QString const& text)
 
 void LocationEdit::set_url(Optional<URL::URL> url)
 {
+    // NB: The text can also be a completion of what the user typed. There's no editing session in an inactive window.
+    auto user_input = m_omnibox.is_editing() ? qstring_from_ak_string(m_omnibox.query()) : text();
+    auto is_in_use = m_omnibox.is_editing() || (!isActiveWindow() && window()->focusWidget() == this);
+    auto keeps_text = is_in_use && m_has_user_edited_text
+        && (m_url_is_hidden || m_url_changed_under_edited_text || !m_url.has_value() || user_input != editing_url());
     m_url = AK::move(url);
 
-    if (m_url_is_hidden) {
-        if (!m_has_user_edited_hidden_url)
-            set_text_and_restart_editing({});
+    if (keeps_text) {
+        m_url_changed_under_edited_text = !m_url_is_hidden;
+    } else if (m_url_is_hidden) {
+        set_text_and_restart_editing({});
     } else if (m_url.has_value()) {
         // NB: A parked editing session still owns the omnibox, so it gets the text a focused omnibox would.
         auto is_editing = hasFocus() || m_parked_editing_session.has_value();
+        auto selection_length = m_parked_editing_session.has_value() ? m_parked_editing_session->selection_length : selectedText().length();
+        auto was_all_selected = is_editing && selection_length > 0 && selection_length == text().length();
         set_text_and_restart_editing(is_editing ? editing_url() : display_url());
-        setCursorPosition(0);
+        auto length = static_cast<int>(text().length());
+        if (was_all_selected && m_parked_editing_session.has_value())
+            m_parked_editing_session = ParkedEditingSession { .cursor_position = length, .selection_start = 0, .selection_length = length };
+        else if (was_all_selected)
+            selectAll();
+        else
+            setCursorPosition(0);
     }
 
     update_location_icon();
@@ -1798,8 +1885,7 @@ QString LocationEdit::serialized_url() const
 
 void LocationEdit::text_was_edited()
 {
-    if (m_url_is_hidden)
-        m_has_user_edited_hidden_url = true;
+    m_has_user_edited_text = true;
 
     bool cursor_at_end = !hasSelectedText() && cursorPosition() == text().length();
     m_omnibox.text_edited(ak_string_from_qstring(text()), cursor_at_end);

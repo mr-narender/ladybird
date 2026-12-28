@@ -30,6 +30,7 @@ use super::procedures::{self, AnimationError, DidSeek, Invalidate, Procedures, S
 use super::provisional_transitions::TransitionTarget;
 use super::rendering_trace::note_rendering_trace_event;
 use super::snapshot::{CompactEffectTiming, EffectTimingSnapshot};
+use super::throttling::is_held_in_skipped_contents;
 use super::timeline::{
     ScrollTimelineSource, ScrollTimelineState, TimelineCell, TimelineHandle, TimelineKind, ViewTimelineInset,
     ViewTimelineInsetEdge, ViewTimelineState,
@@ -49,6 +50,7 @@ use crate::css::transition::{
 };
 use crate::dom::element_tree_positions::compare_elements_in_tree_order_for_composite_order;
 use crate::render_state::{ArenaChange, DocumentHost};
+use libwebcommon_rust::high_resolution_time::clocks::unsafe_shared_current_time;
 use smallvec::SmallVec;
 use std::cmp::Ordering;
 use std::ffi::c_void;
@@ -1254,9 +1256,10 @@ pub unsafe extern "C" fn animations_document_animations_prepare_to_observe_css_a
     host: &FfiObserveCssAnimationEventsHost,
 ) {
     // SAFETY: Guaranteed by the caller, and the borrow ends before the host performs anything.
-    let effects_to_synchronize: Vec<(AnimationHandle, EffectHandle)> = unsafe { &mut *animations }
-        .set_mut(DocumentAnimationSetKind::Associated)
-        .iter()
+    let document = unsafe { &mut *animations };
+    let associated = document.associated_animations();
+    let effects_to_synchronize: Vec<(AnimationHandle, EffectHandle)> = associated
+        .into_iter()
         .filter_map(|animation| {
             let effect = {
                 let record = animation.borrow();
@@ -1265,7 +1268,10 @@ pub unsafe extern "C" fn animations_document_animations_prepare_to_observe_css_a
                 }
                 record.effect()?.clone()
             };
-            let skipped = effect.borrow().has_flag(EffectFlag::PerFrameAnimationTickWasSkipped);
+            // NB: An animation in skipped contents sends the events it owes once a rendering update finds them shown.
+            let skipped = effect.borrow().has_flag(EffectFlag::PerFrameAnimationTickWasSkipped)
+                && !document.held_in_skipped_contents.contains(&animation)
+                && !is_held_in_skipped_contents(&animation);
             skipped.then_some((animation, effect))
         })
         .collect();
@@ -1483,6 +1489,8 @@ unsafe fn start_a_provisional_transition(start: TransitionStart, timeline: Optio
             provisional: true,
             initial_ready_time: start.initial_ready_time,
             adopted_from_lane: false,
+            dropped_by_style: false,
+            revived_by_script: false,
             effect_started_with: None,
         }
     };
@@ -1551,9 +1559,9 @@ fn discard_provisional_transition(animation: &AnimationHandle) {
     .expect("discarding a provisional transition does not throw");
 }
 
-/// Cancels `animation`, invalidating the style of its target as `invalidate` asks, in an execution context the host
-/// opens through `in_execution_context` with `context` where it is not idle, having the host perform what that asks for
-/// through `perform`.
+/// Cancels `animation`, which the style of its owning element no longer has, invalidating the style of its target as
+/// `invalidate` asks, in an execution context the host opens through `in_execution_context` with `context` where it is
+/// not idle, having the host perform what that asks for through `perform`.
 fn cancel_animation(
     animation: &AnimationHandle,
     invalidate: Invalidate,
@@ -1570,6 +1578,7 @@ fn cancel_animation(
     } else {
         in_host_execution_context(in_execution_context, context, animation, cancel);
     }
+    animation.borrow_mut().note_dropped_by_style();
 }
 
 pub(crate) struct TransitionStep<'a> {
@@ -1782,9 +1791,8 @@ pub(crate) unsafe fn run_transition_step(
             if matches!(animation.borrow().kind(), AnimationKind::Smil { .. }) {
                 return false;
             }
-            // OPTIMIZATION: A canceled transition stays associated with the element until the next rendering update, so
-            //               the list grows as script changes the style back and forth. Leave out the idle ones without
-            //               sampling their timeline.
+            // OPTIMIZATION: Leave out the canceled transitions still associated with the element without sampling their
+            //               timeline.
             if animation.borrow().playback().is_idle_at_any_timeline_time() {
                 return false;
             }
@@ -2183,8 +2191,6 @@ pub extern "C" fn animations_document_animations_append_event(
 pub struct FfiQueueAnimationEventsHost {
     pub context: *mut c_void,
     pub keep_alive: FfiKeepAlive,
-    /// The time stamp of an event queued for the host's `DOM::Element` `element` now.
-    pub time_stamp: unsafe extern "C" fn(context: *mut c_void, element: NonNull<c_void>) -> f64,
     pub perform: HostEffectPerformer,
 }
 
@@ -2215,13 +2221,16 @@ pub unsafe extern "C" fn animations_document_animations_queue_events(
     }
     let mut queued_count = 0;
     for animation in &associated {
+        if is_held_in_skipped_contents(animation) {
+            continue;
+        }
         let events = animation.borrow_mut().take_css_events();
         let smil_animation_element = match *animation.borrow().kind() {
             AnimationKind::Smil { animation_element, .. } => Some(animation_element),
             _ => None,
         };
         if let Some(animation_element) = smil_animation_element {
-            let mut time_stamp = None;
+            let mut unsafe_creation_time = None;
             let queue = |current: &AnimationHandle, time_event_type, detail| {
                 // NB: A time event is scheduled at the origin-relative time of the current time of a document timeline.
                 let timeline = current.borrow().timeline().cloned();
@@ -2231,9 +2240,6 @@ pub unsafe extern "C" fn animations_document_animations_queue_events(
                         timeline.convert_a_timeline_time_to_an_origin_relative_time(timeline.current_time())
                     })
                     .into();
-                // SAFETY: The animation keeps its animation element alive.
-                let time_stamp =
-                    *time_stamp.get_or_insert_with(|| unsafe { (host.time_stamp)(host.context, animation_element) });
                 let event = FfiPendingAnimationEvent {
                     kind: PendingAnimationEventKind::Time,
                     css_event_type: super::css_events::FfiCssEventType::AnimationStart,
@@ -2244,7 +2250,7 @@ pub unsafe extern "C" fn animations_document_animations_queue_events(
                     current_time: OptionalTimeValue::UNRESOLVED,
                     timeline_time: OptionalTimeValue::UNRESOLVED,
                     scheduled_event_time,
-                    time_stamp,
+                    unsafe_creation_time: *unsafe_creation_time.get_or_insert_with(unsafe_shared_current_time),
                 };
                 // NB: The events go to the queue of the animation element's node document, which it may have moved to.
                 // SAFETY: The animation element's node document is live, and the borrow ends here.
@@ -2263,13 +2269,7 @@ pub unsafe extern "C" fn animations_document_animations_queue_events(
             // SAFETY: This runs on the main thread, and the animation keeps its animation element alive.
             unsafe { crate::svg::animation::queue_time_events_if_necessary(animation_element, queue) };
         } else if !events.as_slice().is_empty() {
-            let owner = animation
-                .borrow()
-                .owning_element()
-                .expect("a CSS animation or transition with events has an owning element");
-            // NB: Each event takes the time stamp of when it is queued.
-            // SAFETY: The animation keeps its owning element alive.
-            let time_stamp = unsafe { (host.time_stamp)(host.context, owner.element) };
+            let unsafe_creation_time = unsafe_shared_current_time();
             for css_event in events.as_slice() {
                 let event = FfiPendingAnimationEvent {
                     kind: PendingAnimationEventKind::Css,
@@ -2281,7 +2281,7 @@ pub unsafe extern "C" fn animations_document_animations_queue_events(
                     current_time: OptionalTimeValue::UNRESOLVED,
                     timeline_time: OptionalTimeValue::UNRESOLVED,
                     scheduled_event_time: events.scheduled_event_time,
-                    time_stamp,
+                    unsafe_creation_time,
                 };
                 // SAFETY: Guaranteed by the caller; the borrow ends before the host performs anything.
                 unsafe { &mut *animations }.pending_events.append(

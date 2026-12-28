@@ -209,8 +209,6 @@ Vector<GC::Root<LocalNavigable>> LocalNavigable::child_navigables() const
 {
     Vector<GC::Root<LocalNavigable>> results;
     for (auto& entry : all_local_navigables()) {
-        if (entry.current_session_history_entry()->step() == SessionHistoryEntry::Pending::Tag)
-            continue;
         if (entry.parent().ptr() == this)
             results.append(entry);
     }
@@ -359,9 +357,10 @@ bool LocalNavigable::is_script_closable()
     if (!is_top_level_traversable())
         return false;
 
-    // AD-HOC: The browser can keep script from closing a top-level traversable that it opened for itself.
-    if (!page().top_level_traversable_is_closable_by_script())
-        return false;
+    // AD-HOC: The browser can keep script from closing a background page, or let an extension
+    // open a window whose initial tabs remain script-closable as they navigate.
+    if (auto closable = page().top_level_traversable_is_closable_by_script(); closable.has_value())
+        return *closable;
 
     // AD-HOC: Script of an extension's popup can close it, however far the popup navigated.
     if (page().is_extension_popup() || page().is_extension_sidebar())
@@ -394,16 +393,6 @@ RefPtr<SessionHistoryEntry> LocalNavigable::active_session_history_entry() const
 void LocalNavigable::set_active_session_history_entry(RefPtr<SessionHistoryEntry> entry)
 {
     m_local_core.active_session_history_entry = move(entry);
-}
-
-RefPtr<SessionHistoryEntry> LocalNavigable::current_session_history_entry() const
-{
-    return m_local_core.current_session_history_entry;
-}
-
-void LocalNavigable::set_current_session_history_entry(RefPtr<SessionHistoryEntry> entry)
-{
-    m_local_core.current_session_history_entry = move(entry);
 }
 
 // The page the Hub selected to host the navigation's document continues it here.
@@ -466,7 +455,6 @@ static Vector<NonnullRefPtr<SessionHistoryEntry>> retained_session_history_entri
         entries.append(entry.release_nonnull());
     };
 
-    append(navigable.current_session_history_entry());
     append(navigable.active_session_history_entry());
 
     if (auto window = navigable.active_window()) {
@@ -504,9 +492,7 @@ Vector<NonnullRefPtr<SessionHistoryEntry>> LocalNavigable::session_history_entri
 {
     auto retained_entries = retained_session_history_entries(*this);
 
-    // The list is for a continuation that's about to activate target_entry, so that entry is retained as well. It's the
-    // navigable's current entry when its job claims the navigable. But a sync navigation that jumped the queue when the
-    // job was paused takes the current entry over (e.g. a replaceState call from the doc that a navigation is leaving).
+    // The list is for a continuation that's about to activate target_entry, so that entry is retained as well.
     if (retained_entries.find_if([&](auto const& entry) { return entry.ptr() == target_entry.ptr(); }) == retained_entries.end())
         retained_entries.append(move(target_entry));
 
@@ -563,7 +549,7 @@ void LocalNavigable::initialize_navigable(NonnullRefPtr<DocumentState> document_
     document_state->set_document_id(document->unique_id());
 
     // 3. Set navigable's current session history entry to entry.
-    m_local_core.current_session_history_entry = entry;
+    // NB: The UI process alone keeps the current session history entry.
 
     // 4. Set navigable's active session history entry to entry.
     m_local_core.active_session_history_entry = entry;
@@ -3337,6 +3323,22 @@ Gfx::IntSize LocalNavigable::viewport_size_in_device_pixels() const
     };
 }
 
+// A background document can be captured before its first rendering update. As in the rendering update, laying out
+// the contents of a newly visible box can give another box inside it its first chance to show its contents.
+static void determine_content_visibility_for_screenshot(DOM::Document& document)
+{
+    if (!document.has_boxes_with_auto_content_visibility())
+        return;
+
+    bool lays_out_shown_contents = true;
+    bool needs_another_pass;
+    do {
+        Layout::ForcedReadScope read { document };
+        needs_another_pass = DOM::RustFFI::rust_dom_determine_content_visibility(&document, read, &lays_out_shown_contents, MonotonicTime::now().nanoseconds());
+        document.update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
+    } while (needs_another_pass);
+}
+
 bool LocalNavigable::paint_next_frame_if_needed(DOM::UpdateLayoutReason layout_reason, LayOutFirst lay_out_first)
 {
     // The selection and find-in-page match states the document holds stale decide what this paint has to redo.
@@ -3355,6 +3357,8 @@ bool LocalNavigable::paint_next_frame_if_needed(DOM::UpdateLayoutReason layout_r
     if (auto document = active_document()) {
         if (lay_out_first == LayOutFirst::Yes)
             document->update_layout(layout_reason);
+        if (layout_reason == DOM::UpdateLayoutReason::ProcessScreenshot)
+            determine_content_visibility_for_screenshot(*document);
         if (CSS::web_css_font_computer_should_defer_initial_paint(document->font_computer()))
             return false;
     }
@@ -3362,20 +3366,21 @@ bool LocalNavigable::paint_next_frame_if_needed(DOM::UpdateLayoutReason layout_r
     return true;
 }
 
-void LocalNavigable::render_screenshot(Compositing::ScreenshotRequestId request_id, Gfx::IntSize size, PaintConfig paint_config, Function<void(Compositor::ScreenshotResult)>&& callback, Gfx::IntPoint origin)
+void LocalNavigable::render_screenshot(Compositing::ScreenshotRequestId request_id, Gfx::IntSize size, PaintConfig paint_config, Function<void(Compositor::ScreenshotResult)>&& callback, Gfx::IntPoint origin, ScreenshotCoordinateSpace coordinate_space)
 {
     paint_config.records_whole_document = true;
-    render_screenshot_frame({ request_id, size, paint_config, origin }, move(callback));
+    page().begin_screenshot(request_id, move(callback));
+    render_screenshot_frame({ request_id, size, paint_config, origin, coordinate_space });
 }
 
-void LocalNavigable::render_screenshot_frame(ScreenshotFrame frame, Function<void(Compositor::ScreenshotResult)> callback)
+void LocalNavigable::render_screenshot_frame(ScreenshotFrame frame)
 {
     if (has_been_destroyed() || !has_compositor_context()) {
-        fail_screenshot_frame(page(), frame.request_id, move(callback));
+        page().cancel_screenshot(frame.request_id);
         return;
     }
     if (page().is_compositor_lost()) {
-        render_screenshot_frame_once_compositor_reconnects(frame, move(callback));
+        retry_screenshot_on_compositor_reconnect(frame);
         return;
     }
 
@@ -3385,27 +3390,30 @@ void LocalNavigable::render_screenshot_frame(ScreenshotFrame frame, Function<voi
         return is<RemoteNavigable>(*navigable);
     });
     if (!has_remote_descendant) {
-        commit_screenshot_frame(frame, move(callback));
+        commit_screenshot_frame(frame);
         return;
     }
-    compositor_context().prepare_remote_descendants_for_screenshot(frame.request_id, [weak_this = GC::Weak { *this }, weak_page = GC::Weak { page() }, frame, callback = move(callback)]() mutable {
+    compositor_context().prepare_remote_descendants_for_screenshot(frame.request_id, [weak_this = GC::Weak { *this }, weak_page = GC::Weak { page() }, frame] {
         if (!weak_this) {
-            if (weak_page)
-                fail_screenshot_frame(*weak_page, frame.request_id, move(callback));
+            if (weak_page && weak_page->is_screenshot_pending(frame.request_id))
+                weak_page->cancel_screenshot(frame.request_id);
             return;
         }
-        weak_this->commit_screenshot_frame(frame, move(callback));
+        weak_this->commit_screenshot_frame(frame);
     });
 }
 
-void LocalNavigable::commit_screenshot_frame(ScreenshotFrame const& frame, Function<void(Compositor::ScreenshotResult)> callback)
+void LocalNavigable::commit_screenshot_frame(ScreenshotFrame const& frame)
 {
+    // The Browser can give up while remote descendants prepare their frames.
+    if (!page().is_screenshot_pending(frame.request_id))
+        return;
     if (has_been_destroyed() || !has_compositor_context()) {
-        fail_screenshot_frame(page(), frame.request_id, move(callback));
+        page().cancel_screenshot(frame.request_id);
         return;
     }
     if (page().is_compositor_lost()) {
-        render_screenshot_frame_once_compositor_reconnects(frame, move(callback));
+        retry_screenshot_on_compositor_reconnect(frame);
         return;
     }
 
@@ -3414,8 +3422,19 @@ void LocalNavigable::commit_screenshot_frame(ScreenshotFrame const& frame, Funct
     // from the screenshot, so paint it first as the rendering update would, after preparing the canvases.
     // NB: The wait for the remote descendants lets tasks run, and one can change the document after the layout that
     //     the screenshot was asked for with, so it's laid out again before it's painted.
-    if (auto document = active_document())
+    if (auto document = active_document()) {
         document->update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
+        determine_content_visibility_for_screenshot(*document);
+        // NB: A rendering update during the wait has what is outside the viewport skip its contents again, which a
+        //     screenshot of more than the viewport shows.
+        auto viewport_rect = frame.coordinate_space == ScreenshotCoordinateSpace::Document
+            ? present_viewport_rect()
+            : Gfx::IntRect { {}, viewport_size_in_device_pixels() };
+        if (!viewport_rect.contains(Gfx::IntRect { frame.origin, frame.size })) {
+            DOM::RustFFI::rust_dom_show_contents_of_auto_content_visibility(document.ptr());
+            document->update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
+        }
+    }
     page().prepare_canvas_contexts_for_compositing();
     auto navigables = hosted_inclusive_descendant_navigables();
     for (auto& navigable : navigables.in_reverse()) {
@@ -3426,52 +3445,37 @@ void LocalNavigable::commit_screenshot_frame(ScreenshotFrame const& frame, Funct
     // A transport that has closed leaves no connection behind, possibly before the page hears of the loss.
     auto wait_for_lost_compositor = [&] {
         page().did_lose_compositor();
-        render_screenshot_frame_once_compositor_reconnects(frame, move(callback));
+        retry_screenshot_on_compositor_reconnect(frame);
     };
     if (!commit_frame(frame.paint_config)) {
         if (!compositor_context().connection()) {
             wait_for_lost_compositor();
             return;
         }
-        fail_screenshot_frame(page(), frame.request_id, move(callback));
+        page().cancel_screenshot(frame.request_id);
         return;
     }
     // The screenshot is of what the compositor composes, so every frame committed before it is presented first.
     main_thread_event_loop().take_committed_frames_in();
-    if (!compositor_context().name_screenshot_frame(frame.request_id, frame.size, frame.origin)) {
+    if (!compositor_context().name_screenshot_frame(frame.request_id, frame.size, frame.origin, frame.coordinate_space == ScreenshotCoordinateSpace::Document)) {
         wait_for_lost_compositor();
         return;
     }
 
     // A compositor that replaces a lost one is told of the frame again, until the Browser has the screenshot.
-    page().hold_screenshot_until_finished(frame.request_id, [weak_this = GC::Weak { *this }, frame](Page& page) {
-        if (!weak_this) {
-            fail_screenshot_frame(page, frame.request_id, {});
-            return;
-        }
-        weak_this->render_screenshot_frame(frame, {});
-    });
-    if (callback)
-        callback(Compositor::ScreenshotResult::FrameNamed);
+    retry_screenshot_on_compositor_reconnect(frame);
+    page().did_name_screenshot_frame(frame.request_id);
 }
 
-void LocalNavigable::render_screenshot_frame_once_compositor_reconnects(ScreenshotFrame const& frame, Function<void(Compositor::ScreenshotResult)> callback)
+void LocalNavigable::retry_screenshot_on_compositor_reconnect(ScreenshotFrame const& frame)
 {
-    page().when_compositor_reconnects([weak_this = GC::Weak { *this }, weak_page = GC::Weak { page() }, frame, callback = move(callback)]() mutable {
+    page().set_screenshot_retry(frame.request_id, [weak_this = GC::Weak { *this }, frame](Page& page) {
         if (!weak_this) {
-            if (weak_page)
-                fail_screenshot_frame(*weak_page, frame.request_id, move(callback));
+            page.cancel_screenshot(frame.request_id);
             return;
         }
-        weak_this->render_screenshot_frame(frame, move(callback));
+        weak_this->render_screenshot_frame(frame);
     });
-}
-
-void LocalNavigable::fail_screenshot_frame(Page& page, Compositing::ScreenshotRequestId request_id, Function<void(Compositor::ScreenshotResult)> callback)
-{
-    page.cancel_screenshot(request_id);
-    if (callback)
-        callback(Compositor::ScreenshotResult::Failed);
 }
 
 void LocalNavigable::reset_zoom()

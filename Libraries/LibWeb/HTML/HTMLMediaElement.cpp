@@ -44,7 +44,6 @@
 #include <LibWeb/HTML/VideoTrackList.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
-#include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/InvalidateDisplayList.h>
 #include <LibWeb/Layout/Node.h>
@@ -492,7 +491,7 @@ bool run_media_step(DOM::Node* node, DOM::RustFFI::MediaStep step, double argume
         release_active_video_sink(self);
         return false;
     case Step::FireChangeAtTextTracks:
-        media_text_tracks(self)->event_target()->dispatch_event(DOM::Event::create(HTML::relevant_settings_object(self), HTML::EventNames::change));
+        media_text_tracks(self)->event_target()->dispatch_event(DOM::Event::create(HTML::EventNames::change));
         return false;
     case Step::NodeDocumentIsCompletelyLoaded:
         return self.document().readiness() == DocumentReadyState::Complete;
@@ -780,7 +779,8 @@ VideoFrameCounts video_frame_counts_since_last_load(HTMLMediaElement const& elem
     return video_frame_counts(element) - presentation(element).video_frame_counts_at_last_load;
 }
 
-static bool video_sink_should_tick(HTMLMediaElement const& element, DocumentWasLaidOut document_was_laid_out)
+// Gives nothing if that depends on where a video is that no rendering update has observed yet.
+static Optional<bool> video_sink_should_tick(HTMLMediaElement const& element, DocumentWasLaidOut document_was_laid_out)
 {
     Layout::ForcedReadScope read { element.document() };
     if (presentation(element).video_frame_was_recently_captured)
@@ -814,12 +814,14 @@ void sync_video_sink_ticking(HTMLMediaElement const& element, DocumentWasLaidOut
         return;
 
     auto should_tick = video_sink_should_tick(element, document_was_laid_out);
-    if (presentation(element).video_sink_is_ticking == should_tick)
+    // NB: A video attached beside a rendering update in flight is first observed by the next one. Its sink stays
+    //     undecided until then, since the input of one that doesn't tick can end without being decoded.
+    if (!should_tick.has_value() || presentation(element).video_sink_is_ticking == should_tick)
         return;
     presentation(element).video_sink_is_ticking = should_tick;
 
     if (has_playback_manager(element))
-        playback_manager_of(element).set_video_sink_ticking(handle.value(), should_tick);
+        playback_manager_of(element).set_video_sink_ticking(handle.value(), *should_tick);
 }
 
 // Visible documents re-evaluate sink ticking in a rendering update, once layout has settled. Hidden documents skip
@@ -911,19 +913,19 @@ void web_html_media_element_queue_text_track_event_task(HTMLMediaElement& elemen
     GC::Ref event_target = static_cast<DOM::EventTarget&>(*target);
     if (task == TextTrackEventTask::AddTrack || task == TextTrackEventTask::RemoveTrack) {
         GC::Ref track = *static_cast<TextTrack*>(other);
-        queue_a_media_element_task(element, GC::create_function(GC::Heap::the(), GC::captures(task, event_target, track), [](auto& task, auto& target, auto& track, HTMLMediaElement& self) {
+        queue_a_media_element_task(element, GC::create_function(GC::Heap::the(), GC::captures(task, event_target, track), [](auto& task, auto& target, auto& track, HTMLMediaElement&) {
             auto const& name = task == TextTrackEventTask::AddTrack ? HTML::EventNames::addtrack : HTML::EventNames::removetrack;
-            target->dispatch_event(create_track_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(self)), name, track));
+            target->dispatch_event(create_track_event(name, track));
         }));
         return;
     }
     GC::Ptr track_element = static_cast<HTMLTrackElement*>(static_cast<GC::Cell*>(other));
-    queue_a_media_element_task(element, GC::create_function(GC::Heap::the(), GC::captures(task, event_target, track_element), [](auto& task, auto& target, auto& track_element, HTMLMediaElement& self) {
+    queue_a_media_element_task(element, GC::create_function(GC::Heap::the(), GC::captures(task, event_target, track_element), [](auto& task, auto& target, auto& track_element, HTMLMediaElement&) {
         auto const& name = task == TextTrackEventTask::Enter ? HTML::EventNames::enter : task == TextTrackEventTask::Exit ? HTML::EventNames::exit
                                                                                                                           : HTML::EventNames::cuechange;
-        target->dispatch_event(DOM::Event::create(HTML::relevant_settings_object(self), name));
+        target->dispatch_event(DOM::Event::create(name));
         if (track_element)
-            track_element->dispatch_event(DOM::Event::create(HTML::relevant_settings_object(self), HTML::EventNames::cuechange));
+            track_element->dispatch_event(DOM::Event::create(HTML::EventNames::cuechange));
     }));
 }
 
@@ -1068,8 +1070,8 @@ bool web_html_media_element_release_active_video_sink(HTMLMediaElement* element)
 
 void web_html_media_element_queue_track_list_change_event(HTMLMediaElement& element, DOM::EventTarget& list)
 {
-    queue_a_media_element_task(element, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { list }), [](auto& list, HTMLMediaElement& element) {
-        list->dispatch_event(DOM::Event::create(EventNames::change, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element))));
+    queue_a_media_element_task(element, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { list }), [](auto& list, HTMLMediaElement&) {
+        list->dispatch_event(DOM::Event::create(EventNames::change));
     }));
 }
 

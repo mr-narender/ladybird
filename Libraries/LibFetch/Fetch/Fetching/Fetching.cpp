@@ -1022,7 +1022,11 @@ NonnullRefPtr<PendingResponse> scheme_fetch(Infrastructure::FetchParams const& f
             response->set_status_message("OK"sv);
 
             // 3. Set response’s body to bodyWithType’s body.
-            response->set_body(Infrastructure::byte_sequence_as_response_body(blob_bytes));
+            // AD-HOC: The body stays null for a caller that takes it from the blob URL entry.
+            if (fetch_params.caller_takes_body_from_blob_url_entry())
+                response->set_body_sizes(0, full_length);
+            else
+                response->set_body(Infrastructure::byte_sequence_as_response_body(blob_bytes));
 
             // 4. Set response’s header list to « (`Content-Length`, serializedFullLength), (`Content-Type`, type) ».
             auto content_length_header = HTTP::Header::isomorphic_encode("Content-Length"sv, serialized_full_length);
@@ -1149,11 +1153,11 @@ NonnullRefPtr<PendingResponse> scheme_fetch(Infrastructure::FetchParams const& f
             return error;
 
         auto origin_is_allowed = [&] {
-            // Only a client that itself came from a file:// URL may reach the local file system. Traversing back to a
-            // file:// entry fetches it with the client of the document it replaces, though, and the UI process reads
-            // the file of an entry that held local file content.
+            // Only a client that itself came from a file:// URL may reach the local file system. Traversing to a file://
+            // entry or reloading it fetches it with the client of the document it replaces, though, which can be an
+            // error page or the PDF viewer. The Hub process decides whether the entry may read the file.
             if (request->current_url().scheme() == "file"sv)
-                return origin->is_file_origin() || (request->mode() == Infrastructure::Request::Mode::Navigate && request->history_navigation());
+                return origin->is_file_origin() || (request->mode() == Infrastructure::Request::Mode::Navigate && (request->history_navigation() || request->reload_navigation()));
 
             return can_load_bundled_resources(request);
         };

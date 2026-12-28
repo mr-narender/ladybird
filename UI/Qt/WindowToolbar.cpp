@@ -8,6 +8,7 @@
  */
 
 #include <AK/AnyOf.h>
+#include <AK/Array.h>
 #include <AK/GenericShorthands.h>
 #include <AK/kmalloc.h>
 #include <LibURL/InternalURLs.h>
@@ -57,6 +58,7 @@
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPixmap>
 #include <QPointer>
 #include <QProgressBar>
@@ -730,6 +732,7 @@ static constexpr int TOOLBAR_LOCATION_EDIT_MARGIN = 6;
 // The address field's focus ring reaches 3 px past its edge. With the toolbar's spacing, this room also puts the
 // downloads button 6 px after the field.
 static constexpr int TOOLBAR_LOCATION_FOCUS_RING_ROOM = 4;
+static constexpr int TOOLBAR_UPDATE_BUTTON_MARGIN = TOOLBAR_HORIZONTAL_MARGIN - TOOLBAR_LOCATION_FOCUS_RING_ROOM;
 static constexpr int UPDATE_POPOVER_WIDTH = 400;
 // The logomark is shorter than its tile, which only shows under the pointer.
 static constexpr int UPDATE_POPOVER_LADYBIRD_TILE_OVERLAP = 4;
@@ -746,7 +749,6 @@ static QIcon update_popover_icon(WebView::IsPrivate is_private)
 static constexpr QSize SIDEBAR_NAVIGATION_BUTTON_SIZE { 26, 28 };
 // Back, forward and reload, and the home button when it is shown.
 static constexpr int NAVIGATION_BUTTON_COUNT = 3;
-static constexpr int SIDEBAR_FIELD_TOP_MARGIN = 4;
 static constexpr int SIDEBAR_FIELD_BOTTOM_MARGIN = 8;
 static constexpr int SIDEBAR_FOOTER_HEIGHT = 40;
 // NB: The container draws the line under the toolbar along its bottom edge, below the toolbar's full height.
@@ -764,6 +766,62 @@ static constexpr int FIELD_PANEL_DIVIDER_INSET = 8;
 static constexpr int FIELD_PANEL_LIST_VERTICAL_PADDING = 6;
 static constexpr int FIELD_PANEL_LIST_HORIZONTAL_PADDING = 3;
 
+// The field panel is a separate surface. Continue the toolbar gradient through it in toolbar coordinates.
+static QLinearGradient toolbar_gradient(WindowToolbar const& toolbar, int top)
+{
+    auto palette = Theme::chrome_palette(toolbar);
+    if (toolbar.property("verticalTabs").toBool()) {
+        auto row_height = browser_chrome_layout_policy().toolbar_height;
+        if (toolbar.arrangement() == ToolbarArrangement::Sidebar)
+            return ChromeStyle::sidebar_header_gradient(palette, top - row_height, row_height + toolbar.height_in_sidebar());
+        return ChromeStyle::sidebar_header_gradient(palette, top, row_height);
+    }
+    auto dark = Theme::is_dark(palette);
+    QLinearGradient gradient(0, top + 0.5, 0, top + toolbar.height() - TOOLBAR_BOTTOM_LINE_HEIGHT - 0.5);
+    gradient.setColorAt(0, ChromeStyle::horizontal_toolbar_top(palette));
+    gradient.setColorAt(1, ChromeStyle::mix(Theme::chrome(palette).toolbar, dark ? Qt::white : Qt::black, dark ? 0.03 : 0.04));
+    return gradient;
+}
+
+void WindowToolbar::paintEvent(QPaintEvent*)
+{
+    if (m_arrangement == ToolbarArrangement::Sidebar || Theme::has_increased_contrast())
+        return;
+    QPainter painter(this);
+    painter.fillRect(rect().adjusted(0, 0, 0, -TOOLBAR_BOTTOM_LINE_HEIGHT), toolbar_gradient(*this, 0));
+}
+
+static void paint_recessed_field(QPainter& painter, QRectF const& field, QPalette const& palette, bool vertical, bool hovered)
+{
+    auto dark = Theme::is_dark(palette);
+    constexpr auto radius = ChromeStyle::LOCATION_EDIT_CORNER_RADIUS;
+    QPainterPath shape;
+    shape.addRoundedRect(field, radius, radius);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.fillPath(shape.translated(0, 1).subtracted(shape), QColor(255, 255, 255, dark ? 33 : 255));
+
+    auto fill = Theme::chrome(palette).sidebar_field;
+    if (!vertical) {
+        fill = Qt::black;
+        fill.setAlphaF((dark ? 0.38 : 0.08) + (hovered ? 0.03 : 0));
+    } else if (hovered) {
+        fill = ChromeStyle::mix(fill, Qt::black, 0.03);
+    }
+    painter.fillPath(shape, fill);
+
+    // Blur the inside edge with nested rounded cutouts, centered 1.5 px below the field.
+    painter.setClipPath(shape);
+    auto shadow = dark ? QColor(7, 7, 9) : QColor(23, 25, 36);
+    constexpr Array<double, 7> weights { 0.04, 0.11, 0.22, 0.26, 0.22, 0.11, 0.04 };
+    for (int i = -3; i <= 3; ++i) {
+        QPainterPath layer;
+        layer.addRect(field.adjusted(-5, -5, 5, 5));
+        layer.addRoundedRect(field.translated(0, 1.5).adjusted(i, i, -i, -i), radius - i, radius - i);
+        shadow.setAlphaF((dark ? 0.25 : 0.07) * weights[i + 3]);
+        painter.fillPath(layer, shadow);
+    }
+}
+
 // The address field floats over its place in the toolbar, in a panel that stacks above the page and the sidebar, so that
 // it can grow over the page while the field keeps the keyboard focus. On macOS, the panel is a native child of the
 // window. On Windows, it is shown in a layer of the window's composition tree. Elsewhere, the page steps aside while the
@@ -772,8 +830,9 @@ class FieldPanel final : public QWidget {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    explicit FieldPanel(QWidget& window)
-        : QWidget(&window)
+    explicit FieldPanel(WindowToolbar& toolbar)
+        : QWidget(toolbar.window())
+        , m_toolbar(toolbar)
     {
         setObjectName("LadybirdFieldPanel");
 #if defined(AK_OS_MACOS)
@@ -799,14 +858,6 @@ public:
         m_layer->set_shadow(m_shadow);
 #endif
         round_corners();
-        update();
-    }
-
-    void set_in_sidebar(bool in_sidebar)
-    {
-        if (m_in_sidebar == in_sidebar)
-            return;
-        m_in_sidebar = in_sidebar;
         update();
     }
 
@@ -841,7 +892,16 @@ private:
         // At rest, the panel is the toolbar or the sidebar under the field.
         auto const& chrome = Theme::chrome(*this);
         if (!m_expanded) {
-            painter.fillRect(rect(), m_in_sidebar ? chrome.sidebar : chrome.toolbar);
+            if (Theme::has_increased_contrast()) {
+                painter.fillRect(rect(), chrome.toolbar);
+                return;
+            }
+            auto top = m_toolbar.mapTo(window(), QPoint()).y() - y();
+            painter.fillRect(rect(), toolbar_gradient(m_toolbar, top));
+            if (auto* edit = m_toolbar.m_location_edit.data(); edit && !edit->hasFocus()) {
+                QRectF field(edit->mapTo(this, QPoint()), edit->size());
+                paint_recessed_field(painter, field, Theme::chrome_palette(m_toolbar), m_toolbar.property("verticalTabs").toBool(), edit->property("fieldHovered").toBool());
+            }
             return;
         }
 #if defined(AK_OS_MACOS)
@@ -859,8 +919,8 @@ private:
             painter.fillRect(QRect(FIELD_PANEL_DIVIDER_INSET, m_suggestions_area->y(), width() - (2 * FIELD_PANEL_DIVIDER_INSET), 1), Theme::panel(*this).separator_soft);
     }
 
+    WindowToolbar& m_toolbar;
     bool m_expanded { false };
-    bool m_in_sidebar { false };
     QPointer<QWidget> m_shadow;
     QPointer<QWidget> m_suggestions_area;
 #if defined(USE_DIRECTX)
@@ -868,17 +928,12 @@ private:
 #endif
 };
 
-// NB: Window controls run to the window's edge. Without them, the address field ends the toolbar, and the room for its
-//     focus ring takes the place of some of the toolbar's margin.
-static int toolbar_left_margin(bool has_custom_window_controls)
+// Window controls run to the edge. Toolbar buttons have the same inset on either side.
+static constexpr int toolbar_edge_margin(bool has_custom_window_controls)
 {
     return has_custom_window_controls ? 0 : TOOLBAR_HORIZONTAL_MARGIN;
 }
 
-static constexpr int toolbar_right_margin(bool has_custom_window_controls)
-{
-    return has_custom_window_controls ? 0 : TOOLBAR_HORIZONTAL_MARGIN - TOOLBAR_LOCATION_FOCUS_RING_ROOM;
-}
 static constexpr int DOWNLOADS_POPOVER_WIDTH = 380;
 static constexpr size_t DOWNLOADS_POPOVER_FULLY_VISIBLE_ROWS = 3;
 static constexpr int DOWNLOAD_LINK_CLICK_GRACE_PERIOD_MS = 1000;
@@ -1560,7 +1615,7 @@ void WindowToolbar::restore_trailing_sidebar_slot()
 int WindowToolbar::trailing_sidebar_slot_right_inset(bool window_controls_visible) const
 {
     auto has_trailing_controls = !use_native_macos_window_controls() && !m_window_controls_on_left && window_controls_visible;
-    auto inset = toolbar_right_margin(has_trailing_controls);
+    auto inset = toolbar_edge_margin(has_trailing_controls);
     if (has_trailing_controls)
         inset += m_window_controls->sizeHint().width() + m_window_controls_separator->width() + (2 * TOOLBAR_SPACING);
     return inset;
@@ -1572,7 +1627,7 @@ void WindowToolbar::lay_out_as_row()
 
     auto* toolbar_layout = new QHBoxLayout(m_toolbar);
     toolbar_layout->setSpacing(TOOLBAR_SPACING);
-    toolbar_layout->setContentsMargins(TOOLBAR_HORIZONTAL_MARGIN, 0, toolbar_right_margin(false), 0);
+    toolbar_layout->setContentsMargins(TOOLBAR_HORIZONTAL_MARGIN, 0, TOOLBAR_HORIZONTAL_MARGIN, 0);
 
     if (m_window_controls_on_left) {
         toolbar_layout->addWidget(m_window_controls, 0, Qt::AlignVCenter);
@@ -1612,7 +1667,7 @@ void WindowToolbar::lay_out_in_sidebar()
     auto* field_row = new QHBoxLayout;
     // NB: The field's container leaves room for its focus ring all around, which the row's margins make up for.
     auto ring_room = TOOLBAR_LOCATION_FOCUS_RING_ROOM;
-    field_row->setContentsMargins(m_sidebar_inset - ring_room, SIDEBAR_FIELD_TOP_MARGIN - ring_room, m_sidebar_inset - ring_room, SIDEBAR_FIELD_BOTTOM_MARGIN - ring_room);
+    field_row->setContentsMargins(m_sidebar_inset - ring_room, 0, m_sidebar_inset - ring_room, SIDEBAR_FIELD_BOTTOM_MARGIN - ring_room);
     field_row->addWidget(&field_slot(), 1);
     toolbar_layout->addLayout(field_row);
     host_field_in_panel();
@@ -1665,7 +1720,7 @@ void WindowToolbar::host_field_in_panel()
 
 void WindowToolbar::create_field_panel()
 {
-    m_field_panel = new FieldPanel(*window());
+    m_field_panel = new FieldPanel(*this);
     m_field_panel->setStyleSheet(styleSheet());
     m_field_panel->installEventFilter(this);
     auto* panel_layout = new QVBoxLayout(m_field_panel);
@@ -1730,12 +1785,12 @@ void WindowToolbar::update_field_panel()
             qApp->removeEventFilter(this);
     }
 
-    m_field_panel->set_in_sidebar(m_arrangement == ToolbarArrangement::Sidebar);
-
     // NB: The slot keeps the field's place in the toolbar.
     auto margins_at_rest = field_margins_at_rest();
     auto field_height = m_location_edit_container->sizeHint().height() - m_location_edit_layout->contentsMargins().top() - m_location_edit_layout->contentsMargins().bottom();
-    m_field_slot->setFixedHeight(field_height + margins_at_rest.top() + margins_at_rest.bottom());
+    // In the sidebar the focus ring extends into the space below the navigation buttons.
+    auto overlap = m_arrangement == ToolbarArrangement::Sidebar ? margins_at_rest.top() : 0;
+    m_field_slot->setFixedHeight(field_height + margins_at_rest.top() + margins_at_rest.bottom() - overlap);
     if (!m_field_slot->isVisible()) {
         m_field_panel->hide();
         return;
@@ -1743,7 +1798,9 @@ void WindowToolbar::update_field_panel()
 
     auto& window = *m_field_panel->parentWidget();
     auto position = m_field_slot->mapTo(&window, QPoint());
+    position.ry() -= overlap;
     QSize size = m_field_slot->size();
+    size.rheight() += overlap;
     // NB: While the sidebar opens or closes, the slot reaches past its edge. The panel ends there, as the sidebar does
     //     not clip a native view that lies over it.
     QRect visible_rect(QPoint(), size);
@@ -1755,7 +1812,7 @@ void WindowToolbar::update_field_panel()
         size.setHeight(max(0, clipped.bottom() + 1 - position.y()));
     }
     if (expanded) {
-        auto field_rect = QRect(position, m_field_slot->size()).marginsRemoved(margins_at_rest);
+        auto field_rect = QRect(position, m_field_slot->size() + QSize(0, overlap)).marginsRemoved(margins_at_rest);
         position = field_rect.topLeft();
         auto wanted_width = m_arrangement == ToolbarArrangement::Sidebar ? FIELD_PANEL_WIDTH : FIELD_PANEL_MINIMUM_WIDTH;
         auto width = max(field_rect.width(), min(wanted_width, window.width() - position.x() - FIELD_PANEL_WINDOW_MARGIN));
@@ -1768,6 +1825,15 @@ void WindowToolbar::update_field_panel()
 
 bool WindowToolbar::eventFilter(QObject* watched, QEvent* event)
 {
+    if (watched == m_toolbar && event->type() == QEvent::LayoutRequest && m_arrangement == ToolbarArrangement::Row) {
+        auto margins = m_toolbar->layout()->contentsMargins();
+        auto right = toolbar_right_margin();
+        if (margins.right() != right) {
+            margins.setRight(right);
+            m_toolbar->layout()->setContentsMargins(margins);
+        }
+    }
+
     if (watched == m_update_button) {
         if (first_is_one_of(event->type(), QEvent::Move, QEvent::Resize, QEvent::Show))
             update_update_button_corner();
@@ -1786,6 +1852,9 @@ bool WindowToolbar::eventFilter(QObject* watched, QEvent* event)
             m_location_edit->clearFocus();
         return false;
     }
+
+    if (watched == m_location_edit && m_field_panel && first_is_one_of(type, QEvent::FocusIn, QEvent::FocusOut, QEvent::DynamicPropertyChange))
+        m_field_panel->update();
 
     if (watched == m_location_edit && type == QEvent::DynamicPropertyChange) {
         if (static_cast<QDynamicPropertyChangeEvent*>(event)->propertyName() == "autocompleteOpen")
@@ -1839,6 +1908,7 @@ void WindowToolbar::set_arrangement(ToolbarArrangement arrangement, bool window_
     update_field_panel();
     apply_contents_opacity();
 
+    update_location_edit_background();
     setProperty("inSidebar", arrangement == ToolbarArrangement::Sidebar);
     style()->unpolish(this);
     style()->polish(this);
@@ -1856,7 +1926,7 @@ int WindowToolbar::height_in_sidebar() const
 {
     auto field_margins = m_location_edit_layout->contentsMargins();
     auto field_height = m_location_edit_container->sizeHint().height() - field_margins.top() - field_margins.bottom();
-    return SIDEBAR_FIELD_TOP_MARGIN + field_height + SIDEBAR_FIELD_BOTTOM_MARGIN;
+    return field_height + SIDEBAR_FIELD_BOTTOM_MARGIN;
 }
 
 void WindowToolbar::set_contents_opacity(qreal opacity)
@@ -1967,6 +2037,7 @@ void WindowToolbar::show_location_edit(LocationEdit* location_edit)
     }
     m_location_edit = location_edit;
     if (location_edit) {
+        update_location_edit_background();
         location_edit->set_shows_host_only(m_arrangement == ToolbarArrangement::Sidebar);
         location_edit->set_suggestions_host(m_suggestions_area);
         QObject::connect(location_edit, &LocationEdit::editing_location_changed, this, &WindowToolbar::update_field_panel, Qt::UniqueConnection);
@@ -2037,6 +2108,26 @@ QToolButton* WindowToolbar::create_navigation_history_toolbar_button(QWidget& pa
     return button;
 }
 
+int WindowToolbar::toolbar_right_margin() const
+{
+    if (!use_native_macos_window_controls() && m_window_controls_visible && !m_window_controls_on_left)
+        return 0;
+
+    // Only count the field's focus ring towards the outer margin when the field ends the row.
+    auto* layout = m_toolbar->layout();
+    for (int i = layout->count() - 1; i >= 0; --i) {
+        auto* item = layout->itemAt(i);
+        if (item->isEmpty())
+            continue;
+        if (item->widget() == m_update_button)
+            return TOOLBAR_UPDATE_BUTTON_MARGIN;
+        if (item->widget() == m_field_slot)
+            return TOOLBAR_HORIZONTAL_MARGIN - TOOLBAR_LOCATION_FOCUS_RING_ROOM;
+        break;
+    }
+    return TOOLBAR_HORIZONTAL_MARGIN;
+}
+
 void WindowToolbar::set_window_controls_visible(bool visible)
 {
     m_window_controls_visible = visible;
@@ -2050,7 +2141,7 @@ void WindowToolbar::set_window_controls_visible(bool visible)
     m_window_controls_separator->setVisible(has_custom_window_controls);
     m_window_controls->setVisible(has_native_window_controls || has_custom_window_controls);
     m_toolbar->setFixedHeight(toolbar_height(visible));
-    m_toolbar->layout()->setContentsMargins(toolbar_left_margin(has_custom_window_controls && m_window_controls_on_left), 0, toolbar_right_margin(has_custom_window_controls && !m_window_controls_on_left), 0);
+    m_toolbar->layout()->setContentsMargins(toolbar_edge_margin(has_custom_window_controls && m_window_controls_on_left), 0, toolbar_right_margin(), 0);
     m_toolbar->layout()->invalidate();
 }
 
@@ -2061,7 +2152,7 @@ int WindowToolbar::lead_beside_collapsed_sidebar(QWidget const& ladybird_buttons
 {
     auto toolbar_spacing = m_toolbar->layout()->spacing();
     auto controls_lead = window_controls_visible && m_window_controls_on_left;
-    auto lead = toolbar_left_margin(!use_native_macos_window_controls() && controls_lead);
+    auto lead = toolbar_edge_margin(!use_native_macos_window_controls() && controls_lead);
     if (controls_lead) {
         lead += m_window_controls->sizeHint().expandedTo(m_window_controls->minimumSize()).width() + toolbar_spacing;
         if constexpr (!use_native_macos_window_controls())
@@ -2069,7 +2160,7 @@ int WindowToolbar::lead_beside_collapsed_sidebar(QWidget const& ladybird_buttons
     }
     // Custom window controls take the place of the leading margin, so the lead counts from the margin the toolbar has
     // now.
-    lead -= toolbar_left_margin(!use_native_macos_window_controls() && m_window_controls_visible && m_window_controls_on_left);
+    lead -= toolbar_edge_margin(!use_native_macos_window_controls() && m_window_controls_visible && m_window_controls_on_left);
 
     auto slot_width = m_sidebar_slot->layout()->sizeHint().width();
     auto slot_spacing = m_sidebar_slot->layout()->spacing();
@@ -2086,7 +2177,7 @@ void WindowToolbar::set_leading_room(int room)
     if (m_arrangement == ToolbarArrangement::Sidebar)
         return;
     auto has_custom_window_controls = !use_native_macos_window_controls() && m_window_controls_visible;
-    auto left_margin = toolbar_left_margin(has_custom_window_controls && m_window_controls_on_left) + room;
+    auto left_margin = toolbar_edge_margin(has_custom_window_controls && m_window_controls_on_left) + room;
     auto margins = m_toolbar->layout()->contentsMargins();
     if (margins.left() == left_margin)
         return;
@@ -2113,10 +2204,17 @@ void WindowToolbar::update_window_control_icons()
     m_close_window_button->setIcon(create_chrome_icon(ChromeIcon::WindowClose, Theme::chrome_palette(*this)));
 }
 
+void WindowToolbar::update_location_edit_background()
+{
+    if (m_field_panel)
+        m_field_panel->update();
+}
+
 void WindowToolbar::set_vertical_tabs_enabled(bool enabled)
 {
     // The page's separator supplies the bottom border, leaving the toolbar open above the sidebar.
     setProperty("verticalTabs", enabled);
+    update_location_edit_background();
     style()->unpolish(this);
     style()->polish(this);
     update();
@@ -2410,14 +2508,11 @@ void WindowToolbar::show_extension_button_menu(String const& extension_id)
                 HubConnection::the().async_open_extension_options_page(m_tab->view().view_id(), extension_id);
         });
     }
-    // NB: The items that the extension made for the menu of its button come after those of the browser, in the menu
-    //     itself, as other browsers show them.
     if (m_tab && m_tab->is_loaded()) {
-        auto view_id = m_tab->view().view_id();
-        for (auto const& extension_menu : HubConnection::the().extension_button_menu_items(view_id, extension_id)) {
-            menu->addSeparator();
-            add_extension_menu_items(*menu, view_id, extension_menu.items);
-        }
+        auto& view = m_tab->view();
+        auto request_id = allocate_browser_menu_request_id();
+        auto response = HubConnection::the().send_sync_but_allow_failure<Messages::HubServer::ExtensionButtonMenuItems>(view.view_id(), request_id, extension_id);
+        add_extension_menus(*menu, view, ExtensionMenuLocation::Button, response ? response->take_menus() : Vector<WebView::ExtensionMenu> {}, request_id);
     }
     menu->popup(QCursor::pos());
 }
@@ -2708,7 +2803,7 @@ void WindowToolbar::position_downloads_popover()
 void WindowToolbar::update_update_button_corner()
 {
     static constexpr int gap_above_button = (browser_chrome_layout_policy().toolbar_height - ChromeStyle::UPDATE_BUTTON_HEIGHT) / 2;
-    static constexpr int trailing_room_in_corner = gap_above_button - toolbar_right_margin(false);
+    static constexpr int trailing_room_in_corner = gap_above_button - TOOLBAR_UPDATE_BUTTON_MARGIN;
     if (m_update_button->isHidden())
         return;
 

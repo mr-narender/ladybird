@@ -25,10 +25,11 @@ pub mod face_font;
 pub mod filter;
 pub mod font;
 mod font_capitals;
+pub mod font_data;
 pub mod font_database;
 mod font_metrics;
 #[cfg(feature = "fontconfig")]
-mod fontconfig;
+pub mod fontconfig;
 pub mod geometry;
 mod glyph_ink;
 mod harfbuzz;
@@ -40,6 +41,7 @@ pub mod paint_enums;
 pub mod path;
 pub mod png_encoder;
 pub mod sfnt;
+mod simd;
 // NB: LibGfx's copy of the crate has this on every platform. Another copy has it where nothing in it depends on the
 //     features of the crate.
 #[cfg(any(
@@ -49,9 +51,10 @@ pub mod sfnt;
     target_os = "android",
     test
 ))]
-mod system_fonts;
+pub mod system_fonts;
 pub mod text_layout;
 mod text_shaping;
+pub mod trigonometry;
 pub mod typeface;
 pub mod typeface_source;
 pub mod woff;

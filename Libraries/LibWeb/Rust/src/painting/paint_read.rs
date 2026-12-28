@@ -44,6 +44,8 @@ use std::sync::Arc;
 /// of its reads checks again.
 pub(crate) trait PaintRow<'a>: NodeShape + Copy {
     fn is_rendered_legend(self) -> bool;
+    /// https://drafts.csswg.org/css-contain-2/#skips-its-contents
+    fn skips_contents(self) -> bool;
     fn generated_for(self) -> u8;
     fn dom_paint_facts(self) -> u8;
     fn compositor_animation_frame_kinds(self) -> u8;
@@ -103,6 +105,10 @@ impl<'a> PaintRow<'a> for &'a PaintNode {
         self.is_rendered_legend
     }
 
+    fn skips_contents(self) -> bool {
+        self.skips_contents
+    }
+
     fn generated_for(self) -> u8 {
         self.generated_for
     }
@@ -138,6 +144,8 @@ fn link(link: NodeSlotId) -> Option<NodeSlotId> {
 }
 
 pub(crate) trait GeometryRead: Sized {
+    /// The last font fill that what is read was laid out with. See [`ComputedValuesView::first_available_font_as_of`].
+    fn last_font_fill(&self) -> u64;
     fn ink_overflow_stamp(&self) -> u64;
     fn hit_test_items_stamp(&self) -> u64;
     fn stored_ink_overflow(&self, id: NodeSlotId) -> crate::painting::ink_overflow::InkOverflow;
@@ -254,6 +262,9 @@ pub(crate) trait PaintRead: GeometryRead {
     fn node_style_if_live(&self, id: NodeSlotId) -> Option<ComputedValuesView<'_>> {
         self.node(id)?.style()
     }
+
+    /// The styles that rows have on first formatted lines.
+    fn first_line_styles(&self) -> &crate::layout::first_line::FirstLineStyleTable;
 
     /// The rendered text of a text row.
     fn rendered_text(&self, id: NodeSlotId) -> Option<&RenderedText>;
@@ -470,6 +481,10 @@ impl<Live: AsRef<LayoutNodeArena> + LivePageRects> GeometryRead for Live {
     where
         Self: 'a;
 
+    fn last_font_fill(&self) -> u64 {
+        self.as_ref().font_fill_of_layout()
+    }
+
     fn ink_overflow_stamp(&self) -> u64 {
         self.as_ref().paintable_rows.ink_overflow_stamp
     }
@@ -519,6 +534,10 @@ impl<Live: AsRef<LayoutNodeArena> + LivePageRects> GeometryRead for Live {
 impl<Live: AsRef<LayoutNodeArena> + LivePageRects> PaintRead for Live {
     fn may_need_isolation_for_descendants(&self) -> bool {
         self.as_ref().may_have_blending_or_backdrop_filters()
+    }
+
+    fn first_line_styles(&self) -> &crate::layout::first_line::FirstLineStyleTable {
+        self.as_ref().first_line_styles()
     }
 
     fn node_style_node(&self, id: NodeSlotId) -> Option<StyleNodeID> {
@@ -650,6 +669,10 @@ impl GeometryRead for PaintSource<'_> {
     where
         Self: 'a;
 
+    fn last_font_fill(&self) -> u64 {
+        self.rows().last_font_fill
+    }
+
     fn ink_overflow_stamp(&self) -> u64 {
         self.rows().ink_overflow_stamp
     }
@@ -696,6 +719,10 @@ impl GeometryRead for PaintSource<'_> {
 }
 
 impl PaintRead for PaintSource<'_> {
+    fn first_line_styles(&self) -> &crate::layout::first_line::FirstLineStyleTable {
+        &self.rows().paint_facts.first_line_styles
+    }
+
     fn node_style_node(&self, id: NodeSlotId) -> Option<StyleNodeID> {
         self.rows().node(id)?.style_node
     }

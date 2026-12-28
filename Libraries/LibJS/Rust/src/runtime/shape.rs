@@ -24,11 +24,12 @@ use crate::layout::cell::{CellHeader, CellHeaderTail, Gc};
 use crate::layout::member::{Member, NullableMember};
 use crate::layout::object::Object;
 use crate::layout::property_lookup_cache::ObjectPropertyIteratorCacheData;
+use crate::layout::shape::MAX_TRANSITIONS_BEFORE_CONVERTING_TO_DICTIONARY;
 pub use crate::layout::shape::Shape;
 use crate::layout::value::Value;
 use crate::runtime::descriptor_array::{DescriptorArray, MAX_DESCRIPTOR_COUNT, PropertyMetadata};
 use crate::runtime::object::{CopyPropertiesWith, IntegrityLevel};
-use crate::runtime::property_attributes::PropertyAttributes;
+use crate::runtime::property_attributes::{DEFAULT_ATTRIBUTES, PropertyAttributes};
 use crate::runtime::property_key::{NonSymbolPropertyKey, PropertyKey};
 use crate::runtime::realm::Realm;
 use crate::runtime::special_property_cache::SpecialPropertyCache;
@@ -271,8 +272,8 @@ enum WatchedSlot {
     WrittenByCaches,
 }
 
-/// A shape and its dictionary generation, which changes when a dictionary shape changes its properties in place. Shapes
-/// that are not dictionaries keep generation 0.
+/// A shape and its dictionary generation, which changes when a dictionary shape changes its properties in place. It is
+/// 0 for all shapes that are not dictionaries, and only for these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShapeKey {
     pub shape: Gc<Shape>,
@@ -310,7 +311,10 @@ pub struct ShapeStorage {
     word: Cell<*mut ()>,
 }
 
-const SHAPE_EXTRA_TAG: usize = 1;
+/// Tells an owned ShapeExtra in the word of a ShapeStorage from the rest. JIT code reads both.
+pub(crate) const SHAPE_EXTRA_TAG: usize = 1;
+pub(crate) const SHAPE_EXTRA_PROPERTY_ITERATOR_CACHE_OFFSET: usize =
+    core::mem::offset_of!(ShapeExtra, property_iterator_cache);
 
 // NB: Every shape has these bytes.
 const _: () = assert!(size_of::<Shape>() == 40);
@@ -702,6 +706,69 @@ impl Shape {
         vm.heap().allocate(|defer_gc| Self::new(defer_gc, realm))
     }
 
+    /// Build the shape of an ordinary object given all its default data properties.
+    /// Distinct named properties initially go straight into consecutive slots. Starting
+    /// with the first duplicate or array index, return each property's slot or index.
+    pub(crate) fn create_for_default_properties(
+        vm: &Vm,
+        realm: Gc<Realm>,
+        keys: &[NonSymbolPropertyKey],
+    ) -> (Gc<Shape>, Vec<u32>) {
+        let mut offsets = Vec::new();
+        #[cfg_attr(
+            ladybird_gc_lints,
+            expect(
+                gc_container_on_stack,
+                reason = "only strings from NonSymbolPropertyKey are inserted"
+            )
+        )]
+        let mut properties = PropertyTable::default();
+        // NB: The number of distinct names can be much smaller than the number of input keys.
+        //     Bound the initial reservation and release surplus space after deduplication.
+        properties.reserve_exact(keys.len().min(64 * 1024));
+        for (position, key) in keys.iter().enumerate() {
+            let offset = if key.is_string() {
+                let offset = u32::try_from(properties.len()).expect("the property count fits in u32");
+                properties
+                    .entry(PropertyKey::from(key.clone()))
+                    .or_insert(PropertyMetadata {
+                        offset,
+                        attributes: DEFAULT_ATTRIBUTES,
+                    })
+                    .offset
+            } else {
+                key.as_number()
+            };
+            if offsets.is_empty() && key.is_string() && offset as usize == position {
+                continue;
+            }
+            offsets.push(offset);
+        }
+        let count = properties.len();
+
+        // NB: Repeated names and array indices can leave an object with few named
+        //     properties even when the input is large. Keep ordinary shapes for those.
+        if count <= MAX_TRANSITIONS_BEFORE_CONVERTING_TO_DICTIONARY as usize {
+            let mut shape = realm.new_object_shape();
+            for key in properties.keys() {
+                shape = shape.create_put_transition(vm, key, DEFAULT_ATTRIBUTES);
+            }
+            return (shape, offsets);
+        }
+
+        if count < properties.capacity() / 2 {
+            properties.shrink_to_fit();
+        }
+        let shape = Self::create(vm, realm);
+        shape.set_prototype_without_transition(vm, realm.object_prototype());
+        shape.become_dictionary_shape(vm);
+        shape.with_property_table(vm, |table| *table = properties);
+        shape
+            .property_count
+            .set(u32::try_from(count).expect("the property count fits in u32"));
+        (shape, offsets)
+    }
+
     fn as_gc(&self) -> Gc<Shape> {
         Gc::from_ref(self)
     }
@@ -744,6 +811,7 @@ impl Shape {
         self.property_storage
             .set(Some(unsafe { Gc::from_non_null(property_table.as_non_null().cast()) }));
         self.flags.set(self.flags.get() | shape_flag::DICTIONARY);
+        self.increment_dictionary_generation();
     }
 
     fn extra(&self) -> Option<&ShapeExtra> {
@@ -1608,6 +1676,22 @@ impl Shape {
         }
     }
 
+    /// How many properties the objects of this shape end up with, or `limit`, as far as shapes tell: while a shape has
+    /// had one transition only, all of its objects that got another property went the same way.
+    pub fn property_count_after_only_transitions(&self, limit: u32) -> u32 {
+        let only_transition = |shape: &Shape| match shape.storage.state() {
+            ShapeStorageState::PutTransition(target) => target,
+            _ => None,
+        };
+        let mut property_count = self.property_count();
+        let mut next = only_transition(self);
+        while let Some(shape) = next.filter(|_| property_count < limit) {
+            property_count = shape.property_count();
+            next = only_transition(&shape);
+        }
+        property_count
+    }
+
     /// Notes that an object of the shape got one more property than its storage had room for.
     pub fn note_object_outgrew_storage(&self) {
         self.flags.set(self.flags.get() | shape_flag::OBJECTS_OUTGROW_STORAGE);
@@ -1819,6 +1903,24 @@ impl Shape {
             return self.dictionary_lookup(property_key);
         }
         self.descriptors()?.lookup(property_key, self.property_count())
+    }
+
+    /// OPTIMIZATION: lookup() of keys that are likely the first ones of the shape, in that order. Returns `None` where
+    ///               they are not, or where the shape is a dictionary.
+    #[inline(always)]
+    pub fn lookup_first_properties<const N: usize>(
+        &self,
+        property_keys: [&PropertyKey; N],
+    ) -> Option<[PropertyMetadata; N]> {
+        if self.is_dictionary() || (self.property_count() as usize) < N {
+            return None;
+        }
+        let descriptors = self.descriptors()?;
+        let mut metadata = [PropertyMetadata::default(); N];
+        for (index, property_key) in property_keys.into_iter().enumerate() {
+            metadata[index] = descriptors.metadata_of_key_at_enum_index(index as u32, property_key)?;
+        }
+        Some(metadata)
     }
 
     #[cold]

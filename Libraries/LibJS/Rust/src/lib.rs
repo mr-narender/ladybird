@@ -130,6 +130,7 @@ pub mod jit_compile_pool;
 pub mod jit_hints;
 #[cfg(feature = "jit")]
 pub mod jit_options;
+mod json_number;
 #[cfg(not(test))]
 pub mod layout;
 #[cfg(not(test))]
@@ -148,12 +149,12 @@ pub mod parser;
 pub mod parser_error;
 // NB: The generator of Math.random uses nothing of the runtime, so it is part of a test build.
 pub mod random;
+// NB: The bytecode generator makes the flags of literals, so they are part of a test build.
+pub mod regexp_flags;
 #[cfg(not(test))]
 pub mod runtime;
 #[cfg(not(test))]
 pub mod script;
-#[cfg(not(test))]
-pub mod simdjson;
 pub mod slice_block;
 #[cfg(not(test))]
 pub mod source_code;

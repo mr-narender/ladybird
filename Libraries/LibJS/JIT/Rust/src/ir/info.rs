@@ -48,6 +48,20 @@ impl NodeProperties {
         allocates: false,
     };
 
+    /// Whether the node does nothing but compute its value, from its inputs and what it reads.
+    pub fn has_no_effects(self) -> bool {
+        // NB: This names every field, so that a new kind of effect does not build before it is decided here.
+        let Self {
+            can_lazy_exit,
+            is_call: _,
+            reads: _,
+            writes,
+            runs_code,
+            allocates,
+        } = self;
+        !can_lazy_exit && writes.is_empty() && !runs_code && !allocates
+    }
+
     /// Effects of a call to a runtime helper.
     fn for_helper(intrinsic: Intrinsic) -> Self {
         let call = intrinsic
@@ -215,6 +229,8 @@ pub struct OpInfo {
     /// Whether its value is never the empty value (see `Graph::is_known_non_empty()`, which decides constants, slots
     /// and phis itself). False is always safe.
     pub never_empty: bool,
+    /// Whether loads after it may rely on it without having it as an input, so that they stay after it.
+    pub guards_later_loads: bool,
     pub inputs: Inputs,
 }
 
@@ -235,6 +251,7 @@ impl OpInfo {
             refined_input: None,
             is_control: false,
             never_empty: false,
+            guards_later_loads: false,
             inputs,
         }
     }
@@ -253,6 +270,16 @@ impl OpInfo {
             exit_kind: Some(kind),
             refined_input: Some(0),
             ..Self::pure(inputs)
+        }
+    }
+
+    /// A check of memory in `reads` that exits with `kind` where it fails, for the nodes after it.
+    const fn guard(kind: ExitKind, reads: Locations) -> Self {
+        Self {
+            fixed_properties: NodeProperties::reading(reads),
+            exit_kind: Some(kind),
+            guards_later_loads: true,
+            ..Self::pure(Inputs::NONE)
         }
     }
 
@@ -334,15 +361,16 @@ impl Op<'_> {
             // NB: The helper asks whether @@species is unchanged. The first
             //     time a realm finds out, it makes the shape of %Array% a
             //     prototype shape to watch it, which may invalidate code.
-            Op::CallArraySplice => OpInfo::pure(I::AtLeast(&[Repr::Tagged, Repr::Int32, Repr::Int32], Repr::Tagged))
-                .with_properties(P {
+            Op::CallArraySplice { .. } => {
+                OpInfo::pure(I::AtLeast(&[Repr::Tagged, Repr::Int32, Repr::Int32], Repr::Tagged)).with_properties(P {
                     is_call: true,
                     allocates: true,
                     reads: Locations::NAMED.union(Locations::ELEMENTS_AND_COUNTS),
                     writes: Locations::ELEMENTS_AND_COUNTS.union(Locations::SHAPES),
                     runs_code: true,
                     ..P::PURE
-                }),
+                })
+            }
             Op::ToObject => OpInfo::pure(I::TAGGED_2).with_properties(P::ALLOCATING_CALL),
             Op::ArrayCreate => {
                 OpInfo::pure(I::Exactly(&[Repr::Int32, Repr::Tagged])).with_properties(P::ALLOCATING_CALL)
@@ -508,7 +536,7 @@ impl Op<'_> {
             Op::CheckIdentityComparable => OpInfo::check(ExitKind::BadType, I::TAGGED_2),
             Op::CheckObject => OpInfo::check(ExitKind::NotObject, I::TAGGED).never_empty(),
             Op::CheckObjectOrNull => OpInfo::check(ExitKind::BadType, I::TAGGED).never_empty(),
-            Op::CheckClosure { .. } => OpInfo::check(ExitKind::BadCallTarget, I::TAGGED),
+            Op::CheckClosure { .. } => OpInfo::check(ExitKind::BadClosure, I::TAGGED),
             Op::LoadFunctionEnvironment { .. } => OpInfo::pure(I::POINTER),
             Op::CheckValue { kind, .. } => OpInfo::check(*kind, I::TAGGED),
             Op::EmptyToUndefined | Op::Typeof => OpInfo::pure(I::TAGGED).never_empty(),
@@ -516,17 +544,13 @@ impl Op<'_> {
             Op::CheckShape { .. } => {
                 OpInfo::check(ExitKind::BadShape, I::OBJECT).with_properties(P::reading(Locations::SHAPES))
             }
-            Op::CheckPrototypeChainValid { .. } => OpInfo::pure(I::NONE)
-                .with_properties(P::reading(Locations::SHAPES))
-                .exiting(ExitKind::BadShape),
+            Op::CheckPrototypeChainValid { .. } => OpInfo::guard(ExitKind::BadShape, Locations::SHAPES),
             Op::HasInPrototypeChain => OpInfo::pure(I::TAGGED_2)
                 .with_properties(P::reading(Locations::SHAPES))
                 .exiting(ExitKind::BadType),
             // NB: Reading everything keeps loops whose code may invalidate
             //     the code from hoisting it.
-            Op::AssumeValid | Op::AssumeLegacyArgumentsUnread => OpInfo::pure(I::NONE)
-                .with_properties(P::reading(Locations::ALL))
-                .exiting(ExitKind::Invalidated),
+            Op::AssumeValid | Op::AssumeLegacyArgumentsUnread => OpInfo::guard(ExitKind::Invalidated, Locations::ALL),
             Op::CheckInterrupt => OpInfo::pure(I::NONE)
                 .with_properties(P::writing(Locations::INTERRUPT))
                 .exiting(ExitKind::Interrupted),
@@ -627,7 +651,7 @@ impl Op<'_> {
             },
             Op::UnboxInt32 | Op::UnboxDouble => OpInfo::pure(I::TAGGED),
             Op::Int32Abs | Op::Int32CountLeadingZeros | Op::Int32ToFloat64 => OpInfo::pure(I::INT32),
-            Op::Int32Min | Op::Int32Max | Op::Uint32Min | Op::Uint32ShiftRight => OpInfo::pure(I::INT32_2),
+            Op::Int32Min | Op::Int32Max | Op::Uint32Min => OpInfo::pure(I::INT32_2),
             Op::BoolToInt32 => OpInfo::pure(I::BOOL),
             Op::BoxFloat64 => OpInfo::pure(I::FLOAT64).never_empty(),
             Op::Float64Unary { .. } | Op::Float64ToInt32 | Op::Float64ToUint8Clamped => OpInfo::pure(I::FLOAT64),
@@ -674,8 +698,7 @@ impl Op<'_> {
                 ..P::PURE
             }),
             Op::IntegerToString => OpInfo::pure(I::INT32),
-            // NB: It reads the shapes and the indexed properties of the
-            //     prototypes too.
+            // NB: It reads the shape of the array too.
             Op::CheckAppendableArray => {
                 OpInfo::check(ExitKind::SlowPath, I::OBJECT).with_properties(P::reading(Locations::ALL))
             }

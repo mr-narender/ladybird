@@ -29,6 +29,7 @@ use crate::layout::value::*;
 use crate::layout::vm::*;
 use crate::layout_forward::{OwnedSlot, Utf16StringDataHeader};
 use libjs_abi::direct_getter::{DirectGetter, FieldKind};
+use libjs_abi::feedback::arith_feedback;
 use libjs_abi::{INLINED_CALL_SITE_BIT, PutKind, register, value as nan_box};
 
 /// The imports the static assertions need to name the same types as the table.
@@ -288,8 +289,8 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_TYPE", "PropertyLookupCache.entry_type", "u32", PropertyLookupCacheEntry, entry_type, 4, "nullable", "scalar");
     w.constant("PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_ADD_OWN_PROPERTY", PropertyLookupCacheEntryType::AddOwnProperty as u32);
     w.constant("PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_GET_MISSING_PROPERTY", PropertyLookupCacheEntryType::GetMissingProperty as u32);
-    field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_PROPERTY_OFFSET", "PropertyLookupCache.property_offset", "u32", PropertyLookupCacheEntry, property_offset, 4, "nullable", "scalar", "cache_details");
     field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_DICTIONARY_GENERATION", "PropertyLookupCache.shape_dictionary_generation", "u32", PropertyLookupCacheEntry, shape_dictionary_generation, 4, "nullable", "scalar", "cache_details");
+    field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_PROPERTY_OFFSET", "PropertyLookupCache.property_offset", "u32", PropertyLookupCacheEntry, property_offset, 4, "nullable", "scalar", "cache_details");
     field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_WRITES_DATA_PROPERTY", "PropertyLookupCache.writes_data_property", "bool", PropertyLookupCacheEntry, writes_data_property, 1, "nullable", "scalar");
     field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_BASE_IS_OBJECT", "PropertyLookupCache.base_is_object", "bool", PropertyLookupCacheEntry, base_is_object, 1, "nullable", "scalar");
     offset!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_NEW_SHAPE", PropertyLookupCacheEntry, new_shape);
@@ -555,8 +556,8 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     offset!(w, "GLOBAL_VARIABLE_CACHE_ENTRY_DICTIONARY_GENERATION", GlobalVariableCache, entry.shape_dictionary_generation);
     offset!(w, "GLOBAL_VARIABLE_CACHE_ENTRY_SHAPE", GlobalVariableCache, entry.shape);
     offset!(w, "GLOBAL_VARIABLE_CACHE_ENTRY_WRITES_DATA_PROPERTY", GlobalVariableCache, entry.writes_data_property);
-    w.line("field GlobalVariableCache.property_offset u32 GLOBAL_VARIABLE_CACHE_ENTRY_PROPERTY_OFFSET nullable scalar global_cache_details stride GLOBAL_VARIABLE_CACHE_SIZE");
     w.line("field GlobalVariableCache.shape_dictionary_generation u32 GLOBAL_VARIABLE_CACHE_ENTRY_DICTIONARY_GENERATION nullable scalar global_cache_details");
+    w.line("field GlobalVariableCache.property_offset u32 GLOBAL_VARIABLE_CACHE_ENTRY_PROPERTY_OFFSET nullable scalar global_cache_details stride GLOBAL_VARIABLE_CACHE_SIZE");
     w.line("field GlobalVariableCache.shape Shape GLOBAL_VARIABLE_CACHE_ENTRY_SHAPE nullable cell");
     w.line("field GlobalVariableCache.writes_data_property bool GLOBAL_VARIABLE_CACHE_ENTRY_WRITES_DATA_PROPERTY nullable scalar");
     w.line("field GlobalVariableCache.environment_serial_number u64 GLOBAL_VARIABLE_CACHE_ENVIRONMENT_SERIAL nullable scalar");
@@ -628,22 +629,26 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.constant("PRIMITIVE_STRING_DEFERRED_KIND_MASK", DEFERRED_KIND_MASK);
     w.constant("PRIMITIVE_STRING_INTERNED_FLAG", INTERNED_FLAG);
 
-    // A short AK string is stored inline in the string's word: a tag byte holding the flag and the byte count, then
-    // the bytes themselves. That puts the tag in the word's lowest byte on the little-endian targets the
-    // interpreter supports.
+    // A short AK string holds its length and width in the low byte. On our little-endian targets
+    // the first byte follows the tag directly, while UTF-16 starts at the next aligned u16.
     w.section("Utf16String layout");
     w.constant("UTF16_SHORT_STRING_FLAG", 1);
-    // The tag byte of a static string has this flag too, which no short string has: its byte count is 7 at most.
+    // Only static strings have the high bit of the tag set.
     w.constant("UTF16_STATIC_STRING_FLAG", 0x80);
     // Above its tag byte, the word of a static string holds the offset of its data in the table of static strings,
     // in 8-byte words (see ak::STATIC_STRING_OFFSET_SHIFT).
     w.constant("UTF16_STATIC_STRING_OFFSET_SHIFT", 8);
-    w.constant("UTF16_SHORT_STRING_BYTE_COUNT_SHIFT_COUNT", 2);
-    w.constant("UTF16_SHORT_STRING_BYTE_COUNT_AND_FLAG", 0);
+    w.constant("UTF16_SHORT_STRING_LENGTH_SHIFT", 2);
+    w.constant("UTF16_SHORT_STRING_LENGTH_MASK", 0x1c);
+    w.constant("UTF16_SHORT_STRING_HAS_UTF16_STORAGE", 0x40);
+    w.constant("UTF16_SHORT_STRING_TAG", 0);
     w.constant("UTF16_SHORT_STRING_STORAGE", 1);
-    w.constant("PRIMITIVE_STRING_UTF16_SHORT_STRING_BYTE_COUNT_AND_FLAG", utf16_string_offset);
+    w.constant("UTF16_SHORT_UTF16_STORAGE", 2);
+    w.constant("PRIMITIVE_STRING_UTF16_SHORT_STRING_TAG", utf16_string_offset);
     w.constant("PRIMITIVE_STRING_UTF16_SHORT_STRING_STORAGE", utf16_string_offset + 1);
-    w.line("field PrimitiveString.utf16_short_string_byte_count_and_flag u8 PRIMITIVE_STRING_UTF16_SHORT_STRING_BYTE_COUNT_AND_FLAG nullable scalar");
+    w.constant("PRIMITIVE_STRING_UTF16_SHORT_UTF16_STORAGE", utf16_string_offset + 2);
+    w.line("field PrimitiveString.utf16_short_string_tag u8 PRIMITIVE_STRING_UTF16_SHORT_STRING_TAG nullable scalar");
+    w.line("field PrimitiveString.utf16_short_utf16_storage Sequence<u16> PRIMITIVE_STRING_UTF16_SHORT_UTF16_STORAGE embedded scalar");
     w.line("field PrimitiveString.utf16_short_string_storage Sequence<u8> PRIMITIVE_STRING_UTF16_SHORT_STRING_STORAGE embedded scalar");
 
     w.section("Utf16StringData layout");
@@ -680,22 +685,14 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
 
     w.section("TypedArrayBase layout");
     offset!(w, "TYPED_ARRAY_ELEMENT_SIZE", TypedArrayBase, element_size);
-    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH", TypedArrayBase, window.length);
+    field!(w, "TYPED_ARRAY_INDEXABLE_LENGTH", "Object.typed_array_indexable_length", "u32", TypedArrayBase, window.indexable_length, 4, "nullable", "scalar");
     offset!(w, "TYPED_ARRAY_BYTE_OFFSET", TypedArrayBase, window.byte_offset);
     field!(w, "TYPED_ARRAY_KIND", "Object.typed_array_kind", "u8", TypedArrayBase, kind, 1, "nullable", "scalar");
     field!(w, "TYPED_ARRAY_CACHED_DATA_OFFSET", "Object.typed_array_cached_data_offset", "u64", TypedArrayBase, window.cached_data_offset, 8, "nullable", "scalar");
-    w.hex_constant("TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID", TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID as u64);
     w.hex_constant("HEAP_REGION_OFFSET_MASK", configuration.heap_region_offset_mask);
     let card_shift = 9;
     w.constant("CARD_SHIFT", card_shift);
     let _ = writeln!(w.static_assertions, "const _: () = assert!(libgc_api::layout::CARD_SHIFT == {card_shift});");
-
-    w.section("ByteLength layout");
-    w.constant("BYTE_LENGTH_LENGTH_INDEX", BYTE_LENGTH_LENGTH_INDEX);
-    size!(w, "BYTE_LENGTH_SIZE", ByteLengthSlot);
-    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH_VALUE", TypedArrayBase, window.length.length);
-    w.line("field Object.typed_array_array_length u64 TYPED_ARRAY_ARRAY_LENGTH_VALUE nullable scalar");
-    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH_INDEX", TypedArrayBase, window.length.alternative_index);
 
     w.section("TypedArrayBase::Kind values");
     w.constant("TYPED_ARRAY_KIND_UINT8", typed_array_kind::UINT8);

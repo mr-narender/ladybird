@@ -536,6 +536,9 @@ fn counter_definitions(handle: &ComputedStyleValueHandle) -> &[crate::css::style
 
 // https://drafts.csswg.org/css-contain-2/#containment-types
 pub(crate) fn containment_applies_to_principal_box(display: FfiDisplay) -> bool {
+    if display.is_contents() {
+        return false;
+    }
     if display.is_internal_table() && !display.is_table_cell() {
         return false;
     }
@@ -1615,6 +1618,17 @@ impl<'a> ComputedValuesView<'a> {
         self.font()
             .first_available_font()
             .expect("layout read a font group that never received a frozen font list")
+            .clone()
+    }
+
+    /// The first available font when `font_fill` was the last font fill. Painting asks for this one: a load can fill
+    /// a font in while a frame laid out without it is painted.
+    pub(crate) fn first_available_font_as_of(self, font_fill: u64) -> libgfx_rust::font::FontHandle {
+        self.font()
+            .frozen_font_list
+            .list()
+            .expect("painting read a font group that never received a frozen font list")
+            .first_available_font_as_of(font_fill)
             .clone()
     }
 

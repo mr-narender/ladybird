@@ -2062,7 +2062,7 @@ pub fn replace_with_template<'a>(
         })?;
         length
     } else {
-        // NB: Most results are about as long as the input. The string made in the end has no spare capacity.
+        // NB: Most results are about as long as the input.
         input_length
     };
 
@@ -2071,7 +2071,7 @@ pub fn replace_with_template<'a>(
         result.append(part);
         Ok(())
     })?;
-    Ok(result.to_utf16_string())
+    Ok(result.into_utf16_string())
 }
 
 fn for_each_replacement_part<'a>(
@@ -2190,11 +2190,11 @@ pub(super) fn append_substitution_with_captures(
     let pending = pending.as_view();
     let mut start = 0;
     for (end, part) in deferred {
-        result.append(pending.substring_view(start, end - start));
+        result.append(pending.slice(start..end));
         result.append(part.view());
         start = end;
     }
-    result.append(pending.substring_view(start, pending.length_in_code_units() - start));
+    result.append(pending.slice(start..pending.len()));
     Ok(())
 }
 

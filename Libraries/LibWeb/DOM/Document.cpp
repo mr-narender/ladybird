@@ -209,7 +209,7 @@ struct PendingAnimationEventHost {
 extern "C" {
 
 // Defined in Bindings/Rust/src/animations/animation.rs.
-void web_animation_dispatch_pending_animation_events(Document*, Animations::RustFFI::DocumentAnimations*, PendingAnimationEventHost const*);
+void web_animation_dispatch_pending_animation_events(Animations::RustFFI::DocumentAnimations*, PendingAnimationEventHost const*);
 
 // Defined in Rust/src/dom/document_loading.rs.
 void rust_dom_document_populate_with_html_head_and_body(Document&);
@@ -976,6 +976,17 @@ void Document::tear_down_layout_tree()
     m_hit_test_items_on_screen = {};
     m_has_paint_state = false;
     set_needs_full_layout_tree_update();
+}
+
+void Document::release_rendering_while_hidden()
+{
+    // NB: Nothing renders a hidden document, and the next layout makes everything again. Its style stays, as scripts ask
+    //     for that without a layout.
+    if (!hidden() || !is_fully_active() || !has_layout_root())
+        return;
+    stop_compositor_animation_timers();
+    tear_down_layout_tree();
+    Layout::RustFFI::document_host_release_frames(m_layout_node_arena->host());
 }
 
 void Document::tear_down_layout_tree_for_svg_image_document()
@@ -2766,6 +2777,18 @@ void Document::evaluate_media_rules()
     invalidate_dark_color_scheme_query_cache();
 }
 
+bool Document::style_follows_viewport(Layout::BegunRead const& read)
+{
+    auto const& steady = m_steady_viewport_for_media_rules;
+    if (steady.wider_than != every_viewport.wider_than || steady.narrower_than != every_viewport.narrower_than
+        || steady.taller_than != every_viewport.taller_than || steady.shorter_than != every_viewport.shorter_than)
+        return true;
+    if (!m_elements_with_viewport_dependent_style.is_empty())
+        return true;
+    auto axes = to_underlying(StyleEnvironmentChange::ViewportWidth | StyleEnvironmentChange::ViewportHeight);
+    return !style_computer().style_engine().viewport_dependent_style_nodes(read, axes).is_empty();
+}
+
 // https://html.spec.whatwg.org/multipage/interaction.html#has-focus-steps
 bool Document::has_focus() const
 {
@@ -2842,13 +2865,13 @@ void Document::run_the_printing_steps()
     //     that are in this process.
     auto fire_print_event = [&](Utf16FlyString const& event_name) {
         auto& window = HTML::relevant_window(*this);
-        window.dispatch_event(Event::create(event_name, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(window))));
+        window.dispatch_event(Event::create(event_name));
         for (auto const& child_navigable : document_tree_child_navigables()) {
             auto* local_child_navigable = as_if<HTML::LocalNavigable>(*child_navigable);
             if (!local_child_navigable)
                 continue;
             if (auto child_window = local_child_navigable->active_window())
-                child_window->dispatch_event(Event::create(event_name, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*child_window))));
+                child_window->dispatch_event(Event::create(event_name));
         }
     };
 
@@ -3149,7 +3172,7 @@ void Document::run_lifecycle_operation(RustFFI::DocumentLifecycleOperation opera
         // AD-HOC: A destroyed document presents no frame again, so it lets go of the frames it presented and published,
         //         which would otherwise keep its whole layout and paint state alive until it is collected.
         if (m_layout_node_arena)
-            Layout::RustFFI::document_host_release_frames_of_destroyed_document(m_layout_node_arena->host());
+            Layout::RustFFI::document_host_release_frames(m_layout_node_arena->host());
         return;
     case RemoveTasks:
         HTML::main_thread_event_loop().task_queue().remove_tasks_matching([this](auto& task) {
@@ -3170,7 +3193,7 @@ void Document::run_lifecycle_operation(RustFFI::DocumentLifecycleOperation opera
             // AD-HOC: A mouse interaction that began in this navigable holds input state outside the DOM, which goes
             //         away with the document it began in.
             page().navigable_document_destroyed({}, *navigable);
-            web_page_close_select_dropdown_of_destroyed_document(*this);
+            web_page_close_picker_of_destroyed_document(*this);
         }
         return;
     case RemoveFromOwnerSetsOfWorkers:
@@ -3393,8 +3416,11 @@ void Document::take_unload_timing_of_replaced_document(UnloadOfReplacedDocument 
 }
 
 // https://w3c.github.io/webappsec-permissions-policy/#algo-is-feature-enabled
-static PermissionsPolicy::FeatureValue is_feature_enabled_in_document_for_origin(PolicyControlledFeature feature, Document const& document, URL::Origin const& origin)
+// NB: The only origin this is asked about is that of the document, which takes a copy to get, so get it once.
+static PermissionsPolicy::FeatureValue is_feature_enabled_in_document_for_its_origin(PolicyControlledFeature feature, Document const& document)
 {
+    auto origin = document.origin();
+
     // 1. Let policy be document's permissions policy.
     auto const& policy = document.permissions_policy();
 
@@ -3402,7 +3428,7 @@ static PermissionsPolicy::FeatureValue is_feature_enabled_in_document_for_origin
 
     // 3. Let result be the result of calling Check permissions policy, given policy, feature, origin, and document's
     //    origin.
-    auto result = PermissionsPolicy::check_permissions_policy(policy, feature, origin, document.origin());
+    auto result = PermissionsPolicy::check_permissions_policy(policy, feature, origin, origin);
 
     // FIXME: 4. Let report-only result be the result of calling Check permissions policy, given report-only policy,
     //           feature, origin, and document's origin.
@@ -3425,7 +3451,7 @@ bool Document::is_allowed_to_use_feature(PolicyControlledFeature feature) const
 
     // 3. If the result of running is feature enabled in document for origin on feature, document, and document's origin
     //    is "Enabled", then return true.
-    if (is_feature_enabled_in_document_for_origin(feature, *this, origin()) == PermissionsPolicy::FeatureValue::Enabled)
+    if (is_feature_enabled_in_document_for_its_origin(feature, *this) == PermissionsPolicy::FeatureValue::Enabled)
         return true;
 
     // 4. Return false.
@@ -3612,7 +3638,7 @@ void Document::stop_observing_video_viewport_intersection(HTML::HTMLVideoElement
         m_video_viewport_intersection_observer->unobserve(video);
 }
 
-bool Document::video_intersects_viewport(HTML::HTMLVideoElement const& video) const
+Optional<bool> Document::video_intersects_viewport(HTML::HTMLVideoElement const& video) const
 {
     if (!m_video_viewport_intersection_observer)
         return false;
@@ -4126,7 +4152,6 @@ void Document::update_animations_and_send_events(double timestamp)
         Animations::RustFFI::FfiQueueAnimationEventsHost host {
             .context = &animations,
             .keep_alive = Animations::web_animation_keep_alive_in,
-            .time_stamp = [](void*, void* element) { return HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*static_cast<DOM::Element*>(element))); },
             .perform = Animations::web_animation_perform_host_effect,
         };
         auto provisional = CSS::StyleEngineFFI::style_engine_is_in_style_stabilization_epoch(this);
@@ -4154,7 +4179,7 @@ void Document::update_animations_and_send_events(double timestamp)
         .keep_alive = [](void* context, Animations::RustFFI::AnimationCell const* animation) { Animations::web_animation_keep_alive_in(context, animation); },
         .dispatch_at_element = [](void*, void* element, void* event) { static_cast<Element*>(element)->dispatch_event(*static_cast<Event*>(event)); },
     };
-    web_animation_dispatch_pending_animation_events(this, m_animations, &host);
+    web_animation_dispatch_pending_animation_events(m_animations, &host);
 
     // AD-HOC: Nothing else re-requests a rendering update while time-driven animations are running, since
     //         Document::set_needs_animated_style_update() only requests a frame when its flag flips from
@@ -4504,7 +4529,7 @@ GC::Ptr<DOM::Position> Document::cursor_position() const
     Optional<HTML::FormAssociatedTextControlElement const&> target {};
     if (auto const* input_element = as_if<HTML::HTMLInputElement>(*focused_area)) {
         // Some types of <input> tags shouldn't have a cursor, like buttons
-        if (!HTML::input_has_type_fact(*input_element, RustFFI::INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR))
+        if (!HTML::input_has_type_fact(*input_element, RustFFI::INPUT_FACT_HAS_SELECTABLE_TEXT))
             return nullptr;
         target = *input_element;
     } else if (auto const* text_area_element = as_if<HTML::HTMLTextAreaElement>(*focused_area)) {
@@ -5308,7 +5333,7 @@ void* web_dom_document_create_active_refresh_timer(Node* document, u32 time, voi
 
 bool web_html_fire_beforeunload(Node* document, bool* return_value_is_empty)
 {
-    auto event = HTML::create_before_unload_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*document)), HTML::EventNames::beforeunload, { .cancelable = true });
+    auto event = HTML::create_before_unload_event(HTML::EventNames::beforeunload, { .cancelable = true });
     auto event_firing_result = HTML::relevant_window(*document).dispatch_event(*event);
     *return_value_is_empty = HTML::before_unload_event_return_value(*event)->is_empty();
     return event_firing_result;

@@ -3,11 +3,9 @@ set(SOURCES
     Color.cpp
     ColorSpace.cpp
     Cursor.cpp
-    Font/Font.cpp
+    EmojiPresentation.cpp
     Font/FontDatabase.cpp
     Font/FontService.cpp
-    Font/Typeface.cpp
-    FontCascadeList.cpp
     GainMap.cpp
     DrmRenderNode.cpp
     GpuDeviceIdentity.cpp
@@ -19,7 +17,9 @@ set(SOURCES
     Palette.cpp
     PathData.cpp
     Point.cpp
+    RasterizerData.cpp
     Rect.cpp
+    RustFFIAssertions.cpp
     SharedImage.cpp
     SharedImageBuffer.cpp
     ShareableBitmap.cpp

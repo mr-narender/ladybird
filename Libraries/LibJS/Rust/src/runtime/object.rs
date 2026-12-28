@@ -568,6 +568,10 @@ pub const PLAIN_OBJECT_INLINE_CAPACITIES: [u8; 6] = [2, 4, 6, 8, 12, 16];
 /// right away (like `this` in constructors) inline, but makes the cells of all of them larger.
 pub const EMPTY_PLAIN_OBJECT_INLINE_CAPACITY: u8 = PLAIN_OBJECT_INLINE_CAPACITIES[0];
 
+/// The most named property values that plain objects hold inline.
+pub const MAX_PLAIN_OBJECT_INLINE_CAPACITY: u8 =
+    PLAIN_OBJECT_INLINE_CAPACITIES[PLAIN_OBJECT_INLINE_CAPACITIES.len() - 1];
+
 const PLAIN_OBJECT_SIZE_CLASS_CELL_SIZES: [u32; PLAIN_OBJECT_INLINE_CAPACITIES.len()] = {
     let mut cell_sizes = [0; PLAIN_OBJECT_INLINE_CAPACITIES.len()];
     let mut index = 0;
@@ -637,6 +641,62 @@ pub unsafe fn allocate_object_in_allocator_of_subclass<T: GcCell + Extends<Objec
 ) -> Gc<T> {
     // SAFETY: The caller guarantees what the heap requires of the allocator.
     set_up_named_storage(unsafe { vm.heap().allocate_in_allocator_of_subclass(allocator, build) })
+}
+
+/// The elements of an object that is being built, in storage that no object keeps yet: collections must stay deferred
+/// until the object is in the heap.
+pub(crate) struct NewElements {
+    values: *mut Value,
+    count: u32,
+    kind: IndexedStorageKind,
+}
+
+impl NewElements {
+    /// The values of `parts`, one part after the other, none of which is a hole.
+    #[inline]
+    pub(crate) fn packed(vm: &Vm, _defer_gc: &DeferGc<'_>, parts: &[&[Value]]) -> Self {
+        debug_assert!(parts.iter().all(|part| !part.contains(&Value::EMPTY)));
+        let elements = Self::allocate(vm, parts.iter().map(|part| part.len()).sum());
+        let mut end = elements.values;
+        for part in parts {
+            // SAFETY: The new storage has room for all parts and is separate from them.
+            unsafe {
+                core::ptr::copy_nonoverlapping(part.as_ptr(), end, part.len());
+                end = end.add(part.len());
+            }
+        }
+        elements
+    }
+
+    /// The values of an iterator that runs no code, where the empty value is a hole.
+    #[inline]
+    pub(crate) fn from_values(vm: &Vm, _defer_gc: &DeferGc<'_>, values: impl ExactSizeIterator<Item = Value>) -> Self {
+        let mut elements = Self::allocate(vm, values.len());
+        for (index, value) in values.take(elements.count as usize).enumerate() {
+            if value.is_empty() {
+                elements.kind = IndexedStorageKind::Holey;
+            }
+            // SAFETY: The new storage has room for `count` values.
+            unsafe { elements.values.add(index).write(value) };
+        }
+        elements
+    }
+
+    fn allocate(vm: &Vm, count: usize) -> Self {
+        let count = u32::try_from(count).expect("an array-like size fits in u32");
+        if count == 0 {
+            return Self {
+                values: core::ptr::null_mut(),
+                count,
+                kind: IndexedStorageKind::None,
+            };
+        }
+        Self {
+            values: value_storage::allocate(vm.heap(), count, Value::EMPTY),
+            count,
+            kind: IndexedStorageKind::Packed,
+        }
+    }
 }
 
 #[inline(always)]
@@ -2004,14 +2064,7 @@ impl Object {
             if adds {
                 self.unsafe_set_shape(result_shape);
             }
-            for copy_move in &plan.moves {
-                let value = from.get_direct(copy_move.from);
-                if copy_move.to < existing_count {
-                    self.replace_direct(vm, copy_move.to, value);
-                } else {
-                    self.initialize_direct(copy_move.to, value);
-                }
-            }
+            self.move_direct_from(from, &plan.moves);
             true
         })
     }
@@ -4681,6 +4734,28 @@ impl Object {
         }
     }
 
+    /// Gives slots of this object the values that `from` has in the slots `moves` pairs them with, both slots of named
+    /// properties of the two objects. Nothing depends on a slot of this object keeping its value: it is not the global
+    /// object, and does not have a prototype shape.
+    fn move_direct_from(&self, from: &Object, moves: &[CopyMove]) {
+        let count = self.shape().property_count();
+        debug_assert!(!self.shape().has_watched_slots() && !self.has_global_object_flag());
+        let (capacity, from_capacity) = (self.named_storage_capacity(), from.named_storage_capacity());
+        assert!(count <= capacity);
+        let (values, from_values) = (self.named_properties.get(), from.named_properties.get());
+        // SAFETY: Both slots of each move are within the named storage of their object. A move only copies a value, so
+        // the storage may even be the same one.
+        unsafe {
+            for copy_move in moves {
+                assert!(copy_move.to < capacity && copy_move.from < from_capacity);
+                values
+                    .add(copy_move.to as usize)
+                    .write(from_values.add(copy_move.from as usize).read());
+            }
+            value_storage::remember_range(values, count as usize);
+        }
+    }
+
     /// Writes a value to the slot of an own writable data property where a property lookup cache recorded a write.
     /// Caches only record writes that need nothing but the write itself (see `replace_direct()`), and nothing relies on
     /// the value of a slot that caches write to (see `Shape::note_slot_written_by_caches()`).
@@ -4861,12 +4936,12 @@ impl Object {
     fn set_indexed_array_like_size_field(&self, size: u32) {
         let had_none = self.indexed_array_like_size.get() == 0;
         self.indexed_array_like_size.set(size);
-        // NB: Realms tell by this whether their %Array.prototype% and %Object.prototype%, which have prototype shapes
-        //     while the realms rely on it, may have got indexed properties (see `runtime::realm_watchpoints`). Code the
+        // NB: Realms rely on their %Array.prototype% and %Object.prototype%, which have prototype shapes while they do,
+        //     having no indexed properties until this tells them (see `runtime::realm_watchpoints`). Code the
         //     JIT compiles appends elements only to arrays that inherit from %Array.prototype%, which are neither, and
         //     its pops never make the number non-zero.
         if had_none && size != 0 && self.shape().is_prototype_shape() {
-            realm_watchpoints::note_first_indexed_property_of_prototype();
+            realm_watchpoints::note_first_indexed_property_of_prototype(self.vm(), self);
         }
     }
 
@@ -5580,34 +5655,31 @@ impl Object {
         Some(elements)
     }
 
-    /// Makes the elements the values of `parts`, one part after the other.
-    fn copy_indexed_property_elements(&self, parts: &[&[Value]]) {
-        let Some(mut elements) = self.initialize_indexed_storage(parts.iter().map(|part| part.len()).sum()) else {
+    /// Gives an object that is not in the heap yet its elements.
+    pub(crate) fn set_elements_before_allocation(&self, elements: NewElements) {
+        debug_assert!(self.indexed_storage_kind() == IndexedStorageKind::None && !self.shape().is_prototype_shape());
+        self.indexed_storage_kind.set(elements.kind);
+        self.indexed_array_like_size.set(elements.count);
+        self.indexed_elements.set(elements.values);
+    }
+
+    fn copy_indexed_property_elements(&self, values: &[Value]) {
+        let Some(elements) = self.initialize_indexed_storage(values.len()) else {
             return;
         };
-        for part in parts {
-            // SAFETY: The new storage has room for all parts and is separate from them.
-            unsafe {
-                core::ptr::copy_nonoverlapping(part.as_ptr(), elements, part.len());
-                elements = elements.add(part.len());
-            }
-        }
+        // SAFETY: The new storage has room for the values and is separate from them.
+        unsafe { core::ptr::copy_nonoverlapping(values.as_ptr(), elements, values.len()) };
     }
 
     /// Initialize consecutive indexed properties from a list known to have no holes.
     pub(crate) fn set_packed_indexed_property_elements(&self, values: &[Value]) {
-        self.set_packed_indexed_property_elements_from_parts(&[values]);
-    }
-
-    /// As above, from lists known to have no holes, one after the other.
-    pub(crate) fn set_packed_indexed_property_elements_from_parts(&self, parts: &[&[Value]]) {
-        debug_assert!(parts.iter().all(|part| !part.contains(&Value::EMPTY)));
-        self.copy_indexed_property_elements(parts);
+        debug_assert!(!values.contains(&Value::EMPTY));
+        self.copy_indexed_property_elements(values);
     }
 
     /// Initialize consecutive indexed properties. An empty value in an array literal represents a hole.
     pub fn set_indexed_property_elements(&self, values: &[Value]) {
-        self.copy_indexed_property_elements(&[values]);
+        self.copy_indexed_property_elements(values);
         if values.contains(&Value::EMPTY) {
             self.indexed_storage_kind.set(IndexedStorageKind::Holey);
         }
@@ -5701,6 +5773,18 @@ impl Object {
         visit(&elements[start.min(count) as usize..])
     }
 
+    /// with_indexed_packed_elements_from() for all elements, also of an object that has none.
+    ///
+    /// # Safety
+    /// As for with_indexed_packed_elements_from().
+    pub(crate) unsafe fn with_packed_or_no_elements<R>(&self, visit: impl FnOnce(&[Value]) -> R) -> R {
+        if self.indexed_storage_kind() == IndexedStorageKind::None {
+            return visit(&[]);
+        }
+        // SAFETY: The caller guarantees what this requires.
+        unsafe { self.with_indexed_packed_elements_from(0, visit) }
+    }
+
     /// Calls `change` with the elements of the packed storage to change in place, and remembers them all for the
     /// next collection afterwards, as `change` writes them without barriers.
     ///
@@ -5753,9 +5837,16 @@ impl Object {
 
     /// Copies the first elements of packed storage into `destination`.
     pub fn copy_indexed_packed_elements(&self, destination: &mut [Value]) {
-        assert!(destination.len() <= self.indexed_packed_elements_span_size() as usize);
+        self.copy_indexed_packed_elements_from(0, destination);
+    }
+
+    /// Copies a range of packed elements without holding a borrow of the backing store.
+    #[inline]
+    pub(crate) fn copy_indexed_packed_elements_from(&self, start: u32, destination: &mut [Value]) {
+        let count = self.indexed_packed_elements_span_size();
+        assert!(start <= count && destination.len() <= (count - start) as usize);
         for (index, element) in destination.iter_mut().enumerate() {
-            *element = self.indexed_element(index as u32);
+            *element = self.indexed_element(start + index as u32);
         }
     }
 

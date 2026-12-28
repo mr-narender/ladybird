@@ -100,7 +100,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
             // embedded document’s used color scheme instead of a transparent canvas.
             if inputs.opaque_canvas {
                 this.recorder.fill_rect(
-                    inputs.bitmap_rect,
+                    inputs.bitmap_rect(),
                     inputs.uncaptured.canvas_color,
                     ForceDarkRole::Background,
                 );
@@ -115,7 +115,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
             // would otherwise be applied twice.
             if inputs.uncaptured.background_color.alpha() == 255 || !root_paint_covers_canvas(this.source, root) {
                 this.recorder.fill_rect(
-                    inputs.bitmap_rect,
+                    inputs.bitmap_rect(),
                     inputs.uncaptured.background_color,
                     ForceDarkRole::Background,
                 );
@@ -178,6 +178,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
 
     fn producer_is_skipped(&mut self, owner: NodeSlotId, kind: ProducerKind) -> bool {
         draw_phase(kind).is_some_and(|phase| self.base_paint_facts(owner).paint_phase_mask & phase.bit() == 0)
+            || (kind == ProducerKind::ScrollMetadata && !self.may_record_async_scrolling_metadata(owner))
             || (kind != ProducerKind::Svg
                 && !self.is_recording_svg_resource_content()
                 && self.inputs.isolated_subtree.is_some()
@@ -280,6 +281,12 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
             ProducerKind::ScopePreamble => self.record_scope_preamble(owner),
             ProducerKind::ScrollMetadata => self.record_scroll_metadata(owner),
             ProducerKind::Svg => self.record_svg_box_foreground(owner),
+            ProducerKind::FirstLineBackground => {
+                let context = self.context_for_phase(owner, PaintPhase::Foreground);
+                self.recorder.set_accumulated_visual_context(context);
+                super::paint::background::paint_first_line_background(self, owner);
+                self.recorder.set_accumulated_visual_context(ContextRef::default());
+            }
             ProducerKind::InlinePiece(index) | ProducerKind::TextFragment(index) => {
                 let root = if crate::painting::node_painting::has_lines(self.source, owner) {
                     owner
@@ -505,7 +512,6 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
             }
             PaintOrderItem::Producer(producer) => {
                 let paints_nothing = crate::painting::record::assemble::producer_kinds(producer)
-                    .into_iter()
                     .all(|kind| self.producer_is_skipped(scope.owner, kind));
                 return paints_nothing.then(InkBound::nothing);
             }
@@ -547,7 +553,7 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
         match kind {
             ProducerKind::Svg => true,
             ProducerKind::ScopePreamble => self.paints_svg_mask_or_clip_resource_subtree(owner),
-            ProducerKind::InlinePiece(_) | ProducerKind::TextFragment(_) => true,
+            ProducerKind::FirstLineBackground | ProducerKind::InlinePiece(_) | ProducerKind::TextFragment(_) => true,
             _ => false,
         }
     }

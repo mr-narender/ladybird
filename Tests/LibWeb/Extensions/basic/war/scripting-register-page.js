@@ -7,7 +7,7 @@ addEventListener("message", async event => {
     const script = {
         id: scriptId,
         matches: [`*://registered.executescript.localhost/*scripting-registered-${id}*`],
-        js: ["war/scripting/registered.js"],
+        js: Object.freeze(["./scripting/registered.js"]),
         css: ["/war/scripting/registered.css"],
         cssOrigin: "user",
         persistAcrossSessions: false,
@@ -16,7 +16,9 @@ addEventListener("message", async event => {
 
     lines.push(`register: ${await describe(browser.scripting.registerContentScripts([script]))}`);
     lines.push(`get before register: ${await describe(before)}`);
-    lines.push(`get by ID: ${await describe(browser.scripting.getRegisteredContentScripts({ ids: [scriptId] }))}`);
+    const registrations = browser.scripting.getRegisteredContentScripts({ ids: [scriptId] });
+    lines.push(`get by ID: ${await describe(registrations)}`);
+    lines.push(`update from get: ${await describe(browser.scripting.updateContentScripts(await registrations))}`);
     lines.push(`register again: ${await describe(browser.scripting.registerContentScripts([script]))}`);
     lines.push(
         `register twice: ${await describe(
@@ -34,12 +36,16 @@ addEventListener("message", async event => {
         `file of another: ${await describe(browser.scripting.registerContentScripts([{ ...script, id: `${scriptId}-4`, js: ["https://example.com/a.js"] }]))}`
     );
     lines.push(
-        `update: ${await describe(browser.scripting.updateContentScripts([{ id: scriptId, runAt: "document_end" }]))}`
+        `update: ${await describe(
+            browser.scripting.updateContentScripts([
+                { id: scriptId, runAt: "document_end", css: ["scripting/registered.css"] },
+            ])
+        )}`
     );
     lines.push(`update of none: ${await describe(browser.scripting.updateContentScripts([{ id: `${scriptId}-5` }]))}`);
     const [updated] = await browser.scripting.getRegisteredContentScripts({ ids: [scriptId] });
     lines.push(
-        `after update: runAt ${updated.runAt}, js ${JSON.stringify(updated.js)}, cssOrigin ${updated.cssOrigin}`
+        `after update: runAt ${updated.runAt}, js ${JSON.stringify(updated.js)}, css ${JSON.stringify(updated.css)}, cssOrigin ${updated.cssOrigin}`
     );
 
     const seen = new Promise(resolve => {
@@ -56,6 +62,9 @@ addEventListener("message", async event => {
         `unregister of none: ${await describe(browser.scripting.unregisterContentScripts({ ids: [`${scriptId}-6`] }))}`
     );
     for (const [description, method, ...args] of [
+        ["unknown key", "registerContentScripts", [{ ...script, id: `${scriptId}-bad`, match: script.matches }]],
+        ["unknown key", "updateContentScripts", [{ id: scriptId, runAT: "document_start", allFrames: true }]],
+        ["extra argument", "updateContentScripts", [{ id: scriptId, runAt: "document_start" }], []],
         ["unknown key", "getRegisteredContentScripts", { id: scriptId }],
         ["invalid ID", "unregisterContentScripts", { ids: [42] }],
         ["unknown key", "unregisterContentScripts", { id: scriptId }],
@@ -69,8 +78,10 @@ addEventListener("message", async event => {
         }
     }
     await browser.scripting.unregisterContentScripts({ ids: [] });
-    const stillRegistered = await browser.scripting.getRegisteredContentScripts({ ids: [scriptId] });
+    const stillRegistered = await browser.scripting.getRegisteredContentScripts({ ids: [scriptId, `${scriptId}-bad`] });
     lines.push(`after bad and empty filters: ${stillRegistered.length}`);
+    const [remaining] = stillRegistered;
+    lines.push(`unchanged: runAt ${remaining.runAt}, allFrames ${remaining.allFrames}`);
     lines.push(`unregister: ${await describe(browser.scripting.unregisterContentScripts({ ids: [scriptId] }))}`);
     lines.push(
         `get after unregister: ${await describe(browser.scripting.getRegisteredContentScripts({ ids: [scriptId] }))}`

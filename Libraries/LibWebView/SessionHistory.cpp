@@ -278,6 +278,12 @@ TraversableSessionHistory::TraversableSessionHistory(NonnullRefPtr<CanonicalSess
     m_entries.append(move(initial_history_entry));
 }
 
+TraversableSessionHistory::TraversableSessionHistory(Vector<NonnullRefPtr<CanonicalSessionHistoryEntry>> entries, i32 current_session_history_step)
+    : m_entries(move(entries))
+    , m_current_session_history_step(current_session_history_step)
+{
+}
+
 static void assign_fresh_ids_to_restored_entries(Vector<Web::HTML::SessionHistoryEntryDescriptor>& entries, Function<Web::HTML::CrossProcessId()> const& allocate_cross_process_id, HashMap<Web::HTML::CrossProcessId, Web::HTML::CrossProcessId>& assigned_ids)
 {
     for (auto& entry : entries) {
@@ -291,14 +297,21 @@ static void assign_fresh_ids_to_restored_entries(Vector<Web::HTML::SessionHistor
 
 static void for_each_document_state(Vector<NonnullRefPtr<CanonicalSessionHistoryEntry>> const& entries, Function<void(CanonicalDocumentState&)> const& callback)
 {
-    for (auto const& entry : entries) {
-        callback(*entry->document_state);
-        for (auto const& nested_history : entry->document_state->nested_histories)
-            for_each_document_state(nested_history.entries, callback);
+    Vector<Vector<NonnullRefPtr<CanonicalSessionHistoryEntry>> const*> entry_lists { &entries };
+    HashTable<CanonicalDocumentState const*> seen_document_states;
+    for (size_t i = 0; i < entry_lists.size(); ++i) {
+        for (auto const& entry : *entry_lists[i]) {
+            auto& document_state = *entry->document_state;
+            if (seen_document_states.set(&document_state) != HashSetResult::InsertedNewEntry)
+                continue;
+            callback(document_state);
+            for (auto const& nested_history : document_state.nested_histories)
+                entry_lists.append(&nested_history.entries);
+        }
     }
 }
 
-ErrorOr<void> TraversableSessionHistory::restore_from_ui_snapshot(Vector<Web::HTML::SessionHistoryEntryDescriptor> entries, Vector<i32> used_steps, size_t current_used_step_index, Function<Web::HTML::CrossProcessId()> allocate_cross_process_id, Vector<Web::HTML::CrossProcessId> const& document_states_holding_local_file_content, Vector<Web::HTML::CrossProcessId> const& document_states_with_browser_html)
+ErrorOr<void> TraversableSessionHistory::restore_from_ui_snapshot(Vector<Web::HTML::SessionHistoryEntryDescriptor> entries, Vector<i32> used_steps, size_t current_used_step_index, Function<Web::HTML::CrossProcessId()> allocate_cross_process_id, Vector<Web::HTML::CrossProcessId> const& document_states_holding_local_file_content)
 {
     TRY(validate_snapshot_is_restorable(entries, used_steps, current_used_step_index));
 
@@ -307,21 +320,17 @@ ErrorOr<void> TraversableSessionHistory::restore_from_ui_snapshot(Vector<Web::HT
     m_entries = TRY(entries_from_descriptors(entries));
     m_current_session_history_step = used_steps[current_used_step_index];
 
-    auto set_flag_on_restored_document_states = [&](Vector<Web::HTML::CrossProcessId> const& ids, bool CanonicalDocumentState::* flag) {
-        HashTable<Web::HTML::CrossProcessId> restored_ids;
-        for (auto id : ids) {
-            if (auto restored_id = assigned_ids.get(id); restored_id.has_value())
-                restored_ids.set(*restored_id);
-        }
-        if (restored_ids.is_empty())
-            return;
+    HashTable<Web::HTML::CrossProcessId> restored_ids_holding_local_file_content;
+    for (auto id : document_states_holding_local_file_content) {
+        if (auto restored_id = assigned_ids.get(id); restored_id.has_value())
+            restored_ids_holding_local_file_content.set(*restored_id);
+    }
+    if (!restored_ids_holding_local_file_content.is_empty()) {
         for_each_document_state(m_entries, [&](CanonicalDocumentState& document_state) {
-            if (restored_ids.contains(document_state.id))
-                document_state.*flag = true;
+            if (restored_ids_holding_local_file_content.contains(document_state.id))
+                document_state.held_local_file_content = true;
         });
-    };
-    set_flag_on_restored_document_states(document_states_holding_local_file_content, &CanonicalDocumentState::held_local_file_content);
-    set_flag_on_restored_document_states(document_states_with_browser_html, &CanonicalDocumentState::is_browser_html);
+    }
     return {};
 }
 
@@ -477,25 +486,14 @@ Optional<i32> TraversableSessionHistory::step_at_delta_from(i32 used_step, int d
     return used_step_at_index(all_steps, static_cast<i64>(*used_step_index) + delta);
 }
 
-static Vector<Web::HTML::CrossProcessId> document_states_with_flag(Vector<NonnullRefPtr<CanonicalSessionHistoryEntry>> const& entries, bool CanonicalDocumentState::* flag)
+Vector<Web::HTML::CrossProcessId> TraversableSessionHistory::document_states_holding_local_file_content() const
 {
     Vector<Web::HTML::CrossProcessId> ids;
-    HashTable<Web::HTML::CrossProcessId> seen_ids;
-    for_each_document_state(entries, [&](CanonicalDocumentState& document_state) {
-        if (document_state.*flag && seen_ids.set(document_state.id) == HashSetResult::InsertedNewEntry)
+    for_each_document_state(m_entries, [&](CanonicalDocumentState& document_state) {
+        if (document_state.held_local_file_content)
             ids.append(document_state.id);
     });
     return ids;
-}
-
-Vector<Web::HTML::CrossProcessId> TraversableSessionHistory::document_states_holding_local_file_content() const
-{
-    return document_states_with_flag(m_entries, &CanonicalDocumentState::held_local_file_content);
-}
-
-Vector<Web::HTML::CrossProcessId> TraversableSessionHistory::document_states_with_browser_html() const
-{
-    return document_states_with_flag(m_entries, &CanonicalDocumentState::is_browser_html);
 }
 
 Vector<Web::HTML::SessionHistoryEntryDescriptor> TraversableSessionHistory::entries() const
@@ -505,6 +503,38 @@ Vector<Web::HTML::SessionHistoryEntryDescriptor> TraversableSessionHistory::entr
     for (auto const& entry : m_entries)
         entries.unchecked_append(entry->descriptor());
     return entries;
+}
+
+static Vector<NonnullRefPtr<CanonicalSessionHistoryEntry>> copy_entries(Vector<NonnullRefPtr<CanonicalSessionHistoryEntry>> const& entries, Function<Web::HTML::CrossProcessId(Web::HTML::CrossProcessId)> const& id_of_copy, CanonicalSessionHistoryEntry::DocumentStates& copied_document_states)
+{
+    Vector<NonnullRefPtr<CanonicalSessionHistoryEntry>> copies;
+    copies.ensure_capacity(entries.size());
+    for (auto const& entry : entries) {
+        auto const& document_state = *entry->document_state;
+        RefPtr<CanonicalDocumentState> copied_document_state = copied_document_states.get(document_state.id).value_or(nullptr);
+        if (!copied_document_state) {
+            copied_document_state = document_state.copy_without_nested_histories(id_of_copy(document_state.id));
+            copied_document_states.set(document_state.id, *copied_document_state);
+            for (auto const& nested_history : document_state.nested_histories) {
+                copied_document_state->nested_histories.append({
+                    .id = id_of_copy(nested_history.id),
+                    .entries = copy_entries(nested_history.entries, id_of_copy, copied_document_states),
+                });
+            }
+        }
+        copies.unchecked_append(entry->copy_with_document_state(copied_document_state.release_nonnull()));
+    }
+    return copies;
+}
+
+TraversableSessionHistory TraversableSessionHistory::copy_with_fresh_ids(Function<Web::HTML::CrossProcessId()> const& allocate_cross_process_id) const
+{
+    HashMap<Web::HTML::CrossProcessId, Web::HTML::CrossProcessId> assigned_ids;
+    Function<Web::HTML::CrossProcessId(Web::HTML::CrossProcessId)> id_of_copy = [&](auto id) {
+        return assigned_ids.ensure(id, [&] { return allocate_cross_process_id(); });
+    };
+    CanonicalSessionHistoryEntry::DocumentStates copied_document_states;
+    return { copy_entries(m_entries, id_of_copy, copied_document_states), get_the_used_step(m_current_session_history_step) };
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-all-used-history-steps

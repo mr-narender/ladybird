@@ -92,6 +92,16 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         }
     }
 
+    /// Embeds the cell of the NaN-boxed value `bits`, if it is one, for code
+    /// that has the value as a constant, which keeps the cell where it is.
+    pub(super) fn embed_value(&mut self, bits: u64) {
+        let pattern = self.runtime.shifted_is_cell_pattern;
+        if bits & pattern == pattern {
+            let offset = bits & self.runtime.heap_region_offset_mask;
+            self.embed(CellId::from_address(self.runtime.heap_region_base + offset));
+        }
+    }
+
     /// Embeds the environment in `fields`, which the frames of calls of
     /// the function start with, for code that stores it as a constant.
     pub(super) fn embed_frame_fields(&mut self, fields: crate::snapshot::FunctionFrameFields) {
@@ -159,6 +169,26 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         if self.runtime.no_htmldda_objects {
             self.assume(Dependency::NoHtmlDdaObjects);
         }
+    }
+
+    /// Whether arrays whose prototype is the realm's `%Array.prototype%`
+    /// inherited no indexed properties when the snapshot was taken, so that
+    /// code may depend on that.
+    pub(super) fn arrays_inherit_no_elements(&self) -> bool {
+        self.runtime.default_array_prototype_chain_watchpoint_set.is_some()
+    }
+
+    /// Makes the code depend on `arrays_inherit_no_elements()`, which must be
+    /// true, for `Op::CheckAppendableArray` and
+    /// `BranchCondition::HoleFillableArray`.
+    pub(super) fn assume_arrays_inherit_no_elements(&mut self) {
+        let watchpoint_set = self
+            .runtime
+            .default_array_prototype_chain_watchpoint_set
+            .expect("arrays inherited no elements when the snapshot was taken");
+        self.embed(self.runtime.array_prototype);
+        self.embed(watchpoint_set);
+        self.assume(Dependency::WatchpointSetValid(watchpoint_set));
     }
 
     /// Makes the code depend on `dependency` (see `Op::AssumeValid`) from
@@ -755,11 +785,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let Some(intrinsic) = entries[0].accessor_function.and_then(|accessor| accessor.intrinsic) else {
             return Ok(false);
         };
-        let realm = self
-            .function
-            .executable
-            .function
-            .map_or(self.runtime.realm, |function| function.realm);
+        let realm = self.calling_realm();
         // NB: The getter takes the receiver as its `this` value, whatever it
         //     is, and nothing else.
         let Some(call) = intrinsic.helper_call() else {
@@ -894,10 +920,17 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             Holder::Receiver => object,
             Holder::ReceiverValue { .. } => unreachable!("values on receivers are no accessors"),
         };
-        let address = self.cell_address(holder);
         if self.calls_known_accessor(entries) {
             let function = first.accessor_function.expect("the entries call a function").function;
             self.embed(function);
+            // NB: While the watchpoint set is valid, the accessor of the
+            //     prototype keeps the function, which needs no check.
+            if let Some(watchpoint) = first.prototype_property_watchpoint {
+                self.embed(watchpoint);
+                self.assume(Dependency::WatchpointSetValid(watchpoint));
+                return None;
+            }
+            let address = self.cell_address(holder);
             self.emit_checked(
                 Op::CheckAccessorFunction { offset, part, function },
                 &[holder, address],
@@ -905,6 +938,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             );
             return None;
         }
+        let address = self.cell_address(holder);
         Some(self.emit_checked(
             Op::LoadAccessorFunction { offset, part },
             &[holder, address],

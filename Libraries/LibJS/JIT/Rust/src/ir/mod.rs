@@ -170,8 +170,9 @@ pub enum BranchCondition {
     /// `[[Set]]` of an element it does not have defines that element on
     /// without running any code, because it is extensible, does not
     /// interfere with indexed access, is no proxy target, and its prototype
-    /// chain is the realm's default one without indexed properties (like
-    /// `Op::CheckAppendableArray` checks, whatever its length and storage)?
+    /// is the realm's `%Array.prototype%` (like `Op::CheckAppendableArray`
+    /// checks, whatever its length and storage)? The code depends on arrays
+    /// inheriting no elements from there.
     HoleFillableArray,
     /// The input is the `Repr::Pointer` of an object: is it an array
     /// iterator over values, like `%Array.prototype.values%` makes?
@@ -672,7 +673,11 @@ define_ops! {
         /// Splices a plain packed array through the runtime, or returns the
         /// empty value without observable effects. Inputs: the tagged receiver,
         /// int32 start and delete count, and the tagged values to insert.
-        CallArraySplice,
+        /// The output is the array of the removed elements, or undefined
+        /// without `returns_removed`.
+        CallArraySplice {
+            returns_removed: bool,
+        },
         /// ToObject of input 0, a primitive other than undefined and null, as
         /// the builtin function input 1 makes it (in its realm), through the
         /// runtime, or the empty value where that is not the running realm.
@@ -798,7 +803,8 @@ define_ops! {
         /// The `Call` instruction at `pc` of `executable`, `f.apply(this_arg, arguments)`
         /// with `Function.prototype.apply` as its callee and the running frame's
         /// arguments object, which was never created, as its last argument: like
-        /// a `Generic` call, but the runtime calls `f` with the frame's arguments.
+        /// a `Generic` call, but calls `f` with the frame's arguments. Or a
+        /// `CallWithArgumentArray` of the elements of that object.
         CallForwardingArguments {
             executable: u32,
             pc: u32,
@@ -1092,7 +1098,7 @@ define_ops! {
         CheckObject,
         /// Exits unless input 0 is an object or null.
         CheckObjectOrNull,
-        /// Exits with `ExitKind::BadCallTarget` unless input 0 is an ECMAScript
+        /// Exits with `ExitKind::BadClosure` unless input 0 is an ECMAScript
         /// function object with the `SharedFunctionInstanceData` `shared_data`:
         /// a closure of the function the code inlines.
         CheckClosure {
@@ -1378,9 +1384,6 @@ define_ops! {
         /// `ExitKind::NotInt32` unless it is an int32 (and not -0): what a
         /// `CheckInt32` of its `BoxFloat64` does, without the boxing.
         CheckFloat64Int32,
-        /// `input 0 >>> input 1` of two `Repr::Int32` inputs, as the
-        /// `Repr::Int32` of the bits of the unsigned result.
-        Uint32ShiftRight,
         /// The `Repr::Float64` of the bits of the `Repr::Int32` input 0, as an
         /// unsigned integer.
         Uint32ToFloat64,
@@ -1404,10 +1407,12 @@ define_ops! {
             equal: bool,
         },
         /// `StringsEqual` for string 0 and value 1, which need not be a string.
-        /// String 0 is known to be interned if `interned`.
+        /// String 0 is known to be interned if `interned`, and to be the short
+        /// string with the storage word `short_string` if that is not 0.
         StringEqualsValue {
             equal: bool,
             interned: bool,
+            short_string: u64,
         },
         /// The concatenation of the strings 0 and 1, or the empty value where
         /// only the slow path makes it. An empty string concatenates to the
@@ -1432,9 +1437,9 @@ define_ops! {
         /// Exits with `ExitKind::SlowPath` unless input 0 is an array that
         /// `Array.prototype.push` appends to without any observable step: an
         /// extensible array with a writable length, no proxy target, with packed
-        /// indexed storage or none yet, whose prototype chain is the realm's
-        /// default one (`%Array.prototype%` and `%Object.prototype%`, without
-        /// indexed properties). Input 1 is the `CellAddress` of input 0. The
+        /// indexed storage or none yet, whose prototype is the realm's
+        /// `%Array.prototype%`. The code depends on arrays inheriting no
+        /// elements from there. Input 1 is the `CellAddress` of input 0. The
         /// node's value is input 0, refined.
         CheckAppendableArray,
         /// The number of indexed elements of the object at the `Repr::Pointer`
@@ -2119,6 +2124,9 @@ pub struct Graph<'z> {
     /// stores to them (the verifier enforces this), so the register allocator reloads what was loaded from them from
     /// there (see `regalloc::frame_home()`).
     pub unwritten_slots: ak::ZoneBitSet<'z>,
+    /// The nodes whose input 0 is a value that a refinement knew to be an object, once `edit::remove_refinements()`
+    /// made it an unrefined value.
+    pub object_inputs: ZoneVec<'z, NodeId>,
 }
 
 impl<'z> Graph<'z> {
@@ -2153,6 +2161,7 @@ impl<'z> Graph<'z> {
             legacy_arguments: 0..0,
             legacy_arguments_guards: ZoneVec::new_in(zone),
             unwritten_slots: ak::ZoneBitSet::new_in(0, zone),
+            object_inputs: ZoneVec::new_in(zone),
         }
     }
 
@@ -2190,6 +2199,7 @@ impl<'z> Graph<'z> {
             legacy_arguments,
             legacy_arguments_guards,
             unwritten_slots,
+            object_inputs,
         } = self;
         let list = |values: &[NodeId]| ZoneVec::from_slice_in(values, zone);
         let mut unwritten = ak::ZoneBitSet::new_in(unwritten_slots.capacity(), zone);
@@ -2260,6 +2270,7 @@ impl<'z> Graph<'z> {
                 zone,
             ),
             unwritten_slots: unwritten,
+            object_inputs: ZoneVec::from_slice_in(object_inputs, zone),
         }
     }
 
@@ -2605,6 +2616,34 @@ impl<'z> Graph<'z> {
             Op::LoadPropertyIteratorKey => Some(value::STRING_TAG),
             _ => None,
         }
+    }
+
+    /// Like `known_tag()`, for the value that is input `index` of `node`, where a check that the input depended on may
+    /// also tell.
+    pub fn known_input_tag(&self, node: NodeId, index: usize) -> Option<u16> {
+        if index == 0 && self.object_inputs.binary_search(&node).is_ok() {
+            return Some(value::OBJECT_TAG);
+        }
+        self.known_tag(self.node(node).inputs[index])
+    }
+
+    /// Whether `id` is a refinement of a value to one that is an object.
+    pub fn is_refined_to_object(&self, mut id: NodeId) -> bool {
+        while let Some(index) = self.node(id).op.refined_input() {
+            if matches!(
+                self.node(id).op,
+                Op::CheckObject
+                    | Op::CheckShape { .. }
+                    | Op::Refine {
+                        condition: BranchCondition::Object,
+                        holds: true,
+                    }
+            ) {
+                return true;
+            }
+            id = self.node(id).inputs[index];
+        }
+        false
     }
 
     /// The value of `id`, if it is a `Repr::Int32` constant.

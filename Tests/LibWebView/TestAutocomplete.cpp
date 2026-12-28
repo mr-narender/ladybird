@@ -77,12 +77,13 @@ public:
         }
         auto url = engine.suggestions_url_for_query(query);
         WebView::UIRequestSession session(is_private);
-        auto client = session.client();
-        if (!url.has_value() || client.is_error()) {
+        RefPtr<Requests::Request> request;
+        if (url.has_value())
+            request = session.start_request("GET"sv, *url, HTTP::HeaderList::create(), {}, HTTP::CacheMode::Default, HTTP::Cookie::IncludeCredentials::Yes);
+        if (!request) {
             on_response({ .had_network_error = true, .response_code = {}, .content_type = {}, .body = {} });
             return [] { };
         }
-        auto request = client.value()->start_request("GET"sv, *url, HTTP::Cookie::SameSiteContext::same_site());
         auto request_id = m_next_request_id++;
         request->set_buffered_request_finished_callback(
             [session = move(session), this, request_id, on_response = move(on_response)](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const& network_error,
@@ -281,6 +282,25 @@ TEST_CASE(autocomplete)
         };
         autocomplete.query_autocomplete_engine(6, "ladybird beetle"_string);
         Core::EventLoop::current().spin_until([&]() { return choose_search_engine_query_completed; });
+    }
+
+    {
+        WebView::Autocomplete autocomplete { *app, WebView::IsPrivate::No };
+        bool completed = false;
+        autocomplete.on_autocomplete_query_complete = [&](auto, auto const& suggestions, WebView::AutocompleteResultKind kind) {
+            if (kind != WebView::AutocompleteResultKind::Final)
+                return;
+            VERIFY(!suggestions.is_empty());
+            EXPECT_EQ(suggestions.first().source, WebView::AutocompleteSuggestionSource::LiteralURL);
+            EXPECT_EQ(suggestions.first().text, "unknown:value"sv);
+            EXPECT(suggestions.contains([](auto const& suggestion) {
+                return suggestion.source == WebView::AutocompleteSuggestionSource::ChooseSearchEngine && !suggestion.can_be_automatically_selected;
+            }));
+            completed = true;
+        };
+        autocomplete.query_autocomplete_engine(106, "unknown:value"_string);
+        app->complete_next_external_url_handler_query(false);
+        Core::EventLoop::current().spin_until([&] { return completed; });
     }
 
     {

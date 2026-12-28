@@ -198,6 +198,28 @@ impl InlinedCallSite {
     }
 }
 
+/// The frame of an inlined call, which compiled code pushes for a slow path or call in the callee.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct InlineFrame<'a> {
+    /// The callee, an executable of the snapshot.
+    pub(super) executable: u32,
+    pub(super) call_pc: u32,
+    pub(super) return_pc: u32,
+    pub(super) dst: u32,
+    pub(super) passed_argument_count: u32,
+    /// The new target of a frame that constructs, which returns `this` unless its callee returns an object.
+    pub(super) construct_new_target: Option<CellId>,
+    /// The callee's `this`, if it has one.
+    pub(super) this: Option<Gpr>,
+    /// The address of the closure that a frame of an inlined closure runs, with its environments.
+    pub(super) closure: Option<Gpr>,
+    /// The slots of arguments with their constant values, or nothing where a value must be stored once the frame is
+    /// pushed. Other arguments are undefined.
+    pub(super) initial_arguments: &'a [(u32, Option<u64>)],
+    /// The size of the running frame if that is a frame of an inlined call pushed before.
+    pub(super) previous_frame_size: Option<i32>,
+}
+
 /// The fields of a new interpreter frame that do not depend on its function.
 struct FrameHeaderConstants {
     passed_argument_count: u32,
@@ -217,7 +239,7 @@ fn registers_of(operands: &[CallOperand]) -> RegisterList<Gpr> {
         .collect()
 }
 
-impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
+impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
     fn boxed_object(&self, cell: CellId) -> u64 {
         self.cell_encoding.value_of(cell, u64::from(value::OBJECT_TAG) << 48)
     }
@@ -434,9 +456,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             // NB: The runtime constructs the constructor that `Reflect.construct` forwards to directly, which the
             //     call stub would leave to the builtin.
             if intrinsic == Intrinsic::ReflectConstruct {
-                let program_counter = self.frame_field(self.runtime.offsets.execution_context_program_counter);
-                self.masm.store_imm32(&program_counter, pc);
-                self.emit_frame_runtime_call(self.runtime.jit_call, pc);
+                self.emit_frame_runtime_call_at(self.runtime.jit_call, pc);
                 self.emit_continuation_check(decoded.next_pc(), &[]);
                 return Ok(());
             }
@@ -513,12 +533,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// the realm held no valid watchpoint set for that iteration when the snapshot was taken.
     pub(super) fn emit_rest_arguments_call(&mut self, executable: u32, pc: u32) -> Result<bool, CompileFailure> {
         let runtime = self.runtime;
-        let (Some(next_watchpoint_set_address), Some(iterator_method_watchpoint_set_address)) = (
-            runtime.array_iterator_next_watchpoint_set_address,
-            runtime.array_iterator_method_watchpoint_set_address,
-        ) else {
+        if !self.may_iterate_arrays_in_fast_array_mode() {
             return Ok(false);
-        };
+        }
         let decoded = self.decoded(executable, pc)?;
         let Instruction::CallWithRestArguments {
             dst,
@@ -536,19 +553,13 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let arguments_base = self.snapshot.executables[executable as usize].layout.arguments_base();
         let first_argument = self.slot_address(arguments_base + rest_index)?;
         let registers = M::ARGUMENT_GPRS;
-        let scratch = self.pinned.scratch;
         // NB: The count is where the call stub takes it.
-        let (count, address) = (registers[2], registers[4]);
+        let count = registers[2];
         let slow = self.masm.new_label();
 
         let program_counter = self.frame_field(runtime.offsets.execution_context_program_counter);
         self.masm.store_imm32(&program_counter, pc);
-        for watchpoint_set_address in [next_watchpoint_set_address, iterator_method_watchpoint_set_address] {
-            self.masm.move_imm64(address, watchpoint_set_address);
-            self.masm.load64(scratch, &Address::new(address, 0));
-            self.masm.branch_test64(Condition::Zero, scratch, u64::MAX, slow);
-            self.branch_unless_prototype_chain_valid(scratch, slow);
-        }
+        self.branch_unless_arrays_iterate_in_fast_array_mode(slow);
 
         // The arguments the frame got from the rest parameter on, if any.
         let passed_argument_count = self.frame_field(runtime.offsets.execution_context_passed_argument_count);
@@ -560,6 +571,80 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.bind(counted);
         self.emit_argument_list_call(decoded, dst, callee, this_value, *first_argument, slow)?;
         Ok(true)
+    }
+
+    /// `CallForwardingArguments`: a `Call` of `Function.prototype.apply` or a `CallWithArgumentArray` whose list is the
+    /// arguments object of the running frame, which the code never created. Calls the target through the call stub
+    /// with the arguments of the frame. The runtime's call helper, which the stub falls back to, takes the empty value
+    /// in the slot of the list for the arguments of the frame.
+    pub(super) fn emit_forwarded_arguments_call(&mut self, executable: u32, pc: u32) -> Result<(), CompileFailure> {
+        let decoded = self.decoded(executable, pc)?;
+        let (dst, target, this_value, list, iterates_list) = match decoded.instruction {
+            Instruction::Call {
+                dst,
+                this_value: target,
+                arguments: &[this_value, list],
+                ..
+            } => (dst, target, this_value, list, false),
+            Instruction::CallWithArgumentArray {
+                dst,
+                callee,
+                this_value,
+                arguments,
+                ..
+            } => (dst, callee, this_value, arguments, true),
+            _ => {
+                return Err(CompileFailure::InvalidBytecode {
+                    pc,
+                    reason: "another instruction forwards the arguments of its frame",
+                });
+            }
+        };
+        let list_slot = self.slot_address(list.raw())?;
+        self.masm.move_imm64(self.pinned.scratch, value::EMPTY);
+        self.masm.store64(&list_slot, self.pinned.scratch);
+
+        if !self.makes_dynamic_calls() || (iterates_list && !self.may_iterate_arrays_in_fast_array_mode()) {
+            self.emit_frame_runtime_call_at(self.runtime.jit_call, pc);
+            self.emit_continuation_check(decoded.next_pc(), &[]);
+            return Ok(());
+        }
+        let slow = self.masm.new_label();
+        // NB: The iterator method of the object is the original one, which makes an iterator like those of arrays.
+        if iterates_list {
+            self.branch_unless_arrays_iterate_in_fast_array_mode(slow);
+        }
+        let passed_argument_count = self.frame_field(self.runtime.offsets.execution_context_passed_argument_count);
+        self.masm.load32(M::ARGUMENT_GPRS[2], &passed_argument_count);
+        let arguments_base = self.snapshot.executables[executable as usize].layout.arguments_base();
+        let first_argument = self.slot_address(arguments_base)?;
+        self.emit_argument_list_call(decoded, dst, target, this_value, *first_argument, slow)
+    }
+
+    /// Whether the realm had valid watchpoint sets for iterating its arrays in fast array mode when the snapshot was
+    /// taken.
+    fn may_iterate_arrays_in_fast_array_mode(&self) -> bool {
+        self.runtime.array_iterator_next_watchpoint_set_address.is_some()
+            && self.runtime.array_iterator_method_watchpoint_set_address.is_some()
+    }
+
+    /// Branches to `slow` unless the realm's arrays are iterated in fast array mode (see `try_build_get_iterator()`),
+    /// for a realm that `may_iterate_arrays_in_fast_array_mode()`. Clobbers the fifth argument register.
+    fn branch_unless_arrays_iterate_in_fast_array_mode(&mut self, slow: Label) {
+        let scratch = self.pinned.scratch;
+        let address = M::ARGUMENT_GPRS[4];
+        for watchpoint_set_address in [
+            self.runtime.array_iterator_next_watchpoint_set_address,
+            self.runtime.array_iterator_method_watchpoint_set_address,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.masm.move_imm64(address, watchpoint_set_address);
+            self.masm.load64(scratch, &Address::new(address, 0));
+            self.masm.branch_test64(Condition::Zero, scratch, u64::MAX, slow);
+            self.branch_unless_prototype_chain_valid(scratch, slow);
+        }
     }
 
     /// Calls `callee` with the values at `first_argument`. The count is in the call
@@ -1010,6 +1095,16 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.call_absolute(function);
     }
 
+    /// Like `emit_frame_runtime_call()` for a `function` that takes the pc of the instruction it runs, `pc`, which
+    /// becomes the frame's program counter.
+    pub(super) fn emit_frame_runtime_call_at(&mut self, function: u64, pc: u32) {
+        let arguments = M::ARGUMENT_GPRS;
+        self.masm.move64(arguments[0], self.pinned.vm);
+        self.masm.move64(arguments[1], self.pinned.frame);
+        self.emit_program_counter(pc, arguments[2]);
+        self.masm.call_absolute(function);
+    }
+
     /// Calls `function(VM*, ExecutionContext* frame, u32 site, u8* frame_pointer)`
     /// of the runtime, which materializes the frames of the inlined calls of
     /// call site `site` that compiled code describes from its frame pointer.
@@ -1094,10 +1189,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 let slow = *call.slow.get_or_insert_with(|| self.masm.new_label());
                 let bound = self.masm.new_label();
                 self.branch_on_tag(Condition::Equal, aux, value::OBJECT_TAG, temp, bound);
-                self.masm.shr64_imm(temp, aux, 48);
-                self.masm.or32_imm(temp, temp, 1);
-                self.masm
-                    .branch32_imm(Condition::NotEqual, temp, i32::from(value::NULL_TAG), slow);
+                self.branch_on_nullish(Condition::NotEqual, aux, slow);
                 self.move_value(aux, self.boxed_object(function.global_this));
                 self.masm.bind(bound);
             }
@@ -1503,9 +1595,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             }
             None => self.masm.move_imm64(M::RETURN_GPRS[0], value::UNDEFINED),
         }
-        for _ in 0..site.depth {
-            self.emit_pop_inline_frame();
-        }
+        self.emit_pop_inline_frames(site.depth);
         Ok(())
     }
 
@@ -1738,8 +1828,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 _ => scratch,
             };
             self.load_input(register, node, index, registers);
-            let slot = self.slot_address(*operand)?;
-            self.masm.store64(&slot, register);
+            if !self.input_is_in_slot(node, index, *operand) {
+                let slot = self.slot_address(*operand)?;
+                self.masm.store64(&slot, register);
+            }
             if index >= 2 {
                 let argument = self.local_address(8 * (index as u32 - 2));
                 self.masm.store64(&argument, register);
@@ -2400,49 +2492,94 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         ]);
     }
 
-    /// Materializes the frame of an inlined call of the snapshot's executable `executable` from the running frame, like
-    /// the interpreter's inline calls do, uninitialized (with its reserved registers and arguments), and makes it the
-    /// running frame. JIT code checked at entry that the interpreter stack has room for it.
-    ///
-    /// `this` is the callee's `this`, if it has one. `initial_arguments` are the slots of arguments with their constant
-    /// values, or nothing where the caller must store a value right after this. Other arguments are undefined. `temps`
-    /// and a lowering floating point register are clobbered. A `construct` frame returns `this` unless its callee
-    /// returns an object. A frame of an inlined closure runs the `closure` (its address), with its environments.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn emit_push_inline_frame(
-        &mut self,
-        executable: u32,
-        call_pc: u32,
-        return_pc: u32,
-        dst: u32,
-        passed_argument_count: u32,
-        construct_new_target: Option<CellId>,
-        this: Option<Gpr>,
-        closure: Option<Gpr>,
-        initial_arguments: &[(u32, Option<u64>)],
-        temps: [Gpr; 3],
-    ) -> Result<(), CompileFailure> {
-        let snapshot = &self.snapshot.executables[executable as usize];
+    /// The size of `frame` and how many argument slots it has.
+    fn inline_frame_size(&self, frame: &InlineFrame<'_>) -> Result<(i32, u32), CompileFailure> {
+        let snapshot = &self.snapshot.executables[frame.executable as usize];
         let function = snapshot.function.ok_or(CompileFailure::InvalidBytecode {
-            pc: call_pc,
+            pc: frame.call_pc,
             reason: "inlined executable without a function",
         })?;
+        let argument_count = frame.passed_argument_count.max(function.formal_parameter_count);
+        let slot_count = snapshot.layout.arguments_base() + argument_count;
+        let slots = u64::from(self.runtime.offsets.execution_context_slots);
+        Ok((super::checked_i32(slots + 8 * u64::from(slot_count))?, argument_count))
+    }
+
+    /// Materializes the frame of an inlined call from the running frame, like the interpreter's inline calls do,
+    /// uninitialized (with its reserved registers and arguments). JIT code checked at entry that the interpreter stack
+    /// has room for it. Frame slots address the new frame afterwards, but the VM only knows of it after
+    /// `emit_run_pushed_inline_frames()`, which the caller calls once it pushed the last frame.
+    ///
+    /// The frame is right after the running one if that is a frame of an inlined call pushed before, and at the top of
+    /// the interpreter stack otherwise. Returns the size of the new frame. Clobbers `inline_frame_temps()` and a lowering
+    /// floating point register.
+    ///
+    /// The slow paths in an inlined callee push the same frame, so the code that does is out of line, once for each.
+    pub(super) fn emit_push_inline_frame(&mut self, frame: InlineFrame<'a>) -> Result<i32, CompileFailure> {
+        let (frame_size, _) = self.inline_frame_size(&frame)?;
+        let known = self.inline_frame_stubs.iter().rev().find(|(known, _)| *known == frame);
+        let label = known.map(|(_, label)| *label).unwrap_or_else(|| {
+            let label = self.masm.new_label();
+            self.inline_frame_stubs.push((frame, label));
+            label
+        });
+        self.masm.call(label);
+        Ok(frame_size)
+    }
+
+    /// The registers that pushing the frame of an inlined call clobbers.
+    pub(super) fn inline_frame_temps() -> [Gpr; 3] {
+        let mut registers = super::slow_path_calls::slow_path_saved_registers::<M>().iter();
+        core::array::from_fn(|_| registers.next().expect("there are enough caller-saved registers"))
+    }
+
+    /// The code of `emit_push_inline_frame()`. It runs with the return address where a call leaves it, so it does not
+    /// use the locals or call anything.
+    pub(super) fn emit_inline_frame_stubs(&mut self) -> Result<(), CompileFailure> {
+        let stubs = self.inline_frame_stubs.take();
+        if !stubs.is_empty() {
+            self.annotate(super::CodeAnnotation::Tail("frames of inlined calls"));
+        }
+        for (frame, label) in stubs {
+            self.masm.bind(label);
+            self.emit_inline_frame(&frame)?;
+            self.masm.ret();
+        }
+        Ok(())
+    }
+
+    fn emit_inline_frame(&mut self, frame: &InlineFrame<'_>) -> Result<(), CompileFailure> {
+        let &InlineFrame {
+            executable,
+            call_pc,
+            return_pc,
+            dst,
+            passed_argument_count,
+            construct_new_target,
+            this,
+            closure,
+            initial_arguments,
+            previous_frame_size,
+        } = frame;
+        let (_, argument_count) = self.inline_frame_size(frame)?;
+        let snapshot = &self.snapshot.executables[executable as usize];
+        let function = snapshot.function.expect("the frame has a size");
         let layout = snapshot.layout;
         let offsets = self.runtime.offsets;
-        let argument_count = passed_argument_count.max(function.formal_parameter_count);
         let arguments_base = layout.arguments_base();
         let slot_count = arguments_base + argument_count;
-        let frame_size = super::checked_i32(u64::from(offsets.execution_context_slots) + 8 * u64::from(slot_count))?;
-        let [new_frame, temp, function_register] = temps;
-        let vm = self.pinned.vm;
-        let vm_field = |offset: u32| StoreAddress::outside_heap(Address::new(vm, offset as i32));
+        let [new_frame, temp, function_register] = Self::inline_frame_temps();
 
         // The caller is at its call, which is where stack traces show it.
         let program_counter = self.frame_field(offsets.execution_context_program_counter);
         self.masm.store_imm32(&program_counter, call_pc);
-        self.masm.load64(new_frame, &vm_field(offsets.vm_interpreter_stack_top));
-        self.masm.add64_imm(temp, new_frame, i64::from(frame_size));
-        self.masm.store64(&vm_field(offsets.vm_interpreter_stack_top), temp);
+        match previous_frame_size {
+            Some(size) => self.masm.add64_imm(new_frame, self.pinned.frame, i64::from(size)),
+            None => self.masm.load64(
+                new_frame,
+                &Address::new(self.pinned.vm, offsets.vm_interpreter_stack_top as i32),
+            ),
+        }
 
         let header = FrameHeader {
             function,
@@ -2512,23 +2649,42 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             &[],
         )?;
         self.spare_fields = constants;
-        self.masm
-            .store64(&vm_field(offsets.vm_running_execution_context), new_frame);
         // Frame slots now address the new frame.
         self.masm.move64(self.pinned.frame, new_frame);
         Ok(())
     }
 
-    /// Pops the running frame, the frame of an inlined call that compiled
-    /// code or the runtime pushed for a slow path, like the runtime unwinds
-    /// an inline frame, and makes its caller the running frame again.
-    pub(super) fn emit_pop_inline_frame(&mut self) {
+    /// Makes the last frame that `emit_push_inline_frame()` pushed, of `frame_size` bytes, the running frame of the VM.
+    /// Clobbers `temp`.
+    pub(super) fn emit_run_pushed_inline_frames(&mut self, frame_size: i32, temp: Gpr) {
+        let offsets = self.runtime.offsets;
+        let (vm, frame) = (self.pinned.vm, self.pinned.frame);
+        self.masm.add64_imm(temp, frame, i64::from(frame_size));
+        self.masm.store64(
+            &StoreAddress::outside_heap(Address::new(vm, offsets.vm_interpreter_stack_top as i32)),
+            temp,
+        );
+        self.masm.store64(
+            &StoreAddress::outside_heap(Address::new(vm, offsets.vm_running_execution_context as i32)),
+            frame,
+        );
+    }
+
+    /// Pops the `count` innermost frames, the frames of inlined calls that
+    /// compiled code or the runtime pushed for a slow path, like the runtime
+    /// unwinds inline frames, and makes the caller of the outermost one the
+    /// running frame again.
+    pub(super) fn emit_pop_inline_frames(&mut self, count: usize) {
         let offsets = self.runtime.offsets;
         let (vm, frame, scratch) = (self.pinned.vm, self.pinned.frame, self.pinned.scratch);
-        self.masm.load64(
-            scratch,
-            &Address::new(frame, offsets.execution_context_caller_frame as i32),
-        );
+        let caller_frame = Address::new(frame, offsets.execution_context_caller_frame as i32);
+        let Some(inner_frames) = count.checked_sub(1) else {
+            return;
+        };
+        for _ in 0..inner_frames {
+            self.masm.load64(frame, &caller_frame);
+        }
+        self.masm.load64(scratch, &caller_frame);
         self.masm.store64(
             &StoreAddress::outside_heap(Address::new(vm, offsets.vm_interpreter_stack_top as i32)),
             frame,

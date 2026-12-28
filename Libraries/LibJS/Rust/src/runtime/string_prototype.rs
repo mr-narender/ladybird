@@ -31,7 +31,7 @@ use crate::runtime::intl::abstract_operations::{canonicalize_locale_list, lookup
 use crate::runtime::intl::collator::Collator;
 use crate::runtime::intl::collator_compare_function::compare_strings;
 use crate::runtime::native_function::raw_native;
-use crate::runtime::object::define_object_class;
+use crate::runtime::object::{NewElements, define_object_class};
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
@@ -49,7 +49,7 @@ use crate::runtime::string_object::{STRING_OBJECT_METHODS, StringObject};
 use crate::runtime::value_conversions::MAX_ARRAY_LIKE_INDEX;
 use crate::unicode::intl as unicode_intl;
 use crate::unicode::{self, NormalizationForm, normalize};
-use crate::utf16::{TrimMode, Utf16StringBuilder, Utf16View, to_well_formed};
+use crate::utf16::{TrimMode, Utf16StringBuilder, Utf16View};
 use ak::character_types::is_unicode_surrogate;
 use ak::unicode_utils::{decode_utf16_surrogate_pair, is_utf16_low_surrogate};
 
@@ -60,11 +60,6 @@ pub struct CodePoint {
     pub code_point: u32,
     pub code_unit_count: usize,
 }
-
-pub const WHITESPACE_CHARACTER_CODE_UNITS: [u16; 25] = [
-    0x0009, 0x000A, 0x000B, 0x000C, 0x000D, 0x0020, 0x00A0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005,
-    0x2006, 0x2007, 0x2008, 0x2009, 0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF,
-];
 
 /// %String.prototype%, which is a String exotic object whose [[StringData]] is the empty String.
 #[repr(C)]
@@ -126,7 +121,7 @@ pub fn string_index_of(string: Utf16View<'_>, search_value: Utf16View<'_>, from_
     string.find_code_unit_offset(search_value, from_index)
 }
 
-// 6.1.4.2 StringLastIndexOf ( string, searchValue, fromIndex ),
+// 6.1.4.2 StringLastIndexOf ( string, searchValue, fromIndex ), https://tc39.es/ecma262/#sec-stringlastindexof
 pub fn string_last_index_of(string: Utf16View<'_>, search_value: Utf16View<'_>, from_index: usize) -> Option<usize> {
     // 1. Let len be the length of string.
     let string_length = string.length_in_code_units();
@@ -135,26 +130,23 @@ pub fn string_last_index_of(string: Utf16View<'_>, search_value: Utf16View<'_>, 
     let search_length = search_value.length_in_code_units();
 
     // 3. Assert: fromIndex + searchLen ≤ len.
-    assert!(from_index + search_length <= string_length);
+    let end = from_index
+        .checked_add(search_length)
+        .expect("a search fits in the string");
+    assert!(end <= string_length);
 
     // 4. For each integer i such that 0 ≤ i ≤ fromIndex, in descending order, do
-    for i in (1..=from_index + 1).rev() {
-        // a. Let candidate be the substring of string from i to i + searchLen.
-        let candidate = string.substring_view(i - 1, search_length);
-
-        // b. If candidate is searchValue, return i.
-        if candidate == search_value {
-            return Some(i - 1);
-        }
-    }
-
+    //    a. Let candidate be the substring of string from i to i + searchLen.
+    //    b. If candidate is searchValue, return i.
     // 5. Return NOT-FOUND.
-    None
+    string
+        .substring_view(0, end)
+        .as_ak_view()
+        .rfind(search_value.as_ak_view())
 }
 
 // 7.2.9 Static Semantics: IsStringWellFormedUnicode ( string )
 fn is_string_well_formed_unicode(string: Utf16View<'_>) -> bool {
-    // OPTIMIZATION: simdutf can do this much faster.
     string.validate()
 }
 
@@ -361,33 +353,29 @@ impl StringPrototype {
 
     /// `S.toLowerCase()` of the string `S`, which runs no code.
     pub fn to_lowercase_string(vm: &Vm, string: Gc<PrimitiveString>) -> ThrowCompletionOr<Value> {
-        let utf16_string = string.utf16_string();
-        let view = Utf16View::of_string(&utf16_string);
-        // OPTIMIZATION: An ASCII string without uppercase letters is its own lowercase form.
-        if let Utf16View::Ascii(units) = view
-            && !units.iter().any(u8::is_ascii_uppercase)
-        {
-            return Ok(Value::from_string(string));
-        }
-        let Some(mapped) = view.to_lowercase() else {
-            return vm.throw_completion(ErrorKind::RangeError, ErrorType::StringSizeMustNotOverflow, &[]);
-        };
-        Ok(string_value(vm, mapped))
+        Self::map_case(vm, string, unicode::CaseMapping::Lowercase)
     }
 
     /// `S.toUpperCase()` of the string `S`, which runs no code.
     pub fn to_uppercase_string(vm: &Vm, string: Gc<PrimitiveString>) -> ThrowCompletionOr<Value> {
-        let utf16_string = string.utf16_string();
-        let view = Utf16View::of_string(&utf16_string);
-        // OPTIMIZATION: An ASCII string without lowercase letters is its own uppercase form.
-        if let Utf16View::Ascii(units) = view
-            && !units.iter().any(u8::is_ascii_lowercase)
-        {
-            return Ok(Value::from_string(string));
-        }
-        let Some(mapped) = view.to_uppercase() else {
+        Self::map_case(vm, string, unicode::CaseMapping::Uppercase)
+    }
+
+    fn map_case(vm: &Vm, string: Gc<PrimitiveString>, mapping: unicode::CaseMapping) -> ThrowCompletionOr<Value> {
+        let original = string.utf16_string_in_place();
+        let mapped = match mapping {
+            unicode::CaseMapping::Lowercase => original.try_to_lowercase(),
+            unicode::CaseMapping::Uppercase => original.try_to_uppercase(crate::utf16::MAX_STRING_LENGTH),
+            unicode::CaseMapping::Titlecase => None,
+        };
+        let Some(mapped) =
+            mapped.or_else(|| unicode::apply_case_mapping(Utf16View::of_string(original), mapping, None, false))
+        else {
             return vm.throw_completion(ErrorKind::RangeError, ErrorType::StringSizeMustNotOverflow, &[]);
         };
+        if original.raw_identity() == mapped.raw_identity() {
+            return Ok(Value::from_string(string));
+        }
         Ok(string_value(vm, mapped))
     }
 
@@ -1190,20 +1178,18 @@ impl StringPrototype {
         }
 
         let count = n as usize;
-        let string = string.utf16_string();
-        let string_view = Utf16View::of_string(&string);
-
         checked_js_string_length_product(
             vm,
-            string_view.length_in_code_units(),
+            string.length_in_utf16_code_units(),
             count,
             ErrorType::StringRepeatCountMustNotOverflow,
         )?;
 
         // 6. Return the String value that is made from n copies of S appended together.
-        let mut builder = Utf16StringBuilder::new();
-        builder.append_repeated(string_view, count);
-        Ok(string_value(vm, builder.to_utf16_string()))
+        if count == 1 {
+            return Ok(Value::from_string(string));
+        }
+        Ok(string_value(vm, string.utf16_string_in_place().repeat(count)))
     }
 
     // 22.1.3.19 String.prototype.replace ( searchValue, replaceValue ), https://tc39.es/ecma262/#sec-string.prototype.replace
@@ -1741,7 +1727,7 @@ impl StringPrototype {
         }
 
         // 16. Return result.
-        Ok(string_value(vm, result.to_utf16_string()))
+        Ok(string_value(vm, result.into_utf16_string()))
     }
 
     // 22.1.3.21 String.prototype.search ( regexp ), https://tc39.es/ecma262/#sec-string.prototype.search
@@ -2216,7 +2202,11 @@ impl StringPrototype {
         //     c. Else,
         //         i. Set result to the string-concatenation of result and UTF16EncodeCodePoint(cp.[[CodePoint]]).
         //     d. Set k to k + cp.[[CodeUnitCount]].
-        Ok(string_value(vm, to_well_formed(&string.utf16_string())))
+        // OPTIMIZATION: Keep valid strings, including deferred substrings, in place.
+        let Some(replacement) = string.utf16_string_view().as_ak_view().replace_unpaired_surrogates() else {
+            return Ok(Value::from_string(string));
+        };
+        Ok(string_value(vm, replacement))
     }
 
     // 22.1.3.32 String.prototype.trim ( ), https://tc39.es/ecma262/#sec-string.prototype.trim
@@ -2575,7 +2565,7 @@ pub(crate) fn pad_string(
     if placement == PadPlacement::Start {
         builder.append(Utf16View::of_string(&string));
     }
-    Ok(string_value(vm, builder.to_utf16_string()))
+    Ok(string_value(vm, builder.into_utf16_string()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2666,25 +2656,13 @@ pub fn trim_primitive_string(vm: &Vm, string: Gc<PrimitiveString>, where_: TrimM
     // a. Assert: where is start+end.
     // b. Let T be the String value that is a copy of S with both leading and trailing white space removed.
     let string_view = string.utf16_string_view();
-    let is_white_space = |index: usize| WHITESPACE_CHARACTER_CODE_UNITS.contains(&string_view.code_unit_at(index));
-    let mut start = 0;
-    let mut end = string_view.length_in_code_units();
-    if matches!(where_, TrimMode::Left | TrimMode::Both) {
-        while start < end && is_white_space(start) {
-            start += 1;
-        }
-    }
-    if matches!(where_, TrimMode::Right | TrimMode::Both) {
-        while end > start && is_white_space(end - 1) {
-            end -= 1;
-        }
-    }
+    let range = string_view.trim_js_whitespace_range(where_);
 
     // 6. Return T.
-    if end - start == string_view.length_in_code_units() {
+    if range.len() == string_view.length_in_code_units() {
         return Value::from_string(string);
     }
-    substring_value(vm, string, start, end - start)
+    substring_value(vm, string, range.start, range.len())
 }
 
 // B.2.2.2.1 CreateHTML ( string, tag, attribute, value ), https://tc39.es/ecma262/#sec-createhtml
@@ -2755,7 +2733,7 @@ fn create_html(vm: &Vm, string: Value, tag: &str, attribute: &str, value: Value)
     builder.append_ascii(">");
 
     // 8. Return p4.
-    Ok(string_value(vm, builder.to_utf16_string()))
+    Ok(string_value(vm, builder.into_utf16_string()))
 }
 
 /// OPTIMIZATION: The strings that String.prototype.split and String.prototype.match answer, made into an array in one
@@ -2793,9 +2771,9 @@ impl<'vm> SubstringList<'vm> {
 
     // 7.3.16 CreateArrayFromList ( elements ), https://tc39.es/ecma262/#sec-createarrayfromlist
     pub(super) fn into_array(self, vm: &Vm, realm: Gc<Realm>) -> Value {
-        let array = Array::create(vm, realm, 0, None).must();
         let last_substrings = &self.last_substrings[..self.last_substring_count];
-        array.set_packed_indexed_property_elements_from_parts(&[&self.earlier_substrings.values(), last_substrings]);
-        Value::from_object(array.upcast::<Object>())
+        Value::from_object(Array::create_with_elements(vm, realm, |defer_gc| {
+            NewElements::packed(vm, defer_gc, &[&self.earlier_substrings.values(), last_substrings])
+        }))
     }
 }

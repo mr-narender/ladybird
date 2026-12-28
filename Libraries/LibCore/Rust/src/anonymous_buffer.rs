@@ -35,8 +35,8 @@ pub struct AnonymousBuffer {
 #[derive(Debug, PartialEq, Eq)]
 pub struct OutOfBounds;
 
-// Shared memory that is mapped here until this is dropped. Another process may write to it at any time, so it is
-// only reached through pointers and copies, never through a slice.
+// Shared memory or a file that is mapped here until this is dropped. Another process may write to it at any time, so it
+// is only reached through pointers and copies, never through a slice.
 pub struct SharedMemoryMapping {
     address: NonNull<u8>,
     size: usize,
@@ -131,6 +131,18 @@ impl AnonymousBuffer {
 }
 
 impl SharedMemoryMapping {
+    // The whole of a file, which does not have to stay open. Touching a page that the file has since lost raises SIGBUS.
+    pub fn of_file(file: &std::fs::File) -> io::Result<Self> {
+        let size = platform::size_of_file(file)?;
+        if size == 0 {
+            return Ok(Self::of_nothing());
+        }
+        Ok(Self {
+            address: platform::map_file(file, size)?,
+            size,
+        })
+    }
+
     fn of_nothing() -> Self {
         Self {
             address: NonNull::dangling(),
@@ -246,7 +258,7 @@ pub fn populate_for_reading(mapping: &SharedMemoryMapping, byte_count: usize) {
 #[cfg(unix)]
 mod platform {
     use std::io;
-    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
     use std::ptr::NonNull;
 
     use super::Access;
@@ -304,10 +316,46 @@ mod platform {
         })
     }
 
+    // fstat() rather than the standard library's metadata(), which tries statx() first, and the sandboxes of the helper
+    // processes allow only the former.
+    fn status_of(file: BorrowedFd) -> io::Result<libc::stat> {
+        // SAFETY: A zeroed stat is a valid one for the call to overwrite.
+        let mut status: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: The call writes the status of the open file to the local.
+        if unsafe { libc::fstat(file.as_raw_fd(), &raw mut status) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(status)
+    }
+
+    fn map_descriptor(
+        file: BorrowedFd,
+        size: usize,
+        protection: libc::c_int,
+        flags: libc::c_int,
+    ) -> io::Result<NonNull<u8>> {
+        // SAFETY: This maps an open file wherever the system chooses.
+        let address = unsafe { libc::mmap(std::ptr::null_mut(), size, protection, flags, file.as_raw_fd(), 0) };
+        if address == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(NonNull::new(address.cast()).expect("a successful mmap() is not null"))
+    }
+
+    pub fn size_of_file(file: &std::fs::File) -> io::Result<usize> {
+        usize::try_from(status_of(file.as_fd())?.st_size).map_err(|_| io::ErrorKind::InvalidData.into())
+    }
+
+    pub fn map_file(file: &std::fs::File, size: usize) -> io::Result<NonNull<u8>> {
+        map_descriptor(file.as_fd(), size, libc::PROT_READ, libc::MAP_SHARED)
+    }
+
     pub fn map(file: &OwnedFd, size: usize, access: Access) -> io::Result<NonNull<u8>> {
+        #[cfg(not(target_os = "linux"))]
+        let flags = libc::MAP_SHARED;
         // Sealed first, or the holder could shrink it after the check.
         #[cfg(target_os = "linux")]
-        {
+        let flags = {
             // SAFETY: F_GET_SEALS only reads the seals of the open file.
             let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
             if seals < 0 {
@@ -319,15 +367,15 @@ mod platform {
             {
                 return Err(io::Error::last_os_error());
             }
-        }
-        // fstat() rather than the standard library's metadata(), which tries statx() first, and the sandboxes of
-        // the helper processes allow only the former.
-        // SAFETY: A zeroed stat is a valid one for the call to overwrite.
-        let mut status: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: The call writes the status of the open file to the local.
-        if unsafe { libc::fstat(file.as_raw_fd(), &raw mut status) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+            // Older kernels refuse to share a mapping of a file that is sealed against writing, even a read-only one.
+            // Nothing can change such a file, so a private mapping shows the same pages.
+            if seals & libc::F_SEAL_WRITE != 0 && matches!(access, Access::ReadOnly) {
+                libc::MAP_PRIVATE
+            } else {
+                libc::MAP_SHARED
+            }
+        };
+        let status = status_of(file.as_fd())?;
         // Shared memory has no file type here, and a regular file could shrink after the size check.
         #[cfg(target_os = "macos")]
         if status.st_mode & libc::S_IFMT == libc::S_IFREG {
@@ -347,21 +395,7 @@ mod platform {
             Access::ReadOnly => libc::PROT_READ,
             Access::ReadWrite => libc::PROT_READ | libc::PROT_WRITE,
         };
-        // SAFETY: This maps an open file wherever the system chooses.
-        let address = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                size,
-                protection,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if address == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(NonNull::new(address.cast()).expect("a successful mmap() is not null"))
+        map_descriptor(file.as_fd(), size, protection, flags)
     }
 
     // The caller owns a mapping of the size at the address, which nothing reaches afterwards.
@@ -394,8 +428,8 @@ mod platform {
     };
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::System::Memory::{
-        CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE,
-        PrefetchVirtualMemory, UnmapViewOfFile, WIN32_MEMORY_RANGE_ENTRY,
+        CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY,
+        PAGE_READWRITE, PrefetchVirtualMemory, UnmapViewOfFile, WIN32_MEMORY_RANGE_ENTRY,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -485,6 +519,30 @@ mod platform {
         Ok(unsafe { OwnedHandle::from_raw_handle(read_only_section) })
     }
 
+    pub fn size_of_file(file: &std::fs::File) -> io::Result<usize> {
+        usize::try_from(file.metadata()?.len()).map_err(|_| io::ErrorKind::InvalidData.into())
+    }
+
+    pub fn map_file(file: &std::fs::File, size: usize) -> io::Result<NonNull<u8>> {
+        // SAFETY: This makes an unnamed section of an open file, as large as the file.
+        let section = unsafe {
+            CreateFileMappingW(
+                file.as_raw_handle(),
+                std::ptr::null(),
+                PAGE_READONLY,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if section.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: The handle is new, and nothing else owns it. The view keeps the section when the handle is closed.
+        let section = unsafe { OwnedHandle::from_raw_handle(section) };
+        map(&section, size, Access::ReadOnly)
+    }
+
     pub fn map(section: &OwnedHandle, size: usize, access: Access) -> io::Result<NonNull<u8>> {
         let desired_access = match access {
             Access::ReadOnly => FILE_MAP_READ,
@@ -543,6 +601,18 @@ mod tests {
     }
 
     #[test]
+    fn a_file_stays_mapped_after_it_is_closed() {
+        let path = std::env::temp_dir().join(format!("ladybird-mapped-file-{}", std::process::id()));
+        let map = |contents: &[u8]| {
+            std::fs::write(&path, contents).unwrap();
+            SharedMemoryMapping::of_file(&std::fs::File::open(&path).unwrap()).unwrap()
+        };
+        assert_eq!(map(b"hello").to_vec(), b"hello");
+        assert!(map(b"").is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn an_immutable_buffer_is_not_mapped_for_writing() {
         // Every helper gets a descriptor of the font catalog. None of them may change the catalog that the others read.
         // On Linux the descriptor stays read-write and seals refuse writable mappings, elsewhere it is read-only.
@@ -550,6 +620,21 @@ mod tests {
         let duplicate = duplicate_anonymous_buffer(&buffer).unwrap();
         assert_eq!(duplicate.map_read_only().unwrap().to_vec(), b"hello");
         assert!(duplicate.map_read_write().is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_an_immutable_buffer_is_mapped_private() {
+        for (buffer, permissions) in [
+            (AnonymousBuffer::create_immutable(b"hello").unwrap(), "r--p"),
+            (AnonymousBuffer::create_with_bytes(b"hello").unwrap(), "r--s"),
+        ] {
+            let mapping = buffer.map_read_only().unwrap();
+            let start = format!("{:x}-", mapping.as_ptr() as usize);
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+            let line = maps.lines().find(|line| line.starts_with(&start)).unwrap();
+            assert_eq!(line.split(' ').nth(1), Some(permissions));
+        }
     }
 
     #[test]

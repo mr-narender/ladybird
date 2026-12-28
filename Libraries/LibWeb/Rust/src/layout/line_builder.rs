@@ -320,6 +320,30 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         builder
     }
 
+    /// A builder for the lines after a first formatted line laid out with styles of its own.
+    pub(crate) fn new_after_first_line(
+        context: &'builder inline_formatting_context::InlineFormattingContext<'context>,
+        after_forced_break: bool,
+    ) -> Self {
+        // NB: A forced break may have cleared floats, which the line it ends reaches down to.
+        let current_block_offset = {
+            let data = context.line_data();
+            let line = data.line_boxes.last().expect("lines follow a first line");
+            line.next_line_block_offset.max(line.block_end)
+        };
+        let mut builder = Self::initialized(context);
+        builder.current_block_offset = current_block_offset;
+        builder.push_line_box();
+        let forced = if after_forced_break {
+            ForcedBreak::Yes
+        } else {
+            ForcedBreak::No
+        };
+        builder.begin_new_line(false, true, forced);
+        builder.current_line_committed_pending_margin = true;
+        builder
+    }
+
     fn context(&self) -> &inline_formatting_context::InlineFormattingContext<'context> {
         self.context
     }
@@ -1573,12 +1597,12 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
     // The style of the box that an inline-level box is aligned against, which is its parent inline box, or the block
     // container for a box the containing block holds directly.
     fn parent_style(&self, node: Node) -> StyleValues<'_> {
-        let parent = if node == self.context().containing_block {
-            NodeSlotId::INVALID
-        } else {
-            self.context().parent_node(node)
-        };
-        if parent.is_invalid() {
+        let containing_block = self.context().containing_block;
+        if node == containing_block {
+            return self.containing_style();
+        }
+        let parent = self.context().parent_node(node);
+        if parent.is_invalid() || parent == containing_block {
             self.containing_style()
         } else {
             self.style(parent)
@@ -1790,7 +1814,9 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
             metrics.effective_box_block_start_offset = atomic_inline.margin_top + atomic_inline.border_box_top(false);
             metrics.effective_box_block_end_offset =
                 atomic_inline.margin_bottom + atomic_inline.border_box_bottom(false);
-            metrics.dominant_baseline_shift = self.atomic_inline_baseline(fragment).1;
+            if self.dominant_baseline_is_central() {
+                metrics.dominant_baseline_shift = self.atomic_inline_baseline(fragment).1;
+            }
         }
         metrics
     }
@@ -3456,6 +3482,16 @@ fn text_box_edge_metrics(style: StyleValues) -> (CssPixels, CssPixels) {
         _ => font_metric_in_whole_pixels(style.font_descent()),
     };
     (over, under)
+}
+
+/// How far the content area of an inline box reaches above and below its baseline, in `font`.
+pub(crate) fn content_area_bounds(font: &libgfx_rust::font::FontHandle) -> TextLayoutBounds {
+    let metrics = &font.facts().metrics;
+    TextLayoutBounds::from_rounded_metrics(
+        font_metric_in_whole_pixels(metrics.ascent),
+        font_metric_in_whole_pixels(metrics.descent),
+        font_metric_in_whole_pixels(metrics.ascent) + font_metric_in_whole_pixels(metrics.descent),
+    )
 }
 
 /// The block size of the content area of an inline box: its font's ascent plus descent. Unlike a normal line-height,

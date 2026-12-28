@@ -19,8 +19,6 @@
 #include <AK/Utf16View.h>
 #include <AK/kmalloc.h>
 
-#include <simdutf.h>
-
 namespace AK {
 
 String ffi_string(u8 const* ptr, size_t len)
@@ -53,58 +51,28 @@ extern "C" FlatPtr ladybird_utf16_fly_string_from_utf8(u8 const* data, size_t le
     return AK::Utf16FlyString::from_utf8(AK::ffi_string_view(data, length)).into_raw();
 }
 
+extern "C" FlatPtr ak_intern_latin1(u8 const*, size_t);
+extern "C" FlatPtr ak_intern_utf16(u16 const*, size_t);
+extern "C" FlatPtr ak_intern_string(FlatPtr);
+
+extern "C" FlatPtr ladybird_utf16_fly_string_from_latin1(u8 const* data, size_t length)
+{
+    return ak_intern_latin1(data, length);
+}
+
 extern "C" FlatPtr ladybird_utf16_fly_string_from_utf16(u16 const* data, size_t length)
 {
-    if (data == nullptr) {
-        VERIFY(length == 0);
-        return AK::Utf16FlyString {}.into_raw();
-    }
-    return AK::Utf16FlyString::from_utf16({ reinterpret_cast<char16_t const*>(data), length }).into_raw();
+    return ak_intern_utf16(data, length);
 }
 
 extern "C" FlatPtr ladybird_utf16_fly_string_from_utf16_string(FlatPtr raw)
 {
-    // NB: The string's own storage becomes the fly string if no equal fly string exists yet.
-    return AK::Utf16FlyString { AK::Utf16String::from_raw(raw) }.into_raw();
+    return ak_intern_string(raw);
 }
 
 extern "C" void ladybird_utf16_string_unref(FlatPtr raw)
 {
     AK::Utf16String::unref_raw(raw);
-}
-
-extern "C" bool ladybird_utf16_validate(u16 const* data, size_t length)
-{
-    VERIFY(data != nullptr);
-    return AK::Utf16View { reinterpret_cast<char16_t const*>(data), length }.validate();
-}
-
-extern "C" bool ladybird_utf16_validate_prefix(u16 const* data, size_t length, size_t* valid_code_units)
-{
-    VERIFY(data != nullptr);
-    return AK::Utf16View { reinterpret_cast<char16_t const*>(data), length }.validate(*valid_code_units);
-}
-
-extern "C" size_t ladybird_utf8_length_from_valid_utf16(u16 const* data, size_t length)
-{
-    return simdutf::utf8_length_from_utf16(reinterpret_cast<char16_t const*>(data), length);
-}
-
-extern "C" size_t ladybird_convert_valid_utf16_to_utf8(u16 const* data, size_t length, u8* output)
-{
-    return simdutf::convert_valid_utf16_to_utf8(reinterpret_cast<char16_t const*>(data), length, reinterpret_cast<char*>(output));
-}
-
-extern "C" FlatPtr ladybird_utf16_string_from_utf8(u8 const* data, size_t length)
-{
-    return AK::Utf16String::from_utf8_without_validation(AK::ffi_string_view(data, length)).into_raw();
-}
-
-extern "C" FlatPtr ladybird_utf16_string_to_well_formed(u16 const* data, size_t length)
-{
-    VERIFY(data != nullptr);
-    auto string = AK::Detail::Utf16StringData::to_well_formed({ reinterpret_cast<char16_t const*>(data), length });
-    return reinterpret_cast<FlatPtr>(&string.leak_ref());
 }
 
 extern "C" size_t ladybird_size_required_to_decode_base64(void const* data, size_t length, bool has_latin1_storage)

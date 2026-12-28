@@ -35,7 +35,6 @@
 #include <gpu/ganesh/GrDirectContext.h>
 #include <gpu/ganesh/SkImageGanesh.h>
 #include <gpu/ganesh/SkSurfaceGanesh.h>
-#include <pathops/SkPathOps.h>
 
 #include <Compositor/DisplayListRasterCache.h>
 #include <Compositor/FontSkia.h>
@@ -47,7 +46,7 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ColorSpace.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibGfx/Font/Font.h>
+#include <LibGfx/RustFFI.h>
 #include <private/SkGainmapShader.h>
 
 namespace Compositor {
@@ -82,7 +81,7 @@ DisplayListPainterResources::DisplayListPainterResources(RefPtr<Gfx::SkiaBackend
 {
 }
 
-Gfx::Font const* DisplayListPainterResources::font(FontResourceId id) const
+Gfx::FFI::FontFacts const* DisplayListPainterResources::font(FontResourceId id) const
 {
     return m_drawn_resources.font(id);
 }
@@ -232,13 +231,18 @@ static void apply_compositing_and_blending_operator(SkPaint& paint, Gfx::Composi
         paint.setBlender(Gfx::to_skia_blender(compositing_and_blending_operator));
 }
 
-static void set_blended_shader(SkPaint& paint, sk_sp<SkShader> shader, auto const& command)
+static bool blends_with_backdrop_of_its_own(Blend const& blend)
 {
-    if (command.isolated_backdrop_color.has_value()) {
-        auto backdrop_shader = SkShaders::Color(to_skia_color(command.isolated_backdrop_color.value()));
-        shader = SkShaders::Blend(Gfx::to_skia_blender(command.compositing_and_blending_operator), move(backdrop_shader), move(shader));
+    return blend.isolated_backdrop_color.alpha() != 0;
+}
+
+static void set_blended_shader(SkPaint& paint, sk_sp<SkShader> shader, Blend const& blend)
+{
+    if (blends_with_backdrop_of_its_own(blend)) {
+        auto backdrop_shader = SkShaders::Color(to_skia_color(blend.isolated_backdrop_color));
+        shader = SkShaders::Blend(Gfx::to_skia_blender(blend.compositing_and_blending_operator), move(backdrop_shader), move(shader));
     } else {
-        apply_compositing_and_blending_operator(paint, command.compositing_and_blending_operator);
+        apply_compositing_and_blending_operator(paint, blend.compositing_and_blending_operator);
     }
     paint.setShader(move(shader));
 }
@@ -447,7 +451,7 @@ void SkiaPainter::draw_image(FoundImage const& found_image, RustFFI::ImageDraw c
     paint.setAlphaf(draw.opacity);
     if (!draw.filter_bytes.is_empty())
         paint.setImageFilter(image_filter_from_bytes(draw.filter_bytes));
-    if (draw.isolated_backdrop_color.has_value()) {
+    if (blends_with_backdrop_of_its_own(draw.blend)) {
         auto image_shader = move(gain_map_shader);
         if (!image_shader) {
             SkMatrix matrix;
@@ -459,7 +463,7 @@ void SkiaPainter::draw_image(FoundImage const& found_image, RustFFI::ImageDraw c
         // blended result would run the backdrop through the image transform on top of its own.
         if (should_force_dark)
             image_shader = image_shader->makeWithColorFilter(force_dark_image_color_filter(source.image_frame.force_dark_as_fill));
-        set_blended_shader(paint, move(image_shader), draw);
+        set_blended_shader(paint, move(image_shader), draw.blend);
         canvas.drawRect(dst_rect, paint);
         return;
     }
@@ -468,7 +472,7 @@ void SkiaPainter::draw_image(FoundImage const& found_image, RustFFI::ImageDraw c
         paint.setColorFilter(force_dark_image_color_filter(source.image_frame.force_dark_as_fill));
     if (m_single_image_filter)
         paint.setColorFilter(m_single_image_filter->makeComposed(paint.refColorFilter()));
-    apply_compositing_and_blending_operator(paint, draw.compositing_and_blending_operator);
+    apply_compositing_and_blending_operator(paint, draw.blend.compositing_and_blending_operator);
     if (gain_map_shader) {
         paint.setShader(move(gain_map_shader));
         canvas.drawRect(dst_rect, paint);
@@ -611,9 +615,7 @@ static sk_sp<SkShader> gradient_shader(RustFFI::Gradient const& gradient, sk_sp<
     auto colors = to_skia_gradient_colors(gradient.colors);
     auto interpolation = gradient.interpolates_with_method ? to_skia_interpolation(gradient.interpolation_method) : SkGradient::Interpolation {};
     SkGradient skia_gradient { SkGradient::Colors { { colors.data(), colors.size() }, { gradient.positions.data(), gradient.positions.size() }, to_skia_tile_mode(gradient.spread_method), move(color_space) }, interpolation };
-    SkMatrix matrix;
-    if (gradient.transform.has_value())
-        matrix = to_skia_matrix(gradient.transform.value());
+    auto matrix = to_skia_matrix(gradient.transform);
     auto start = to_skia_point(gradient.start_point);
     auto end = to_skia_point(gradient.end_point);
     switch (gradient.kind) {
@@ -641,8 +643,7 @@ static sk_sp<SkShader> image_pattern_shader(SkImage& image, RustFFI::ImagePatter
     SkMatrix matrix;
     matrix.setTranslate(tile_rect.x(), tile_rect.y());
     matrix.preScale(scale_x, scale_y);
-    if (pattern.transform.has_value())
-        matrix.postConcat(to_skia_matrix(pattern.transform.value()));
+    matrix.postConcat(to_skia_matrix(pattern.transform));
     auto tile_mode_x = pattern.repeat.x ? SkTileMode::kRepeat : SkTileMode::kDecal;
     auto tile_mode_y = pattern.repeat.y ? SkTileMode::kRepeat : SkTileMode::kDecal;
     auto scaling_mode = image_frame.has_value() ? scaling_mode_for_frame(*image_frame, pattern.scaling_mode, source_rect.size(), tile_rect.size()) : pattern.scaling_mode;
@@ -700,7 +701,7 @@ Optional<SkPaint> SkiaPainter::skia_paint_of(RustFFI::FfiPaint const& fill_paint
         break;
     }
     paint.setAlphaf(paint.getAlphaf() * fill_paint.opacity);
-    set_blended_shader(paint, move(shader), fill_paint);
+    set_blended_shader(paint, move(shader), fill_paint.blend);
     if (!fill_paint.filter_bytes.is_empty())
         paint.setImageFilter(image_filter_from_bytes(fill_paint.filter_bytes));
     return paint;
@@ -739,15 +740,15 @@ struct UncachedGlyphRun {
 
 }
 
-static Optional<UncachedGlyphRun> uncached_glyph_run(Gfx::Font const& font, RustFFI::GlyphRunDraw const& draw, bool is_canvas_text)
+static Optional<UncachedGlyphRun> uncached_glyph_run(Gfx::FFI::FontFacts const& font, RustFFI::GlyphRunDraw const& draw, bool is_canvas_text)
 {
-    if (font.is_invisible())
+    if (font.request.is_invisible)
         return {};
     auto sk_font = skia_font(font, draw.scale, !is_canvas_text && draw.lcd_antialiased);
     if (!sk_font.has_value())
         return {};
     if (!is_canvas_text)
-        apply_font_smoothing(*sk_font, static_cast<FontSmoothing>(draw.font_smoothing));
+        apply_font_smoothing(*sk_font, draw.font_smoothing);
     // NB: Preserve canvas text's fractional baseline and unhinted outline geometry.
     sk_font->setHinting(SkFontHinting::kNone);
     sk_font->setForceAutoHinting(false);
@@ -759,7 +760,7 @@ static Optional<UncachedGlyphRun> uncached_glyph_run(Gfx::Font const& font, Rust
     UncachedGlyphRun run { .font = sk_font.release_value(), .glyph_ids = {}, .positions = {} };
     run.glyph_ids.ensure_capacity(draw.glyphs.size());
     run.positions.ensure_capacity(draw.glyphs.size());
-    auto font_ascent = font.pixel_metrics().ascent;
+    auto font_ascent = font.metrics.ascent;
     for (auto const& glyph : draw.glyphs) {
         run.glyph_ids.unchecked_append(static_cast<SkGlyphID>(glyph.glyph_id));
         run.positions.unchecked_append({ glyph.position.x() * draw.horizontal_scale * draw.scale, (glyph.position.y() + font_ascent) * draw.scale });
@@ -901,19 +902,12 @@ static void draw_shape(SkCanvas& canvas, RustFFI::FfiShape const& shape, SkPaint
         auto inner = to_skia_rrect(shape.inner_rounded_rect);
         auto const& outer_bounds = outer.rect();
         auto const& inner_bounds = inner.rect();
-        // An even-odd fill would also paint where the inner rect reaches outside the outer one.
-        if (blur_sigma > 0 || !outer_bounds.contains(inner_bounds)) {
-            auto ring = Op(SkPath::RRect(outer), SkPath::RRect(inner), SkPathOp::kDifference_SkPathOp);
-            VERIFY(ring.has_value());
-            canvas.drawPath(*ring, blurred(outer_bounds.center()));
-            return;
-        }
-        if (inner_bounds.left() > outer_bounds.left() && inner_bounds.top() > outer_bounds.top() && inner_bounds.right() < outer_bounds.right() && inner_bounds.bottom() < outer_bounds.bottom()) {
+        if (blur_sigma == 0 && inner_bounds.left() > outer_bounds.left() && inner_bounds.top() > outer_bounds.top() && inner_bounds.right() < outer_bounds.right() && inner_bounds.bottom() < outer_bounds.bottom()) {
             canvas.drawDRRect(outer, inner, paint);
             return;
         }
         // Skia's GPU drawDRRect leaves ghost edges where the outlines coincide. A single path cancels those edges.
-        canvas.drawPath(SkPathBuilder(SkPathFillType::kEvenOdd).addRRect(outer).addRRect(inner).setIsVolatile(true).detach(), paint);
+        canvas.drawPath(SkPathBuilder(SkPathFillType::kEvenOdd).addRRect(outer).addRRect(inner).setIsVolatile(true).detach(), blurred(outer_bounds.center()));
         return;
     }
     case RustFFI::ShapeKind::SpreadPath: {

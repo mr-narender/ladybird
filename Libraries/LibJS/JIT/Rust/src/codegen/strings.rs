@@ -146,6 +146,51 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.deferred_equality_calls.push((node, slow, comparison_use));
     }
 
+    /// `StringEqualsValue` where string 0 is the short string with the storage word `short_string`: compares the length
+    /// and the storage word of value 1 to constants.
+    pub(in crate::codegen) fn emit_short_string_equals_value(&mut self, node: NodeId, equal: bool, short_string: u64) {
+        let (lhs, rhs, output) = (self.input(node, 0), self.input(node, 1), self.output(node));
+        let string = self.temp(node, 0);
+        let (comparison_use, if_true, if_false) = self.comparison_use();
+        let (same, different) = if equal {
+            (if_true, if_false)
+        } else {
+            (if_false, if_true)
+        };
+        let slow = self.masm.new_label();
+        let layout = self.runtime.layout;
+        self.masm.branch64(Condition::Equal, lhs, rhs, same);
+        self.branch_on_tag(Condition::NotEqual, rhs, value::STRING_TAG, string, different);
+        self.emit_unbox_cell(string, rhs);
+        let length = (short_string & ak::SHORT_STRING_LENGTH_MASK as u64) >> layout.utf16_short_string_length_shift;
+        self.masm.branch32_memory_imm(
+            Condition::NotEqual,
+            &Address::new(string, layout.primitive_string_length as i32),
+            length as i32,
+            different,
+        );
+        self.branch_if_string_is_deferred(string, slow);
+        self.masm
+            .load64(string, &Address::new(string, layout.primitive_string_storage as i32));
+        self.masm
+            .branch64_imm(Condition::Equal, string, short_string.cast_signed(), same);
+        // Short strings with other words are different. The runtime compares the others.
+        self.masm
+            .branch_test32(Condition::Zero, string, u32::from(layout.utf16_short_string_flag), slow);
+        match comparison_use {
+            ComparisonUse::Value { done } => {
+                self.masm.bind(different);
+                self.masm.move_imm64(output, u64::from(!equal));
+                self.masm.jump(done);
+                self.masm.bind(same);
+                self.masm.move_imm64(output, u64::from(equal));
+                self.masm.bind(done);
+            }
+            ComparisonUse::Branch { if_true, if_false } => self.jump_to(if equal { if_false } else { if_true }),
+        }
+        self.deferred_equality_calls.push((node, slow, comparison_use));
+    }
+
     /// What the comparison being emitted does with its result, and the
     /// labels it goes to where it is true and where it is false.
     fn comparison_use(&mut self) -> (ComparisonUse, Label, Label) {
@@ -169,8 +214,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
 
         self.masm.branch64(Condition::Equal, lhs, rhs, equal);
         self.extract_and_branch_on_tag(Condition::Equal, lhs, value::OBJECT_TAG, scratch, different);
-        self.masm
-            .branch32_imm(Condition::NotEqual, scratch, i32::from(value::INT32_TAG), slow);
+        self.branch_on_extracted_tag(Condition::NotEqual, scratch, value::INT32_TAG, slow);
         self.branch_on_tag(Condition::NotEqual, rhs, value::INT32_TAG, scratch, slow);
         match comparison_use {
             ComparisonUse::Value { done } => {
@@ -248,9 +292,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// Loads the code unit at `index` (an int32 in bounds) of the string at
     /// `string` (a `PrimitiveString` pointer), whose characters are
     /// readable, into `code_unit`, like the interpreter's
-    /// `load_primitive_string_utf16_code_unit()`: from the bytes of an inline
-    /// or a short string, or the ASCII or UTF-16 storage of a long or a
-    /// static one.
+    /// `load_primitive_string_utf16_code_unit()`. The characters can be
+    /// inline in the cell or in the storage word, or in a long or static
+    /// allocation.
     fn emit_string_code_unit(&mut self, string: Gpr, index: Gpr, code_unit: Gpr) {
         let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
@@ -329,9 +373,16 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             self.masm.bind(not_static);
         }
 
-        // The bytes of short strings follow their count in the storage word.
+        // A short string holds its first unit at the next aligned byte or u16 after the tag.
+        let short_wide = self.masm.new_label();
+        self.masm
+            .branch_test32(Condition::NonZero, code_unit, ak::SHORT_UTF16_FLAG as u32, short_wide);
         let unit = M::address_with_extended_index32(string, index, Scale::One, storage + 1);
         self.masm.load8(code_unit, &unit);
+        self.masm.jump(done);
+        self.masm.bind(short_wide);
+        let unit = M::address_with_extended_index32(string, index, Scale::Two, storage + 2);
+        self.masm.load16(code_unit, &unit);
         self.masm.bind(done);
     }
 
@@ -435,8 +486,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         ];
         for (tag, string) in tags {
             let next = self.masm.new_label();
-            self.masm
-                .branch32_imm(Condition::NotEqual, scratch, i32::from(tag), next);
+            self.branch_on_extracted_tag(Condition::NotEqual, scratch, tag, next);
             self.move_value(output, string);
             self.masm.jump(done);
             self.masm.bind(next);
@@ -486,7 +536,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let value = self.input(node, 0);
         let output = self.output(node);
         let (is, is_not, done) = (self.masm.new_label(), self.masm.new_label(), self.masm.new_label());
-        self.masm.shr64_imm(scratch, value, value::TAG_SHIFT);
+        self.extract_tag(scratch, value);
         let tag = |kind| match kind {
             TypeofKind::String => Some(value::STRING_TAG),
             TypeofKind::Symbol => Some(value::SYMBOL_TAG),
@@ -495,17 +545,13 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             _ => None,
         };
         if let Some(tag) = tag(kind) {
-            self.masm.branch32_imm(Condition::Equal, scratch, i32::from(tag), is);
+            self.branch_on_extracted_tag(Condition::Equal, scratch, tag, is);
             self.masm.jump(is_not);
         } else if kind == TypeofKind::Number {
-            self.masm
-                .branch32_imm(Condition::Equal, scratch, i32::from(crate::ir::value::INT32_TAG), is);
+            self.branch_on_extracted_tag(Condition::Equal, scratch, value::INT32_TAG, is);
             // NB: Canonical NaN has the tag bits other values have set.
-            self.masm
-                .branch32_imm(Condition::Equal, scratch, i32::from(value::BASE_TAG), is);
-            self.masm.and32_imm(scratch, scratch, u32::from(value::BASE_TAG));
-            self.masm
-                .branch32_imm(Condition::NotEqual, scratch, i32::from(value::BASE_TAG), is);
+            self.branch_on_extracted_tag(Condition::Equal, scratch, value::BASE_TAG, is);
+            self.branch_on_base_tag_bits(Condition::NotEqual, scratch, is);
             self.masm.jump(is_not);
         } else {
             // Undefined, null and objects, by their flags.
@@ -514,24 +560,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 TypeofKind::Object => (is_not, is),
                 _ => (is_not, is_not),
             };
-            self.masm.branch32_imm(
-                Condition::Equal,
-                scratch,
-                i32::from(crate::ir::value::UNDEFINED_TAG),
-                undefined_is,
-            );
-            self.masm.branch32_imm(
-                Condition::Equal,
-                scratch,
-                i32::from(crate::ir::value::NULL_TAG),
-                null_is,
-            );
-            self.masm.branch32_imm(
-                Condition::NotEqual,
-                scratch,
-                i32::from(crate::ir::value::OBJECT_TAG),
-                is_not,
-            );
+            self.branch_on_extracted_tag(Condition::Equal, scratch, value::UNDEFINED_TAG, undefined_is);
+            self.branch_on_extracted_tag(Condition::Equal, scratch, value::NULL_TAG, null_is);
+            self.branch_on_extracted_tag(Condition::NotEqual, scratch, value::OBJECT_TAG, is_not);
             if kind == TypeofKind::Undefined && !self.htmldda_objects_may_exist() {
                 // NB: Without `[[IsHTMLDDA]]` objects, no object is "undefined".
                 self.masm.jump(is_not);

@@ -4,12 +4,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::painting::first_line::LineStyles;
 use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::record::paint::text_decoration::TextDecorationSet;
 use crate::painting::record::paint::text_emphasis::EmphasisMarkRun;
 use crate::painting::record::trace::Observer;
 
 use crate::css::computed_value_views::ComputedValuesView;
+use crate::css::css_enums::keyword;
 use crate::css::css_pixels::{CssPixelRect, CssPixels};
 use crate::css::svg_paint::svg_paint_color;
 use crate::layout::node_data::{NodeFlag, NodeSlotId};
@@ -23,6 +25,7 @@ use crate::painting::record::PaintRecorder;
 use crate::painting::record::inputs::CaretTarget;
 use crate::painting::selection::{HighlightPseudoElement, SearchTextHighlights, SelectionRange};
 use crate::painting::space::Space;
+use crate::painting::style_queries::system_color;
 use crate::painting::text_fragment::{self, SelectionOffsets};
 use libgfx_rust::path::Path;
 use libgfx_rust::{
@@ -326,10 +329,11 @@ fn highlight_style<O: Observer>(
         HighlightLayer::TextFragmentIndication => Arc::new(SelectionStyleAnswer {
             facts: crate::painting::host::FfiSelectionStyleFacts {
                 colors_authored: true,
-                background_color: recorder.inputs.mark_color,
-                text_color: crate::painting::display_list::commands::OptionalColor::some(
-                    recorder.inputs.mark_text_color,
-                ),
+                background_color: system_color(keyword::MARK, false),
+                text_color: crate::painting::display_list::commands::OptionalColor::some(system_color(
+                    keyword::MARKTEXT,
+                    false,
+                )),
                 ..Default::default()
             },
             shadows: Vec::new(),
@@ -353,13 +357,17 @@ fn compute_render_spans<O: Observer>(
         if fragment.glyph_run.is_none() {
             continue;
         }
-        let Some(parent_style) = arena.node_style_if_live(fragment.style_source) else {
+        let line_styles = LineStyles::of_fragment(arena, block, fragment);
+        let Some(parent_style) = line_styles.style(fragment.style_source) else {
             continue;
         };
+        let first_line_opacity = line_styles.first_line_opacity();
         let parent_retains_animated_content =
             arena.node_flags_if_live(fragment.style_source) & NodeFlag::HasAnimatedOpacityOrTransform as u32 != 0;
         if parent_style.visibility() != crate::css::css_enums::visibility::VISIBLE
-            || (paints_under_own_effects && parent_style.effects().opacity == 0.0 && !parent_retains_animated_content)
+            || (paints_under_own_effects
+                && (first_line_opacity == 0.0
+                    || (parent_style.effects().opacity == 0.0 && !parent_retains_animated_content)))
         {
             continue;
         }
@@ -658,7 +666,9 @@ pub(crate) fn paint_fragments<O: Observer>(recorder: &mut PaintRecorder<'_, O>, 
         };
         let side = recorder.source.committed_side_data(block);
         let fragment = &side.fragments()[span.fragment_index as usize];
-        let style = recorder.source.node_style_if_live(fragment.style_source).unwrap();
+        let style = LineStyles::of_fragment(recorder.source, block, fragment)
+            .style(fragment.style_source)
+            .unwrap();
         let text = style.inherited_text();
         if text.webkit_text_stroke_width <= 0.0 {
             continue;
@@ -1173,9 +1183,8 @@ fn paint_text_shadow<O: Observer>(
     // shadow filter that TextShadowPainter puts on the text's layer.
     // Shadow layers are ordered front-to-back, so we paint them in reverse.
     let (layers, shadows_bounding_rect) = text_shadow_layers_and_bounds(shadow_layers, fragment_device_rect, scale);
-    let font_smoothing = recorder
-        .source
-        .node_style_if_live(fragment.style_source)
+    let font_smoothing = LineStyles::of_fragment(recorder.source, block, fragment)
+        .style(fragment.style_source)
         .unwrap()
         .inherited_text()
         .font_smoothing;
@@ -1396,7 +1405,6 @@ fn paint_text_fragment<O: Observer>(
         recorder.recorder.draw_rect(
             fragment_absolute_device_rect,
             Color::from_rgb(0, 255, 0),
-            false,
             ForceDarkRole::None,
         );
         let one = crate::css::css_pixels::CssPixels::from_integer(1);
@@ -1415,7 +1423,6 @@ fn paint_text_fragment<O: Observer>(
             Color::from_rgb(255, 0, 0),
             1,
             libgfx_rust::LineStyle::Solid,
-            Color::TRANSPARENT,
             ForceDarkRole::None,
         );
     }
@@ -1433,7 +1440,9 @@ fn paint_text_fragment<O: Observer>(
         orientation,
         glyph_bounding_rect,
     } = glyph_run_emission(fragment, run, fragment_absolute_rect, fragment_device_rect, scale);
-    let style = recorder.source.node_style_if_live(fragment.style_source).unwrap();
+    let style = LineStyles::of_fragment(recorder.source, block, fragment)
+        .style(fragment.style_source)
+        .unwrap();
     let text = style.inherited_text();
     let font_smoothing = text.font_smoothing;
     let stroke_width = if span.highlights.is_empty() {
@@ -1616,6 +1625,17 @@ fn span_decoration_box(
     decoration_box
 }
 
+pub(super) fn caret_is_in<O: Observer>(
+    recorder: &PaintRecorder<'_, O>,
+    block: NodeSlotId,
+    owner: Option<NodeSlotId>,
+) -> bool {
+    recorder
+        .inputs
+        .caret
+        .is_some_and(|caret| caret.target == CaretTarget::InBlock { block, owner })
+}
+
 // Paints the caret when it sits in a fragment owned by `owner`; the block itself
 // (owner == None) also handles blank lines and empty editable elements.
 pub(crate) fn paint_cursor<O: Observer>(
@@ -1626,7 +1646,7 @@ pub(crate) fn paint_cursor<O: Observer>(
     let Some(caret) = recorder.inputs.caret else {
         return;
     };
-    if caret.target != (CaretTarget::InBlock { block, owner }) || !recorder.window_is_focused() {
+    if !caret_is_in(recorder, block, owner) || !recorder.window_is_focused() {
         return;
     }
     let color = caret.color;

@@ -55,6 +55,12 @@
         --control-hover: rgba(0, 0, 0, 0.075);
         --control-pressed: rgba(0, 0, 0, 0.09);
         --segment: #ffffff;
+        --search-fill: #e2e2e7;
+        --track: #ececf0;
+        --field-depth: inset 0 1.5px 3px rgba(23, 25, 36, 0.07), 0 1px white;
+        --track-depth: inset 0 1px 2px rgba(0, 0, 0, 0.07);
+        --highlight: inset 0 1px white;
+        --segment-shadow: 0 1px 2px rgba(21, 24, 40, 0.14);
         --hover-faint: rgba(0, 0, 0, 0.04);
         --surface: #fbfbfc;
         --tile: #f3f3f5;
@@ -73,10 +79,10 @@
         --brand: #6a39db;
         --switch-off: #bcbcc2;
         --preview-tab: #ffffff;
-        --preview-tab-inactive: #cfcfd4;
-        --preview-tab-current: #bdbdc3;
+        --preview-tab-inactive: #b7b7bf;
+        --preview-strip-base: #dcdce0;
         --preview-field: #e6e6e9;
-        --preview-sidebar-field: #ffffff;
+        --preview-sidebar-field: #e7e7ea;
         --choice: var(--primary);
         --choice-fill: rgba(10, 102, 208, 0.08);
     }
@@ -94,6 +100,12 @@
         --control-hover: rgba(255, 255, 255, 0.12);
         --control-pressed: rgba(255, 255, 255, 0.14);
         --segment: #48484e;
+        --search-fill: #19191c;
+        --track: #19191c;
+        --field-depth: inset 0 1.5px 3px rgba(7, 7, 9, 0.25), 0 1px rgba(255, 255, 255, 0.13);
+        --track-depth: inset 0 1px 2px rgba(0, 0, 0, 0.27);
+        --highlight: inset 0 1px rgba(255, 255, 255, 0.16);
+        --segment-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
         --hover-faint: rgba(255, 255, 255, 0.04);
         --surface: #333336;
         --tile: #2c2c2f;
@@ -112,10 +124,10 @@
         --brand: #7a4ce6;
         --switch-off: #48484e;
         --preview-tab: #2e2e31;
-        --preview-tab-inactive: #4a4a50;
-        --preview-tab-current: #5b5b61;
-        --preview-field: #3a3a3e;
-        --preview-sidebar-field: #55555b;
+        --preview-tab-inactive: #56565c;
+        --preview-strip-base: #141416;
+        --preview-field: #19191c;
+        --preview-sidebar-field: #1f1f22;
         --choice: #3d8bff;
         --choice-fill: rgba(61, 139, 255, 0.16);
     }
@@ -202,6 +214,11 @@ button.secondary-button {
     cursor: pointer;
 }
 
+/* Raised controls lose their highlight when pressed. Focus rings replace the shading. */
+:is(button.primary-button, button.secondary-button, select):not(:active, :focus-visible, :disabled) {
+    box-shadow: var(--highlight);
+}
+
 button.primary-button {
     color: white;
     background-color: var(--primary);
@@ -216,7 +233,8 @@ button.primary-button:active {
     background-color: var(--primary-pressed);
 }
 
-button.primary-button:disabled {
+button.primary-button:disabled,
+button.secondary-button:disabled {
     color: var(--muted);
     background-color: var(--control);
     cursor: default;
@@ -227,12 +245,35 @@ button.secondary-button {
     background-color: var(--control);
 }
 
-button.secondary-button:hover {
+button.secondary-button:enabled:hover {
     background-color: var(--control-hover);
 }
 
-button.secondary-button:active {
+button.secondary-button:enabled:active {
     background-color: var(--control-pressed);
+}
+
+button.link-button {
+    height: auto;
+    margin: 0;
+    padding: 2px 4px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text);
+    cursor: pointer;
+}
+
+button.link-button:not(:disabled):hover {
+    text-decoration: underline;
+}
+
+button.link-button:disabled {
+    opacity: 0.5;
+    cursor: default;
 }
 
 button:focus-visible,
@@ -250,6 +291,7 @@ input[type="number"],
 input[type="search"],
 input[type="text"],
 input[type="url"],
+textarea,
 select {
     color: var(--text);
     background-color: var(--control);
@@ -264,10 +306,21 @@ select {
     border-radius: 7px;
 }
 
+textarea {
+    height: auto;
+    padding: 6px 10px;
+    resize: vertical;
+}
+
+:is(input[type="number"], input[type="search"], input[type="text"], input[type="url"], textarea):where(:not(:focus)) {
+    box-shadow: var(--field-depth);
+}
+
 input[type="number"]:focus,
 input[type="search"]:focus,
 input[type="text"]:focus,
 input[type="url"]:focus,
+textarea:focus,
 select:focus-visible {
     background-color: var(--page);
     outline: none;
@@ -289,6 +342,7 @@ select:not(:disabled) {
 input[type="number"]:where(:not(:disabled, :focus)):hover,
 input[type="search"]:where(:not(:disabled, :focus)):hover,
 input[type="text"]:where(:not(:disabled, :focus)):hover,
+textarea:where(:not(:disabled, :focus)):hover,
 input[type="url"]:where(:not(:disabled, :focus)):hover,
 select:where(:not(:disabled, :focus-visible)):hover {
     background-color: var(--control-hover);
@@ -404,7 +458,8 @@ input[type="checkbox"][switch]:checked::before {
     display: inline-flex;
     padding: 2px;
     border-radius: 7px;
-    background: var(--control);
+    background: var(--track);
+    box-shadow: var(--track-depth);
 }
 
 .segmented label {
@@ -432,7 +487,7 @@ input[type="checkbox"][switch]:checked::before {
 
 .segmented label:has(input:checked) {
     background: var(--segment);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+    box-shadow: var(--highlight), var(--segment-shadow);
 }
 
 .segmented label:has(input:focus-visible) {
@@ -441,12 +496,71 @@ input[type="checkbox"][switch]:checked::before {
         0 0 0 3px var(--focus-ring);
 }
 
+@media (prefers-contrast: more), (forced-colors: active) {
+    :root {
+        --highlight: none;
+        --field-depth: none;
+        --track-depth: none;
+    }
+
+    :is(
+        button.primary-button,
+        button.secondary-button,
+        select,
+        textarea,
+        input[type="number"],
+        input[type="text"],
+        input[type="url"],
+        input[type="search"],
+        .segmented label:has(input:checked)
+    ) {
+        outline: 1px solid CanvasText;
+        outline-offset: -1px;
+    }
+
+    .segmented label:has(input:checked) {
+        box-shadow: none;
+    }
+
+    :is(button.primary-button, button.secondary-button, select, textarea, input):focus-visible,
+    .segmented label:has(input:focus-visible) {
+        box-shadow: inset 0 0 0 1px CanvasText;
+        outline: 2px solid Highlight;
+        outline-offset: 2px;
+    }
+}
+
+@media (forced-colors: active) {
+    :root {
+        --track: ButtonFace;
+        --segment: Highlight;
+        --search-fill: Field;
+    }
+
+    .segmented label:has(input:checked) {
+        color: HighlightText;
+    }
+}
+
 /* The tab layout cards share the row equally, however many there are. */
 .tab-options {
     display: grid;
     grid-auto-flow: column;
     grid-auto-columns: minmax(0, 1fr);
-    gap: 8px;
+    gap: 10px;
+    --sample-page: #fff;
+    --sample-ink: #c6c7cb;
+    --sample-title: #83848b;
+}
+
+.tab-options.dark-sample {
+    --sample-page: #1c1c1f;
+    --sample-ink: #48484e;
+    --sample-title: #9999a2;
+}
+
+.sidebar-right input[value="vertical"] + .vertical-preview {
+    flex-direction: row-reverse;
 }
 
 .tab-option {
@@ -457,16 +571,33 @@ input[type="checkbox"][switch]:checked::before {
 }
 
 .tab-option-label {
-    padding: 0 2px;
+    text-align: center;
+    font-size: 12px;
+    overflow-wrap: anywhere;
 }
 
 .tab-preview {
     display: flex;
-    height: 72px;
+    height: 86px;
     border-radius: 6px;
     overflow: hidden;
-    background: var(--page);
+    background: var(--sample-page);
     box-shadow: 0 0 0 1px var(--separator);
+    --preview-chrome: color-mix(in srgb, var(--preview-tab), var(--preview-tint, var(--preview-tab)) 9%);
+    --preview-strip: color-mix(in srgb, var(--preview-strip-base), var(--preview-tint, var(--preview-strip-base)) 12%);
+}
+
+.horizontal-preview::after,
+.preview-main::after {
+    content: "";
+    flex: 1;
+    margin: 10px 14%;
+    background:
+        linear-gradient(var(--sample-title), var(--sample-title)) left top / 52% 5px,
+        linear-gradient(var(--sample-ink), var(--sample-ink)) left 11px / 100% 3px,
+        linear-gradient(var(--sample-ink), var(--sample-ink)) left 18px / 90% 3px,
+        linear-gradient(var(--sample-ink), var(--sample-ink)) left 25px / 65% 3px;
+    background-repeat: no-repeat;
 }
 
 .horizontal-preview {
@@ -479,7 +610,7 @@ input[type="checkbox"][switch]:checked::before {
     gap: 4px;
     height: 15px;
     padding: 0 8px;
-    background: var(--separator);
+    background: var(--preview-strip);
 }
 
 .preview-strip i {
@@ -495,7 +626,10 @@ input[type="checkbox"][switch]:checked::before {
     height: 10px;
     margin-bottom: 0;
     border-radius: 3px 3px 0 0;
-    background: var(--preview-tab);
+    background: var(--preview-chrome);
+    box-shadow:
+        inset 0 1px rgba(170, 178, 195, 0.5),
+        0 1px 3px rgba(0, 0, 0, 0.2);
 }
 
 .preview-toolbar {
@@ -503,7 +637,8 @@ input[type="checkbox"][switch]:checked::before {
     align-items: center;
     height: 13px;
     padding: 0 8px;
-    background: var(--page);
+    background: var(--preview-chrome);
+    position: relative;
     border-bottom: 1px solid var(--separator);
 }
 
@@ -514,14 +649,30 @@ input[type="checkbox"][switch]:checked::before {
     background: var(--preview-field);
 }
 
+input[value="vertical"] + .vertical-preview {
+    position: relative;
+    padding-top: 13px;
+    box-sizing: border-box;
+}
+
+.vertical-preview .preview-toolbar {
+    position: absolute;
+    inset: 0 0 auto;
+    padding-inline-start: 32%;
+}
+
+.vertical-preview .preview-toolbar i {
+    background: var(--preview-sidebar-field);
+}
+
 .preview-sidebar {
     display: flex;
     flex-direction: column;
     gap: 4px;
-    width: 40px;
-    padding: 16px 6px 0;
+    width: 29%;
+    padding: 6px 6px 0;
     box-sizing: border-box;
-    background: var(--separator);
+    background: var(--preview-strip);
 }
 
 .preview-sidebar i {
@@ -531,12 +682,13 @@ input[type="checkbox"][switch]:checked::before {
 }
 
 .preview-sidebar i.active {
-    background: var(--preview-tab-current);
+    background: var(--preview-chrome);
 }
 
 /* With everything in the sidebar, the address field sits at the top of the sidebar, above its tabs. */
 .preview-sidebar:has(> b) {
-    padding-top: 6px;
+    padding-top: 12px;
+    background: linear-gradient(var(--preview-chrome) 24px, var(--separator) 24px 25px, var(--preview-strip) 25px);
 }
 
 .preview-sidebar b {
@@ -544,6 +696,17 @@ input[type="checkbox"][switch]:checked::before {
     margin-bottom: 4px;
     border-radius: 3px;
     background: var(--preview-sidebar-field);
+}
+
+@media (prefers-contrast: no-preference) and (forced-colors: none) {
+    .preview-sidebar i.active {
+        box-shadow: var(--highlight), var(--segment-shadow);
+    }
+
+    .preview-toolbar i,
+    .preview-sidebar b {
+        box-shadow: var(--field-depth);
+    }
 }
 
 .preview-main {

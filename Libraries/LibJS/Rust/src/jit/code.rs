@@ -14,6 +14,7 @@ use libgc_api::Trace;
 pub use libjs_abi::INLINED_CALL_SITE_BIT;
 use libjs_jit::artifact::{Artifact, FrameView, Layout, Patch, SiteView};
 use libjs_jit::bytecode::{EnvironmentCoordinate, decode_instruction};
+pub use libjs_jit::code::JitStatus as EntryStatus;
 use libjs_jit::code::{EmbeddedCell, ExitKind};
 use libjs_jit::relocation::{self, CellEncoding};
 
@@ -38,20 +39,6 @@ use crate::layout::property_lookup_cache::PropertyLookupCacheEntryType;
 use crate::layout::realm::Realm;
 use crate::layout::shape::Shape;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
-
-/// The status word of what JIT code returns, `libjs_jit::code::JitStatus`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u64)]
-pub enum EntryStatus {
-    /// `value` is the encoded return value. The frame is still the running execution context; the caller pops it like
-    /// the interpreter's Return.
-    Returned = 0,
-    /// Continue interpreting the running execution context at its program counter: an exit wrote the frame state
-    /// back, or a slow path routed an exception to a handler.
-    Resume = 1,
-    /// An exception propagates out of the interpreter invocation, like a slow path returning a negative control word.
-    ExitInterpreter = 2,
-}
 
 /// What JIT code returns, in two registers by the SysV and AAPCS64 ABIs.
 #[repr(C)]
@@ -139,15 +126,15 @@ pub fn speculated_cache_size(cache: &PropertyLookupCache) -> u8 {
 }
 
 /// The property lookup cache that the instruction at `pc` of `bytecode` speculates on (see
-/// `Instruction::speculated_property_lookup_cache()`), if it has one.
+/// `Instruction::property_lookup_cache()`), if it has one.
 fn speculated_property_lookup_cache_index(bytecode: &[u8], pc: u32) -> Option<u32> {
     // NB: A zone takes no memory before it gives some out, and it gives out memory only for the array of an
-    //     instruction, which no instruction that speculates on a property lookup cache has.
+    //     instruction, which no instruction with a property lookup cache has.
     let zone = Zone::new(DECODED_ARRAY_LIMIT, c"LibJS decoded instruction");
     decode_instruction(bytecode, pc, &zone)
         .ok()?
         .instruction
-        .speculated_property_lookup_cache()
+        .property_lookup_cache()
 }
 
 /// The most memory the array of one decoded instruction takes.
@@ -835,10 +822,14 @@ pub(crate) struct ImportLoads {
 /// it.
 pub const EXIT_COUNT_BEFORE_DISCARD: u32 = 10;
 
-/// After this many exits, JIT code is discarded sooner, once a frame runs a loop in the interpreter from where it
-/// reaches no on-stack replacement entry of the code. Code that exits and leaves frames looping in the interpreter
-/// costs more than code that exits as often elsewhere.
-pub const EXIT_COUNT_BEFORE_DISCARD_FROM_LOOP: u32 = 5;
+/// After this many exits, JIT code is discarded even while its replacement is being compiled (see
+/// `tier_up::compile_replacement()`): code that exits at every call costs more than the interpreter.
+pub const EXIT_COUNT_BEFORE_DISCARD_WHILE_REPLACING: u32 = 2 * EXIT_COUNT_BEFORE_DISCARD;
+
+/// After this many exits, JIT code is compiled again sooner, once a frame runs a loop in the interpreter from where it
+/// reaches no on-stack replacement entry of the code (see `tier_up::compile_replacement()`). Code that exits and leaves
+/// frames looping in the interpreter costs more than code that exits as often elsewhere.
+pub const EXIT_COUNT_BEFORE_REPLACEMENT_FROM_LOOP: u32 = 5;
 
 /// After this many tier-up checks of the frame that JIT code last exited into, at back edges from where it reaches no
 /// on-stack replacement entry, the code is discarded even if it exited fewer times: a long call that exited once into
@@ -964,6 +955,22 @@ impl Executable {
         self.jit_state().exit_sites.borrow().clone()
     }
 
+    /// Notes that an object left a shape that the executable's code relied on objects to keep.
+    pub(super) fn note_unstable_shape(&self) {
+        self.add_jit_exit_site((0, ExitKind::UnstableShape), None);
+    }
+
+    /// Whether code of the executable may rely on objects keeping the shapes that no object left yet (see
+    /// `Dependency::StableShape`). What broke that once, like a constructor that is done with its first object only
+    /// after code that uses it is compiled, tends to happen again in the next run.
+    pub(super) fn may_rely_on_stable_shapes(&self) -> bool {
+        !self
+            .jit_state()
+            .exit_sites
+            .borrow()
+            .contains(&(0, ExitKind::UnstableShape))
+    }
+
     /// Recompiles skip speculations that already failed. A shape check can try again once its property
     /// lookup cache has grown past both the local failure and any failure remembered from another run
     /// (see `jit_hints::keeps_shape_exit()`).
@@ -986,7 +993,7 @@ impl Executable {
     }
 
     /// The property lookup cache that the instruction at `pc` speculates on (see
-    /// `Instruction::speculated_property_lookup_cache()`), if it has one.
+    /// `Instruction::property_lookup_cache()`), if it has one.
     fn speculated_property_lookup_cache(&self, pc: u32) -> Option<&PropertyLookupCache> {
         let index = speculated_property_lookup_cache_index(self.bytecode(), pc)?;
         self.property_lookup_caches().get(index as usize)
@@ -1227,10 +1234,7 @@ impl Executable {
             && !state.refused_once_detached.get()
         {
             vm.jit.count_coverage(reason.coverage_key());
-            self.set_jit_compile_state(CompileState::None);
-            self.head
-                .tier_up_budget
-                .set(super::tier_up::initial_tier_up_budget(&vm.jit));
+            self.set_state_without_jit_code(vm, super::tier_up::initial_tier_up_budget(&vm.jit));
             return;
         }
         vm.jit.count_coverage("discard");
@@ -1263,7 +1267,27 @@ impl Executable {
             super::tier_up::refuse_jit_compile(vm, self, reason);
             return;
         }
-        self.set_jit_compile_state(CompileState::None);
-        self.head.tier_up_budget.set(super::tier_up::recompile_budget(&vm.jit));
+        self.set_state_without_jit_code(vm, super::tier_up::recompile_budget(&vm.jit));
+    }
+
+    /// Counts an exit from `code`, which the executable was compiled to, and returns whether the code is installed and
+    /// exited too often to stay in use. Code whose replacement is being compiled may exit more often.
+    pub(super) fn count_exit_and_check_limit(&self, vm: &Vm, code: &JitCode) -> bool {
+        let exit_count = code.count_exit();
+        exit_count >= EXIT_COUNT_BEFORE_DISCARD
+            && self.jit_compile_state() == CompileState::Installed
+            && (exit_count >= EXIT_COUNT_BEFORE_DISCARD_WHILE_REPLACING || !vm.jit.has_compile_job_of(self))
+    }
+
+    /// Has the executable, whose JIT code was detached, wait for the code that is compiled to replace it, if any, and
+    /// compile again after `tier_up_budget` otherwise.
+    fn set_state_without_jit_code(&self, vm: &Vm, tier_up_budget: i32) {
+        if vm.jit.has_compile_job_of(self) {
+            self.set_jit_compile_state(CompileState::Queued);
+            self.head.tier_up_budget.set(super::tier_up::QUEUED_BUDGET);
+        } else {
+            self.set_jit_compile_state(CompileState::None);
+            self.head.tier_up_budget.set(tier_up_budget);
+        }
     }
 }

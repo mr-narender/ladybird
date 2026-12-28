@@ -12,12 +12,6 @@
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
 #include <LibWebView/Forward.h>
 
-namespace WebView {
-
-struct ExtensionTabsAction;
-
-}
-
 // The Hub's side of the content scripts of extensions.
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/content_scripts
 //
@@ -66,6 +60,9 @@ void extension_did_unload(Extension const&);
 // Calls the callback for each active document in which the content scripts of the extension run, with the page that
 // hosts it and its navigable.
 void for_each_document(Extension const&, Function<void(WebContentPage&, CanonicalNavigable const&)> const&);
-void for_each_messaging_context(Extension const&, Function<void(WebContentPage&, CanonicalNavigable const&, String const&)> const&);
+
+// The active documents in the tab that tabs.sendMessage() or tabs.connect() addresses: those with content scripts or user
+// scripts of the extension, each with the ID of its context, and the extension's own, except for the sender.
+void for_each_message_target(Extension const&, Web::HTML::CrossProcessId sender_document_id, CanonicalTraversable const&, ExtensionTabsAction const&, Function<void(WebContentPage&, Web::HTML::CrossProcessId, Optional<String> context_id)> const&);
 
 }

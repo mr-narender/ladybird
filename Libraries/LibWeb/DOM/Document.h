@@ -24,7 +24,6 @@
 #include <AK/Utf16View.h>
 #include <AK/Vector.h>
 #include <AK/WeakPtr.h>
-#include <LibCompositing/Scrolling/AsyncScrollingState.h>
 #include <LibCore/Forward.h>
 #include <LibCore/SharedVersion.h>
 #include <LibGC/Weak.h>
@@ -451,6 +450,8 @@ public:
     void invalidate_style_for_viewport_change(CSSPixelSize previous_viewport_size);
     // Restyle the elements whose style computed from what `changes` names of the document's environment.
     void record_style_environment_change(StyleEnvironmentChange changes);
+    // Whether an element's style or a media rule reads the size of the viewport.
+    bool style_follows_viewport(Layout::BegunRead const&);
     void add_element_with_viewport_dependent_style(Element& element) { m_elements_with_viewport_dependent_style.set(element); }
     bool suppresses_attribute_style_invalidation() const { return m_suppresses_attribute_style_invalidation; }
     void set_suppresses_attribute_style_invalidation(bool suppresses) { m_suppresses_attribute_style_invalidation = suppresses; }
@@ -493,6 +494,9 @@ public:
     [[nodiscard]] CommitMessages& commit_messages() { return *m_commit_messages; }
 
     void invalidate_layout_tree(InvalidateLayoutTreeReason);
+
+    // Lets go of the layout tree of a hidden document, and of what it was painted with, until something needs them again.
+    void release_rendering_while_hidden();
 
     void tear_down_layout_tree_for_svg_image_document();
 
@@ -906,8 +910,9 @@ public:
 
     void start_observing_video_viewport_intersection(HTML::HTMLVideoElement&);
     void stop_observing_video_viewport_intersection(HTML::HTMLVideoElement&);
-    // Whether the last update of intersection observations found the video near enough to the viewport to be shown.
-    bool video_intersects_viewport(HTML::HTMLVideoElement const&) const;
+    // Whether the last update of intersection observations found the video near enough to the viewport to be shown, or
+    // nothing if no update has observed it yet.
+    Optional<bool> video_intersects_viewport(HTML::HTMLVideoElement const&) const;
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#unload-counter
     u32 unload_counter() const { return m_document_core.unload_counter; }

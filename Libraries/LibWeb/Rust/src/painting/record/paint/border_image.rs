@@ -6,7 +6,6 @@
 
 use crate::css::computed_value_types::ComputedStyleValueHandle;
 use crate::css::style_value::BorderImageSlicePayload;
-use crate::painting::display_list::recorder::ImageBlend;
 use crate::painting::paint_read::PaintRead;
 use crate::painting::record::trace::Observer;
 
@@ -16,7 +15,7 @@ use crate::css::css_pixels::{CssPixelFraction, CssPixels};
 use crate::css::css_pixels::{CssPixelRect, CssPixelSize};
 use crate::css::style_value::StyleValueData;
 use crate::layout::node_data::NodeSlotId;
-use crate::painting::display_list::commands::Repeat;
+use crate::painting::display_list::commands::{Blend, Repeat};
 use crate::painting::drawn_image::DrawnImage;
 use crate::painting::force_dark::ForceDarkRole;
 use crate::painting::host::FfiLayerImageList;
@@ -103,13 +102,13 @@ fn rounded_repeated_border_image_tile_size(
     tile_size
 }
 
-/// Where the tiles of one piece of a border image go: the first tile, the step from one tile to the next, and how many
-/// tiles there are in each axis where that's limited.
+/// Where the tiles of one piece of a border image go: the first tile, the step from one tile to the next, the part of
+/// the piece the tiles are painted in, and the axes they repeat along.
 struct SliceTiling {
     first_tile: FloatRect,
     step: FloatSize,
-    count_x: Option<u32>,
-    count_y: Option<u32>,
+    painted_rect: FloatRect,
+    repeat: Repeat,
 }
 
 fn slice_tiling(dest_rect: IntRect, device_tile_size: FloatSize, repeat_x: u8, repeat_y: u8) -> Option<SliceTiling> {
@@ -191,11 +190,23 @@ fn slice_tiling(dest_rect: IntRect, device_tile_size: FloatSize, repeat_x: u8, r
         }
     }
 
+    let mut painted_rect = dest_rect.to_float();
+    if let Some(tile_count_x) = tile_count_x {
+        painted_rect.x = start_x;
+        painted_rect.width = (tile_count_x as f32 - 1.0) * tile_step.width + device_tile_size.width;
+    }
+    if let Some(tile_count_y) = tile_count_y {
+        painted_rect.y = start_y;
+        painted_rect.height = (tile_count_y as f32 - 1.0) * tile_step.height + device_tile_size.height;
+    }
     Some(SliceTiling {
         first_tile: FloatRect::new(start_x, start_y, device_tile_size.width, device_tile_size.height),
         step: tile_step,
-        count_x: tile_count_x,
-        count_y: tile_count_y,
+        painted_rect: painted_rect.intersected(dest_rect.to_float()),
+        repeat: Repeat {
+            x: tile_count_x != Some(1),
+            y: tile_count_y != Some(1),
+        },
     })
 }
 
@@ -239,13 +250,12 @@ fn paint_border_image_slice<O: Observer>(
     );
     recorder.recorder.draw_tiled_decoded_image_frame(
         tiling.first_tile,
-        dest_rect,
+        tiling.painted_rect,
         source_rect,
         tiling.step,
         frame_id,
         scaling_mode,
-        tiling.count_x,
-        tiling.count_y,
+        tiling.repeat,
         force_dark_role,
     );
 }
@@ -256,7 +266,7 @@ const MAXIMUM_BORDER_IMAGE_TILE_AREA: f32 = 2048.0 * 2048.0;
 /// A vector border image, and the size it's sliced at.
 struct VectorBorderImage {
     source: VectorImageSource,
-    content_identity: u64,
+    image: std::sync::Arc<crate::painting::vector_image_cache::VectorImage>,
     has_active_view_box: bool,
     width: f32,
     height: f32,
@@ -308,7 +318,7 @@ fn paint_vector_border_image_slice<O: Observer>(
         geometry.css_width,
         geometry.css_height,
         geometry.raster_scale,
-        image.content_identity,
+        std::sync::Arc::clone(&image.image),
         recorder.vector_image_color_scheme(image.source.owner()),
         recorder.vector_image_classifies_for_force_dark(),
     ));
@@ -338,12 +348,9 @@ fn paint_vector_border_image_slice<O: Observer>(
             (tile_width, tile_height),
             tile_size_for_scaling(&tiling),
         ),
-        ImageBlend::NORMAL,
+        Blend::NORMAL,
         // NB: The clip to the piece's destination stops a repeat at either end of it.
-        Repeat {
-            x: tiling.count_x != Some(1),
-            y: tiling.count_y != Some(1),
-        },
+        tiling.repeat,
     );
 }
 
@@ -410,7 +417,7 @@ fn paint_gradient_border_image_slice<O: Observer>(
         recorder.converter,
         gradient,
         FloatRect::new(0.0, 0.0, image_size.width.ceil(), image_size.height.ceil()),
-        ImageBlend::NORMAL,
+        Blend::NORMAL,
         ForceDarkRole::Border,
     );
     recorder.recorder.set_ambient_inline_transform(previous_transform);
@@ -425,11 +432,8 @@ fn paint_gradient_border_image_slice<O: Observer>(
             (tile_size.width, tile_size.height),
             tile_size_for_scaling(&tiling),
         ),
-        ImageBlend::NORMAL,
-        Repeat {
-            x: tiling.count_x != Some(1),
-            y: tiling.count_y != Some(1),
-        },
+        Blend::NORMAL,
+        tiling.repeat,
     );
 }
 
@@ -817,7 +821,7 @@ pub(crate) fn paint_nine_piece_image<O: Observer>(
                 )
             }
             ImageContent::Vector {
-                content_identity,
+                image,
                 has_active_view_box,
             } => {
                 // https://drafts.csswg.org/css-backgrounds-3/#border-image-source
@@ -836,7 +840,7 @@ pub(crate) fn paint_nine_piece_image<O: Observer>(
                             list: values.image_list,
                             computed_index: 0,
                         },
-                        content_identity,
+                        image,
                         has_active_view_box,
                         width: size.width.to_float(),
                         height: size.height.to_float(),

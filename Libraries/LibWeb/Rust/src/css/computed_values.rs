@@ -38,7 +38,7 @@ pub use crate::css::computed_value_types::{
     ComputedOverflowClipMarginSide, ComputedPositionTryFallback, ComputedResolvedTransform, ComputedSize,
     ComputedSizeKind, ComputedStyleValueHandle, ComputedSvgDash, ComputedTextBoxEdge, ComputedTextIndent,
     ComputedTextUnderlineOffset, ComputedTextUnderlinePosition, ComputedVerticalAlign, ContentValues, EffectsValues,
-    FontValues, GRID_NO_INDEX, GridValues, InheritedBits, InheritedListTableValues, InheritedSVGValues,
+    FfiFontOfStyle, FontValues, GRID_NO_INDEX, GridValues, InheritedBits, InheritedListTableValues, InheritedSVGValues,
     InheritedSetValues, InheritedTextValues, InheritedUIValues, MaskValues, MiscInteractionValues, MiscLayoutValues,
     ResetBits, RetainedComputedCursorList, RetainedComputedFilterOperationList, RetainedComputedResolvedTransformList,
     RetainedComputedShadowList, RetainedComputedSvgDashList, RetainedGridAreaList, RetainedGridNameIndexList,
@@ -3621,6 +3621,59 @@ pub(crate) struct GroupValueLayout {
 
 const GROUP_VALUE_LAYOUT: GroupValueLayout = GroupValueLayout::compute();
 
+// NB: Styles sharing their inherited set hold the same inherited longhands, also those that are no field of a group.
+const _: () = {
+    let ungrouped = STYLE_GROUP_MASKS.ungrouped_inherited();
+    let mut index = 0;
+    while index < ungrouped.len() {
+        assert!(match StyleBitField::of(ungrouped[index]) {
+            Some(field) => matches!(field.word(), BitWord::Inherited),
+            None => {
+                let place = GROUP_VALUE_LAYOUT.places[longhand_index_of(ungrouped[index])];
+                (place.group as usize) < crate::css::computed_value_types::STYLE_GROUP_RARE_SET_START
+            }
+        });
+        index += 1;
+    }
+};
+
+/// The longhands a payload field holds the computed value of, with their places, group by group.
+struct PayloadHandles {
+    places: [(u16, LonghandPlace); PAYLOAD_HANDLE_LONGHANDS.len() + PAYLOAD_TYPED_LONGHANDS.len()],
+    /// Where the places of each group start in `places`, and at the end where those of the last one stop.
+    first_of_group: [usize; group_index::COUNT + 1],
+}
+
+static PAYLOAD_HANDLES: PayloadHandles = {
+    let mut handles = PayloadHandles {
+        places: [(0, LonghandPlace::NONE); PAYLOAD_HANDLE_LONGHANDS.len() + PAYLOAD_TYPED_LONGHANDS.len()],
+        first_of_group: [0; group_index::COUNT + 1],
+    };
+    let mut count = 0;
+    let mut group = 0;
+    while group < group_index::COUNT {
+        let mut longhand = 0;
+        while longhand < handles.places.len() {
+            let (property, group_of_longhand) = if longhand < PAYLOAD_HANDLE_LONGHANDS.len() {
+                let (property, group, _) = PAYLOAD_HANDLE_LONGHANDS[longhand];
+                (property, group)
+            } else {
+                let (property, group, _, _) = PAYLOAD_TYPED_LONGHANDS[longhand - PAYLOAD_HANDLE_LONGHANDS.len()];
+                (property, group)
+            };
+            if group_of_longhand == group {
+                handles.places[count] = (property, GROUP_VALUE_LAYOUT.places[longhand_index_of(property)]);
+                count += 1;
+            }
+            longhand += 1;
+        }
+        group += 1;
+        handles.first_of_group[group] = count;
+    }
+    assert!(count == handles.places.len());
+    handles
+};
+
 pub(crate) type LonghandMask = [u64; crate::css::property_metadata::LONGHAND_WORD_COUNT];
 
 /// The longhands named by `properties`, ignoring entries for custom properties.
@@ -3962,17 +4015,8 @@ impl GroupValueLayout {
 
     /// The places of the payload handles holding values of `group`.
     pub(crate) fn handles_of(group: usize) -> impl Iterator<Item = (u16, LonghandPlace)> {
-        PAYLOAD_HANDLE_LONGHANDS
-            .iter()
-            .filter(move |(_, handle_group, _)| *handle_group == group)
-            .map(|&(property, _, _)| property)
-            .chain(
-                PAYLOAD_TYPED_LONGHANDS
-                    .iter()
-                    .filter(move |(_, typed_group, _, _)| *typed_group == group)
-                    .map(|&(property, _, _, _)| property),
-            )
-            .map(|property| (property, GROUP_VALUE_LAYOUT.place_of(property)))
+        let PayloadHandles { places, first_of_group } = &PAYLOAD_HANDLES;
+        places[first_of_group[group]..first_of_group[group + 1]].iter().copied()
     }
 }
 
@@ -6370,6 +6414,31 @@ pub const GENERATED_CONTENT_SHOWS_LIST_ITEM_COUNTER: u8 = 1 << 1;
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_content_group_generated_content_facts(content: &ContentValues) -> u8 {
     content.generated_content_facts()
+}
+
+/// https://drafts.csswg.org/css-fonts/#first-available-font
+/// The first available font as the document sees the cascade now. Asking for it loads no face.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_font_group_first_available_font(font: &FontValues) -> FfiFontOfStyle {
+    let fonts = font.frozen_font_list.list().expect("the style of a document has fonts");
+    FfiFontOfStyle::new(fonts.live_first_available_font())
+}
+
+/// Calls `visit` with each font of the cascade that is not a face waiting on its load.
+///
+/// # Safety
+/// `visit` must take the context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_font_group_visit_fonts(
+    font: &FontValues,
+    context: *mut c_void,
+    visit: unsafe extern "C" fn(*mut c_void, &FfiFontOfStyle),
+) {
+    let fonts = font.frozen_font_list.list().expect("the style of a document has fonts");
+    for font in fonts.own_fonts() {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { visit(context, &FfiFontOfStyle::new(font)) };
+    }
 }
 
 impl InheritedListTableValues {

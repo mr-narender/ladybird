@@ -191,11 +191,11 @@ void CompositorContextHandle::prepare_remote_descendants_for_screenshot(Composit
     RustFFI::compositor_connection_prepare_remote_descendants_for_screenshot(connection, request_id.value(), m_context_id.value(), answer_receiver([callback = move(callback)](bool) { callback(); }));
 }
 
-bool CompositorContextHandle::name_screenshot_frame(Compositing::ScreenshotRequestId request_id, Gfx::IntSize size, Gfx::IntPoint origin)
+bool CompositorContextHandle::name_screenshot_frame(Compositing::ScreenshotRequestId request_id, Gfx::IntSize size, Gfx::IntPoint origin, bool relative_to_document)
 {
     m_host.flush_canvas_2d_stream();
     auto* connection = m_host.compositor_connection();
-    return connection && RustFFI::compositor_connection_name_screenshot_frame(connection, request_id.value(), m_context_id.value(), size, origin);
+    return connection && RustFFI::compositor_connection_name_screenshot_frame(connection, request_id.value(), m_context_id.value(), size, origin, relative_to_document);
 }
 
 Optional<Gfx::FloatRect> CompositorContextHandle::drag_image_for_testing(Gfx::IntPoint pixel, Optional<Gfx::Color>& pixel_color)
@@ -282,12 +282,12 @@ Optional<Snapshot> CompositorHost::snapshot_image(Layout::RustFFI::FfiImageRaste
     return Snapshot { *connection, token };
 }
 
-Optional<Snapshot> CompositorHost::snapshot_element(DOM::Document const& document, Layout::RustFFI::DocumentHost const& document_host, Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId viewport, Layout::RustFFI::FfiRecordingInputs const& inputs, Compositing::RustFFI::NodeSlotId element, Layout::RustFFI::FfiRecordingPublishCallbacks const& publish, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport, CSSPixelSize& size, CSSPixelPoint& point_in_raster) const
+Optional<Snapshot> CompositorHost::snapshot_element(DOM::Document const& document, Layout::RustFFI::DocumentHost const& document_host, Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId viewport, Layout::RustFFI::FfiRecordingInputs const& inputs, Compositing::RustFFI::NodeSlotId element, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport, CSSPixelSize& size, CSSPixelPoint& point_in_raster) const
 {
     auto* connection = compositor_connection();
     if (!connection)
         return {};
-    auto token = Layout::RustFFI::render_state_snapshot_element(connection, &document, &document_host, &read, viewport, inputs, element, publish, maximum_size.has_value() ? &*maximum_size : nullptr, point_in_viewport.has_value() ? &*point_in_viewport : nullptr, &size, &point_in_raster);
+    auto token = Layout::RustFFI::render_state_snapshot_element(connection, &document, &document_host, &read, viewport, inputs, element, maximum_size.has_value() ? &*maximum_size : nullptr, point_in_viewport.has_value() ? &*point_in_viewport : nullptr, &size, &point_in_raster);
     if (!token)
         return {};
     return Snapshot { *connection, token };

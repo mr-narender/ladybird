@@ -173,7 +173,7 @@ names every op.
 | StringAddress | The cell pointer of a string. |
 | **Arithmetic and tests** | |
 | Int32Binary | Int32 arithmetic; exits where the result is no int32 (overflow, -0, a zero divisor). |
-| Uint32ShiftRight, Uint32ToFloat64 | `>>>` of int32 values as the bits of the unsigned result, and the float64 of such bits. |
+| Uint32ToFloat64 | The float64 of the bits of an int32 as an unsigned integer, like those of `>>>`. |
 | Int32Compare | Int32 comparison as a bool. |
 | Int32WrappingBinary | The low 32 bits of int32 `+`, `-`, `*` (`Math.imul`) and `>>>`; never exits. The truncation pass makes the int32 operations whose users only read the low 32 bits of their results these. |
 | BoolToInt32 | The int32 0 or 1 of a bool, like ToInt32 of a boolean. |
@@ -465,6 +465,9 @@ a realm for the iterator protocol (`runtime/realm_watchpoints.rs`) or the one of
   path writing the watched state needs first. That place calls `invalidate_dependents()`: the code
   is discarded, so nothing enters it anymore, and invalidated, so frames still running it exit
   where they next rely on it.
+- Code that loses a stable shape was compiled before the objects it uses were complete, which tends
+  to happen again. The runtime records that as an exit site (`ExitKind::UnstableShape`), which the
+  JIT hints keep for later runs, and recompiles of the function rely on no stable shapes.
 - Only code that runs while compiled code is suspended in a call or slow path can invalidate it.
   The first node after such a call that relies on a dependency is an `AssumeValid`: a no-op the
   runtime patches into a jump to its exit (`CompiledCode::invalidation_patches`).
@@ -558,6 +561,13 @@ The code of blocks is in their linear order, but that of one block that jumps ba
 if it is not cold, comes right before the code of the header and falls into it where possible
 (`codegen::code_order()`), which saves a jump in each iteration.
 
+Code that many functions need, but few of them run often, is in stubs that the VM generates once,
+when it first compiles something (`codegen::generate_*_stub()`, whose addresses are in
+`RuntimeInfo`): dynamic calls and constructs, the register dump of exits, and the growth of named
+property storage. The last two are called from places where any register can hold a value, so they
+keep all of them but the pinned scratch register, through which they get their one argument. Without
+its stub, an exit dumps the registers itself, and storage grows in the runtime.
+
 To be written: per-op lowering, slow path calling conventions and the operand record, the call
 stub, cache probes, the allocation contract, the entry and exit stubs.
 
@@ -627,7 +637,9 @@ speculated on as above. Reads of bindings that were not initialized yet stay gen
 a method) is a constant to the builder. Where the prototype's shape watches the property's slot
 (`PropertyCacheEntrySnapshot::prototype_property_watchpoint`), the code depends on the slot's
 watchpoint set and loads nothing; otherwise it loads the property and checks it against the
-constant. Slots that property lookup caches write to have no watchpoint set, and neither do slots
+constant. The getter or setter of an accessor in a prototype is a constant in the same way, as
+changing it in place fires the set too, and is checked with `CheckAccessorFunction` otherwise.
+Slots that property lookup caches write to have no watchpoint set, and neither do slots
 whose value was replaced while watched (`Shape::was_slot_replaced()`): the code their replacement
 invalidated learned nothing, while a failed check is an exit that the recompile avoids.
 
@@ -666,6 +678,11 @@ speculated on records how many entries the cache had when the code was compiled.
 the exit out of the sites they avoid once the cache has more (`Executable::jit_exit_sites_for_recompile()`),
 since the interpreter added the shapes the code did not know. Each such exit needs a larger cache,
 and caches stop growing once megamorphic, so this ends.
+
+**One closure, then several.** Code for a call that saw one closure checks for that closure, and
+code for a call that saw several closures of one function checks for any of them (`CheckClosure`).
+The checks exit with kinds of their own, `BadCallTarget` and `BadClosure`, so a call where the first
+failed because of another closure of the function still inlines the function in the next compile.
 
 **Interrupts.** Another thread can stop script on a VM (`Vm::request_interrupt()`). It cannot patch
 compiled code the VM's thread is running, so it raises `Vm::jit_native_stack_limit` above every

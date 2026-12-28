@@ -106,9 +106,6 @@ public:
         RefPtr<Extension> hosted_extension;
         bool is_page_of_the_browser { false };
 
-        // Only the user and the browser's own pages open the browser's pages, such as about:settings.
-        bool may_navigate_to(URL::URL const&) const;
-
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#snapshotting-source-snapshot-params
         // allows downloading: false if sourceDocument's active sandboxing flag set has the sandboxed downloads browsing
         //                     context flag set; otherwise true
@@ -117,6 +114,13 @@ public:
         // Reports a violation of the source's policies to its page, if the page still hosts it.
         void report_violation(Web::ContentSecurityPolicy::RemoteViolationDirective, u64 policy_index, URL::URL const&) const;
     };
+    // Who started a navigation: the browser's UI, which may load all of an extension's files, the browser itself, or a
+    // source document, which a link opened from its context menu still has.
+    struct BrowserUI { };
+    struct UserAgent { };
+    using NavigationInitiator = Variant<BrowserUI, UserAgent, SourceOfNavigation>;
+    static bool may_navigate_to(NavigationInitiator const&, URL::URL const&);
+
     // A navigation a page asked the browser's UI to start, with the source the UI process verified it against.
     struct NavigationFromPage {
         Web::HTML::PreparedNavigationDescriptor descriptor;
@@ -152,7 +156,7 @@ public:
     // fetch client names. Returns null if the request names one and the source is not given.
     // A traversal to an entry whose document state held a WebExtension's page names the extension, whose files it may
     // load all of again.
-    RefPtr<NavigationParamsCreation> start_creating_navigation_params(CanonicalNavigable&, Web::HTML::NavigationPopulationRequest const&, OngoingNavigation expected_ongoing_navigation, Optional<SourceOfNavigation> const& source, AllowPOST, MayReadLocalFile, StartedInBrowserUI, Optional<String> const& held_extension_uuid, Function<void(NavigationPopulationResult)> completion_steps);
+    RefPtr<NavigationParamsCreation> start_creating_navigation_params(CanonicalNavigable&, Web::HTML::NavigationPopulationRequest const&, OngoingNavigation expected_ongoing_navigation, NavigationInitiator const&, AllowPOST, MayReadLocalFile, Optional<String> const& held_extension_uuid, Function<void(NavigationPopulationResult)> completion_steps);
     Optional<CanonicalEnvironmentSettingsObject const&> hosted_environment(Web::HTML::EnvironmentId const& environment_id) const;
 
     Optional<bool> hosted_environment_is_cross_origin_isolated(Web::HTML::EnvironmentId const& environment_id) const;
@@ -204,9 +208,13 @@ public:
     // Fires alarms.onAlarm in the documents of the extension, with the JSON of the event's arguments.
     static void fire_alarm(Extension const&, String const& arguments_json);
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/sendMessage
-    // Sends the message, as JSON, from the document of the extension to the content scripts of the extension in the
-    // pages of the traversable, or in its frame with the ID, and answers the request with the first answer.
-    void send_extension_message_to_content_scripts(Extension const&, Web::HTML::CrossProcessId sender_document_id, URL::URL const& sender_url, ExtensionAPIReply reply, CanonicalTraversable const&, Optional<u64> frame_id, String const& message_json);
+    // Sends the message, as JSON, from the document of the extension to the documents that ExtensionContentScripts::
+    // for_each_message_target() finds, and answers the request with the first answer.
+    void send_extension_message_to_tab(Extension const&, Web::HTML::CrossProcessId sender_document_id, String const& sender_json, ExtensionAPIReply reply, CanonicalTraversable const&, ExtensionTabsAction const&);
+    // Calls the callback with the ID of each message that waits for the background page of the extension with the UUID to
+    // start.
+    static void for_each_extension_message_waiting_for_background_page(String const& extension_uuid, Function<void(u64 token)> const&);
+    static void deliver_waiting_extension_message(Extension const&, u64 token);
     // The extension with the UUID unloaded, so the messages of its documents and content scripts that wait for an answer
     // fail, and the documents they went to wait for nothing.
     static void extension_did_unload(String const& extension_uuid);
@@ -353,7 +361,6 @@ private:
     virtual void did_add_devtools_source(Web::HTML::ScriptRegistryDescription source) override;
     virtual void did_pause_debugger(DebuggerPause pause) override;
     virtual void did_resume_debugger() override;
-    virtual void did_cancel_screenshot(Compositing::ScreenshotRequestId) override;
     virtual void did_output_js_console_message(ConsoleOutput console_output) override;
     virtual void did_block_resource(URL::URL url, String kind) override;
     virtual void did_start_network_request(u64 request_id, URL::URL url, ByteString method, Vector<HTTP::Header> request_headers, ByteBuffer request_body, Optional<String> initiator_type, String referrer_policy, bool is_navigation_request, Web::Fetch::Infrastructure::RequestPriority priority) override;
@@ -394,10 +401,11 @@ private:
     void did_send_content_script_api_request(Web::HTML::CrossProcessId document_id, String const& extension_uuid, ExtensionAPIReply reply, String const& namespace_name, String const& function_name, String const& arguments_json);
     virtual void did_control_extension_response_filter(Web::HTML::CrossProcessId document_id, u64 filter_id, u8 command, u64 argument, ByteBuffer data) override;
     virtual void did_reply_to_extension_event(Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 token, bool has_listeners, bool has_response, Optional<String> response_json, Optional<String> error) override;
-    void send_extension_message(Extension const&, Web::HTML::CrossProcessId sender_document_id, Optional<String> const& sender_content_script_extension_uuid, JsonObject const& sender, ExtensionAPIReply reply, String const& message_json);
+    void send_extension_message(Extension&, Web::HTML::CrossProcessId sender_document_id, Optional<String> const& sender_content_script_extension_uuid, JsonObject const& sender, ExtensionAPIReply reply, String const& message_json);
     static void fire_storage_changed(Extension const&, String const& changes_json);
     virtual void did_request_file_for_webdriver(u64 command_id, ByteString path, IPC::Reply<i32, Optional<IPC::File>> reply) override;
-    virtual void did_request_color_picker(Color current_color) override;
+    virtual void did_request_color_picker(u64 request_id, Color current_color) override;
+    virtual void did_withdraw_color_picker() override;
     virtual void did_request_date_picker(Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum, IPC::Reply<Optional<Utf16String>>) override;
     virtual void did_request_geolocation_position(u64 request_id, Web::HTML::CrossProcessId document_id, IPC::Reply<WebView::GeolocationPositionData, Optional<u16>>) override;
     virtual void did_start_geolocation_position_watch(u64 request_id, Web::HTML::CrossProcessId document_id) override;
@@ -478,10 +486,10 @@ private:
     virtual void did_change_title(Utf16String title) override;
     virtual void did_change_preferred_size(Gfx::IntSize size, Web::DevicePixelSize viewport_size) override;
     virtual void did_first_paint(Web::HTML::CrossProcessId document_id, bool is_contentful, u64 frame_generation) override;
-    virtual void did_request_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::ContextMenuForInputEventsTarget for_input_events_target, Optional<Utf16String> misspelled_word, Optional<u64> text_fragment_generation_id) override;
-    virtual void did_request_link_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, ByteString, unsigned, Utf16String selected_text, Optional<u64> text_fragment_generation_id, Optional<ByteString> download_filename) override;
-    virtual void did_request_image_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, ByteString, unsigned, bool image_can_be_copied, Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation, Optional<ByteString> link_download_filename, Optional<String> image_mime_type, Web::HTML::ResourceRequestSettings request_settings) override;
-    virtual void did_request_media_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, ByteString, unsigned, Web::MediaContextMenu menu, Optional<Web::HTML::PreparedNavigationDescriptor> navigation, Web::HTML::ResourceRequestSettings request_settings) override;
+    virtual void did_request_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::ContextMenuForInputEventsTarget for_input_events_target, Optional<Utf16String> misspelled_word, Optional<u64> text_fragment_generation_id, String extension_options) override;
+    virtual void did_request_link_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, String link_text, unsigned, Utf16String selected_text, Optional<u64> text_fragment_generation_id, Optional<ByteString> download_filename, String extension_options) override;
+    virtual void did_request_image_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, String link_text, unsigned, bool image_can_be_copied, Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation, Optional<ByteString> link_download_filename, Optional<String> image_mime_type, Web::HTML::ResourceRequestSettings request_settings, String extension_options) override;
+    virtual void did_request_media_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, ByteString, unsigned, Web::MediaContextMenu menu, Optional<Web::HTML::PreparedNavigationDescriptor> navigation, Web::HTML::ResourceRequestSettings request_settings, String extension_options) override;
     virtual void did_get_highlighted_source(String html) override;
     virtual void did_request_alert(Web::HTML::CrossProcessId document_id, Utf16String message, IPC::Reply<>) override;
     virtual void did_request_before_unload(Web::HTML::CrossProcessId check_id, String source, IPC::Reply<bool>) override;

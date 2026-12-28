@@ -16,6 +16,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use ak::error::ErrorOr;
+use ak::thread_qos::{ThreadQoS, set_current_thread_qos};
 use ak::time::MonotonicTime;
 
 use crate::Attachment;
@@ -58,6 +59,14 @@ pub(crate) fn time_remaining_until(deadline: MonotonicTime) -> Option<Duration> 
     (remaining > ak::time::Duration::zero()).then(|| remaining.to_std_duration())
 }
 
+/// The interval, cut short at the deadline if there is one, or None once that has passed.
+pub(crate) fn wait_interval_until(deadline: Option<MonotonicTime>, interval: Duration) -> Option<Duration> {
+    match deadline {
+        Some(deadline) => time_remaining_until(deadline).map(|remaining| remaining.min(interval)),
+        None => Some(interval),
+    }
+}
+
 /// The bytes of a message to post: owned already, or lent by a caller that hands them over only if the message has to
 /// wait, as C++ does with the buffer it encoded the message into.
 pub enum OutgoingPayload<'a> {
@@ -91,7 +100,14 @@ impl Transport {
         payload: OutgoingPayload<'_>,
         attachments: Vec<Attachment>,
     ) -> std::io::Result<()> {
-        crate::validate_message_size(payload.bytes().len(), attachments.len())?;
+        if let Err(error) = crate::validate_message_size(payload.bytes().len(), attachments.len()) {
+            ak::warnln!(
+                "Transport: Refusing a message of {} bytes with {} attachments, which is too big to send",
+                payload.bytes().len(),
+                attachments.len()
+            );
+            return Err(error);
+        }
         self.post_message_with_any_number_of_attachments(payload, attachments)
     }
 }
@@ -611,6 +627,9 @@ pub(crate) fn start_shared_io_thread<IoThread: Send + Sync + 'static>(
         let created = Arc::clone(&created);
         move || {
             IS_SHARED_IO_THREAD.set(true);
+            // NB: This thread only relays messages between the kernel and the threads that own the transports. If it
+            //     ran below them, every message would wait on a lower-priority wakeup. It still works at a lower class.
+            let _ = set_current_thread_qos(ThreadQoS::UserInteractive, 0);
             run(&created);
         }
     })?;

@@ -723,6 +723,12 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
             let call = instruction!(Call);
             let site = site(call.dst, call.length());
             let operands = call.arguments();
+            if let [this_argument, list] = operands
+                && load(*list).is_empty()
+            {
+                let (apply, function) = (load(call.callee), load(call.this_value));
+                return apply_forwarding_arguments_from_jit(vm, &site, apply, function, load(*this_argument)).to_bits();
+            }
             let mut storage = ArgumentStorage::empty();
             storage.fill_from(vm, operands.iter().map(|operand| load(*operand)));
             let arguments = storage.values();
@@ -792,6 +798,10 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
         _ if opcode == OpCode::CallWithArgumentArray as u8 => {
             let call = instruction!(CallWithArgumentArray);
             let site = site(call.dst, op::CallWithArgumentArray::LENGTH);
+            if load(call.arguments).is_empty() {
+                return call_spreading_arguments_from_jit(vm, &site, load(call.callee), load(call.this_value))
+                    .to_bits();
+            }
             let mut values = op::CallWithArgumentArrayValues {
                 dst: Value::EMPTY,
                 callee: load(call.callee),
@@ -919,24 +929,12 @@ fn super_call_from_jit(
 }
 
 /// `g(...arguments)`, built as NewArray, ArrayAppend of the arguments object the code never created and
-/// CallWithArgumentArray at pc.
-fn call_spreading_arguments_from_jit(
-    vm: &Vm,
-    frame: NonNull<ExecutionContext>,
-    pc: u32,
-    call: &op::CallWithArgumentArray,
-) -> SlowPathControl {
-    let frame_ref = frame_of(frame);
-    let slots = frame_ref.slots();
-    let site = JitCallSite {
-        frame,
-        pc,
-        return_pc: pc + op::CallWithArgumentArray::LENGTH,
-        dst: call.dst.0.into(),
-    };
+/// CallWithArgumentArray at the pc of `site`.
+fn call_spreading_arguments_from_jit(vm: &Vm, site: &JitCallSite, callee: Value, this_value: Value) -> SlowPathControl {
+    let frame = frame_of(site.frame);
     // NB: Iterate an arguments object (whose iterator is the original one, since nothing saw it) like the spread does,
     //     which is observable if %ArrayIteratorPrototype%.next is not the original.
-    let passed_arguments = &frame_ref.arguments()[..frame_ref.passed_argument_count.get() as usize];
+    let passed_arguments = &frame.arguments()[..frame.passed_argument_count.get() as usize];
     let arguments_object = create_unmapped_arguments_object(vm, passed_arguments);
     let spread_arguments = MarkedVec::with_capacity(vm, passed_arguments.len());
     let completion = get_iterator_values(vm, Value::from_object(arguments_object), |value| {
@@ -944,84 +942,43 @@ fn call_spreading_arguments_from_jit(
         None
     });
     if completion.is_error() {
-        return handle_asm_exception(vm, pc, completion.value());
+        return handle_asm_exception(vm, site.pc, completion.value());
     }
-    let callee = slots[call.callee.0 as usize].get();
     if let Err(throw) = throw_if_needed_for_call(vm, callee, CallType::Call) {
-        return handle_asm_exception(vm, pc, throw.value());
+        return handle_asm_exception(vm, site.pc, throw.value());
     }
-    let this_value = slots[call.this_value.0 as usize].get();
-    call_from_jit_or_generic(vm, &site, callee, this_value, &spread_arguments.values(), 0)
+    call_from_jit_or_generic(vm, site, callee, this_value, &spread_arguments.values(), 0)
 }
 
-/// `i64 libjs_jit_call_forwarding_arguments(VM*, ExecutionContext* frame, u32 pc)`: runs the Call instruction at `pc`
-/// of the frame, `f.apply(this_arg, arguments)` whose callee is Function.prototype.apply and whose last argument is the
-/// frame's arguments object, which the compiled code never created: calls `f` with `this_arg` and the frame's passed
-/// arguments. Or runs `g(...arguments)` (see call_spreading_arguments_from_jit()). Returns a slow path control word
-/// like libjs_jit_call().
-///
-/// # Safety
-///
-/// JIT code calls this with its VM, its frame and the pc of such an instruction.
-#[jit_abi]
-pub unsafe extern "C" fn libjs_jit_call_forwarding_arguments(
-    vm: *const Vm,
-    frame: *mut ExecutionContext,
-    pc: u32,
-) -> i64 {
-    // SAFETY: JIT code passes live pointers.
-    let vm = unsafe { &*vm };
-    let frame = NonNull::new(frame).expect("JIT code passes its frame");
-    assert_eq!(vm.running_execution_context(), Some(frame));
-    let frame_ref = frame_of(frame);
-    frame_ref.program_counter.set(pc);
-    let executable = Executable::from_head(frame_ref.executable.get().expect("the frame runs an executable"));
-    if executable.bytecode()[pc as usize] == OpCode::CallWithArgumentArray as u8 {
-        let call = instruction_at::<op::CallWithArgumentArray>(&executable, pc);
-        return call_spreading_arguments_from_jit(vm, frame, pc, call).to_bits();
-    }
-    let call = instruction_at::<op::Call>(&executable, pc);
-    let argument_count = call.argument_count;
-    assert_eq!(argument_count, 2);
-    let slots = frame_ref.slots();
-    let site = JitCallSite {
-        frame,
-        pc,
-        return_pc: pc + call.length(),
-        dst: call.dst.0.into(),
-    };
-
+/// `f.apply(this_arg, arguments)` with the arguments object of the frame of `site`, which the compiled code never
+/// created: calls `f` with `this_arg` and the passed arguments of the frame.
+fn apply_forwarding_arguments_from_jit(
+    vm: &Vm,
+    site: &JitCallSite,
+    apply: Value,
+    function: Value,
+    this_argument: Value,
+) -> SlowPathControl {
     // 20.2.3.1 Function.prototype.apply ( thisArg, argArray ), https://tc39.es/ecma262/#sec-function.prototype.apply
     // 1. Let func be the this value.
-    let function = slots[call.this_value.0 as usize].get();
     // 2. If IsCallable(func) is false, throw a TypeError exception.
     if !function.is_function() {
-        return throw_error(vm, pc, ErrorKind::TypeError, ErrorType::NotAFunction, &[&function]).to_bits();
+        return throw_error(vm, site.pc, ErrorKind::TypeError, ErrorType::NotAFunction, &[&function]);
     }
     // NB: The argument list of the arguments object is the frame's passed arguments, which nothing changed.
-    let operands = call.arguments();
-    let this_argument = slots[operands[0].0 as usize].get();
-    let passed_argument_count = frame_ref.passed_argument_count.get() as usize;
-    let callee = slots[call.callee.0 as usize].get();
-    if callee.is_cell() {
-        record_forwarded_call(
-            vm,
-            frame_ref,
-            pc,
-            callee.as_cell(),
-            function.as_cell(),
-            CallFeedbackForwarding::Apply,
-            passed_argument_count,
-        );
-    }
-    let mut arguments = ArgumentStorage::empty();
-    arguments.fill_from(
+    let frame = frame_of(site.frame);
+    record_forwarded_call(
         vm,
-        frame_ref.arguments()[..passed_argument_count]
-            .iter()
-            .map(core::cell::Cell::get),
+        frame,
+        site.pc,
+        apply.as_cell(),
+        function.as_cell(),
+        CallFeedbackForwarding::Apply,
+        frame.passed_argument_count.get() as usize,
     );
-    call_from_jit_or_generic(vm, &site, function, this_argument, &arguments.values(), 1).to_bits()
+    let mut arguments = ArgumentStorage::empty();
+    arguments.fill_from_passed_arguments(vm, frame);
+    call_from_jit_or_generic(vm, site, function, this_argument, &arguments.values(), 1)
 }
 
 /// `i64 libjs_jit_finish_direct_call(VM*, ExecutionContext* frame, u32 pc, u64 status)`: finishes a direct call made
@@ -1046,11 +1003,14 @@ pub unsafe extern "C" fn libjs_jit_finish_direct_call(
     let frame = NonNull::new(frame).expect("JIT code passes its frame");
     let frame_ref = frame_of(frame);
     let executable = Executable::from_head(frame_ref.executable.get().expect("the frame runs an executable"));
-    // NB: The call stub makes the calls of CallWithRestArguments instructions too.
+    // NB: The call stub makes the calls of CallWithRestArguments and CallWithArgumentArray instructions too.
     let opcode = executable.bytecode()[pc as usize];
     let (length, dst) = if opcode == OpCode::CallWithRestArguments as u8 {
         let call = instruction_at::<op::CallWithRestArguments>(&executable, pc);
         (op::CallWithRestArguments::LENGTH, call.dst.0.into())
+    } else if opcode == OpCode::CallWithArgumentArray as u8 {
+        let call = instruction_at::<op::CallWithArgumentArray>(&executable, pc);
+        (op::CallWithArgumentArray::LENGTH, call.dst.0.into())
     } else if opcode == OpCode::GetById as u8 {
         let get = instruction_at::<op::GetById>(&executable, pc);
         (op::GetById::LENGTH, get.dst.0.into())
@@ -1593,7 +1553,14 @@ pub extern "C" fn libjs_jit_primitive_to_string(vm: &Vm, primitive: u64) -> u64 
 /// which JIT code calls with numbers (see `Op::CallFloat64Function`), with a row per function. Every variant has a
 /// row, and each row checks at build time that the function takes and returns what JIT code passes and expects.
 macro_rules! float64_functions {
-    ($($variant:ident $(($getter:ident))? => $function:ident;)*) => {
+    ($($variant:ident $(($getter:ident))? => $function:ident $(($($number:ident),*) = $computed_by:path)?;)*) => {
+        $($(
+            #[jit_abi]
+            extern "C" fn $function($($number: f64),*) -> f64 {
+                $computed_by($($number),*)
+            }
+        )?)*
+
         pub fn float64_function_address(function: Float64Function) -> u64 {
             match function {
                 $(Float64Function::$variant $((DateGetter::$getter))? => jit_function_address!($function),)*
@@ -1624,157 +1591,60 @@ const fn float64_function_takes(function: Float64Function, signature: (&[&str], 
     signature_is(signature, parameters, "f64")
 }
 
+// The function of each `Float64Function`, with what computes its number for those that only pass theirs on: what the
+// builtin computes it with.
 float64_functions! {
-    Exp => libjs_jit_math_exp;
-    Log => libjs_jit_math_log;
-    Sin => libjs_jit_math_sin;
-    Cos => libjs_jit_math_cos;
-    Tan => libjs_jit_math_tan;
-    Pow => libjs_jit_math_pow;
-    Acos => libjs_jit_math_acos;
-    Acosh => libjs_jit_math_acosh;
-    Asin => libjs_jit_math_asin;
-    Asinh => libjs_jit_math_asinh;
-    Atan => libjs_jit_math_atan;
-    Atanh => libjs_jit_math_atanh;
-    Atan2 => libjs_jit_math_atan2;
+    Exp => libjs_jit_math_exp(number) = math_object::exp_of_number;
+    Log => libjs_jit_math_log(number) = math_object::log_of_number;
+    Sin => libjs_jit_math_sin(number) = math_object::sin_of_number;
+    Cos => libjs_jit_math_cos(number) = math_object::cos_of_number;
+    Tan => libjs_jit_math_tan(number) = math_object::tan_of_number;
+    Pow => libjs_jit_math_pow(base, exponent) = value_conversions::exp_double;
+    Acos => libjs_jit_math_acos(number) = math_object::acos_of_number;
+    Acosh => libjs_jit_math_acosh(number) = math_object::acosh_of_number;
+    Asin => libjs_jit_math_asin(number) = math_object::asin_of_number;
+    Asinh => libjs_jit_math_asinh(number) = math_object::asinh_of_number;
+    Atan => libjs_jit_math_atan(number) = math_object::atan_of_number;
+    Atanh => libjs_jit_math_atanh(number) = math_object::atanh_of_number;
+    Atan2 => libjs_jit_math_atan2(y, x) = math_object::atan2_of_numbers;
     Hypot2 => libjs_jit_math_hypot2;
     Hypot3 => libjs_jit_math_hypot3;
     Hypot4 => libjs_jit_math_hypot4;
-    Cbrt => libjs_jit_math_cbrt;
-    Cosh => libjs_jit_math_cosh;
-    Expm1 => libjs_jit_math_expm1;
-    Log1p => libjs_jit_math_log1p;
-    Log10 => libjs_jit_math_log10;
-    Log2 => libjs_jit_math_log2;
-    Sinh => libjs_jit_math_sinh;
-    Tanh => libjs_jit_math_tanh;
+    Cbrt => libjs_jit_math_cbrt(number) = math_object::cbrt_of_number;
+    Cosh => libjs_jit_math_cosh(number) = math_object::cosh_of_number;
+    Expm1 => libjs_jit_math_expm1(number) = math_object::expm1_of_number;
+    Log1p => libjs_jit_math_log1p(number) = math_object::log1p_of_number;
+    Log10 => libjs_jit_math_log10(number) = math_object::log10_of_number;
+    Log2 => libjs_jit_math_log2(number) = math_object::log2_of_number;
+    Sinh => libjs_jit_math_sinh(number) = math_object::sinh_of_number;
+    Tanh => libjs_jit_math_tanh(number) = math_object::tanh_of_number;
     Random => libjs_jit_math_random;
-    DateNow => libjs_jit_date_now;
-    TimeClip => libjs_jit_time_clip;
-    DateGetter(Date) => libjs_jit_date_get_date;
-    DateGetter(Day) => libjs_jit_date_get_day;
-    DateGetter(FullYear) => libjs_jit_date_get_full_year;
+    DateNow => libjs_jit_date_now() = system_utc_epoch_milliseconds;
+    TimeClip => libjs_jit_time_clip(time) = date::time_clip;
+    DateGetter(Date) => libjs_jit_date_get_date(time) = date_prototype::get_date_of_time_value;
+    DateGetter(Day) => libjs_jit_date_get_day(time) = date_prototype::get_day_of_time_value;
+    DateGetter(FullYear) => libjs_jit_date_get_full_year(time) = date_prototype::get_full_year_of_time_value;
     DateGetter(Year) => libjs_jit_date_get_year;
-    DateGetter(Hours) => libjs_jit_date_get_hours;
-    DateGetter(Milliseconds) => libjs_jit_date_get_milliseconds;
-    DateGetter(Minutes) => libjs_jit_date_get_minutes;
-    DateGetter(Month) => libjs_jit_date_get_month;
-    DateGetter(Seconds) => libjs_jit_date_get_seconds;
-    DateGetter(TimezoneOffset) => libjs_jit_date_get_timezone_offset;
-    DateGetter(UtcDate) => libjs_jit_date_get_utc_date;
-    DateGetter(UtcDay) => libjs_jit_date_get_utc_day;
-    DateGetter(UtcFullYear) => libjs_jit_date_get_utc_full_year;
-    DateGetter(UtcHours) => libjs_jit_date_get_utc_hours;
-    DateGetter(UtcMilliseconds) => libjs_jit_date_get_utc_milliseconds;
-    DateGetter(UtcMinutes) => libjs_jit_date_get_utc_minutes;
-    DateGetter(UtcMonth) => libjs_jit_date_get_utc_month;
-    DateGetter(UtcSeconds) => libjs_jit_date_get_utc_seconds;
+    DateGetter(Hours) => libjs_jit_date_get_hours(time) = date_prototype::get_hours_of_time_value;
+    DateGetter(Milliseconds) => libjs_jit_date_get_milliseconds(time) = date_prototype::get_milliseconds_of_time_value;
+    DateGetter(Minutes) => libjs_jit_date_get_minutes(time) = date_prototype::get_minutes_of_time_value;
+    DateGetter(Month) => libjs_jit_date_get_month(time) = date_prototype::get_month_of_time_value;
+    DateGetter(Seconds) => libjs_jit_date_get_seconds(time) = date_prototype::get_seconds_of_time_value;
+    DateGetter(TimezoneOffset) => libjs_jit_date_get_timezone_offset(time) = date_prototype::get_timezone_offset_of_time_value;
+    DateGetter(UtcDate) => libjs_jit_date_get_utc_date(time) = date_prototype::get_utc_date_of_time_value;
+    DateGetter(UtcDay) => libjs_jit_date_get_utc_day(time) = date_prototype::get_utc_day_of_time_value;
+    DateGetter(UtcFullYear) => libjs_jit_date_get_utc_full_year(time) = date_prototype::get_utc_full_year_of_time_value;
+    DateGetter(UtcHours) => libjs_jit_date_get_utc_hours(time) = date_prototype::get_utc_hours_of_time_value;
+    DateGetter(UtcMilliseconds) => libjs_jit_date_get_utc_milliseconds(time) = date_prototype::get_utc_milliseconds_of_time_value;
+    DateGetter(UtcMinutes) => libjs_jit_date_get_utc_minutes(time) = date_prototype::get_utc_minutes_of_time_value;
+    DateGetter(UtcMonth) => libjs_jit_date_get_utc_month(time) = date_prototype::get_utc_month_of_time_value;
+    DateGetter(UtcSeconds) => libjs_jit_date_get_utc_seconds(time) = date_prototype::get_utc_seconds_of_time_value;
 }
 
-/// `Date.now()`: reads the system clock like the builtin does.
-#[jit_abi]
-extern "C" fn libjs_jit_date_now() -> f64 {
-    system_utc_epoch_milliseconds()
-}
-
-/// TimeClip(time), which the Date constructor and `Date.prototype.setTime` apply to numbers.
-#[jit_abi]
-extern "C" fn libjs_jit_time_clip(time: f64) -> f64 {
-    date::time_clip(time)
-}
-
-// The getters of Date.prototype, of the time value of a Date object, with the functions the builtins compute them
-// with.
-
-#[jit_abi]
-extern "C" fn libjs_jit_date_get_date(time: f64) -> f64 {
-    date_prototype::get_date_of_time_value(time)
-}
-
+/// `date.getYear()` of the time value of a Date object, which is NaN for an invalid one.
 #[jit_abi]
 extern "C" fn libjs_jit_date_get_year(time: f64) -> f64 {
     date_prototype::get_year_of_time_value(time).map_or(f64::NAN, f64::from)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_date_get_day(time: f64) -> f64 {
-    date_prototype::get_day_of_time_value(time)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_date_get_full_year(time: f64) -> f64 {
-    date_prototype::get_full_year_of_time_value(time)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_date_get_hours(time: f64) -> f64 {
-    date_prototype::get_hours_of_time_value(time)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_date_get_milliseconds(time: f64) -> f64 {
-    date_prototype::get_milliseconds_of_time_value(time)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_date_get_minutes(time: f64) -> f64 {
-    date_prototype::get_minutes_of_time_value(time)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_date_get_month(time: f64) -> f64 {
-    date_prototype::get_month_of_time_value(time)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_date_get_seconds(time: f64) -> f64 {
-    date_prototype::get_seconds_of_time_value(time)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_date_get_timezone_offset(time: f64) -> f64 {
-    date_prototype::get_timezone_offset_of_time_value(time)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_date_get_utc_date(time: f64) -> f64 {
-    date_prototype::get_utc_date_of_time_value(time)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_date_get_utc_day(time: f64) -> f64 {
-    date_prototype::get_utc_day_of_time_value(time)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_date_get_utc_full_year(time: f64) -> f64 {
-    date_prototype::get_utc_full_year_of_time_value(time)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_date_get_utc_hours(time: f64) -> f64 {
-    date_prototype::get_utc_hours_of_time_value(time)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_date_get_utc_milliseconds(time: f64) -> f64 {
-    date_prototype::get_utc_milliseconds_of_time_value(time)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_date_get_utc_minutes(time: f64) -> f64 {
-    date_prototype::get_utc_minutes_of_time_value(time)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_date_get_utc_month(time: f64) -> f64 {
-    date_prototype::get_utc_month_of_time_value(time)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_date_get_utc_seconds(time: f64) -> f64 {
-    date_prototype::get_utc_seconds_of_time_value(time)
 }
 
 /// JIT code calls this with the Math.random function it calls, where the generator of the function's realm is not
@@ -1783,71 +1653,6 @@ extern "C" fn libjs_jit_date_get_utc_seconds(time: f64) -> f64 {
 extern "C" fn libjs_jit_math_random(function: &Object) -> f64 {
     let realm = function.function_realm().expect("a native function has a realm");
     realm.random_number()
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_math_exp(number: f64) -> f64 {
-    math_object::exp_of_number(number)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_math_log(number: f64) -> f64 {
-    math_object::log_of_number(number)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_math_sin(number: f64) -> f64 {
-    math_object::sin_of_number(number)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_math_cos(number: f64) -> f64 {
-    math_object::cos_of_number(number)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_math_tan(number: f64) -> f64 {
-    math_object::tan_of_number(number)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_math_pow(base: f64, exponent: f64) -> f64 {
-    value_conversions::exp_double(base, exponent)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_math_acos(number: f64) -> f64 {
-    math_object::acos_of_number(number)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_math_acosh(number: f64) -> f64 {
-    math_object::acosh_of_number(number)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_math_asin(number: f64) -> f64 {
-    math_object::asin_of_number(number)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_math_asinh(number: f64) -> f64 {
-    math_object::asinh_of_number(number)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_math_atan(number: f64) -> f64 {
-    math_object::atan_of_number(number)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_math_atanh(number: f64) -> f64 {
-    math_object::atanh_of_number(number)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_math_atan2(y: f64, x: f64) -> f64 {
-    math_object::atan2_of_numbers(y, x)
 }
 
 #[jit_abi]
@@ -1863,46 +1668,6 @@ extern "C" fn libjs_jit_math_hypot3(a: f64, b: f64, c: f64) -> f64 {
 #[jit_abi]
 extern "C" fn libjs_jit_math_hypot4(a: f64, b: f64, c: f64, d: f64) -> f64 {
     math_object::hypot_of_numbers(&[a, b, c, d])
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_math_cbrt(number: f64) -> f64 {
-    math_object::cbrt_of_number(number)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_math_cosh(number: f64) -> f64 {
-    math_object::cosh_of_number(number)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_math_expm1(number: f64) -> f64 {
-    math_object::expm1_of_number(number)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_math_log1p(number: f64) -> f64 {
-    math_object::log1p_of_number(number)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_math_log10(number: f64) -> f64 {
-    math_object::log10_of_number(number)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_math_log2(number: f64) -> f64 {
-    math_object::log2_of_number(number)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_math_sinh(number: f64) -> f64 {
-    math_object::sinh_of_number(number)
-}
-
-#[jit_abi]
-extern "C" fn libjs_jit_math_tanh(number: f64) -> f64 {
-    math_object::tanh_of_number(number)
 }
 
 /// `u64 libjs_jit_to_object(VM*, u64 primitive, u64 function)`: ToObject of a primitive other than undefined and

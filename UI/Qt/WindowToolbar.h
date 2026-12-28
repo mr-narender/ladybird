@@ -121,6 +121,10 @@ public:
     void show_update_check_result_popover(QString const& title, QString const& text, Optional<MessagePopover::Action> dismiss, MessagePopover::Action accept = { "OK", {} });
 
 private:
+    friend class FieldPanel;
+    virtual void paintEvent(QPaintEvent*) override;
+    void update_location_edit_background();
+
     void click_extension_action(String const& extension_id, bool sidebar = false);
     void show_extension_button_menu(String const& extension_id);
     void show_extensions_menu();
@@ -151,6 +155,7 @@ private:
     void fit_feedback_popover();
     void move_popover_to_button(Popover&, QWidget& button, Optional<QRect> button_rect = {});
     int room_for_popover_at_button(Popover const&, QWidget const& button) const;
+    int toolbar_right_margin() const;
     void size_navigation_buttons(QSize, int spacing);
     void lay_out_as_row();
     void lay_out_in_sidebar();

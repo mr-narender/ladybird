@@ -6,6 +6,7 @@
 
 #include "HeadlessTest.h"
 #include "PageServer.h"
+#include <LibFileSystem/FileSystem.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/InternalURLs.h>
 #include <LibWebView/CanonicalTraversable.h>
@@ -57,9 +58,7 @@ void load(WebView::ViewImplementation& view, URL::URL const& url)
     EXPECT(Test::spin_until([&] { return view.url() == url && view.title() == "ready"sv; }));
 }
 
-}
-
-TEST_CASE(web_page_cannot_open_a_browser_page)
+void test_web_page_cannot_open(StringView target_url, Function<bool(URL::URL const&)> const& is_target)
 {
     Test::HeadlessTestEnvironment environment { "TestBrowserPageNavigation"sv };
     auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
@@ -99,10 +98,44 @@ TEST_CASE(web_page_cannot_open_a_browser_page)
         if (!Test::spin_until([&] { return any_view_shows([&](auto const& url) { return url.serialize_path() == allowed_path.view(); }); }))
             FAIL(ByteString::formatted("Did not navigate: {}", script));
 
-        run_with_target("about:version"sv);
-        if (Test::spin_until(any_view_shows_a_browser_page, AK::Duration::from_milliseconds(700)))
-            FAIL(ByteString::formatted("Opened a page of the browser: {}", script));
+        run_with_target(target_url);
+        if (Test::spin_until([&] { return any_view_shows(is_target); }, AK::Duration::from_milliseconds(700)))
+            FAIL(ByteString::formatted("Opened {}: {}", target_url, script));
     }
+}
+
+}
+
+TEST_CASE(web_page_cannot_open_a_browser_page)
+{
+    test_web_page_cannot_open("about:version"sv, URL::is_webui_url);
+}
+
+TEST_CASE(web_page_cannot_open_a_local_file)
+{
+    auto target = ByteString::formatted("file://{}", TRY_OR_FAIL(FileSystem::real_path("../LibWeb/Text/data/blank.html"sv)));
+    test_web_page_cannot_open(target, [](auto const& url) { return url.scheme() == "file"sv; });
+}
+
+// A navigation that internals.loadURL() starts has no source document, which must not make it one the browser started.
+TEST_CASE(web_page_cannot_open_a_local_file_without_a_source_document)
+{
+    Test::HeadlessTestEnvironment environment { "TestBrowserPageNavigation"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>({ { "--expose-internals-object"sv } }));
+    Test::PageServer server { [](StringView) -> Test::PageResponse { return { .body = "<!DOCTYPE html><title>ready</title>"sv }; } };
+    auto view = Test::create_view();
+    auto load_from_page = [&](URL::URL const& url) {
+        view->run_javascript(MUST(String::formatted("internals.loadURL('{}')", url)));
+    };
+
+    load(*view, server.url("127.0.0.1"sv, "/"sv));
+    auto allowed_url = server.url("127.0.0.1"sv, "/allowed"sv);
+    load_from_page(allowed_url);
+    EXPECT(Test::spin_until([&] { return view->url() == allowed_url && view->title() == "ready"sv && !view->is_loading(); }));
+
+    auto file_path = TRY_OR_FAIL(FileSystem::real_path("../LibWeb/Text/data/blank.html"sv));
+    load_from_page(URL::create_with_file_scheme(file_path).release_value());
+    EXPECT(!Test::spin_until([&] { return any_view_shows([](auto const& url) { return url.scheme() == "file"sv; }); }, AK::Duration::from_milliseconds(700)));
 }
 
 TEST_CASE(browser_page_opens_another)
@@ -115,17 +148,18 @@ TEST_CASE(browser_page_opens_another)
     EXPECT(Test::spin_until([&] { return view->url() == URL::about_version() && !view->title().is_empty(); }));
     view->run_javascript("location.href = 'about:licenses'"_string);
     EXPECT(Test::spin_until([&] { return view->url() == URL::about_licenses(); }));
+}
 
-    view->load_html("<!DOCTYPE html><title>error</title><a href=about:version>"sv);
-    EXPECT(Test::spin_until([&] { return view->title() == "error"sv; }));
-    view->load_from_browser_ui(URL::about_licenses());
-    EXPECT(Test::spin_until([&] { return view->url() == URL::about_licenses(); }));
-    view->load_html("<!DOCTYPE html><title>another error</title>"sv);
-    EXPECT(Test::spin_until([&] { return view->title() == "another error"sv; }));
-    view->traverse_the_history_by_delta(-2);
-    EXPECT(Test::spin_until([&] { return view->title() == "error"sv && !view->is_loading(); }));
+TEST_CASE(html_loaded_as_a_string_cannot_open_a_browser_page)
+{
+    Test::HeadlessTestEnvironment environment { "TestBrowserPageNavigation"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
+    auto view = Test::create_view();
+
+    view->load_html("<!DOCTYPE html><title>ready</title><a href=about:version>"sv);
+    EXPECT(Test::spin_until([&] { return view->title() == "ready"sv && !view->is_loading(); }));
     view->run_javascript("document.querySelector('a').click()"_string);
-    EXPECT(Test::spin_until([&] { return view->url() == URL::about_version(); }));
+    EXPECT(!Test::spin_until(any_view_shows_a_browser_page, AK::Duration::from_milliseconds(700)));
 }
 
 TEST_CASE(restored_tab_keeps_which_page_opens_a_browser_page)
@@ -134,14 +168,18 @@ TEST_CASE(restored_tab_keeps_which_page_opens_a_browser_page)
     auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
     Test::PageServer server { [](StringView) -> Test::PageResponse { return { .body = "<!DOCTYPE html><title>ready</title><a href=about:version>"sv }; } };
 
-    auto original = Test::create_view();
-    load(*original, server.url("127.0.0.1"sv, "/"sv));
-    original->load_html("<!DOCTYPE html><title>error</title><a href=about:version>"sv);
-    EXPECT(Test::spin_until([&] { return original->title() == "error"sv && !original->is_loading(); }));
+    WebView::SessionHistorySnapshot snapshot;
+    {
+        auto original = Test::create_view();
+        load(*original, server.url("127.0.0.1"sv, "/"sv));
+        original->load_from_browser_ui(URL::about_crashes());
+        EXPECT(Test::spin_until([&] { return original->title() == "Crash Reports"sv && !original->is_loading(); }));
+        snapshot = original->session_history_snapshot();
+    }
 
     auto restored = Test::create_view();
-    TRY_OR_FAIL(restored->restore_session_history_from_snapshot(original->session_history_snapshot()));
-    EXPECT(Test::spin_until([&] { return restored->title() == "error"sv && !restored->is_loading(); }));
+    TRY_OR_FAIL(restored->restore_session_history_from_snapshot(move(snapshot)));
+    EXPECT(Test::spin_until([&] { return restored->title() == "Crash Reports"sv && !restored->is_loading(); }));
 
     restored->traverse_the_history_by_delta(-1);
     EXPECT(Test::spin_until([&] { return restored->title() == "ready"sv && !restored->is_loading(); }));
@@ -149,9 +187,9 @@ TEST_CASE(restored_tab_keeps_which_page_opens_a_browser_page)
     EXPECT(!Test::spin_until(any_view_shows_a_browser_page, AK::Duration::from_milliseconds(700)));
 
     restored->traverse_the_history_by_delta(1);
-    EXPECT(Test::spin_until([&] { return restored->title() == "error"sv && !restored->is_loading(); }));
-    restored->run_javascript("document.querySelector('a').click()"_string);
-    EXPECT(Test::spin_until([&] { return restored->url() == URL::about_version(); }));
+    EXPECT(Test::spin_until([&] { return restored->title() == "Crash Reports"sv && !restored->is_loading(); }));
+    restored->run_javascript("document.getElementById('settings').click()"_string);
+    EXPECT(Test::spin_until([&] { return restored->url().serialize() == "about:settings#feedback"sv; }));
 }
 
 TEST_CASE(source_of_a_page_cannot_open_a_browser_page)

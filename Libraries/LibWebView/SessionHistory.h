@@ -50,7 +50,9 @@ public:
     size_t current_top_level_entry_index() const;
 
     bool initialize_for_testing(Vector<Web::HTML::SessionHistoryEntryDescriptor>, Vector<i32> used_steps, size_t current_used_step_index);
-    [[nodiscard]] ErrorOr<void> restore_from_ui_snapshot(Vector<Web::HTML::SessionHistoryEntryDescriptor> entries, Vector<i32> used_steps, size_t current_used_step_index, Function<Web::HTML::CrossProcessId()> allocate_cross_process_id, Vector<Web::HTML::CrossProcessId> const& document_states_holding_local_file_content = {}, Vector<Web::HTML::CrossProcessId> const& document_states_with_browser_html = {});
+    [[nodiscard]] ErrorOr<void> restore_from_ui_snapshot(Vector<Web::HTML::SessionHistoryEntryDescriptor> entries, Vector<i32> used_steps, size_t current_used_step_index, Function<Web::HTML::CrossProcessId()> allocate_cross_process_id, Vector<Web::HTML::CrossProcessId> const& document_states_holding_local_file_content = {});
+    // A copy for another traversable, whose document states and navigables have identities of their own.
+    [[nodiscard]] TraversableSessionHistory copy_with_fresh_ids(Function<Web::HTML::CrossProcessId()> const& allocate_cross_process_id) const;
     bool remove_nested_history(CanonicalNavigable const& parent_navigable, Web::HTML::CrossProcessId parent_document_state_id, Web::HTML::CrossProcessId child_navigable_id);
     void clear_the_forward_session_history();
     // Clears the forward session history, then appends entry to navigable's session history entries at the step after
@@ -62,7 +64,6 @@ public:
     void update_directive_state_value(Web::HTML::CrossProcessId, Optional<String>);
     Vector<Web::HTML::SessionHistoryEntryDescriptor> entries() const;
     Vector<Web::HTML::CrossProcessId> document_states_holding_local_file_content() const;
-    Vector<Web::HTML::CrossProcessId> document_states_with_browser_html() const;
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-all-used-history-steps
     Vector<i32> used_steps() const;
 
@@ -86,6 +87,8 @@ public:
     [[nodiscard]] CanonicalSessionHistoryEntry* top_level_entry_for_step(i32 step) const;
 
 private:
+    TraversableSessionHistory(Vector<NonnullRefPtr<CanonicalSessionHistoryEntry>> entries, i32 current_session_history_step);
+
     // https://html.spec.whatwg.org/multipage/document-sequences.html#tn-session-history-entries
     Vector<NonnullRefPtr<CanonicalSessionHistoryEntry>> m_entries;
 
@@ -100,7 +103,6 @@ struct SessionHistorySnapshot {
     Vector<i32> used_steps;
     size_t current_used_step_index { 0 };
     Vector<Web::HTML::CrossProcessId> document_states_holding_local_file_content;
-    Vector<Web::HTML::CrossProcessId> document_states_with_browser_html;
 };
 
 WEBVIEW_API ErrorOr<void> validate_snapshot_is_restorable(Vector<Web::HTML::SessionHistoryEntryDescriptor> const& entries, Vector<i32> const& used_steps, size_t current_used_step_index);

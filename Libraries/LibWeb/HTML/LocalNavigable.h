@@ -16,7 +16,6 @@
 #include <AK/Tuple.h>
 #include <AK/Utf16String.h>
 #include <AK/Utf16View.h>
-#include <LibCompositing/DisplayList/DisplayListResources.h>
 #include <LibCore/Forward.h>
 #include <LibCore/StatsLog.h>
 #include <LibGC/RootVector.h>
@@ -140,8 +139,6 @@ public:
 
     RefPtr<SessionHistoryEntry> active_session_history_entry() const;
     void set_active_session_history_entry(RefPtr<SessionHistoryEntry>);
-    RefPtr<SessionHistoryEntry> current_session_history_entry() const;
-    void set_current_session_history_entry(RefPtr<SessionHistoryEntry>);
 
     NonnullRefPtr<SessionHistoryEntry> resolve_local_session_history_entry(SessionHistoryEntryDescriptor);
     Vector<NonnullRefPtr<SessionHistoryEntry>> session_history_entries_for_navigation_api_from_ui_process(Vector<SessionHistoryEntryDescriptor>, NonnullRefPtr<SessionHistoryEntry> target_entry);
@@ -322,10 +319,14 @@ public:
     bool take_recording_in_flight_in(TakeIn);
     bool has_recording_in_flight() const { return m_recording_in_flight; }
 
-    // Paints the frame of the screenshot the Browser asked for, which is of the area of the given size whose top left
-    // corner is at origin, in device pixels from the viewport's. Calls the callback once the frame has been named to the
-    // compositor, or once it won't be, which the Browser is told of.
-    void render_screenshot(Compositing::ScreenshotRequestId, Gfx::IntSize, PaintConfig, Function<void(Compositor::ScreenshotResult)>&& callback, Gfx::IntPoint origin = {});
+    enum class ScreenshotCoordinateSpace : u8 {
+        Viewport,
+        Document,
+    };
+    // Paints the frame of the screenshot the Browser asked for, with the origin and size in device pixels.
+    // Calls the callback once the frame has been named to the compositor, or once it won't be, which the Browser
+    // is told of.
+    void render_screenshot(Compositing::ScreenshotRequestId, Gfx::IntSize, PaintConfig, Function<void(Compositor::ScreenshotResult)>&& callback, Gfx::IntPoint origin = {}, ScreenshotCoordinateSpace = ScreenshotCoordinateSpace::Viewport);
 
     // Tells the clock lanes of the active document whether a task begins or the event loop goes idle: a task that begins
     // lets them sample the animations they held, at once. Answers whether the navigable still has lanes to tell.
@@ -426,11 +427,11 @@ private:
         Gfx::IntSize size;
         PaintConfig paint_config;
         Gfx::IntPoint origin;
+        ScreenshotCoordinateSpace coordinate_space;
     };
-    void render_screenshot_frame(ScreenshotFrame, Function<void(Compositor::ScreenshotResult)>);
-    void commit_screenshot_frame(ScreenshotFrame const&, Function<void(Compositor::ScreenshotResult)>);
-    void render_screenshot_frame_once_compositor_reconnects(ScreenshotFrame const&, Function<void(Compositor::ScreenshotResult)>);
-    static void fail_screenshot_frame(Page&, Compositing::ScreenshotRequestId, Function<void(Compositor::ScreenshotResult)>);
+    void render_screenshot_frame(ScreenshotFrame);
+    void commit_screenshot_frame(ScreenshotFrame const&);
+    void retry_screenshot_on_compositor_reconnect(ScreenshotFrame const&);
     void record_rendering_invalidation();
 
     // A rendering update's recording that flies beside the event loop, with what its frame is finished with.

@@ -19,6 +19,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use liburl_rust::{RustUrl, Url};
+use libwebcommon_rust::high_resolution_time::clocks::unsafe_shared_current_time;
 
 use super::collection::CollectionCell;
 use super::collection::CollectionFilter;
@@ -59,6 +60,8 @@ use crate::html::key_input::{
 };
 use crate::html::navigable::{LocalNavigableRef, NavigableRef, RawLocalNavigableRef, UserNavigationInvolvement};
 use crate::html::scroll_into_view::{ScrollIntoViewAlignment, ScrollIntoViewBehavior, ScrollIntoViewMode};
+use crate::painting::vector_image_cache::FfiVectorImageKey;
+use crate::render_state::DocumentHost;
 use crate::stage::MainThread;
 
 /// Whether a node a removing step runs for is the root of the subtree that is removed, laid out as C++'s
@@ -477,8 +480,13 @@ pub struct ElementStepHooks {
     pub window_step: unsafe extern "C" fn(window: RawEventTargetRef, step: WindowStep) -> bool,
     /// See [`fire_a_synthetic_pointer_event`]. C++ registers the function of the bindings itself, so that the call goes from
     /// Rust to Rust.
-    pub fire_a_synthetic_pointer_event:
-        unsafe extern "C" fn(element: RawNodeRef, event_type: usize, not_trusted: bool, modifiers: u32) -> bool,
+    pub fire_a_synthetic_pointer_event: unsafe extern "C" fn(
+        element: RawNodeRef,
+        event_type: usize,
+        not_trusted: bool,
+        modifiers: u32,
+        unsafe_creation_time: f64,
+    ) -> bool,
     /// See [`focus_step`].
     pub focus_step: unsafe extern "C" fn(node: RawNodeRef, step: FocusStep, result: &mut RawNullableNodeRef) -> bool,
     /// See [`focus_action`].
@@ -515,6 +523,8 @@ pub struct ElementStepHooks {
     pub select_step: extern "C" fn(select: RawNodeRef, step: SelectStep) -> bool,
     /// See [`show_picker`].
     pub show_picker: extern "C" fn(input: RawNodeRef, picker: InputPicker) -> bool,
+    /// See [`close_input_picker`].
+    pub close_input_picker: extern "C" fn(input: RawNodeRef, even_a_file_picker: bool),
     /// See [`request_select_dropdown`].
     pub request_select_dropdown:
         unsafe extern "C" fn(select: RawNodeRef, items: ak::Span<'_, SelectPickerItem>) -> bool,
@@ -567,6 +577,15 @@ pub struct ElementStepHooks {
     /// See [`decoded_image_vector_natural_size`].
     pub decoded_image_vector_natural_size:
         unsafe extern "C" fn(image_data: NonNull<c_void>, natural_size: &mut VectorNaturalSize),
+    /// See [`render_decoded_image_at_scale`].
+    pub render_decoded_image_at_scale: unsafe extern "C" fn(
+        image_data: NonNull<c_void>,
+        css_width: i32,
+        css_height: i32,
+        raster_scale: f32,
+        color_scheme: u8,
+        classifies_for_force_dark: bool,
+    ) -> *const c_void,
     /// See [`create_image_client_set`].
     pub create_image_client_set: unsafe extern "C" fn(
         resources: NonNull<c_void>,
@@ -1423,9 +1442,34 @@ pub(crate) fn fire_a_synthetic_pointer_event(
     not_trusted: bool,
     modifiers: u32,
 ) -> bool {
+    fire_a_synthetic_pointer_event_at(
+        main_thread,
+        element,
+        event_type,
+        not_trusted,
+        modifiers,
+        unsafe_shared_current_time(),
+    )
+}
+
+/// Like [`fire_a_synthetic_pointer_event`], with the creation time of the triggering input.
+pub(crate) fn fire_a_synthetic_pointer_event_at(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    event_type: usize,
+    not_trusted: bool,
+    modifiers: u32,
+    unsafe_creation_time: f64,
+) -> bool {
     // SAFETY: The callback is called on the main thread with a live element and the raw word of a static string.
     unsafe {
-        (hooks(main_thread).element_steps.fire_a_synthetic_pointer_event)(element, event_type, not_trusted, modifiers)
+        (hooks(main_thread).element_steps.fire_a_synthetic_pointer_event)(
+            element,
+            event_type,
+            not_trusted,
+            modifiers,
+            unsafe_creation_time,
+        )
     }
 }
 
@@ -1811,6 +1855,15 @@ pub enum InputPicker {
 #[inline]
 pub(crate) fn show_picker(main_thread: &mut MainThread<'_>, input: NodeRef, picker: InputPicker) -> bool {
     (hooks(main_thread).element_steps.show_picker)(input, picker)
+}
+
+/// Has the page close the color or date picker that it shows for `input`, if any, without an answer, and also a file
+/// picker if `even_a_file_picker` says so.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn close_input_picker(main_thread: &mut MainThread<'_>, input: NodeRef, even_a_file_picker: bool) {
+    (hooks(main_thread).element_steps.close_input_picker)(input, even_a_file_picker);
 }
 
 /// Has the page close the drop-down box of `element`, a select or an input element, where it shows one, without a
@@ -2260,6 +2313,35 @@ pub(crate) unsafe fn decoded_image_vector_natural_size(
     natural_size
 }
 
+/// Has the document of the SVG image of the decoded image data `image_data` keep a rendering of the image for `key`, and
+/// answers the document's host, or none where the image has nothing to show. Where `classifies_for_force_dark` is set,
+/// the host also learns how force dark treats the rendering, see the bindings crate's html::decoded_image_data.
+///
+/// # Safety
+///
+/// `image_data` must be live decoded image data that holds an SVG image.
+pub(crate) unsafe fn render_decoded_image_at_scale<'a>(
+    main_thread: &'a mut MainThread<'_>,
+    image_data: NonNull<c_void>,
+    key: &FfiVectorImageKey,
+    classifies_for_force_dark: bool,
+) -> Option<&'a DocumentHost> {
+    // SAFETY: Guaranteed by the caller. The callback answers the host of the image's document, which outlives the
+    // recording that draws the image, or null.
+    unsafe {
+        (hooks(main_thread).element_steps.render_decoded_image_at_scale)(
+            image_data,
+            key.css_width.raw_value(),
+            key.css_height.raw_value(),
+            key.raster_scale,
+            key.color_scheme,
+            classifies_for_force_dark,
+        )
+        .cast::<DocumentHost>()
+        .as_ref()
+    }
+}
+
 /// The handler of a client set of CSS image resources, which hears of a change of the image data of an entry: the owner
 /// of the set, the index of the entry, its image data or null, the URL of its resource as UTF-8, and the flags of
 /// the change, see the bindings crate's css::image_resources.
@@ -2656,6 +2738,7 @@ pub(crate) fn preserve_main_world_wrapper(main_thread: &mut MainThread<'_>, node
 #[inline]
 pub(crate) fn selected_range_changed(main_thread: &mut MainThread<'_>, document: NodeRef) {
     (hooks(main_thread).selected_range_changed)(document);
+    crate::dom::element_visibility::update_relevance_to_the_user_of_selection(main_thread, document);
 }
 
 /// Has the page of `document` update the primary selection to the text selected in its focused navigable.

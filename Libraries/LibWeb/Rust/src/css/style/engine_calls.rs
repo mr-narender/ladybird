@@ -324,7 +324,7 @@ impl EngineWrite {
                 );
             }
             Self::AnimationKeyframes { tree_scope, row } => engine.animation_keyframes.set(tree_scope, row),
-            Self::PositionTryRules { tree_scope, row } => engine.position_try_rules.set(tree_scope, row),
+            Self::PositionTryRules { tree_scope, row } => engine.set_position_try_rules(tree_scope, row),
             Self::AnimationEffectDescriptions { node, slot, effects } => {
                 engine.animation_effect_descriptions.set(node, slot, effects);
             }
@@ -585,11 +585,14 @@ pub unsafe extern "C" fn style_engine_viewport_dependent_nodes(
     append: unsafe extern "C" fn(*mut c_void, u32),
 ) {
     let moved = super::input_types::StyleEnvironment::from_bits(moved_axes);
-    let nodes = with_engine(read, host, |engine| {
+    let nodes = with_engine_and_arena(read, host, |engine, arena| {
         let mut nodes = engine.computed_group_sets.viewport_dependent_nodes();
         if let Some(live) = engine.retained.live_style.as_ref() {
             nodes.retain(|&node| StyleNodeID::from_raw(node).is_none_or(|node| live.reads_viewport_axes(node, moved)));
         }
+        nodes.extend(arena.nodes_with_first_line_reading_viewport().map(StyleNodeID::raw));
+        nodes.sort_unstable();
+        nodes.dedup();
         nodes
     });
     for node in nodes {
@@ -1197,6 +1200,15 @@ pub(crate) fn may_have_styles_decided_by_size_containers(host: &DocumentHost, re
     }
 }
 
+/// Whether the layout work that is pending may resize a size container that a style was decided against, and so change
+/// that style.
+pub(crate) fn pending_layout_may_change_styles(host: &DocumentHost, read: &BegunRead) -> bool {
+    may_have_styles_decided_by_size_containers(host, read)
+        && !with_engine_and_arena(read, host, |engine, arena| {
+            arena.size_containers_keep_their_sizes(engine.queried_size_containers())
+        })
+}
+
 /// What the document's style engine holds on the heap, by owner, with the elements the document holds and those of them
 /// holding a style record, past what `sizer` has counted already.
 pub(crate) fn memory_report(
@@ -1265,6 +1277,7 @@ pub extern "C" fn style_engine_trim_scratch(host: &DocumentHost, read: &crate::r
     with_engine(read, host, StyleEngine::trim_scratch);
     // NB: A document that stopped styling stopped laying out, too.
     host.ask(read, |state| state.arena_handle_mut().trim_scratch());
+    host.trim_vector_image();
 }
 
 /// The name and the value of each of the engine's counters.

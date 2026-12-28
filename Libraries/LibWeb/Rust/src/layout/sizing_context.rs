@@ -373,6 +373,10 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
             == Some(formatting_context::FormattingContextType::Grid)
     }
 
+    fn has_block_size_without_children(&self, node: Node) -> bool {
+        self.has_size_without_children(node) || self.facts(node).is_editing_host()
+    }
+
     /// Whether a box with size containment still measures its tracks as if it had no content: a grid, unless it is a
     /// control with a default preferred size, which takes that size instead.
     fn measures_tracks_under_size_containment(&self, node: Node) -> bool {
@@ -2160,7 +2164,7 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         constraints: ContainingBlockConstraints,
     ) -> CssPixels {
         // NB: The box's own intrinsic sizes are transferred through the ratio, so measure its content instead.
-        if !self.has_children(node) {
+        if !self.has_children(node) && !self.facts(node).is_editing_host() {
             return CssPixels::default();
         }
         // NB: Both sizes can have saturated, and every measurement below lays the content out against them.
@@ -2865,6 +2869,41 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
             && !facts.is_fieldset_box()
     }
 
+    /// The min-content and max-content inline sizes of a box that is as wide as its contents, within limits that are
+    /// lengths if there are any.
+    ///
+    /// OPTIMIZATION: Neither the limits nor how the box is sized depend on which of the two sizes is asked for, so one
+    ///               look at its contents answers for both.
+    fn content_sizes_within_fixed_limits(
+        &self,
+        sized: SizedBox<'_>,
+        constraints: ContainingBlockConstraints,
+    ) -> Option<ContentSizes> {
+        let style = self.style(sized.node);
+        let (min_width, max_width) = (style.min_width(), style.max_width());
+        if !is_plain_auto(style.width())
+            || !(is_plain_auto(min_width) || min_width.is_length())
+            || !(max_width.is_none() || max_width.is_length())
+            || !self.facts(sized.node).content_inline_sizes_follow_measurement()
+        {
+            return None;
+        }
+        let limit = |size: &ComputedSize| {
+            size.is_length()
+                .then(|| self.calculate_inner_inline_size(sized, AvailableSize::Indefinite, size, constraints))
+        };
+        let (minimum, maximum) = (limit(min_width), limit(max_width));
+        let within_limits = |size: CssPixels| {
+            let size = maximum.map_or(size, |maximum| size.min(maximum));
+            minimum.map_or(size, |minimum| size.max(minimum))
+        };
+        let ContentSizes { min, max } = self.content_inline_sizes(sized, constraints, None).sizes;
+        Some(ContentSizes {
+            min: within_limits(min),
+            max: within_limits(max),
+        })
+    }
+
     pub(crate) fn outer_inline_contributions(
         &self,
         node: Node,
@@ -2881,9 +2920,9 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
                 self.pass.in_flow_containing_block(node),
                 |state, pass| {
                     let sizing = SizingContext::new(state, pass);
-                    let inline_size_under = |inline_size| {
+                    let inline_size_under = |sized, inline_size| {
                         sizing.atomic_root_content_inline_size(
-                            SizedBox::of_own_metrics(node, &root, pass.frame),
+                            sized,
                             AvailableSpace {
                                 inline_size,
                                 block_size: available_block_size,
@@ -2891,8 +2930,16 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
                             constraints,
                         )
                     };
-                    let max_content_inline_size = inline_size_under(AvailableSize::MaxContent);
-                    let min_content_inline_size = inline_size_under(AvailableSize::MinContent);
+                    let sized = SizedBox::of_own_metrics(node, &root, pass.frame);
+                    let ContentSizes {
+                        min: min_content_inline_size,
+                        max: max_content_inline_size,
+                    } = sizing
+                        .content_sizes_within_fixed_limits(sized, constraints)
+                        .unwrap_or_else(|| ContentSizes {
+                            max: inline_size_under(sized, AvailableSize::MaxContent),
+                            min: inline_size_under(sized, AvailableSize::MinContent),
+                        });
                     (
                         OuterInlineContributions {
                             min_content_inline_size,
@@ -4031,7 +4078,7 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
                     formatting_context::ReplacedMaxContentSizeLimits::default(),
                 )
                 .is_some()
-            || (!self.has_children(node) && !self.has_size_without_children(node))
+            || (!self.has_children(node) && !self.has_block_size_without_children(node))
         {
             return None;
         }
@@ -4118,7 +4165,7 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         if self.establishes_orthogonal_flow(node)
             || facts.is_replaced_box()
             || (natural_block_size.is_some() && !is_text_control)
-            || (!self.has_children(node) && !self.has_size_without_children(node))
+            || (!self.has_children(node) && !self.has_block_size_without_children(node))
         {
             return None;
         }
@@ -4296,7 +4343,7 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
             return fallback;
         }
         // Boxes with no children have zero intrinsic height.
-        if !self.has_children(node) && !self.has_size_without_children(node) {
+        if !self.has_children(node) && !self.has_block_size_without_children(node) {
             return CssPixels::default();
         }
         if self.establishes_orthogonal_flow(node) {

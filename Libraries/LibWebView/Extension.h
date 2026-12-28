@@ -19,6 +19,8 @@
 #include <AK/String.h>
 #include <AK/Vector.h>
 #include <LibCore/Forward.h>
+#include <LibGfx/Rect.h>
+#include <LibGfx/Size.h>
 #include <LibHTTP/Header.h>
 #include <LibScreenCapture/ScreenCaptureTypes.h>
 #include <LibURL/URL.h>
@@ -75,6 +77,7 @@ struct ExtensionAPIAnswer {
         Reload,
         // The browser looks up the hostname in the value, and the call resolves with dns_record().
         ResolveHost,
+        DetectLanguage,
         Notification,
         LaunchWebAuthFlow,
         // The browser asks the user for the permissions, as JSON in the value, and the call resolves with whether
@@ -168,10 +171,14 @@ struct ExtensionNavigation {
     u64 frame_id { 0 };
     // The ID of the frame's parent, if it has one.
     Optional<u64> parent_frame_id;
+    // The document ID is empty until a navigation commits. The parent can be known earlier.
+    String document_id;
+    String parent_document_id;
     URL::URL url;
     // What made the navigation, for the events that tell of one that committed, and whether it went back or forward.
     StringView transition_type;
     bool is_forward_back { false };
+    bool is_server_redirect { false };
     // Why the navigation failed, for onErrorOccurred.
     StringView error;
     // The tab and the frame that opened the tab, for onCreatedNavigationTarget.
@@ -186,6 +193,8 @@ struct ExtensionFrame {
     u64 tab_id { 0 };
     u64 frame_id { 0 };
     Optional<u64> parent_frame_id;
+    String document_id;
+    String parent_document_id;
     ByteString url;
     bool error_occurred { false };
 };
@@ -273,6 +282,8 @@ struct ExtensionTabSharingState {
 // A tab, as the Hub describes it to the tabs API of extensions.
 struct ExtensionTab {
     u64 id { 0 };
+    u64 successor_tab_id { 0 };
+    u64 opener_tab_id { 0 };
     // The position of the tab in its window.
     u32 index { 0 };
     u64 window_id { 0 };
@@ -283,10 +294,16 @@ struct ExtensionTab {
     bool pinned { false };
     bool audible { false };
     bool muted { false };
+    bool discarded { false };
+    bool auto_discardable { true };
+    Optional<String> last_mute_extension_id;
     ExtensionTabSharingState sharing_state;
     bool loading { false };
     double zoom { 1 };
     double default_zoom { 1 };
+    bool zoom_is_per_tab { false };
+    i64 last_accessed { 0 };
+    Gfx::IntSize size;
     ByteString url;
     ByteString title;
     // Empty if the tab has no favicon.
@@ -303,9 +320,12 @@ struct ExtensionTabChanges {
     bool pinned { false };
     bool audible { false };
     bool muted { false };
+    bool discarded { false };
+    bool auto_discardable { false };
+    bool opener { false };
     bool sharing_state { false };
 
-    bool is_empty() const { return !status && !url && !title && !favicon_url && !pinned && !audible && !muted && !sharing_state; }
+    bool is_empty() const { return !status && !url && !title && !favicon_url && !pinned && !audible && !muted && !discarded && !auto_discardable && !opener && !sharing_state; }
 };
 
 // What the Hub does for a request of the tabs API.
@@ -317,10 +337,14 @@ struct ExtensionTabsAction {
         Create,
         Update,
         Remove,
+        Discard,
+        DetectLanguage,
+        Capture,
         Reload,
         GoBack,
         GoForward,
         SetZoom,
+        SetZoomScope,
         DeliverMessage,
         Connect,
         ExecuteScript,
@@ -343,12 +367,21 @@ struct ExtensionTabsAction {
     // The search engine that Search uses, if not the default one.
     Optional<String> search_engine;
     u64 tab_id { 0 };
+    Optional<u64> opener_tab_id;
     Optional<URL::URL> url;
     Optional<bool> active;
     Optional<bool> muted;
+    Optional<String> discarded_title;
+    Optional<bool> auto_discardable;
     double zoom { 0 };
+    Optional<u8> jpeg_quality;
+    Optional<Gfx::IntRect> capture_rect;
+    double capture_scale { 0 };
+    bool zoom_is_per_tab { false };
     bool bypass_cache { false };
+    bool load_replace { false };
     Optional<u64> frame_id;
+    Vector<Web::HTML::CrossProcessId> document_ids;
     Vector<u64> tab_ids;
     // For ExecuteScript, InsertCSS and RemoveCSS: the scripts or the style sheets, with the extension's URL for code,
     // and the frames that they go into. With all_frames, they go into every frame of the tab that the extension has the host
@@ -362,9 +395,11 @@ struct ExtensionTabsAction {
     Web::WebExtensions::ContentInjectionTime run_at { Web::WebExtensions::ContentInjectionTime::DocumentIdle };
     bool is_user_style_sheet { false };
     bool is_of_scripting_api { false };
+    bool clone_result { false };
     // Whether Create resolves with the window of the tab and its tabs, as windows.create() does from a window that no UI
     // reported, or Search opens a new window from such a window.
     bool opens_window { false };
+    bool allow_scripts_to_close { false };
     // Whether Update has the UI pin the tab or unpin it.
     Optional<bool> pinned;
     // The UI's name for the window that the request is of: of the tab that Update pins, of the tab that ActivateTab
@@ -390,6 +425,7 @@ struct ExtensionTabsAction {
     Optional<i32> width;
     Optional<i32> height;
     bool draw_attention { false };
+    Optional<String> title_preface;
     bool populate { false };
 };
 
@@ -464,9 +500,13 @@ public:
     // as private as given.
     String const& api_bootstrap_json(IsPrivate) const;
 
-    // The JSON list of the items of the extension that a context menu shows, for the context as JSON, see
-    // LibWebView/Rust/src/web_extensions/menus.rs.
-    String menu_items_json(StringView context_json) const;
+    // The JSON list of the items that a context menu shows and the OnShownData for extensions with the menus
+    // permission. See LibWebView/Rust/src/web_extensions/menus.rs.
+    struct MenuItems {
+        String items_json { "[]"_string };
+        Optional<String> on_shown_json;
+    };
+    MenuItems menu_items(StringView context_json) const;
     // The user clicked the item with the ID, as JSON, in a menu for the context. Returns the JSON of the OnClickData of
     // menus.onClicked, if the item is still there for the menu. The tab shows the page with the URL now.
     Optional<String> click_menu_item(StringView item_id_json, StringView context_json, URL::URL const& tab_url) const;
@@ -561,6 +601,7 @@ public:
     bool may_filter_response(URL::URL const&, StringView resource_type, Optional<URL::URL> const& document_url) const;
     // Whether a host permission of the extension grants the host of the URL.
     bool has_host_permission(URL::URL const&) const;
+    bool may_capture_tab(ViewImplementation const&, bool visible_only) const;
     // Whether a blocking webRequest listener that the background page had in its last session matches the event of the
     // request to the URL, which then waits until that page added its listeners again. See
     // ExtensionRegistry::prime_web_request_listeners().
@@ -604,7 +645,7 @@ public:
     // Runs the function of the tabs API, or of the windows API under its qualified name, that a document of the
     // extension called, with its arguments as a JSON array, given the tabs in the order of their windows and places,
     // the windows, and the tab of the document, if it is in one.
-    ExtensionTabsAction handle_tabs_request(StringView function_name, StringView arguments_json, ReadonlySpan<ExtensionTab>, FFI::WindowModel const& windows, Optional<u64> sender_tab_id, Optional<u64> sender_window_id = {}) const;
+    ExtensionTabsAction handle_tabs_request(StringView function_name, StringView arguments_json, ReadonlySpan<ExtensionTab>, FFI::WindowModel& windows, Optional<u64> sender_tab_id, Optional<u64> sender_window_id = {}) const;
     String tab_json(ExtensionTab const&) const;
     // The JSON of the arguments of tabs.onUpdated for the changes of the tab, if the extension sees any of them.
     Optional<String> tab_updated_event_arguments(ExtensionTab const&, ExtensionTabChanges) const;

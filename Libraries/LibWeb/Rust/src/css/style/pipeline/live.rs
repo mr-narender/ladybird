@@ -28,7 +28,7 @@ use super::projection::{ElementChange, FactListsIdentity, Projection, Projection
 use super::records::{
     BoxlessPseudoReads, ChildImpact, Record, RecordCells, Records, Replaced, RetainedRecords, are_displayed,
 };
-use super::rule_changes::Restyled;
+use super::rule_changes::{EntrySet, Restyled};
 use super::rule_store::RuleChanges;
 use super::rules::{IndexChanges, RuleIndex};
 use super::traversal::{
@@ -146,6 +146,9 @@ pub(in super::super) struct Live {
     /// composition the children inherit. The records computed on demand are those of one
     /// generation.
     pub(super) generation: u64,
+    /// What moves whenever the rules do, or what every computation may read of the document besides the size of its
+    /// viewport, which the records reading it name.
+    pub(super) rules_generation: u64,
     /// The records computed on demand in the current generation.
     pub(super) demanded: ForkReset<super::demand::DemandOverlay>,
     /// The elements whose installed record a read demanded below an element that is not displayed, which says so. A
@@ -159,6 +162,9 @@ pub(in super::super) struct Live {
     /// Which records computed for `kept_hidden` still stand, so that an installation computes
     /// only those something could have moved.
     pub(super) kept_hidden_records: ForkReset<super::demand::KeptHiddenRecords>,
+    /// The facts found to be tested by rules none of which may move layout geometry, while those
+    /// rules stand.
+    pub(super) facts_keeping_geometry: ForkReset<crate::fast_hash::FastSet<super::invalidation::Trigger>>,
 }
 
 /// What passes and the invalidation of transactions work in, which holds nothing between them.
@@ -175,6 +181,8 @@ struct LiveScratch {
     /// The inputs of the document the entries of the matched declarations cache read, as they
     /// were when the last pass started.
     matched_declarations_inputs: Option<MatchedDeclarationsInputs>,
+    /// Which base URLs a `url()` resolved against when the last pass started.
+    base_urls_version: u64,
     /// The DOM order version of the tree the memos measured where siblings stand in, where the
     /// transaction they measured it for moved no element, so the tree before it was the same.
     memos_dom_order_version: Option<u64>,
@@ -267,7 +275,10 @@ struct InvalidateScratch {
     new_previous_siblings: Vec<(StyleNodeID, [Option<StyleNodeID>; 2])>,
     /// The children of one parent, on one side.
     children: Vec<StyleNodeID>,
-    /// Where each child of one parent stood before, sorted by child.
+    /// The type of each of `children`, where the selectors read positions among those of one type.
+    child_types: Vec<Option<ElementType>>,
+    /// Where each child of one parent stood before, in their order, but for those that may have moved
+    /// among the others, which are sorted by child.
     positions_before: Vec<(StyleNodeID, SiblingPosition)>,
     /// Where each child of one parent stands now, in their order.
     positions: Vec<(StyleNodeID, SiblingPosition)>,
@@ -287,6 +298,7 @@ impl InvalidateScratch {
             + vec_bytes(&self.moves)
             + vec_bytes(&self.new_previous_siblings)
             + vec_bytes(&self.children)
+            + vec_bytes(&self.child_types)
             + vec_bytes(&self.positions_before)
             + vec_bytes(&self.positions)
             + vec_bytes(&self.types)
@@ -300,6 +312,7 @@ impl InvalidateScratch {
         recycle(&mut self.moves);
         recycle(&mut self.new_previous_siblings);
         recycle(&mut self.children);
+        recycle(&mut self.child_types);
         recycle(&mut self.positions_before);
         recycle(&mut self.positions);
         recycle(&mut self.types);
@@ -309,10 +322,10 @@ impl InvalidateScratch {
 }
 
 /// Measure where each of `children` stands among them into `positions`, and among those of its
-/// type where `type_of` tells it, which `types` is room for.
+/// type where `child_types` tells it, which `types` is room for.
 fn measure_sibling_positions(
     children: &[StyleNodeID],
-    type_of: Option<&dyn Fn(StyleNodeID) -> Option<ElementType>>,
+    child_types: Option<&[Option<ElementType>]>,
     types: &mut Vec<(ElementType, usize)>,
     positions: &mut Vec<(StyleNodeID, SiblingPosition)>,
 ) {
@@ -325,15 +338,15 @@ fn measure_sibling_positions(
         };
         (child, position)
     }));
-    let Some(type_of) = type_of else {
+    let Some(child_types) = child_types else {
         return;
     };
     types.clear();
     types.extend(
-        children
+        child_types
             .iter()
             .enumerate()
-            .filter_map(|(index, &child)| Some((type_of(child)?, index))),
+            .filter_map(|(index, &child_type)| Some((child_type?, index))),
     );
     types.sort_unstable();
     for run in types.chunk_by(|a, b| a.0 == b.0) {
@@ -416,8 +429,8 @@ impl InitialStyleInputs {
 
 /// What every computation may read of the document, which the elements reading it are restyled for
 /// as it moves, and the entries of the matched declarations cache do not hold on to: what the
-/// initial style computes from, the viewport, the color schemes, the custom property registrations
-/// and what a `url()` resolves against.
+/// initial style computes from, the viewport, the color schemes and the custom property
+/// registrations.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct MatchedDeclarationsInputs {
     initial_style: InitialStyleInputs,
@@ -426,7 +439,6 @@ struct MatchedDeclarationsInputs {
     preferred_color_scheme: u8,
     supported_color_schemes: Option<(u8, [u8; 4])>,
     custom_property_registration_generation: u64,
-    style_sheet_resource_contexts_version: u64,
 }
 
 impl MatchedDeclarationsInputs {
@@ -450,7 +462,6 @@ impl MatchedDeclarationsInputs {
                 inputs.document_supported_scheme_codes,
             )),
             custom_property_registration_generation: inputs.custom_property_registration_generation,
-            style_sheet_resource_contexts_version: inputs.style_sheet_resource_contexts_version,
         }
     }
 }
@@ -627,10 +638,7 @@ impl Live {
         if transaction.restyles_everything {
             self.pending_everything = true;
         }
-        if transaction.restyles_everything
-            || !transaction.environment.is_empty()
-            || !transaction.rule_changes.is_empty()
-        {
+        if transaction.restyles_everything || !transaction.environment.is_empty() {
             self.scratch.matched_declarations.forget();
         }
         let changes = state.projection.changes();
@@ -1218,6 +1226,7 @@ impl Live {
             moves,
             new_previous_siblings,
             children: children_scratch,
+            child_types,
             positions_before,
             positions,
             types,
@@ -1225,13 +1234,14 @@ impl Live {
             changes,
         } = scratch;
         // NB: A fact only a `:has()` argument tests is kept until the anchors it reaches are found.
-        let add_trigger = |by_element: &mut Vec<(StyleNodeID, Trigger, bool)>, node, trigger| match self
-            .invalidation
-            .reach_of(&trigger)
-        {
-            TriggerReach::None => {}
-            TriggerReach::Indirect => by_element.push((node, trigger, false)),
-            TriggerReach::Direct => by_element.push((node, trigger, true)),
+        let add_reaching =
+            |by_element: &mut Vec<(StyleNodeID, Trigger, bool)>, node, trigger, reach: TriggerReach| match reach {
+                TriggerReach::None => {}
+                TriggerReach::Indirect => by_element.push((node, trigger, false)),
+                TriggerReach::Direct => by_element.push((node, trigger, true)),
+            };
+        let add_trigger = |by_element: &mut Vec<(StyleNodeID, Trigger, bool)>, node, trigger| {
+            add_reaching(by_element, node, trigger, self.invalidation.reach_of(&trigger));
         };
         // NB: A fact of an element that does not arrive or leave only moves where the host makes
         //     it anew, which restyles the element and what its old and new values reach.
@@ -1452,6 +1462,8 @@ impl Live {
         let type_before =
             |node| type_on(TransactionFactSide::Before, node).or_else(|| type_on(TransactionFactSide::After, node));
         let type_now = |node| type_on(TransactionFactSide::After, node);
+        // OPTIMIZATION: Siblings carry much the same names, so what each position reaches is looked up once.
+        let mut position_reaches: HashMap<Trigger, TriggerReach> = HashMap::default();
         for &parent in sibling_parents.iter().filter(|_| reads_positions.any()) {
             let flags = projection.structural_flags(parent);
             if !tree.is_live(parent) || !flags.contains(StructuralFlags::CHILDREN_READ_POSITIONS) {
@@ -1472,47 +1484,56 @@ impl Live {
             let before_count = children_scratch.len();
             children_scratch.extend(projection.children(parent));
             let (before, now) = children_scratch.split_at(before_count);
+            child_types.clear();
+            if reads_type_positions {
+                child_types.extend(before.iter().map(|&child| type_before(child)));
+                child_types.extend(now.iter().map(|&child| type_now(child)));
+            }
+            let types_of_children = reads_type_positions.then(|| child_types.split_at(before_count));
             // NB: A child among those both sides start with alike stands where it stood counted
             //     from the start, and one among those they end with alike counted from the end,
             //     among those of its type too where the types are alike. Where every child of one
             //     side is among those, the others arrived, which are restyled whole, or left.
-            let alike = |(&before, &now): (&StyleNodeID, &StyleNodeID)| {
-                before == now && (!reads_type_positions || type_before(before) == type_now(now))
+            let alike = |before_index: usize, now_index: usize| {
+                before[before_index] == now[now_index]
+                    && types_of_children
+                        .is_none_or(|(types_before, types_now)| types_before[before_index] == types_now[now_index])
             };
-            let common_start = before.iter().zip(now).take_while(|&pair| alike(pair)).count();
-            let common_end = before
-                .iter()
-                .rev()
-                .zip(now.iter().rev())
-                .take(before.len().min(now.len()) - common_start)
-                .take_while(|&pair| alike(pair))
+            let shorter = before.len().min(now.len());
+            let common_start = (0..shorter).take_while(|&index| alike(index, index)).count();
+            let common_end = (1..=shorter - common_start)
+                .take_while(|&from_end| alike(before.len() - from_end, now.len() - from_end))
                 .count();
             let may_move = |from_end: bool, index: usize| match from_end {
                 false => index >= common_start,
                 true => index < now.len() - common_end,
             };
             let reads_from = |from_end: bool| reads_position(from_end, false) || reads_position(from_end, true);
-            if !(reads_from(false) && common_start < before.len().min(now.len())
-                || reads_from(true) && common_end < before.len().min(now.len()))
-            {
+            if !(reads_from(false) && common_start < shorter || reads_from(true) && common_end < shorter) {
                 continue;
             }
-            positions_before.clear();
-            if !before.is_empty() {
-                measure_sibling_positions(
-                    before,
-                    reads_type_positions.then_some(&type_before as &dyn Fn(_) -> _),
-                    types,
-                    positions_before,
-                );
-                positions_before.sort_unstable_by_key(|&(child, _)| child);
-            }
             measure_sibling_positions(
-                now,
-                reads_type_positions.then_some(&type_now as &dyn Fn(_) -> _),
+                before,
+                types_of_children.map(|(types_before, _)| types_before),
                 types,
-                positions,
+                positions_before,
             );
+            measure_sibling_positions(now, types_of_children.map(|(_, types_now)| types_now), types, positions);
+            // OPTIMIZATION: The children both sides start or end with alike are found by their index. Only those
+            //               between them, few where a child arrived or left, are searched for.
+            let between = &mut positions_before[common_start..before.len() - common_end];
+            between.sort_unstable_by_key(|&(child, _)| child);
+            let index_before = |child, index| {
+                if index < common_start {
+                    Some(index)
+                } else if index >= now.len() - common_end {
+                    Some(before.len() - (now.len() - index))
+                } else {
+                    let found = positions_before[common_start..before.len() - common_end]
+                        .binary_search_by_key(&child, |&(child, _)| child);
+                    Some(common_start + found.ok()?)
+                }
+            };
             for (index, &(child, position)) in positions.iter().enumerate() {
                 if ![false, true]
                     .into_iter()
@@ -1521,7 +1542,7 @@ impl Live {
                     continue;
                 }
                 // An element that arrived is restyled with its descendants.
-                let Ok(before_index) = positions_before.binary_search_by_key(&child, |&(child, _)| child) else {
+                let Some(before_index) = index_before(child, index) else {
                     continue;
                 };
                 let before_position = positions_before[before_index].1;
@@ -1550,7 +1571,13 @@ impl Live {
                     if !moved {
                         continue;
                     }
-                    let mut add = |key| add_trigger(by_element, child, Trigger::Position { from_end, of_type, key });
+                    let mut add = |key| {
+                        let trigger = Trigger::Position { from_end, of_type, key };
+                        let reach = *position_reaches
+                            .entry(trigger)
+                            .or_insert_with(|| self.invalidation.reach_of(&trigger));
+                        add_reaching(by_element, child, trigger, reach);
+                    };
                     add(PositionKey::Any);
                     for &class in row.classes() {
                         add(PositionKey::Class(class));
@@ -1751,7 +1778,8 @@ impl Live {
 
         // What each element's own changes reach is followed apart from the others'.
         by_element.retain(|&(_, _, has_effects)| has_effects);
-        by_element.sort_unstable_by_key(|&(node, ..)| node);
+        // OPTIMIZATION: The changes were noted in runs of ascending elements, which a stable sort merges.
+        by_element.sort_by_key(|&(node, ..)| node);
         let mut start = 0;
         for run in by_element.chunk_by(|a, b| a.0 == b.0) {
             changes.push(start..start + run.len());
@@ -2248,6 +2276,7 @@ impl Live {
         let index = RuleIndex::build(&state.rules, state.process_rule_indexes());
         self.counts.note_index_build(&index);
         self.kept_hidden_records.forget();
+        self.scratch.matched_declarations.forget();
         let renumbering = index.renumbering_from(&self.index);
         self.records.renumber_matches(&renumbering);
         self.hints.renumber_reasons(&renumbering);
@@ -2294,20 +2323,32 @@ impl Live {
         let reordered_scopes = std::mem::take(&mut self.reordered_scopes);
         let layered_scopes = std::mem::take(&mut self.layered_scopes);
         let matched_declarations_inputs = MatchedDeclarationsInputs::of(&state.document_style_computation_inputs);
-        if keyframes_moved.is_some()
-            || self
-                .scratch
-                .matched_declarations_inputs
-                .is_none_or(|inputs| !inputs.same_besides_viewport(&matched_declarations_inputs))
-        {
+        let base_urls_version = state
+            .document_style_computation_inputs
+            .style_sheet_resource_contexts_version;
+        let base_urls_moved =
+            std::mem::replace(&mut self.scratch.base_urls_version, base_urls_version) != base_urls_version;
+        let inputs_besides_viewport_moved = self
+            .scratch
+            .matched_declarations_inputs
+            .is_none_or(|inputs| !inputs.same_besides_viewport(&matched_declarations_inputs));
+        if keyframes_moved.is_some() || base_urls_moved || inputs_besides_viewport_moved {
             self.kept_hidden_records.forget();
         }
-        if rebuilds_index
-            || updates_index
-            || self.scratch.matched_declarations_inputs != Some(matched_declarations_inputs)
-        {
+        if rebuilds_index || updates_index {
+            self.facts_keeping_geometry.clear();
+        }
+        if rebuilds_index || updates_index || base_urls_moved || inputs_besides_viewport_moved {
+            self.rules_generation += 1;
+        }
+        if self.scratch.matched_declarations_inputs != Some(matched_declarations_inputs) {
             self.scratch.matched_declarations.forget();
             self.scratch.matched_declarations_inputs = Some(matched_declarations_inputs);
+        } else if base_urls_moved {
+            // NB: Every history.pushState() moves them in a document without a <base>.
+            self.scratch
+                .matched_declarations
+                .forget_reading(StyleEnvironment::BASE_URLS);
         }
         self.scratch.matched_declarations.prepare(slot_count);
         if rebuilds_index {
@@ -2330,6 +2371,7 @@ impl Live {
             self.counts.note_index_update(&self.index, changes.arrived_entries);
             self.kept_hidden_records
                 .note_rule_index_update(state, &self.index, &self.records, &changes);
+            self.scratch.matched_declarations.note_rule_index_update(&changes);
             if hinted && !changes.is_empty() {
                 let roots = rule_change_roots(state, root, &changes.scopes, &self.records, &self.hints);
                 let hints = &mut self.hints;
@@ -2361,15 +2403,9 @@ impl Live {
                     self.records.renumber_matches(&numbering);
                     self.hints.renumber_reasons(&numbering);
                 } else {
-                    let died = changes.died();
-                    if let Some(&max_dead) = died.iter().max() {
-                        let mut is_dead = vec![false; max_dead as usize + 1];
-                        for &entry in died {
-                            is_dead[entry as usize] = true;
-                        }
-                        self.records.drop_dead_matches(&is_dead);
-                        self.hints.drop_dead_reasons(&is_dead);
-                    }
+                    let dead = EntrySet::of(changes.died().iter().copied());
+                    self.records.drop_dead_matches(&dead);
+                    self.hints.drop_dead_reasons(&dead);
                 }
             }
             // The entries that died leave the invalidation map, and those that arrived are added
@@ -3052,10 +3088,10 @@ impl Hints {
         self.topmost.clear();
     }
 
-    /// Drop any hint reasons referencing an entry flagged in `is_dead`.
-    fn drop_dead_reasons(&mut self, is_dead: &[bool]) {
+    /// Drop any hint reasons referencing an entry of `dead`.
+    fn drop_dead_reasons(&mut self, dead: &EntrySet) {
         for reasons in [&mut self.reasons, &mut self.descendant_reasons] {
-            reasons.retain(|&(_, entry)| !is_dead.get(entry as usize).copied().unwrap_or(false));
+            reasons.retain(|&(_, entry)| !dead.contains(entry));
         }
     }
 
@@ -3077,7 +3113,8 @@ impl Hints {
     /// Sort the entries elements are restyled for by element, for `reasons`.
     fn sort_reasons(&mut self) {
         for reasons in [&mut self.reasons, &mut self.descendant_reasons] {
-            reasons.sort_unstable();
+            // OPTIMIZATION: What each change reaches was noted in order, in runs that a stable sort merges.
+            reasons.sort();
             reasons.dedup();
         }
     }
@@ -4611,6 +4648,7 @@ impl StyleEngine {
             hidden_by_composition: Vec::new(),
             deferring_passes: 0,
             generation: 0,
+            rules_generation: 0,
             demanded: Default::default(),
             kept_hidden: self
                 .retained
@@ -4619,6 +4657,7 @@ impl StyleEngine {
                 .filter(|&node| self.retained.keeps_style_in_display_none_subtree(node))
                 .collect(),
             kept_hidden_records: Default::default(),
+            facts_keeping_geometry: Default::default(),
         }));
         let started = Instant::now();
         self.live_pass(root, true);

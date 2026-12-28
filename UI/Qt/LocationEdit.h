@@ -56,8 +56,9 @@ public:
     void animate_trailing_action_change(TrailingActionMotion, Function<void()> const& change);
     // The knobs of the site settings icon slide past each other while the given popover is open.
     void follow_site_settings_popover(QWidget&);
-    // The bookmark star and the translate button look pressed while the given popover or menu is open.
+    // The bookmark star, zoom indicator and translate button look pressed while the given popover or menu is open.
     void follow_bookmark_popover(QWidget&);
+    void follow_zoom_popover(QWidget&);
     void follow_translation_menu(QWidget&);
     void set_zoom_action(QAction*);
     // The translate button stands in the field, before the bookmark star, while the page can be translated.
@@ -99,7 +100,7 @@ public:
     Function<void()> on_display_sharing_menu_requested;
     QWidget& trailing_action_button() const;
     QWidget& site_settings_button() const;
-    Function<void(String, Optional<URL::URL>, WebView::OmniboxDestinationKind)> on_navigation;
+    Function<void(String input, WebView::OmniboxDestination)> on_navigation;
 
 signals:
     void focus_return_requested();
@@ -190,6 +191,7 @@ private:
     bool m_shows_host_only { false };
     bool m_is_composing { false };
     bool m_is_highlighting_location { false };
+    bool m_focused_by_mouse { false };
     bool m_is_editing_location { false };
 
     struct WordDrag {
@@ -205,7 +207,8 @@ private:
         int selection_length { 0 };
     };
     Optional<ParkedEditingSession> m_parked_editing_session;
-    bool m_has_user_edited_hidden_url { false };
+    bool m_has_user_edited_text { false };
+    bool m_url_changed_under_edited_text { false };
     bool m_is_updating_chrome_style { false };
     bool m_is_updating_field_hover { false };
     bool m_has_pending_chrome_style_update { false };

@@ -21,6 +21,7 @@ use core::ptr::NonNull;
 use ak::character_types::is_ascii_space;
 
 use libcompositing_rust::ipc_types::Web_UIEvents_KeyCode as KeyCode;
+use libwebcommon_rust::high_resolution_time::clocks::unsafe_shared_current_time;
 
 use crate::css::css_enums::keyword;
 use crate::css::property_metadata::property_id;
@@ -61,7 +62,7 @@ use crate::html::focus::{
 };
 use crate::html::input_activation;
 use crate::html::input_interaction::{self, step_for_range_key, step_for_user_interaction};
-use crate::html::input_state::{self, INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR, INPUT_FACT_HAS_DATE_PICKER};
+use crate::html::input_state::{self, INPUT_FACT_HAS_DATE_PICKER, INPUT_FACT_HAS_SELECTABLE_TEXT};
 use crate::html::media_controls;
 use crate::html::select_rendering::{self, DropDownKey, ListBoxKey};
 use crate::html::text_control::{self, SELECTION_DIRECTION_NONE, SelectionSource, is_text_control, text_control_core};
@@ -71,7 +72,9 @@ use crate::selection::caret_navigation::{
     character_arrow_step, grapheme_boundary, selection_runs_opposite,
 };
 use crate::selection::core::{BoundaryPoint, get_selection};
-use crate::selection::modifier::{collapsed_deletion_target, modify, move_editing_host_cursor, select_all};
+use crate::selection::modifier::{
+    collapsed_deletion_target, modify, move_editing_host_cursor, select_all_in_editing_host,
+};
 use crate::stage::{MainThread, OnMainThread};
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -249,12 +252,11 @@ pub(crate) struct InputEventsTarget {
     pub(crate) node: NodeRef,
 }
 
-/// Whether `focused_area`, a text control, edits its own value: whether it is no input element, or one with a text
-/// editing cursor.
+/// Whether `focused_area` is a text control that edits its own value: a textarea, or an input with text to select.
 pub(crate) fn is_text_entry_control(focused_area: NodeRef) -> bool {
     is_text_control(&focused_area)
         && (!focused_area.class_id().is_a(NodeClassId::HTMLInputElement)
-            || input_state::facts(input_state::type_state(focused_area)) & INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR != 0)
+            || input_state::facts(input_state::type_state(focused_area)) & INPUT_FACT_HAS_SELECTABLE_TEXT != 0)
 }
 
 impl KeyInputState {
@@ -266,30 +268,25 @@ impl KeyInputState {
         self.focused_area
     }
 
-    /// The InputEventsTarget of the active document, as Document::active_input_events_target() gives it for no node.
+    /// The InputEventsTarget of the active document that the keys and the clipboard act on.
     fn input_events_target(&self, main_thread: &MainThread<'_>) -> Option<InputEventsTarget> {
         let document = self.active_document()?;
         let focused_area = self.focused_area()?;
-        let is_form_text_element = is_text_control(&focused_area);
 
         // NB: A focused text control edits its own value, even when it is also editable or an editing host (for example
         //     <input contenteditable> or an <input> inside a contenteditable element). So we check for it first. Inputs
-        //     without a text editing cursor (such as checkboxes) leave editing to the editing host.
-        let text_control = InputEventsTarget {
-            kind: InputEventsTargetKind::TextControl,
-            node: focused_area,
-        };
-        if is_text_entry_control(focused_area) {
-            return Some(text_control);
-        }
-
-        if is_editable_or_editing_host(main_thread, focused_area) {
-            return Some(InputEventsTarget {
-                kind: InputEventsTargetKind::EditingHost,
-                node: document,
+        //     without text to select (such as checkboxes) edit nothing there either.
+        if is_text_control(&focused_area) {
+            return is_text_entry_control(focused_area).then_some(InputEventsTarget {
+                kind: InputEventsTargetKind::TextControl,
+                node: focused_area,
             });
         }
-        is_form_text_element.then_some(text_control)
+
+        selection_is_in_active_editing_host(main_thread, document).then_some(InputEventsTarget {
+            kind: InputEventsTargetKind::EditingHost,
+            node: document,
+        })
     }
 
     /// Whether `document` is still the active document, and it is fully active.
@@ -302,6 +299,8 @@ impl KeyInputState {
 #[derive(Clone, Copy)]
 struct KeyEventDescription {
     name: KeyEventName,
+    // INTEROP: As in Blink and WebKit, a keypress and an activation click carry the time of the triggering input.
+    unsafe_creation_time: f64,
     repeat: bool,
     /// Whether a keypress event follows a keydown event that is not canceled, without anything else in between: where
     /// the focused navigable stays the same, and the keypress goes to a focused area of the active document that is
@@ -315,6 +314,21 @@ struct KeyEventDescription {
     key_code: u32,
     physical_key: u32,
     unmodified_key: u32,
+}
+
+impl KeyEventDescription {
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#fire-a-click-event
+    fn fire_a_click_event(&self, main_thread: &mut MainThread<'_>, target: NodeRef) {
+        // Firing a click event at target means firing a synthetic pointer event named click at target.
+        hooks::fire_a_synthetic_pointer_event_at(
+            main_thread,
+            target,
+            ak::fly_string_raw!("click"),
+            false,
+            self.modifiers,
+            self.unsafe_creation_time,
+        );
+    }
 }
 
 /// What firing a key event answers.
@@ -445,7 +459,9 @@ pub(crate) enum InputEventsTargetEdit {
     Insert,
     /// Runs what the Enter key does, inserts the data where that did not handle the key, and then asks for a replacement
     /// of the word that the typed code point ended.
-    ReturnKey,
+    ReturnKey {
+        modifiers: u32,
+    },
     Delete,
     /// Inserts the data as plain text, or its HTML, if any, where the target takes rich text.
     InsertFromClipboard,
@@ -712,8 +728,8 @@ impl InputEventsTarget {
                     self.replace_word_after_typing(main_thread, typed_code_point);
                 }
             }
-            InputEventsTargetEdit::ReturnKey => {
-                if !self.handle_return_key(main_thread, input_type, &input_type_name) {
+            InputEventsTargetEdit::ReturnKey { modifiers } => {
+                if !self.handle_return_key(main_thread, input_type, &input_type_name, modifiers) {
                     self.handle_insert(main_thread, &input_type_name, &data.to_utf16_string());
                 }
                 self.replace_word_after_typing(main_thread, typed_code_point);
@@ -802,10 +818,11 @@ impl InputEventsTarget {
         main_thread: &mut MainThread<'_>,
         input_type: InputType,
         input_type_name: &ak::Utf16FlyString,
+        modifiers: u32,
     ) -> bool {
         if self.kind == InputEventsTargetKind::TextControl {
             if self.node.class_id() == NodeClassId::HTMLInputElement {
-                input_interaction::handle_return_key(main_thread, self.node);
+                input_interaction::handle_return_key(main_thread, self.node, modifiers);
             } else {
                 // NB: Avoid the platform code point.
                 self.handle_insert(main_thread, input_type_name, &ak::Utf16String::from_ascii(b"\n"));
@@ -919,7 +936,7 @@ impl InputEventsTarget {
     ) -> Option<(BoundaryPoint, BoundaryPoint)> {
         let document = self.node;
         let (start, end) = get_selection(document).and_then(|selection| selection.points(main_thread))?;
-        let host = document.document_core().active_editing_host()?;
+        let host = active_editing_host(main_thread, document)?;
         if !host.is_connected()
             || editing_host(main_thread, start.0) != Some(host)
             || editing_host(main_thread, end.0) != Some(host)
@@ -1002,19 +1019,18 @@ impl InputEventsTarget {
 
     /// The node that mouse-driven selection through the target is constrained to: the text node inside a text control,
     /// or the active editing host. Dragging outside it snaps the selection focus to its closest position.
-    pub(crate) fn mouse_selection_scope(self) -> Option<NodeRef> {
+    pub(crate) fn mouse_selection_scope(self, main_thread: &MainThread<'_>) -> Option<NodeRef> {
         match self.kind {
-            InputEventsTargetKind::EditingHost => self.node.document_core().active_editing_host(),
+            InputEventsTargetKind::EditingHost => active_editing_host(main_thread, self.node),
             InputEventsTargetKind::TextControl => text_control::text_node(&self.node),
         }
     }
 
     pub(crate) fn select_all(self, main_thread: &mut MainThread<'_>) {
         if self.kind == InputEventsTargetKind::EditingHost {
-            if self.node.document_core().active_editing_host().is_none() || get_selection(self.node).is_none() {
-                return;
+            if let Some(host) = active_editing_host(main_thread, self.node) {
+                select_all_in_editing_host(main_thread, host);
             }
-            select_all(main_thread, self.node);
             return;
         }
         let Some(text) = text_control::text_node(&self.node) else {
@@ -1122,11 +1138,7 @@ fn set_editing_host_selection_focus(
     offset: u32,
     affinity_is_upstream: bool,
 ) {
-    if !document
-        .document_core()
-        .active_editing_host()
-        .is_some_and(|host| host.is_ancestor_of(node))
-    {
+    if !active_editing_host(main_thread, document).is_some_and(|host| host.is_ancestor_of(node)) {
         return;
     }
     let selection = get_selection(document).expect("a document with an input events target has a selection");
@@ -1140,6 +1152,21 @@ fn set_editing_host_selection_focus(
     document.document_core().reset_cursor_blink_cycle();
 }
 
+/// The editing host of the focused area of `document`, whose selection the user edits.
+fn active_editing_host(main_thread: &MainThread<'_>, document: NodeRef) -> Option<NodeRef> {
+    editing_host(main_thread, focused_area(document)?)
+}
+
+/// Whether the selection of `document` is in the text of its active editing host. It can be elsewhere, since an element
+/// inside an editing host can get the focus without the selection.
+fn selection_is_in_active_editing_host(main_thread: &MainThread<'_>, document: NodeRef) -> bool {
+    active_editing_host(main_thread, document).is_some_and(|host| {
+        get_selection(document)
+            .and_then(|selection| selection.points(main_thread))
+            .is_some_and(|(start, end)| [start.0, end.0].map(|node| editing_host(main_thread, node)) == [Some(host); 2])
+    })
+}
+
 /// The InputEventsTarget of `document` for `for_node`, or for no node, as C++'s Document::active_input_events_target()
 /// gave it.
 pub(crate) fn active_input_events_target(
@@ -1150,21 +1177,18 @@ pub(crate) fn active_input_events_target(
     let focused_area = focused_area(document)?;
     let is_within_focused_area =
         for_node.is_none_or(|for_node| is_shadow_including_inclusive_descendant_of(for_node, focused_area));
-    let text_control = InputEventsTarget {
-        kind: InputEventsTargetKind::TextControl,
-        node: focused_area,
-    };
     // NB: A focused text control edits its own value, even when it is also editable or an editing host (for example
     //     <input contenteditable> or an <input> inside a contenteditable element). So we check for it first. Inputs
-    //     without a text editing cursor (such as checkboxes) leave editing to the editing host.
-    if is_text_entry_control(focused_area) && is_within_focused_area {
-        return Some(text_control);
+    //     without text to select (such as checkboxes) edit nothing there either.
+    if is_text_control(&focused_area) && is_within_focused_area {
+        return is_text_entry_control(focused_area).then_some(InputEventsTarget {
+            kind: InputEventsTargetKind::TextControl,
+            node: focused_area,
+        });
     }
     if is_editable_or_editing_host(main_thread, focused_area)
         && for_node.is_none_or(|for_node| {
-            document
-                .document_core()
-                .active_editing_host()
+            active_editing_host(main_thread, document)
                 .is_some_and(|active| is_shadow_including_inclusive_descendant_of(for_node, active))
         })
     {
@@ -1173,7 +1197,7 @@ pub(crate) fn active_input_events_target(
             node: document,
         });
     }
-    (is_text_control(&focused_area) && is_within_focused_area).then_some(text_control)
+    None
 }
 
 /// The node of the InputEventsTarget of `document` for `for_node`, if not null: the document itself where it edits
@@ -1201,9 +1225,11 @@ pub extern "C" fn rust_html_note_keyboard_scroll_state_taken(document: EntryNode
         .set_open_flag(DOCUMENT_OPEN_HAS_HAD_KEYBOARD_SCROLL_STATE, true);
 }
 
-/// Notes that `element` received the focus, where `focused`, or lost it, which makes it the active editing host of its
-/// document, or no longer, where it is a contenteditable element.
+/// Places the cursor in `element`, where it is a contenteditable element that received the focus, as `focused` says.
 pub(crate) fn editing_host_focus_changed(main_thread: &mut MainThread<'_>, element: NodeRef, focused: bool) {
+    if !focused {
+        return;
+    }
     let Some(prefix) = element.html_element_prefix() else {
         return;
     };
@@ -1212,11 +1238,6 @@ pub(crate) fn editing_host_focus_changed(main_thread: &mut MainThread<'_>, eleme
         return;
     }
     let document = element.document();
-    if !focused {
-        document.document_core().set_active_editing_host(None);
-        return;
-    }
-    document.document_core().set_active_editing_host(Some(element));
 
     // Don't update the selection if we're already part of the active range.
     if let Some((start, end)) = get_selection(document).and_then(|selection| selection.points(main_thread))
@@ -1486,13 +1507,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
                 && let Some(activation_target) = activation_target
                 && Some(activation_target) == keyboard_activation_target(self.main_thread, target, true)
             {
-                hooks::fire_a_synthetic_pointer_event(
-                    self.main_thread,
-                    activation_target,
-                    ak::fly_string_raw!("click"),
-                    false,
-                    event.modifiers,
-                );
+                event.fire_a_click_event(self.main_thread, activation_target);
                 self.refresh_state();
                 return EventResult::Handled;
             }
@@ -1541,13 +1556,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
             if name != activation_event_name {
                 return EventResult::Accepted;
             }
-            hooks::fire_a_synthetic_pointer_event(
-                main_thread,
-                activation_target,
-                ak::fly_string_raw!("click"),
-                false,
-                event.modifiers,
-            );
+            event.fire_a_click_event(main_thread, activation_target);
             self.refresh_state();
             return EventResult::Handled;
         }
@@ -1750,10 +1759,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         let mut target_range = self.target_range_for_input_event(document, input_type);
         if let Some(deletion_range) = deletion_range {
             target_range = TargetRange::none();
-            if !state
-                .focused_area()
-                .is_some_and(|focused_area| is_text_control(&focused_area))
-            {
+            if !state.focused_area().is_some_and(is_text_entry_control) {
                 target_range = deletion_range;
             }
         }
@@ -1872,6 +1878,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
     fn fire_key_event_named(&mut self, target: NodeRef, event: &KeyEventDescription, name: KeyEventName) -> bool {
         let platform_event = PlatformKeyboardEvent {
             event_type: name.event_type(),
+            unsafe_creation_time: event.unsafe_creation_time,
             key: event.key,
             modifiers: event.modifiers,
             code_point: event.code_point,
@@ -1957,7 +1964,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
 
     /// Whether the focused text control, or else the document, has a selection that isn't collapsed.
     fn has_selected_content(&mut self, document: NodeRef) -> bool {
-        match self.state.focused_area().filter(is_text_control) {
+        match self.state.focused_area().filter(|area| is_text_entry_control(*area)) {
             Some(control) => {
                 let core = text_control_core(&control);
                 core.selection_start() != core.selection_end()
@@ -1976,8 +1983,11 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         let Some(target) = self.state.input_events_target(self.main_thread) else {
             return EventResult::Accepted;
         };
-        let Some(scope) = target.mouse_selection_scope().filter(|scope| scope.is_connected()) else {
-            return EventResult::Handled;
+        let Some(scope) = target
+            .mouse_selection_scope(self.main_thread)
+            .filter(|scope| scope.is_connected())
+        else {
+            return EventResult::Accepted;
         };
         let collapse = !command.extend_selection;
         use InputEventsTargetMovement as Movement;
@@ -2045,7 +2055,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         if !self.state.is_active_and_fully_active(document)
             || self.state.input_events_target(self.main_thread) != Some(target)
             || !scope.is_connected()
-            || target.mouse_selection_scope() != Some(scope)
+            || target.mouse_selection_scope(self.main_thread) != Some(scope)
         {
             return EventResult::Handled;
         }
@@ -2063,7 +2073,10 @@ impl<'a, 'b> KeyInput<'a, 'b> {
             if is_key(key, KeyCode::Key_Delete) {
                 return Some(EventResult::Handled);
             }
-            let Some(scope) = target.mouse_selection_scope().filter(|scope| scope.is_connected()) else {
+            let Some(scope) = target
+                .mouse_selection_scope(self.main_thread)
+                .filter(|scope| scope.is_connected())
+            else {
                 return Some(EventResult::Handled);
             };
             return Some(self.delete_with_input_type(
@@ -2099,6 +2112,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
     fn key_event(&self, name: KeyEventName, input: &KeyStroke, key_code: Option<u32>) -> KeyEventDescription {
         KeyEventDescription {
             name,
+            unsafe_creation_time: unsafe_shared_current_time(),
             repeat: input.repeat,
             then_keypress: false,
             has_key_code: key_code.is_some(),
@@ -2257,7 +2271,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
             let read_only = self.state.focused_area().is_some_and(|focused_area| {
                 is_text_control(&focused_area) && !is_mutable(self.main_thread, focused_area)
             });
-            let scope = target.mouse_selection_scope();
+            let scope = target.mouse_selection_scope(self.main_thread);
             let scope_is_gone = trigger == ClipboardActionTrigger::User && !scope.is_some_and(NodeRef::is_connected);
 
             // 1. Copy the selected contents, if any, to the clipboard. Implementations should create alternate
@@ -2288,7 +2302,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
                 };
                 if current_target.node != target.node
                     || !scope.is_some_and(NodeRef::is_connected)
-                    || current_target.mouse_selection_scope() != scope
+                    || current_target.mouse_selection_scope(self.main_thread) != scope
                 {
                     return false;
                 }
@@ -2458,6 +2472,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
             && !should_ignore_keydown_event(code_point, modifiers, input.should_insert_text))
             || is_enter_key_or_interoperable_enter_key_combo(key, modifiers);
 
+        let mut focused_area_before_keypress = None;
         let mut event = self.key_event(KeyEventName::Keydown, input, None);
         // NB: The hook that fires the keydown event fires the keypress event right after it where nothing below stands
         //     between them, which leaves out the keys that activate or open something.
@@ -2486,7 +2501,12 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         {
             return result;
         } else if fires_keypress {
-            let event = self.key_event(KeyEventName::Keypress, input, None);
+            focused_area_before_keypress = self.state.focused_area();
+            let event = KeyEventDescription {
+                name: KeyEventName::Keypress,
+                then_keypress: false,
+                ..event
+            };
             dispatch_result = self.fire_keyboard_event(self.handler, &event);
             if dispatch_result != EventResult::Accepted {
                 return dispatch_result;
@@ -2494,6 +2514,9 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         }
 
         if let Some(native_command_document) = native_command_document {
+            // NB: A binding that finds no text to edit, or that has no command that we support, leaves the key to the
+            //     browser, which may have a shortcut for it.
+            let mut binding_result = EventResult::Accepted;
             for command in editing_commands {
                 if !self.state.is_active_and_fully_active(native_command_document) {
                     return EventResult::Dropped;
@@ -2508,12 +2531,14 @@ impl<'a, 'b> KeyInput<'a, 'b> {
                     state,
                 };
                 let result = command_input.handle_text_editing_command(*command);
-                if result != EventResult::Handled && result != EventResult::Accepted {
-                    return result;
+                match result {
+                    EventResult::Handled => binding_result = result,
+                    EventResult::Accepted => {}
+                    _ => return result,
                 }
                 self.refresh_state();
             }
-            return EventResult::Handled;
+            return binding_result;
         }
 
         // The compositor already performed this key's default action. Do not scroll twice, or insert text if focus has
@@ -2652,7 +2677,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         //         move the focus within the group, and check the radio button they move it to.
         if let Some(input_element) = is_input(focused_area)
             && Some(input_element) == focused_area_before_keydown
-            && self.handle_radio_button_key(input_element, key, modifiers & !MOD_KEYPAD)
+            && self.handle_radio_button_key(input_element, &event)
         {
             return EventResult::Handled;
         }
@@ -2789,6 +2814,18 @@ impl<'a, 'b> KeyInput<'a, 'b> {
             && is_key(key, KeyCode::Key_Z)
         {
             perform_history_action(self.main_thread, document, HistoryAction::Redo);
+            return EventResult::Handled;
+        }
+
+        // NB: Enter submits the form of an input without text to edit as well, such as a checkbox, but not if the input
+        //     only got the focus from a listener of the keypress event.
+        if is_key(key, KeyCode::Key_Return)
+            && modifiers & !(MOD_KEYPAD | MOD_SHIFT) == 0
+            && let Some(input_element) = is_input(self.state.focused_area())
+            && !is_text_entry_control(input_element)
+            && Some(input_element) == focused_area_before_keypress
+        {
+            input_interaction::handle_return_key(self.main_thread, input_element, modifiers);
             return EventResult::Handled;
         }
 
@@ -3005,7 +3042,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
                 input_type,
                 InputData::code_point(code_point),
                 InputData::code_point(u32::from(b'\n')),
-                InputEventsTargetEdit::ReturnKey,
+                InputEventsTargetEdit::ReturnKey { modifiers },
                 u32::from(b'\n'),
             );
         }
@@ -3032,6 +3069,8 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         };
         if let Some(target) = self.state.input_events_target(self.main_thread) {
             target.select_all(self.main_thread);
+        } else if let Some(host) = active_editing_host(self.main_thread, document) {
+            select_all_in_editing_host(self.main_thread, host);
         } else if let Some(body) = body_element(document) {
             let _ = selection.select_all_children(self.main_thread, body);
         }
@@ -3069,14 +3108,15 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         step_for_range_key(self.main_thread, input, is_down, n)
     }
 
-    fn handle_radio_button_key(&mut self, input: NodeRef, key: u32, modifiers: u32) -> bool {
+    fn handle_radio_button_key(&mut self, input: NodeRef, event: &KeyEventDescription) -> bool {
         if input_state::type_state(input) != INPUT_TYPE_STATE_RADIO_BUTTON {
             return false;
         }
-        if modifiers & (MOD_ALT | MOD_CTRL | MOD_SUPER) != 0 {
+        if event.modifiers & (MOD_ALT | MOD_CTRL | MOD_SUPER) != 0 {
             return false;
         }
 
+        let key = event.key;
         let forward = match key {
             _ if is_key(key, KeyCode::Key_Down) => true,
             _ if is_key(key, KeyCode::Key_Up) => false,
@@ -3103,13 +3143,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         );
         // NB: A focus event listener can have changed the input's type, and then the click mustn't activate it.
         if input_state::type_state(neighbor) == INPUT_TYPE_STATE_RADIO_BUTTON {
-            hooks::fire_a_synthetic_pointer_event(
-                self.main_thread,
-                neighbor,
-                ak::fly_string_raw!("click"),
-                false,
-                modifiers,
-            );
+            event.fire_a_click_event(self.main_thread, neighbor);
         }
         true
     }

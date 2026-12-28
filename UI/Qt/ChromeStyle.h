@@ -14,6 +14,7 @@
 
 class QAbstractButton;
 class QFont;
+class QLinearGradient;
 class QMargins;
 class QMenu;
 class QPainter;
@@ -75,6 +76,8 @@ QColor chrome_surface_recessed(QPalette const&);
 QColor chrome_surface_hover(QPalette const&);
 QColor chrome_surface_pressed(QPalette const&);
 QColor chrome_control_border(QPalette const&);
+QColor horizontal_toolbar_top(QPalette const&);
+QLinearGradient sidebar_header_gradient(QPalette const&, int top, int height);
 QColor chrome_active_tab_surface(QPalette const&);
 QColor chrome_border(QPalette const&);
 QColor chrome_separator(QPalette const&);
@@ -86,6 +89,8 @@ QColor crash_reports_dot_color(QPalette const&);
 QFont chrome_title_font();
 
 QString style_sheet_color(QColor const&);
+QString panel_button_style_sheet(QString const& selector, QString const& primary = {}, int horizontal_padding = 15);
+QString panel_field_style_sheet(QString const& selector);
 
 // The colors of selected text in the fields the selectors match, for a field on a panel.
 QString panel_text_selection_style_sheet(QStringList const& selectors, QColor const& text);

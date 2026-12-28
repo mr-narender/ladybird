@@ -154,6 +154,8 @@ pub(crate) struct PublishedLayoutRecord<'a> {
     /// The record's identity.
     pub(crate) raw: u64,
     pub(crate) payloads: &'a crate::css::computed_values::StyleGroups,
+    /// Whether the element matches rules for `::first-line`.
+    pub(crate) matches_first_line_rules: bool,
 }
 
 impl PublishedLayoutRecord<'_> {
@@ -161,6 +163,7 @@ impl PublishedLayoutRecord<'_> {
     pub(crate) fn summary(&self) -> crate::layout::tree_plan::style_summary::StyleBoxSummary {
         crate::layout::tree_plan::style_summary::StyleBoxSummary::of(
             crate::css::computed_value_views::ComputedValuesView::of(self.payloads),
+            self.matches_first_line_rules,
         )
     }
 }
@@ -526,6 +529,7 @@ impl RetainedState {
         if self.element_replaced_content_input(node) == input {
             return;
         }
+        self.changed_replaced_content_inputs.insert(node);
         if input == ReplacedContentInput::None {
             self.replaced_content_inputs.remove(&node);
         } else {
@@ -537,6 +541,16 @@ impl RetainedState {
     #[must_use]
     pub fn element_replaced_content_input(&self, node: StyleNodeID) -> ReplacedContentInput {
         self.replaced_content_inputs.get(&node).copied().unwrap_or_default()
+    }
+
+    /// The elements that give the natural size of their replaced content something else than when this was last called.
+    pub(crate) fn take_changed_replaced_content_inputs(&mut self) -> Vec<StyleNodeID> {
+        if self.changed_replaced_content_inputs.is_empty() {
+            return Vec::new();
+        }
+        let changed = self.changed_replaced_content_inputs.iter().copied().collect();
+        self.changed_replaced_content_inputs.clear();
+        changed
     }
 
     /// The identity of the record the host holds for the element `node`.
@@ -679,6 +693,7 @@ impl RetainedState {
             PublishedLayoutRecord {
                 raw,
                 payloads: &record.payloads,
+                matches_first_line_rules: record.matches_first_line_rules(),
             }
         }
         if !self.tick_shown.is_empty()
@@ -853,6 +868,13 @@ impl RetainedState {
             parent_combines_text_upright: view.combines_text_upright(),
             style_record: style_record.map_or(0, computed::FinalStyleRecordID::raw),
         }
+    }
+
+    /// Whether `element` publishes a style with `display: contents`.
+    #[must_use]
+    pub(crate) fn displays_contents(&self, element: StyleNodeID) -> bool {
+        self.published_style_record_view(self.published_element_record(element))
+            .is_some_and(|view| view.display().is_contents())
     }
 
     /// Whether the text node collapses its white space, as the element it inherits from publishes: its slot, its
@@ -1717,6 +1739,7 @@ impl StyleEngine {
 
                 document_style_computation_inputs: Default::default(),
                 document_fonts: super::pipeline::compute::DocumentFonts::without_document_element(Default::default()),
+                last_font_fill: 0,
                 document_resource_contexts: Default::default(),
                 document_media: Default::default(),
                 document_functions: Default::default(),
@@ -1745,6 +1768,7 @@ impl StyleEngine {
                 held_root_font: None,
                 random_base_values: Default::default(),
                 replaced_content_inputs: Default::default(),
+                changed_replaced_content_inputs: Default::default(),
                 transition_baselines: Default::default(),
                 custom_property_registrations_changed: false,
                 demand_records: Default::default(),
@@ -1919,6 +1943,11 @@ impl StyleEngine {
         }
     }
 
+    /// The number of the last fill that [`Self::fill_loaded_font_faces`] applied.
+    pub(crate) fn last_font_fill(&self) -> u64 {
+        self.retained.last_font_fill
+    }
+
     /// Fill the faces that loaded into the frozen cascades that waited on them, which keep their
     /// identities, as a font fallback list resolves a loaded face in place: a style naming a filled
     /// cascade stays as it is, and what renders its text reads the loaded face through it. Only the
@@ -1932,7 +1961,7 @@ impl StyleEngine {
         use crate::css::table_group_builder::group_index;
 
         for fill in fills.fills {
-            fill.apply();
+            self.retained.last_font_fill = fill.apply();
         }
         let font_lists: HashSet<u64> = fills.font_lists.iter().copied().collect();
         let sets = &self.computed_group_sets;
@@ -2580,6 +2609,7 @@ impl RetainedState {
             declaration_block_version: _,
             document_style_computation_inputs: _,
             document_fonts,
+            last_font_fill: _,
             document_resource_contexts: _,
             document_media: _,
             document_functions: _,
@@ -2610,6 +2640,7 @@ impl RetainedState {
             held_root_font,
             random_base_values,
             replaced_content_inputs,
+            changed_replaced_content_inputs,
             transition_baselines,
             custom_property_registrations_changed: _,
             // Settled or reverted when the transaction's outputs are discarded, before identities are
@@ -2691,6 +2722,7 @@ impl RetainedState {
         if replaced_content_inputs.contains_key(&node) {
             replaced_content_inputs.remove(&node);
         }
+        changed_replaced_content_inputs.remove(&node);
         if let Some((_, root_font)) = held_root_font.take_if(|(document_element, _)| *document_element == node) {
             document_fonts.root = root_font;
         }

@@ -95,6 +95,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ak_ffi"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "allocator_ffi",
+ "foldhash 0.2.0",
+ "hashbrown 0.17.1",
+]
+
+[[package]]
 name = "alloc-no-stdlib"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -454,6 +464,12 @@ dependencies = [
  "quote",
  "syn 3.0.4",
 ]
+
+[[package]]
+name = "bytemuck"
+version = "1.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
 name = "byteorder"
@@ -1338,6 +1354,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fuzz_woff"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "ladybird_allocator",
+ "libgfx_rust",
+ "rustc-demangle",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2009,6 +2035,8 @@ dependencies = [
  "libipc_rust",
  "rustc-demangle",
  "serde_json",
+ "smallvec",
+ "zerocopy",
 ]
 
 [[package]]
@@ -2024,7 +2052,9 @@ name = "libcore_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
+ "ladybird_allocator",
  "libc",
+ "rustc-demangle",
  "windows-sys 0.61.2",
 ]
 
@@ -2108,6 +2138,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "libgfx_font_tests"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "ladybird_build_support",
+ "ladybird_test_links",
+ "libc",
+ "libcore_rust",
+ "libgfx_rust",
+ "libipc_rust",
+]
+
+[[package]]
 name = "libgfx_rust"
 version = "0.1.0"
 dependencies = [
@@ -2126,6 +2169,7 @@ dependencies = [
  "windows 0.62.2",
  "windows-core 0.62.2",
  "yuv",
+ "zerocopy",
 ]
 
 [[package]]
@@ -2241,6 +2285,7 @@ name = "libjs_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
+ "bytemuck",
  "cc",
  "fARM64",
  "flapc",
@@ -2263,12 +2308,13 @@ dependencies = [
  "libregex_compiler",
  "libregex_rust",
  "libunicode_rust",
- "memchr",
  "num-bigint 0.5.1",
  "num-integer",
  "num-traits",
  "rustc-demangle",
  "smallvec",
+ "wide",
+ "zmij",
 ]
 
 [[package]]
@@ -2419,14 +2465,21 @@ name = "liburl_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
+ "arrayvec",
  "encoding_rs",
  "getrandom 0.4.2",
+ "icu_normalizer",
+ "idna",
+ "idna_adapter",
  "ladybird_allocator",
  "ladybird_build_support",
  "libregex_compiler",
  "libregex_rust",
  "libunicode_rust",
+ "memchr",
  "rustc-demangle",
+ "simdutf8",
+ "wide",
 ]
 
 [[package]]
@@ -4716,6 +4769,15 @@ dependencies = [
  "log",
  "rustc-demangle",
  "tokio",
+]
+
+[[package]]
+name = "wide"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbd369bff78f02972ae98b7c4f78e737b626266f55d779fb1e40e91babb72a09"
+dependencies = [
+ "bytemuck",
 ]
 
 [[package]]

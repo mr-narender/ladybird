@@ -261,6 +261,8 @@ pub struct RetainedState {
     /// publishes them with every transaction, before it asks for any row.
     document_style_computation_inputs: bridge::FfiDocumentStyleComputationInputs,
     document_fonts: pipeline::compute::DocumentFonts,
+    /// The number of the last fill applied to a font cascade of the document.
+    last_font_fill: u64,
     /// The base URLs a `url()` resolves against, copied at the transaction boundary with the inputs.
     document_resource_contexts: resource_contexts::DocumentResourceContexts,
     /// The document's media features, copied from each transaction's inputs.
@@ -343,6 +345,8 @@ pub struct RetainedState {
     /// What each element that has replaced content gives its natural size, which layout resolves
     /// against the style of the element's box.
     replaced_content_inputs: crate::cow_map::CowMap<StyleNodeID, inputs::ReplacedContentInput>,
+    /// The elements whose entry in `replaced_content_inputs` changed since layout last took them.
+    changed_replaced_content_inputs: crate::cow_map::CowSet<StyleNodeID>,
     /// The before-change style each transition target's transitions are decided against for the
     /// rest of the style stabilization epoch, pinned until the epoch commits.
     transition_baselines: transition_baselines::TransitionBaselines,

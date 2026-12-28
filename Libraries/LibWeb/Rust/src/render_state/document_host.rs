@@ -24,6 +24,8 @@ use crate::layout::{FlownRound, HostTables, RowsVersion};
 use crate::painting::paint_read::PaintSource;
 use crate::painting::record::recorder_state::PageRectMemo;
 use crate::painting::recording_slot::{RecordingAnswer, RecordingSlot};
+use crate::painting::vector_image_cache::VectorImageKey;
+use crate::painting::vector_image_records::VectorImageRecords;
 use crate::painting::visual_animation::VisualAnimation;
 use crate::render_state::TaskBoundary;
 use crate::stage_thread::InFlight;
@@ -90,8 +92,10 @@ pub struct DocumentHost {
     scroll_state: RefCell<Rc<ScrollStateSnapshot>>,
     /// The visual context trees the viewport mappings the host hands C++ map through.
     viewport_mapping_trees: RefCell<crate::painting::viewport_mapping::ViewportMappingTrees>,
-    /// The display lists the document was rendered as where it is an SVG image's.
-    vector_images: RefCell<crate::painting::vector_image_cache::VectorImageCache>,
+    /// What the document shows where it is an SVG image's.
+    vector_image: RefCell<Option<Arc<crate::painting::vector_image_cache::VectorImage>>>,
+    /// The rendering of the SVG image the host draws, or drew last.
+    held_vector_image: RefCell<Option<(VectorImageKey, Arc<VectorImageRecords>)>>,
     /// What the host's scopes of a read lend the entries they call.
     begun_read: BegunRead,
     /// The writes the host queued that the render state has not applied yet, in the order the host made them.
@@ -148,6 +152,10 @@ pub struct DocumentHost {
     keeps_unbegun_round: Cell<bool>,
     /// Whether a box of the document other than its viewport was ever scrolled.
     may_have_scrolled_boxes: Cell<bool>,
+    /// See [`Self::has_skipped_contents_laid_out`].
+    has_skipped_contents_laid_out: Cell<bool>,
+    /// See [`Self::elements_relevant_for_their_contents`].
+    elements_relevant_for_their_contents: RefCell<Vec<StyleNodeID>>,
     /// The root and the sealed document computation inputs of the last style update the host took or let fly,
     /// which the hover of a lane takes its own transactions with.
     style_inputs: RefCell<Option<(StyleNodeID, Arc<SealedStyleInputs>)>>,
@@ -245,7 +253,8 @@ impl DocumentHost {
             scrolled_since_layout_update: Cell::new(false),
             scroll_state: RefCell::default(),
             viewport_mapping_trees: RefCell::default(),
-            vector_images: RefCell::default(),
+            vector_image: RefCell::default(),
+            held_vector_image: RefCell::default(),
             begun_read: BegunRead::of_host(),
             changes: ChangeQueue::default(),
             flown_style: RefCell::default(),
@@ -278,6 +287,8 @@ impl DocumentHost {
             frame_held_for_testing: Cell::default(),
             keeps_unbegun_round: Cell::default(),
             may_have_scrolled_boxes: Cell::default(),
+            has_skipped_contents_laid_out: Cell::default(),
+            elements_relevant_for_their_contents: RefCell::default(),
             style_inputs: RefCell::default(),
             hover_target: Cell::default(),
             hover_events_owed: Cell::default(),
@@ -691,21 +702,19 @@ impl DocumentHost {
     }
 
     /// Lets go of what the document keeps to present and read its frames: the lanes of its last frame, with the fork of
-    /// the render state they tick on, the rows the host read, and the changes to its visual contexts that its next
-    /// frame would have shown. For a destroyed document, which presents no frame again: until its document is
-    /// collected, they would keep the whole layout and paint state its last frame had, and a note for every box its
-    /// tear-down removed.
-    pub(crate) fn release_frames_of_destroyed_document(&self) {
+    /// the render state they tick on, the rows the host read, its last recording, and the changes to its visual contexts
+    /// that its next frame would have shown. For a document whose layout tree was torn down as it was destroyed, or as
+    /// it stays hidden: until it is collected or shown again, they would keep the whole layout and paint state its last
+    /// frame had, and a note for every box its tear-down removed.
+    pub(crate) fn release_frames(&self) {
         super::clock::retire_lanes(self.document);
         self.let_go_of_rows();
+        self.recording().release_recordings();
         self.ask(ForcedRead::of_teardown(), |state| {
-            let dirty_boxes = &mut state
-                .arena_handle_mut()
-                .arena_mut()
-                .paint_state_mut()
-                .visual_context
-                .dirty_boxes;
-            *dirty_boxes = Default::default();
+            let paint_state = state.arena_handle_mut().arena_mut().paint_state_mut();
+            paint_state.last_recording = None;
+            paint_state.window_of_published_recording = None;
+            paint_state.visual_context.dirty_boxes = Default::default();
         });
     }
 
@@ -1352,8 +1361,8 @@ impl DocumentHost {
         self.shared.svg_paint_resources_enrolled.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn first_letter_styles_may_be_derived(&self) -> bool {
-        self.shared.first_letter_styles_derived.load(Ordering::Relaxed)
+    pub(crate) fn line_and_letter_styles_may_be_derived(&self) -> bool {
+        self.shared.line_and_letter_styles_derived.load(Ordering::Relaxed)
     }
 
     /// Whether some text row may wait for paint timing to look at it, where no frame flies whose layout may give a row
@@ -1787,6 +1796,17 @@ impl DocumentHost {
         self.compositor_animations.take()
     }
 
+    /// Whether a script had skipped contents laid out since a layout last discarded such layout.
+    pub(crate) fn has_skipped_contents_laid_out(&self) -> &Cell<bool> {
+        &self.has_skipped_contents_laid_out
+    }
+
+    /// The elements with content-visibility: auto that are relevant to the user only for what is in them, such as the
+    /// focus or the selection, rather than for being close to the viewport.
+    pub(crate) fn elements_relevant_for_their_contents(&self) -> &RefCell<Vec<StyleNodeID>> {
+        &self.elements_relevant_for_their_contents
+    }
+
     pub(crate) fn note_scrolled_box(&self) {
         self.may_have_scrolled_boxes.set(true);
     }
@@ -1832,9 +1852,30 @@ impl DocumentHost {
         self.viewport_mapping_trees.borrow_mut()
     }
 
-    /// The display lists the document was rendered as where it is an SVG image's.
-    pub(crate) fn vector_images(&self) -> RefMut<'_, crate::painting::vector_image_cache::VectorImageCache> {
-        self.vector_images.borrow_mut()
+    /// What the document shows as an SVG image, with the records it was rendered as.
+    pub(crate) fn shown_vector_image(&self) -> Arc<crate::painting::vector_image_cache::VectorImage> {
+        let mut vector_image = self.vector_image.borrow_mut();
+        Arc::clone(vector_image.get_or_insert_with(crate::painting::vector_image_cache::VectorImage::new))
+    }
+
+    pub(crate) fn shown_vector_image_if_any(&self) -> Option<Arc<crate::painting::vector_image_cache::VectorImage>> {
+        self.vector_image.borrow().clone()
+    }
+
+    /// Notes that the document shows something else as an SVG image from now on.
+    pub(crate) fn forget_shown_vector_image(&self) {
+        self.vector_image.take();
+        self.held_vector_image.take();
+    }
+
+    pub(crate) fn held_vector_image(&self, key: &VectorImageKey) -> Option<Arc<VectorImageRecords>> {
+        let held = self.held_vector_image.borrow();
+        held.as_ref()
+            .and_then(|(held_key, vector_image)| (held_key == key).then(|| vector_image.clone()))
+    }
+
+    pub(crate) fn hold_vector_image(&self, key: VectorImageKey, vector_image: Arc<VectorImageRecords>) {
+        self.held_vector_image.replace(Some((key, vector_image)));
     }
 
     /// Takes `device_offsets`, the offsets the render state refreshed, as the document's scroll state.

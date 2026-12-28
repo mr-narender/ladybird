@@ -16,12 +16,18 @@ use super::compositor_update::{
 use super::document_animations::{CssAnimationsBegin, DocumentAnimationSetKind, DocumentAnimations};
 use super::effect::{EffectFlag, EffectHandle, ObservationSampleRequest};
 use super::element_animations::ElementAnimations;
-use super::ffi::{AnimationRoots, FfiKeepAlive, HostEffectPerformer, element_tree_order, run_procedure};
+use super::ffi::{
+    AnimationRoots, FfiKeepAlive, HostEffectPerformer, element_tree_order, run_procedure,
+    web_animation_perform_host_effect,
+};
 use super::host_timing::FfiAnimationKind;
-use super::throttling::{can_skip_per_frame_animation_tick, can_skip_per_frame_style_update};
+use super::throttling::{
+    can_skip_per_frame_animation_tick, can_skip_per_frame_style_update, is_held_in_skipped_contents,
+};
 use super::timeline_host::document_animations;
 use super::timing::{AnimationPlayState, OptionalNumber, TimeValueType};
 use crate::dom::entry_node::EntryNode;
+use crate::dom::node_ref::NodeRef;
 use crate::stage::MainThread;
 use std::ffi::c_void;
 
@@ -57,7 +63,9 @@ pub extern "C" fn animations_document_sample_effects_needing_style_update(
                     continue;
                 };
                 // NB: Dirty idle effects still need to remove their last sampled values after cancellation.
-                if animation.borrow().play_state() == AnimationPlayState::Idle
+                //     One in skipped contents is sampled where script changed it, and keeps its last sample otherwise.
+                if (animation.borrow().play_state() == AnimationPlayState::Idle
+                    || is_held_in_skipped_contents(&animation))
                     && !animations.needing_animated_style_update().contains(&effect)
                 {
                     continue;
@@ -97,11 +105,26 @@ pub extern "C" fn animations_document_sample_effects_needing_style_update(
         for (animation, _) in &effects {
             roots.keep_alive(animation);
         }
-        DocumentAnimations::at_observed_times(document_animations, at_all_observed_times, || {
+        let sampled = DocumentAnimations::at_observed_times(document_animations, at_all_observed_times, || {
             AnimationUpdateContext::update(&mut main_thread, |main_thread, context| {
                 sample_effects_in_composite_order(main_thread, effects, force_throttled, has_throttled, context)
             })
-        })
+        });
+        // OPTIMIZATION: A canceled transition stays associated with its target until the next rendering update finds
+        //               the events due for it. Script that changes a style back and forth, and reads style or layout in
+        //               between, cancels a transition each time, which no rendering update saw and no event is due for.
+        //               The update above took what it had left in its target's style out, so it leaves the target now
+        //               rather than pile up there. The last animation stays, as whether an element has any is style
+        //               input, which the next read of the layout would have to take in.
+        for animation in &sampled.canceled_without_events {
+            if is_only_animation_of_target(animation) {
+                continue;
+            }
+            run_procedure(animation, web_animation_perform_host_effect, |procedures| {
+                procedures.leave_target_if_inert();
+            });
+        }
+        sampled.has_throttled_animation_style_update
     });
     FfiAnimatedStyleSampleOutcome {
         sampled: true,
@@ -109,14 +132,34 @@ pub extern "C" fn animations_document_sample_effects_needing_style_update(
     }
 }
 
-/// Answers whether an effect that can skip its per-frame style update was left unsampled.
+/// Whether no other animation is associated with the target of `animation`.
+fn is_only_animation_of_target(animation: &AnimationHandle) -> bool {
+    let target = animation
+        .borrow()
+        .effect()
+        .and_then(|effect| effect.borrow().target_element());
+    target.is_none_or(|element| {
+        // SAFETY: The effect keeps its target alive.
+        unsafe { NodeRef::from_cell_unchecked(element.cast()) }
+            .element_animations()
+            .is_none_or(|animations| animations.associated().len() <= 1)
+    })
+}
+
+struct SampledEffects {
+    /// Whether an effect that can skip its per-frame style update was left unsampled.
+    has_throttled_animation_style_update: bool,
+    /// The sampled transitions that were canceled before any animation frame saw them run.
+    canceled_without_events: Vec<AnimationHandle>,
+}
+
 fn sample_effects_in_composite_order(
     main_thread: &MainThread<'_>,
     mut effects: Vec<(AnimationHandle, EffectHandle)>,
     force_throttled: bool,
     has_throttled: bool,
     context: &mut AnimationUpdateContext<'_, '_>,
-) -> bool {
+) -> SampledEffects {
     let mut tree_order = element_tree_order();
     effects.sort_by(|(a, _), (b, _)| {
         if a.ptr_eq(b) {
@@ -126,17 +169,25 @@ fn sample_effects_in_composite_order(
     });
 
     let mut has_throttled_animation_style_update = !force_throttled && has_throttled;
-    for (_, effect) in &effects {
+    let mut canceled_without_events = Vec::new();
+    for (animation, effect) in effects {
         let observation_sample_requested = effect.borrow_mut().set_flag(EffectFlag::NeedsObservationSample, false);
-        if can_skip_per_frame_style_update(effect) {
+        if can_skip_per_frame_style_update(&effect) {
             has_throttled_animation_style_update = true;
             if !force_throttled && !observation_sample_requested {
                 continue;
             }
         }
-        update_computed_properties(main_thread, effect, context);
+        // NB: An effect that skips its update may still have values in the style of its target.
+        let updated = update_computed_properties(main_thread, &effect, context);
+        if updated && animation.borrow().is_canceled_transition_without_events() {
+            canceled_without_events.push(animation);
+        }
     }
-    has_throttled_animation_style_update
+    SampledEffects {
+        has_throttled_animation_style_update,
+        canceled_without_events,
+    }
 }
 
 /// A change of the sets of the effects a document's animated style updates sample.
@@ -205,12 +256,15 @@ pub unsafe extern "C" fn animations_element_animations_request_observation_sampl
     is_updating_animated_style: bool,
     task_generation: u64,
 ) {
-    let effects: Vec<EffectHandle> = element
+    let effects: Vec<(AnimationHandle, EffectHandle)> = element
         .associated()
         .iter()
-        .filter_map(|animation| animation.borrow().effect().cloned())
+        .filter_map(|animation| {
+            let effect = animation.borrow().effect().cloned()?;
+            Some((animation.clone(), effect))
+        })
         .collect();
-    for effect in &effects {
+    for (animation, effect) in &effects {
         // NB: An effect that changed since it was last sampled, such as one script seeked after an earlier read in
         //     this task, is sampled for the read whether or not it can skip per-frame style updates now: the sample
         //     decides that again, from a layout that may have moved since.
@@ -223,7 +277,7 @@ pub unsafe extern "C" fn animations_element_animations_request_observation_sampl
             request_observation_sample(effect);
             continue;
         }
-        if !can_skip_per_frame_style_update(effect) {
+        if !can_skip_per_frame_style_update(effect) || is_held_in_skipped_contents(animation) {
             continue;
         }
         if is_updating_animated_style {
@@ -320,7 +374,12 @@ pub unsafe extern "C" fn animations_document_animations_frame_pump(
             record.effect().cloned()
         };
         if let Some(effect) = effect {
-            if can_skip_per_frame_animation_tick(&effect) {
+            let is_held = is_held_in_skipped_contents(animation);
+            if is_held {
+                // SAFETY: Guaranteed by the caller, and the borrow ends here.
+                unsafe { &mut *animations }.held_in_skipped_contents.insert(animation);
+            }
+            if is_held || can_skip_per_frame_animation_tick(&effect) {
                 effect
                     .borrow_mut()
                     .set_flag(EffectFlag::PerFrameAnimationTickWasSkipped, true);
@@ -416,6 +475,8 @@ pub unsafe extern "C" fn animations_document_run_pending_css_play_tasks(
     if ends_rendering_update == EndsRenderingUpdate::Yes {
         // SAFETY: Guaranteed by the caller, and the borrow ends here.
         unsafe { &mut *animations }.note_end_of_rendering_update();
+        // SAFETY: Guaranteed by the caller.
+        unsafe { DocumentAnimations::resume_animations_in_shown_contents(animations) };
     }
     for animation in &pending {
         // SAFETY: Guaranteed by the caller.

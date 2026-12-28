@@ -225,6 +225,7 @@ define_intrinsics! {
     new_regexp_object_shape: NullableMember<Shape>,
     new_array_shape: NullableMember<Shape>,
     new_promise_shape: NullableMember<Shape>,
+    raw_json_object_shape: NullableMember<Shape>,
     // NB: Two objects share a shape only if their own lookups answer for the same names. Property lookup caches apply
     //     what they found for one object to every object of its shape, so an object whose own lookup answers for a
     //     name itself, before its prototype chain does, must not share a shape with an object that left that name to
@@ -1623,6 +1624,18 @@ impl Intrinsics {
         self.new_regexp_object_shape.get()
     }
 
+    pub fn raw_json_object_shape(&self, vm: &Vm) -> Gc<Shape> {
+        if let Some(shape) = self.raw_json_object_shape.get() {
+            return shape;
+        }
+        let shape = self
+            .empty_object_shape()
+            .create_put_transition(vm, &NAMES.rawJSON, PropertyAttributes::new(Attribute::ENUMERABLE))
+            .create_non_extensible_transition(vm);
+        self.raw_json_object_shape.set(Some(shape));
+        shape
+    }
+
     pub fn new_promise_shape(&self, vm: &Vm) -> Gc<Shape> {
         if let Some(shape) = self.new_promise_shape.get() {
             return shape;
@@ -1691,20 +1704,45 @@ impl Intrinsics {
         self.boolean_prototype.get()
     }
 
-    /// The shape of a bound function that Function.prototype.bind creates for a target with %Function.prototype% as
-    /// its prototype: its "length" and "name" properties, in that order, which is the shape the transitions of
-    /// SetFunctionLength and SetFunctionName end up at.
-    pub fn bound_function_shape(&self, vm: &Vm) -> Gc<Shape> {
-        if let Some(shape) = self.bound_function_shape.get() {
+    /// %BigInt.prototype%, once something has asked for it (see `bigint_prototype()`).
+    pub fn bigint_prototype_if_created(&self) -> Option<Gc<Object>> {
+        self.bigint_prototype.get()
+    }
+
+    /// %Symbol.prototype%, once something has asked for it (see `symbol_prototype()`).
+    pub fn symbol_prototype_if_created(&self) -> Option<Gc<Object>> {
+        self.symbol_prototype.get()
+    }
+
+    /// The shape of a bound function that Function.prototype.bind creates for a target with the given prototype: its
+    /// "length" and "name" properties, in that order, which is the shape the transitions of SetFunctionLength and
+    /// SetFunctionName end up at.
+    #[inline(always)]
+    pub fn bound_function_shape(&self, vm: &Vm, prototype: Option<Gc<Object>>) -> Gc<Shape> {
+        // OPTIMIZATION: Most functions have %Function.prototype% as their prototype, so keep the shape for that one.
+        let is_function_prototype = prototype == Some(self.realm.function_prototype());
+        if is_function_prototype && let Some(shape) = self.bound_function_shape.get() {
             return shape;
         }
+        self.make_bound_function_shape(vm, prototype, is_function_prototype)
+    }
+
+    #[cold]
+    fn make_bound_function_shape(
+        &self,
+        vm: &Vm,
+        prototype: Option<Gc<Object>>,
+        is_function_prototype: bool,
+    ) -> Gc<Shape> {
         let attributes = PropertyAttributes::new(Attribute::CONFIGURABLE);
         let shape = self
             .empty_object_shape()
-            .create_prototype_transition(vm, Some(self.realm.function_prototype()))
+            .create_prototype_transition(vm, prototype)
             .create_put_transition(vm, &NAMES.length, attributes)
             .create_put_transition(vm, &NAMES.name, attributes);
-        self.bound_function_shape.set(Some(shape));
+        if is_function_prototype {
+            self.bound_function_shape.set(Some(shape));
+        }
         shape
     }
 

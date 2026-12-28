@@ -40,7 +40,11 @@ public:
 
     ~CanonicalDocumentState();
 
+    // The descriptor leaves out the nested histories. Entries of the same document share its document state, so with
+    // them, the descriptors of n entries would hold n copies of each nested history, and that at every level.
     Web::HTML::SessionHistoryDocumentStateDescriptor descriptor() const;
+    // A copy under another identity, without the documents.
+    NonnullRefPtr<CanonicalDocumentState> copy_without_nested_histories(Web::HTML::CrossProcessId) const;
 
     // NB: The identity the processes hosting the document state's documents give it.
     Web::HTML::CrossProcessId id;
@@ -80,8 +84,6 @@ public:
     // back to the entry may load every file of that extension again.
     // FIXME: Keep this in the session history that is saved and restored, as held_local_file_content is.
     Optional<String> held_extension_uuid;
-    // Whether the document is HTML that the browser itself wrote, such as an error page.
-    bool is_browser_html { false };
 
 private:
     explicit CanonicalDocumentState(Web::HTML::CrossProcessId);
@@ -107,6 +109,7 @@ public:
     ~CanonicalSessionHistoryEntry();
 
     Web::HTML::SessionHistoryEntryDescriptor descriptor() const;
+    NonnullRefPtr<CanonicalSessionHistoryEntry> copy_with_document_state(NonnullRefPtr<CanonicalDocumentState>) const;
     Web::HTML::SessionHistoryEntryIdentity identity() const { return { document_state->id, navigation_api_id }; }
 
     i32 step { 0 };

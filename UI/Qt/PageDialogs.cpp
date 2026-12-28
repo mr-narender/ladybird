@@ -14,6 +14,8 @@
 #include <LibWebView/Utilities.h>
 #include <LibWebView/WebUI.h>
 #include <UI/Qt/Application.h>
+#include <UI/Qt/ChromeStyle.h>
+#include <UI/Qt/DialogLifetime.h>
 #include <UI/Qt/JavaScriptDialog.h>
 #include <UI/Qt/PageCover.h>
 #include <UI/Qt/PageDialogs.h>
@@ -192,6 +194,7 @@ void PageDialogs::connect_javascript_dialogs()
     };
 
     m_view.on_withdraw_dialog = [this] { withdraw_javascript_dialog(); };
+    m_view.on_withdraw_color_picker = [this] { withdraw_color_picker(); };
     m_view.on_withdraw_date_picker = [this] { withdraw_date_picker(); };
     m_view.on_withdraw_file_picker = [this] { withdraw_file_picker(); };
 
@@ -326,6 +329,7 @@ void PageDialogs::connect_questions()
         auto open_button_text = handler_name.is_empty() ? "Open"_string : MUST(String::formatted("Open {}", application_name));
 
         auto* dialog = new QMessageBox(&m_view);
+        dialog->setStyleSheet(ChromeStyle::panel_button_style_sheet("QPushButton", ":default"));
         m_external_url_confirmation_dialog = dialog;
         dialog->setAttribute(Qt::WA_DeleteOnClose);
         dialog->setIcon(QMessageBox::Icon::Question);
@@ -362,9 +366,9 @@ void PageDialogs::open_modal_dialog(QDialog& dialog)
 
 void PageDialogs::connect_pickers()
 {
-    m_view.on_request_color_picker = [this](Color current_color) {
-        if (!prepare_to_open()) {
-            m_view.color_picker_update({}, Web::HTML::ColorPickerUpdateState::Closed);
+    m_view.on_request_color_picker = [this](u64 picker_id, Color current_color) {
+        if (m_color_picker_dialog || !prepare_to_open()) {
+            m_view.color_picker_update(picker_id, {}, Web::HTML::ColorPickerUpdateState::Closed);
             return;
         }
         m_color_picker_dialog = new QColorDialog(QColor(current_color.red(), current_color.green(), current_color.blue()), &m_view);
@@ -373,16 +377,16 @@ void PageDialogs::connect_pickers()
         dialog.setAttribute(Qt::WA_DeleteOnClose);
         dialog.setWindowTitle(BROWSER_NAME);
         dialog.setOption(QColorDialog::ShowAlphaChannel, false);
-        QObject::connect(&dialog, &QColorDialog::currentColorChanged, this, [this](QColor const& color) {
-            m_view.color_picker_update(Color(color.red(), color.green(), color.blue()), Web::HTML::ColorPickerUpdateState::Update);
+        QObject::connect(&dialog, &QColorDialog::currentColorChanged, this, [this, picker_id](QColor const& color) {
+            m_view.color_picker_update(picker_id, Color(color.red(), color.green(), color.blue()), Web::HTML::ColorPickerUpdateState::Update);
         });
 
-        QObject::connect(m_color_picker_dialog, &QDialog::finished, this, [this](auto result) {
+        QObject::connect(m_color_picker_dialog, &QDialog::finished, this, [this, picker_id](auto result) {
             if (result == QDialog::Accepted) {
                 auto& dialog = *m_color_picker_dialog;
-                m_view.color_picker_update(Color(dialog.selectedColor().red(), dialog.selectedColor().green(), dialog.selectedColor().blue()), Web::HTML::ColorPickerUpdateState::Closed);
+                m_view.color_picker_update(picker_id, Color(dialog.selectedColor().red(), dialog.selectedColor().green(), dialog.selectedColor().blue()), Web::HTML::ColorPickerUpdateState::Closed);
             } else {
-                m_view.color_picker_update({}, Web::HTML::ColorPickerUpdateState::Closed);
+                m_view.color_picker_update(picker_id, {}, Web::HTML::ColorPickerUpdateState::Closed);
             }
 
             m_color_picker_dialog = nullptr;
@@ -432,6 +436,8 @@ void PageDialogs::connect_pickers()
             : picks_seconds                         ? QStringLiteral("HH:mm:ss")
                                                     : QStringLiteral("HH:mm");
         auto* dialog = new QDialog(&m_view);
+        dialog->setStyleSheet(ChromeStyle::panel_button_style_sheet("QDialogButtonBox QPushButton", ":default")
+            + ChromeStyle::panel_field_style_sheet("QTimeEdit"));
         m_date_picker_dialog = dialog;
         dialog->setWindowTitle(BROWSER_NAME);
         auto* layout = new QVBoxLayout(dialog);
@@ -564,9 +570,8 @@ void PageDialogs::connect_pickers()
         auto allow_multiple = allow_multiple_files == Web::HTML::AllowMultipleFiles::Yes;
         auto is_private = m_view.is_private();
         auto directory = qstring_from_ak_string(Application::settings().last_open_directory(is_private));
-        auto* dialog = new QFileDialog(&m_view, allow_multiple ? "Select files" : "Select file", directory, filters);
+        auto* dialog = new FileDialog(&m_view, allow_multiple ? "Select files" : "Select file", directory, filters);
         m_file_picker_dialog = dialog;
-        dialog->setAttribute(Qt::WA_DeleteOnClose);
         dialog->setFileMode(allow_multiple ? QFileDialog::ExistingFiles : QFileDialog::ExistingFile);
 
         QObject::connect(dialog, &QDialog::finished, this, [this, is_private, dialog = QPointer<QFileDialog> { dialog }, reply = AK::move(reply)](int result) {
@@ -613,6 +618,17 @@ void PageDialogs::withdraw_javascript_dialog()
     show_the_waiting_authentication_request();
 }
 
+void PageDialogs::withdraw_color_picker()
+{
+    if (!m_color_picker_dialog)
+        return;
+    auto* dialog = m_color_picker_dialog.data();
+    m_color_picker_dialog = nullptr;
+    QObject::disconnect(dialog, nullptr, this, nullptr);
+    dialog->close();
+    dialog->deleteLater();
+}
+
 void PageDialogs::withdraw_date_picker()
 {
     if (!m_date_picker_dialog)
@@ -631,7 +647,7 @@ void PageDialogs::withdraw_file_picker()
     auto* dialog = m_file_picker_dialog.data();
     m_file_picker_dialog = nullptr;
     QObject::disconnect(dialog, nullptr, this, nullptr);
-    dialog->close();
+    dialog->end();
 }
 
 void PageDialogs::did_crash()
@@ -640,13 +656,7 @@ void PageDialogs::did_crash()
     m_suppress_javascript_dialogs_until_navigation = false;
     withdraw_javascript_dialog();
 
-    if (m_color_picker_dialog) {
-        auto* dialog = m_color_picker_dialog.data();
-        m_color_picker_dialog = nullptr;
-        QObject::disconnect(dialog, nullptr, this, nullptr);
-        dialog->close();
-        dialog->deleteLater();
-    }
+    withdraw_color_picker();
     withdraw_date_picker();
     withdraw_file_picker();
     if (m_external_url_confirmation_dialog)
@@ -690,7 +700,11 @@ void PageDialogs::request_close_preflight(Function<void(bool)> on_complete)
     if (m_javascript_dialog->type() != JavaScriptDialog::Type::BeforeUnload)
         m_javascript_dialog->dismiss();
 
-    if (!m_view.needs_beforeunload_check()) {
+    // Even a page without a beforeunload handler can gain a new iframe while the
+    // user is deciding whether to stop downloads or leave another page.
+    auto state = m_view.close_preflight_state();
+    m_documents_to_close = state.take_document_ids();
+    if (!state.needs_check()) {
         on_complete(true);
         return;
     }
@@ -700,6 +714,11 @@ void PageDialogs::request_close_preflight(Function<void(bool)> on_complete)
     });
 }
 
+bool PageDialogs::is_close_preflight_current() const
+{
+    return m_documents_to_close == m_view.close_preflight_state().document_ids();
+}
+
 bool PageDialogs::is_asking_user_to_leave() const
 {
     return m_javascript_dialog->type() == JavaScriptDialog::Type::BeforeUnload;
@@ -707,6 +726,7 @@ bool PageDialogs::is_asking_user_to_leave() const
 
 void PageDialogs::cancel_close_preflight()
 {
+    m_documents_to_close.clear();
     if (m_javascript_dialog->type() == JavaScriptDialog::Type::BeforeUnload)
         m_javascript_dialog->dismiss();
     m_already_requested_close = false;

@@ -7,11 +7,15 @@
 mod blob_url_entry;
 pub mod form_urlencoded;
 mod host;
+mod idna;
 mod input;
 mod parser;
 mod percent_encoding;
+mod scan;
 mod scheme;
 mod serialize;
+#[cfg(test)]
+mod tests;
 mod types;
 
 use crate::origin::Host;
@@ -27,12 +31,14 @@ pub use self::scheme::default_port_for_scheme;
 pub(crate) use self::scheme::is_special_scheme;
 pub(crate) use self::scheme::special_schemes;
 pub use self::scheme::{ExtensionFlavor, is_extension_scheme, is_url_scheme_string};
+pub(crate) use self::serialize::serialize_port;
 pub use self::types::ExcludeFragment;
 pub use self::types::HostKind;
 pub use self::types::State;
 pub use self::types::URL_OFFSET_NONE;
 pub use self::types::Url;
 pub use self::types::UrlComponents;
+pub use self::types::UrlPart;
 pub use self::types::UrlRef;
 
 #[derive(Debug, Default)]
@@ -101,9 +107,9 @@ pub fn create_with_data(mime_type: &str, payload: &str, is_base64: bool) -> Url 
 }
 
 // https://url.spec.whatwg.org/#concept-basic-url-parser
-pub fn basic_parse_with_state_override<'a>(
+pub fn basic_parse_with_state_override<'a, Slot>(
     input: impl Into<UrlInput<'a>>,
-    url: &mut Url,
+    url: &mut Url<String, Slot>,
     state_override: State,
     encoding: Option<&str>,
 ) -> bool {

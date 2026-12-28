@@ -54,12 +54,14 @@ pub use async_scrolling_state::*;
 pub use display_list::{AsyncScrollingMetadata, DisplayList};
 pub use libgfx_rust::Orientation;
 pub use scroll_state_snapshot::{ScrollStateSnapshot, WorldTransformsCache};
-pub use visual_context_tree::{
-    ClipBehavior, IncludeVisualViewportTransform, TransformWithOrigin, resolve_sticky_offsets,
-};
+pub use visual_context_tree::{ClipBehavior, IncludeVisualViewportTransform, TransformWithOrigin};
 
 use crate::animation_timing::time_value::{max, min};
 
+/// AD-HOC: Wheel events carry no gesture phase information, so a wheel gesture is considered finished once no input of
+///         it has moved a scrolling box for this long. The side that scrolled the gesture's steps decides when its
+///         input ran out: the compositor reports the end of a gesture whose steps it chained, and the main thread
+///         settles the gesture on that report, or after this delay for the steps it scrolled itself.
 pub const USER_SCROLL_SETTLE_DELAY: ak::time::Duration = ak::time::Duration::from_milliseconds(500);
 
 /// Besides its pixel delta, wheel input counts how far the wheel turned in 120ths of a tick, the unit of the legacy

@@ -38,6 +38,7 @@ use crate::code::ExitKind;
 pub struct SampleSlot(pub u64);
 
 pub use crate::asm::relocation::{COMPRESSED_POINTER_SHIFT, CellId, CompressedCell};
+pub use libjs_abi::feedback::{arith_feedback, call_feedback_flags, keyed_feedback_bits, value_feedback};
 pub use libjs_abi::helper_call::{HelperCall, HelperOperand, HelperResult};
 
 /// What a slot of a cell image holds, as tracing the cell found it. Bytes of the image outside its slots are plain
@@ -92,6 +93,8 @@ pub struct ExecutableSnapshot {
     pub constants: List<u64>,
     /// Whether every string in `constants` is interned.
     pub string_constants_are_interned: bool,
+    /// The storage word of every value in `constants` that is a short string, 0 for the others.
+    pub short_string_constants: List<u64>,
     pub exception_handlers: List<ExceptionHandler>,
     /// Places where speculation already failed. The compiler never repeats a
     /// speculation of the same kind at the same pc.
@@ -342,6 +345,9 @@ pub struct ShapeSnapshot {
     /// only allocate an object itself if they fit a size class
     /// (`ObjectAllocationInfo::size_class_for()`).
     pub property_count: u32,
+    /// How many of them objects of this shape end up with where they get
+    /// more, as far as the runtime knows.
+    pub property_count_after_additions: u32,
 }
 
 /// The function object an inlining candidate executable belongs to. Code that
@@ -385,80 +391,6 @@ pub struct SuperBaseSnapshot {
     pub home_shape: CellId,
     /// The prototype, or None for null.
     pub prototype: Option<CellId>,
-}
-
-// NB: The bits of the interpreter's feedback below are those of
-//     `Libraries/LibJS/Rust/src/layout/feedback.rs`, which
-//     `jit/runtime_info.rs` checks.
-
-/// `arith_feedback` bits: the kinds of operands an instruction saw.
-pub mod arith_feedback {
-    pub const INT32: u8 = 1 << 0;
-    pub const DOUBLE: u8 = 1 << 1;
-    /// A result that is not an int32 on the path int32 operands take.
-    pub const INT32_OVERFLOW: u8 = 1 << 2;
-    /// Int32 operands, which `INT32_OVERFLOW` implies.
-    pub const SAW_INT32: u8 = INT32 | INT32_OVERFLOW;
-    pub const STRING: u8 = 1 << 3;
-    pub const BIG_INT: u8 = 1 << 4;
-    /// Operands that are no numbers, strings or bigints.
-    pub const OTHER: u8 = 1 << 5;
-    /// Equality comparisons where both operands are objects.
-    pub const OBJECT_PAIR: u8 = 1 << 6;
-    /// Boolean operands of arithmetic and bitwise operations, which `OTHER`
-    /// does not include there.
-    pub const BOOLEAN: u8 = 1 << 7;
-    pub const NON_NUMERIC: u8 = STRING | BIG_INT | OTHER | OBJECT_PAIR | BOOLEAN;
-    /// Operands that strict equality compares by their bits.
-    pub const IDENTITY_COMPARABLE: u8 = OTHER | OBJECT_PAIR | BOOLEAN;
-}
-
-/// `value_feedback` bits: the types of the values an instruction produced.
-pub mod value_feedback {
-    pub const INT32: u16 = 1 << 2;
-}
-
-/// `call_feedback_flags` bits.
-pub mod call_feedback_flags {
-    pub const POLYMORPHIC: u8 = 1 << 0;
-    /// The calls the callee forwarded went to closures of one function, the
-    /// forwarded target being the first.
-    pub const FORWARDED_CLOSURES: u8 = 1 << 4;
-}
-
-/// `keyed_feedback_bits` bits: the keys and elements a keyed access saw.
-pub mod keyed_feedback_bits {
-    pub const INT32_INDEX: u32 = 1 << 0;
-    pub const STRING_KEY: u32 = 1 << 1;
-    pub const SYMBOL_KEY: u32 = 1 << 2;
-    pub const OTHER_KEY: u32 = 1 << 3;
-    pub const KEY_KINDS_MASK: u32 = 0x1f;
-    pub const PACKED: u32 = 1 << 5;
-    pub const HOLEY: u32 = 1 << 6;
-    pub const OTHER_ELEMENTS: u32 = 1 << 7;
-    pub const OUT_OF_BOUNDS: u32 = 1 << 8;
-    pub const TYPED_ARRAY_SHIFT: u32 = 9;
-    /// Runtime kind IDs can have gaps between the kinds supported by the JIT.
-    pub const TYPED_ARRAY_MASK: u32 = MAGICAL_LENGTH - (1 << TYPED_ARRAY_SHIFT);
-    /// GetLength receivers with the array's magical length property.
-    pub const MAGICAL_LENGTH: u32 = 1 << 24;
-    pub const DIRECT_INDEXED_GETTER: u32 = 1 << 25;
-    /// The kinds of iterators that `GetIterator` got, in the keyed
-    /// feedback slot it shares with the `IteratorStep` and
-    /// `IteratorNextUnpack` instructions that step them, and arrays it
-    /// iterates in fast array mode without an iterator.
-    pub const ARRAY_ITERATOR: u32 = 1 << 26;
-    pub const MAP_ITERATOR: u32 = 1 << 27;
-    pub const SET_ITERATOR: u32 = 1 << 28;
-    pub const STRING_ITERATOR: u32 = 1 << 29;
-    pub const OTHER_ITERATOR: u32 = 1 << 30;
-    pub const FAST_ARRAY_MODE: u32 = 1 << 31;
-    pub const ITERATOR_KINDS_MASK: u32 =
-        ARRAY_ITERATOR | MAP_ITERATOR | SET_ITERATOR | STRING_ITERATOR | OTHER_ITERATOR | FAST_ARRAY_MODE;
-    /// `GetIterator` got an iterator that was the iterable itself, like an
-    /// array iterator that a for-of loop iterates. `GetIterator` records no
-    /// keys, so this shares its bit with `INT32_INDEX`.
-    pub const ITERATED_ITERATOR: u32 = 1 << 0;
 }
 
 impl CallFeedbackSnapshot {
@@ -676,15 +608,17 @@ pub struct ForwardedCallSnapshot {
     /// The index in `Snapshot::executables` of `target`'s executable, if it
     /// is an inlining candidate.
     pub inline_executable: Option<u32>,
-    /// For bound functions that are inlining candidates: the bound `this`, as
-    /// a NaN-boxed value, and where the bound arguments start in
-    /// `FeedbackSnapshot::bound_arguments`, and how many there are.
+    /// For bound functions that are inlining candidates or have a
+    /// `native_call`: the bound `this`, as a NaN-boxed value, and where the
+    /// bound arguments start in `FeedbackSnapshot::bound_arguments`, and how
+    /// many there are.
     pub bound_this: u64,
     pub bound_arguments_start: u32,
     pub bound_argument_count: u32,
     /// `target`, if it is a raw native function, for calls forwarded through
-    /// `Function.prototype.call` and callbacks, which JIT code can make
-    /// directly if it has an `entry` (see `Op::CallNative`).
+    /// `Function.prototype.call`, functions bound to no arguments, and
+    /// callbacks, which JIT code can make directly if it has an `entry` (see
+    /// `Op::CallNative`).
     pub native_call: Option<NativeCallTarget>,
     /// For callbacks: `target`, if JIT code can call it directly.
     pub direct_call: OptionalRow<DirectCallTarget>,
@@ -853,6 +787,8 @@ pub enum PropertyCacheKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PropertyCacheSnapshot {
     pub kind: PropertyCacheKind,
+    /// Whether the cache is megamorphic and has the property for primitives.
+    pub megamorphic_for_primitives: bool,
     /// The non-empty entries.
     pub entries: List<PropertyCacheEntrySnapshot>,
     /// The method the cache only ever found for strings or for numbers, if it did (see `PrimitiveMethodSnapshot`).
@@ -964,10 +900,10 @@ pub struct PropertyCacheEntrySnapshot {
     /// for it.
     pub prototype_property_direct_call: OptionalRow<DirectCallTarget>,
     /// The `WatchpointSet` cell that stays valid while `prototype` keeps
-    /// `prototype_property` in the property and its shape (see
-    /// `Shape::watch_slot_for_replacements()` in the runtime), if there is
-    /// one: code that depends on it takes the property as a constant
-    /// without checking it.
+    /// `prototype_property`, or an accessor with `accessor_function`, in the
+    /// property and its shape (see `Shape::watch_slot_for_replacements()` in
+    /// the runtime), if there is one: code that depends on it takes the
+    /// property or the function as a constant without checking it.
     pub prototype_property_watchpoint: Option<CellId>,
     /// The function of the accessor the access calls: for `GetPropertyInPrototypeChain` entries, the getter of the
     /// accessor `prototype` held in the property when the snapshot was
@@ -1200,17 +1136,18 @@ intrinsics! {
     ObjectCreate: helper(
         Value; [Value, OptionalValue] => Value, reads(SHAPES), writes(SHAPES), facts(extra_arguments_are_observable)
     );
-    /// `Object.assign` with at most one source.
-    // NB: The helper declines, before it copies anything, where the
-    //     target does not take all properties of the source in one
-    //     go (see `ObjectCreate`). Copying changes the shape of the
-    //     target without a transition, and keeps a copy plan, with
-    //     the shapes it makes, on the shape of the source.
+    /// `Object.assign`.
+    // NB: The helper declines where the target does not take all
+    //     properties of a source in one go. The builtin then copies
+    //     the sources before that one again, which nothing can
+    //     observe: no code ran since. Copying changes the shape of
+    //     the target without a transition, and keeps a copy plan,
+    //     with the shapes it makes, on the shape of the source.
     ObjectAssign: helper(
-        Value; [Value, OptionalValue] => Value,
+        Value; [Value, Values] => Value,
         reads(NAMED | ELEMENT_COUNTS),
         writes(NAMED),
-        facts(extra_arguments_are_observable, declines_for_whole_kinds),
+        facts(declines_for_whole_kinds),
     );
     /// `Object.getOwnPropertyNames`.
     // NB: Like `ObjectKeys`, whose shape the helper reads the keys
@@ -1290,7 +1227,8 @@ intrinsics! {
     /// `new String(string)` of a string: the String object of the string,
     /// as the String constructor (the `this` value) makes it in its realm,
     /// being its own NewTarget. No call site names it.
-    // NB: The helper never declines.
+    // NB: The helper never declines. The shape of %String.prototype% is a
+    //     prototype shape from the start (see `realm_watchpoints::arm()`).
     NewStringObject: helper(Value; [String] => Value);
     /// `Map`, the constructor, which JIT code only constructs.
     MapConstructor;
@@ -1740,8 +1678,9 @@ intrinsics! {
     /// the runtime makes without calling any method. No call site names it.
     // NB: The helper declines where %String.prototype%[@@iterator]
     //     or the next method of String iterators is another
-    //     function, which the runtime watches.
-    GetStringIterator: helper(String; [] => Value, reads(NAMED));
+    //     function, which the runtime watches. The first iterator makes the
+    //     shape of its prototype a prototype shape.
+    GetStringIterator: helper(String; [] => Value, reads(NAMED), writes(SHAPES));
     /// `GetIterator` of a value (the `this` value) whose iterator is a Map
     /// iterator of the realm with the builtin next method of the realm, which
     /// the runtime gets without calling any method: a new one of a Map, or a
@@ -1829,8 +1768,9 @@ intrinsics! {
     /// constructor (the `this` value) makes in its realm, being its own
     /// NewTarget: the last steps of `new Date()` and `new Date(number)`.
     /// No call site names it.
-    // NB: The helper never declines.
-    NewDateObject: helper(Value; [Value] => Value);
+    // NB: The helper never declines. The first Date object makes the shape of
+    //     its prototype a prototype shape.
+    NewDateObject: helper(Value; [Value] => Value, writes(SHAPES));
 }
 
 /// The flags of RegExp objects that `RegExp.prototype` has a getter for.
@@ -1971,6 +1911,9 @@ pub struct RuntimeInfo {
     /// `i64 libjs_jit_call(VM*, ExecutionContext*, u32 pc)`: runs the call
     /// instruction at `pc` to completion, writes its result into its
     /// destination slot, and returns a slow path control word.
+    /// The empty value as the list of a `CallWithArgumentArray` or of a `Call`
+    /// of `Function.prototype.apply` stands for the arguments object of the
+    /// frame, which the compiled code never created.
     pub jit_call: u64,
     /// `void libjs_jit_exit(VM*, ExecutionContext*, u32 exit_index, RegisterDump const*)`: the runtime finds the
     /// code through the frame's executable.
@@ -2031,13 +1974,6 @@ pub struct RuntimeInfo {
     /// creates the arguments object of `frame` from its arguments like
     /// `CreateArguments` of the given kind does, and returns it as a value.
     pub create_arguments: u64,
-    /// `i64 libjs_jit_call_forwarding_arguments(VM*, ExecutionContext* frame, u32 pc)`:
-    /// runs the `Call` instruction at `pc` of `frame`, `f.apply(this_arg, arguments)`
-    /// whose callee is `Function.prototype.apply` and whose last argument is
-    /// the frame's arguments object, which the compiled code never created:
-    /// calls `f` with `this_arg` and the frame's passed arguments, and
-    /// returns a slow path control word like `jit_call`.
-    pub call_forwarding_arguments: u64,
     /// `i64 libjs_jit_finish_direct_call(VM*, ExecutionContext* frame, u32 pc,
     /// u64 status)`: finishes a direct call (see
     /// `DirectCallTarget`) made for the `Call` instruction at `pc` of `frame`
@@ -2099,6 +2035,12 @@ pub struct RuntimeInfo {
     /// `codegen::generate_construct_stub()`), or 0 if JIT code makes
     /// constructs through `jit_call`.
     pub construct_stub: u64,
+    /// The address of the stub that exits dump the registers with (see `codegen::generate_register_dump_stub()`), or 0
+    /// if they do that themselves.
+    pub register_dump_stub: u64,
+    /// The address of the stub that grows the named property storage of objects (see
+    /// `codegen::generate_storage_growth_stub()`), or 0 if JIT code leaves that to the runtime.
+    pub storage_growth_stub: u64,
     /// `i64 asm_helper_handle_raw_native_exception(VM*, u64 exception)`: unwinds
     /// the frame of a raw native function that threw, and returns a slow
     /// path control word for the exception.
@@ -2134,6 +2076,9 @@ pub struct RuntimeInfo {
     /// u32 item_count)`: splices a plain packed array without running code,
     /// or returns the empty value without observable effects.
     pub array_splice: u64,
+    /// Like `array_splice`, but returns undefined instead of an array of the
+    /// removed elements.
+    pub array_splice_without_result: u64,
     /// `void libjs_jit_store_holey_element(Object*, u32 index, u64 value)`:
     /// stores `value` at `index`, below the length of the holey elements of
     /// an array whose prototype chain has no indexed properties, growing the
@@ -2185,6 +2130,11 @@ pub struct RuntimeInfo {
     pub map_iteration_watchpoint_set: Option<CellId>,
     pub set_iteration_watchpoint_set: Option<CellId>,
     pub array_iterator_iteration_watchpoint_set: Option<CellId>,
+    /// The watchpoint set of the realm of the compiled code that stays valid
+    /// while its `%Array.prototype%` inherits from its `%Object.prototype%`
+    /// and neither has indexed properties, if they had none. Code that
+    /// depends on it must list it in `CompiledCode::embedded_cells`.
+    pub default_array_prototype_chain_watchpoint_set: Option<CellId>,
     /// The address of the cell of the realm of the compiled code that holds
     /// the watchpoint set that stays valid while `%ArrayIteratorPrototype%`
     /// has its builtin `next` method, if it held a valid one. Once the set
@@ -3097,6 +3047,12 @@ pub struct RuntimeLayout {
     pub array_flag_is_proxy_target: u8,
     /// `Shape::prototype`.
     pub shape_prototype: u32,
+    /// `Shape::storage`: a word with `shape_extra_tag` set if it is the
+    /// address of the shape's `ShapeExtra` plus that tag.
+    pub shape_storage: u32,
+    pub shape_extra_tag: u64,
+    /// `ShapeExtra::property_iterator_cache` (compressed cell pointer, may be null).
+    pub shape_extra_property_iterator_cache: u32,
     /// `Object::Flag::IsTypedArray`.
     pub object_flag_is_typed_array: u16,
     /// `Object::Flag::IsHTMLDDA`.
@@ -3128,8 +3084,11 @@ pub struct RuntimeLayout {
     /// `typed_array_cached_data_offset_invalid`.
     pub typed_array_cached_data_offset: u32,
     pub typed_array_cached_data_offset_invalid: u64,
-    /// `TypedArrayBase::array_length.length` (u64).
+    /// `ViewWindow::length` (u64).
     pub typed_array_array_length: u32,
+    /// `ViewWindow::indexable_length` (u32): the length, at most 2^31, or 0
+    /// while there is no cached data offset.
+    pub typed_array_indexable_length: u32,
     /// `TypedArrayBase::byte_offset` (u64).
     pub typed_array_byte_offset: u32,
     /// `TypedArrayBase::viewed_array_buffer` (a pointer to the `ArrayBuffer`).
@@ -3173,12 +3132,10 @@ pub struct RuntimeLayout {
     /// the cell, at `primitive_string_inline_storage`.
     pub primitive_string_deferred_kind_inline: u8,
     pub primitive_string_inline_storage: u32,
-    /// Short `Utf16String`s keep their ASCII bytes in the storage word: its
-    /// lowest byte holds `utf16_short_string_flag` and the byte count,
-    /// shifted left by `utf16_short_string_byte_count_shift`, and the bytes
-    /// follow. Other storage words point at a `Utf16StringData`.
+    /// Short `Utf16String`s store a tag with their code unit count and
+    /// width, followed by aligned Latin-1 or UTF-16 code units.
     pub utf16_short_string_flag: u8,
-    pub utf16_short_string_byte_count_shift: u8,
+    pub utf16_short_string_length_shift: u8,
     /// The lowest byte of the storage word of a static `Utf16String`, which
     /// has the short string flag too. Its data is in the table of static
     /// strings, at `utf16_static_string_data + (word >> 8) * 8`, with the
@@ -3307,6 +3264,10 @@ pub struct RuntimeLayout {
     pub property_iterator_shape_is_dictionary: u32,
     /// `ObjectPropertyIteratorCacheData::shape_dictionary_generation` (u32).
     pub property_iterator_shape_dictionary_generation: u32,
+    /// `ObjectPropertyIteratorCacheData::receiver_has_magical_length` (bool).
+    pub property_iterator_receiver_has_magical_length: u32,
+    /// `ObjectPropertyIteratorCacheData::prototype_chain_needs_enumeration_check` (bool).
+    pub property_iterator_prototype_chain_needs_enumeration_check: u32,
     /// `ObjectPropertyIteratorCacheData::indexed_property_count` (u32).
     pub property_iterator_indexed_property_count: u32,
     /// `ObjectPropertyIteratorCacheData::prototype_chain_validity` (cell pointer, may be null).
@@ -3327,7 +3288,7 @@ pub struct RuntimeLayout {
     pub property_lookup_cache_entry_type: u32,
     /// `PropertyLookupCache::Entry::property_offset` (u32).
     pub property_lookup_cache_entry_property_offset: u32,
-    /// `PropertyLookupCache::Entry::shape_dictionary_generation` (u32).
+    /// `PropertyLookupCache::Entry::shape_dictionary_generation` (u32), in the four bytes after the type.
     pub property_lookup_cache_entry_dictionary_generation: u32,
     /// `PropertyLookupCache::Entry::writes_data_property` (bool).
     pub property_lookup_cache_entry_writes_data_property: u32,
@@ -3365,6 +3326,9 @@ pub struct RuntimeLayout {
     /// `ObjectMethods::internal_is_extensible`, which is null for objects
     /// whose [[IsExtensible]] is the ordinary one.
     pub object_methods_is_extensible: u32,
+    /// `ObjectMethods::eligible_for_own_property_enumeration_fast_path`,
+    /// which is null for objects that always are eligible.
+    pub object_methods_property_enumeration_check: u32,
     /// The entries of the VM's keyed property lookup cache, which remembers
     /// lookups of names on shapes for keyed accesses whose own caches do not
     /// have them, or 0 if JIT code does not look in it. The primary slot
@@ -3379,29 +3343,10 @@ pub struct RuntimeLayout {
     /// that string-keyed stores change, or 0 if JIT code does not look in it.
     pub keyed_store_cache_entries: u64,
     pub keyed_lookup_cache_index_bits: u32,
-    /// The size of an entry, a power of two.
-    pub keyed_lookup_cache_entry_size: u32,
-    /// The offsets in an entry of its type (u32, a
-    /// `PropertyLookupCache::Entry::Type`), property offset (u32), dictionary
-    /// generation (u32), shape (cell pointer) and name identity (word).
-    pub keyed_lookup_cache_entry_type: u32,
-    pub keyed_lookup_cache_property_offset: u32,
-    pub keyed_lookup_cache_dictionary_generation: u32,
-    pub keyed_lookup_cache_shape: u32,
+    /// The offset in an entry of its name identity (word). The other parts of
+    /// the entries of the keyed caches are where those of a
+    /// `PropertyLookupCache::Entry` are.
     pub keyed_lookup_cache_name: u32,
-    /// The offset in an entry of the object (a cell pointer) that holds the
-    /// property of a `GetPropertyInPrototypeChain` entry, or 0 if JIT code
-    /// does not use such entries.
-    pub keyed_lookup_cache_prototype: u32,
-    /// The offset in an entry of the prototype chain validity (a cell
-    /// pointer, or null for shapes without a prototype) that a
-    /// `GetMissingProperty` entry relies on, or 0 if JIT code does not use
-    /// such entries.
-    pub keyed_lookup_cache_prototype_chain_validity: u32,
-    /// The offset in an entry of the store cache of the shape (a cell
-    /// pointer) that an `AddOwnProperty` entry gives the objects it adds
-    /// the property to, or 0 if JIT code does not use such entries.
-    pub keyed_lookup_cache_new_shape: u32,
     /// The tag bits of `PropertyLookupCache::data` of a polymorphic cache,
     /// whose entries follow its most recently used one.
     pub property_lookup_cache_polymorphic_tag: u64,

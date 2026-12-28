@@ -22,6 +22,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/Process.h>
 #include <LibCore/StatsLog.h>
+#include <LibCore/System.h>
 #include <LibDevTools/IndexedDBSerialization.h>
 #include <LibFetch/Loader/ContentBlocker.h>
 #include <LibFetch/Loader/LoaderConfig.h>
@@ -32,6 +33,7 @@
 #include <LibGfx/Font/FontDatabase.h>
 #include <LibGfx/Palette.h>
 #include <LibIPC/Transport.h>
+#include <LibRequests/RequestClient.h>
 #include <LibUnicode/TimeZone.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
@@ -104,6 +106,7 @@
 #include <LibWebCommon/HTML/SelectedFile.h>
 #include <LibWebCommon/Infra/Strings.h>
 #include <LibWebCommon/Loader/UserAgent.h>
+#include <LibWebCommon/Page/Screenshot.h>
 #include <LibWebCommon/WebDriver/Error.h>
 #include <LibWebCommon/WebExtensions/MatchPatternSet.h>
 #include <LibWebCommon/WebView/AccessibilityNodeData.h>
@@ -175,8 +178,25 @@ void ConnectionFromClient::did_destroy_compositor_context(Web::CompositorContext
     async_did_destroy_compositor_context(context_id);
 }
 
+static void finish_websockets_of_this_thread()
+{
+    if (Web::ResourceLoader::is_initialized())
+        Web::ResourceLoader::the().finish_websockets();
+}
+
+// Has the WebSockets of the main thread and of the workers close, and hand over what they still have to send.
+static void finish_websockets_of_all_threads()
+{
+    auto deadline = MonotonicTime::now() + Web::ResourceLoader::WEBSOCKET_FINISHING_TIME_LIMIT;
+    WebWorker::post_to_worker_threads(finish_websockets_of_this_thread);
+    finish_websockets_of_this_thread();
+    while (Requests::RequestClient::count_with_unfinished_websockets() > 0 && MonotonicTime::now() < deadline)
+        (void)Core::System::sleep_ms(5);
+}
+
 void ConnectionFromClient::die()
 {
+    finish_websockets_of_all_threads();
     // Immediate termination skips atexit handlers.
     AK::AllocationTrace::finish();
     Core::Process::terminate_immediately(0);
@@ -209,6 +229,7 @@ void ConnectionFromClient::release_memory()
     // NB: This is deferred so that garbage collection runs with as little on the stack as possible.
     Core::deferred_invoke([] {
         is_pending = false;
+        Web::HTML::main_thread_event_loop().release_rendering_of_hidden_documents();
         release_memory_of_this_thread();
     });
 }
@@ -1446,9 +1467,7 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
             Web::Layout::ForcedReadScope read { *doc };
             if (doc->layout_node(read)) {
                 VERIFY(doc->has_committed_viewport_box());
-                StringBuilder builder;
-                Web::Painting::dump_stacking_context_tree(read, builder, *doc);
-                dbgln("{}", builder.string_view());
+                dbgln("{}", Web::Painting::dump_stacking_context_tree(read, *doc));
             }
         }
         return;
@@ -1875,14 +1894,13 @@ void ConnectionFromClient::inspect_dom_node(Web::PageId page_id, WebView::DOMNod
     auto serialize_used_fonts = [&]() {
         JsonArray serialized;
 
-        auto const& font_list = computed_values->font_list();
-        for (size_t index = 0; auto const* font = font_list.font_at(index); ++index) {
+        computed_values->for_each_font([&](auto const& font) {
             JsonObject font_object;
-            font_object.set("name"sv, MUST(font->family().view().to_utf8()));
-            font_object.set("size"sv, font->point_size());
-            font_object.set("weight"sv, font->weight());
+            font_object.set("name"sv, MUST(font.family->view().to_utf8()));
+            font_object.set("size"sv, font.point_size);
+            font_object.set("weight"sv, font.weight);
             serialized.must_append(move(font_object));
-        }
+        });
 
         return serialized;
     };
@@ -2931,16 +2949,44 @@ void ConnectionFromClient::take_document_screenshot(Web::PageId page_id, Composi
 {
     auto page = this->page(page_id);
     if (!page.has_value())
-        return;
+        return async_did_cancel_screenshot(request_id);
 
     page->queue_screenshot_task(request_id, {}, from_the_viewport ? Web::ScreenshotOrigin::Viewport : Web::ScreenshotOrigin::Document);
+}
+
+void ConnectionFromClient::take_tab_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId request_id, Web::HTML::CrossProcessId document_id, Optional<Gfx::IntRect> rect)
+{
+    auto client = page(page_id);
+    if (!client.has_value())
+        return async_did_cancel_screenshot(request_id);
+
+    auto& page = client->page();
+    auto document = page.local_top_level_document();
+    if (!document || document->id() != document_id || !document->is_fully_active()) {
+        page.cancel_screenshot(request_id);
+        return;
+    }
+
+    // A background tab has no rendering opportunities. Paint it for the capture without making it visible.
+    auto& navigable = *page.local_traversable();
+    auto area = rect.has_value() ? page.enclosing_device_rect(rect->to_type<Web::CSSPixels>()).to_type<int>() : navigable.present_viewport_rect();
+    if (area.is_empty() || area.width() > Web::maximum_screenshot_dimension || area.height() > Web::maximum_screenshot_dimension
+        || area.width() * area.height() > Web::maximum_tab_capture_pixels) {
+        page.cancel_screenshot(request_id);
+        return;
+    }
+
+    // An explicit rectangle is in the document. Otherwise capture the visible viewport.
+    using Space = Web::HTML::LocalNavigable::ScreenshotCoordinateSpace;
+    Web::HTML::PaintConfig paint_config { .canvas_fill_rect = area };
+    navigable.render_screenshot(request_id, area.size(), paint_config, [](auto) { }, rect.has_value() ? area.location() : Gfx::IntPoint {}, rect.has_value() ? Space::Document : Space::Viewport);
 }
 
 void ConnectionFromClient::take_dom_node_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId request_id, Web::UniqueNodeID node_id)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
-        return;
+        return async_did_cancel_screenshot(request_id);
 
     page->queue_screenshot_task(request_id, node_id);
 }
@@ -3009,7 +3055,7 @@ static void append_stacking_context_tree(Web::Page& page, StringBuilder& builder
         return;
     }
 
-    Web::Painting::dump_stacking_context_tree(read, builder, *document);
+    builder.append(Web::Painting::dump_stacking_context_tree(read, *document).to_utf8());
 }
 
 static void append_display_list(Web::Page& page, StringBuilder& builder)
@@ -3879,10 +3925,10 @@ void ConnectionFromClient::did_open_dialog_in_another_process(Web::PageId page_i
         page->page().did_open_dialog_in_another_process(dialog, message);
 }
 
-void ConnectionFromClient::color_picker_update(Web::PageId page_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state)
+void ConnectionFromClient::color_picker_update(Web::PageId page_id, u64 request_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state)
 {
     if (auto page = this->page(page_id); page.has_value())
-        page->page().color_picker_update(picked_color, state);
+        page->page().color_picker_update(request_id, picked_color, state);
 }
 
 void ConnectionFromClient::set_spell_checking_available(Web::PageId page_id, bool available)

@@ -968,17 +968,10 @@ fn set_classes(main_thread: &mut MainThread<'_>, element: NodeRef, value: Option
     let mut filter_bits = 0u64;
     let mut parsed_classes = SmallVec::<[ak::Utf16FlyString; 8]>::new();
     let append_class = |start: usize, end: usize| {
-        let class = match units {
-            _ if start == 0 && end == length => fly_string_of(value),
-            Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) if units[start..end].is_ascii() => {
-                // SAFETY: ASCII is UTF-8.
-                ak::Utf16FlyString::from_utf8(unsafe { core::str::from_utf8_unchecked(&units[start..end]) })
-            }
-            Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
-                let code_units: Vec<u16> = units[start..end].iter().map(|&unit| u16::from(unit)).collect();
-                ak::Utf16FlyString::from_utf16(&code_units)
-            }
-            Utf16StringUnits::Utf16(units) => ak::Utf16FlyString::from_utf16(&units[start..end]),
+        let class = if start == 0 && end == length {
+            fly_string_of(value)
+        } else {
+            ak::Utf16View::from(units).slice(start..end).into()
         };
         // SAFETY: The class is a live string.
         filter_bits |= unsafe { name_filter_bit(class.raw_identity()) };
@@ -1579,9 +1572,20 @@ pub(crate) unsafe fn append_initial_attributes(
         // Install all the attributes, the ID and the parsed classes before running any
         // remaining steps. Use the original names and values for those steps in case
         // they change the element's attributes.
-        core.data().reserve(count);
+        let mut filter_bits = 0;
+        // SAFETY: The caller holds the names, and nothing borrows an attribute of the list.
+        unsafe {
+            core.data().extend(attributes.iter().map(|attribute| {
+                let name = attribute.name.as_ref();
+                filter_bits |= name.local_name_filter_bit();
+                (hold_qualified_name(name), attribute.value.clone())
+            }));
+        }
+        add_to_subtree_name_filter(element, filter_bits);
         for attribute in attributes {
-            append_an_attribute_to_new_element(main_thread, element, attribute, true);
+            // SAFETY: The caller holds the names.
+            let name = unsafe { attribute.name.as_ref() };
+            set_id_or_classes(main_thread, element, name, attribute.value.raw_identity());
         }
     }
 

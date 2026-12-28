@@ -21,6 +21,9 @@
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/StringFFI.h>
+#include <LibWebView/ViewImplementation.h>
+#include <LibWebView/WebContentClient.h>
+#include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebUI/SettingsUI.h>
 
 namespace WebView {
@@ -62,8 +65,19 @@ void SettingsUI::received_message(String name, JsonValue data)
 {
     if (!has_client())
         return;
+    if (name == "loadFeatures"sv)
+        update_website_appearance();
     auto json = data.serialized();
     receive_event({ .tag = Event::Message, .message = { .name = ffi_bytes(name), .data = ffi_bytes(json) } });
+}
+
+// The page follows the browser theme, but its layout previews show the appearance requested of websites.
+void SettingsUI::update_website_appearance()
+{
+    if (auto* page = client().page(page_id())) {
+        if (auto* view = page->view_if_exists())
+            async_send_message("websitesPreferDark"sv, view->websites_prefer_dark());
+    }
 }
 
 void SettingsUI::broadcast_settings_change()
@@ -222,6 +236,12 @@ void SettingsUI::perform_action(FFI::SettingsPageAction const& action)
         break;
     case Tag::RemovePasskey:
         remove_passkey(MUST(String::from_utf8(string_view(action.remove_passkey._0))));
+        break;
+    case Tag::OpenNewTabPage:
+        if (!has_client())
+            break;
+        if (auto* page = client().page(page_id()); page && page->displays_tab())
+            page->view().load_from_browser_ui(Application::settings().new_tab_page_url(), Web::Bindings::NavigationHistoryBehavior::Replace);
         break;
     }
 }

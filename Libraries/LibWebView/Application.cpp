@@ -70,6 +70,7 @@
 #include <LibWebView/ExtensionCookies.h>
 #include <LibWebView/ExtensionDownloads.h>
 #include <LibWebView/ExtensionIdentity.h>
+#include <LibWebView/ExtensionIdle.h>
 #include <LibWebView/ExtensionNativeApplication.h>
 #include <LibWebView/ExtensionPopup.h>
 #include <LibWebView/ExtensionPorts.h>
@@ -1468,6 +1469,8 @@ bool Application::extension_permissions_did_change(Extension& extension, String 
     }
     if (!extension.has_api_permission("identity"sv))
         ExtensionIdentity::cancel_for_extension(extension.uuid());
+    if (!extension.has_api_permission("idle"sv))
+        ExtensionIdle::permission_revoked(extension);
     if (!extension.has_api_permission("notifications"sv))
         NotificationManager::the().close_extension_notifications(extension);
     if (!extension.has_api_permission("nativeMessaging"sv))
@@ -2279,20 +2282,18 @@ void Application::prompt_for_credentials(ViewImplementation& view, NonnullRefPtr
 
 bool Application::request_server_client_may_use_cookies_in(int client_id, Optional<HTTP::Cookie::PartitionContext> const& context) const
 {
-    auto instance = RequestServerManager::the().instance_for_client(client_id);
-    if (m_unrestricted_request_server_clients.contains(client_id)) {
-        // NB: Every RequestServer has a client of the UI process, and knows its ID. The one of a site makes requests
-        //     under that site alone.
-        return instance && (!instance->site().has_value() || (context.has_value() && context->top_level_site == *instance->site()));
-    }
-
-    if (instance && instance->has_navigation_client(client_id))
-        return context.has_value() && instance->navigation_client_may_use_cookies_under(client_id, context->top_level_site);
+    // NB: The UI process makes requests with cookies only through clients that are bound to a site.
+    if (m_unrestricted_request_server_clients.contains(client_id))
+        return false;
 
     // NB: A bound client makes a request without a context for a document under a top-level document with an opaque
     //     origin. That is a third-party context of no site, which has no cookies.
     if (!context.has_value())
         return false;
+
+    auto instance = RequestServerManager::the().instance_for_client(client_id);
+    if (instance && instance->has_navigation_client(client_id))
+        return instance->navigation_client_may_use_cookies_under(client_id, context->top_level_site);
 
     bool may_use_cookies = false;
     auto check_bindings = [&](RequestServerSiteBindings& bindings) {
@@ -2722,11 +2723,11 @@ void Application::commit_synchronized_resize(u64 remote_layer_id, u64 token, IPC
     m_compositor_client->async_commit_synchronized_resize(remote_layer_id, token, move(on_reply));
 }
 
-Compositing::ScreenshotRequestId Application::request_screenshot(WebContentPage& page, Function<void(Optional<Gfx::ShareableBitmap>)> callback)
+Compositing::ScreenshotRequestId Application::request_screenshot(WebContentPage& page, Function<void(Optional<Gfx::ShareableBitmap>)> callback, Optional<Web::CompositorContextId> required_context_id, Optional<Gfx::IntSize> required_viewport_size)
 {
     auto& web_content_client = page.client();
     auto request_id = Compositing::ScreenshotRequestId { m_next_screenshot_request_id++ };
-    m_pending_screenshots.set(request_id, { web_content_client.make_weak_ptr<WebContentClient>(), page.id(), move(callback) });
+    m_pending_screenshots.set(request_id, { web_content_client.make_weak_ptr<WebContentClient>(), page.id(), required_context_id, required_viewport_size, move(callback) });
     // A process that is not connected to the Compositor yet has its screenshots asked for once it is.
     if (auto web_content_connection_id = web_content_client.compositor_connection_id({}); web_content_connection_id.has_value())
         ask_compositor_for_screenshot(request_id, *web_content_connection_id);
@@ -2739,11 +2740,12 @@ void Application::ask_compositor_for_screenshot(Compositing::ScreenshotRequestId
     if (!can_send_compositor_process_ipc(m_compositor_client))
         return;
     auto request = make<IPC::ReplyScope>();
-    m_compositor_client->async_take_screenshot(web_content_connection_id, request_id, request->track([this, request_id](IPC::ReplyOr<Optional<Gfx::ShareableBitmap>> screenshot) {
+    auto& pending = m_pending_screenshots.get(request_id).value();
+    m_compositor_client->async_take_screenshot(web_content_connection_id, request_id, pending.required_context_id, pending.required_viewport_size, request->track([this, request_id](IPC::ReplyOr<Optional<Gfx::ShareableBitmap>> screenshot) {
         if (!screenshot.is_error())
             did_take_screenshot(request_id, screenshot.release_value());
     }));
-    m_pending_screenshots.get(request_id)->request = move(request);
+    pending.request = move(request);
     (void)m_compositor_client->try_wait_for_earlier_messages();
 }
 
@@ -3903,6 +3905,13 @@ static Optional<Utf16String> authentication_partition(Optional<HTTP::Cookie::Par
     return partition_context.map([](auto const& context) { return context.top_level_site; });
 }
 
+// Whether the URL is of a serialized site, leaving aside the scheme: The page of a site may still be an insecure one.
+static bool is_of_site(URL::URL const& url, Utf16String const& site)
+{
+    auto site_url = URL::Parser::basic_parse(site.to_utf8());
+    return site_url.has_value() && url.origin().is_schemelessly_same_site(site_url->origin());
+}
+
 void Application::configure_request_server_control_client(Requests::RequestControlClient& control_client, RequestServerInstance& instance)
 {
     // NB: Each RequestServer counts the IDs of its webRequest decisions from its own start.
@@ -3930,13 +3939,18 @@ void Application::configure_request_server_control_client(Requests::RequestContr
             return;
 
         // NB: The client must be bound to the context that it names before the Hub may give it another one.
-        if (the().request_server_client_may_use_cookies_in(client_id, partition_context)) {
+        auto is_bound_to_context = the().request_server_client_may_use_cookies_in(client_id, partition_context);
+        auto is_first_party = is_bound_to_context && is_of_site(url, partition_context->top_level_site);
+        if (is_bound_to_context) {
             use_cookies_as_extension_with_host_permission(client_id, url, partition_context, same_site_context);
             for (auto const& cookie : cookies)
                 session->cookie_jar->set_cookie(url, cookie, HTTP::Cookie::Source::Http, partition_context, same_site_context);
         }
 
-        if (hsts_policy.has_value() && url.host().has_value() && url.host()->is_domain())
+        // https://www.rfc-editor.org/rfc/rfc6797#section-8.1
+        // AD-HOC: The RFC has the UA note the host of any response with a valid header field as a Known HSTS Host. We
+        //         do so only for the site that the user is visiting, so that no site decides how another one is loaded.
+        if (is_first_party && hsts_policy.has_value() && url.host().has_value() && url.host()->is_domain())
             session->hsts_store->store_policy(url.host()->get<String>(), *hsts_policy);
     };
 
@@ -4113,8 +4127,8 @@ static NonnullRefPtr<Core::Timer> load_page_for_screenshot_and_exit(Core::EventL
 
 static void load_page_for_info_and_exit(Core::EventLoop& event_loop, HeadlessWebView& view, URL::URL const& url, WebView::PageInfoType type)
 {
-    view.on_load_finish = [&view, &event_loop, url, type](auto const& loaded_url) {
-        if (!url.equals(loaded_url, URL::ExcludeFragment::Yes))
+    view.on_load_finish = [&view, &event_loop, type](auto const&) {
+        if (view.traversable().active_document().is_initial_about_blank())
             return;
 
         view.request_internal_page_info(type)
@@ -4862,8 +4876,6 @@ void Application::update_website_color_scheme()
 {
     auto const& appearance = m_settings->appearance();
     auto color_scheme = preferred_color_scheme_for(appearance.website_color_scheme);
-    if (color_scheme == Web::CSS::PreferredColorScheme::Auto)
-        color_scheme = preferred_color_scheme_for(appearance.interface_theme);
     if (color_scheme == m_color_scheme)
         return;
     m_color_scheme = color_scheme;

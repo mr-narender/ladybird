@@ -85,7 +85,7 @@ Utf16String new_navigation_id()
     return Utf16String::from_utf8_without_validation(uuid.bytes());
 }
 
-Web::HTML::SessionHistoryEntryIdentity report_pushed_entry(WebContentClientStub& stub, Web::PageId page_id, WebView::CanonicalTraversable& traversable, StringView url, Web::HTML::CrossProcessId operation_id)
+Web::HTML::SessionHistoryEntryIdentity report_pushed_entry(WebContentClientStub& stub, Web::PageId page_id, WebView::CanonicalTraversable& traversable, StringView url, Web::HTML::CrossProcessId operation_id, Optional<String> fragment_directive = {})
 {
     Web::HTML::SessionHistoryEntryIdentity identity {
         .document_state_id = traversable.active_session_history_entry()->document_state->id,
@@ -105,7 +105,7 @@ Web::HTML::SessionHistoryEntryIdentity report_pushed_entry(WebContentClientStub&
                 .scroll_restoration_mode = Web::HTML::ScrollRestorationMode::Auto,
                 .scroll_position_data = {},
                 .directive_state_id = traversable.active_session_history_entry()->directive_state_id,
-                .directive_state_value = {},
+                .directive_state_value = move(fragment_directive),
             },
             .entry_to_replace = {},
             .previous_entry_persisted_state = {},
@@ -267,42 +267,6 @@ TEST_CASE(renderer_origin_claims)
     VERIFY(checking->start_request.initiator_origin == document.origin());
 
     outln("PASS: renderers cannot start a navigation as another origin");
-}
-
-TEST_CASE(renderer_reuses_the_id_of_a_finished_navigation)
-{
-    Test::HeadlessTestEnvironment environment { "TestRendererReusesNavigationId"sv };
-
-    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
-
-    auto view = Test::create_view();
-    auto& stub = static_cast<WebContentClientStub&>(view->page().client());
-    auto& traversable = view->traversable();
-
-    view->load_html("<!DOCTYPE html><title>loaded</title>"sv);
-    auto navigation_id = traversable.ongoing_navigation().get<Utf16String>();
-    VERIFY(Test::spin_until([&] { return view->title() == "loaded"sv; }));
-    VERIFY(Test::spin_until([&] { return !traversable.navigation_with_id(navigation_id); }));
-    VERIFY(traversable.active_session_history_entry()->document_state->is_browser_html);
-
-    auto const& document = traversable.active_document();
-    Web::HTML::NavigationStartRequest request {
-        .document_resource = {},
-        .request_referrer_policy = Web::ReferrerPolicy::ReferrerPolicy::EmptyString,
-        .initiator_origin = document.origin(),
-        .initiator_base_url = {},
-        .source_snapshot_params = source_snapshot_of(document),
-        .target_snapshot_params = {},
-        .csp_navigation_type = Web::ContentSecurityPolicy::Directives::NavigationType::Other,
-        .history_handling = Web::HTML::HistoryHandlingBehavior::Replace,
-        .user_involvement = Web::HTML::UserNavigationInvolvement::None,
-        .checked_if_unloading_is_canceled = true,
-    };
-    stub.did_request_navigation_start(view->page().id(), traversable.id(), URL::about_blank(), navigation_id, move(request));
-    auto navigation = traversable.navigation_with_id(navigation_id);
-    VERIFY(navigation);
-    VERIFY(navigation->history_entry);
-    EXPECT(!navigation->history_entry->document_state->is_browser_html);
 }
 
 TEST_CASE(renderer_download_permission_claims)
@@ -771,4 +735,42 @@ TEST_CASE(certificate_warning_is_for_the_current_entry)
     VERIFY(!view->certificate_warning().has_value());
 
     outln("PASS: a certificate warning is only for the current entry's URL");
+}
+
+TEST_CASE(renderer_same_document_url_past_the_limit)
+{
+    Test::HeadlessTestEnvironment environment { "TestSameDocumentURLPastTheLimit"sv };
+    auto app = TRY_OR_FAIL(environment.create_application());
+    auto view = Test::create_view();
+    auto& traversable = view->traversable();
+    NonnullRefPtr client = view->page().client();
+
+    auto report_fragment = [&](size_t length, size_t directive_length) {
+        auto url = ByteString::formatted("about:blank#{}", ByteString::repeated('a', length));
+        report_pushed_entry(static_cast<WebContentClientStub&>(*client), view->page().id(), traversable, url, new_renderer_id(*view), MUST(String::repeated('b', directive_length)));
+    };
+    auto history_size_before = traversable.session_history().size();
+    report_fragment(2 * MiB, 0);
+    report_fragment(1, 2 * MiB);
+    report_fragment(3, 3);
+    EXPECT(Test::spin_until([&] { return traversable.active_document_url().fragment() == "aaa"sv; }));
+    EXPECT_EQ(traversable.session_history().size(), history_size_before + 1);
+}
+
+TEST_CASE(renderer_input_method_text_past_the_limit)
+{
+    Test::HeadlessTestEnvironment environment { "TestInputMethodTextPastTheLimit"sv };
+    auto app = TRY_OR_FAIL(environment.create_application());
+    auto view = Test::create_view();
+    NonnullRefPtr client = view->page().client();
+
+    static constexpr auto limit = WebView::ViewImplementation::InputMethodState::MAX_SURROUNDING_TEXT_LENGTH;
+    auto report_text = [&](size_t length_before, size_t length_after) {
+        auto text = [](size_t length) { return Utf16String::from_utf8(MUST(String::repeated('a', length))); };
+        static_cast<WebContentClientStub&>(*client).did_update_input_method_state(view->page().id(), {}, true, false, 0, 0, text(length_before), text(length_after), Web::HTML::InputMode::Text);
+    };
+    report_text(limit, limit);
+    EXPECT(client->is_open());
+    report_text(0, limit + 1);
+    EXPECT(!client->is_open());
 }

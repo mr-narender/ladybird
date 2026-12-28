@@ -192,7 +192,7 @@ private:
     QRectF horizontal_tab_contents_rect(int index, QRect const& tab_rect) const;
     QRect tab_drag_card_rect(int index) const;
     qreal tab_drag_card_radius() const;
-    QPixmap render_tab_drag_pixmap(int index) const;
+    QPixmap render_tab_drag_pixmap(int index);
     void toggle_window_maximized();
     bool start_window_move();
     void start_tab_drag(int index);
@@ -297,6 +297,7 @@ private:
     };
     Optional<ClosingTab> m_closing_tab;
     // The tab painted as if it were not selected, while a picture of it is taken as it closes.
+    bool m_rendering_drag_image { false };
     int m_tab_painted_unselected { -1 };
     QRect closing_tab_rect() const;
     HashMap<Tab const*, QRect> m_layout_animation_start_rects;
@@ -472,6 +473,8 @@ private:
     void add_page_to_page_column();
     void place_toolbar_over_page_column();
     void update_vertical_tabs_column_margins();
+    int sidebar_header_height() const;
+    void update_sidebar_header_background(QWidget&) const;
     void paint_vertical_tabs_column();
     void update_toolbar_window_controls_visibility();
     int current_vertical_tabs_width() const;
@@ -511,7 +514,7 @@ private:
     void forget_view_of(Tab&);
     QToolButton* m_new_tab_button { nullptr };
     QToolButton* m_all_tabs_button { nullptr };
-    bool m_show_all_tabs_button { true };
+    bool m_show_all_tabs_button { false };
     ChromeHeaderButton* m_bookmarks_menu_button { nullptr };
     QMenu* m_bookmarks_menu { nullptr };
     AllTabsPopover* m_all_tabs_popover { nullptr };

@@ -192,7 +192,8 @@ static bool target_fact_holds(DOM::Element& target, u32 fact)
     case RustFFI::TARGET_FACT_IS_CONNECTED:
         return target.is_connected();
     case RustFFI::TARGET_FACT_HAS_LAYOUT_BOX:
-        return target.has_layout_box();
+        // NB: A box in the contents of an element that skips them is not laid out, so it renders nothing either.
+        return target.has_layout_box() && (!target.document().layout_is_up_to_date() || target.is_rendered());
     case RustFFI::TARGET_FACT_IS_SVG:
         return target.namespace_uri() == Namespace::SVG;
     case RustFFI::TARGET_FACT_INSIDE_BOXLESS_CONTAINER:
@@ -200,7 +201,7 @@ static bool target_fact_holds(DOM::Element& target, u32 fact)
             auto container = navigable->container();
             if (!container)
                 break;
-            if (container->document().layout_is_up_to_date() && !container->has_layout_box())
+            if (container->document().layout_is_up_to_date() && !container->is_rendered())
                 return true;
             navigable = container->document().navigable();
         }
@@ -221,6 +222,10 @@ static bool target_fact_holds(DOM::Element& target, u32 fact)
         });
         return !has_visible_descendant;
     }
+    case RustFFI::TARGET_FACT_IN_SKIPPED_CONTENTS:
+        return DOM::RustFFI::rust_dom_is_in_skipped_contents(&target);
+    case RustFFI::TARGET_FACT_SKIPS_CONTENTS:
+        return DOM::RustFFI::rust_dom_skips_contents(&target);
     case RustFFI::TARGET_FACT_UNSEEN_IN_TRANSPARENT_SUBTREE: {
         Layout::ForcedReadScope read { target.document() };
         return transparent_ancestor_hiding_target(target, read);
@@ -247,6 +252,7 @@ RustFFI::FfiTargetFacts web_animation_target_facts(DOM::Element* target, u32 wan
                 .target_subtree_style_generation = target->animation_subtree_style_generation(),
                 .layout_node = bit_cast<FlatPtr>(target->unsafe_layout_node(read)),
                 .target_is_connected = target->is_connected(),
+                .target_is_rendered = target->is_rendered(),
             };
         } else if (target_fact_holds(*target, fact)) {
             answer.facts |= fact;
@@ -267,7 +273,7 @@ enum class StyleUpdateScope : u8 {
     Document,
 };
 void web_animation_update_style_of_element(DOM::Node*, bool has_pseudo_element, u8 pseudo_element, StyleUpdateScope);
-void web_animation_append_pending_playback_event(DOM::Document*, RustFFI::AnimationCell const*, RustFFI::PlaybackEventType, RustFFI::OptionalTimeValue current_time, RustFFI::OptionalTimeValue timeline_time, RustFFI::OptionalNumber scheduled_event_time, double time_stamp);
+void web_animation_append_pending_playback_event(DOM::Document*, RustFFI::AnimationCell const*, RustFFI::PlaybackEventType, RustFFI::OptionalTimeValue current_time, RustFFI::OptionalTimeValue timeline_time, RustFFI::OptionalNumber scheduled_event_time, double unsafe_creation_time);
 }
 
 // NB: Script observes a CSS animation or transition with the style of its owning element computed, and the play state
@@ -316,7 +322,7 @@ void web_animation_update_style_of_element(DOM::Node* node, bool has_pseudo_elem
     node->document().update_style_for_element(owning_element, DOM::Document::StyleUpdateMode::OnlyIfNeeded);
 }
 
-void web_animation_append_pending_playback_event(DOM::Document* document, RustFFI::AnimationCell const* animation, RustFFI::PlaybackEventType type, RustFFI::OptionalTimeValue current_time, RustFFI::OptionalTimeValue timeline_time, RustFFI::OptionalNumber scheduled_event_time, double time_stamp)
+void web_animation_append_pending_playback_event(DOM::Document* document, RustFFI::AnimationCell const* animation, RustFFI::PlaybackEventType type, RustFFI::OptionalTimeValue current_time, RustFFI::OptionalTimeValue timeline_time, RustFFI::OptionalNumber scheduled_event_time, double unsafe_creation_time)
 {
     document->append_pending_animation_event(AnimationRef { *animation }, {
                                                                               .kind = RustFFI::PendingAnimationEventKind::Playback,
@@ -328,7 +334,7 @@ void web_animation_append_pending_playback_event(DOM::Document* document, RustFF
                                                                               .current_time = current_time,
                                                                               .timeline_time = timeline_time,
                                                                               .scheduled_event_time = scheduled_event_time,
-                                                                              .time_stamp = time_stamp,
+                                                                              .unsafe_creation_time = unsafe_creation_time,
                                                                           });
 }
 
