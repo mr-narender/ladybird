@@ -56,6 +56,7 @@ use crate::layout::script_entries::{TextRange, text_range_rects, unrendered_text
 use crate::layout::used_values::FfiCssPixelSize;
 use crate::painting::ffi::render_state_has_paintable_row;
 use crate::painting::hit_test::to_css_point;
+use crate::painting::host::FfiNaturalSize;
 use crate::painting::paint_read::{GeometryRead as _, PaintRead, PaintRow};
 use crate::painting::paintable_data::{
     SELECTION_STATE_END, SELECTION_STATE_FULL, SELECTION_STATE_START, SELECTION_STATE_START_AND_END,
@@ -1630,6 +1631,7 @@ pub enum ResizerPointerEvent {
 pub(crate) struct ResizeAction {
     element: crate::editing::document_editing::WeakNode,
     pointer_down_origin: CssPixelPoint,
+    last_delta: CssPixelPoint,
     initial_border_box_size: crate::layout::used_values::FfiCssPixelSize,
 }
 
@@ -1691,11 +1693,12 @@ pub fn resizer_pointer_event(
             ResizeAction {
                 element: crate::editing::document_editing::WeakNode::new(element),
                 pointer_down_origin: position,
+                last_delta: CssPixelPoint::default(),
                 initial_border_box_size,
             }
         }
-        Some(action) => {
-            resize_element(&mut main_thread, element, &action, position);
+        Some(mut action) => {
+            resize_element(&mut main_thread, element, &mut action, position);
             action
         }
     };
@@ -1732,22 +1735,35 @@ pub fn cancel_resize_if_target_removed(cx: impl OnMainThread, document: &NodeCel
 fn resize_element(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
-    action: &ResizeAction,
+    action: &mut ResizeAction,
     pointer_position: CssPixelPoint,
 ) {
     use crate::css::property_metadata::property_id;
-    let delta = CssPixelPoint {
-        x: pointer_position.x - action.pointer_down_origin.x,
-        y: pointer_position.y - action.pointer_down_origin.y,
-    };
-    let Some(size) = host_of(main_thread, element).and_then(|host| {
+    let Some((size, axes, delta)) = host_of(main_thread, element).and_then(|host| {
         let slot = layout_node(main_thread, host, element)?;
-        crate::layout::script_entries::resized_size(host, slot, action.initial_border_box_size, delta)
+        let mapping = viewport_mapping_of(main_thread, host, element.document());
+        crate::layout::script_entries::resized_size(
+            host,
+            slot,
+            action.initial_border_box_size,
+            &mapping.mapping(),
+            action.pointer_down_origin,
+            pointer_position,
+        )
     }) else {
         return;
     };
-    for (property, length) in [(property_id::WIDTH, size.width), (property_id::HEIGHT, size.height)] {
-        let value = format!("{:.2}px", length.to_double().max(0.0));
+    let previous = core::mem::replace(&mut action.last_delta, delta);
+    // https://drafts.csswg.org/css-ui/#resize
+    // If an element is resized in only one dimension, only the corresponding property is set, not both.
+    for (property, length, changed) in [
+        (property_id::WIDTH, size.width, axes.horizontal && delta.x != previous.x),
+        (property_id::HEIGHT, size.height, axes.vertical && delta.y != previous.y),
+    ] {
+        if !changed {
+            continue;
+        }
+        let value = format!("{}px", length.round().to_int().max(0));
         hooks::set_inline_style_property(
             main_thread,
             element,
@@ -2614,11 +2630,14 @@ impl<'a> MouseEventGeometry<'a> {
     }
 
     /// The position in the viewport of the content navigable that the box in `slot` shows, of `position` in the visual
-    /// viewport of the document, or none if that box shows no content navigable.
+    /// viewport of the document, or none if that box shows no content navigable. A position that `pointer` hits is also
+    /// none where it hits the container itself. The document in it has the natural size `natural_size`.
     pub(crate) fn position_in_content_navigable(
         &self,
         slot: NodeSlotId,
+        natural_size: &FfiNaturalSize,
         position: CssPixelPoint,
+        pointer: ContentNavigablePointer,
     ) -> Option<CssPixelPoint> {
         let host = self.host?;
         let shows_content_navigable = host.row_identities(forced_read()).shell_facts(slot)?.kind
@@ -2627,10 +2646,11 @@ impl<'a> MouseEventGeometry<'a> {
         if !shows_content_navigable {
             return None;
         }
-        let (context, rect) = host.read_rows(forced_read(), false, |rows| {
+        let (context, content_box, rect) = host.read_rows(forced_read(), false, |rows| {
             (
                 PlacedContext::of_box(rows, slot),
                 paintable_geometry::page_rect_or_default(rows, slot),
+                paintable_geometry::content_navigable_rect_or_default(rows, slot, natural_size),
             )
         });
         let page_point = self
@@ -2638,8 +2658,23 @@ impl<'a> MouseEventGeometry<'a> {
             .mapping()
             .point_to_page(context, position, ViewportSpace::VisualViewport, ClipBehavior::Ignore)
             .map_or(position, to_css_point);
-        Some(PagePoint::new(page_point).offset_from(rect.location()))
+        let page_point = PagePoint::new(page_point);
+        if pointer == ContentNavigablePointer::Hits
+            && paintable_geometry::point_misses_fitted_content_navigable(page_point, content_box, rect)
+        {
+            return None;
+        }
+        Some(page_point.offset_from(rect.location()))
     }
+}
+
+/// How a pointer relates to the document in a navigable container that its position is mapped into.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ContentNavigablePointer {
+    /// The pointer goes to what lies at its position.
+    Hits,
+    /// The document already has the pointer, wherever it moves.
+    IsHeld,
 }
 
 /// Runs `body` with the geometry that the coordinates of the mouse events in `document` are computed from. Layout is

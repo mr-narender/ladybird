@@ -273,6 +273,9 @@ pub struct GlobalValueSnapshot {
     /// The value's cell, for values that are cells, which code that folds
     /// the value embeds.
     pub cell: Option<CellId>,
+    /// Whether the value is an object of the class of plain objects, whose only own string-keyed properties are those
+    /// of its shape. The class of an object never changes.
+    pub is_plain_object: bool,
     /// Which intrinsic the value is, if it is one the compiler knows.
     pub intrinsic: Option<Intrinsic>,
     /// The snapshot executable of the value, if it is a function whose
@@ -1941,9 +1944,13 @@ pub struct RuntimeInfo {
     pub to_boolean: u64,
     /// `u64 asm_helper_strictly_equals(u64 encoded_lhs, u64 encoded_rhs)`, returning 0 or 1.
     pub strictly_equals: u64,
+    /// `i32 libjs_jit_string_order(PrimitiveString*, PrimitiveString*)`, returning -1, 0 or 1.
+    pub string_order: u64,
     /// `u64 libjs_jit_primitive_to_string(VM*, u64 primitive)`:
     /// `String(primitive)`, or the empty value on overflow.
     pub primitive_to_string: u64,
+    /// Build a string from a short ASCII storage word after a cache miss.
+    pub short_string_cache_miss: u64,
     /// The runtime helpers of the intrinsics JIT code calls through them
     /// (see `Intrinsic::helper_call()`).
     pub helper_calls: HelperCallAddresses,

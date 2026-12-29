@@ -19,6 +19,12 @@
 #include <LibWebCommon/CSS/SizeWithAspectRatio.h>
 #include <LibWebCommon/PixelUnits.h>
 
+namespace Web::Layout::RustFFI {
+
+struct FfiNaturalSize;
+
+}
+
 namespace Web::HTML {
 
 // https://html.spec.whatwg.org/multipage/images.html#img-req-data
@@ -73,14 +79,12 @@ struct ShownImage {
     CSS::SizeWithAspectRatio natural_size;
 };
 WEB_API Optional<ShownImage> shown_image_of(DOM::Element const&);
+CSS::SizeWithAspectRatio natural_size_from(Layout::RustFFI::FfiNaturalSize const&);
 // The color scheme in which the element draws an SVG image, in its box or anywhere else.
 WEB_API CSS::PreferredColorScheme vector_image_color_scheme_of(DOM::Element const&);
 // As vector_image_color_scheme_of(), for whatever draws the image outside of a rendering update, e.g. a script: brings the
 // style of an element that shows an SVG image up to date first.
 CSS::PreferredColorScheme up_to_date_vector_image_color_scheme_of(DOM::Element const&);
-// The image an image box shows: that of the generated content it owns once it is handed it, else its element's, which
-// a box that owns an image it has yet to be handed may not have.
-WEB_API Optional<ShownImage> shown_image_of_box(Layout::Node const&);
 // Only the image data, whose natural size can take a style update of the document of an SVG image to find.
 WEB_API GC::Ptr<DecodedImageData> shown_image_data_of(DOM::Element const&);
 

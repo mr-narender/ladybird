@@ -15,6 +15,7 @@
 #include <LibWebView/GamepadSource.h>
 #include <LibWebView/SpellChecker.h>
 #include <QEventLoopLocker>
+#include <UI/Qt/SystemPrompt.h>
 
 namespace Ladybird {
 
@@ -51,7 +52,11 @@ private:
     bool m_did_initialize { false };
     size_t m_pending_download_paths { 0 };
     Optional<QEventLoopLocker> m_download_path_quit_lock;
+    // Exists while the system asks the user if the browser may have the location. The provider can still end it as it
+    // goes away.
+    OwnPtr<SystemPrompt> m_geolocation_prompt;
     OwnPtr<Core::GeolocationProvider> m_geolocation_provider;
+    Vector<NonnullOwnPtr<SystemPrompt>> m_system_prompts_of_hub;
     struct PositionRequest {
         Core::GeolocationProvider::RequestId provider_id;
         IPC::Reply<Hub::GeolocationResult> reply;
@@ -107,6 +112,8 @@ private:
     virtual void translator_close_session(u64 session_id) override;
     virtual void translator_translate(u64 session_id, Web::TranslationUnit unit, IPC::Reply<Optional<Vector<Web::TranslationRun>>> reply) override;
     virtual void translator_open_language_download_settings() override;
+    virtual void system_prompt_did_open() override;
+    virtual void system_prompt_did_close() override;
     virtual void capture_request_authorization(WebView::CaptureDevice device, IPC::Reply<WebView::CaptureAuthorization> reply) override;
     virtual void default_browser_make_default(IPC::Reply<WebView::MakeDefaultBrowserResult> reply) override;
     virtual void gamepad_start(bool ignore_system_gamepads) override;
@@ -151,7 +158,8 @@ private:
     virtual void extension_restore_closed_tab(Optional<u64> closed_tab_id, IPC::Reply<Optional<String>, u64> reply) override;
     virtual void app_display_error_dialog(String message) override;
     virtual void app_display_openssl_mismatch(String curl_openssl_version, String linked_openssl_version) override;
-    virtual void app_display_update_check_result(WebView::UpdateCheckResult::Kind, Optional<String> version, Optional<URL::URL> release_notes, WebView::InstallMethod, WebView::UpdateCheckTrigger) override;
+    virtual void app_display_update_check_result(WebView::UpdateCheckResult::Kind, Optional<String> version, Optional<URL::URL> release_notes, WebView::InstallMethod, bool has_artifact, WebView::UpdateCheckTrigger) override;
+    virtual void app_finish_update_download(String version, WebView::UpdateDownloadResult, ByteString path) override;
     virtual void app_display_download_confirmation_dialog(String download_name, ByteString path) override;
     virtual void app_read_clipboard_text(WebView::Application::ClipboardType type, IPC::Reply<Utf16String> reply) override;
     virtual void app_read_clipboard_item(IPC::Reply<Web::Clipboard::SystemClipboardItem> reply) override;
@@ -199,7 +207,6 @@ private:
     virtual void view_finish_handling_drag_event(u64 view_id, u64 input_id, Web::DragEvent event) override;
     virtual void view_release_input(u64 view_id, u64 input_id) override;
     virtual void view_state_changed(u64 view_id, Hub::ViewState state) override;
-    virtual void view_load_start(u64 view_id) override;
     virtual void view_load_finish(u64 view_id, URL::URL url) override;
     virtual void view_activate_tab(u64 view_id) override;
     virtual void view_activate_tab_and_window(u64 view_id) override;

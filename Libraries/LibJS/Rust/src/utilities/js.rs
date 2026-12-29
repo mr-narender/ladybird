@@ -8,7 +8,6 @@
 
 use core::cell::{Cell, RefCell};
 use core::ffi::{c_char, c_int};
-use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
@@ -47,7 +46,6 @@ use crate::runtime::global_object::GlobalObject;
 use crate::runtime::json_object::JSONObject;
 use crate::runtime::native_function::raw_native;
 use crate::runtime::object::{ORDINARY_OBJECT_METHODS, PropertyLookupPhase, allocate_object, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::print::{PrintContext, print};
 use crate::runtime::promise::{Promise, PromiseState};
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
@@ -1242,7 +1240,7 @@ fn load_ini_impl(vm: &Vm) -> ThrowCompletionOr<Value> {
             group_object.define_direct_property(
                 vm,
                 &PropertyKey::from_utf16_string(&utf16_from_utf8(entry_key)),
-                Value::from_string(PrimitiveString::create(vm, utf16_from_utf8(entry))),
+                Value::from_utf16_string(vm, utf16_from_utf8(entry)),
                 attributes,
             );
         }
@@ -1509,14 +1507,6 @@ impl ReplConsoleClient {
         line.extend_from_slice(suffix);
         standard_output::outln(&line);
         Ok(Value::UNDEFINED)
-    }
-}
-
-impl Deref for ReplConsoleClient {
-    type Target = ConsoleClient;
-
-    fn deref(&self) -> &ConsoleClient {
-        &self.base
     }
 }
 

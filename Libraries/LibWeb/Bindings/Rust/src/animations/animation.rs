@@ -34,9 +34,9 @@ use super::animation_timeline::{AnyAnimationTimeline, timeline_object_of_record}
 use super::document_timeline::document_of_realm;
 use crate::bindings::conversions::{ToJs, window_proxy_object};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{
-    Inherits, Ref, Wrappable, allocate, cell_from_abi, cell_into_abi, with_temporary_execution_context,
+    Ref, Wrappable, allocate, cell_from_abi, cell_into_abi, with_temporary_execution_context,
 };
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::services::web_bindings_relevant_settings_object_of_node_document;
@@ -102,9 +102,7 @@ pub(crate) extern "C" fn perform_host_effect(effect: &HostEffect) {
 
 fn exception_of(exception: AnimationException) -> Exception {
     match exception {
-        AnimationException::InvalidState(message) => {
-            Exception::Dom("InvalidStateError", Utf16String::from_utf8(message))
-        }
+        AnimationException::InvalidState(message) => Exception::dom("InvalidStateError", message),
         AnimationException::TypeError(message) => Exception::type_error(message),
     }
 }
@@ -198,11 +196,7 @@ fn create_animation_playback_event(
     timeline_time: Option<TimeValue>,
 ) -> Ref<AnimationPlaybackEvent> {
     let event_init = AnimationPlaybackEventInit {
-        parent: EventInit {
-            bubbles: false,
-            cancelable: false,
-            composed: false,
-        },
+        parent: EventInit::default(),
         current_time: current_time.map(|time| time_value_as_css_numberish(vm, time)),
         timeline_time: timeline_time.map(|time| time_value_as_css_numberish(vm, time)),
     };
@@ -279,12 +273,6 @@ impl Wrappable for Animation {
     }
 }
 
-impl GetTheParent for Animation {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
-
 /// An object script sees of an animation, of the interface its kind picks.
 #[derive(Clone, Copy, PartialEq, Trace)]
 #[allow(clippy::enum_variant_names, reason = "the variants have the interfaces’ names")]
@@ -300,8 +288,8 @@ impl Deref for AnyAnimation {
     fn deref(&self) -> &Animation {
         match self {
             Self::Animation(animation) => animation,
-            Self::CSSAnimation(animation) => animation.parent(),
-            Self::CSSTransition(animation) => animation.parent(),
+            Self::CSSAnimation(animation) => animation,
+            Self::CSSTransition(animation) => animation,
         }
     }
 }
@@ -328,8 +316,8 @@ impl AnyAnimation {
     fn event_target_owner(self) {
         match self {
             Self::Animation(animation) => animation.event_target.set_owner(animation),
-            Self::CSSAnimation(animation) => animation.parent().event_target.set_owner(animation),
-            Self::CSSTransition(animation) => animation.parent().event_target.set_owner(animation),
+            Self::CSSAnimation(animation) => animation.event_target.set_owner(animation),
+            Self::CSSTransition(animation) => animation.event_target.set_owner(animation),
         }
     }
 }
@@ -779,10 +767,7 @@ impl Animation {
             let Some(promise) = promise.take() else {
                 return;
             };
-            promise.reject_with_exception(
-                vm,
-                Exception::Dom("AbortError", Utf16String::from_ascii(b"Animation was cancelled")),
-            );
+            promise.reject_with_exception(vm, Exception::dom("AbortError", "Animation was cancelled"));
             promise.mark_as_handled(vm);
         };
         let resolve = |promise: &RecordedCell<Option<StoredPromise>>| {
@@ -910,13 +895,13 @@ impl Animation {
         // SAFETY: The animation is live for the call, and the host commits its styles without retaining it.
         match unsafe { web_animation_commit_styles(self.record.as_host_ptr()) } {
             CommitStylesResult::Committed => Ok(()),
-            CommitStylesResult::TargetCannotHaveInlineStyle => Err(Exception::Dom(
+            CommitStylesResult::TargetCannotHaveInlineStyle => Err(Exception::dom(
                 "NoModificationAllowedError",
-                Utf16String::from_ascii(b"The animation target cannot have an inline style"),
+                "The animation target cannot have an inline style",
             )),
-            CommitStylesResult::TargetIsNotBeingRendered => Err(Exception::Dom(
+            CommitStylesResult::TargetIsNotBeingRendered => Err(Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_ascii(b"The animation target is not being rendered"),
+                "The animation target is not being rendered",
             )),
         }
     }

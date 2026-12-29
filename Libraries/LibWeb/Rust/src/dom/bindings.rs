@@ -2352,12 +2352,6 @@ pub unsafe fn document_active_parser(cx: impl OnMainThread, this: &NodeCell) -> 
     parser::active_parser(node(cx, this)).map(DocumentParser)
 }
 
-/// A number that changes each time the document is associated with a parser.
-#[inline(always)]
-pub fn document_parser_generation(cx: impl OnMainThread, this: &NodeCell) -> u64 {
-    node(cx, this).document_core().parser_generation()
-}
-
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#script-created-parser
 ///
 /// # Safety
@@ -6423,12 +6417,6 @@ pub fn video_width(cx: impl OnMainThread, this: &NodeCell) -> u32 {
 /// https://html.spec.whatwg.org/multipage/media.html#dom-video-videoheight
 pub fn video_height(cx: impl OnMainThread, this: &NodeCell) -> u32 {
     crate::html::html_video_element::video_height(node(cx, this))
-}
-
-/// Ends the algorithm that determines the poster frame of `this`, a video element, which then has none.
-pub fn clear_video_poster_frame(cx: impl OnMainThread, this: &NodeCell) {
-    let (mut main_thread, video) = main_thread_and_node(cx, this);
-    crate::html::html_video_element::set_poster_frame(&mut main_thread, video, None);
 }
 
 /// The live cell of the PictureInPictureWindow of `this`, a video element, if it has one.

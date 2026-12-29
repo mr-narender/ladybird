@@ -14,7 +14,6 @@
 
 class QAbstractButton;
 class QFont;
-class QLinearGradient;
 class QMargins;
 class QMenu;
 class QPainter;
@@ -69,15 +68,12 @@ enum class WindowActivity : u8 {
 WindowActivity window_activity(QWidget const&);
 
 QColor chrome_tab_strip_background(QPalette const&);
-QColor chrome_sidebar_background(QPalette const&);
 QColor chrome_background(QPalette const&);
 QColor chrome_surface(QPalette const&);
 QColor chrome_surface_recessed(QPalette const&);
 QColor chrome_surface_hover(QPalette const&);
 QColor chrome_surface_pressed(QPalette const&);
 QColor chrome_control_border(QPalette const&);
-QColor horizontal_toolbar_top(QPalette const&);
-QLinearGradient sidebar_header_gradient(QPalette const&, int top, int height);
 QColor chrome_active_tab_surface(QPalette const&);
 QColor chrome_border(QPalette const&);
 QColor chrome_separator(QPalette const&);
@@ -87,6 +83,7 @@ QColor chrome_muted_text(QPalette const&);
 // The amber dot that tells of waiting crash reports.
 QColor crash_reports_dot_color(QPalette const&);
 QFont chrome_title_font();
+QFont address_field_font();
 
 QString style_sheet_color(QColor const&);
 QString panel_button_style_sheet(QString const& selector, QString const& primary = {}, int horizontal_padding = 15);

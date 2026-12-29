@@ -698,6 +698,13 @@ impl<'a> GraphBuilder<'a, '_> {
     /// `lhs op rhs` of two `Repr::Int32` values, which exits where the
     /// result is not an int32.
     pub(super) fn int32_binary(&mut self, op: BinaryOp, lhs: NodeId, rhs: NodeId) -> NodeId {
+        // An unsigned shift can only overflow when shifting a negative int32 by zero.
+        if op == BinaryOp::UnsignedRightShift
+            && (self.graph.int32_constant(rhs).is_some_and(|count| count & 31 != 0)
+                || self.graph.is_non_negative_int32(lhs))
+        {
+            return self.emit(Op::Int32WrappingBinary { op }, &[lhs, rhs], Some(Repr::Int32));
+        }
         let node = self.emit(Op::Int32Binary { op }, &[lhs, rhs], Some(Repr::Int32));
         if op.int32_can_overflow() {
             let frame_state = self.eager_frame_state();
@@ -1557,7 +1564,7 @@ impl<'a> GraphBuilder<'a, '_> {
         let with_int32 = [lhs, rhs]
             .iter()
             .any(|value| self.int32_value_of(*value).is_some() || self.int32_constant_of(*value).is_some());
-        let strings = equality.is_some() && feedback & arith_feedback::STRING != 0 && !with_int32;
+        let strings = feedback & arith_feedback::STRING != 0 && !with_int32;
         // NB: Strict equality with an int32 is false for anything but
         //     numbers.
         let strict_with_int32 = equality.is_some() && !comparison.is_loose() && with_int32;
@@ -1608,14 +1615,19 @@ impl<'a> GraphBuilder<'a, '_> {
                 self.end_hot_path(&mut paths, &[result]);
             }
         }
-        if let Some(equal) = equality
-            && strings
-            && (!started || self.start_next_case(&mut paths))
-        {
+        if strings && (!started || self.start_next_case(&mut paths)) {
             let (lhs, rhs) = (self.tagged(lhs), self.tagged(rhs));
             let lhs = self.branch_to_next_case(&mut paths, BranchCondition::String, &[lhs], true);
             let rhs = self.branch_to_next_case(&mut paths, BranchCondition::String, &[rhs], true);
-            let result = self.emit(Op::StringsEqual { equal }, &[lhs, rhs], Some(Repr::Bool));
+            let result = if let Some(equal) = equality {
+                self.emit(Op::StringsEqual { equal }, &[lhs, rhs], Some(Repr::Bool))
+            } else {
+                let lhs = self.emit(Op::StringAddress, &[lhs], Some(Repr::Pointer));
+                let rhs = self.emit(Op::StringAddress, &[rhs], Some(Repr::Pointer));
+                let order = self.emit(Op::StringOrder, &[lhs, rhs], Some(Repr::Int32));
+                let zero = self.int32_constant(0);
+                self.emit(Op::Int32Compare { comparison }, &[order, zero], Some(Repr::Bool))
+            };
             self.end_hot_path(&mut paths, &[result]);
             started = true;
         }

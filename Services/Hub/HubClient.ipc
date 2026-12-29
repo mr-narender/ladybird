@@ -99,6 +99,7 @@ struct WebView::ExtensionHistoryPage {
     String url;
     Optional<String> title;
     i64 visit_count;
+    i64 typed_count;
     UnixDateTime last_visit_time;
 }
 
@@ -483,6 +484,8 @@ endpoint HubClient
     translator_translate(u64 session_id, Web::TranslationUnit unit) => async (Optional<Vector<Web::TranslationRun>> runs)
     translator_open_language_download_settings() =|
     capture_request_authorization(WebView::CaptureDevice device) => async (WebView::CaptureAuthorization authorization)
+    system_prompt_did_open() =|
+    system_prompt_did_close() =|
     default_browser_make_default() => async (WebView::MakeDefaultBrowserResult result)
     gamepad_start(bool ignore_system_gamepads) =|
     gamepad_set_polling(bool polling) =|
@@ -527,7 +530,8 @@ endpoint HubClient
     extension_restore_closed_tab(Optional<u64> closed_tab_id) => async (Optional<String> error, u64 tab_id)
     app_display_error_dialog(String message) =|
     app_display_openssl_mismatch(String curl_openssl_version, String linked_openssl_version) =|
-    app_display_update_check_result(WebView::UpdateCheckResult::Kind kind, Optional<String> version, Optional<URL::URL> release_notes, WebView::InstallMethod install_method, WebView::UpdateCheckTrigger trigger) =|
+    app_display_update_check_result(WebView::UpdateCheckResult::Kind kind, Optional<String> version, Optional<URL::URL> release_notes, WebView::InstallMethod install_method, bool has_artifact, WebView::UpdateCheckTrigger trigger) =|
+    app_finish_update_download(String version, WebView::UpdateDownloadResult result, ByteString path) =|
     app_display_download_confirmation_dialog(String download_name, ByteString path) =|
     app_read_clipboard_text(WebView::Application::ClipboardType type) => async (Utf16String text)
     app_read_clipboard_item() => async (Web::Clipboard::SystemClipboardItem item)
@@ -576,7 +580,6 @@ endpoint HubClient
     view_finish_handling_drag_event(u64 view_id, u64 input_id, Web::DragEvent event) =|
     view_release_input(u64 view_id, u64 input_id) =|
     view_state_changed(u64 view_id, Hub::ViewState state) =|
-    view_load_start(u64 view_id) =|
     view_load_finish(u64 view_id, URL::URL url) =|
     view_activate_tab(u64 view_id) =|
     view_activate_tab_and_window(u64 view_id) =|

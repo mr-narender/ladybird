@@ -297,7 +297,6 @@ private:
     };
     Optional<ClosingTab> m_closing_tab;
     // The tab painted as if it were not selected, while a picture of it is taken as it closes.
-    bool m_rendering_drag_image { false };
     int m_tab_painted_unselected { -1 };
     QRect closing_tab_rect() const;
     HashMap<Tab const*, QRect> m_layout_animation_start_rects;
@@ -473,7 +472,6 @@ private:
     void add_page_to_page_column();
     void place_toolbar_over_page_column();
     void update_vertical_tabs_column_margins();
-    int sidebar_header_height() const;
     void update_sidebar_header_background(QWidget&) const;
     void paint_vertical_tabs_column();
     void update_toolbar_window_controls_visibility();

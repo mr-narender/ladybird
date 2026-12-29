@@ -695,7 +695,7 @@ impl RetainedState {
                 .font_family
                 .data()
         });
-        if cfg!(target_os = "macos")
+        if bridge::GenericFontLanguage::CHOOSES_FONTS
             && let Some((parent, _)) = parent
             && self.projection.facts(node).map(|facts| facts.language())
                 != self.projection.facts(parent).map(|facts| facts.language())
@@ -784,18 +784,6 @@ impl RetainedState {
                 direct_inheritance.push((physical, inherits));
             }
             direct_inheritance.extend(native_font.iter().map(|&(property, _)| (property, false)));
-        }
-        // https://drafts.csswg.org/css-backgrounds-3/#layering
-        // The background layer longhands repeat to as many layers as background-image has, which
-        // the drive coordinates them to as it computes background-image.
-        if hard.contains(&prop::BACKGROUND_IMAGE) {
-            easy.retain(|(property, ..)| {
-                let is_layer = crate::css::style_compute::BACKGROUND_LAYER_LONGHANDS.contains(property);
-                if is_layer {
-                    hard.push(*property);
-                }
-                !is_layer
-            });
         }
 
         let mut selected = [0_u64; LONGHAND_WORD_COUNT];
@@ -1360,6 +1348,10 @@ impl RetainedState {
                 reads_attributes: false,
                 container_units,
                 display_none_is_animated: false,
+                display_none_from_content_blocker: inputs.content_blocker_sheet != 0 && winners.iter().any(|winner| {
+                    winner.property == prop::DISPLAY
+                        && matches!(winner.source, WinnerSource::Rule(rule) if self.rule_source_identity(rule) == Some(inputs.content_blocker_sheet))
+                }),
             },
             length: crate::css::style_compute::FfiLengthResolutionContext {
                 resolved_viewport_relative_length: std::ptr::null_mut(),

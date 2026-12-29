@@ -26,7 +26,9 @@ use super::visual_context::dirty::VisualContextBoxDirtyKind;
 use crate::css::css_pixels::{CssPixelPoint, FfiCssPixelPoint};
 use crate::css::style::index::StyleAtomID;
 use crate::css::style::tree::StyleNodeID;
+use crate::dom::entry_node::EntryNode;
 use crate::dom::node::NodeCell;
+use crate::html::html_video_element;
 use crate::html::image_provider;
 use crate::layout::LayoutNodeArena;
 use crate::layout::generated_image::GeneratedImage;
@@ -571,37 +573,6 @@ pub unsafe extern "C" fn render_state_set_row_shown_image_paint_facts(
     }
 }
 
-/// The image data of the image an image box `node` shows, or null, with the natural size it shows it at in
-/// `natural_size`: that of the image of generated content it owns, if any, or else that of its element `element`, which
-/// may be null. Answers in `shows_image` whether the box shows an image.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on the document's thread, and `element` null or a live element.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_layout_box_shown_image(
-    host: &DocumentHost,
-    node: NodeSlotId,
-    element: Option<&NodeCell>,
-    natural_size: &mut FfiNaturalSize,
-    shows_image: &mut bool,
-) -> *mut c_void {
-    let generated = host
-        .host_tables()
-        .with_owned_image(node, |image| (image.image_data(), image.shown_natural_size()));
-    if let Some((image_data, shown_natural_size)) = generated {
-        *shows_image = true;
-        *natural_size = shown_natural_size;
-        return image_data.map_or(core::ptr::null_mut(), NonNull::as_ptr);
-    }
-    let Some(element) = element else {
-        *shows_image = false;
-        return core::ptr::null_mut();
-    };
-    // SAFETY: Guaranteed by the caller.
-    unsafe { rust_html_element_shown_image(element, natural_size, shows_image) }
-}
-
 /// Writes the natural size of the C++ HTML::DecodedImageData `image_data` to `natural_size`: that of the option of an
 /// image-set() at `resolution` it is the image of, or its own where that is 0.
 ///
@@ -616,6 +587,35 @@ pub unsafe extern "C" fn rust_image_data_natural_size(
 ) {
     // SAFETY: Guaranteed by the caller.
     *natural_size = unsafe { image_provider::natural_size_of_image_data_at(image_data, resolution) };
+}
+
+/// The facts of the poster frame of the video element `video`, if it has one.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+pub(crate) unsafe fn poster_frame_paint_facts(video: &NodeCell) -> Option<ImagePaintFacts> {
+    // SAFETY: Guaranteed by the caller.
+    let image_data = unsafe { image_provider::poster_frame_of(video) }?;
+    // SAFETY: Guaranteed by the caller; the element keeps its poster frame alive.
+    let (natural_size, content) = unsafe {
+        (
+            image_provider::natural_size_of_image_data(image_data),
+            image_provider::content_of_image_data(Some(image_data)),
+        )
+    };
+    Some(ImagePaintFacts {
+        natural: SizeWithAspectRatio::from_ffi(&natural_size),
+        content,
+        ..Default::default()
+    })
+}
+
+/// Writes the natural size of the playback area of the video element `video`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_video_element_natural_size(video: EntryNode<'_>, natural_size: &mut FfiNaturalSize) {
+    let (_, video) = video.enter();
+    *natural_size = html_video_element::natural_size(video);
 }
 
 /// The C++ HTML::DecodedImageData that the element `element` shows in its image box, or null, with the natural size it
@@ -642,7 +642,7 @@ pub unsafe extern "C" fn rust_html_element_shown_image(
 
 /// # Safety
 ///
-/// `host` must be a live document host, on the document's thread, and the poster frame `facts` names, if any, must be
+/// `host` must be a live document host, on the document's thread, and the video element `facts` names, if any, must be
 /// live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn render_state_set_video_paint_facts(

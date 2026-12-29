@@ -88,7 +88,7 @@ impl RecordHeader {
         use std::sync::atomic::Ordering::Relaxed;
         let _ = self
             .0
-            .fetch_update(Relaxed, Relaxed, |header| Some((header & !mask) | bits));
+            .try_update(Relaxed, Relaxed, |header| Some((header & !mask) | bits));
     }
 
     fn set_holds_image_values(&self, holds_image_values: bool) {
@@ -127,7 +127,7 @@ impl RecordHeader {
         assert!(id.slot() <= InstalledRecordID::MAX_SLOT && id.generation() <= InstalledRecordID::MAX_GENERATION);
         let identity = u64::from(id.slot()) << Self::SLOT_SHIFT | u64::from(id.generation()) << Self::GENERATION_SHIFT;
         self.0
-            .fetch_update(Relaxed, Relaxed, |header| {
+            .try_update(Relaxed, Relaxed, |header| {
                 ((header >> Self::SLOT_SHIFT) & Self::SLOT_MASK == Self::NO_SLOT)
                     .then_some((header & !Self::IDENTITY_MASK) | identity)
             })
@@ -285,6 +285,7 @@ pub(crate) struct ComputationReads {
     /// Whether the element's `display` computed to `none` only through the custom properties its
     /// animations sampled, and so to something else when ignoring them.
     pub(in crate::css::style) display_none_is_animated: bool,
+    pub(in crate::css::style) display_none_from_content_blocker: bool,
 }
 
 /// What a style records of its computation beyond its values: the flags beside its values, what
@@ -323,8 +324,8 @@ const _: () = assert!(size_of::<Record>() == 64);
 const _: () = assert!(std::mem::offset_of!(Record, payloads) == 0);
 const _: () = assert!(std::mem::offset_of!(Record, header) == 56);
 const _: () = assert!(size_of::<RecordFacts>() == 4);
-const _: () = assert!(size_of::<GroupValueFacts>() == 40);
-const _: () = assert!(size_of::<RareStyleFacts>() == 128);
+const _: () = assert!(size_of::<GroupValueFacts>() == 32);
+const _: () = assert!(size_of::<RareStyleFacts>() == 120);
 
 /// The scopes an element's winning `animation-name` and `position-try-fallbacks` were declared in, packed into one
 /// word, since every record with a style of its own holds them.

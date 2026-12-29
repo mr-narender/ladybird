@@ -38,7 +38,7 @@ use crate::runtime::native_function::raw_native;
 use crate::runtime::number_object::NumberObject;
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
 use crate::runtime::primitive_string::{InlineString, PrimitiveString};
-use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
+use crate::runtime::property_attributes::DEFAULT_ATTRIBUTES;
 use crate::runtime::property_key::{NonSymbolPropertyKey, PropertyKey};
 use crate::runtime::raw_json_object::RawJSONObject;
 use crate::runtime::realm::Realm;
@@ -1020,46 +1020,19 @@ impl JSONObject {
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         let names = &NAMES;
-        let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &names.stringify,
-            raw_native!(JSONObject::stringify),
-            3,
-            attr,
-            None,
-        );
-        object.define_native_function(vm, realm, &names.parse, raw_native!(JSONObject::parse), 2, attr, None);
-        object.define_native_function(
-            vm,
-            realm,
-            &names.rawJSON,
-            raw_native!(JSONObject::raw_json),
-            1,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.isRawJSON,
-            raw_native!(JSONObject::is_raw_json),
-            1,
-            attr,
-            None,
+            &[
+                (&names.stringify, raw_native!(JSONObject::stringify), 3),
+                (&names.parse, raw_native!(JSONObject::parse), 2),
+                (&names.rawJSON, raw_native!(JSONObject::raw_json), 1),
+                (&names.isRawJSON, raw_native!(JSONObject::is_raw_json), 1),
+            ],
         );
 
         // 25.5.3 JSON [ @@toStringTag ], https://tc39.es/ecma262/#sec-json-@@tostringtag
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_fly_string(
-                vm,
-                &Utf16FlyString::from_utf8("JSON"),
-            )),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "JSON");
     }
 
     // 25.5.2 JSON.stringify ( value [ , replacer [ , space ] ] ), https://tc39.es/ecma262/#sec-json.stringify
@@ -1212,7 +1185,7 @@ impl JSONObject {
             return Ok(Value::UNDEFINED);
         };
 
-        Ok(Value::from_string(PrimitiveString::create(vm, string)))
+        Ok(Value::from_utf16_string(vm, string))
     }
 
     /// Throws the TypeError of a cycle if one of the objects that were pushed without a cycle check is being
@@ -1373,7 +1346,7 @@ impl JSONObject {
             // c. Else if value has a [[StringData]] internal slot, then
             else if value_object.is::<StringObject>() {
                 // i. Set value to ? ToString(value).
-                value = Value::from_string(PrimitiveString::create(vm, value.to_utf16_string(vm)?));
+                value = Value::from_utf16_string(vm, value.to_utf16_string(vm)?);
             }
             // d. Else if value has a [[BooleanData]] internal slot, then
             else if let Some(boolean) = value_object.downcast::<BooleanObject>() {

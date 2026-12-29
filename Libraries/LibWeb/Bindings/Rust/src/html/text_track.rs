@@ -22,10 +22,11 @@ use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::bindings::{TimeMarchesOnReason, TrackElementAttribute};
 use libweb_rust::dom::node::NodeCell;
 
+use crate::bindings::Exception;
 use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
+use crate::bindings::event_target::CppEventTarget;
+use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::lent_string::LentUtf16String;
 use crate::bindings::promise::deferred_invoke;
 use crate::bindings::world::{BrandedCallContext, on_main_thread};
@@ -35,8 +36,6 @@ use crate::html::text_track_cue_list::TextTrackCueList;
 use crate::html::text_track_list::TextTrackList;
 use crate::web_vtt::parser::{ParsedCue, parse_webvtt_file};
 use crate::web_vtt::vtt_cue::VTTCue;
-
-use crate::bindings::dom_node::dom_exception;
 
 unsafe extern "C" {
     fn web_html_track_element_fetch(
@@ -158,12 +157,6 @@ pub(crate) struct TextTrack {
 impl Wrappable for TextTrack {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for TextTrack {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -515,7 +508,7 @@ impl TextTrack {
         // 1. If the given cue is not in this's text track list of cues, then throw a "NotFoundError" DOMException.
         let index = self.list_of_cues.borrow().iter().position(|entry| entry.ptr_eq(&cue));
         let Some(index) = index else {
-            return Err(dom_exception(
+            return Err(Exception::dom(
                 "NotFoundError",
                 "Cue is not in this text track's list of cues",
             ));
@@ -864,7 +857,7 @@ impl TextTrack {
                     else {
                         unreachable!("the parser makes cues whose end time is neither negative infinity nor NaN");
                     };
-                    cue.parent().set_identifier(parsed_cue.identifier.clone());
+                    cue.set_identifier(parsed_cue.identifier.clone());
                     track.add_cue_to_list(vm, AnyTextTrackCue::VTTCue(cue));
                 }
             }

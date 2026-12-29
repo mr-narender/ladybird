@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # Turn the records record.py made into CMake custom commands that build the same as cargo would, without cargo.
 #   generate.py <records.jsonl> <invocations dir> <out.cmake> <scripts dir> <driver> [--file-variable name]...
+#               [--rustc-wrapper program]
 #
 # The outputs of the commands of each package are in ${CARGO_REPLAY_OUTPUTS_<package>}, the packages in
 # ${CARGO_REPLAY_PACKAGE_NAMES}. The commands of the package an invocation builds depend on the files the invocation
 # names, and a build script run depends on the file that each variable --file-variable names holds in its environment,
-# since it reads that file.
+# since it reads that file. The driver runs rustc through the --rustc-wrapper program, as cargo runs it through
+# RUSTC_WRAPPER, which recording takes the place of; see the driver's rustc_wrapper().
 import argparse
 import hashlib
 import json
@@ -23,6 +25,7 @@ from CargoReplay.units import codegen_option  # noqa: E402
 from CargoReplay.units import crate_types  # noqa: E402
 from CargoReplay.units import externs  # noqa: E402
 from CargoReplay.units import outputs  # noqa: E402
+from CargoReplay.units import required_arg  # noqa: E402
 
 LINKED = ("staticlib", "bin", "proc-macro", "cdylib", "dylib")
 
@@ -61,6 +64,7 @@ def main():
     parser.add_argument("scripts")
     parser.add_argument("driver")
     parser.add_argument("--file-variable", action="append", default=[])
+    parser.add_argument("--rustc-wrapper", default="")
     options = parser.parse_args()
 
     invocations = [
@@ -190,7 +194,8 @@ def main():
             dependencies_file = os.path.join(options.scripts, name_of(listed) + ".deps")
             write_if_changed(dependencies_file, listed)
             scripts.add(os.path.basename(dependencies_file))
-            run = [options.driver, "rustc", depfile or "", dependencies_file] + tags + ["--"] + argv
+            target_directory = required_arg(invocations[r["invocation"]].args, "--target-dir")
+            run = [options.driver, "rustc", depfile or "", dependencies_file, target_directory] + tags + ["--"] + argv
             lines.append(f"{run_in_env} {shlex.join(run)}")
             if arg(argv[1:], "--crate-name") == "build_script_build":
                 # cargo runs the build script through a hardlink without the hash.
@@ -228,6 +233,9 @@ def main():
         f.write(f"set(CARGO_REPLAY_PACKAGE_NAMES {' '.join(sorted(packages))})\n\n")
         f.write("\n".join(cmake))
     os.replace(options.out + ".tmp", options.out)
+    # NB: Beside the driver, rather than in the commands, which a change of the wrapper alone would run again: cargo
+    #     doesn't build again for one either.
+    write_if_changed(os.path.join(os.path.dirname(options.driver), "rustc-wrapper"), options.rustc_wrapper)
 
     # Only once the new graph is written, which the old scripts are no longer of.
     for f in os.listdir(options.scripts):

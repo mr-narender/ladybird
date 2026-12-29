@@ -30,7 +30,7 @@ use libweb_rust::media_element_playback_manager;
 
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, WeakCppCell, cpp_class};
-use crate::bindings::dom_node::{DomNode, dom_exception};
+use crate::bindings::dom_node::DomNode;
 use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{
@@ -48,7 +48,7 @@ use crate::html::audio_track_list::AudioTrackList;
 use crate::html::cors_setting_attribute::cors_setting_attribute_from_keyword;
 use crate::html::fetch_client::FetchClient;
 use crate::html::fetching::create_a_potential_cors_request;
-use crate::html::html_video_element::{fetch_poster_frame, invoke_video_frame_request_callbacks};
+use crate::html::html_video_element::invoke_video_frame_request_callbacks;
 use crate::html::media_error::MediaError;
 use crate::html::media_stream_playback::{ActivityOf, MediaStreamPlayback};
 use crate::html::media_track::MediaTrackBase;
@@ -117,7 +117,6 @@ pub(crate) fn register() {
         text_track_tasks_removed: |element| {
             TextTrackList::media_element_tasks_removed(Vm::of_this_thread(), text_track_list(element));
         },
-        fetch_poster_frame,
         invoke_video_frame_request_callbacks,
     });
 }
@@ -873,13 +872,13 @@ fn steps(this: &DomNode, steps: MediaSteps, value: f64) -> WebIdlResult<()> {
 fn media_result(exception: MediaException) -> WebIdlResult<()> {
     match exception {
         MediaException::None => Ok(()),
-        MediaException::IndexSizeError => Err(Exception::Dom(
+        MediaException::IndexSizeError => Err(Exception::dom(
             "IndexSizeError",
-            Utf16String::from_utf8("Volume must be in the range 0.0 to 1.0, inclusive"),
+            "Volume must be in the range 0.0 to 1.0, inclusive",
         )),
-        MediaException::NotSupportedError => Err(Exception::Dom(
+        MediaException::NotSupportedError => Err(Exception::dom(
             "NotSupportedError",
-            Utf16String::from_utf8("Playback rate is outside of the supported range."),
+            "Playback rate is outside of the supported range.",
         )),
     }
 }
@@ -1078,7 +1077,7 @@ fn play_with_promise(vm: &Vm, this: &NodeCell, promise: StoredPromise) {
     if !dom_bindings::media_step(on_main_thread, this, MediaStep::IsAllowedToPlay) {
         promise.reject_with_exception(
             vm,
-            dom_exception(
+            Exception::dom(
                 "NotAllowedError",
                 "Media playback is not allowed without user interaction",
             ),

@@ -192,17 +192,32 @@ pub(super) fn count_surrogate_pairs(units: &[u16]) -> usize {
         }
         array
     }
+    if units.len() <= 32 {
+        if units.is_empty() {
+            return 0;
+        }
+        let active = u32::MAX >> (32 - units.len());
+        // SAFETY: The mask covers exactly the remaining units.
+        let data = unsafe { _mm512_maskz_loadu_epi16(active, units.as_ptr().cast()) };
+        let (highs, lows) = surrogate_masks(data);
+        return (highs << 1 & lows).count_ones() as usize;
+    }
     let mut count = 0;
-    let mut previous = 0;
-    // SAFETY: The shuffle index array is exactly one vector wide.
+    let mut previous = _mm512_setzero_si512();
+    // SAFETY: The shuffle table contains exactly 64 bytes.
     let order = unsafe { _mm512_loadu_si512(indices().as_ptr().cast()) };
     let mut add = |first, second| {
+        // Take each unit's upper byte and compare it with its predecessor.
+        // A pair differs from D8 DC only in the low two bits of each byte.
         let high = _mm512_permutex2var_epi8(first, order, second);
-        let tags = _mm512_and_si512(high, _mm512_set1_epi8(0xfcu8 as i8));
-        let highs = _mm512_cmpeq_epi8_mask(tags, _mm512_set1_epi8(0xd8u8 as i8));
-        let lows = _mm512_cmpeq_epi8_mask(tags, _mm512_set1_epi8(0xdcu8 as i8));
-        count += (((highs << 1) | previous) & lows).count_ones() as usize;
-        previous = highs >> 63;
+        let prior = _mm512_alignr_epi8::<15>(high, _mm512_alignr_epi32::<12>(high, previous));
+        let different = _mm512_or_si512(
+            _mm512_xor_si512(prior, _mm512_set1_epi8(0xd8u8 as i8)),
+            _mm512_xor_si512(high, _mm512_set1_epi8(0xdcu8 as i8)),
+        );
+        let pairs = _mm512_testn_epi8_mask(different, _mm512_set1_epi8(0xfcu8 as i8));
+        count += pairs.count_ones() as usize;
+        previous = high;
     };
     let mut tail = units;
     while tail.len() > 64 {
@@ -215,16 +230,14 @@ pub(super) fn count_surrogate_pairs(units: &[u16]) -> usize {
         }
         tail = &tail[64..];
     }
-    if !tail.is_empty() {
-        let active = u64::MAX >> (64 - tail.len());
-        // SAFETY: The mask covers exactly the remaining units. When
-        // there are at most 32 the second load reads no memory.
-        unsafe {
-            add(
-                _mm512_maskz_loadu_epi16(active as u32, tail.as_ptr().cast()),
-                _mm512_maskz_loadu_epi16((active >> 32) as u32, tail.as_ptr().wrapping_add(32).cast()),
-            );
-        }
+    let active = u64::MAX >> (64 - tail.len());
+    // SAFETY: The mask covers exactly the remaining units. When
+    // there are at most 32 the second load reads no memory.
+    unsafe {
+        add(
+            _mm512_maskz_loadu_epi16(active as u32, tail.as_ptr().cast()),
+            _mm512_maskz_loadu_epi16((active >> 32) as u32, tail.as_ptr().wrapping_add(32).cast()),
+        );
     }
     count
 }
@@ -243,6 +256,27 @@ unsafe fn pack(output: &mut [MaybeUninit<u8>], position: &mut usize, bytes: __m5
         _mm512_mask_storeu_epi8(output.as_mut_ptr().add(*position).cast(), _pext_u64(keep, keep), packed);
     }
     *position += count;
+}
+
+#[inline]
+#[target_feature(enable = "avx512bw")]
+fn one_or_two_bytes(units: __m512i, non_ascii: u32) -> __m512i {
+    let first = _mm512_srli_epi16::<6>(units);
+    let last = _mm512_slli_epi16::<8>(units);
+    _mm512_mask_add_epi16(
+        units,
+        non_ascii,
+        _mm512_and_si512(_mm512_or_si512(first, last), _mm512_set1_epi16(0x3f1f)),
+        _mm512_set1_epi16(0x80c0u16 as i16),
+    )
+}
+
+// Every lane contributes a byte. Deposit one extra bit for each
+// non-ASCII lane to retain its second byte.
+#[inline]
+#[target_feature(enable = "bmi2")]
+fn pair_mask(non_ascii: u32) -> u64 {
+    _pdep_u64(u64::from(non_ascii), 0xaaaa_aaaa_aaaa_aaaa) | 0x5555_5555_5555_5555
 }
 
 #[inline]
@@ -292,10 +326,10 @@ pub(super) const fn interleave_indices(offset: u8) -> [u8; 64] {
 #[target_feature(enable = "avx512bw,avx512vbmi,avx512vbmi2,avx512vl,bmi2")]
 pub(super) unsafe fn latin1(mut bytes: &[u8], output: &mut [MaybeUninit<u8>]) -> usize {
     let mut length = 0;
-    // Each half encodes to between 32 and 64 bytes. Full-width stores
-    // are cheaper here than computing masks. Leave at least 32 more
-    // input bytes so any excess is inside the output and overwritten.
-    while bytes.len() >= 96 {
+    // Each half encodes to between 32 and 64 bytes. Store the
+    // entire first vector and overwrite its unused suffix with
+    // the exact number of bytes from the second.
+    while bytes.len() >= 64 {
         // SAFETY: There are at least 64 readable and writable bytes.
         let data = unsafe { _mm512_loadu_si512(bytes.as_ptr().cast()) };
         let mask = _mm512_movepi8_mask(data);
@@ -309,15 +343,17 @@ pub(super) unsafe fn latin1(mut bytes: &[u8], output: &mut [MaybeUninit<u8>]) ->
             let compress = |order: __m512i, high: u64| {
                 let pairs = _mm512_permutex2var_epi8(prefix, order, last);
                 let keep = _pdep_u64(high, 0x5555_5555_5555_5555) | 0xaaaa_aaaa_aaaa_aaaa;
-                _mm512_maskz_compress_epi8(keep, pairs)
+                (_mm512_maskz_compress_epi8(keep, pairs), keep)
             };
-            // SAFETY: Full-width index arrays and sufficient room for
-            // both overlapping stores as explained above.
+            // SAFETY: The index arrays hold 64 bytes. The first store
+            // fits because each input contributes at least one byte.
+            // PEXT selects exactly the kept bytes of the second.
             unsafe {
-                let left = compress(_mm512_loadu_si512(interleave_indices(0).as_ptr().cast()), mask);
-                let right = compress(_mm512_loadu_si512(interleave_indices(32).as_ptr().cast()), mask >> 32);
+                let (left, _) = compress(_mm512_loadu_si512(interleave_indices(0).as_ptr().cast()), mask);
+                let (right, keep) = compress(_mm512_loadu_si512(interleave_indices(32).as_ptr().cast()), mask >> 32);
                 _mm512_storeu_si512(dst.cast(), left);
-                _mm512_storeu_si512(dst.add(32 + (mask as u32).count_ones() as usize).cast(), right);
+                let after = dst.add(32 + (mask as u32).count_ones() as usize);
+                _mm512_mask_storeu_epi8(after.cast(), _pext_u64(keep, keep), right);
             }
             length += mask.count_ones() as usize;
         }
@@ -327,28 +363,21 @@ pub(super) unsafe fn latin1(mut bytes: &[u8], output: &mut [MaybeUninit<u8>]) ->
     let mut write = |bytes: __m256i, active: u64| {
         let units = _mm512_cvtepu8_epi16(bytes);
         let two = _mm256_movepi8_mask(bytes);
-        let first = _mm512_srli_epi16::<6>(units);
-        let last = _mm512_slli_epi16::<8>(units);
-        let value = _mm512_mask_add_epi16(
-            units,
-            two,
-            _mm512_and_si512(_mm512_or_si512(first, last), _mm512_set1_epi16(0x3f03)),
-            _mm512_set1_epi16(0x80c0u16 as i16),
-        );
-        let keep = (_pdep_u64(u64::from(two), 0xaaaa_aaaa_aaaa_aaaa) | 0x5555_5555_5555_5555) & active;
+        let value = one_or_two_bytes(units, two);
+        let keep = pair_mask(two) & active;
         // SAFETY: One byte per active lane plus one for each non-ASCII lane.
         unsafe { pack(output, &mut length, value, keep) };
     };
-    let (blocks, tail) = bytes.as_chunks::<32>();
-    for block in blocks {
-        // SAFETY: Each block contains 32 bytes.
+    if let Some((block, tail)) = bytes.split_first_chunk::<32>() {
+        // SAFETY: The block contains exactly 32 bytes.
         write(unsafe { _mm256_loadu_si256(block.as_ptr().cast()) }, u64::MAX);
+        bytes = tail;
     }
-    if !tail.is_empty() {
-        // SAFETY: Mask out all lanes beyond the tail.
+    if !bytes.is_empty() {
+        // SAFETY: Mask out all lanes beyond the bytes.
         write(
-            unsafe { _mm256_maskz_loadu_epi8((1u32 << tail.len()) - 1, tail.as_ptr().cast()) },
-            (1u64 << (tail.len() * 2)) - 1,
+            unsafe { _mm256_maskz_loadu_epi8((1u32 << bytes.len()) - 1, bytes.as_ptr().cast()) },
+            (1u64 << (bytes.len() * 2)) - 1,
         );
     }
     length
@@ -398,6 +427,42 @@ pub(super) unsafe fn encode(
     let mut length = 0;
     let mut previous = _mm512_setzero_si512();
     let mut offset = 0;
+    // Handle long runs of one- and two-byte characters in pairs of
+    // vectors. A surrogate ends the run, so there is no lookbehind.
+    // SAFETY: Load 64 units and leave at least 32 after them. Each
+    // group contributes 32..64 bytes and the remaining units provide
+    // space for overlapping stores. Later writes cover the excess.
+    while units.len() - offset >= 96 {
+        let input = unsafe { _mm512_loadu_si512(units.as_ptr().add(offset).cast()) };
+        let next = unsafe { _mm512_loadu_si512(units.as_ptr().add(offset + 32).cast()) };
+        let both = _mm512_or_si512(input, next);
+        if _mm512_cmpge_epu16_mask(both, _mm512_set1_epi16(0x800)) != 0 {
+            break;
+        }
+        let dest = unsafe { output.as_mut_ptr().add(length) };
+        if _mm512_cmpge_epu16_mask(both, _mm512_set1_epi16(128)) == 0 {
+            unsafe {
+                _mm256_storeu_si256(dest.cast(), _mm512_cvtepi16_epi8(input));
+                _mm256_storeu_si256(dest.add(32).cast(), _mm512_cvtepi16_epi8(next));
+            }
+            length += 64;
+        } else {
+            let compress = |units: __m512i| {
+                let two = _mm512_cmpge_epu16_mask(units, _mm512_set1_epi16(128));
+                let value = one_or_two_bytes(units, two);
+                let keep = pair_mask(two);
+                (_mm512_maskz_compress_epi8(keep, value), 32 + two.count_ones() as usize)
+            };
+            let (left, first) = compress(input);
+            let (right, second) = compress(next);
+            unsafe {
+                _mm512_storeu_si512(dest.cast(), left);
+                _mm512_storeu_si512(dest.add(first).cast(), right);
+            }
+            length += first + second;
+        }
+        offset += 64;
+    }
     while units.len() > offset {
         let index = offset;
         // SAFETY: Either a full vector remains or the mask selects
@@ -436,16 +501,8 @@ pub(super) unsafe fn encode(
         }
         let mut three = _mm512_cmpge_epu16_mask(input, _mm512_set1_epi16(0x800));
         if three == 0 {
-            let first = _mm512_srli_epi16::<6>(input);
-            let last = _mm512_slli_epi16::<8>(input);
-            let value = _mm512_mask_add_epi16(
-                input,
-                non_ascii,
-                _mm512_and_si512(_mm512_or_si512(first, last), _mm512_set1_epi16(0x3f1f)),
-                _mm512_set1_epi16(0x80c0u16 as i16),
-            );
-            let keep = (_pdep_u64(u64::from(non_ascii), 0xaaaa_aaaa_aaaa_aaaa) | 0x5555_5555_5555_5555)
-                & (u64::MAX >> (64 - 2 * count));
+            let value = one_or_two_bytes(input, non_ascii);
+            let keep = pair_mask(non_ascii) & (u64::MAX >> (64 - 2 * count));
             // SAFETY: Keep one or two bytes for each active unit.
             unsafe { pack(output, &mut length, value, keep) };
             continue;
@@ -492,24 +549,44 @@ pub(super) unsafe fn encode(
             }
         }
         if three == 0 {
-            let keep = (_pdep_u64(u64::from(non_ascii), 0xaaaa_aaaa_aaaa_aaaa) | 0x5555_5555_5555_5555)
-                & (u64::MAX >> (64 - 2 * count));
+            let keep = pair_mask(non_ascii) & (u64::MAX >> (64 - 2 * count));
             // SAFETY: Each active non-ASCII lane, including each half of a pair, emits two bytes.
             unsafe { pack(output, &mut length, trailing, keep) };
         } else {
             let prefix = _mm512_maskz_add_epi16(three, _mm512_srli_epi16::<12>(prefix_units), _mm512_set1_epi16(0xe0));
-            let mut expand = |order: __m512i, lanes: usize| {
+            let mut expand = |order: __m512i, active: u64, overlap: bool| {
                 let bytes = _mm512_permutex2var_epi8(prefix, order, trailing);
-                let keep = _mm512_cmpge_epu8_mask(bytes, _mm512_set1_epi32(0x8080_0080u32 as i32))
-                    & (u64::MAX >> (64 - 4 * lanes));
+                let keep = _mm512_cmpge_epu8_mask(bytes, _mm512_set1_epi32(0x8080_0080u32 as i32)) & active;
                 // SAFETY: Always keep the first payload byte. Keep the
                 // optional prefix and last byte if their high bit is set.
-                unsafe { pack(output, &mut length, bytes, keep) };
+                if overlap {
+                    let packed = _mm512_maskz_compress_epi8(keep, bytes);
+                    unsafe { _mm512_storeu_si512(output.as_mut_ptr().add(length).cast(), packed) };
+                    length += keep.count_ones() as usize;
+                } else {
+                    unsafe { pack(output, &mut length, bytes, keep) };
+                }
             };
             // SAFETY: Both shuffle tables are exactly one vector wide.
-            expand(unsafe { _mm512_loadu_si512(indices(0).as_ptr().cast()) }, count.min(16));
-            if count > 16 {
-                expand(unsafe { _mm512_loadu_si512(indices(32).as_ptr().cast()) }, count - 16);
+            let (left, right) = unsafe {
+                (
+                    _mm512_loadu_si512(indices(0).as_ptr().cast()),
+                    _mm512_loadu_si512(indices(32).as_ptr().cast()),
+                )
+            };
+            // Each half contributes at least 16 bytes. With another
+            // 48 units left, even the second store fits in the output.
+            if units.len() - offset >= 48 {
+                expand(left, u64::MAX, true);
+                expand(right, u64::MAX, true);
+            } else if count == 32 {
+                expand(left, u64::MAX, false);
+                expand(right, u64::MAX, false);
+            } else {
+                expand(left, u64::MAX >> (64 - 4 * count.min(16)), false);
+                if count > 16 {
+                    expand(right, u64::MAX >> (64 - 4 * (count - 16)), false);
+                }
             }
         }
     }

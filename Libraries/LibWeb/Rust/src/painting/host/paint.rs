@@ -245,7 +245,7 @@ pub struct FfiFlexOverlayInput {
     pub color: Color,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct FfiNaturalSize {
     pub width: used_values::OptionalCssPixels,
@@ -283,7 +283,8 @@ pub struct FfiVideoPaintFacts {
     pub video_src_width: i32,
     pub video_src_height: i32,
     pub video_sink_handle: u64,
-    pub poster_frame: *const c_void,
+    /// The video element whose poster frame is shown, or null.
+    pub poster_video: *const c_void,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -387,6 +388,8 @@ pub struct FfiCanvasPaintFacts {
 pub struct FfiNavigableContainerPaintFacts {
     pub has_composited_context: bool,
     pub composited_context_id: u64,
+    /// The natural size of the document the container shows, if it has one.
+    pub natural_size: FfiNaturalSize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

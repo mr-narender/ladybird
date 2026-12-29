@@ -140,6 +140,7 @@ endpoint HubServer
     toggle_devtools_enabled() =|
     check_for_updates(WebView::UpdateCheckTrigger trigger) =|
     skip_update_version(String version) =|
+    download_update(String version) =|
     set_preferred_contrast(Web::CSS::PreferredContrast contrast) =|
     set_preferred_motion(Web::CSS::PreferredMotion motion) =|
     set_user_agent_string(String user_agent) =|
@@ -250,6 +251,7 @@ endpoint HubServer
     active_view_changed(Optional<u64> view_id) =|
     // A complete report of a window, at each change of it. See LibWebView/ExtensionTabs.h.
     window_did_report(WebView::WindowReport report) =|
+    bookmark_changed(String change_json) =|
     history_page_visited(WebView::ExtensionHistoryPage page) =|
     history_pages_removed(bool all_history, Vector<String> urls) =|
     closed_tabs_changed() =|

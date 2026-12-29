@@ -7,6 +7,7 @@
 #include "../../LibWebView/PageServer.h"
 #include "BrowserTest.h"
 #include <AK/AnyOf.h>
+#include <AK/Atomic.h>
 #include <AK/ScopeGuard.h>
 #include <AK/TemporaryChange.h>
 #include <Hub/LaunchArguments.h>
@@ -42,6 +43,7 @@
 #include <UI/Qt/RemoteDownloads.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/SystemAppearance.h>
+#include <UI/Qt/SystemPrompt.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/Theme.h>
 #include <UI/Qt/VerticalTextCursor.h>
@@ -54,6 +56,8 @@
 #include <QCheckBox>
 #include <QColorDialog>
 #include <QCursor>
+#include <QDeadlineTimer>
+#include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QEnterEvent>
@@ -71,6 +75,7 @@
 #include <QMouseEvent>
 #include <QMoveEvent>
 #include <QPointer>
+#include <QProcess>
 #include <QPushButton>
 #include <QRegion>
 #include <QResizeEvent>
@@ -150,6 +155,15 @@ TEST_CASE(hub_launch_skips_required_option_values)
     EXPECT(!launch.headless);
     EXPECT_EQ(launch.options_end, 4u);
     EXPECT(!launch.ui_process_id.has_value());
+}
+
+TEST_CASE(hub_launch_recognizes_options_that_only_print_information)
+{
+    EXPECT(Hub::LaunchArguments::inspect(Array { "--version"sv }).prints_information);
+    EXPECT(Hub::LaunchArguments::inspect(Array { "--help"sv }).prints_information);
+    EXPECT(!Hub::LaunchArguments::inspect(Array { "about:blank"sv }).prints_information);
+    EXPECT(!Hub::LaunchArguments::inspect(Array { "--profile"sv, "--version"sv }).prints_information);
+    EXPECT(!Hub::LaunchArguments::inspect(Array { "--"sv, "--help"sv }).prints_information);
 }
 
 TEST_CASE(only_a_positive_pid_from_the_last_ui_option_starts_a_watcher)
@@ -540,7 +554,7 @@ TEST_CASE(extension_new_tab_page_at_startup_in_new_windows_and_on_home)
     EXPECT(QTest::qWaitFor([&] { return private_window.view().url() == URL::about_newtab(); }));
 }
 
-TEST_CASE(floating_sidebar_buttons_keep_the_header_background)
+TEST_CASE(vertical_tabs_share_the_toolbar_background)
 {
     if (SystemAppearance::prefers_reduced_motion())
         return;
@@ -576,6 +590,10 @@ TEST_CASE(floating_sidebar_buttons_keep_the_header_background)
                     EXPECT_EQ(buttons.pixel(12, y), header.pixel(12, y));
             }
             animation->setCurrentTime(animation->duration());
+            auto sidebar = background(*column);
+            auto toolbar_color = Theme::chrome(tabs).toolbar;
+            for (int y = 0; y < sidebar.height(); ++y)
+                EXPECT_EQ(sidebar.pixelColor(12, y), toolbar_color);
         }
     }
 }
@@ -603,7 +621,7 @@ TEST_CASE(toolbar_buttons_have_equal_outer_margins)
     VERIFY(QTest::qWaitFor([&] { return right_margin(*extensions) == navigation->x(); }));
 }
 
-TEST_CASE(horizontal_tab_joins_the_toolbar_and_the_address_field_is_recessed)
+TEST_CASE(horizontal_tab_toolbar_and_address_field_have_flat_fills)
 {
     auto& window = new_window_with_blank_tabs(1);
     auto cleanup = delete_after_test(window);
@@ -631,12 +649,12 @@ TEST_CASE(horizontal_tab_joins_the_toolbar_and_the_address_field_is_recessed)
     if (Theme::has_increased_contrast())
         return;
 
-    EXPECT_NE(row.pixelColor(0, 0), row.pixelColor(0, toolbar->height() - 2));
+    EXPECT_EQ(row.pixelColor(0, 0), row.pixelColor(0, toolbar->height() - 2));
     auto idle = render(*panel);
     auto top = field.mapTo(panel, QPoint(field.width() / 2, 0));
     auto inside = top + QPoint(0, 6);
-    EXPECT(idle.pixelColor(top).lightness() < idle.pixelColor(inside).lightness());
-    EXPECT(idle.pixelColor(inside).lightness() < idle.pixelColor(0, inside.y()).lightness());
+    EXPECT_EQ(idle.pixelColor(top), idle.pixelColor(inside));
+    EXPECT_NE(idle.pixelColor(inside), idle.pixelColor(0, inside.y()));
 
     field.setFocus(Qt::MouseFocusReason);
     auto focused = render(*panel);
@@ -1081,6 +1099,82 @@ TEST_CASE(bookmarks_bar_on_the_extension_new_tab_page)
     EXPECT(private_window.bookmarks_bar().isVisible());
 }
 
+TEST_CASE(bookmarks_bar_follows_the_toolbar_in_full_screen)
+{
+    auto& settings = Application::settings();
+    auto appearance = settings.appearance();
+    auto tab_settings = settings.tab_settings();
+    auto configured = settings.new_tab_page_url();
+    auto delay = settings.config_variable_as_integer<int>(WebView::ConfigVariableID::VerticalTabsHoverExpandDelay);
+    ScopeGuard restore([&] {
+        QCursor::setPos(-1000, -1000);
+        settings.set_config_variable(WebView::ConfigVariableID::VerticalTabsHoverExpandDelay, delay);
+        set_new_tab_page(configured);
+        settings.set_appearance(appearance);
+        settings.set_tab_settings(tab_settings);
+    });
+    settings.set_config_variable(WebView::ConfigVariableID::VerticalTabsHoverExpandDelay, 0);
+    set_new_tab_page(URL::about_blank());
+
+    for (auto vertical_tabs : { false, true }) {
+        auto new_tab_settings = tab_settings;
+        new_tab_settings.vertical_tabs_enabled = vertical_tabs;
+        settings.set_tab_settings(new_tab_settings);
+        for (auto show : { WebView::ShowBookmarksBar::Always, WebView::ShowBookmarksBar::Never, WebView::ShowBookmarksBar::OnHover, WebView::ShowBookmarksBar::OnNewTabPage }) {
+            QCursor::setPos(-1000, -1000);
+            settings.set_appearance({ .show_bookmarks_bar = show });
+            auto& window = Application::the().new_window({ URL::about_blank(), URL::about_blank() });
+            auto close_window = delete_after_test(window);
+            window.activate_tab(0);
+            QCoreApplication::processEvents();
+
+            auto expect_bar_with_toolbar = [&] {
+                EXPECT(window.toolbar().isVisible());
+                if (show == WebView::ShowBookmarksBar::OnHover) {
+                    EXPECT(!window.bookmarks_bar().isVisible());
+                    QPointF center = window.toolbar().rect().center();
+                    QCursor::setPos(window.toolbar().mapToGlobal(center.toPoint()));
+                    QEnterEvent enter(center, center, window.toolbar().mapToGlobal(center));
+                    QApplication::sendEvent(&window.toolbar(), &enter);
+                    EXPECT(QTest::qWaitFor([&] { return window.bookmarks_bar().isVisible(); }));
+                    QCursor::setPos(-1000, -1000);
+                    EXPECT(QTest::qWaitFor([&] { return !window.bookmarks_bar().isVisible(); }));
+                    return;
+                }
+                EXPECT_EQ(window.bookmarks_bar().isVisible(), show != WebView::ShowBookmarksBar::Never);
+            };
+            auto expect_bar_across_tab_switch = [&] {
+                expect_bar_with_toolbar();
+                window.activate_tab(window.current_tab() == window.tab_at(0) ? 1 : 0);
+                expect_bar_with_toolbar();
+            };
+            auto expect_no_bar_while_page_is_full_screen = [&] {
+                window.fullscreen_mode().enter(window.current_tab());
+                EXPECT(QTest::qWaitFor([&] { return window.isFullScreen(); }));
+                EXPECT(!window.toolbar().isVisible());
+                EXPECT(!window.bookmarks_bar().isVisible());
+                window.fullscreen_mode().exit(FullscreenMode::ExitInitiatedBy::UI);
+            };
+
+            expect_bar_across_tab_switch();
+            expect_no_bar_while_page_is_full_screen();
+            EXPECT(QTest::qWaitFor([&] { return !window.isFullScreen(); }));
+            expect_bar_across_tab_switch();
+
+            window.showFullScreen();
+            EXPECT(QTest::qWaitFor([&] { return window.isFullScreen(); }));
+            expect_bar_across_tab_switch();
+            expect_no_bar_while_page_is_full_screen();
+            EXPECT(window.isFullScreen());
+            expect_bar_across_tab_switch();
+
+            window.showNormal();
+            EXPECT(QTest::qWaitFor([&] { return !window.isFullScreen(); }));
+            expect_bar_across_tab_switch();
+        }
+    }
+}
+
 TEST_CASE(middle_click_opens_a_bookmark_in_the_clicked_window)
 {
     Application::settings().set_appearance({ .show_bookmarks_bar = WebView::ShowBookmarksBar::Always });
@@ -1276,13 +1370,135 @@ TEST_CASE(background_focus_update_offers)
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
     check_offer([] {
         HubClientStub& ui = HubConnection::the();
-        ui.app_display_update_check_result(WebView::UpdateCheckResult::Kind::UpdateAvailable, "1.2.3"_string, {}, WebView::InstallMethod::Source, WebView::UpdateCheckTrigger::Automatic);
+        ui.app_display_update_check_result(WebView::UpdateCheckResult::Kind::UpdateAvailable, "1.2.3"_string, {}, WebView::InstallMethod::Manual, false, WebView::UpdateCheckTrigger::Automatic);
     });
 #endif
     check_offer([&] { application.offer_restart_after_update(WebView::UpdateCheckTrigger::Automatic); });
     window->close();
     VERIFY(QTest::qWaitFor([&] { return !window; }));
 }
+
+#if defined(LADYBIRD_HAS_UPDATE_CHECK)
+TEST_CASE(windows_update_offer_downloads_before_it_restarts)
+{
+    auto& application = Application::the();
+    QPointer window = &application.new_window({});
+    VERIFY(QTest::qWaitFor([&] { return window->isActiveWindow(); }));
+    UpdateOfferObserver observer;
+    observer.application_active = true;
+    HubClientStub& ui = HubConnection::the();
+
+    auto check_finds = [&](String version, WebView::UpdateCheckTrigger trigger, bool has_artifact = true) {
+        ui.app_display_update_check_result(WebView::UpdateCheckResult::Kind::UpdateAvailable, move(version), {}, WebView::InstallMethod::Installer, has_artifact, trigger);
+    };
+    auto has_button = [&](QString const& label) {
+        auto* popup = as_if<MessagePopover>(QApplication::activePopupWidget());
+        VERIFY(popup);
+        return any_of(popup->findChildren<QPushButton*>(), [&](auto* button) { return button->text() == label; });
+    };
+    auto click = [&](QString const& label) {
+        auto* popup = as_if<MessagePopover>(QApplication::activePopupWidget());
+        VERIFY(popup);
+        for (auto* button : popup->findChildren<QPushButton*>()) {
+            if (button->text() == label) {
+                button->click();
+                popup->close_immediately();
+                return;
+            }
+        }
+        VERIFY_NOT_REACHED();
+    };
+
+    check_finds("1.2.3"_string, WebView::UpdateCheckTrigger::Automatic, false);
+    EXPECT(has_button("Download"));
+    EXPECT(!has_button("Install update"));
+
+    check_finds("1.2.3"_string, WebView::UpdateCheckTrigger::Automatic);
+    EXPECT_EQ(application.update_button_label(), "Update");
+    click("Install update");
+    EXPECT_EQ(application.update_button_label(), "Downloading update");
+
+    ui.app_finish_update_download("1.2.2"_string, WebView::UpdateDownloadResult::Ready, "other.exe"sv);
+    EXPECT_EQ(application.update_button_label(), "Downloading update");
+
+    ui.app_finish_update_download("1.2.3"_string, WebView::UpdateDownloadResult::Failed, {});
+    EXPECT_EQ(application.update_button_label(), "Update");
+    EXPECT(has_button("Go to downloads"));
+    click("Try again");
+    EXPECT_EQ(application.update_button_label(), "Downloading update");
+
+    check_finds("1.2.3"_string, WebView::UpdateCheckTrigger::Automatic);
+    EXPECT_EQ(application.update_button_label(), "Downloading update");
+    EXPECT(!QApplication::activePopupWidget());
+
+    ui.app_finish_update_download("1.2.3"_string, WebView::UpdateDownloadResult::Ready, "installer.exe"sv);
+    EXPECT_EQ(application.update_button_label(), "Restart to update");
+    click("Not now");
+
+    check_finds("1.2.3"_string, WebView::UpdateCheckTrigger::UserInitiated, false);
+    EXPECT_EQ(application.update_button_label(), "Update");
+    EXPECT(has_button("Download"));
+    check_finds("1.2.3"_string, WebView::UpdateCheckTrigger::UserInitiated);
+    click("Install update");
+    ui.app_finish_update_download("1.2.3"_string, WebView::UpdateDownloadResult::Ready, "installer.exe"sv);
+    click("Not now");
+
+    check_finds("1.2.3"_string, WebView::UpdateCheckTrigger::UserInitiated);
+    EXPECT_EQ(application.update_button_label(), "Restart to update");
+    click("Not now");
+
+    check_finds("1.2.3"_string, WebView::UpdateCheckTrigger::UserInitiated);
+    click("Restart");
+    EXPECT(application.is_quit_in_progress());
+    auto* update_button = window->findChild<QPushButton*>("LadybirdUpdateButton");
+    VERIFY(update_button);
+    EXPECT_EQ(update_button->text(), "Starting update…");
+    EXPECT(!update_button->isEnabled());
+    VERIFY(QTest::qWaitFor([&] { return !application.is_quit_in_progress(); }));
+    EXPECT_EQ(update_button->text(), "Update");
+    EXPECT(update_button->isEnabled());
+    EXPECT(has_button("Go to downloads"));
+
+    static bool was_ready = false;
+    auto run_update_installer = exchange(application.run_update_installer, [](ByteString const&, StringView) -> ErrorOr<RunningUpdateInstaller> {
+        return RunningUpdateInstaller {
+            .waits_for_browser_to_end = [] { return was_ready = true; },
+            .has_ended = [] { return was_ready; },
+        };
+    });
+    check_finds("1.2.3"_string, WebView::UpdateCheckTrigger::UserInitiated);
+    click("Install update");
+    ui.app_finish_update_download("1.2.3"_string, WebView::UpdateDownloadResult::Ready, "installer.exe"sv);
+    check_finds("1.2.3"_string, WebView::UpdateCheckTrigger::UserInitiated);
+    click("Restart");
+    VERIFY(QTest::qWaitFor([&] { return was_ready && !application.is_quit_in_progress(); }));
+    EXPECT(window);
+    EXPECT_EQ(application.update_button_label(), "Restart to update");
+    EXPECT(has_button("Go to downloads"));
+    application.run_update_installer = run_update_installer;
+
+    ui.app_display_update_check_result(WebView::UpdateCheckResult::Kind::UpdateAvailable, "1.2.4"_string, {}, WebView::InstallMethod::AppImage, true, WebView::UpdateCheckTrigger::UserInitiated);
+    click("Install update");
+    ui.app_finish_update_download("1.2.4"_string, WebView::UpdateDownloadResult::NotVerified, {});
+    EXPECT_EQ(application.update_button_label(), "Update");
+    EXPECT(has_button("Go to downloads"));
+    EXPECT(!has_button("Try again"));
+    click("Not now");
+    application.show_update_popover(*window);
+    EXPECT(has_button("Download"));
+    EXPECT(!has_button("Install update"));
+    click("Skip version");
+
+    check_finds("1.2.4"_string, WebView::UpdateCheckTrigger::Automatic);
+    EXPECT_EQ(application.update_button_label(), "Update");
+    ui.app_display_update_check_result(WebView::UpdateCheckResult::Kind::UpToDate, {}, {}, WebView::InstallMethod::Installer, false, WebView::UpdateCheckTrigger::UserInitiated);
+    EXPECT(!application.update_button_label().has_value());
+    click("OK");
+
+    window->close();
+    VERIFY(QTest::qWaitFor([&] { return !window; }));
+}
+#endif
 
 TEST_CASE(unsigned_extension_install_requires_opt_in_and_confirmation)
 {
@@ -2731,7 +2947,7 @@ TEST_CASE(background_focus_user_initiated_update_offers)
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
     check_offer([] {
         HubClientStub& ui = HubConnection::the();
-        ui.app_display_update_check_result(WebView::UpdateCheckResult::Kind::UpdateAvailable, "1.2.3"_string, {}, WebView::InstallMethod::Source, WebView::UpdateCheckTrigger::UserInitiated);
+        ui.app_display_update_check_result(WebView::UpdateCheckResult::Kind::UpdateAvailable, "1.2.3"_string, {}, WebView::InstallMethod::Manual, false, WebView::UpdateCheckTrigger::UserInitiated);
     });
 #endif
     check_offer(user_request);
@@ -2957,6 +3173,38 @@ TEST_CASE(close_check_of_an_extension_window_approves_only_the_page_that_it_aske
     EXPECT(QTest::qWaitFor([&] { return !window; }));
 }
 
+static void close_after_page_replacement(auto window)
+{
+    VERIFY(window);
+    ScopeGuard cleanup = [&] { delete window.data(); };
+    load_html(window->view(), "<title>First</title>"sv);
+    VERIFY(QTest::qWaitFor([&] { return window->windowTitle().startsWith("First"); }));
+
+    Optional<bool> approved;
+    window->request_close_preflight([&](bool answer) { approved = answer; });
+    VERIFY(QTest::qWaitFor([&] { return approved == true; }));
+    VERIFY(window->is_window_close_approved());
+
+    // Query the Hub synchronously so the UI hasn't dispatched the navigation messages when the close arrives.
+    load_html(window->view(), "<title>Second</title>"sv);
+    QDeadlineTimer deadline(5000);
+    while (window->is_window_close_approved())
+        VERIFY(!deadline.hasExpired());
+    EXPECT(window->windowTitle().startsWith("First"));
+    window->close();
+    EXPECT(QTest::qWaitFor([&] { return !window; }));
+}
+
+TEST_CASE(browser_window_closes_after_its_approved_page_is_replaced)
+{
+    close_after_page_replacement(QPointer { &new_window_with_blank_tabs(1) });
+}
+
+TEST_CASE(extension_window_closes_after_its_approved_page_is_replaced)
+{
+    close_after_page_replacement(open_extension_window());
+}
+
 static JavaScriptDialog& dialog_of_page(auto const& window)
 {
     for (auto* widget : window.view().template findChildren<QWidget*>()) {
@@ -3081,8 +3329,8 @@ TEST_CASE(extension_window_closes_without_a_page_that_does_not_respond)
     EXPECT(QTest::qWaitFor([&] { return !window; }, 1000));
 }
 
-// Runs a download while the window is the only one, as only the last window asks about downloads, and answers each such
-// question by keeping the window open.
+// Runs a download while the window is the only one, as only the last window asks about downloads, and keeps the window
+// open unless the test chooses otherwise.
 class DownloadInLastWindow {
 public:
     explicit DownloadInLastWindow(QWidget& window)
@@ -3102,7 +3350,10 @@ public:
         QObject::connect(&m_answer, &QTimer::timeout, [this] {
             if (auto* question = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
                 ++m_questions;
-                question->reject();
+                if (m_questions == 1 && on_question)
+                    on_question(*question);
+                else
+                    question->reject();
             }
         });
         m_answer.start(10);
@@ -3117,6 +3368,7 @@ public:
         }
     }
 
+    Function<void(QMessageBox&)> on_question;
     int questions() const { return m_questions; }
 
 private:
@@ -3681,6 +3933,464 @@ static void wait_for_close_prompt(QPointer<JavaScriptDialog> const& dialog)
     VERIFY(QTest::qWaitFor([&] { return dialog && dialog->type() == JavaScriptDialog::Type::BeforeUnload; }));
 }
 
+static void close_approved_window_during_quit(bool cancel_before_close_finishes)
+{
+    QPointer window = &new_window_with_blank_tabs(1);
+    auto cleanup = delete_after_test(*window);
+    auto prompt = load_page_that_asks_to_stay(*window, 0);
+    auto other = open_extension_window_that_asks_to_stay();
+    ScopeGuard cleanup_other = [&] { delete other.data(); };
+    auto& other_prompt = dialog_of_page(*other);
+
+    Application::the().quit();
+    wait_for_close_prompt(prompt);
+    prompt->accept();
+    wait_for_close_prompt(&other_prompt);
+    VERIFY(window->is_window_close_approved());
+    window->close();
+    if (!cancel_before_close_finishes)
+        EXPECT(QTest::qWaitFor([&] { return !window; }));
+    EXPECT(Application::the().is_quit_in_progress());
+    other_prompt.dismiss();
+    EXPECT(QTest::qWaitFor([&] { return !Application::the().is_quit_in_progress(); }));
+    EXPECT(QTest::qWaitFor([&] { return !window; }));
+    EXPECT(other && other->isVisible());
+}
+
+TEST_CASE(an_approved_window_closes_while_quit_asks_another_window)
+{
+    close_approved_window_during_quit(false);
+}
+
+TEST_CASE(canceling_quit_keeps_an_individual_window_close)
+{
+    close_approved_window_during_quit(true);
+}
+
+TEST_CASE(closing_an_approved_window_checks_a_new_frame)
+{
+    auto window = open_extension_window();
+    VERIFY(window);
+    ScopeGuard cleanup = [&] { delete window.data(); };
+    load_html(window->view(), R"~~~(
+        <title>First</title>
+        <script>
+            addEventListener('keydown', () => {
+                const frame = document.createElement('iframe');
+                document.body.append(frame);
+                window.onbeforeunload = event => event.preventDefault();
+                document.title = 'Added';
+            });
+        </script>
+    )~~~"sv);
+    VERIFY(QTest::qWaitFor([&] { return window->windowTitle() == "First - Extension"; }));
+    Optional<bool> approved;
+    window->request_close_preflight([&](bool answer) { approved = answer; });
+    VERIFY(QTest::qWaitFor([&] { return approved == true; }));
+    press_key_in_page(*window);
+    VERIFY(QTest::qWaitFor([&] { return window->windowTitle() == "Added - Extension" && !window->is_window_close_approved(); }));
+    auto& prompt = dialog_of_page(*window);
+    window->close();
+    EXPECT(QTest::qWaitFor([&] { return !window || prompt.type() == JavaScriptDialog::Type::BeforeUnload; }));
+    EXPECT(window && prompt.type() == JavaScriptDialog::Type::BeforeUnload);
+    if (window)
+        prompt.dismiss();
+}
+
+TEST_CASE(a_pending_navigation_does_not_discard_the_answer_to_a_window_close)
+{
+    Test::PageServer server { [](StringView) {
+        return Test::PageResponse { .body = "<title>Next</title>"sv, .hold = true };
+    } };
+    QPointer window = &new_window_with_blank_tabs(1);
+    auto cleanup = delete_after_test(*window);
+    load_html(window->view(), R"~~~(
+        <title>Ready</title>
+        <script>
+            addEventListener('keydown', () => {
+                window.onbeforeunload = event => event.preventDefault();
+                document.title = 'Edited';
+            });
+        </script>
+    )~~~"sv);
+    VERIFY(QTest::qWaitFor([&] { return window->current_tab()->title() == "Ready"; }));
+    window->view().load(server.url("127.0.0.1"sv, "/"sv));
+    VERIFY(QTest::qWaitFor([&] { return server.holds_a_response(); }));
+    press_key_in_page(*window);
+    VERIFY(QTest::qWaitFor([&] { return window->current_tab()->title() == "Edited" && window->view().needs_beforeunload_check(); }));
+    QPointer prompt = &dialog_of_page(*window);
+    window->close();
+    wait_for_close_prompt(prompt);
+    server.send_held_responses();
+    prompt->accept();
+    EXPECT(QTest::qWaitFor([&] { return !window; }));
+}
+
+TEST_CASE(a_replacement_in_an_approved_tab_cannot_veto_the_window_close)
+{
+    QPointer window = &new_window_with_blank_tabs(2);
+    auto cleanup = delete_after_test(*window);
+    auto prompt = load_page_that_asks_to_stay(*window, 1);
+    window->activate_tab(0);
+    load_html(window->view(), "<title>First</title>"sv);
+    VERIFY(QTest::qWaitFor([&] { return window->current_tab()->title() == "First"; }));
+    window->close();
+    wait_for_close_prompt(prompt);
+    auto replacement = load_page_that_asks_to_stay(*window, 0);
+    window->activate_tab(1);
+    EXPECT(prompt->type() == JavaScriptDialog::Type::BeforeUnload);
+    if (prompt->type() == JavaScriptDialog::Type::BeforeUnload)
+        prompt->accept();
+    EXPECT(QTest::qWaitFor([&] { return !window || (replacement && replacement->type() == JavaScriptDialog::Type::BeforeUnload); }));
+    EXPECT(!window);
+}
+
+TEST_CASE(a_background_tab_that_loads_does_not_cancel_a_window_close)
+{
+    QPointer window = &new_window_with_blank_tabs(1);
+    auto cleanup = delete_after_test(*window);
+    auto prompt = load_page_that_asks_to_stay(*window, 0);
+    auto& tab = window->create_deferred_tab(URL::about_blank(), BrowserWindow::TabLocation::end());
+    VERIFY(!tab.is_loaded());
+    window->close();
+    wait_for_close_prompt(prompt);
+    tab.ensure_loaded();
+    EXPECT(prompt->type() == JavaScriptDialog::Type::BeforeUnload);
+    if (prompt->type() == JavaScriptDialog::Type::BeforeUnload)
+        prompt->accept();
+    EXPECT(QTest::qWaitFor([&] { return !window; }));
+}
+
+enum class CloseRequest {
+    Window,
+    Quit,
+    RestartPrivateSession,
+};
+
+static void close_with_reloading_tab(CloseRequest request)
+{
+    Test::PageServer server { [](StringView path) {
+        if (path != "/"sv)
+            return Test::PageResponse { .status = "404 Not Found"sv };
+        return Test::PageResponse { .body = R"~~~(
+            <script>
+                document.title = "Load " + (sessionStorage.count = Number(sessionStorage.count || 0) + 1);
+                setTimeout(() => location.reload(), 50);
+            </script>
+        )~~~"sv };
+    } };
+    auto& application = Application::the();
+    auto is_private = request == CloseRequest::RestartPrivateSession ? WebView::IsPrivate::Yes : WebView::IsPrivate::No;
+    QPointer window = &application.new_window({ URL::about_blank(), URL::about_blank() }, {}, BrowserWindow::IsPopupWindow::No, is_private);
+    auto cleanup = delete_after_test(*window);
+    auto prompt = load_page_that_asks_to_stay(*window, 1);
+    window->activate_tab(0);
+    auto* first = window->current_tab();
+    first->view().load(server.url("127.0.0.1"sv, "/"sv));
+    VERIFY(QTest::qWaitFor([&] { return first->title().startsWith("Load "); }));
+
+    switch (request) {
+    case CloseRequest::Window:
+        window->close();
+        break;
+    case CloseRequest::Quit:
+        application.quit();
+        break;
+    case CloseRequest::RestartPrivateSession:
+        application.restart_private_browsing_session();
+        break;
+    }
+    wait_for_close_prompt(prompt);
+    auto title = first->title();
+    VERIFY(QTest::qWaitFor([&] { return first->title().startsWith("Load ") && first->title() != title; }));
+    EXPECT(prompt->type() == JavaScriptDialog::Type::BeforeUnload);
+    if (prompt->type() == JavaScriptDialog::Type::BeforeUnload)
+        prompt->accept();
+    EXPECT(QTest::qWaitFor([&] { return !window; }));
+}
+
+TEST_CASE(a_reloading_tab_does_not_cancel_a_window_close)
+{
+    close_with_reloading_tab(CloseRequest::Window);
+}
+
+TEST_CASE(a_reloading_tab_does_not_cancel_quit)
+{
+    // Quitting ends the whole application, which the other tests share.
+    if (qEnvironmentVariableIsSet("LADYBIRD_TEST_QUIT")) {
+        close_with_reloading_tab(CloseRequest::Quit);
+        return;
+    }
+    QProcess process;
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert("LADYBIRD_TEST_QUIT", "1");
+    process.setProcessEnvironment(environment);
+    process.setProcessChannelMode(QProcess::ForwardedChannels);
+    process.start(QCoreApplication::applicationFilePath(), { "-j", "1", "a_reloading_tab_does_not_cancel_quit" });
+    EXPECT(process.waitForFinished());
+    EXPECT(process.exitStatus() == QProcess::NormalExit);
+    EXPECT_EQ(process.exitCode(), 0);
+}
+
+TEST_CASE(a_reloading_tab_does_not_cancel_a_private_session_restart)
+{
+    close_with_reloading_tab(CloseRequest::RestartPrivateSession);
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        if (auto* window = as_if<BrowserWindow>(widget); window && window->is_private() == WebView::IsPrivate::Yes)
+            window->deleteLater();
+    }
+}
+
+static void close_page_during_quit(auto window)
+{
+    VERIFY(window);
+    ScopeGuard cleanup = [&] { delete window.data(); };
+    window->view().allow_scripts_to_close();
+    load_html(window->view(), "<title>Ready</title>"sv);
+    VERIFY(QTest::qWaitFor([&] { return window->windowTitle().startsWith("Ready"); }));
+    DownloadInLastWindow download { *window };
+    QPointer other = &new_window_with_blank_tabs(1);
+    auto cleanup_other = delete_after_test(*other);
+    Application::the().set_active_window(*other);
+    download.on_question = [&](QMessageBox& question) {
+        load_html(window->view(), "<script>window.close()</script>"sv);
+        EXPECT(QTest::qWaitFor([&] { return !window; }));
+        question.reject();
+    };
+    Application::the().quit();
+    EXPECT(QTest::qWaitFor([&] { return !Application::the().is_quit_in_progress(); }));
+    EXPECT_EQ(download.questions(), 1);
+    EXPECT(!window);
+    EXPECT(other && other->isVisible());
+}
+
+TEST_CASE(a_page_can_close_its_last_tab_during_the_quit_download_prompt)
+{
+    close_page_during_quit(QPointer { &new_window_with_blank_tabs(1) });
+}
+
+TEST_CASE(a_page_can_close_its_extension_window_during_the_quit_download_prompt)
+{
+    close_page_during_quit(open_extension_window());
+}
+
+static void close_page_while_an_extension_closes_its_window(Function<void()> before_page_closes = {})
+{
+    auto window = open_extension_window();
+    VERIFY(window);
+    ScopeGuard cleanup = [&] { delete window.data(); };
+    window->view().allow_scripts_to_close();
+    load_html(window->view(), "<title>Ready</title>"sv);
+    VERIFY(QTest::qWaitFor([&] { return window->windowTitle().startsWith("Ready"); }));
+    bool page_closed = false;
+    window->view().on_close = [&, close = move(window->view().on_close)] {
+        close();
+        page_closed = true;
+    };
+    DownloadInLastWindow download { *window };
+    download.on_question = [&](QMessageBox& question) {
+        if (before_page_closes)
+            before_page_closes();
+        load_html(window->view(), "<script>window.close()</script>"sv);
+        EXPECT(QTest::qWaitFor([&] { return page_closed; }));
+        question.reject();
+    };
+    window->close_for_extension();
+    EXPECT_EQ(download.questions(), 1);
+    EXPECT(QTest::qWaitFor([&] { return !window; }));
+
+    Vector<BrowserWindow*> other_windows;
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        if (auto* browser_window = as_if<BrowserWindow>(widget); browser_window && browser_window->isVisible())
+            other_windows.append(browser_window);
+    }
+    VERIFY(other_windows.size() == 1);
+    auto cleanup_other = delete_after_test(*other_windows.first());
+}
+
+TEST_CASE(keeping_downloads_replaces_an_extension_window_whose_page_closed_itself)
+{
+    close_page_while_an_extension_closes_its_window();
+}
+
+TEST_CASE(keeping_downloads_closes_an_extension_window_whose_page_closed_itself_beside_a_new_window)
+{
+    close_page_while_an_extension_closes_its_window([] { new_window_with_blank_tabs(1); });
+}
+
+TEST_CASE(canceling_quit_after_the_last_page_closed_leaves_a_live_tab)
+{
+    QPointer window = &new_window_with_blank_tabs(1);
+    auto cleanup = delete_after_test(*window);
+    window->view().allow_scripts_to_close();
+    load_html(window->view(), "<title>Ready</title>"sv);
+    VERIFY(QTest::qWaitFor([&] { return window->current_tab()->title() == "Ready"; }));
+    QPointer tab = window->current_tab();
+    bool closed = false;
+    tab->view().on_close = [&, close = move(tab->view().on_close)] {
+        close();
+        closed = true;
+    };
+    DownloadInLastWindow download { *window };
+    download.on_question = [&](QMessageBox& question) {
+        load_html(tab->view(), "<script>window.close()</script>"sv);
+        EXPECT(QTest::qWaitFor([&] { return closed; }));
+        EXPECT(window && window->isVisible());
+        question.reject();
+    };
+    Application::the().quit();
+    EXPECT(QTest::qWaitFor([&] { return !Application::the().is_quit_in_progress(); }));
+    EXPECT_EQ(download.questions(), 1);
+    EXPECT(QTest::qWaitFor([&] { return !tab; }));
+    VERIFY(window && window->tab_count() == 1);
+    load_html(window->view(), "<title>Live</title>"sv);
+    EXPECT(QTest::qWaitFor([&] { return window->current_tab()->title() == "Live"; }));
+}
+
+TEST_CASE(an_extension_can_remove_another_window_during_a_download_prompt)
+{
+    QPointer window = &new_window_with_blank_tabs(1);
+    auto cleanup = delete_after_test(*window);
+    DownloadInLastWindow download { *window };
+    download.on_question = [&](QMessageBox& question) {
+        QPointer other = &new_window_with_blank_tabs(1);
+        auto cleanup_other = delete_after_test(*other);
+        WebView::WindowRequest remove;
+        remove.kind = WebView::WindowRequest::Kind::RemoveWindow;
+        remove.window_key = other->hub_window_key();
+        EXPECT(!do_window_request(remove).has_value());
+        EXPECT(QTest::qWaitFor([&] { return !other; }));
+        EXPECT(window && window->isVisible());
+        question.reject();
+    };
+    window->close();
+    EXPECT(QTest::qWaitFor([&] { return download.questions() == 1; }));
+    EXPECT(window && window->isVisible());
+}
+
+TEST_CASE(an_extension_removing_a_window_during_the_quit_download_prompt_asks_a_page_that_never_agreed)
+{
+    QPointer window = &new_window_with_blank_tabs(1);
+    auto cleanup = delete_after_test(*window);
+    auto prompt = load_page_that_asks_to_stay(*window, 0);
+    DownloadInLastWindow download { *window };
+    QPointer other = &new_window_with_blank_tabs(1);
+    auto cleanup_other = delete_after_test(*other);
+    Application::the().set_active_window(*other);
+
+    Application::the().quit();
+    wait_for_close_prompt(prompt);
+    VERIFY(other->is_window_close_approved());
+    auto other_prompt = load_page_that_asks_to_stay(*other, 0);
+    download.on_question = [&](QMessageBox& question) {
+        WebView::WindowRequest remove;
+        remove.kind = WebView::WindowRequest::Kind::RemoveWindow;
+        remove.window_key = other->hub_window_key();
+        Optional<Optional<String>> result;
+        Application::the().do_window_request(remove, [&](Optional<String> error, Optional<u64>) { result = move(error); });
+        EXPECT(QTest::qWaitFor([&] { return result.has_value() || (other_prompt && other_prompt->type() == JavaScriptDialog::Type::BeforeUnload); }));
+        EXPECT(!result.has_value());
+        if (!result.has_value()) {
+            other_prompt->dismiss();
+            EXPECT(QTest::qWaitFor([&] { return result.has_value(); }));
+        }
+        question.reject();
+    };
+    prompt->accept();
+    EXPECT(QTest::qWaitFor([&] { return !Application::the().is_quit_in_progress(); }));
+    EXPECT_EQ(download.questions(), 1);
+    EXPECT(other && other->isVisible());
+}
+
+static void close_after_loading_page_during_download_prompt(int tab_index)
+{
+    QPointer window = &new_window_with_blank_tabs(1);
+    auto cleanup = delete_after_test(*window);
+    window->create_deferred_tab(URL::about_blank(), BrowserWindow::TabLocation::end());
+    DownloadInLastWindow download { *window };
+    QPointer<JavaScriptDialog> prompt;
+    download.on_question = [&](QMessageBox& question) {
+        prompt = load_page_that_asks_to_stay(*window, tab_index);
+        for (auto* button : question.buttons()) {
+            if (question.buttonRole(button) == QMessageBox::DestructiveRole) {
+                button->click();
+                return;
+            }
+        }
+        VERIFY_NOT_REACHED();
+    };
+    window->close();
+    EXPECT(QTest::qWaitFor([&] { return !window || (prompt && prompt->type() == JavaScriptDialog::Type::BeforeUnload); }));
+    EXPECT(window && prompt);
+    if (window && prompt)
+        prompt->accept();
+    EXPECT(QTest::qWaitFor([&] { return !window; }));
+    EXPECT_EQ(download.questions(), 1);
+}
+
+TEST_CASE(a_page_loaded_during_the_download_prompt_gets_one_close_check)
+{
+    close_after_loading_page_during_download_prompt(0);
+}
+
+TEST_CASE(a_background_tab_that_loads_during_the_download_prompt_gets_a_close_check)
+{
+    close_after_loading_page_during_download_prompt(1);
+}
+
+#if defined(LADYBIRD_HAS_UPDATE_CHECK)
+TEST_CASE(a_page_loaded_while_the_update_installer_starts_is_asked_before_the_window_closes)
+{
+    auto& application = Application::the();
+    QPointer window = &new_window_with_blank_tabs(1);
+    auto cleanup = delete_after_test(*window);
+    static Atomic<bool> is_starting = false;
+    static bool may_be_ready = false;
+    static bool was_ready = false;
+    auto run_update_installer = exchange(application.run_update_installer, [](ByteString const&, StringView) -> ErrorOr<RunningUpdateInstaller> {
+        is_starting = true;
+        return RunningUpdateInstaller {
+            .waits_for_browser_to_end = [] { return was_ready = may_be_ready; },
+            .has_ended = [] { return was_ready; },
+        };
+    });
+    ScopeGuard restore = [&] { application.run_update_installer = run_update_installer; };
+
+    HubClientStub& ui = HubConnection::the();
+    auto click = [](QString const& label) {
+        auto* popup = as_if<MessagePopover>(QApplication::activePopupWidget());
+        VERIFY(popup);
+        for (auto* button : popup->findChildren<QPushButton*>()) {
+            if (button->text() == label) {
+                button->click();
+                popup->close_immediately();
+                return;
+            }
+        }
+        VERIFY_NOT_REACHED();
+    };
+    ui.app_display_update_check_result(WebView::UpdateCheckResult::Kind::UpdateAvailable, "1.2.3"_string, {}, WebView::InstallMethod::Installer, true, WebView::UpdateCheckTrigger::UserInitiated);
+    click("Install update");
+    ui.app_finish_update_download("1.2.3"_string, WebView::UpdateDownloadResult::Ready, "installer.exe"sv);
+    ui.app_display_update_check_result(WebView::UpdateCheckResult::Kind::UpdateAvailable, "1.2.3"_string, {}, WebView::InstallMethod::Installer, true, WebView::UpdateCheckTrigger::UserInitiated);
+    click("Restart");
+    VERIFY(QTest::qWaitFor([&] { return is_starting.load(); }));
+
+    auto prompt = load_page_that_asks_to_stay(*window, 0);
+    may_be_ready = true;
+    EXPECT(QTest::qWaitFor([&] { return !application.is_quit_in_progress() || prompt->type() == JavaScriptDialog::Type::BeforeUnload; }));
+    EXPECT(application.is_quit_in_progress());
+    if (application.is_quit_in_progress())
+        prompt->dismiss();
+    EXPECT(QTest::qWaitFor([&] { return !application.is_quit_in_progress(); }));
+    EXPECT(window && window->isVisible());
+
+    ui.app_display_update_check_result(WebView::UpdateCheckResult::Kind::UpToDate, {}, {}, WebView::InstallMethod::Installer, false, WebView::UpdateCheckTrigger::Automatic);
+    if (auto* popup = as_if<MessagePopover>(QApplication::activePopupWidget()))
+        popup->close_immediately();
+}
+#endif
+
 TEST_CASE(close_other_tabs_prompts_one_at_a_time_and_keeps_the_tab_when_the_user_chooses_stay)
 {
     auto& window = new_window_with_blank_tabs(3);
@@ -4043,13 +4753,14 @@ static constexpr auto page_that_asks_in_fullscreen = R"~~~(
             "/prompt": () => prompt(),
             "/file": () => document.querySelector("input").click(),
             "/popup": () => open("about:blank", "", "width=200,height=200"),
+            "/none": () => {},
         };
         addEventListener("fullscreenchange", () => document.title = document.fullscreenElement ? "fullscreen" : "window");
         addEventListener("keydown", () => {
             if (document.fullscreenElement)
                 questions[location.pathname]();
             else
-                document.documentElement.requestFullscreen();
+                document.documentElement.requestFullscreen().catch(() => document.title = "refused");
         });
     </script>
 )~~~"sv;
@@ -4088,6 +4799,90 @@ TEST_CASE(a_page_leaves_fullscreen_when_it_asks_the_user_something)
         window.findChild<QFileDialog*>()->reject();
         EXPECT(QTest::qWaitFor([&] { return window.view().title() == "window"_utf16; }));
     }
+}
+
+TEST_CASE(a_page_leaves_fullscreen_for_the_paste_button_and_stays_out_of_it)
+{
+    Test::PageServer server { [](StringView) { return Test::PageResponse { .body = page_that_asks_in_fullscreen }; } };
+    auto& window = new_window_with_fullscreen_page(server, "/none"sv);
+    auto cleanup = delete_after_test(window);
+    auto paste_popover = [&] {
+        PastePopover* popover = nullptr;
+        for (auto* widget : window.view().findChildren<QWidget*>()) {
+            if (auto* candidate = as_if<PastePopover>(widget); candidate && candidate->isVisible())
+                popover = candidate;
+        }
+        return popover;
+    };
+
+    // In test mode, the Hub answers a paste question on its own, so the test asks the window what the Hub would.
+    HubClientStub& ui = HubConnection::the();
+    EXPECT(!MUST(ui.handle(make<Messages::HubClient::ViewRequestPasteConfirmation>(window.view().view_id()))));
+    VERIFY(paste_popover());
+    EXPECT(!window.isFullScreen());
+    VERIFY(QTest::qWaitFor([&] { return window.view().title() == "window"_utf16; }));
+
+    press_key_in_page(window);
+    EXPECT(QTest::qWaitFor([&] { return window.view().title() == "refused"_utf16; }));
+    EXPECT(!window.isFullScreen());
+
+    VERIFY(paste_popover());
+    paste_popover()->close_immediately();
+    press_key_in_page(window);
+    EXPECT(QTest::qWaitFor([&] { return window.view().title() == "fullscreen"_utf16; }));
+}
+
+TEST_CASE(a_page_leaves_fullscreen_while_the_system_asks_the_user_something)
+{
+    Test::PageServer server { [](StringView) { return Test::PageResponse { .body = page_that_asks_in_fullscreen }; } };
+    auto& window = new_window_with_fullscreen_page(server, "/none"sv);
+    auto cleanup = delete_after_test(window);
+
+    Optional<SystemPrompt> prompt;
+    prompt.emplace();
+    EXPECT(!window.isFullScreen());
+    VERIFY(QTest::qWaitFor([&] { return window.view().title() == "window"_utf16; }));
+    press_key_in_page(window);
+    EXPECT(QTest::qWaitFor([&] { return window.view().title() == "refused"_utf16; }));
+
+    prompt.clear();
+    press_key_in_page(window);
+    EXPECT(QTest::qWaitFor([&] { return window.view().title() == "fullscreen"_utf16; }));
+}
+
+TEST_CASE(a_page_leaves_fullscreen_for_every_dialog_but_that_of_its_own_input)
+{
+    Test::PageServer server { [](StringView) { return Test::PageResponse { .body = page_that_asks_in_fullscreen }; } };
+    auto& window = new_window_with_fullscreen_page(server, "/none"sv);
+    auto cleanup = delete_after_test(window);
+    auto& other_view = window.create_new_tab(Web::HTML::ActivateTab::No, BrowserWindow::TabLocation::end()).view();
+
+    // The dialog that a page opens from its own controls is no question of the browser.
+    window.view().on_request_color_picker(1, Color::Black);
+    QPointer own_dialog = window.view().findChild<QColorDialog*>();
+    VERIFY(own_dialog);
+    EXPECT(window.isFullScreen());
+    own_dialog->reject();
+    VERIFY(QTest::qWaitFor([&] { return !own_dialog; }));
+
+    auto expect_no_fullscreen_until_closed = [&](QDialog& dialog) {
+        EXPECT(!window.isFullScreen());
+        VERIFY(QTest::qWaitFor([&] { return window.view().title() == "window"_utf16; }));
+        press_key_in_page(window);
+        EXPECT(QTest::qWaitFor([&] { return window.view().title() == "refused"_utf16; }));
+        dialog.reject();
+        press_key_in_page(window);
+        VERIFY(QTest::qWaitFor([&] { return window.view().title() == "fullscreen"_utf16; }));
+    };
+
+    other_view.on_request_color_picker(1, Color::Black);
+    auto* dialog_of_other_tab = other_view.findChild<QColorDialog*>();
+    VERIFY(dialog_of_other_tab);
+    expect_no_fullscreen_until_closed(*dialog_of_other_tab);
+
+    QDialog dialog_without_window;
+    dialog_without_window.open();
+    expect_no_fullscreen_until_closed(dialog_without_window);
 }
 
 TEST_CASE(a_page_leaves_fullscreen_when_it_opens_a_popup_window)

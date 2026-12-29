@@ -116,15 +116,11 @@ public:
     void update_extensions_button();
     void open_extension_popup(RemoteView const& owner_view, u64 view_id, String const& extension_id, QString const& extension_name, Gfx::IntSize page_size);
 
-    void set_update_button_label(Optional<QString> const&);
+    void set_update_button(Optional<QString> const& label, bool is_enabled);
     void show_update_popover(QString const& title, QString const& text, Optional<MessagePopover::Action> link, Optional<MessagePopover::Action> dismiss, MessagePopover::Action accept);
     void show_update_check_result_popover(QString const& title, QString const& text, Optional<MessagePopover::Action> dismiss, MessagePopover::Action accept = { "OK", {} });
 
 private:
-    friend class FieldPanel;
-    virtual void paintEvent(QPaintEvent*) override;
-    void update_location_edit_background();
-
     void click_extension_action(String const& extension_id, bool sidebar = false);
     void show_extension_button_menu(String const& extension_id);
     void show_extensions_menu();

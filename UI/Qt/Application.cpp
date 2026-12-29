@@ -6,6 +6,7 @@
 
 #include <AK/AllOf.h>
 #include <AK/Hex.h>
+#include <AK/TemporaryChange.h>
 #include <AK/Utf8View.h>
 #include <Hub/LaunchArguments.h>
 #include <LibCore/ArgsParser.h>
@@ -23,6 +24,7 @@
 #include <LibIPC/Encoder.h>
 #include <LibIPC/Transport.h>
 #include <LibThreading/Thread.h>
+#include <LibThreading/ThreadPool.h>
 #include <LibURL/ExtensionScheme.h>
 #include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
@@ -139,6 +141,7 @@
 #include <QFileInfo>
 #include <QFileOpenEvent>
 #include <QFont>
+#include <QFontDatabase>
 #include <QKeyEvent>
 #include <QKeySequence>
 #include <QLocale>
@@ -165,7 +168,6 @@
 #endif
 
 #if defined(AK_OS_WINDOWS)
-#    include <AK/TemporaryChange.h>
 #    include <AK/Windows.h>
 #    include <QAbstractNativeEventFilter>
 #    include <QAccessible>
@@ -1246,6 +1248,20 @@ void Application::initialize_platform_actions(PageOptions const& options)
     }
 }
 
+#if defined(AK_OS_WINDOWS)
+// Windows 11 draws its own interface with Segoe UI Variable, but still reports Segoe UI as the font for messages, which is
+// the one Qt takes. A font that the user or the language of the system chose stays.
+static void use_windows_11_interface_font()
+{
+    auto font = QApplication::font();
+    auto const family = QStringLiteral("Segoe UI Variable Text");
+    if (font.family() != QStringLiteral("Segoe UI") || !QFontDatabase::hasFamily(family))
+        return;
+    font.setFamily(family);
+    QApplication::setFont(font);
+}
+#endif
+
 void Application::will_create_event_loop(Main::Arguments& arguments)
 {
     Core::EventLoopManager::install(*new EventLoopManagerQt);
@@ -1262,6 +1278,9 @@ void Application::will_create_event_loop(Main::Arguments& arguments)
     qputenv("NO_AT_BRIDGE", "1");
 #endif
     m_application = make<LadybirdQApplication>(arguments);
+#if defined(AK_OS_WINDOWS)
+    use_windows_11_interface_font();
+#endif
     // NB: Qt names the application after its executable by default, but accessibility tools and window managers know
     //     it by this name.
     QCoreApplication::setApplicationName(QStringLiteral("Ladybird"));
@@ -1399,10 +1418,10 @@ Vector<u64> Application::platform_presentation_drm_format_modifiers() const
 #endif
 }
 
-// On macOS, WebContent resolves system-ui with CoreText, so the system font family is not sent there.
+// On macOS and Windows, WebContent has the system resolve system-ui, so the system font family is not sent there.
 Optional<String> Application::system_font_family() const
 {
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_MACOS) || defined(AK_OS_WINDOWS)
     return {};
 #else
     return ui_font_family();
@@ -1838,7 +1857,7 @@ void Application::ask_next_window_to_close_for_private_session_restart()
 
     for (auto* widget : QApplication::topLevelWidgets()) {
         auto* window = as_if<BrowserWindow>(widget);
-        if (!window || window->is_private() == WebView::IsPrivate::No || window->is_window_close_approved())
+        if (!window || window->is_private() == WebView::IsPrivate::No || window->has_agreed_to_close())
             continue;
 
         window->request_close_preflight([this](bool approved) {
@@ -1854,7 +1873,7 @@ void Application::ask_next_window_to_close_for_private_session_restart()
         return;
     }
 
-    // Finish outside a page's reply, after checking again for windows opened or navigated during the preflight.
+    // Finish outside a page's reply, after checking again for windows opened during the preflight.
     QTimer::singleShot(0, m_application.ptr(), [this]() {
         finish_private_session_restart();
     });
@@ -1871,7 +1890,7 @@ void Application::finish_private_session_restart()
         if (!window || window->is_private() == WebView::IsPrivate::No)
             continue;
 
-        if (!window->is_window_close_approved()) {
+        if (!window->has_agreed_to_close()) {
             ask_next_window_to_close_for_private_session_restart();
             return;
         }
@@ -1906,7 +1925,7 @@ void Application::cancel_private_session_restart()
         return;
 
     for (auto* widget : QApplication::topLevelWidgets()) {
-        if (auto* window = as_if<BrowserWindow>(widget); window && window->is_private() == WebView::IsPrivate::Yes)
+        if (auto* window = as_if<BrowserWindow>(widget); window && window->is_private() == WebView::IsPrivate::Yes && !window->is_closing_individually())
             window->cancel_window_close_preflight();
     }
 
@@ -2074,7 +2093,7 @@ static Vector<HubWindow*> windows_to_quit(BrowserWindow* active_window)
 void Application::quit()
 {
     // A quit is already asking the pages, so a repeated one does nothing.
-    if (m_quit_in_progress)
+    if (m_quit_in_progress || m_download_prompt)
         return;
 
     if (m_private_session_restart_in_progress)
@@ -2111,10 +2130,10 @@ void Application::ask_next_window_to_close_for_quit()
     });
 }
 
-bool Application::ask_windows_yet_to_agree_to_quit()
+bool Application::ask_windows_yet_to_agree_to_quit(bool recheck_documents)
 {
     for (auto* window : windows_to_quit(m_active_window)) {
-        if (!window->is_window_close_approved())
+        if (!window->has_agreed_to_close() || (recheck_documents && !window->is_window_close_approved()))
             m_windows_awaiting_quit_preflight.append(&window->widget());
     }
     if (m_windows_awaiting_quit_preflight.is_empty())
@@ -2126,22 +2145,38 @@ bool Application::ask_windows_yet_to_agree_to_quit()
 
 void Application::finish_quit()
 {
-    // A window can open while the quit asks the others, and a navigation or a closed tab withdraws a window's approval,
-    // so any window that hasn't agreed yet gets asked before anything closes.
+    // A window can open while the quit asks the others, so any window that hasn't agreed yet gets asked before anything
+    // closes.
     if (ask_windows_yet_to_agree_to_quit())
         return;
 
     // Downloads are stopped only once every page has agreed, so a page that keeps the windows open leaves them running.
-    auto stop_downloads = prepare_to_stop_active_downloads(active_window_if_any());
-    if (!stop_downloads) {
-        cancel_quit();
+    // The user is not asked again once the update installer has started.
+    if (!m_stop_downloads_for_quit) {
+        auto asks_about_downloads = RemoteDownloads::the().has_unresumable_downloads();
+        m_stop_downloads_for_quit = prepare_to_stop_active_downloads();
+        if (!m_stop_downloads_for_quit) {
+            cancel_quit();
+            return;
+        }
+        // The downloads prompt runs an event loop of its own, in which windows can open and pages can change.
+        if (asks_about_downloads && ask_windows_yet_to_agree_to_quit(true))
+            return;
+    }
+
+    // The windows stay open until the installer is ready. It can still fail, or the user can decline its UAC prompt.
+    if (m_restart == Restart::ByInstaller && !m_restart_command.installer.has_value()) {
+        start_update_installer();
         return;
     }
 
-    // The downloads prompt runs an event loop of its own, in which windows can open or lose their approval too.
-    if (ask_windows_yet_to_agree_to_quit())
+    // The installer gives up if the windows take too long to agree, and nothing would open Ladybird again.
+    if (m_restart_command.installer.has_value() && m_restart_command.installer->has_ended()) {
+        cancel_update_installation("The installer ended before the windows closed"sv);
         return;
-    stop_downloads();
+    }
+
+    m_stop_downloads_for_quit();
 
     // The session store hears of the quit only once every window has agreed, so a canceled quit never reaches it. In
     // quitting mode, it keeps each window that closes as an open one, for the next launch to recover.
@@ -2159,15 +2194,20 @@ void Application::finish_quit()
 void Application::cancel_quit()
 {
     m_quit_in_progress = false;
-    // Once Sparkle has installed an update, it relaunches Ladybird whenever Ladybird next quits. A canceled quit only
-    // calls off a restart of Ladybird's own.
-    if (m_restart == Restart::ByLadybird)
+    m_stop_downloads_for_quit = {};
+    // Once Sparkle has installed an update, it relaunches Ladybird whenever Ladybird next quits. A canceled quit calls
+    // off every other restart. A running installer times out by itself if Ladybird stays open.
+    auto was_starting_update_installer = m_restart == Restart::ByInstaller;
+    if (m_restart != Restart::ByUpdater)
         m_restart = Restart::None;
+    m_restart_command.installer.clear();
+    if (was_starting_update_installer)
+        update_update_buttons();
     m_windows_awaiting_quit_preflight.clear();
 
     // The windows whose pages already agreed go back to needing their own close check.
     for (auto* widget : QApplication::topLevelWidgets()) {
-        if (auto* window = as_if<HubWindow>(widget))
+        if (auto* window = as_if<HubWindow>(widget); window && !window->is_closing_individually())
             window->cancel_window_close_preflight();
     }
 
@@ -2177,12 +2217,14 @@ void Application::cancel_quit()
         m_active_window->report_activation_to_session_store();
 }
 
-Function<void()> Application::prepare_to_stop_active_downloads(QWidget* parent)
+Function<void()> Application::prepare_to_stop_active_downloads(HubWindow* window)
 {
+    if (m_download_prompt)
+        return {};
     auto cancel_unresumable = RemoteDownloads::the().has_unresumable_downloads();
     if (cancel_unresumable) {
-        if (!parent)
-            parent = active_window_if_any();
+        DownloadPrompt prompt;
+        auto* parent = window ? &window->widget() : active_window_if_any();
         QPointer<QMessageBox> dialog = new QMessageBox(parent);
         if (parent)
             close_dialog_with_parent(*dialog);
@@ -2194,15 +2236,19 @@ Function<void()> Application::prepare_to_stop_active_downloads(QWidget* parent)
         auto* quit_button = dialog->addButton("Quit and Cancel Downloads", QMessageBox::DestructiveRole);
         dialog->addButton(QMessageBox::Cancel);
         dialog->setDefaultButton(QMessageBox::Cancel);
-        dialog->exec();
-        if (!dialog)
-            return {};
+        {
+            TemporaryChange deciding { m_download_prompt, &prompt };
+            dialog->exec();
+        }
 
         // The dialog has lost its parent if the window went away in the meantime.
-        auto wants_to_quit = dialog->parentWidget() == parent && dialog->clickedButton() == quit_button;
+        auto wants_to_quit = dialog && dialog->parentWidget() == parent && dialog->clickedButton() == quit_button;
         delete dialog;
-        if (!wants_to_quit)
+        if (!wants_to_quit) {
+            if (prompt.on_cancel)
+                prompt.on_cancel();
             return {};
+        }
     }
 
     return [cancel_unresumable] {
@@ -2845,8 +2891,19 @@ void Application::show_openssl_mismatch_card(BrowserWindow& window)
     window.show_page_card(BrowserWindow::PageCardSlot::RebuildNeeded, "This build of " BROWSER_NAME " is out of date", text, move(buttons));
 }
 
+static constexpr auto download_page_url = "https://ladybird.org/download"sv;
+
+// The downloads page has every release, for when Ladybird cannot install one by itself.
+MessagePopover::Action Application::go_to_downloads_action()
+{
+    return { "Go to downloads", [] {
+                if (auto url = URL::Parser::basic_parse(download_page_url); url.has_value())
+                    Application::the().open_url_in_new_tab(*url, Web::HTML::ActivateTab::Yes, {}, WebView::IsPrivate::No);
+            } };
+}
+
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
-void Application::display_update_check_result(WebView::UpdateCheckResult::Kind kind, Optional<String> const& version, Optional<URL::URL> const& release_notes, WebView::InstallMethod install_method, WebView::UpdateCheckTrigger trigger)
+void Application::display_update_check_result(WebView::UpdateCheckResult::Kind kind, Optional<String> const& version, Optional<URL::URL> const& release_notes, WebView::InstallMethod install_method, bool has_artifact, WebView::UpdateCheckTrigger trigger)
 {
     static constexpr auto current_version = BROWSER_VERSION ""sv;
 
@@ -2860,15 +2917,11 @@ void Application::display_update_check_result(WebView::UpdateCheckResult::Kind k
 
     // An update that was offered earlier may have been withdrawn since.
     auto withdraw_update_offer = [this] {
-        if (m_update_offer.has_value() && m_update_offer->kind == UpdateOffer::Kind::UpdateAvailable)
+        if (m_update_offer.has_value() && m_update_offer->kind != UpdateOffer::Kind::RestartAfterUpdate)
             set_update_offer({});
     };
     auto show_result_with_downloads = [&](QString const& title, QString const& text) {
-        MessagePopover::Action downloads { "Go to downloads", [] {
-                                              if (auto url = URL::Parser::basic_parse("https://ladybird.org/download"sv); url.has_value())
-                                                  Application::the().open_url_in_new_tab(*url, Web::HTML::ActivateTab::Yes, {}, WebView::IsPrivate::No);
-                                          } };
-        window_for_result().toolbar().show_update_check_result_popover(title, text, MessagePopover::Action { "Close", {} }, move(downloads));
+        window_for_result().toolbar().show_update_check_result_popover(title, text, MessagePopover::Action { "Close", {} }, go_to_downloads_action());
     };
 
     switch (kind) {
@@ -2905,7 +2958,16 @@ void Application::display_update_check_result(WebView::UpdateCheckResult::Kind k
         return;
     }
 
-    set_update_offer(UpdateOffer { .kind = UpdateOffer::Kind::UpdateAvailable, .version = *version, .release_notes = release_notes, .install_method = install_method, .is_debug = trigger == WebView::UpdateCheckTrigger::Debug });
+    // A check that finds the same version, still with its artifact, leaves a running or finished download alone.
+    auto is_downloading_or_ready = m_update_offer.has_value()
+        && first_is_one_of(m_update_offer->kind, UpdateOffer::Kind::DownloadingUpdate, UpdateOffer::Kind::RestartToInstallUpdate);
+    if (is_downloading_or_ready && m_update_offer->version == *version && has_artifact) {
+        if (trigger != WebView::UpdateCheckTrigger::Automatic)
+            show_update_popover(window_for_result());
+        return;
+    }
+
+    set_update_offer(UpdateOffer { .kind = UpdateOffer::Kind::UpdateAvailable, .version = *version, .release_notes = release_notes, .install_method = install_method, .has_artifact = has_artifact, .is_debug = trigger == WebView::UpdateCheckTrigger::Debug });
 
     // An automatic check does not open a window for its offer. Windows that open later show it on their update button.
     if (trigger == WebView::UpdateCheckTrigger::Automatic)
@@ -2913,7 +2975,124 @@ void Application::display_update_check_result(WebView::UpdateCheckResult::Kind k
     else
         show_update_popover(window_for_result());
 }
+
+void Application::download_update()
+{
+    if (!m_update_offer.has_value() || m_update_offer->kind != UpdateOffer::Kind::UpdateAvailable)
+        return;
+    auto offer = *m_update_offer;
+    offer.kind = UpdateOffer::Kind::DownloadingUpdate;
+    HubConnection::the().async_download_update(offer.version);
+    set_update_offer(move(offer));
+}
+
+void Application::finish_update_download(String const& version, WebView::UpdateDownloadResult result, ByteString path)
+{
+    if (!m_update_offer.has_value() || m_update_offer->kind != UpdateOffer::Kind::DownloadingUpdate || m_update_offer->version != version)
+        return;
+
+    auto offer = *m_update_offer;
+    if (result == WebView::UpdateDownloadResult::Ready) {
+        offer.kind = UpdateOffer::Kind::RestartToInstallUpdate;
+        offer.artifact_path = move(path);
+        set_update_offer(move(offer));
+        show_automatic_update_offer();
+        return;
+    }
+
+    // An update that cannot be verified is not tried again, because it would fail the same way.
+    auto can_try_again = result != WebView::UpdateDownloadResult::NotVerified;
+    offer.kind = UpdateOffer::Kind::UpdateAvailable;
+    offer.has_artifact = can_try_again;
+    set_update_offer(move(offer));
+
+    auto* window = active_window_if_any();
+    if (!window)
+        return;
+    if (can_try_again)
+        window->toolbar().show_update_check_result_popover(BROWSER_NAME " could not download the update", "Check your internet connection, and try again.", go_to_downloads_action(), { "Try again", [] { Application::the().download_update(); } });
+    else
+        window->toolbar().show_update_check_result_popover(BROWSER_NAME " could not verify the update", "Download the new version from the " BROWSER_NAME " website instead.", MessagePopover::Action { "Not now", {} }, go_to_downloads_action());
+}
 #endif
+
+void Application::restart_to_install_update()
+{
+    if (m_quit_in_progress || !m_update_offer.has_value() || m_update_offer->kind != UpdateOffer::Kind::RestartToInstallUpdate)
+        return;
+
+    m_restart = Restart::ByInstaller;
+    update_update_buttons();
+    quit();
+}
+
+// An installer reads the whole download to verify it, so it starts on a worker thread.
+void Application::start_update_installer()
+{
+    if (!m_update_offer.has_value() || m_update_offer->kind != UpdateOffer::Kind::RestartToInstallUpdate) {
+        cancel_quit();
+        return;
+    }
+
+    Threading::ThreadPool::the().submit([run_update_installer = run_update_installer, path = m_update_offer->artifact_path, version = m_update_offer->version, event_loop = Core::EventLoop::current_weak()] {
+        auto installer = run_update_installer(path, version);
+
+        auto strong_event_loop = event_loop->take();
+        if (!strong_event_loop)
+            return;
+        strong_event_loop->deferred_invoke([installer = move(installer)] mutable {
+            auto& application = Application::the();
+            if (application.m_restart != Restart::ByInstaller)
+                return;
+            if (installer.is_error()) {
+                // The installer may be damaged or missing, so the update is offered for download again.
+                if (application.m_update_offer.has_value()) {
+                    auto offer = *application.m_update_offer;
+                    offer.kind = UpdateOffer::Kind::UpdateAvailable;
+                    application.set_update_offer(move(offer));
+                }
+                application.cancel_update_installation(ByteString::formatted("{}", installer.error()));
+                return;
+            }
+            static constexpr auto longest_wait_for_installer = AK::Duration::from_seconds(180);
+            application.m_restart_command.installer = installer.release_value();
+            application.wait_for_update_installer(MonotonicTime::now() + longest_wait_for_installer);
+        });
+    });
+}
+
+void Application::wait_for_update_installer(MonotonicTime deadline)
+{
+    if (!m_restart_command.installer.has_value())
+        return;
+    if (m_restart_command.installer->has_ended()) {
+        cancel_update_installation("The installer ended before it could install the update"sv);
+        return;
+    }
+    if (m_restart_command.installer->waits_for_browser_to_end()) {
+        // The windows stayed usable while the installer started.
+        if (!ask_windows_yet_to_agree_to_quit(true))
+            finish_quit();
+        return;
+    }
+    if (MonotonicTime::now() >= deadline) {
+        cancel_update_installation("The installer did not get ready in time"sv);
+        return;
+    }
+
+    static constexpr int milliseconds_between_checks = 100;
+    QTimer::singleShot(milliseconds_between_checks, m_application.ptr(), [this, deadline] {
+        wait_for_update_installer(deadline);
+    });
+}
+
+void Application::cancel_update_installation(StringView reason)
+{
+    warnln("Unable to install the update: {}", reason);
+    cancel_quit();
+    if (auto* window = active_window_if_any())
+        window->toolbar().show_update_check_result_popover("The update was not installed", "You can keep using this version of " BROWSER_NAME ", and update later.", go_to_downloads_action());
+}
 
 #if defined(AK_OS_LINUX)
 void Application::watch_for_replaced_installation()
@@ -2979,7 +3158,19 @@ Optional<QString> Application::update_button_label() const
 {
     if (!m_update_offer.has_value())
         return {};
-    return m_update_offer->kind == UpdateOffer::Kind::RestartAfterUpdate ? "Restart to update" : "Update";
+    switch (m_update_offer->kind) {
+    case UpdateOffer::Kind::UpdateAvailable:
+        return "Update";
+    case UpdateOffer::Kind::DownloadingUpdate:
+        return "Downloading update";
+    case UpdateOffer::Kind::RestartToInstallUpdate:
+        if (m_restart == Restart::ByInstaller)
+            return "Starting update…";
+        return "Restart to update";
+    case UpdateOffer::Kind::RestartAfterUpdate:
+        return "Restart to update";
+    }
+    VERIFY_NOT_REACHED();
 }
 
 // Every window shows the update button while there is an offer. A popover of an offer that changed would act on the old
@@ -2987,10 +3178,15 @@ Optional<QString> Application::update_button_label() const
 void Application::set_update_offer(Optional<UpdateOffer> offer)
 {
     m_update_offer = move(offer);
+    update_update_buttons();
+}
+
+void Application::update_update_buttons()
+{
     auto label = update_button_label();
     for (auto* widget : QApplication::topLevelWidgets()) {
         if (auto* window = as_if<BrowserWindow>(widget))
-            window->toolbar().set_update_button_label(label);
+            window->toolbar().set_update_button(label, is_update_button_enabled());
     }
 }
 
@@ -3000,12 +3196,23 @@ void Application::show_update_popover(BrowserWindow& window)
         return;
     auto& toolbar = window.toolbar();
 
-    if (m_update_offer->kind == UpdateOffer::Kind::RestartAfterUpdate) {
+    if (first_is_one_of(m_update_offer->kind, UpdateOffer::Kind::RestartAfterUpdate, UpdateOffer::Kind::RestartToInstallUpdate)) {
         // A temporary profile is gone once Ladybird quits, and its windows and tabs with it. A session that could not be
         // saved, as when its database would not open, is gone as well.
         auto reopens = !m_profile_is_temporary && m_session_store && m_session_store->is_persistent();
         auto text = reopens ? "Restart " BROWSER_NAME " to use the new version. Your windows and tabs will reopen, except private ones."_string : "Restart " BROWSER_NAME " to use the new version."_string;
-        toolbar.show_update_popover(BROWSER_NAME " was updated", qstring_from_ak_string(text), {}, MessagePopover::Action { "Not now", {} }, { "Restart", [] { Application::the().restart(); } });
+        QString title = BROWSER_NAME " was updated";
+        MessagePopover::Action restart { "Restart", [] { Application::the().restart(); } };
+        if (m_update_offer->kind == UpdateOffer::Kind::RestartToInstallUpdate) {
+            title = qformatted(BROWSER_NAME " {} is ready to install", m_update_offer->version);
+            restart.on_click = [] { Application::the().restart_to_install_update(); };
+        }
+        toolbar.show_update_popover(title, qstring_from_ak_string(text), {}, MessagePopover::Action { "Not now", {} }, move(restart));
+        return;
+    }
+
+    if (m_update_offer->kind == UpdateOffer::Kind::DownloadingUpdate) {
+        toolbar.show_update_popover(qformatted("Downloading " BROWSER_NAME " {}", m_update_offer->version), "You can restart to update once the download is done.", {}, {}, { "OK", {} });
         return;
     }
 
@@ -3019,9 +3226,9 @@ void Application::show_update_popover(BrowserWindow& window)
         };
     };
 
-    // The release page on GitHub holds the downloads of a release, and the release notes of one that names none of its own.
-    auto release_page = URL::Parser::basic_parse(WebView::release_page_url(offer.version));
-    Optional<MessagePopover::Action> release_notes = MessagePopover::Action { "Release notes", open_url(offer.release_notes.has_value() ? offer.release_notes : release_page) };
+    // A release without a link to its release notes has them on its release page on GitHub.
+    auto release_notes_url = offer.release_notes.has_value() ? offer.release_notes : URL::Parser::basic_parse(WebView::release_page_url(offer.version));
+    Optional<MessagePopover::Action> release_notes = MessagePopover::Action { "Release notes", open_url(move(release_notes_url)) };
     // A version skipped for the debug action would also be skipped when it is offered for real.
     MessagePopover::Action skip { "Skip version", [version = offer.version, is_debug = offer.is_debug] {
                                      if (!is_debug)
@@ -3030,13 +3237,15 @@ void Application::show_update_popover(BrowserWindow& window)
                                  } };
 
     auto text = qformatted("You're on {}.", current_version);
-    MessagePopover::Action primary { "Download", open_url(move(release_page)) };
+    MessagePopover::Action primary { "Download", open_url(URL::Parser::basic_parse(download_page_url)) };
     if (WebView::updates_from_repository(offer.install_method)) {
         text = qformatted("You're on {}. Your system's software updater installs it.", current_version);
         primary = release_notes.release_value();
     }
+    if (first_is_one_of(offer.install_method, WebView::InstallMethod::AppImage, WebView::InstallMethod::Installer) && offer.has_artifact)
+        primary = { "Install update", [] { Application::the().download_update(); } };
 #    if defined(LADYBIRD_HAS_SPARKLE)
-    if (offer.install_method == WebView::InstallMethod::MacOSApp) {
+    if (offer.install_method == WebView::InstallMethod::AppBundle) {
         primary = { "Install update", [is_debug = offer.is_debug] {
                        Application::the().set_update_offer({});
                        auto* software_updater = Application::the().software_updater();
@@ -3064,7 +3273,11 @@ Optional<Application::RestartCommand> Application::take_restart_command()
     if (m_restart == Restart::None || (m_restart == Restart::ByLadybird && m_restart_command.executable.is_empty()))
         return {};
     auto command = move(m_restart_command);
-    command.relaunched_by_updater = m_restart == Restart::ByUpdater;
+    command.relaunched_by_updater = first_is_one_of(m_restart, Restart::ByUpdater, Restart::ByInstaller);
+    if (command.installer.has_value() && command.installer->executable_to_start.has_value()) {
+        command.executable = command.installer->executable_to_start.release_value();
+        command.relaunched_by_updater = false;
+    }
     return command;
 }
 

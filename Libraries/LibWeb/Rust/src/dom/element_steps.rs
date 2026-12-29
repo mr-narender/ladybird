@@ -713,7 +713,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         ElementSteps::box_kind(ElementBoxKind::Video)
             .with_payload(&html_video_element::PAYLOAD)
             .with_creation_steps(media::creation_steps)
-            .with_finalizer(media::finalize)
+            .with_finalizer(html_video_element::finalize)
             .with_removing_steps(media::removing_steps)
             .with_adopting_steps(html_video_element::adopting_steps)
             .with_children_changed_steps(media::children_changed_steps)
@@ -1361,7 +1361,7 @@ pub(super) fn run_attribute_change_steps(
 }
 
 /// Runs the steps that Rust has for the class of `element`, if any, once the computed properties of `element` changed.
-pub(super) fn run_class_computed_properties_change_steps(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(crate) fn run_class_computed_properties_change_steps(main_thread: &mut MainThread<'_>, element: NodeRef) {
     if let Some(computed_properties_change_steps) = element_steps(element.class_id()).computed_properties_change_steps {
         computed_properties_change_steps(main_thread, element);
     }
@@ -1422,6 +1422,7 @@ pub(super) fn run_moving_steps(
     subtree_root: NodeRef,
 ) {
     node::moving_steps(main_thread, node);
+    element::queue_content_blocker_removals_if_observed(node);
     if !node.is_element() {
         return;
     }
@@ -1455,6 +1456,7 @@ pub(super) fn run_children_changed_steps(
     removed_child: Option<NodeRef>,
     old_previous_sibling: Option<NodeRef>,
 ) {
+    element::queue_content_blocker_removals_if_observed(node);
     if !node.is_element() {
         return;
     }

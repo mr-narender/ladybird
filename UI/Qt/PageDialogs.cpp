@@ -209,6 +209,7 @@ void PageDialogs::connect_javascript_dialogs()
                 if (!m_preserve_close_retry_state_on_dialog_dismissal)
                     m_already_requested_close = false;
                 m_suppress_javascript_dialogs_until_navigation = false;
+                m_documents_to_close.clear();
                 if (on_before_unload_refused)
                     on_before_unload_refused();
             }
@@ -294,6 +295,8 @@ void PageDialogs::connect_javascript_dialogs()
 void PageDialogs::connect_questions()
 {
     m_view.on_request_paste_confirmation = [this](IPC::Reply<bool> reply) {
+        if (on_open)
+            on_open();
         if (!m_paste_popover)
             m_paste_popover = new PastePopover(&m_view);
         m_paste_popover->close();
@@ -354,7 +357,7 @@ void PageDialogs::connect_questions()
 
 bool PageDialogs::is_asking_user() const
 {
-    return m_javascript_dialog->is_open() || m_external_url_confirmation_dialog || m_file_picker_dialog;
+    return m_javascript_dialog->is_open() || m_external_url_confirmation_dialog || m_file_picker_dialog || (m_paste_popover && m_paste_popover->isVisible());
 }
 
 void PageDialogs::open_modal_dialog(QDialog& dialog)
@@ -375,6 +378,7 @@ void PageDialogs::connect_pickers()
 
         auto& dialog = *m_color_picker_dialog;
         dialog.setAttribute(Qt::WA_DeleteOnClose);
+        dialog.setProperty(PAGE_INPUT_DIALOG_PROPERTY, true);
         dialog.setWindowTitle(BROWSER_NAME);
         dialog.setOption(QColorDialog::ShowAlphaChannel, false);
         QObject::connect(&dialog, &QColorDialog::currentColorChanged, this, [this, picker_id](QColor const& color) {
@@ -439,6 +443,7 @@ void PageDialogs::connect_pickers()
         dialog->setStyleSheet(ChromeStyle::panel_button_style_sheet("QDialogButtonBox QPushButton", ":default")
             + ChromeStyle::panel_field_style_sheet("QTimeEdit"));
         m_date_picker_dialog = dialog;
+        dialog->setProperty(PAGE_INPUT_DIALOG_PROPERTY, true);
         dialog->setWindowTitle(BROWSER_NAME);
         auto* layout = new QVBoxLayout(dialog);
 
@@ -701,7 +706,7 @@ void PageDialogs::request_close_preflight(Function<void(bool)> on_complete)
         m_javascript_dialog->dismiss();
 
     // Even a page without a beforeunload handler can gain a new iframe while the
-    // user is deciding whether to stop downloads or leave another page.
+    // user is deciding whether to stop downloads.
     auto state = m_view.close_preflight_state();
     m_documents_to_close = state.take_document_ids();
     if (!state.needs_check()) {
@@ -710,7 +715,8 @@ void PageDialogs::request_close_preflight(Function<void(bool)> on_complete)
     }
 
     m_view.request_close_preflight([weak_this = QPointer { this }, on_complete = AK::move(on_complete)](bool approved) {
-        on_complete(!weak_this || approved);
+        // The Hub also answers false when the page goes away. Choosing Stay clears the IDs before the reply arrives.
+        on_complete(!weak_this || approved || (!weak_this->m_documents_to_close.is_empty() && !weak_this->is_close_preflight_current()));
     });
 }
 

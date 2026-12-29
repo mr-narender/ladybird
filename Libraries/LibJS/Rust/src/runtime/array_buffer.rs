@@ -7,7 +7,6 @@
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
-use core::ops::Deref;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
@@ -419,23 +418,6 @@ impl DataBlock {
         };
     }
 
-    /// Like `copy_to()`, for a destination that may not be initialized yet. Every byte of it is initialized when this
-    /// returns.
-    #[inline]
-    pub fn copy_to_uninitialized(&self, offset: usize, destination: &mut [MaybeUninit<u8>]) {
-        let size = self.size();
-        assert!(offset <= size);
-        assert!(destination.len() <= size - offset);
-        // SAFETY: The block has the bytes, and the destination is a distinct Rust buffer.
-        unsafe {
-            move_bytes(
-                destination.as_mut_ptr().cast::<u8>(),
-                self.data_at_or_null(offset),
-                destination.len(),
-            );
-        };
-    }
-
     #[inline]
     pub fn copy_to_block(
         &self,
@@ -829,14 +811,6 @@ define_cell!(
     external_memory_size: external_memory_size
 );
 
-impl Deref for ArrayBuffer {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
-
 impl Finalize for ArrayBuffer {
     fn finalize(&self) {
         let is_shared = self.data_block.borrow().is_shared;
@@ -1011,10 +985,6 @@ impl ArrayBuffer {
 
     pub fn copy_to(&self, offset: usize, destination: &mut [u8]) {
         self.data_block.borrow().copy_to(offset, destination);
-    }
-
-    pub fn copy_to_uninitialized(&self, offset: usize, destination: &mut [MaybeUninit<u8>]) {
-        self.data_block.borrow().copy_to_uninitialized(offset, destination);
     }
 
     pub fn copy_to_byte_buffer(&self, offset: usize, count: usize) -> Vec<u8> {

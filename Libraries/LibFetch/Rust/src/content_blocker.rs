@@ -5,6 +5,9 @@
  */
 
 use crate::rust_panic::abort_on_panic;
+use adblock::cosmetic_filter_cache::ProceduralOrActionFilter;
+use adblock::filters::cosmetic::CosmeticFilterAction;
+use adblock::filters::cosmetic::CosmeticFilterOperator;
 use adblock::lists::FilterSet;
 use adblock::lists::ParseOptions;
 use adblock::lists::ParsedLine;
@@ -468,8 +471,7 @@ fn cosmetic_css_for_url(engine: &ContentBlockerEngine, url: &str, classes: &[&st
         .collect();
 
     for action in resources.procedural_actions {
-        let Ok(filter) = serde_json::from_str::<adblock::cosmetic_filter_cache::ProceduralOrActionFilter>(&action)
-        else {
+        let Ok(filter) = serde_json::from_str::<ProceduralOrActionFilter>(&action) else {
             continue;
         };
         if let Some((selector, style)) = filter.as_css() {
@@ -516,7 +518,19 @@ fn has_generic_cosmetic_selectors_for_url(
         )
 }
 
-fn redirect_resources() -> [Resource; 6] {
+fn removal_resource(name: &str, alias: &str, marker: &str) -> Resource {
+    let encoded = ak::encode_base64(marker.as_bytes(), ak::Base64Alphabet::Base64, false);
+    Resource {
+        name: format!("{name}.js"),
+        aliases: vec![format!("{alias}.js")],
+        kind: ResourceType::Template,
+        content: String::from_utf16_lossy(&encoded.to_utf16()),
+        dependencies: Vec::new(),
+        permission: Default::default(),
+    }
+}
+
+fn content_blocker_resources() -> [Resource; 8] {
     fn resource(name: &str, aliases: &[&str], mime: MimeType, content: &str) -> Resource {
         Resource {
             name: name.to_owned(),
@@ -536,6 +550,8 @@ fn redirect_resources() -> [Resource; 6] {
             MimeType::ApplicationJavascript,
             "",
         ),
+        removal_resource("remove-class", "rc", "function removeClass() {}"),
+        removal_resource("remove-attr", "ra", "function removeAttr() {}"),
         resource("noop.txt", &["nooptext"], MimeType::TextPlain, ""),
         resource("noop.html", &["noopframe"], MimeType::TextHtml, ""),
         resource("noop.css", &[], MimeType::TextCss, ""),
@@ -661,7 +677,7 @@ pub unsafe extern "C" fn rust_content_blocker_create(
         if unsafe { engine.deserialize_from_owner(compiled_rules) }.is_err() {
             return std::ptr::null_mut();
         }
-        engine.use_resources(redirect_resources());
+        engine.use_resources(content_blocker_resources());
         Box::into_raw(Box::new(ContentBlockerEngine {
             engine,
             generic_selector_list_rules,
@@ -788,6 +804,73 @@ pub extern "C" fn rust_content_blocker_cosmetic_css(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn rust_content_blocker_removal_rules(
+    engine: Option<&ContentBlockerEngine>,
+    url: ak::Span<'_, u8>,
+    context: *mut c_void,
+    append: extern "C" fn(*mut c_void, ak::Span<'_, u8>, ak::Span<'_, u8>, bool, bool, bool),
+) {
+    abort_on_panic(|| {
+        let (Some(engine), Some(url)) = (engine, as_str(url)) else {
+            return;
+        };
+        let mut resources = engine.engine.url_cosmetic_resources(url);
+        let mut lines = resources.injected_script.lines().collect::<Vec<_>>();
+        lines.sort_unstable();
+        for line in lines {
+            let Some((marker, arguments)) = line.strip_suffix(')').and_then(|line| line.split_once('(')) else {
+                continue;
+            };
+            let attribute = match marker {
+                "removeClass" => false,
+                "removeAttr" => true,
+                _ => continue,
+            };
+            let Ok(args) = serde_json::from_str::<Vec<String>>(&format!("[{arguments}]")) else {
+                continue;
+            };
+            let Some(names) = args.first().filter(|names| !names.is_empty()) else {
+                continue;
+            };
+            let selector = args.get(1).map_or("", String::as_str);
+            let when = args.get(2).map_or("", String::as_str);
+            append(
+                context,
+                ak::Span::new(names.as_bytes()),
+                ak::Span::new(selector.as_bytes()),
+                attribute,
+                when.split_ascii_whitespace().any(|word| word == "complete"),
+                when.split_ascii_whitespace().any(|word| word == "stay"),
+            );
+        }
+
+        let mut actions = resources.procedural_actions.drain().collect::<Vec<_>>();
+        actions.sort_unstable();
+        for action in actions {
+            let Ok(filter) = serde_json::from_str::<ProceduralOrActionFilter>(&action) else {
+                continue;
+            };
+            let [CosmeticFilterOperator::CssSelector(selector)] = &filter.selector[..] else {
+                continue;
+            };
+            let (name, attribute) = match &filter.action {
+                Some(CosmeticFilterAction::RemoveClass(name)) => (name, false),
+                Some(CosmeticFilterAction::RemoveAttr(name)) => (name, true),
+                _ => continue,
+            };
+            append(
+                context,
+                ak::Span::new(name.as_bytes()),
+                ak::Span::new(selector.as_bytes()),
+                attribute,
+                false,
+                true,
+            );
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rust_content_blocker_has_generic_cosmetic_selectors(
     engine: Option<&ContentBlockerEngine>,
     url: ak::Span<'_, u8>,
@@ -827,7 +910,7 @@ pub unsafe extern "C" fn rust_content_blocker_free_string(data: *mut u8, length:
 
 #[cfg(test)]
 mod tests {
-    use super::{adds_policy_with_reports, is_cosmetic_rule_allowed, redirect_resources};
+    use super::{adds_policy_with_reports, content_blocker_resources, is_cosmetic_rule_allowed};
     use adblock::engine::Engine;
     use adblock::lists::FilterSet;
     use adblock::request::Request;
@@ -914,7 +997,7 @@ mod tests {
             let mut filters = FilterSet::new(false);
             filters.add_filter_list(format!("||example.com^$xhr,redirect={name}"), Default::default());
             let mut engine = Engine::new_with_filter_set(filters);
-            engine.use_resources(redirect_resources());
+            engine.use_resources(content_blocker_resources());
             let request =
                 Request::new("https://example.com/", "https://example.com/", "xmlhttprequest", "GET").unwrap();
             let result = engine.check_network_request(&request);

@@ -356,23 +356,11 @@ CSS::StyleScope Node::style_scope() const
     return document().style_scope();
 }
 
-// https://dom.spec.whatwg.org/#concept-child-text-content
-Utf16String Node::child_text_content() const
-{
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/queries.rs.
-    return Utf16String::adopt_raw(RustFFI::rust_dom_child_text_content(this));
-}
-
 // https://dom.spec.whatwg.org/#concept-shadow-including-root
 Node& Node::shadow_including_root()
 {
     // NB: libweb_rust runs the algorithm, see Rust/src/dom/queries.rs.
     return const_cast<Node&>(*RustFFI::rust_dom_shadow_including_root(this));
-}
-
-bool Node::is_tracked_by_style_engine() const
-{
-    return is_connected() && document().style_engine_tracks_tree();
 }
 
 // NB: Rust lays out the slot, and C++ alone makes and destroys the exception in its storage.
@@ -423,15 +411,6 @@ void Node::insert_before(GC::Ref<Node> node, GC::Ptr<Node> child, bool suppress_
 {
     // NB: See Rust/src/dom/insert.rs for the algorithm.
     RustFFI::rust_dom_insert(this, node.ptr(), child.ptr(), suppress_observers);
-}
-
-// https://dom.spec.whatwg.org/#concept-node-insert
-void Node::parser_insert_before(GC::Ref<Node> node, GC::Ptr<Node> child)
-{
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/insert.rs, and leaves out what its InsertionKind::Parser says,
-    //     for the one node the parser has just created and inserts into a tree the style engine does not track.
-    VERIFY(!is_tracked_by_style_engine());
-    RustFFI::rust_dom_parser_insert(this, node.ptr(), child.ptr());
 }
 
 // https://dom.spec.whatwg.org/#concept-node-pre-insert
@@ -906,20 +885,6 @@ bool Node::is_before(Node const& other) const
     return RustFFI::rust_dom_is_before(this, &other);
 }
 
-// https://dom.spec.whatwg.org/#concept-tree-following
-bool Node::is_following(Node const& other) const
-{
-    // An object A is following an object B if A and B are in the same tree and A comes after B in tree order.
-    return other.is_before(*this);
-}
-
-// https://dom.spec.whatwg.org/#concept-shadow-including-descendant
-bool Node::is_shadow_including_descendant_of(Node const& other) const
-{
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/queries.rs.
-    return RustFFI::rust_dom_is_shadow_including_descendant_of(this, &other, false);
-}
-
 // https://dom.spec.whatwg.org/#concept-shadow-including-inclusive-descendant
 bool Node::is_shadow_including_inclusive_descendant_of(Node const& other) const
 {
@@ -927,26 +892,11 @@ bool Node::is_shadow_including_inclusive_descendant_of(Node const& other) const
     return RustFFI::rust_dom_is_shadow_including_descendant_of(this, &other, true);
 }
 
-// https://dom.spec.whatwg.org/#concept-shadow-including-ancestor
-bool Node::is_shadow_including_ancestor_of(Node const& other) const
-{
-    // An object A is a shadow-including ancestor of an object B, if and only if B is a shadow-including descendant of A.
-    return other.is_shadow_including_descendant_of(*this);
-}
-
 // https://dom.spec.whatwg.org/#concept-shadow-including-inclusive-ancestor
 bool Node::is_shadow_including_inclusive_ancestor_of(Node const& other) const
 {
     // A shadow-including inclusive ancestor is an object or one of its shadow-including ancestors.
     return other.is_shadow_including_inclusive_descendant_of(*this);
-}
-
-// https://dom.spec.whatwg.org/#concept-node-replace-all
-void Node::replace_all(GC::Ptr<Node> node)
-{
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/replace.rs, with the lists of steps 1 to 4 rooted by the list.
-    RootedNodeList nodes;
-    RustFFI::rust_dom_replace_all(this, node.ptr(), &nodes.core());
 }
 
 extern "C" {
@@ -1007,13 +957,6 @@ bool Node::is_default_namespace(Optional<Utf16View> namespace_) const
 bool Node::is_inert() const
 {
     return RustFFI::rust_html_is_inert(this);
-}
-
-// https://dom.spec.whatwg.org/#in-a-document-tree
-bool Node::in_a_document_tree() const
-{
-    // An element is in a document tree if its root is a document.
-    return root().is_document();
 }
 
 Utf16String Node::debug_description() const

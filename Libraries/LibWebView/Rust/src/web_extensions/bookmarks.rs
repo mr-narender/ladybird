@@ -8,10 +8,11 @@
 //! here, asks the UI for its bookmarks, and builds the answer here from them.
 //! https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use liburl_rust::url::ExcludeFragment;
 
+use super::api::expect_properties;
 use super::parse_url;
 
 /// The longest JSON of the bookmarks that the Hub reads from the UI.
@@ -71,6 +72,94 @@ struct Node {
     date_modified: i64,
     /// The positions of the children of a folder in the tree. A bookmark has none.
     children: Option<Vec<usize>>,
+}
+
+// A node as the API gives it, without its children. The node of a removal event has no dates.
+fn node_json(
+    id: &str,
+    title: &str,
+    index: usize,
+    parent: Option<&str>,
+    url: Option<&str>,
+    dates: Option<(i64, i64)>,
+) -> Value {
+    let mut object = json!({ "id": id, "title": title, "index": index });
+    if let Some((added, _)) = dates {
+        object["dateAdded"] = json!(added);
+    }
+    if let Some(parent) = parent {
+        object["parentId"] = json!(parent);
+    }
+    if let Some(url) = url {
+        object["type"] = json!("bookmark");
+        object["url"] = json!(url);
+    } else {
+        object["type"] = json!("folder");
+        if let Some((_, modified)) = dates {
+            object["dateGroupModified"] = json!(modified);
+        }
+    }
+    object
+}
+
+/// The events for one edit reported by the UI. Items at the top level belong to the toolbar folder.
+/// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks#events
+pub fn events(change_json: &str, mut emit: impl FnMut(&str, String)) {
+    if change_json.len() > MAX_ANSWER_LENGTH {
+        return;
+    }
+    let Ok(Value::Object(change)) = serde_json::from_str(change_json) else {
+        return;
+    };
+    let text = |key: &str| change.get(key).and_then(Value::as_str);
+    let Some(id) = text("id") else { return };
+    let kind = text("kind");
+    if kind == Some("changed") {
+        // Firefox reports changes to the title and URL separately, including when both changed in one edit.
+        for key in ["title", "url"] {
+            if let Some(value) = text(key) {
+                emit("bookmarks.onChanged", json!([id, { (key): value }]).to_string());
+            }
+        }
+        return;
+    }
+    let Some(index) = change.get("index").and_then(Value::as_u64) else {
+        return;
+    };
+    let parent = text("parentId").unwrap_or(TOOLBAR_ID);
+    let location = || json!({ "parentId": parent, "index": index });
+    let node = |dates| {
+        node_json(
+            id,
+            text("title").unwrap_or_default(),
+            index as usize,
+            Some(parent),
+            text("url"),
+            dates,
+        )
+    };
+    match kind {
+        Some("created") => {
+            let time = |key: &str| change.get(key).and_then(Value::as_i64).unwrap_or_default();
+            let item = node(Some((time("dateAdded"), time("lastModified"))));
+            emit("bookmarks.onCreated", json!([id, item]).to_string());
+        }
+        Some("removed") => {
+            let mut info = location();
+            info["node"] = node(None);
+            emit("bookmarks.onRemoved", json!([id, info]).to_string());
+        }
+        Some("moved") => {
+            let Some(old_index) = change.get("oldIndex").and_then(Value::as_u64) else {
+                return;
+            };
+            let mut info = location();
+            info["oldParentId"] = json!(text("oldParentId").unwrap_or(TOOLBAR_ID));
+            info["oldIndex"] = json!(old_index);
+            emit("bookmarks.onMoved", json!([id, info]).to_string());
+        }
+        _ => {}
+    }
 }
 
 /// The bookmarks of the browser, as a tree of nodes in the order of a walk, the root first.
@@ -167,26 +256,18 @@ impl Tree {
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks/BookmarkTreeNode
     fn json(&self, position: usize, with_children: bool) -> Value {
         let node = &self.nodes[position];
-        let mut object = Map::new();
-        object.insert("id".to_owned(), json!(node.id));
-        object.insert("title".to_owned(), json!(node.title));
-        object.insert("index".to_owned(), json!(node.index));
-        object.insert("dateAdded".to_owned(), json!(node.date_added));
-        if let Some(parent) = node.parent {
-            object.insert("parentId".to_owned(), json!(self.nodes[parent].id));
+        let mut object = node_json(
+            &node.id,
+            &node.title,
+            node.index,
+            node.parent.map(|parent| self.nodes[parent].id.as_str()),
+            node.url.as_deref(),
+            Some((node.date_added, node.date_modified)),
+        );
+        if with_children && let Some(children) = &node.children {
+            object["children"] = Value::Array(children.iter().map(|&child| self.json(child, true)).collect());
         }
-        if let Some(url) = &node.url {
-            object.insert("type".to_owned(), json!("bookmark"));
-            object.insert("url".to_owned(), json!(url));
-        } else {
-            object.insert("type".to_owned(), json!("folder"));
-            object.insert("dateGroupModified".to_owned(), json!(node.date_modified));
-            if with_children {
-                let children = node.children.iter().flatten().map(|&child| self.json(child, true));
-                object.insert("children".to_owned(), Value::Array(children.collect()));
-            }
-        }
-        Value::Object(object)
+        object
     }
 
     /// Adds the most bytes of JSON of the node, with its children if `with_children`, to `length`. Stops once `length`
@@ -239,6 +320,7 @@ fn id_argument(arguments: &[Value]) -> Result<&str, String> {
 fn ids_of(arguments: &[Value]) -> Result<Vec<&str>, String> {
     match arguments {
         [Value::String(id)] => Ok(vec![id]),
+        [Value::Array(ids)] if ids.is_empty() => Err("At least one bookmark ID is required".to_owned()),
         [Value::Array(ids)] if ids.len() <= MAX_IDS => ids
             .iter()
             .map(|id| id.as_str().ok_or_else(|| "An ID is not a string".to_owned()))
@@ -277,14 +359,18 @@ fn text_of(value: Option<&Value>, name: &str) -> Result<Option<String>, String> 
 fn search_of(arguments: &[Value]) -> Result<Search, String> {
     let (query, url, title) = match arguments {
         [query @ Value::String(_)] => (text_of(Some(query), "query")?, None, None),
-        [Value::Object(object)] => (
-            text_of(object.get("query"), "query")?,
-            text_of(object.get("url"), "URL")?,
-            text_of(object.get("title"), "title")?,
-        ),
+        [Value::Object(object)] => {
+            expect_properties(object, &["query", "url", "title"])?;
+            (
+                text_of(object.get("query"), "query")?,
+                text_of(object.get("url"), "URL")?,
+                text_of(object.get("title"), "title")?,
+            )
+        }
         _ => return Err("Query must be an object or a string".to_owned()),
     };
-    let url = match url.filter(|url| !url.is_empty()) {
+    let url = match url {
+        Some(url) if url.is_empty() => return Err("The URL is empty".to_owned()),
         Some(url) => Some(
             parse_url(&url)
                 .ok_or_else(|| format!("Invalid URL: {url}"))?
@@ -359,9 +445,11 @@ pub fn handle(function: &str, arguments: &[Value], items_json: &str) -> Result<V
         // NB: The root is never found.
         "search" => {
             let search = search_of(arguments)?;
-            let found: Vec<usize> = (1..tree.nodes.len())
+            let mut found: Vec<usize> = (1..tree.nodes.len())
                 .filter(|&position| search.matches(&tree.nodes[position]))
                 .collect();
+            // Search results are in creation order, even after a bookmark has moved.
+            found.sort_by_key(|&position| tree.nodes[position].date_added);
             tree.answer(&found, false)
         }
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks/getRecent

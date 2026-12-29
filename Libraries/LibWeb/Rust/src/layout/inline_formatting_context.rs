@@ -650,8 +650,14 @@ fn apply_block_ellipsis(
     context: &InlineFormattingContext<'_>,
     ellipsis_text: &[u16],
 ) {
-    let (style_source, style) = (context.containing_block, context.style(context.containing_block));
-    let language = super::text_chunker::shaping_language(&context.pass, context.containing_block, &style);
+    let style_source = context.containing_block;
+    // "The block overflow ellipsis must not be included in either the ::first-letter nor the ::first-line
+    // pseudo-elements."
+    let style = {
+        let _reads = context.read_line_styles(false);
+        context.style(style_source)
+    };
+    let language = super::text_chunker::shaping_language(&context.pass, style_source, &style);
     // NB: The code points after the first can make it the start of an emoji sequence.
     let mut code_points = char::decode_utf16(ellipsis_text.iter().copied())
         .map(|result| result.unwrap_or(char::REPLACEMENT_CHARACTER) as u32);
@@ -2192,6 +2198,14 @@ impl<'context> InlineFormattingContext<'context> {
         self.atomic_inline_fragment_arrivals.borrow_mut().remove(&node)
     }
 
+    /// Makes room for what the layout of all `count` atomic inlines hands their placement.
+    pub(super) fn reserve_atomic_inlines(&self, count: usize) {
+        // NB: Items resolved again for a first line with styles of its own find the entries of the first time.
+        let missing = count.saturating_sub(self.placed_atomic_inlines.borrow().len());
+        self.placed_atomic_inlines.borrow_mut().reserve(missing);
+        self.atomic_inline_fragment_arrivals.borrow_mut().reserve(missing);
+    }
+
     /// Keeps what placing `node`, an atomic inline this context laid out, takes. A box laid out again keeps what the
     /// context decided about it before.
     fn keep_placed_atomic_inline(&self, node: Node, mut placed_child: formatting_context::PlacedChild) {
@@ -2202,14 +2216,9 @@ impl<'context> InlineFormattingContext<'context> {
         placed_atomic_inlines.insert(node, placed_child);
     }
 
-    fn update_placed_atomic_inline(
-        &self,
-        node: Node,
-        update: impl FnOnce(formatting_context::PlacedChild) -> formatting_context::PlacedChild,
-    ) {
-        let mut placed_atomic_inlines = self.placed_atomic_inlines.borrow_mut();
-        if let Some(placed_child) = placed_atomic_inlines.remove(&node) {
-            placed_atomic_inlines.insert(node, update(placed_child));
+    fn update_placed_atomic_inline(&self, node: Node, update: impl FnOnce(&mut formatting_context::PlacedChild)) {
+        if let Some(placed_child) = self.placed_atomic_inlines.borrow_mut().get_mut(&node) {
+            update(placed_child);
         }
     }
 
@@ -2228,13 +2237,12 @@ impl<'context> InlineFormattingContext<'context> {
     }
 
     fn hide_placed_atomic_inline_for_line_clamp(&self, node: Node) {
-        self.update_placed_atomic_inline(node, |mut placed_child| {
+        self.update_placed_atomic_inline(node, |placed_child| {
             placed_child
                 .facts_decided_by_parent
                 .fragment_facts
                 .show
                 .hide_after_clamp_point();
-            placed_child
         });
     }
 
@@ -3106,6 +3114,7 @@ impl<'context> InlineFormattingContext<'context> {
         let wraps_at_words_and_spaces = |style: StyleValues<'_>| {
             style.text_wrap_mode() == text_wrap_mode::WRAP
                 && !breaks_between_graphemes(style)
+                && !breaks_before_preserved_spaces(style)
                 && matches!(
                     style.white_space_collapse(),
                     white_space_collapse::COLLAPSE
@@ -3278,6 +3287,7 @@ impl<'context> InlineFormattingContext<'context> {
         whitespace_sequence: impl FnOnce() -> Option<Sequence>,
         line_ends_in_whitespace: impl FnOnce() -> bool,
         can_break_after_previous_overflow_item: bool,
+        overflow_break_allowed: bool,
     ) -> TextItemWrapOpportunity<Sequence> {
         if style.text_wrap_mode() != text_wrap_mode::WRAP || item.continues_grapheme(prepared) {
             return TextItemWrapOpportunity::None;
@@ -3287,7 +3297,16 @@ impl<'context> InlineFormattingContext<'context> {
                 // https://drafts.csswg.org/css-text-4/#valdef-white-space-collapse-break-spaces
                 // A soft wrap opportunity exists after every preserved white space character and after every other
                 // space separator (including between adjacent spaces).
-                return if line_ends_in_whitespace() {
+                // https://drafts.csswg.org/css-text-4/#valdef-overflow-wrap-anywhere
+                // An otherwise unbreakable sequence of characters may be broken at an arbitrary point if there are no
+                // otherwise-acceptable break points in the line.
+                // NB: The text before the white space was measured together with it. If the white space doesn't fit
+                //     now, the line had no earlier point to break at.
+                let can_break_before = || {
+                    (overflow_break_allowed || breaks_before_preserved_spaces(style))
+                        && item.wraps_at_boundary_with_preceding_node(self, prepared)
+                };
+                return if line_ends_in_whitespace() || can_break_before() {
                     TextItemWrapOpportunity::BeforeText
                 } else {
                     TextItemWrapOpportunity::None
@@ -4223,8 +4242,8 @@ impl<'context> InlineFormattingContext<'context> {
                 consumed_item_nodes.push((item_index, item.node));
             }
             // An inline box that holds no in-flow item is on the line that's current when the items reach it. And
-            // whitespace never starts a line, so an empty inline box right after it is on this line too — even if
-            // the line goes on to break at that whitespace.
+            // whitespace never starts a line, unless break-spaces lets the line break before it, so an empty inline
+            // box right after it is on this line too, even if the line goes on to break at that whitespace.
             // NB: The start edges that collapsed whitespace left for the next item come before that item too.
             let pending_leading_edges =
                 item_state.leading_margin + item_state.leading_border + item_state.leading_padding;
@@ -4252,6 +4271,8 @@ impl<'context> InlineFormattingContext<'context> {
                 }
                 if item.type_ == inline_level_iterator::ItemType::Text
                     && item.is_whitespace(self, iterator.prepared_content())
+                    && self.style(self.parent_node(item.node)).white_space_collapse()
+                        != white_space_collapse::BREAK_SPACES
                 {
                     // NB: Preserved white space stays on the line, hanging off its end if it has to, so a box after
                     //     it comes after it on the line too.
@@ -4454,7 +4475,7 @@ impl<'context> InlineFormattingContext<'context> {
                     if !line_builder.only_finds_line_breaks() {
                         item.for_each_atomic_inline(&mut |node| {
                             let insets = self.compute_inset(node);
-                            self.update_placed_atomic_inline(node, |placed| placed.with_in_flow_box_insets(insets));
+                            self.update_placed_atomic_inline(node, |placed| placed.take_in_flow_box_insets(insets));
                         });
                     }
                     line_builder.append_ruby(item.take_ruby_column(), &item, iterator.prepared_content());
@@ -4475,7 +4496,7 @@ impl<'context> InlineFormattingContext<'context> {
                     if !line_builder.only_finds_line_breaks() {
                         let insets = self.compute_inset(item.node);
                         self.update_placed_atomic_inline(item.node, |placed_child| {
-                            placed_child.with_in_flow_box_insets(insets)
+                            placed_child.take_in_flow_box_insets(insets);
                         });
                     }
                     if item.can_break_before
@@ -4646,6 +4667,7 @@ impl<'context> InlineFormattingContext<'context> {
                             },
                             line_ends_in_whitespace,
                             can_break_after_previous_overflow_item,
+                            self.overflow_break_applies_to_style(style),
                         );
                         let overflow_break_allowed = !is_whitespace && self.overflow_break_applies_to_style(style);
                         let has_soft_wraps = item.has_soft_wraps(iterator.prepared_content());
@@ -6676,6 +6698,14 @@ fn breaks_between_graphemes(style: StyleValues<'_>) -> bool {
     style.overflow_wrap() == overflow_wrap::ANYWHERE || style.word_break() == word_break::BREAK_WORD
 }
 
+/// Whether a line can always break before preserved white space that doesn't hang, and not just after it.
+/// https://drafts.csswg.org/css-text-3/#valdef-line-break-anywhere
+/// There is a soft wrap opportunity around every typographic character unit, including around any punctuation character
+/// or preserved white spaces
+pub(crate) fn breaks_before_preserved_spaces(style: StyleValues<'_>) -> bool {
+    style.white_space_collapse() == white_space_collapse::BREAK_SPACES && style.line_break() == line_break::ANYWHERE
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct TextIndentation {
     inline_size: CssPixels,
@@ -6969,6 +6999,7 @@ impl<const MIN_CONTENT: bool> ContentSizingLines<MIN_CONTENT> {
                         whitespace_sequence,
                         || line_is_empty_or_ends_in_whitespace,
                         false,
+                        false,
                     ),
                     TextItemWrapOpportunity::BeforeWhitespaceSequence(_)
                 )
@@ -7025,11 +7056,7 @@ impl<const MIN_CONTENT: bool> ContentSizingLines<MIN_CONTENT> {
                 self.lines.force_break();
             }
             inline_level_iterator::ItemType::InlineEdge => {
-                if prepared.empty_inline_bidi_position(item.node).is_some() {
-                    self.lines.append_unattached_inline_edge(border_box_inline_size);
-                } else {
-                    self.lines.append(border_box_inline_size, false, CssPixels::default());
-                }
+                self.lines.append_unattached_inline_edge(border_box_inline_size);
             }
             inline_level_iterator::ItemType::Element | inline_level_iterator::ItemType::Ruby => {
                 self.lines
@@ -7102,6 +7129,7 @@ impl<const MIN_CONTENT: bool> ContentSizingLines<MIN_CONTENT> {
                                     || can_break_after_previous_grapheme_broken_item
                             },
                             false,
+                            self::breaks_between_graphemes(style),
                         )
                     } else {
                         TextItemWrapOpportunity::None

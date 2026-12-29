@@ -27,6 +27,7 @@
 #include <QClipboard>
 #include <QDynamicPropertyChangeEvent>
 #include <QEasingCurve>
+#include <QFontMetrics>
 #include <QGraphicsEffect>
 #include <QGuiApplication>
 #include <QKeyEvent>
@@ -108,15 +109,9 @@ private:
         QRectF pill(1, (height() - 18) / 2.0, width() - 2, 18);
         QPainterPath shape;
         shape.addRoundedRect(pill, 9, 9);
-        if (!pressed && !contrast) {
-            painter.fillPath(shape.translated(0, 0.5), QColor(0, 0, 0, dark ? 84 : 33));
-            painter.fillPath(shape, fill);
-            painter.fillPath(shape.subtracted(shape.translated(0, 1)), QColor(255, 255, 255, dark ? 33 : 255));
-        } else {
-            painter.fillPath(shape, fill);
-            if (contrast)
-                painter.strokePath(shape, QPen(ink, 1));
-        }
+        painter.fillPath(shape, fill);
+        if (contrast)
+            painter.strokePath(shape, QPen(ink, 1));
         if (hasFocus())
             painter.strokePath(shape, QPen(Theme::focus_edge(), 2));
         painter.setPen(ink);
@@ -428,6 +423,9 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, Nonnull
 {
     setObjectName("LadybirdLocationEdit");
     setMinimumHeight(28);
+#if defined(AK_OS_WINDOWS)
+    setFont(ChromeStyle::address_field_font());
+#endif
     update_chrome_style();
 
     m_focus_ring_effect = new FocusRingEffect(this);
@@ -497,7 +495,7 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, Nonnull
     m_completion_title->setObjectName("LadybirdLocationCompletionTitle");
     m_completion_title->setAttribute(Qt::WA_TransparentForMouseEvents);
     auto completion_title_font = m_completion_title->font();
-    completion_title_font.setPointSizeF(12);
+    completion_title_font.setPixelSize(12);
     m_completion_title->setFont(completion_title_font);
     m_completion_title->hide();
 
@@ -846,6 +844,8 @@ void LocationEdit::show_autocomplete()
 void LocationEdit::changeEvent(QEvent* event)
 {
     QLineEdit::changeEvent(event);
+    if (event->type() == QEvent::FontChange)
+        update_text_margins();
     if (event->type() == QEvent::ActivationChange) {
         highlight_location();
         // The focus ring only shows in the active window, though the field keeps its focus and its editing session.
@@ -1434,7 +1434,12 @@ void LocationEdit::update_text_margins()
 {
     if (!m_in_use_chips.is_empty())
         fit_in_use_chips();
-    setTextMargins(m_text_leading_margin, 0, trailing_text_margin(), 0);
+    // QLineEdit centers the line of the font, which in fonts like Segoe UI has more room above the letters than below, so
+    // the text looks low. A margin below it moves the text up by half as much, to center its capital letters.
+    QFontMetricsF const metrics(font(), this);
+    auto capitals_below_center = metrics.ascent() - (metrics.capHeight() + metrics.height()) / 2;
+    auto bottom_margin = max(qRound(capitals_below_center * 2), 0);
+    setTextMargins(m_text_leading_margin, 0, trailing_text_margin(), bottom_margin);
 }
 
 int LocationEdit::trailing_text_margin() const

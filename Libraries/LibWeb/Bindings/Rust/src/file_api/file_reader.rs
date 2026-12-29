@@ -24,7 +24,7 @@ use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
 use super::blob::AnyBlob;
 use crate::bindings::conversions::BufferSource;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Ref, Wrappable, allocate, with_temporary_execution_context_and_callbacks};
 use crate::bindings::promise::{TaskId, TaskSource, currently_running_task, queue_a_global_task, remove_tasks};
 use crate::bindings::setlike::WorldEntries;
@@ -105,12 +105,6 @@ pub(crate) struct FileReader {
 impl Wrappable for FileReader {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for FileReader {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -323,10 +317,7 @@ impl FileReader {
 
         // 1. If fr’s state is "loading", throw an InvalidStateError DOMException.
         if this.state.get() == State::Loading {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_utf8("Read already in progress"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "Read already in progress"));
         }
 
         // 2. Set fr’s state to "loading".

@@ -87,13 +87,20 @@ static JsonObject page_json(ExtensionHistoryPage const& page)
     if (page.title.has_value())
         object.set("title"sv, *page.title);
     object.set("visitCount"sv, page.visit_count);
+    object.set("typedCount"sv, page.typed_count);
     object.set("lastVisitTime"sv, page.last_visit_time.milliseconds_since_epoch());
     return object;
 }
 
-static ExtensionHistoryPage page_of(HistoryEntry const& entry)
+ExtensionHistoryPage history_page(HistoryEntry const& entry)
 {
-    return { .url = entry.url, .title = entry.title, .visit_count = entry.visit_count, .last_visit_time = entry.last_visited_time };
+    return {
+        .url = entry.url,
+        .title = entry.title,
+        .visit_count = entry.visit_count,
+        .typed_count = entry.direct_visit_count,
+        .last_visit_time = entry.last_visited_time,
+    };
 }
 
 static Vector<ExtensionHistoryPage> search_history_for_testing(ExtensionHistorySearch const& search)
@@ -101,7 +108,7 @@ static Vector<ExtensionHistoryPage> search_history_for_testing(ExtensionHistoryS
     auto entries = history_store_for_testing().list_entries(search.text, 0, search.max_results, { .visited_since = search.visited_since, .visited_until = search.visited_until, .with_favicons = false, .match_each_word = true });
     Vector<ExtensionHistoryPage> pages;
     for (auto const& entry : entries)
-        pages.append(page_of(entry));
+        pages.append(history_page(entry));
     return pages;
 }
 
@@ -251,20 +258,27 @@ void closed_tabs_changed()
     }
 }
 
-static void fire_history_event(StringView event_name, String const& arguments)
+static void fire_event(StringView permission, StringView event_name, String const& arguments)
 {
     auto name = MUST(String::from_utf8(event_name));
     for (auto const& extension : Application::extension_registry().extensions()) {
-        if (!extension->is_loaded() || !extension->has_api_permission("history"sv))
+        if (!extension->is_loaded() || !extension->has_api_permission(permission))
             continue;
         WebContentPage::for_each_extension_document(*extension, [&](WebContentPage& page, Web::HTML::CrossProcessId document_id) { page.async_deliver_extension_event(document_id, {}, 0, name, arguments); }, WebContentPage::IncludeDocumentsToCommit::Yes);
     }
 }
 
+void bookmark_changed(String const& change_json)
+{
+    Extension::for_each_bookmark_event(change_json, [](StringView name, String const& arguments) {
+        fire_event("bookmarks"sv, name, arguments);
+    });
+}
+
 void history_page_visited(ExtensionHistoryPage const& page)
 {
     if (auto arguments = Extension::history_visited_event(page_json(page).serialized()); arguments.has_value())
-        fire_history_event("history.onVisited"sv, *arguments);
+        fire_event("history"sv, "history.onVisited"sv, *arguments);
 }
 
 void history_pages_removed(bool all_history, Vector<String> const& urls)
@@ -272,11 +286,15 @@ void history_pages_removed(bool all_history, Vector<String> const& urls)
     JsonArray array;
     for (auto const& url : urls)
         array.must_append(url);
-    fire_history_event("history.onVisitRemoved"sv, Extension::history_visit_removed_event(all_history, array.serialized()));
+    fire_event("history"sv, "history.onVisitRemoved"sv, Extension::history_visit_removed_event(all_history, array.serialized()));
 }
 
 String play_ui_for_testing(StringView action, StringView json)
 {
+    if (action == "bookmarks-change"sv) {
+        bookmark_changed(MUST(String::from_utf8(json)));
+        return {};
+    }
     if (action == "bookmarks-set"sv) {
         bookmarks_for_testing() = MUST(String::from_utf8(json));
         return {};
@@ -305,9 +323,10 @@ String play_ui_for_testing(StringView action, StringView json)
     if (action == "history-visit"sv) {
         auto time = UnixDateTime::from_milliseconds_since_epoch(object.get_i64("time"sv).value_or(0));
         auto title = object.get_string("title"sv);
-        store.record_visit(*url, title.has_value() ? Optional<String> { *title } : OptionalNone {}, time);
+        auto transition = object.get_bool("typed"sv).value_or(false) ? HistoryVisitTransition::Omnibox : HistoryVisitTransition::Link;
+        store.record_visit(*url, title.has_value() ? Optional<String> { *title } : OptionalNone {}, time, transition);
         if (auto entry = store.entry_for_url(*url); entry.has_value())
-            history_page_visited(page_of(*entry));
+            history_page_visited(history_page(*entry));
         return {};
     }
     if (action == "history-remove"sv) {

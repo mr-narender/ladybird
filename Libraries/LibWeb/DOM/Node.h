@@ -196,24 +196,13 @@ public:
     bool is_text() const { return type() == NodeType::TEXT_NODE || type() == NodeType::CDATA_SECTION_NODE; }
     bool is_document() const { return type() == NodeType::DOCUMENT_NODE; }
     bool is_comment() const { return type() == NodeType::COMMENT_NODE; }
-    bool is_document_fragment() const { return type() == NodeType::DOCUMENT_FRAGMENT_NODE; }
     bool is_attribute() const { return type() == NodeType::ATTRIBUTE_NODE; }
     bool is_shadow_root() const { return fast_is<ShadowRoot>(); }
 
     bool is_svg_element() const { return fast_is<SVG::SVGElement>(); }
-    bool is_svg_marker_element() const { return fast_is<SVG::SVGMarkerElement>(); }
-    bool is_svg_mask_element() const { return fast_is<SVG::SVGMaskElement>(); }
-    bool is_svg_script_element() const { return fast_is<SVG::SVGScriptElement>(); }
     bool is_svg_style_element() const { return fast_is<SVG::SVGStyleElement>(); }
-    bool is_svg_svg_element() const { return fast_is<SVG::SVGSVGElement>(); }
-    bool is_svg_gradient_element() const { return fast_is<SVG::SVGGradientElement>(); }
-    bool is_svg_pattern_element() const { return fast_is<SVG::SVGPatternElement>(); }
-    bool is_svg_clip_path_element() const { return fast_is<SVG::SVGClipPathElement>(); }
     bool is_svg_geometry_element() const { return fast_is<SVG::SVGGeometryElement>(); }
-    bool is_svg_filter_element() const { return fast_is<SVG::SVGFilterElement>(); }
     bool is_mathml_anchor_element() const { return fast_is<MathML::MathMLAnchorElement>(); }
-
-    bool in_a_document_tree() const;
 
     // NOTE: This is intended for the JS bindings.
     u16 node_type() const { return (u16)m_core.node_type; }
@@ -232,10 +221,8 @@ public:
     bool is_html_button_element() const { return fast_is<HTML::HTMLButtonElement>(); }
     bool is_html_input_element() const { return fast_is<HTML::HTMLInputElement>(); }
     bool is_html_link_element() const { return fast_is<HTML::HTMLLinkElement>(); }
-    bool is_html_script_element() const { return fast_is<HTML::HTMLScriptElement>(); }
     bool is_html_style_element() const { return fast_is<HTML::HTMLStyleElement>(); }
     bool is_html_iframe_element() const { return fast_is<HTML::HTMLIFrameElement>(); }
-    bool is_html_textarea_element() const { return fast_is<HTML::HTMLTextAreaElement>(); }
     bool is_html_menu_element() const { return fast_is<HTML::HTMLMenuElement>(); }
     bool is_html_olist_element() const { return fast_is<HTML::HTMLOListElement>(); }
     bool is_html_ulist_element() const { return fast_is<HTML::HTMLUListElement>(); }
@@ -252,8 +239,6 @@ public:
     WebIDL::ExceptionOr<GC::Ref<Node>> remove_child(GC::Ref<Node>);
 
     void insert_before(GC::Ref<Node> node, GC::Ptr<Node> child, bool suppress_observers = false);
-    void parser_insert_before(GC::Ref<Node> node, GC::Ptr<Node> child);
-    void parser_append_child(GC::Ref<Node> node) { parser_insert_before(node, nullptr); }
     void remove(bool suppress_observers = false);
     void remove_all_children(bool suppress_observers = false);
 
@@ -270,7 +255,6 @@ public:
     u16 compare_document_position(GC::Ptr<Node> other);
 
     bool is_before(Node const&) const;
-    bool is_following(Node const&) const;
 
     WebIDL::ExceptionOr<GC::Ref<Node>> replace_child(GC::Ref<Node> node, GC::Ref<Node> child);
 
@@ -308,8 +292,6 @@ public:
 
     Element const* enclosing_link_element() const;
 
-    Utf16String child_text_content() const;
-
     Node& shadow_including_root();
     Node const& shadow_including_root() const
     {
@@ -325,8 +307,6 @@ public:
 
     bool is_connected() const { return m_core.flags & RustFFI::NODE_IS_CONNECTED; }
 
-    bool is_tracked_by_style_engine() const;
-
     // The node's identity in its document's style engine, which only an element, a text node, a shadow root or a
     // document takes.
     [[nodiscard]] CSS::StyleNodeID style_node_id() const { return m_core.style_node_id; }
@@ -334,13 +314,7 @@ public:
     // Whether this subtree waits to take its place in the style engine's tree, and whether a shadow-including
     // descendant's subtree does. See CSS::take_in_pending_style_arrivals().
     bool style_arrival_pending() const { return m_core.cpp_flags.style_arrival_pending; }
-    void set_style_arrival_pending(bool value) { m_core.cpp_flags.style_arrival_pending = value; }
     bool descendant_style_arrival_pending() const { return m_core.cpp_flags.descendant_style_arrival_pending; }
-    void set_descendant_style_arrival_pending(bool value) { m_core.cpp_flags.descendant_style_arrival_pending = value; }
-    // Whether this element arrived alone in a display:none subtree, its children waiting to arrive until something
-    // could observe them. See CSS::take_in_pending_style_arrivals().
-    void set_child_style_arrivals_wait(bool value) { m_core.cpp_flags.child_style_arrivals_wait = value; }
-
     // OPTIMIZATION: Ancestor walks and removals ask this of every node they pass, and almost none are assigned to a slot,
     //               so a node of any kind answers it without finding the core that holds its assigned slot.
     bool has_assigned_slot() const { return m_core.cpp_flags.has_assigned_slot; }
@@ -427,9 +401,7 @@ public:
     void serialize_tree_as_json(JsonObjectSerializer<Utf16StringBuilder>&) const;
     IterationDecision serialize_child_as_json(JsonArraySerializer<Utf16StringBuilder>& children_array, Node const& child) const;
 
-    bool is_shadow_including_descendant_of(Node const&) const;
     bool is_shadow_including_inclusive_descendant_of(Node const&) const;
-    bool is_shadow_including_ancestor_of(Node const&) const;
     bool is_shadow_including_inclusive_ancestor_of(Node const&) const;
 
     [[nodiscard]] UniqueNodeID unique_id() const;
@@ -438,17 +410,11 @@ public:
     // NB: Empty if the steps threw.
     Optional<Utf16String> serialize_fragment(HTML::RequireWellFormed, FragmentSerializationMode = FragmentSerializationMode::Inner) const;
 
-    void replace_all(GC::Ptr<Node>);
-
     bool is_uninteresting_whitespace_node() const;
 
     Utf16String debug_description() const;
 
     size_t length() const;
-
-    // NB: libweb_rust keeps the registered observer list in the rare data and queues the mutation records, see
-    //     Rust/src/dom/mutation_observers.rs.
-    bool has_registered_observers() const { return m_core.flags & RustFFI::NODE_HAS_REGISTERED_OBSERVERS; }
 
     // https://dom.spec.whatwg.org/#concept-shadow-including-inclusive-descendant
     template<typename Callback>
@@ -457,17 +423,6 @@ public:
     // https://dom.spec.whatwg.org/#concept-shadow-including-descendant
     template<typename Callback>
     TraversalDecision for_each_shadow_including_descendant(Callback);
-
-    template<typename Predicate>
-    requires requires(Predicate& predicate, Node const& node) { { predicate(node) } -> ConvertibleTo<bool>; }
-    Node const* find_in_shadow_including_ancestry(Predicate&& predicate) const
-    {
-        for (Node const* it = this; it; it = it->parent_or_shadow_host_node()) {
-            if (predicate(*it))
-                return it;
-        }
-        return nullptr;
-    }
 
     // https://www.w3.org/TR/accname-1.2/#mapping_additional_nd_name
 
@@ -523,7 +478,6 @@ protected:
         RustFFI::NodeCore m_core;
     };
 
-    void set_core_flag(u8 flag, bool value) { m_core.flags = static_cast<u8>(value ? (m_core.flags | flag) : (m_core.flags & ~flag)); }
     // Which narrower rebuilds the layout tree update marks collected so far still permit.
     enum LayoutTreeUpdateReuseReason : u8 {
         ChildListInsertion = 1,

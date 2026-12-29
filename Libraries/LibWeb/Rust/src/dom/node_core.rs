@@ -1076,6 +1076,9 @@ pub struct DocumentCore {
     lifecycle_flags: Cell<u8>,
     /// https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event
     pub(super) has_scheduled_selectionchange_event: Cell<bool>,
+    pub(crate) observes_removals: Cell<bool>,
+    /// Whether a content filter took a class or an attribute off an element of the document.
+    pub(crate) changed_by_content_blocker: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#target-element
     target_element: NodeMember,
     /// https://html.spec.whatwg.org/multipage/semantics.html#pragma-set-default-language
@@ -1302,6 +1305,8 @@ impl DocumentCore {
             visibility_state: Cell::new(DOCUMENT_VISIBILITY_STATE_HIDDEN),
             lifecycle_flags: Cell::new(0),
             has_scheduled_selectionchange_event: Cell::new(false),
+            observes_removals: Cell::new(false),
+            changed_by_content_blocker: Cell::new(false),
             target_element: NodeMember::null(),
             pragma_set_default_language: OptionalStringField::none(),
             http_content_language: OptionalStringField::none(),

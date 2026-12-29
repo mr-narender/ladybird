@@ -404,3 +404,178 @@ fn validate_a_labels_after_mapping() {
     assert!(parse_host("é.xn--4db.1").is_none());
     assert!(parse_host("é.xn--4db").is_some());
 }
+
+#[test]
+fn borrow_an_opaque_url() {
+    let input = "data:text/plain,Hello%20world?x#f";
+    let url = basic_parse_cow(input, BasicParseOptions::new()).unwrap();
+    assert!(url.borrows_input());
+    assert_eq!(url.as_str().as_ptr(), input.as_ptr());
+    assert_eq!(url.into_owned(), parse(input));
+    let url = basic_parse_cow("da\tta:,a b ", BasicParseOptions::new()).unwrap();
+    assert!(!url.borrows_input());
+    assert_eq!(url.as_str(), "data:,a b");
+}
+
+#[test]
+fn borrow_an_unchanged_serialization() {
+    for input in [
+        "https://example.org/a%20b/path?query#fragment",
+        "http://127.0.0.1:8000/",
+        "https://[2001:db8::1]/",
+        "ftp://user:password@host:123/file",
+        "ws://host/?#",
+        "blob:https://example.org/uuid",
+        "data:,hello",
+        "custom://Example/Path#hash",
+    ] {
+        let parsed = basic_parse_cow(input, BasicParseOptions::new()).unwrap();
+        assert!(parsed.borrows_input(), "{input}");
+        assert_eq!(parsed.as_str().as_ptr(), input.as_ptr());
+        assert_eq!(parsed.as_str(), input);
+        assert_eq!(parsed.into_owned(), parse(input));
+    }
+}
+
+#[test]
+fn rewritten_serializations_own_their_bytes() {
+    for (input, expected) in [
+        ("https://example.org?q#f", "https://example.org/?q#f"),
+        ("http://User:A:B@Foo:080/a", "http://User:A%3AB@foo/a"),
+        ("https://a@b:c@d:00444", "https://a%40b:c@d:444/"),
+        ("http://0/a", "http://0.0.0.0/a"),
+        ("http://u@0/a?q#f", "http://u@0.0.0.0/a?q#f"),
+        ("http://0x7f.01:00000/", "http://127.0.0.1:0/"),
+        ("https://[ABCD:0:0:1:0:0:2:3]/", "https://[abcd::1:0:0:2:3]/"),
+        (" \x01Ht\ntPs://E\txamPle.org\r/abc ", "https://example.org/abc"),
+        ("file://localhost/c|/../a%3Fb", "file:///c:/a%3Fb"),
+        ("custom:/a/..//x", "custom:/.//x"),
+        ("data:a  ?b#c", "data:a %20?b#c"),
+    ] {
+        let url = basic_parse_cow(input, BasicParseOptions::new()).unwrap();
+        assert!(!url.borrows_input(), "{input}");
+        assert_eq!(url.as_str(), expected);
+        assert_eq!(url.components(), parse(expected).components());
+    }
+}
+
+#[test]
+fn relative_references_inherit_the_right_prefix() {
+    for (base, input, expected) in [
+        ("https://u:p@h:99/a/b/c?q#f", ".././../d?#g", "https://u:p@h:99/d?#g"),
+        ("https://h/a/b/c?q#f", "..%2f/../%2E./d", "https://h/a/d"),
+        ("https://h/a//c?q#f", "../", "https://h/a/"),
+        ("https://h/a/b/c?q#f", "https:?Q#", "https://h/a/b/c?Q#"),
+        ("https://h/p?old#x", "?q#needs space", "https://h/p?q#needs%20space"),
+        (
+            "https://h/a/b/c?q#f",
+            " \t#new fragment",
+            "https://h/a/b/c?q#new%20fragment",
+        ),
+        ("file:///c:/a/b", "//0/a", "file://0.0.0.0/a"),
+        ("file:///c:/a/b", "/d", "file:///c:/d"),
+        ("file:///c:/a/b", "/D|/d", "file:///D:/d"),
+        ("file:///c:/a/b", "../../../d", "file:///c:/d"),
+        ("custom:/.//x", "z", "custom:/.//z"),
+        ("custom:/.//x", "/z", "custom:/z"),
+        ("custom:p?x#f", "#", "custom:p?x#"),
+    ] {
+        let base = parse(base);
+        let url = basic_parse(input, BasicParseOptions::new().base_url(&base)).unwrap();
+        assert_eq!(url.as_str(), expected, "base {base:?} reference {input}");
+        assert_eq!(url.components(), parse(expected).components());
+    }
+    let base = parse("opaque:value");
+    for reference in ["", "?", "/path", "../x"] {
+        assert!(basic_parse(reference, BasicParseOptions::new().base_url(&base)).is_none());
+    }
+}
+
+#[test]
+fn credentials_and_network_references() {
+    let base = parse("https://a:b@old:82/a?b#c");
+    for (input, expected) in [
+        ("//////////host/path", "https://host/path"),
+        ("//////////@host:00443/a/../b", "https://host/b"),
+        ("//////////127.1:00444/a", "https://127.0.0.1:444/a"),
+        ("//u@v:p@host/a", "https://u%40v:p@host/a"),
+        ("//u @v:@host", "https://u%20%40v@host/"),
+        ("//:p:q@127.1:00443", "https://:p%3Aq@127.0.0.1/"),
+        ("//\tu\n:\rp@host\\..\\x", "https://u:p@host/x"),
+        ("/\\//host/../../x", "https://host/x"),
+        ("//0.0.0.0\r/../", "https://0.0.0.0/"),
+        ("wss://\t@z/new", "wss://z/new"),
+        ("file://d:/..", "file:///d:/"),
+        ("custom://É/a\\b", "custom://%C3%89/a\\b"),
+    ] {
+        let parsed = basic_parse(input, BasicParseOptions::new().base_url(&base)).unwrap();
+        assert_eq!(parsed.as_str(), expected, "{input:?}");
+        assert_eq!(parsed.components(), parse(expected).components());
+    }
+}
+
+#[test]
+fn input_storage_and_transcoding_boundaries() {
+    use ak::Utf16StringUnits;
+    for length in [
+        0, 1, 15, 16, 31, 32, 63, 64, 127, 224, 238, 239, 240, 241, 242, 243, 244, 245, 255, 256, 257, 512,
+    ] {
+        let prefix = format!("https://host/{}", "a".repeat(length));
+        let expected = parse(&format!("{prefix}é?q=ñ#ÿ"));
+        let mut bytes = prefix.clone().into_bytes();
+        bytes.extend_from_slice(b"\xe9?q=\xf1#\xff");
+        assert_eq!(
+            basic_parse(Utf16StringUnits::Latin1(&bytes), Default::default()).unwrap(),
+            expected
+        );
+        let mut units: Vec<_> = prefix.encode_utf16().collect();
+        units.extend([0xd800, b'?' as u16, 0xd83d, 0xde00, b'#' as u16, 0xdc00]);
+        let actual = basic_parse(Utf16StringUnits::Utf16(&units), Default::default()).unwrap();
+        assert_eq!(actual.as_str(), format!("{prefix}%EF%BF%BD?%F0%9F%98%80#%EF%BF%BD"));
+    }
+}
+
+#[test]
+fn validation_shortcuts_agree_with_the_parser() {
+    use ak::Utf16StringUnits;
+    let network = parse("https://a/b?c#d");
+    let opaque = parse("data:,example");
+    fn check(units: Utf16StringUnits<'_>, base: Option<&Url>) {
+        let options = base.map_or_else(BasicParseOptions::new, |url| BasicParseOptions::new().base_url(url));
+        if let Some(result) = super::parser::can_parse_prefix(units, options.base_url.as_ref()) {
+            assert_eq!(basic_parse(units, options).is_some(), result);
+        }
+    }
+    for base in [None, Some(&network), Some(&opaque)] {
+        for input in [
+            "",
+            "#",
+            "?",
+            "./",
+            ".",
+            "a/b",
+            "/\\[invalid",
+            "/\t/[",
+            "\\\r\\[",
+            "//:1",
+            "x\t:opaque",
+            "http://exaMPLE.test:8080/?#",
+            "https://[::1]:65536/",
+            "http://example.test:ab@other",
+            "https://1.2.3.256/",
+            "http://x.a8/",
+            "https://xn--/",
+            "https://a/é#x",
+            "https://é.invalid/ß",
+            "wss://x:00080",
+            &format!("http://{}:65536/界", "a".repeat(75)),
+            &format!("{}:value", "a".repeat(70)),
+        ] {
+            if input.is_ascii() {
+                check(Utf16StringUnits::Ascii(input.as_bytes()), base);
+            }
+            check(Utf16StringUnits::Latin1(input.as_bytes()), base);
+            check(Utf16StringUnits::Utf16(&input.encode_utf16().collect::<Vec<_>>()), base);
+        }
+    }
+}

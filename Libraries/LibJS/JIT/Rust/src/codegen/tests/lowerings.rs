@@ -222,6 +222,17 @@ fn argument(index: u32) -> Operand {
     Operand::from_raw(layout().arguments_base() + index)
 }
 
+/// `r(5) = argument(0)[argument(1)]`
+fn get_element_of_argument(cache: u32) -> Instruction<'static> {
+    Instruction::GetByValue {
+        keyed_feedback: 0,
+        dst: r(5),
+        base: argument(0),
+        property: argument(1),
+        cache,
+    }
+}
+
 /// Gives `snapshot` the runtime of the tests, with slow paths that leave a marker.
 fn set_marker_runtime(snapshot: &mut Snapshot) {
     use OpCode as O;
@@ -384,13 +395,7 @@ fn run_instruction_with(feedback: u8, instruction: Instruction<'static>, argumen
 }
 
 fn compile_instruction(feedback: u8, instruction: Instruction<'static>) -> impl Fn(&[u64]) -> (u64, u64) {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            instruction.clone(),
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_returning_r5(instruction.clone());
     let (snapshot, compiled) = compile_program(&program, |snapshot| {
         snapshot.executables[0].feedback.arith = snapshot.add(&[feedback]);
     });
@@ -678,36 +683,34 @@ fn binary_operations_on_two_operands() {
 fn double_operations_on_values_that_die_at_them() {
     // ((a0 * a1 - a1) / a0, then a1 minus that): each product, difference and quotient dies at the next operation,
     // as its left operand or (last) its right one, whose output then takes its register.
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::Mul {
-                arith_feedback: 0,
-                dst: r(5),
-                lhs: argument(0),
-                rhs: argument(1),
-            },
-            Instruction::Sub {
-                arith_feedback: 1,
-                dst: r(6),
-                lhs: r(5),
-                rhs: argument(1),
-            },
-            Instruction::Div {
-                arith_feedback: 2,
-                dst: r(7),
-                lhs: r(6),
-                rhs: argument(0),
-            },
-            Instruction::Sub {
-                arith_feedback: 3,
-                dst: r(5),
-                lhs: argument(1),
-                rhs: r(7),
-            },
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Enter,
+        Instruction::Mul {
+            arith_feedback: 0,
+            dst: r(5),
+            lhs: argument(0),
+            rhs: argument(1),
+        },
+        Instruction::Sub {
+            arith_feedback: 1,
+            dst: r(6),
+            lhs: r(5),
+            rhs: argument(1),
+        },
+        Instruction::Div {
+            arith_feedback: 2,
+            dst: r(7),
+            lhs: r(6),
+            rhs: argument(0),
+        },
+        Instruction::Sub {
+            arith_feedback: 3,
+            dst: r(5),
+            lhs: argument(1),
+            rhs: r(7),
+        },
+        Instruction::Return { value: r(5) },
+    ]);
     let (snapshot, compiled) = compile_program(&program, |snapshot| {
         snapshot.executables[0].feedback.arith = snapshot.add(&[crate::snapshot::arith_feedback::DOUBLE; 4]);
     });
@@ -878,17 +881,15 @@ fn updates() {
                     dst: r(5),
                 }
             };
-            let program = assemble(|_| {
-                vec![
-                    Instruction::Enter,
-                    Instruction::Mov {
-                        dst: r(5),
-                        src: argument(0),
-                    },
-                    instruction.clone(),
-                    Instruction::Return { value: r(5) },
-                ]
-            });
+            let program = assemble_without_labels(vec![
+                Instruction::Enter,
+                Instruction::Mov {
+                    dst: r(5),
+                    src: argument(0),
+                },
+                instruction.clone(),
+                Instruction::Return { value: r(5) },
+            ]);
             let result = run(&program);
             assert_eq!(result, expected, "{delta:+} of {value:#x} with feedback {feedback:#x}");
 
@@ -907,17 +908,15 @@ fn updates() {
                 }
             };
             let postfix = |returned: Operand| {
-                assemble(|_| {
-                    vec![
-                        Instruction::Enter,
-                        Instruction::Mov {
-                            dst: r(5),
-                            src: argument(0),
-                        },
-                        instruction.clone(),
-                        Instruction::Return { value: returned },
-                    ]
-                })
+                assemble_without_labels(vec![
+                    Instruction::Enter,
+                    Instruction::Mov {
+                        dst: r(5),
+                        src: argument(0),
+                    },
+                    instruction.clone(),
+                    Instruction::Return { value: returned },
+                ])
             };
             let result = run(&postfix(r(5)));
             assert_eq!(
@@ -941,33 +940,26 @@ fn updates() {
 fn slow_paths_preserve_registers() {
     // r6 and r7 live across the Add in registers, and keep them when the Add
     // takes its slow path.
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::Mov {
-                dst: r(6),
-                src: argument(1),
-            },
-            Instruction::AddRhsInt32 {
-                arith_feedback: 0,
-                dst: r(7),
-                lhs: argument(1),
-                rhs: 1,
-            },
-            Instruction::Add {
-                arith_feedback: 0,
-                dst: r(5),
-                lhs: argument(0),
-                rhs: r(6),
-            },
-            Instruction::NewArray {
-                dst: l(0),
-                element_count: 3,
-                elements: crate::test_zone().alloc_slice_copy(&[r(5), r(6), r(7)]),
-            },
-            Instruction::Return { value: l(0) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Enter,
+        Instruction::Mov {
+            dst: r(6),
+            src: argument(1),
+        },
+        Instruction::AddRhsInt32 {
+            arith_feedback: 0,
+            dst: r(7),
+            lhs: argument(1),
+            rhs: 1,
+        },
+        add(r(5), argument(0), r(6)),
+        Instruction::NewArray {
+            dst: l(0),
+            element_count: 3,
+            elements: crate::test_zone().alloc_slice_copy(&[r(5), r(6), r(7)]),
+        },
+        Instruction::Return { value: l(0) },
+    ]);
     let add_pc = program.offsets[3];
     // The fast path: 2 + 40 + 40 + 41.
     let (result, _) = run_program(&program, &[value::int32(2), value::int32(40)], |_| {});
@@ -1026,6 +1018,10 @@ fn comparison(comparison: Comparison, lhs: u64, rhs: u64, rhs_is_immediate: bool
         Comparison::StrictlyInequals => equal(false).map(|equal| !equal),
         Comparison::LooselyEquals => equal(true),
         Comparison::LooselyInequals => equal(true).map(|equal| !equal),
+        _ if tag(lhs) == STRING_TAG && tag(rhs) == STRING_TAG => {
+            // The fake string order compares their addresses. Both tags are the same.
+            Some(comparison.compare_int32(lhs.cmp(&rhs) as i32, 0))
+        }
         _ => Some(relation(number(lhs)?, number(rhs)?)),
     }
 }
@@ -1536,33 +1532,22 @@ fn object_value(object: &[u64]) -> u64 {
 }
 
 fn get_by_value(base: u64, index: u64) -> u64 {
-    run_instruction(
-        Instruction::GetByValue {
-            keyed_feedback: 0,
-            dst: r(5),
-            base: argument(0),
-            property: argument(1),
-            cache: 0,
-        },
-        &[base, index],
-    )
+    run_instruction(get_element_of_argument(0), &[base, index])
 }
 
 fn put_by_value_program() -> Program {
-    assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::PutByValue {
-                keyed_feedback: 0,
-                base: argument(0),
-                property: argument(1),
-                src: argument(2),
-                kind: 0,
-                cache: 0,
-            },
-            Instruction::Return { value: c(0) },
-        ]
-    })
+    assemble_without_labels(vec![
+        Instruction::Enter,
+        Instruction::PutByValue {
+            keyed_feedback: 0,
+            base: argument(0),
+            property: argument(1),
+            src: argument(2),
+            kind: 0,
+            cache: 0,
+        },
+        Instruction::Return { value: c(0) },
+    ])
 }
 
 /// Runs a PutByValue, and returns how often it took the slow path, or
@@ -1618,19 +1603,7 @@ fn get_by_value_on_arrays() {
 fn arrays_without_storage_pass_the_elements_check_but_have_no_capacity() {
     use crate::code::SiteKind;
 
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::GetByValue {
-                keyed_feedback: 0,
-                dst: r(5),
-                base: argument(0),
-                property: argument(1),
-                cache: 0,
-            },
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_returning_r5(get_element_of_argument(0));
     for kind in [keyed_feedback_bits::PACKED, keyed_feedback_bits::HOLEY] {
         let (snapshot, compiled) = compile_program(&program, |snapshot| {
             snapshot.executables[0].feedback.keyed = snapshot.add(&[KeyedFeedbackSnapshot {
@@ -1718,27 +1691,25 @@ fn typed_array_accesses_with_constant_indices() {
         for index in [0, 2, 3, -1, i32::MAX, i32::MIN] {
             let mut data = vec![0u8; 32];
             let array = fake_typed_array(kind, &data, 3);
-            let program = assemble(|_| {
-                vec![
-                    Instruction::Enter,
-                    Instruction::PutByValue {
-                        keyed_feedback: 0,
-                        base: argument(0),
-                        property: c(1),
-                        src: argument(1),
-                        kind: 0,
-                        cache: 0,
-                    },
-                    Instruction::GetByValue {
-                        keyed_feedback: 0,
-                        dst: r(5),
-                        base: argument(0),
-                        property: c(1),
-                        cache: 0,
-                    },
-                    Instruction::Return { value: r(5) },
-                ]
-            });
+            let program = assemble_without_labels(vec![
+                Instruction::Enter,
+                Instruction::PutByValue {
+                    keyed_feedback: 0,
+                    base: argument(0),
+                    property: c(1),
+                    src: argument(1),
+                    kind: 0,
+                    cache: 0,
+                },
+                Instruction::GetByValue {
+                    keyed_feedback: 0,
+                    dst: r(5),
+                    base: argument(0),
+                    property: c(1),
+                    cache: 0,
+                },
+                Instruction::Return { value: r(5) },
+            ]);
             // NB: Accesses speculated on the elements kind take constant
             //     indices as constants, and exit out of bounds.
             let (result, machine) = run_program_with_snapshot(
@@ -1964,20 +1935,18 @@ impl FakeKeySnapshot {
 
 /// The program running ObjectPropertyIteratorNext with the arguments, which ends with `written`.
 fn property_iterator_next_program(written: Operand) -> Program {
-    assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::ObjectPropertyIteratorNext {
-                dst_value: r(5),
-                dst_done: r(6),
-                receiver: argument(0),
-                keys: argument(1),
-                cursor: argument(2),
-            },
-            // NB: Unlike Return, End returns the empty value as is.
-            Instruction::End { value: written },
-        ]
-    })
+    assemble_without_labels(vec![
+        Instruction::Enter,
+        Instruction::ObjectPropertyIteratorNext {
+            dst_value: r(5),
+            dst_done: r(6),
+            receiver: argument(0),
+            keys: argument(1),
+            cursor: argument(2),
+        },
+        // NB: Unlike Return, End returns the empty value as is.
+        Instruction::End { value: written },
+    ])
 }
 
 /// Runs ObjectPropertyIteratorNext with `receiver`, `keys` and `cursor`,
@@ -2134,7 +2103,7 @@ fn run_with_environments(
     variable: &FakeEnvironment,
     exits: &[(usize, ExitKind)],
 ) -> JitResult {
-    let program = assemble(|_| instructions.clone());
+    let program = assemble_without_labels(instructions);
     let exit_sites = exits
         .iter()
         .map(|(index, kind)| (program.offsets[*index], *kind))
@@ -2288,13 +2257,7 @@ impl FakeGlobals {
     }
 
     fn run(&self, instruction: Instruction<'static>, arguments: &[u64]) -> (JitResult, u64) {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                instruction.clone(),
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(instruction.clone());
         let (result, machine) = run_program(&program, arguments, |machine| {
             machine.frame[4] = self.executable.as_ptr() as u64;
             machine.vm[VM_CURRENT_REALM_WORD] = self.realm.as_ptr() as u64;
@@ -2381,13 +2344,7 @@ fn run_with_global_cache(
     cache: crate::snapshot::GlobalCacheSnapshot,
     serial: u64,
 ) -> JitResult {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            instruction.clone(),
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_returning_r5(instruction.clone());
     // NB: The code accesses the global variables directly, without the
     //     realm or the executable's caches.
     let (result, _) = run_program_with_snapshot(
@@ -2427,6 +2384,7 @@ fn global_variables_the_snapshot_knows() {
     let value_of = |bits: u64| GlobalValueSnapshot {
         bits,
         cell: None,
+        is_plain_object: false,
         intrinsic: None,
         inline_executable: None,
         typed_array: None,
@@ -2571,23 +2529,21 @@ fn instance_of_global_functions_walks_prototype_chains() {
     );
     let (function_value, function_shape) = (object_value(&function.object), function.shape.as_ptr() as u64);
 
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::GetGlobal {
-                value_feedback: 0,
-                dst: r(5),
-                identifier: crate::bytecode::IdentifierTableIndex(0),
-                cache: 1,
-            },
-            Instruction::InstanceOf {
-                dst: r(6),
-                lhs: argument(0),
-                rhs: r(5),
-            },
-            Instruction::Return { value: r(6) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Enter,
+        Instruction::GetGlobal {
+            value_feedback: 0,
+            dst: r(5),
+            identifier: crate::bytecode::IdentifierTableIndex(0),
+            cache: 1,
+        },
+        Instruction::InstanceOf {
+            dst: r(6),
+            lhs: argument(0),
+            rhs: r(5),
+        },
+        Instruction::Return { value: r(6) },
+    ]);
     let globals = FakeGlobals::new();
     let run = |value: u64, shape: u64| {
         let caches = [
@@ -2600,6 +2556,7 @@ fn instance_of_global_functions_walks_prototype_chains() {
                     bits: function_value,
                     inline_executable: None,
                     cell: None,
+                    is_plain_object: false,
                     intrinsic: None,
                     typed_array: None,
                     has_instance: Some(OrdinaryHasInstanceSnapshot {
@@ -2646,17 +2603,11 @@ fn instance_of_global_functions_walks_prototype_chains() {
 
 #[test]
 fn modulo_of_random_int32_values() {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            binary_instruction(
-                BinaryOp::Mod,
-                OperationInput::Operand(argument(0)),
-                OperationInput::Operand(argument(1)),
-            ),
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_returning_r5(binary_instruction(
+        BinaryOp::Mod,
+        OperationInput::Operand(argument(0)),
+        OperationInput::Operand(argument(1)),
+    ));
     let mut snapshot = crate::builder::tests::snapshot_for(&program, layout());
     set_marker_runtime(&mut snapshot);
     snapshot.executables[0].feedback.arith = snapshot.add(&[INT32_RESULTS_FEEDBACK]);
@@ -2699,13 +2650,11 @@ fn modulo_of_random_int32_values() {
 fn checks_take_the_slow_path_only_when_they_fail() {
     let object = u64::from(value::OBJECT_TAG) << 48 | 0x1000;
     let slow_paths = |instruction: Instruction<'static>, argument: u64| {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                instruction.clone(),
-                Instruction::Return { value: c(1) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            Instruction::Enter,
+            instruction.clone(),
+            Instruction::Return { value: c(1) },
+        ]);
         let pc = program.offsets[1];
         let exits = |snapshot: &mut Snapshot| {
             snapshot.executables[0].exit_sites = snapshot.add(&[(pc, ExitKind::Uninitialized)]);
@@ -2754,13 +2703,11 @@ fn checks_take_the_slow_path_only_when_they_fail() {
         );
     }
 
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::ThrowIfTDZ { src: argument(0) },
-            Instruction::Return { value: c(1) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Enter,
+        Instruction::ThrowIfTDZ { src: argument(0) },
+        Instruction::Return { value: c(1) },
+    ]);
     let (result, machine) = run_program(&program, &[value::EMPTY], |_| {});
     assert_eq!(result.status, RESUME);
     assert_eq!(machine.vm[VM_SLOW_PUTS_WORD], 0);
@@ -2984,13 +2931,7 @@ impl FakeCachedObject {
         arguments: &[u64],
         prototypes: PrimitivePrototypes,
     ) -> (JitResult, u64) {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                instruction.clone(),
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(instruction.clone());
         let (result, machine) = run_program_with_snapshot(
             &program,
             arguments,
@@ -3066,17 +3007,11 @@ impl FakeCachedObject {
 #[test]
 fn compiled_get_by_id_follows_changes_to_the_cache_word() {
     let mut fake = FakeCachedObject::new(&[value::int32(10), value::int32(11)]);
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::GetById {
-                dst: r(5),
-                base: argument(0),
-                property: crate::bytecode::PropertyKeyTableIndex(0),
-                cache: 1,
-            },
-            Instruction::Return { value: r(5) },
-        ]
+    let program = assemble_returning_r5(Instruction::GetById {
+        dst: r(5),
+        base: argument(0),
+        property: crate::bytecode::PropertyKeyTableIndex(0),
+        cache: 1,
     });
     let (snapshot, compiled) = compile_program(&program, |snapshot| {
         snapshot.executables[0].property_caches_address = fake.caches.as_ptr() as u64;
@@ -3222,17 +3157,11 @@ fn run_direct_getter(
 ) -> (JitResult, Machine) {
     use crate::builder::tests::property_access::{add_caches, cache, own};
     use crate::snapshot::{AccessorFunctionSnapshot, CellId, NativeCallTarget, PropertyCacheEntryType};
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::GetById {
-                dst: r(5),
-                base: argument(0),
-                property: crate::bytecode::PropertyKeyTableIndex(0),
-                cache: 1,
-            },
-            Instruction::Return { value: r(5) },
-        ]
+    let program = assemble_returning_r5(Instruction::GetById {
+        dst: r(5),
+        base: argument(0),
+        property: crate::bytecode::PropertyKeyTableIndex(0),
+        cache: 1,
     });
     run_program_with_snapshot(
         &program,
@@ -3444,19 +3373,7 @@ fn direct_indexed_getters_check_the_class_bounds_and_cache() {
         cached_item: 40,
         cached_index: 44,
     };
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::GetByValue {
-                keyed_feedback: 0,
-                dst: r(5),
-                base: argument(0),
-                property: argument(1),
-                cache: 0,
-            },
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_returning_r5(get_element_of_argument(0));
 
     for fallback in [EXITED, MARKER] {
         let (snapshot, compiled) = compile_program(&program, |snapshot| {
@@ -3864,19 +3781,17 @@ fn put_by_id_calls_native_setters_of_prototypes() {
         native: Some(target),
         direct_call: crate::snapshot::List::empty(),
     });
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::PutById {
-                base: argument(0),
-                property: crate::bytecode::PropertyKeyTableIndex(0),
-                src: argument(1),
-                kind: 0,
-                cache: 1,
-            },
-            Instruction::Return { value: c(0) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Enter,
+        Instruction::PutById {
+            base: argument(0),
+            property: crate::bytecode::PropertyKeyTableIndex(0),
+            src: argument(1),
+            kind: 0,
+            cache: 1,
+        },
+        Instruction::Return { value: c(0) },
+    ]);
     let (result, machine) = run_program_with_snapshot(
         &program,
         &[fake.value(), value::int32(42)],
@@ -4050,19 +3965,7 @@ fn get_by_value_of_string_characters() {
         0x10_0000 + 64 * character as u64
     })));
     let get = |base: u64, index: u64| {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::GetByValue {
-                    keyed_feedback: 0,
-                    dst: r(5),
-                    base: argument(0),
-                    property: argument(1),
-                    cache: 0,
-                },
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(get_element_of_argument(0));
         let (result, _) = run_program_with_snapshot(
             &program,
             &[base, index],
@@ -4107,19 +4010,7 @@ fn get_by_value_of_string_characters() {
     let table = fake_string_data(&units, false) - 3 * 8;
     let static_string = with_length(fake_string_with_storage(3 << 8 | 0x81, false), units.len() as u32);
     let get_static = |index: u64, table: u64| {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::GetByValue {
-                    keyed_feedback: 0,
-                    dst: r(5),
-                    base: argument(0),
-                    property: argument(1),
-                    cache: 0,
-                },
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(get_element_of_argument(0));
         let (result, _) = run_program_with_snapshot(
             &program,
             &[static_string, index],
@@ -4192,13 +4083,7 @@ fn string_character_builtin_calls() {
     })));
     let call = |code_unit: bool, callee: u64, this_value: u64, index: u64| {
         let instruction = builtin_call(argument(1), vec![argument(2)]);
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                instruction.clone(),
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(instruction.clone());
         let (result, _) = run_program_with_snapshot(
             &program,
             &[callee, this_value, index],
@@ -4319,13 +4204,7 @@ fn math_builtin_calls() {
     // NB: Where the code exited before, it calls the slow path instead.
     let call_with = |builtin: Builtin, callee: u64, argument_value: u64, exited: bool| {
         let instruction = builtin_call(argument(2), vec![argument(1)]);
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                instruction.clone(),
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(instruction.clone());
         let pc = program.offsets[1];
         let (result, _) = run_program_with_snapshot(
             &program,
@@ -4612,13 +4491,7 @@ fn date_now_calls() {
     let date_now = fake_function(None);
     let call = |callee: u64| {
         let instruction = builtin_call(argument(1), vec![]);
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                instruction.clone(),
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(instruction.clone());
         let (result, _) = run_program_with_snapshot(
             &program,
             &[callee, value::UNDEFINED],
@@ -4652,13 +4525,7 @@ fn call_date_intrinsic(
     exited: bool,
 ) -> u64 {
     let instruction = builtin_call(argument(1), vec![]);
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            instruction.clone(),
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_returning_r5(instruction.clone());
     let pc = program.offsets[1];
     let (result, _) = run_program_with_snapshot(
         &program,
@@ -4767,13 +4634,7 @@ fn math_random_calls() {
     let callee = u64::from(value::OBJECT_TAG) << 48 | function.as_ptr() as u64;
     let draw = || {
         let instruction = builtin_call(argument(0), vec![]);
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                instruction.clone(),
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(instruction.clone());
         let (result, _) = run_program_with_snapshot(
             &program,
             &[callee],
@@ -4824,13 +4685,7 @@ fn math_hypot_calls() {
     let call_with = |order: &[u32], first: u64, second: u64| {
         let arguments = order.iter().map(|&index| argument(index)).collect();
         let instruction = builtin_call(argument(0), arguments);
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                instruction.clone(),
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(instruction.clone());
         let (result, _) = run_program_with_snapshot(
             &program,
             &[callee, first, second],
@@ -4885,13 +4740,7 @@ fn math_function_calls() {
             vec![argument(1)]
         };
         let instruction = builtin_call(argument(0), arguments);
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                instruction.clone(),
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(instruction.clone());
         let pc = program.offsets[1];
         let (result, _) = run_program_with_snapshot(
             &program,
@@ -5081,13 +4930,7 @@ fn strict_equality_to_a_constant_short_string() {
     let constant = short(b"abc");
     let compile = |comparison| {
         let instruction = compare_instruction(comparison, r(5), argument(0), OperationInput::Operand(c(0)));
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                instruction.clone(),
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(instruction.clone());
         let (snapshot, compiled) = compile_program(&program, |snapshot| {
             snapshot.executables[0].feedback.arith = snapshot.add(&[GENERAL_FEEDBACK]);
             let mut constants = snapshot[snapshot.executables[0].constants].to_vec();
@@ -5158,18 +5001,7 @@ fn short_string_concatenations_through_the_fly_string_cache() {
     ];
     let large_numbers_address = large_numbers.as_ptr() as u64;
     let concatenate = |lhs: u64, rhs: u64| {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::Add {
-                    arith_feedback: 0,
-                    dst: r(5),
-                    lhs: argument(0),
-                    rhs: argument(1),
-                },
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(add(r(5), argument(0), argument(1)));
         let (result, _) = run_program_with_snapshot(
             &program,
             &[lhs, rhs],
@@ -5246,15 +5078,9 @@ fn typeof_of_every_kind_of_value() {
         function: 8,
     };
     let type_of = |value: u64| {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::Typeof {
-                    dst: r(5),
-                    src: argument(0),
-                },
-                Instruction::Return { value: r(5) },
-            ]
+        let program = assemble_returning_r5(Instruction::Typeof {
+            dst: r(5),
+            src: argument(0),
         });
         let (result, _) = run_program_with_snapshot(
             &program,
@@ -5300,16 +5126,7 @@ fn named_and_keyed_loads_through_the_vm_keyed_lookup_cache() {
     let index = keyed_cache_index(shape, NAME);
     let (key, other_key) = (FakeKeyString::new(NAME), FakeKeyString::new(0x6001));
     let get = |fake: &FakeCachedObject, key: u64| {
-        let (result, _) = fake.run(
-            Instruction::GetByValue {
-                keyed_feedback: 0,
-                dst: r(5),
-                base: argument(0),
-                property: argument(1),
-                cache: 1,
-            },
-            &[fake.value(), key],
-        );
+        let (result, _) = fake.run(get_element_of_argument(1), &[fake.value(), key]);
         assert_eq!(result.status, RETURNED);
         result.value
     };
@@ -5435,16 +5252,7 @@ fn get_by_value_through_megamorphic_property_caches() {
         data[3] = 8;
         fake.caches[1] = data.as_ptr() as u64 | 2;
         let get = |fake: &FakeCachedObject, key: u64| {
-            let (result, _) = fake.run(
-                Instruction::GetByValue {
-                    keyed_feedback: 0,
-                    dst: r(5),
-                    base: argument(0),
-                    property: argument(1),
-                    cache: 1,
-                },
-                &[fake.value(), key],
-            );
+            let (result, _) = fake.run(get_element_of_argument(1), &[fake.value(), key]);
             assert_eq!(result.status, RETURNED);
             result.value
         };
@@ -5469,17 +5277,7 @@ fn get_by_value_of_numbers_and_booleans_through_property_caches() {
     prototype.caches[1] = prototype.entry.as_ptr() as u64;
     let address = prototype.object.as_ptr() as u64;
     let get = |base: u64, prototypes: PrimitivePrototypes| {
-        let (result, _) = prototype.run_with_prototypes(
-            Instruction::GetByValue {
-                keyed_feedback: 0,
-                dst: r(5),
-                base: argument(0),
-                property: argument(1),
-                cache: 1,
-            },
-            &[base, key],
-            prototypes,
-        );
+        let (result, _) = prototype.run_with_prototypes(get_element_of_argument(1), &[base, key], prototypes);
         assert_eq!(result.status, RETURNED);
         result.value
     };
@@ -5643,16 +5441,7 @@ fn keyed_accesses_of_missing_and_added_properties_through_property_caches() {
         data[6] = key;
     };
     let get = |fake: &FakeCachedObject, key: u64| {
-        let (result, _) = fake.run(
-            Instruction::GetByValue {
-                keyed_feedback: 0,
-                dst: r(5),
-                base: argument(0),
-                property: argument(1),
-                cache: 1,
-            },
-            &[fake.value(), key],
-        );
+        let (result, _) = fake.run(get_element_of_argument(1), &[fake.value(), key]);
         assert_eq!(result.status, RETURNED);
         result.value
     };
@@ -5789,18 +5578,7 @@ fn rope_strings_come_from_the_runtime_without_a_local_free_cell() {
         } else {
             vec![0, 0, 64]
         };
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::Add {
-                    arith_feedback: 0,
-                    dst: r(5),
-                    lhs: argument(0),
-                    rhs: argument(1),
-                },
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(add(r(5), argument(0), argument(1)));
         let (result, machine) = run_program_with_snapshot(
             &program,
             &[lhs, rhs],
@@ -5877,15 +5655,7 @@ fn concatenations_that_are_keys_take_the_strings_the_vm_remembers() {
         let address = block.cell().as_ptr() as u64;
         let mut free_list = vec![address, address + 64, 64];
         let program = assemble(|_| {
-            let mut instructions = vec![
-                Instruction::Enter,
-                Instruction::Add {
-                    arith_feedback: 0,
-                    dst: r(5),
-                    lhs: argument(0),
-                    rhs: argument(1),
-                },
-            ];
+            let mut instructions = vec![Instruction::Enter, add(r(5), argument(0), argument(1))];
             if key {
                 instructions.push(Instruction::GetByValue {
                     keyed_feedback: 0,

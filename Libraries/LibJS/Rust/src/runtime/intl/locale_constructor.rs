@@ -5,13 +5,10 @@
  */
 
 use ak::Utf16String;
-use libgc_api::Trace;
 
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
-use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{OptionDefault, OptionType, get_option, ordinary_create_from_constructor_of};
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
@@ -24,8 +21,7 @@ use crate::runtime::intl::abstract_operations::{
 };
 use crate::runtime::intl::locale::{Locale, as_locale, get_locale_variants, weekday_to_u_value};
 use crate::runtime::intrinsics::Intrinsics;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class};
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::native_function::{NativeFunction, define_constructor};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::unicode::intl::{self as unicode, Keyword, LocaleID};
@@ -343,61 +339,21 @@ fn make_locale_record(
     Ok(result)
 }
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct LocaleConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    LocaleConstructor,
-    initialize: LocaleConstructor::initialize,
-    call: LocaleConstructor::call,
-    construct: LocaleConstructor::construct
-);
+define_constructor!(LocaleConstructor, Locale, requires_new: "Intl.Locale");
 
 impl LocaleConstructor {
     // 15.1 The Intl.Locale Constructor, https://tc39.es/ecma402/#sec-intl-locale-constructor
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<LocaleConstructor> {
-        realm.create_object(vm, |_| LocaleConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(NAMES.Locale.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         // 14.2.1 Intl.Locale.prototype, https://tc39.es/ecma402/#sec-Intl.Locale.prototype
-        object.define_direct_property(
-            vm,
-            &NAMES.prototype,
-            Value::from_object(realm.intrinsics().intl_locale_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
-        object.define_direct_property(
-            vm,
-            &NAMES.length,
-            Value::from_i32(1),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
-    }
-
-    // 15.1.1 Intl.Locale ( tag [ , options ] ), https://tc39.es/ecma402/#sec-Intl.Locale
-    fn call(_: &NativeFunction, vm: &Vm) -> ThrowCompletionOr<Value> {
-        // 1. If NewTarget is undefined, throw a TypeError exception.
-        vm.throw_completion(
-            ErrorKind::TypeError,
-            ErrorType::ConstructorWithoutNew,
-            &[&"Intl.Locale"],
-        )
+        object.define_constructor_prototype(vm, realm.intrinsics().intl_locale_prototype(vm));
+        object.define_function_length(vm, 1);
     }
 
     // 15.1.1 Intl.Locale ( tag [ , options ] ), https://tc39.es/ecma402/#sec-Intl.Locale
     fn construct(_: &NativeFunction, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
+        // 1. If NewTarget is undefined, throw a TypeError exception.
+        // NB: The call() of define_constructor! does this.
+
         let realm = vm.current_realm().expect("a constructor runs in a realm");
         let names = &NAMES;
 

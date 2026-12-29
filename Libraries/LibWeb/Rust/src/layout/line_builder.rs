@@ -2106,6 +2106,12 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         if !self.ruby_columns.is_empty() && self.line(line_index).fragments[fragment_index].is_ruby_annotation {
             return false;
         }
+        // https://drafts.csswg.org/css-overflow-4/#block-ellipsis
+        // "Setting the block overflow ellipsis's line-height to 0 makes sure that inserting it cannot cause the line's
+        // height to grow"
+        if self.line(line_index).fragments[fragment_index].is_block_ellipsis {
+            return false;
+        }
         // https://quirks.spec.whatwg.org/#the-line-height-calculation-quirk
         // NB: The collapsible whitespace that a line starts or ends with isn't text the line keeps, so in quirks mode,
         //     it has no line height to bring to it either.
@@ -2115,10 +2121,6 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         let fragment = &self.line(line_index).fragments[fragment_index];
         if fragment_index >= text.strut_fragment_start {
             return self.strut_brings_line_height(line_index, Some(text), fragment.style_source);
-        }
-        // NB: A block ellipsis has the line height of the block container, which only the line's strut brings.
-        if fragment.is_block_ellipsis {
-            return false;
         }
         text.kept_fragments.contains(&fragment_index) || !Self::is_collapsible_whitespace(fragment)
     }
@@ -2333,6 +2335,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
 
         let current_line_block_size = if line.inline_length_before_block_ellipsis.is_some() {
             line.visible_fragments()
+                .filter(|fragment| !fragment.is_block_ellipsis)
                 .map(|fragment| {
                     if fragment.is_atomic_inline {
                         fragment.box_cells().margin_box_block_size(false)
@@ -2737,6 +2740,102 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         })
     }
 
+    /// Aligns a line that holds only atomic inlines and text directly in the block container, all of them on the
+    /// baseline, as `align_fragments_and_struts_of_line` does.
+    // OPTIMIZATION: With no inline box and no aligned subtree on the line, the line box is as tall as its boxes and the
+    //               strut reach above and below the baseline, and no box needs its ancestors looked at.
+    fn try_align_boxes_on_baseline(&self, line_index: usize, inline_offset: CssPixels) -> Option<LineAlignment> {
+        // NB: A line of text alone is for `try_align_text_on_baseline`.
+        let holds_atomic_inline = self
+            .line(line_index)
+            .fragments
+            .iter()
+            .any(|fragment| fragment.is_atomic_inline);
+        if !holds_atomic_inline || self.outside_marker_line(line_index).is_some() {
+            return None;
+        }
+        let mut line = self.line_mut(line_index);
+        let containing_block = self.context().containing_block;
+        if !line.inline_box_struts.is_empty()
+            || line.direction != direction::LTR
+            || !self.ruby_columns.is_empty()
+            || self.context().atomic_items_are_right_to_left
+            || self.dominant_baseline_is_central()
+            || self.facts(containing_block).document_in_line_height_quirks_mode()
+        {
+            return None;
+        }
+        let is_on_baseline = |fragment: &line_box_fragment::LineBoxFragmentData| {
+            if !fragment.is_atomic_inline {
+                return fragment.style_source == containing_block && self.text_font_for_strut(fragment).is_some();
+            }
+            let style = self.style(fragment.style_source);
+            fragment.takes_part_in_line_alignment()
+                && self.context().parent_node(fragment.style_source) == containing_block
+                && style.vertical_align_is_keyword()
+                && style.vertical_align_keyword() == vertical_align::BASELINE
+        };
+        if !line.fragments.iter().all(is_on_baseline) {
+            return None;
+        }
+
+        let style = self.containing_style();
+        let strut = TextLayoutBounds::for_style(style, style.line_height());
+        let (mut above, mut below) = (strut.ascent, style.line_height() - strut.ascent);
+        // NB: Offsets that may saturate depend on the order they are added up in.
+        let may_saturate = |offset: CssPixels| offset.raw_value().unsigned_abs() > i32::MAX as u32 / 4;
+        let mut any_may_saturate = false;
+        let mut has_text = false;
+        for fragment in &mut line.fragments {
+            // NB: The offset of the fragment counts from the baseline until the line box has one.
+            if fragment.is_atomic_inline {
+                let cells = self.atomic_inline_cells_in_line(fragment);
+                let (baseline, _) = formatting_context::inline_box_baseline(
+                    &self.context().pass,
+                    fragment.layout_node,
+                    &cells,
+                    self.atomic_inline_content_baselines_in_line(fragment),
+                );
+                fragment.baseline = baseline;
+                fragment.block_offset = cells.margin_top + cells.border_box_top(false) - baseline;
+                any_may_saturate |= may_saturate(baseline) || may_saturate(fragment.block_offset);
+                above = above.max(baseline);
+                below = below.max(
+                    fragment.block_offset
+                        + cells.content_block_size
+                        + cells.margin_bottom
+                        + cells.border_box_bottom(false),
+                );
+            } else {
+                has_text = true;
+                let bounds = self.text_layout_bounds(style, fragment.glyphs.as_ref().map(|glyphs| &glyphs.font));
+                above = above.max(bounds.ascent);
+                below = below.max(bounds.descent);
+                fragment.block_offset = CssPixels::default();
+                fragment.baseline = CssPixels::default();
+                Self::set_text_fragment_font_box(fragment, style);
+            }
+        }
+        if any_may_saturate || may_saturate(self.current_block_offset) || may_saturate(above) || may_saturate(below) {
+            return None;
+        }
+
+        let baseline = self.current_block_offset + above;
+        for fragment in &mut line.fragments {
+            fragment.inline_offset += inline_offset;
+            fragment.block_offset += baseline;
+            fragment.accumulated_vertical_shift = CssPixels::default();
+        }
+        Some(LineAlignment {
+            earliest: self.current_block_offset,
+            latest: baseline + below,
+            line_box_baseline: above,
+            has_line_relative_aligned_subtree: false,
+            aligned_subtrees: Vec::new(),
+            first_unshifted_text_baseline: has_text.then_some(above),
+        })
+    }
+
     /// Aligns the fragments of the line at `line_index` within its line box, and finds the extent of that line box.
     fn align_fragments_of_line(
         &self,
@@ -2745,7 +2844,9 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         block_offset: CssPixels,
     ) -> LineAlignment {
         if block_offset == CssPixels::default()
-            && let Some(alignment) = self.try_align_text_on_baseline(line_index, inline_offset)
+            && let Some(alignment) = self
+                .try_align_text_on_baseline(line_index, inline_offset)
+                .or_else(|| self.try_align_boxes_on_baseline(line_index, inline_offset))
         {
             return alignment;
         }

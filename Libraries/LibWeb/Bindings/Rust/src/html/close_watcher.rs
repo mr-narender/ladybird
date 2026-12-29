@@ -21,9 +21,9 @@ use libweb_rust::dom::bindings::{
     register_close_watcher_script_ops,
 };
 
+use crate::bindings::Exception;
 use crate::bindings::WebIdlResult;
-use crate::bindings::dom_node::dom_exception;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::interface::{Ref, Wrappable, allocate, interface_cell, interface_object_ref};
 use crate::bindings::world::{BrandedCallContext, on_main_thread};
@@ -58,12 +58,6 @@ impl Wrappable for CloseWatcher {
     }
 }
 
-impl GetTheParent for CloseWatcher {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
-
 /// Registers how libweb_rust fires the cancel and close events at a CloseWatcher object, which each agent does as it
 /// starts.
 pub(crate) fn register() {
@@ -95,7 +89,7 @@ fn close_watcher_exception(exception: CloseWatcherException) -> crate::bindings:
         CloseWatcherException::NavigableDestroyed => "The iframe has been detached",
         CloseWatcherException::DocumentNotFullyActive => "The document is not fully active.",
     };
-    dom_exception("InvalidStateError", message)
+    Exception::dom("InvalidStateError", message)
 }
 
 impl CloseWatcher {

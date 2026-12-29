@@ -32,6 +32,7 @@ use crate::display_list::placement::{
 };
 use crate::display_list::raster_caches::{RasterCaches, byte_size_of_raster};
 use crate::display_list::storage::{ChunkIndexInList, DisplayListStorage, ListSpan};
+use crate::force_dark::ImageVerdict;
 use crate::host::{
     CanvasAtStart, GlyphRunDraw, Gradient, GradientKind, ImageDraw, ImageFrameSource, ImagePattern, RasterDraw,
     RoundedRect, Stroke, SurfaceDraw,
@@ -46,6 +47,7 @@ use crate::visual_context::{
 use ak::Span;
 use ak::math;
 use libgfx_rust::filter::Filter;
+use libgfx_rust::image_frame::ImageFrameHandle;
 use libgfx_rust::path::Path;
 use libgfx_rust::{
     AffineTransform, CapStyle, Color, CompositingAndBlendingOperator, CornerRadii, CornerRadius, FloatMatrix4x4,
@@ -191,6 +193,13 @@ pub trait ReplayPainter {
         paint: PaintRaster<'_, Self>,
     ) -> Option<Self::Raster>;
     fn draw_raster(&mut self, raster: &Self::Raster, draw: &RasterDraw);
+    /// Paints an image frame on the CPU, whose pixels can be read.
+    fn paint_image_frame(
+        &mut self,
+        size: IntSize,
+        start: CanvasAtStart,
+        paint: PaintRaster<'_, Self>,
+    ) -> Option<ImageFrameHandle>;
     fn fill(&mut self, shape: &Shape<'_>, paint: &Paint<'_, Self::Raster>);
     fn stroke(&mut self, shape: &Shape<'_>, stroke: &Stroke<'_>, paint: &Paint<'_, Self::Raster>);
     /// Draws pixels of a surface of the compositor under the canvas's matrix and clip.
@@ -235,6 +244,7 @@ pub struct ReplayCanvas<'p, Painter: ReplayPainter + ?Sized> {
     rasters: &'p mut RasterCaches<Painter::Raster>,
     level: CanvasLevel,
     saved: Vec<CanvasLevel>,
+    shown_rect: IntRect,
     opaque_text_background: IntRect,
 }
 
@@ -251,6 +261,7 @@ impl<'p, Painter: ReplayPainter + ?Sized> ReplayCanvas<'p, Painter> {
                 draws_onto_lcd_text_target: start.allows_lcd_text,
             },
             saved: Vec::new(),
+            shown_rect: start.shown_rect,
             opaque_text_background: IntRect::default(),
         }
     }
@@ -445,9 +456,11 @@ impl<'p, Painter: ReplayPainter + ?Sized> ReplayCanvas<'p, Painter> {
                 .to_float()
                 .inflated(4.0, 4.0)
                 .translated(translation.x, translation.y);
-            self.opaque_text_background
-                .to_float()
-                .contains_rect(glyphs_and_two_pixels_around)
+            // The bounds of the glyphs have room for the largest glyph of the font, so those of text near an edge of the
+            // page often reach over it, where no pixel is seen. The clip does not matter here, so that partial repaints
+            // use the same edging.
+            let shown_part = glyphs_and_two_pixels_around.intersected(self.shown_rect.to_float());
+            self.opaque_text_background.to_float().contains_rect(shown_part)
         })
     }
 
@@ -911,6 +924,52 @@ fn replay_vector_image_in_place<'t, Painter: ReplayPainter + ?Sized>(
     }
 }
 
+/// Whether force-dark inverts the image as a whole, going by a sample of its authored pixels as it does for an image
+/// frame. An image that comes out as an icon or line art is inverted as one picture, which keeps the contrast between
+/// its parts.
+fn force_dark_inverts_vector_image<'t, Painter: ReplayPainter + ?Sized>(
+    command: &PaintVectorImage,
+    records: &'t [u8],
+    context: &RecordsContext<'_, 't>,
+    canvas: &mut ReplayCanvas<'_, Painter>,
+) -> bool {
+    let image_id = command.vector_image_id.0;
+    if let Some(inverts) = canvas.rasters.vector_images.force_dark_inverts(image_id) {
+        return inverts;
+    }
+    // The verdict samples at most about a thousand pixels, so a sample this size shows it all it would see.
+    const MAXIMUM_SAMPLE_DIMENSION: f32 = 64.0;
+    let IntSize { width, height } = command.recorded_size;
+    let scale = (MAXIMUM_SAMPLE_DIMENSION / width.max(height) as f32).min(1.0);
+    let sample_dimension = |length: i32| ((length as f32 * scale).round() as i32).max(1);
+    let sample_size = IntSize {
+        width: sample_dimension(width),
+        height: sample_dimension(height),
+    };
+    let sample = canvas.painter.paint_image_frame(
+        sample_size,
+        canvas_at_start_of_raster(sample_size, 1, IntPoint::default()),
+        &mut |painter_of_sample, start| {
+            let command = PaintVectorImage {
+                rect: FloatRect::new(0.0, 0.0, sample_size.width as f32, sample_size.height as f32),
+                apply_force_dark: false,
+                ..*command
+            };
+            // NB: The rasters of the canvas are the GPU's, which a painter on the CPU cannot draw.
+            let mut rasters = RasterCaches::default();
+            replay_vector_image_in_place(
+                &command,
+                records,
+                context,
+                &mut ReplayCanvas::new(start, painter_of_sample, &mut rasters),
+            );
+        },
+    );
+    let inverts = sample.is_some_and(|sample| ImageVerdict::of(&sample).as_image);
+    canvas.rasters.vector_images.keep_force_dark_verdict(image_id, inverts);
+    inverts
+}
+
 struct VectorImageRasterPlacement {
     raster_bounds: IntRect,
     draws_pixel_exact: bool,
@@ -1108,6 +1167,7 @@ fn canvas_at_start_of_raster(raster_size: IntSize, scale: i32, translation: IntP
     CanvasAtStart {
         matrix,
         clip_bounds: IntRect::new(0, 0, raster_size.width, raster_size.height),
+        shown_rect: IntRect::new(0, 0, raster_size.width, raster_size.height),
         allows_lcd_text: false,
     }
 }
@@ -1790,7 +1850,7 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
             );
         }
         DisplayListCommandType::PaintVectorImage => {
-            let command = read_command::<PaintVectorImage>(payload);
+            let mut command = read_command::<PaintVectorImage>(payload);
             let records = span_bytes(payload, command.records);
             let vector_image_frame = context.frame.without_scroll_offsets_or_scrollbars();
             let vector_image_context = RecordsContext {
@@ -1798,6 +1858,8 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
                 frame: &vector_image_frame,
                 scrollbar_part: context.scrollbar_part,
             };
+            command.apply_force_dark = command.apply_force_dark
+                && force_dark_inverts_vector_image(&command, records, &vector_image_context, canvas);
             if !draw_vector_image_from_raster(&command, records, &vector_image_context, canvas) {
                 replay_vector_image_in_place(&command, records, &vector_image_context, canvas);
             }
@@ -3336,8 +3398,8 @@ pub fn composite_inside_effects<Painter: ReplayPainter + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::display_list::commands::ContextRef;
     use crate::display_list::commands::VISUAL_VIEWPORT_NODE_INDEX;
+    use crate::display_list::commands::{ContextRef, FontResourceId, FontSmoothing};
     use crate::display_list::storage::ListPosition;
     use crate::display_list::test_fixtures::fill;
     use crate::node_slot_id::NodeSlotId;
@@ -3485,6 +3547,7 @@ mod tests {
             CanvasAtStart {
                 matrix: self.base_matrix,
                 clip_bounds: self.clip_bounds,
+                shown_rect: self.clip_bounds,
                 allows_lcd_text: false,
             }
         }
@@ -3545,6 +3608,14 @@ mod tests {
             None
         }
         fn draw_raster(&mut self, _raster: &(), _draw: &RasterDraw) {}
+        fn paint_image_frame(
+            &mut self,
+            _size: IntSize,
+            _start: CanvasAtStart,
+            _paint: PaintRaster<'_, Self>,
+        ) -> Option<ImageFrameHandle> {
+            None
+        }
         fn fill(&mut self, shape: &Shape<'_>, _paint: &Paint<'_, ()>) {
             if let Shape::Rect(rect) = shape {
                 self.filled_rects.push(*rect);
@@ -3562,6 +3633,47 @@ mod tests {
             canvas.painter.events.push(PainterEvent::Run(run_index));
             canvas.painter.run_record_sizes.push(records.len());
         }
+    }
+
+    #[test]
+    fn lcd_text_needs_an_opaque_background_only_where_pixels_are_shown() {
+        // As in a tile, whose border holds pixels around the page.
+        let shown_rect = IntRect::new(1, 1, 200, 100);
+        let start = CanvasAtStart {
+            matrix: FloatMatrix4x4::identity(),
+            // A partial repaint decides as a full one does.
+            clip_bounds: IntRect::new(50, 0, 10, 10),
+            shown_rect,
+            allows_lcd_text: true,
+        };
+        let draws_with_lcd = |background: IntRect, glyph_bounding_rect: IntRect| {
+            let mut painter = RecordingPainter::new();
+            let mut rasters = RasterCaches::default();
+            let mut canvas = ReplayCanvas::new(start, &mut painter, &mut rasters);
+            canvas.fill_rect_remembering_opaque_text_background(
+                background,
+                Color::from_rgb(255, 255, 255),
+                CompositingAndBlendingOperator::Normal,
+            );
+            canvas.draws_glyph_run_with_lcd_antialiasing(&DrawGlyphRun {
+                stroke_width: 0.0,
+                font_id: FontResourceId(1),
+                glyphs: DisplayListDataSpan::default(),
+                rect: glyph_bounding_rect,
+                glyph_bounding_rect,
+                translation: FloatPoint::default(),
+                scale: 1.0,
+                horizontal_scale: 1.0,
+                color: Color::from_rgb(0, 0, 0),
+                orientation: GlyphRunOrientation::Horizontal,
+                font_smoothing: FontSmoothing::Auto,
+            })
+        };
+        assert!(draws_with_lcd(shown_rect, IntRect::new(20, 20, 50, 20)));
+        assert!(draws_with_lcd(shown_rect, IntRect::new(-10, 20, 300, 20)));
+        let left_half = IntRect::new(1, 1, 100, 100);
+        assert!(draws_with_lcd(left_half, IntRect::new(-10, 20, 50, 20)));
+        assert!(!draws_with_lcd(left_half, IntRect::new(80, 20, 50, 20)));
     }
 
     fn transform(matrix: FloatMatrix4x4, sorting_context_root_index: Option<SpatialNodeIndex>) -> SpatialData {

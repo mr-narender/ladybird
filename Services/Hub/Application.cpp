@@ -495,6 +495,18 @@ void Application::display_openssl_mismatch(PlatformFeatures::OpenSSLFacts const&
         FFI::hub_display_openssl_mismatch(&ui->service(), facts.curl_version.has_value() ? facts.curl_version->bytes() : ReadonlyBytes {}, facts.linked_version.bytes());
 }
 
+void Application::did_open_system_prompt()
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->send<Messages::HubClient::SystemPromptDidOpen>();
+}
+
+void Application::did_close_system_prompt()
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->send<Messages::HubClient::SystemPromptDidClose>();
+}
+
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
 void Application::display_update_check_result(WebView::UpdateCheckResult const& result, WebView::UpdateCheckTrigger trigger)
 {
@@ -504,13 +516,21 @@ void Application::display_update_check_result(WebView::UpdateCheckResult const& 
 
     Optional<String> version;
     Optional<URL::URL> release_notes;
-    auto install_method = WebView::InstallMethod::Source;
+    auto install_method = WebView::InstallMethod::Manual;
+    auto has_artifact = false;
     if (result.update.has_value()) {
         version = result.update->version;
         release_notes = result.update->release_notes;
         install_method = result.update->install_method;
+        has_artifact = result.update->artifact.has_value();
     }
-    ui->send<Messages::HubClient::AppDisplayUpdateCheckResult>(result.kind, move(version), move(release_notes), install_method, trigger);
+    ui->send<Messages::HubClient::AppDisplayUpdateCheckResult>(result.kind, move(version), move(release_notes), install_method, has_artifact, trigger);
+}
+
+void Application::finish_update_download(String const& version, WebView::UpdateDownloadResult result, ByteString path)
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->send<Messages::HubClient::AppFinishUpdateDownload>(version, result, move(path));
 }
 #endif
 

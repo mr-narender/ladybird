@@ -32,7 +32,7 @@ use crate::layout::shape::MAX_TRANSITIONS_BEFORE_CONVERTING_TO_DICTIONARY;
 use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{
-    call, call_function_object, function_object_as_object, get_prototype_from_constructor,
+    SYMBOL_SPECIES_GETTER, call, call_function_object, function_object_as_object, get_prototype_from_constructor,
     validate_and_apply_property_descriptor,
 };
 use crate::runtime::accessor::{Accessor, AccessorPart, NativeAccessor, NativeAccessorFunctions};
@@ -497,17 +497,60 @@ macro_rules! define_object_class {
             define_cell!($type, Object, extends: [$parent $(, $ancestor)*], methods: METHODS);
         };
 
-        impl core::ops::Deref for $type {
-            type Target = $parent;
-
-            fn deref(&self) -> &$parent {
-                &self.base
-            }
-        }
     };
 }
 
 pub(crate) use define_object_class;
+
+/// Defines the type, the class and create() of the prototype object of a builtin class. The prototype of that object is
+/// %Object.prototype%, or what the function returns. The type has initialize(), which defines its properties.
+macro_rules! define_prototype {
+    ($type:ident) => {
+        define_prototype!($type, prototype: |_, realm| realm.object_prototype());
+    };
+    ($type:ident, prototype: $prototype:expr) => {
+        #[repr(C)]
+        #[derive(libgc_api::Trace)]
+        pub struct $type {
+            base: $crate::layout::object::Object,
+        }
+
+        const _: () = {
+            use $crate::gc::class::{GcCell, define_cell};
+            use $crate::interpreter::vm::Vm;
+            use $crate::layout::cell::Gc;
+            use $crate::layout::object::Object;
+            use $crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS};
+            use $crate::runtime::realm::Realm;
+
+            $crate::runtime::object::define_object_class!(
+                $type,
+                extends: [Object],
+                methods: {
+                    initialize: $type::initialize,
+                    ..ORDINARY_OBJECT_METHODS
+                }
+            );
+
+            impl $type {
+                pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<$type> {
+                    let prototype: fn(&Vm, Gc<Realm>) -> Gc<Object> = $prototype;
+                    realm.create_prototype_object(vm, |_| $type {
+                        base: Object::new_with_prototype(
+                            vm,
+                            Self::CLASS,
+                            realm,
+                            Some(prototype(vm, realm)),
+                            MayInterfereWithIndexedPropertyAccess::No,
+                        ),
+                    })
+                }
+            }
+        };
+    };
+}
+
+pub(crate) use define_prototype;
 
 /// Computes the value of a property defined with define_intrinsic_accessor().
 pub type NativeIntrinsicAccessor = fn(&Vm, Gc<Realm>) -> Value;
@@ -3700,6 +3743,19 @@ impl Object {
             }
         }
 
+        // 3. For each own property key P of O such that Type(P) is String and P is not an array index, in ascending chronological order of property creation, do
+        //     a. Add P as the last element of keys.
+        // 4. For each own property key P of O such that Type(P) is Symbol, in ascending chronological order of property creation, do
+        //     a. Add P as the last element of keys.
+        self.push_named_property_keys(vm, &keys);
+
+        // 5. Return keys.
+        Ok(keys)
+    }
+
+    /// Appends the keys of the properties in the shape to `keys`: first the strings, then the symbols, both in the
+    /// order in which the properties were created. Private names are left out.
+    pub(crate) fn push_named_property_keys(&self, vm: &Vm, keys: &MarkedVec<Value>) {
         // The keys are copied out first, since turning them into values allocates.
         let string_keys = MarkedVec::new(vm);
         let symbol_keys = MarkedVec::new(vm);
@@ -3712,22 +3768,15 @@ impl Object {
             ControlFlow::Continue(())
         });
 
-        // 3. For each own property key P of O such that Type(P) is String and P is not an array index, in ascending chronological order of property creation, do
         for index in 0..string_keys.len() {
             let property_key: PropertyKey = string_keys.get(index).expect("the index is in bounds");
-            // a. Add P as the last element of keys.
             keys.push(property_key.to_value(vm));
         }
 
-        // 4. For each own property key P of O such that Type(P) is Symbol, in ascending chronological order of property creation, do
         for index in 0..symbol_keys.len() {
             let property_key: PropertyKey = symbol_keys.get(index).expect("the index is in bounds");
-            // a. Add P as the last element of keys.
             keys.push(property_key.to_value(vm));
         }
-
-        // 5. Return keys.
-        Ok(keys)
     }
 
     // 10.4.7.2 SetImmutablePrototype ( O, V ), https://tc39.es/ecma262/#sec-set-immutable-prototype
@@ -4176,6 +4225,77 @@ impl Object {
         );
     }
 
+    /// Defines the prototype property of the constructor that this is, which nothing can change.
+    pub fn define_constructor_prototype(&self, vm: &Vm, prototype: Gc<Object>) {
+        self.define_direct_property(
+            vm,
+            &NAMES.prototype,
+            Value::from_object(prototype),
+            PropertyAttributes::new(0),
+        );
+    }
+
+    /// Defines the length property of the function that this is.
+    pub fn define_function_length(&self, vm: &Vm, length: i32) {
+        self.define_direct_property(
+            vm,
+            &NAMES.length,
+            Value::from_i32(length),
+            PropertyAttributes::new(Attribute::CONFIGURABLE),
+        );
+    }
+
+    /// Defines the @@toStringTag property, which says what Object.prototype.toString() calls this object.
+    pub fn define_to_string_tag(&self, vm: &Vm, tag: &str) {
+        self.define_direct_property(
+            vm,
+            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
+            Value::from_string(PrimitiveString::create_from_fly_string(
+                vm,
+                &Utf16FlyString::from_utf8(tag),
+            )),
+            PropertyAttributes::new(Attribute::CONFIGURABLE),
+        );
+    }
+
+    /// Defines functions with these names and lengths, with the attributes that the functions of builtin objects have.
+    pub fn define_native_functions(
+        &self,
+        vm: &Vm,
+        realm: Gc<Realm>,
+        functions: &[(&PropertyKey, RawNativeFunctionPointer, i32)],
+    ) {
+        let attributes = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
+        for &(name, function, length) in functions {
+            self.define_native_function(vm, realm, name, function, length, attributes, None);
+        }
+    }
+
+    /// Defines the @@species accessor, whose getter returns the this value.
+    pub fn define_species_getter(&self, vm: &Vm, realm: Gc<Realm>) {
+        let name = PropertyKey::from(vm.well_known_symbols().species);
+        self.define_native_getters(vm, realm, &[(&name, SYMBOL_SPECIES_GETTER)]);
+    }
+
+    /// Defines accessors with these names and getters, with the attributes that the accessors of builtin objects have.
+    pub fn define_native_getters(
+        &self,
+        vm: &Vm,
+        realm: Gc<Realm>,
+        getters: &[(&PropertyKey, RawNativeFunctionPointer)],
+    ) {
+        for &(name, getter) in getters {
+            self.define_native_accessor(
+                vm,
+                realm,
+                name,
+                getter,
+                None,
+                PropertyAttributes::new(Attribute::CONFIGURABLE),
+            );
+        }
+    }
+
     /// The accessor in the named property at `offset`, which holds one. A shared accessor there (see NativeAccessor)
     /// is replaced by one of the property's own first, whose functions can be made and changed.
     pub fn own_accessor(&self, vm: &Vm, offset: u32) -> Gc<Accessor> {
@@ -4553,10 +4673,6 @@ impl Object {
 
     pub fn clear_is_function(&self) {
         self.clear_flag(object_flag::IS_FUNCTION);
-    }
-
-    pub fn is_raw_native_function(&self) -> bool {
-        self.has_flag(object_flag::IS_RAW_NATIVE_FUNCTION)
     }
 
     pub fn set_is_raw_native_function(&self) {
@@ -5677,15 +5793,7 @@ impl Object {
         self.copy_indexed_property_elements(values);
     }
 
-    /// Initialize consecutive indexed properties. An empty value in an array literal represents a hole.
-    pub fn set_indexed_property_elements(&self, values: &[Value]) {
-        self.copy_indexed_property_elements(values);
-        if values.contains(&Value::EMPTY) {
-            self.indexed_storage_kind.set(IndexedStorageKind::Holey);
-        }
-    }
-
-    /// As above, for values read one at a time from e.g. bytecode or an execution context.
+    /// Initialize consecutive indexed properties from an iterator. An empty value represents a hole.
     pub fn set_indexed_property_elements_from(&self, values: impl ExactSizeIterator<Item = Value>) {
         if self.initialize_indexed_storage(values.len()).is_none() {
             return;

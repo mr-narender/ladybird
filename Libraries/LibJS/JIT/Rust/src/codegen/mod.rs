@@ -120,6 +120,7 @@ use crate::relocation::RelocationKind;
 use crate::snapshot::COMPRESSED_POINTER_SHIFT;
 use crate::snapshot::CellId;
 use crate::snapshot::ExecutableSnapshot;
+use crate::snapshot::Intrinsic;
 use crate::snapshot::RuntimeInfo;
 use crate::snapshot::Snapshot;
 use crate::snapshot::StressOptions;
@@ -181,7 +182,7 @@ pub fn target_registers<M: PortableMacroAssembler>() -> (RegisterSet, PinnedRegi
         caller_saved_fprs: RegisterMask(u64::from(M::CALLER_SAVED_FPRS.0)),
         argument_gprs: M::ARGUMENT_GPRS,
         return_gpr: M::RETURN_GPRS[0].0,
-        shift_amount_gpr: M::SHIFT_AMOUNT_GPR.map(|register| register.0),
+        shift_amount_gpr: M::shift_amount_gpr().map(|register| register.0),
         scratch_gpr: pinned.scratch.0,
     };
     (registers, pinned)
@@ -285,7 +286,7 @@ pub struct GeneratedCode<'a> {
     /// Where the instructions end and the constants they load begin.
     pub data_offset: u32,
     /// What the code from each offset on was generated for, in emission
-    /// order. Only `dump-asm` reads it.
+    /// order. Only `dump-asm` reads it, and only a compile with `dump-asm` lists it.
     pub annotations: ZoneVec<'a, (u32, CodeAnnotation)>,
     /// The on-stack replacement entry points, as (back edge pc, code offset).
     pub osr_entries: ZoneVec<'a, (u32, u32)>,
@@ -386,7 +387,7 @@ struct Codegen<'a, 'c, M: PortableMacroAssembler> {
     sites: ZoneVec<'a, (NodeId, SiteKind)>,
     /// Out of line stubs that store an exit index and jump to the exit stub.
     exit_site_stubs: ZoneVec<'a, (Label, NodeId, ExitKind)>,
-    annotations: ZoneVec<'a, (u32, CodeAnnotation)>,
+    annotations: Option<ZoneVec<'a, (u32, CodeAnnotation)>>,
     /// The block being emitted.
     block: BlockId,
     deferred_cache_probes: ZoneVec<'a, probes::DeferredCacheProbe>,
@@ -571,7 +572,7 @@ pub fn generate<'a, M: PortableMacroAssembler>(
         exit_interpreter,
         sites: ZoneVec::new_in(work),
         exit_site_stubs: ZoneVec::new_in(work),
-        annotations: ZoneVec::new_in(work),
+        annotations: snapshot.options.dump_asm.then(|| ZoneVec::new_in(work)),
         block: BlockId(0),
         deferred_cache_probes: ZoneVec::new_in(work),
         deferred_vm_cache_probes: ZoneVec::new_in(work),
@@ -628,7 +629,7 @@ pub fn generate<'a, M: PortableMacroAssembler>(
     for (node, kind) in &*codegen.sites {
         codegen.with_site_source(*node, *kind, |site| site.write(&mut sites, artifact))?;
     }
-    let annotations = codegen.annotations.take();
+    let annotations = codegen.annotations.take().unwrap_or(ZoneVec::new_in(work));
     let mut invalidation_patches = ZoneVec::with_capacity_in(codegen.invalidation_points.len(), work);
     for (offset, exit) in &*codegen.invalidation_points {
         let target = codegen.masm.label_offset(*exit).expect("exit stubs are bound");
@@ -1392,8 +1393,10 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
     // Prologue and tails.
 
     fn annotate(&mut self, annotation: CodeAnnotation) {
-        let offset = u32::try_from(self.masm.offset()).expect("code fits in 4 GiB");
-        self.annotations.push((offset, annotation));
+        if let Some(annotations) = &mut self.annotations {
+            let offset = u32::try_from(self.masm.offset()).expect("code fits in 4 GiB");
+            annotations.push((offset, annotation));
+        }
         self.emitting = match annotation {
             CodeAnnotation::Node(node) | CodeAnnotation::Deferred(node) => Some(node),
             _ => None,
@@ -1551,6 +1554,9 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         let annotations = &mut self.annotations;
         self.masm
             .jumps_passing_indices(&labels, first_index, target, &mut |masm, position| {
+                let Some(annotations) = annotations else {
+                    return;
+                };
                 let offset = u32::try_from(masm.offset()).expect("code fits in 4 GiB");
                 let annotation = CodeAnnotation::Exit {
                     index: first_index + position as u32,
@@ -2123,7 +2129,8 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             Op::StoreDataViewValue { element } => self.emit_store_data_view_value(node_id, *element),
             Op::CheckNotHole => self.emit_check_not_hole(node_id),
             Op::SameValue => self.emit_same_value(node_id),
-            Op::StrictlyEquals { equal } => self.emit_strictly_equals(node_id, *equal),
+            Op::StrictlyEquals { equal } => self.emit_comparison_call(node_id, self.runtime.strictly_equals, !equal),
+            Op::StringOrder => self.emit_comparison_call(node_id, self.runtime.string_order, false),
             Op::TaggedEquals { equal } => {
                 let (lhs, output) = (self.input(node_id, 0), self.output(node_id));
                 let condition = if *equal { Condition::Equal } else { Condition::NotEqual };
@@ -2139,6 +2146,15 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             }
             Op::ToBoolean => {
                 self.masm.call_absolute(self.runtime.to_boolean);
+            }
+            Op::CallIntrinsic {
+                intrinsic: intrinsic @ (Intrinsic::StringPrototypeToLowerCase | Intrinsic::StringPrototypeToUpperCase),
+            } if self.runtime.layout.fly_string_cache != 0 && self.runtime.short_string_cache_miss != 0 => {
+                let helper = (self.runtime.helper_calls.0)(*intrinsic);
+                if helper == 0 {
+                    return Err(CompileFailure::MissingRuntimeHelper { opcode: None });
+                }
+                self.emit_short_ascii_case(node_id, *intrinsic == Intrinsic::StringPrototypeToUpperCase, helper);
             }
             Op::PrimitiveToString | Op::CallIntrinsic { .. } | Op::ToObject | Op::ArrayCreate => {
                 let function = match node.op {

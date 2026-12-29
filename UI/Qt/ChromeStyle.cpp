@@ -87,13 +87,6 @@ QColor chrome_tab_strip_background(QPalette const& palette)
     return Theme::chrome(palette).strip;
 }
 
-// NB: The page never sits right against near-black chrome, so the sidebar beside it is the toolbar's color in the dark
-//     appearances.
-QColor chrome_sidebar_background(QPalette const& palette)
-{
-    return Theme::chrome(palette).sidebar;
-}
-
 QColor crash_reports_dot_color(QPalette const& palette)
 {
     return is_dark(palette) ? QColor(0xF2, 0xA3, 0x3A) : QColor(0xD9, 0x80, 0x0F);
@@ -140,22 +133,6 @@ static QColor chrome_control_surface_pressed(QPalette const& palette)
 QColor chrome_control_border(QPalette const&)
 {
     return Theme::panel().separator;
-}
-
-QLinearGradient sidebar_header_gradient(QPalette const& palette, int top, int height)
-{
-    auto const& chrome = Theme::chrome(palette);
-    QLinearGradient gradient(0, top + 0.5, 0, top + height - 0.5);
-    gradient.setColorAt(0, chrome.sidebar_header_top);
-    gradient.setColorAt(1, chrome.sidebar_header_bottom);
-    return gradient;
-}
-
-// The active tab shares the color of the toolbar below it.
-QColor horizontal_toolbar_top(QPalette const& palette)
-{
-    auto base = Theme::chrome(palette).toolbar;
-    return is_dark(palette) && !Theme::has_increased_contrast() ? mix(base, Qt::white, 0.09) : base;
 }
 
 QColor chrome_active_tab_surface(QPalette const& palette)
@@ -218,6 +195,18 @@ QFont chrome_title_font()
     return font;
 }
 
+// The font of the address field and of the titles of its suggestions.
+QFont address_field_font()
+{
+    auto font = QApplication::font();
+#if defined(AK_OS_WINDOWS)
+    // The interface font of Windows is 12 px tall by default, which is small for an address. Other browsers use 14 px.
+    if (auto point_size = font.pointSizeF(); point_size > 0)
+        font.setPointSizeF(point_size * 14 / 12);
+#endif
+    return font;
+}
+
 QColor chrome_destructive_hover()
 {
     return QColor(196, 43, 28);
@@ -262,21 +251,13 @@ QString panel_text_selection_style_sheet(QStringList const& selectors, QColor co
         Theme::panel_text_selection(QPalette::Inactive, text));
 }
 
-// Reserve the focus border in the padding. A transparent border would dim the highlight at the top.
 QString panel_button_style_sheet(QString const& selector, QString const& primary, int horizontal_padding)
 {
     auto const& panel = Theme::panel();
     auto contrast = Theme::has_increased_contrast();
+    // Reserve room for the focus border in the padding. A transparent border dims the edges.
     auto border = contrast ? qformatted("1px solid {}", style_sheet_color(panel.text)) : QStringLiteral("none");
     auto padding = contrast ? qformatted("0 {}px", horizontal_padding) : qformatted("1px {}px", horizontal_padding + 1);
-    // Keep the 1 px highlight inside the 28 px rounded fill. Qt draws a separate top border in pieces at the corners.
-    auto raised = [&](QColor fill) {
-        if (contrast)
-            return style_sheet_color(fill);
-        auto highlight = fill.alpha() == 255 ? mix(fill, Qt::white, 0.16) : QColor(255, 255, 255, Theme::is_dark() ? 41 : 255);
-        return qformatted("qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {0}, stop:0.035 {0}, stop:0.036 {1}, stop:1 {1})",
-            style_sheet_color(highlight), style_sheet_color(fill));
-    };
     auto hover = panel.control;
     hover.setAlphaF((panel.control.alphaF() + panel.pressed.alphaF()) / 2);
     auto sheet = qformatted(R"(
@@ -286,31 +267,31 @@ QString panel_button_style_sheet(QString const& selector, QString const& primary
     border: {3};
     border-radius: 7px;
     min-height: 26px;
-    padding: {5};
+    padding: {4};
     font-size: 13px;
 }}
 
 {0}:hover {{
-    background: {6};
+    background: {5};
 }}
 
 {0}:pressed,
 {0}:checked {{
-    background: {7};
+    background: {6};
 }}
 
 {0}:focus {{
-    border: 1px solid {8};
-    padding: 0 {10}px;
+    border: 1px solid {7};
+    padding: 0 {9}px;
 }}
 
 {0}:disabled {{
-    color: {9};
-    background: {4};
+    color: {8};
+    background: {2};
 }}
 )",
-        selector, style_sheet_color(panel.text), raised(panel.control), border, style_sheet_color(panel.control),
-        padding, raised(hover), style_sheet_color(panel.pressed),
+        selector, style_sheet_color(panel.text), style_sheet_color(panel.control), border, padding,
+        style_sheet_color(hover), style_sheet_color(panel.pressed),
         style_sheet_color(over(Theme::focus_edge(), panel.surface)), style_sheet_color(panel.muted), horizontal_padding);
     if (primary.isEmpty())
         return sheet;
@@ -331,7 +312,7 @@ QString panel_button_style_sheet(QString const& selector, QString const& primary
     background: {3};
 }}
 )",
-               selector + primary, raised(fill), raised(fill.darker(110)), style_sheet_color(fill.darker(122)));
+               selector + primary, style_sheet_color(fill), style_sheet_color(fill.darker(110)), style_sheet_color(fill.darker(122)));
 }
 
 QString panel_field_style_sheet(QString const& selector)
@@ -759,13 +740,6 @@ QLineEdit#LadybirdLocationEdit QToolButton {{
                surface, hover, border, focus_border, text, placeholder, hover_border,
                not_secure_text, not_secure_background, not_secure_hover, not_secure_pressed, chip_text, chip_background, chip_hover, chip_pressed, focus, LOCATION_EDIT_CORNER_RADIUS,
                style_sheet_color(chrome.hover), style_sheet_color(panel.pressed))
-        // The panel paints the recessed field over the toolbar gradient.
-        + (Theme::has_increased_contrast() ? QString() : QStringLiteral(R"(
-QLineEdit#LadybirdLocationEdit:!focus {
-    background: transparent;
-    border-color: transparent;
-}
-)"))
         + text_selection_style_sheet({ "QLineEdit#LadybirdLocationEdit" }, Theme::address_field_text_selection(palette, QPalette::Active),
             Theme::address_field_text_selection(palette, QPalette::Inactive));
 }
@@ -1311,7 +1285,7 @@ QWidget#LadybirdVerticalTabBar[verticalTabsPosition="right"] {{
 #endif
         ,
         background, hover, pressed, control_border, text, close_hover, close_text, sidebar_separator, sidebar_separator_hover,
-        style_sheet_color(chrome_sidebar_background(palette)));
+        style_sheet_color(chrome_background(palette)));
 }
 
 QString autocomplete_popup_style_sheet(QPalette const& palette)
@@ -2396,6 +2370,8 @@ QLabel#LadybirdPageCardText {{
 QString update_button_style_sheet(QMargins const& margins, int top_trailing_radius)
 {
     auto primary = Theme::primary();
+    auto disabled = primary;
+    disabled.setAlphaF(0.5f);
     return qformatted(R"(
 QPushButton#LadybirdUpdateButton {{
     color: #ffffff;
@@ -2419,8 +2395,12 @@ QPushButton#LadybirdUpdateButton:checked {{
 QPushButton#LadybirdUpdateButton:pressed {{
     background: {2};
 }}
+
+QPushButton#LadybirdUpdateButton:disabled {{
+    background: {8};
+}}
 )",
-        style_sheet_color(primary), style_sheet_color(primary.darker(110)), style_sheet_color(primary.darker(122)), static_cast<int>(CONTROL_FRAME_RADIUS), UPDATE_BUTTON_HEIGHT, top_trailing_radius, margins.right(), margins.left());
+        style_sheet_color(primary), style_sheet_color(primary.darker(110)), style_sheet_color(primary.darker(122)), static_cast<int>(CONTROL_FRAME_RADIUS), UPDATE_BUTTON_HEIGHT, top_trailing_radius, margins.right(), margins.left(), style_sheet_color(disabled));
 }
 
 static void paint_circular_control_frame(QPainter& painter, QRect const& rect, qreal device_pixel_ratio, QColor const& background, QColor const& border)

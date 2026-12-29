@@ -115,7 +115,6 @@
 #include <LibWeb/Selection/Selection.h>
 #include <LibWeb/StyleValueRustFFI.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
-#include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/DOMException.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWebCommon/Bindings/CSS.h>
@@ -174,7 +173,7 @@ static void invalidate_content_blocker_style_if_needed(Element& element)
     if (!element.document().content_blocker_style_sheet_may_need_refresh_for_class_or_id(id.has_value() ? &id.value() : nullptr, element.class_names()))
         return;
 
-    element.document().page().invalidate_user_style();
+    element.document().page().invalidate_user_style(Page::RefreshRemovalRules::No);
 }
 
 Element::Element(VtableProbe probe)
@@ -455,6 +454,11 @@ bool RustFFI::web_dom_content_blocker_has_cosmetic_rules()
     return ContentBlocker::the().has_cosmetic_rules();
 }
 
+void RustFFI::web_dom_document_queue_content_blocker_removals(Node* document)
+{
+    as<Document>(*document).queue_content_blocker_removals();
+}
+
 void RustFFI::web_dom_element_invalidate_content_blocker_style_if_needed(Node* element)
 {
     invalidate_content_blocker_style_if_needed(as<Element>(*element));
@@ -604,7 +608,7 @@ void Element::set_inline_style(GC::Ptr<CSS::CSSStyleProperties> style)
 // element whose definition observes the attribute is told of each one, as whoever listens for DOM mutations is.
 bool Element::style_attribute_is_watched_as_it_changes() const
 {
-    if (document().page().listen_for_dom_mutations())
+    if (document().page().listen_for_dom_mutations() || document().observes_content_blocker_removals())
         return true;
     if (!is_custom())
         return false;
@@ -696,30 +700,6 @@ HTML::TaskID Element::queue_an_element_task(HTML::Task::Source source, GC::Ref<G
 
     // 2. Queue a global task given source, global, and steps.
     return HTML::queue_global_task(source, global_settings_object, steps, HTML::Task::Priority::Normal, discard_steps);
-}
-
-// https://html.spec.whatwg.org/multipage/syntax.html#void-elements
-bool Element::is_void_element() const
-{
-    switch (local_name().raw_identity()) {
-    case HTML::TagNames::area.raw_identity():
-    case HTML::TagNames::base.raw_identity():
-    case HTML::TagNames::br.raw_identity():
-    case HTML::TagNames::col.raw_identity():
-    case HTML::TagNames::embed.raw_identity():
-    case HTML::TagNames::hr.raw_identity():
-    case HTML::TagNames::img.raw_identity():
-    case HTML::TagNames::input.raw_identity():
-    case HTML::TagNames::link.raw_identity():
-    case HTML::TagNames::meta.raw_identity():
-    case HTML::TagNames::param.raw_identity():
-    case HTML::TagNames::source.raw_identity():
-    case HTML::TagNames::track.raw_identity():
-    case HTML::TagNames::wbr.raw_identity():
-        return true;
-    default:
-        return false;
-    }
 }
 
 int Element::client_top() const

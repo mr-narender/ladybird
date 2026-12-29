@@ -7,7 +7,7 @@
 //! Runs the commands of a recording of cargo's builds (see recorder.py), with the stand-ins that build scripts printed
 //! while cargo was recorded replaced by what they print when they run.
 //!
-//!   driver rustc <depfile> <dependencies file> <tag>=<build script output>... -- <rustc> <args>...
+//!   driver rustc <depfile> <dependencies file> <target directory> <tag>=<build script output>... -- <rustc> <args>...
 //!   driver build-script <output> <tag>=<build script output>... -- <build script>
 //!
 //! While recording, each build script prints one of each kind of output, tagged c2n_<hash>, so cargo puts the tags
@@ -17,7 +17,7 @@
 //! Both run in the environment of the recording, which the command line they're run from sets, and show what the
 //! command printed only when it fails, as a build with cargo does. With $CARGO_REPLAY_DISTRIBUTOR set, the rustc of a
 //! lib is handed to it instead (see distribution_command()), along with the dependencies file, which lists what rustc
-//! reads of the dependencies.
+//! reads of the dependencies. Any other rustc runs here, through the build's RUSTC_WRAPPER (see rustc_wrapper()).
 
 use std::collections::{BTreeMap, HashMap};
 use std::env;
@@ -152,28 +152,15 @@ fn output_of<'a>(outputs: &'a HashMap<String, BuildOutput>, tag: &str) -> Result
         .ok_or_else(|| format!("no build script output given for {tag}"))
 }
 
-/// The directory the build directory's target directory is, for a unit's --out-dir.
-fn target_root(argv: &[String]) -> PathBuf {
-    let value = |flag: &str| argv.iter().position(|a| a == flag).and_then(|i| argv.get(i + 1));
-    let out_dir = Path::new(value("--out-dir").map(String::as_str).unwrap_or(""));
-    let root = out_dir.parent().and_then(Path::parent).unwrap_or(out_dir);
-    match value("--target") {
-        Some(target) if root.file_name().is_some_and(|name| name == target.as_str()) => {
-            root.parent().unwrap_or(root).to_path_buf()
-        }
-        _ => root.to_path_buf(),
-    }
-}
-
 /// A unit's rustc and environment with the tags replaced.
 fn substitute_rustc(
     argv: &[String],
     environment: Environment,
+    target_directory: &str,
     outputs: &HashMap<String, BuildOutput>,
 ) -> Result<(Vec<String>, Environment), String> {
     // cargo passes every -L at once, those in the target directory first, so that a copy elsewhere of a library a
     // build script built doesn't win; within each kind the order holds.
-    let root = target_root(argv);
     let mut new = Vec::new();
     let mut paths: Vec<String> = Vec::new();
     let mut paths_at = None;
@@ -212,8 +199,9 @@ fn substitute_rustc(
         i += 2;
     }
     if let Some(at) = paths_at {
-        let in_target =
-            |p: &String| Path::new(p.split_once('=').map_or(p.as_str(), |(_, path)| path)).starts_with(&root);
+        let in_target = |p: &String| {
+            Path::new(p.split_once('=').map_or(p.as_str(), |(_, path)| path)).starts_with(target_directory)
+        };
         paths.sort_by_key(|p| !in_target(p));
         let flags: Vec<String> = paths.into_iter().flat_map(|p| ["-L".to_string(), p]).collect();
         new.splice(at..at, flags);
@@ -462,12 +450,21 @@ fn print_output(stdout: &[u8], stderr: &str) {
     out.write_all(stderr.as_bytes()).ok();
 }
 
+/// The program the build runs rustc through, as cargo does through RUSTC_WRAPPER, such as sccache: what generate.py
+/// wrote beside the driver, where a change of it alone doesn't build anything again, as it doesn't with cargo.
+fn rustc_wrapper() -> Option<String> {
+    let file = env::current_exe().ok()?.with_file_name("rustc-wrapper");
+    let wrapper = fs::read_to_string(file).ok()?.trim().to_string();
+    (!wrapper.is_empty()).then_some(wrapper)
+}
+
 fn run_rustc(args: &[String]) -> Result<i32, String> {
-    let arguments = split_arguments(args, 2)?;
+    let arguments = split_arguments(args, 3)?;
     let depfile = &arguments.fixed[0];
     let dependencies = &arguments.fixed[1];
+    let target_directory = &arguments.fixed[2];
     let outputs = read_outputs(arguments.tags)?;
-    let (argv, environment) = substitute_rustc(arguments.command, env::vars().collect(), &outputs)?;
+    let (argv, environment) = substitute_rustc(arguments.command, env::vars().collect(), target_directory, &outputs)?;
     // What another machine compiles doesn't take a slot here.
     let (mut command, slot, job_file) = match env::var("CARGO_REPLAY_DISTRIBUTOR") {
         Ok(distributor) if !distributor.is_empty() && distributable(&argv) && !depfile.is_empty() => {
@@ -475,17 +472,29 @@ fn run_rustc(args: &[String]) -> Result<i32, String> {
             (command, None, Some(job_file))
         }
         _ => {
-            let mut command = Command::new(&argv[0]);
-            command.args(&argv[1..]).env_clear().envs(environment);
+            let mut command = match rustc_wrapper() {
+                Some(wrapper) => {
+                    let mut command = Command::new(wrapper);
+                    command.args(&argv);
+                    command
+                }
+                None => {
+                    let mut command = Command::new(&argv[0]);
+                    command.args(&argv[1..]);
+                    command
+                }
+            };
+            command.env_clear().envs(environment);
             (command, Some(local_slot()?), None)
         }
     };
+    let program = command.get_program().to_string_lossy().into_owned();
     let result = command.output();
     drop(slot);
     if let Some(job_file) = job_file {
         fs::remove_file(&job_file).ok();
     }
-    let result = result.map_err(|e| format!("{}: {e}", argv[0]))?;
+    let result = result.map_err(|e| format!("{program}: {e}"))?;
     let code = result.status.code().unwrap_or(1);
     if code != 0 {
         print_output(

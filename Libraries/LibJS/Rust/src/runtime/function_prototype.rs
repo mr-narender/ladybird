@@ -216,16 +216,11 @@ impl FunctionPrototype {
             PropertyAttributes::new(0),
             Some(Builtin::OrdinaryHasInstance),
         );
-        object.define_direct_property(
-            vm,
-            &names.length,
-            Value::from_i32(0),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_function_length(vm, 0);
         object.define_direct_property(
             vm,
             &names.name,
-            Value::from_string(PrimitiveString::create(vm, Utf16String::default())),
+            Value::from_utf16_string(vm, Utf16String::default()),
             PropertyAttributes::new(Attribute::CONFIGURABLE),
         );
 

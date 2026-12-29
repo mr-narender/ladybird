@@ -18,7 +18,8 @@ use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{
     TemplateMatch, append_replacement_part, call, call_function_object, checked_js_string_length_product,
-    checked_js_string_length_sum, construct, max_js_string_length, replace_with_template, require_object_coercible,
+    checked_js_string_length_sum, clamp_relative_index, construct, max_js_string_length, replace_with_template,
+    require_object_coercible,
 };
 use crate::runtime::array::Array;
 use crate::runtime::common_property_names::NAMES;
@@ -79,12 +80,20 @@ fn primitive_string_from(vm: &Vm) -> ThrowCompletionOr<Gc<PrimitiveString>> {
     this_value.to_primitive_string(vm)
 }
 
-fn string_value(vm: &Vm, string: Utf16String) -> Value {
-    Value::from_string(PrimitiveString::create(vm, string))
+/// ToString(searchString) for the functions that throw a TypeError if IsRegExp(searchString) is true.
+fn search_string_that_is_no_regexp(vm: &Vm, search_string: Value) -> ThrowCompletionOr<Gc<PrimitiveString>> {
+    if search_string.is_regexp(vm)? {
+        return vm.throw_completion(
+            ErrorKind::TypeError,
+            ErrorType::IsNotA,
+            &[&"searchString", &"string, but a regular expression"],
+        );
+    }
+    search_string.to_primitive_string(vm)
 }
 
 fn empty_string_value(vm: &Vm) -> Value {
-    string_value(vm, Utf16String::default())
+    Value::from_utf16_string(vm, Utf16String::default())
 }
 
 fn substring_value(vm: &Vm, string: Gc<PrimitiveString>, code_unit_offset: usize, code_unit_length: usize) -> Value {
@@ -353,30 +362,31 @@ impl StringPrototype {
 
     /// `S.toLowerCase()` of the string `S`, which runs no code.
     pub fn to_lowercase_string(vm: &Vm, string: Gc<PrimitiveString>) -> ThrowCompletionOr<Value> {
-        Self::map_case(vm, string, unicode::CaseMapping::Lowercase)
+        Self::map_case::<false>(vm, string)
     }
 
     /// `S.toUpperCase()` of the string `S`, which runs no code.
     pub fn to_uppercase_string(vm: &Vm, string: Gc<PrimitiveString>) -> ThrowCompletionOr<Value> {
-        Self::map_case(vm, string, unicode::CaseMapping::Uppercase)
+        Self::map_case::<true>(vm, string)
     }
 
-    fn map_case(vm: &Vm, string: Gc<PrimitiveString>, mapping: unicode::CaseMapping) -> ThrowCompletionOr<Value> {
+    fn map_case<const UPPERCASE: bool>(vm: &Vm, string: Gc<PrimitiveString>) -> ThrowCompletionOr<Value> {
+        if let Some(mapped) = string.try_map_inline_case::<UPPERCASE>(vm) {
+            return Ok(Value::from_string(mapped));
+        }
         let original = string.utf16_string_in_place();
-        let mapped = match mapping {
-            unicode::CaseMapping::Lowercase => original.try_to_lowercase(),
-            unicode::CaseMapping::Uppercase => original.try_to_uppercase(crate::utf16::MAX_STRING_LENGTH),
-            unicode::CaseMapping::Titlecase => None,
+        let mapped = if UPPERCASE {
+            original.try_to_uppercase(crate::utf16::MAX_STRING_LENGTH)
+        } else {
+            original.try_to_lowercase(crate::utf16::MAX_STRING_LENGTH)
         };
-        let Some(mapped) =
-            mapped.or_else(|| unicode::apply_case_mapping(Utf16View::of_string(original), mapping, None, false))
-        else {
+        let Some(mapped) = mapped else {
             return vm.throw_completion(ErrorKind::RangeError, ErrorType::StringSizeMustNotOverflow, &[]);
         };
         if original.raw_identity() == mapped.raw_identity() {
             return Ok(Value::from_string(string));
         }
-        Ok(string_value(vm, mapped))
+        Ok(Value::from_utf16_string(vm, mapped))
     }
 
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<StringPrototype> {
@@ -617,20 +627,10 @@ impl StringPrototype {
         // 2. Let S be ? ToString(O).
         let string = primitive_string_from(vm)?;
 
-        // Let isRegExp be ? IsRegExp(searchString).
-        let is_regexp = search_string_value.is_regexp(vm)?;
-
+        // 3. Let isRegExp be ? IsRegExp(searchString).
         // 4. If isRegExp is true, throw a TypeError exception.
-        if is_regexp {
-            return vm.throw_completion(
-                ErrorKind::TypeError,
-                ErrorType::IsNotA,
-                &[&"searchString", &"string, but a regular expression"],
-            );
-        }
-
         // 5. Let searchStr be ? ToString(searchString).
-        let search_string = search_string_value.to_primitive_string(vm)?;
+        let search_string = search_string_that_is_no_regexp(vm, search_string_value)?;
 
         // 6. Let len be the length of S.
         // 7. If endPosition is undefined, let pos be len; else let pos be ? ToIntegerOrInfinity(endPosition).
@@ -690,19 +690,9 @@ impl StringPrototype {
         let string = primitive_string_from(vm)?;
 
         // 3. Let isRegExp be ? IsRegExp(searchString).
-        let is_regexp = search_string_value.is_regexp(vm)?;
-
         // 4. If isRegExp is true, throw a TypeError exception.
-        if is_regexp {
-            return vm.throw_completion(
-                ErrorKind::TypeError,
-                ErrorType::IsNotA,
-                &[&"searchString", &"string, but a regular expression"],
-            );
-        }
-
         // 5. Let searchStr be ? ToString(searchString).
-        let search_string = search_string_value.to_primitive_string(vm)?;
+        let search_string = search_string_that_is_no_regexp(vm, search_string_value)?;
 
         // 6. Let pos be ? ToIntegerOrInfinity(position).
         // 7. Assert: If position is undefined, then pos is 0.
@@ -1115,7 +1105,7 @@ impl StringPrototype {
         };
 
         // 7. Return ns.
-        Ok(Value::from_string(PrimitiveString::create(vm, normalized)))
+        Ok(Value::from_utf16_string(vm, normalized))
     }
 
     // 22.1.3.16 String.prototype.padEnd ( maxLength [ , fillString ] ), https://tc39.es/ecma262/#sec-string.prototype.padend
@@ -1189,7 +1179,10 @@ impl StringPrototype {
         if count == 1 {
             return Ok(Value::from_string(string));
         }
-        Ok(string_value(vm, string.utf16_string_in_place().repeat(count)))
+        Ok(Value::from_utf16_string(
+            vm,
+            string.utf16_string_in_place().repeat(count),
+        ))
     }
 
     // 22.1.3.19 String.prototype.replace ( searchValue, replaceValue ), https://tc39.es/ecma262/#sec-string.prototype.replace
@@ -1486,7 +1479,7 @@ impl StringPrototype {
             capture_slots: &[],
         };
         let result = replace_with_template(vm, string_view, replace_view, core::iter::once(matched))?;
-        Ok(string_value(vm, result))
+        Ok(Value::from_utf16_string(vm, result))
     }
 
     // 22.1.3.20 String.prototype.replaceAll ( searchValue, replaceValue ), https://tc39.es/ecma262/#sec-string.prototype.replaceall
@@ -1662,10 +1655,10 @@ impl StringPrototype {
                             .substring_view(end_of_last_match, string_length - end_of_last_match)
                             .as_units(),
                     ));
-                return Ok(Value::from_string(PrimitiveString::create(
+                return Ok(Value::from_utf16_string(
                     vm,
                     Utf16String::from_units_concatenation(pieces),
-                )));
+                ));
             }
 
             // OPTIMIZATION: A string replacement can read the preserved text and all substitutions directly from
@@ -1675,7 +1668,7 @@ impl StringPrototype {
                 end: position + search_length,
                 capture_slots: &[],
             });
-            return Ok(string_value(
+            return Ok(Value::from_utf16_string(
                 vm,
                 replace_with_template(vm, string_view, replace_view, matches)?,
             ));
@@ -1727,7 +1720,7 @@ impl StringPrototype {
         }
 
         // 16. Return result.
-        Ok(string_value(vm, result.into_utf16_string()))
+        Ok(Value::from_string(PrimitiveString::create_from_builder(vm, result)))
     }
 
     // 22.1.3.21 String.prototype.search ( regexp ), https://tc39.es/ecma262/#sec-string.prototype.search
@@ -2034,19 +2027,9 @@ impl StringPrototype {
         let string = primitive_string_from(vm)?;
 
         // 3. Let isRegExp be ? IsRegExp(searchString).
-        let is_regexp = search_string_value.is_regexp(vm)?;
-
         // 4. If isRegExp is true, throw a TypeError exception.
-        if is_regexp {
-            return vm.throw_completion(
-                ErrorKind::TypeError,
-                ErrorType::IsNotA,
-                &[&"searchString", &"string, but a regular expression"],
-            );
-        }
-
         // 5. Let searchStr be ? ToString(searchString).
-        let search_string = search_string_value.to_primitive_string(vm)?;
+        let search_string = search_string_that_is_no_regexp(vm, search_string_value)?;
 
         // 7. If position is undefined, let pos be 0; else let pos be ? ToIntegerOrInfinity(position).
         let position = to_string_index(vm, position)?;
@@ -2206,7 +2189,7 @@ impl StringPrototype {
         let Some(replacement) = string.utf16_string_view().as_ak_view().replace_unpaired_surrogates() else {
             return Ok(Value::from_string(string));
         };
-        Ok(string_value(vm, replacement))
+        Ok(Value::from_utf16_string(vm, replacement))
     }
 
     // 22.1.3.32 String.prototype.trim ( ), https://tc39.es/ecma262/#sec-string.prototype.trim
@@ -2276,23 +2259,15 @@ impl StringPrototype {
 
     /// `S.substr(intStart, intLength)` of the string `S`, an integral `intStart` and an integral `intLength`, or `None`
     /// for an undefined length, which runs no code.
-    pub fn substr_string(vm: &Vm, string: Gc<PrimitiveString>, mut int_start: f64, int_length: Option<f64>) -> Value {
+    pub fn substr_string(vm: &Vm, string: Gc<PrimitiveString>, int_start: f64, int_length: Option<f64>) -> Value {
         // 3. Let size be the length of S.
         let size = string.length_in_utf16_code_units();
         let size_f64 = size as f64;
 
         // 5. If intStart is -∞, set intStart to 0.
-        if int_start == f64::NEG_INFINITY {
-            int_start = 0.0;
-        }
         // 6. Else if intStart < 0, set intStart to max(size + intStart, 0).
-        else if int_start < 0.0 {
-            int_start = (size_f64 + int_start).max(0.0);
-        }
         // 7. Else, set intStart to min(intStart, size).
-        else {
-            int_start = int_start.min(size_f64);
-        }
+        let int_start = clamp_relative_index(int_start, size_f64);
 
         // NB: The caller took step 8, but for an undefined length, which is size.
         let int_length = int_length.unwrap_or(size_f64);
@@ -2565,7 +2540,7 @@ pub(crate) fn pad_string(
     if placement == PadPlacement::Start {
         builder.append(Utf16View::of_string(&string));
     }
-    Ok(string_value(vm, builder.into_utf16_string()))
+    Ok(Value::from_string(PrimitiveString::create_from_builder(vm, builder)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2582,7 +2557,7 @@ pub(crate) fn transform_case_string(
     target_case: TargetCase,
 ) -> ThrowCompletionOr<Value> {
     let transformed = transform_case(vm, &string.utf16_string(), locales, target_case)?;
-    Ok(string_value(vm, transformed))
+    Ok(Value::from_utf16_string(vm, transformed))
 }
 
 // 20.1.2.1 TransformCase ( S, locales, targetCase ), https://tc39.es/ecma402/#sec-transform-case
@@ -2733,7 +2708,7 @@ fn create_html(vm: &Vm, string: Value, tag: &str, attribute: &str, value: Value)
     builder.append_ascii(">");
 
     // 8. Return p4.
-    Ok(string_value(vm, builder.into_utf16_string()))
+    Ok(Value::from_string(PrimitiveString::create_from_builder(vm, builder)))
 }
 
 /// OPTIMIZATION: The strings that String.prototype.split and String.prototype.match answer, made into an array in one

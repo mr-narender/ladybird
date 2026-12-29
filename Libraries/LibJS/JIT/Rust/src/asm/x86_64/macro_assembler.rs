@@ -89,7 +89,10 @@ fn double_flags(condition: DoubleCondition) -> DoubleFlags {
     // so they can use CF=0, which excludes unordered.
     match condition {
         DoubleCondition::Equal => Both(Cond::Equal, Cond::NotParity),
-        DoubleCondition::NotEqual => Both(Cond::NotEqual, Cond::NotParity),
+        DoubleCondition::NotEqual => Single {
+            swap: false,
+            cond: Cond::NotEqual,
+        },
         DoubleCondition::LessThan => Single {
             swap: true,
             cond: Cond::Above,
@@ -274,9 +277,18 @@ impl<'a> MacroAssembler<'a> {
         self.assembler.shift_ri(op, width, dst, amount);
     }
 
-    /// Shifts by a register amount, which x86 needs in CL. The register allocator puts the amounts of shift nodes there
-    /// (see `SHIFT_AMOUNT_GPR`), and other amounts go through the scratch registers.
-    fn shift_register(&mut self, op: ShiftOp, width: Width, dst: Gpr, src: Gpr, amount: Gpr) {
+    /// Without BMI2 the count must be in CL. The allocator puts shift nodes' counts there
+    /// (see `shift_amount_gpr()`), and other counts go through the scratch registers.
+    fn shift_register(&mut self, op: ShiftX, width: Width, dst: Gpr, src: Gpr, amount: Gpr) {
+        if self.assembler.cpu_features().bmi2 {
+            self.assembler.shiftx(op, width, dst, src, amount);
+            return;
+        }
+        let op = match op {
+            ShiftX::Shl => ShiftOp::Shl,
+            ShiftX::Shr => ShiftOp::Shr,
+            ShiftX::Sar => ShiftOp::Sar,
+        };
         if amount == RCX && dst != RCX {
             self.mov_if_needed(width, dst, src);
             self.assembler.shift_rcl(op, width, dst);
@@ -373,25 +385,30 @@ impl<'a> MacroAssembler<'a> {
             self.assembler.new_label(),
             self.assembler.new_label(),
         );
-        self.assembler.movapd_rr(FP_SCRATCH, lhs);
+        // UCOMISD sets ZF for unordered operands too. A single JNE takes
+        // the common path where MINSD and MAXSD already have JS semantics.
         self.assembler.ucomisd(lhs, rhs);
-        self.assembler.jcc(Cond::Parity, unordered);
         self.assembler.jcc(Cond::NotEqual, differ);
+        self.assembler.jcc(Cond::Parity, unordered);
+        // Keep the other operand intact if the destination aliases the right input.
+        let (first, second) = if dst == rhs { (rhs, lhs) } else { (lhs, rhs) };
+        self.move_double(dst, first);
         match extreme {
-            Extreme::Min => self.assembler.orpd(FP_SCRATCH, rhs),
-            Extreme::Max => self.assembler.andpd(FP_SCRATCH, rhs),
+            Extreme::Min => self.assembler.orpd(dst, second),
+            Extreme::Max => self.assembler.andpd(dst, second),
         }
         self.assembler.jmp(done);
         self.assembler.bind(unordered);
-        self.assembler.addsd(FP_SCRATCH, rhs);
+        self.assembler
+            .vfloat_rrr(FloatOp::Add, Precision::Double, dst, first, second);
         self.assembler.jmp(done);
         self.assembler.bind(differ);
-        match extreme {
-            Extreme::Min => self.assembler.minsd(FP_SCRATCH, rhs),
-            Extreme::Max => self.assembler.maxsd(FP_SCRATCH, rhs),
-        }
+        let op = match extreme {
+            Extreme::Min => FloatOp::Min,
+            Extreme::Max => FloatOp::Max,
+        };
+        self.assembler.vfloat_rrr(op, Precision::Double, dst, first, second);
         self.assembler.bind(done);
-        self.assembler.movapd_rr(dst, FP_SCRATCH);
     }
 
     /// `dst = lhs op rhs` for an SSE operation where `dst` must be the left operand.
@@ -435,9 +452,12 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     const SCRATCH_FPRS: FprSet = FprSet::of(&[FP_SCRATCH]);
     const ALLOCATABLE_GPRS: GprSet = GprSet::of(&[RAX, RCX, RDX, RBX, RSI, RDI, R8, R9, R12, R13, R14, R15]);
     const ALLOCATABLE_FPRS: FprSet = FprSet(0x7fff);
-    const SHIFT_AMOUNT_GPR: Option<Gpr> = Some(RCX);
     const STACK_POINTER: Gpr = RSP;
     const FRAME_POINTER: Gpr = RBP;
+
+    fn shift_amount_gpr() -> Option<Gpr> {
+        (!CpuFeatures::host().bmi2).then_some(RCX)
+    }
 
     fn new<'a>(code: &'a mut Column<u8>, work: &'a Zone) -> MacroAssembler<'a> {
         MacroAssembler {
@@ -845,7 +865,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn shl32(&mut self, dst: Gpr, src: Gpr, amount: Gpr) {
-        self.shift_register(ShiftOp::Shl, W32, dst, src, amount);
+        self.shift_register(ShiftX::Shl, W32, dst, src, amount);
     }
 
     fn shl32_imm(&mut self, dst: Gpr, src: Gpr, amount: u8) {
@@ -859,7 +879,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn shl64(&mut self, dst: Gpr, src: Gpr, amount: Gpr) {
-        self.shift_register(ShiftOp::Shl, W64, dst, src, amount);
+        self.shift_register(ShiftX::Shl, W64, dst, src, amount);
     }
 
     fn shl64_imm(&mut self, dst: Gpr, src: Gpr, amount: u8) {
@@ -867,7 +887,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn shr32(&mut self, dst: Gpr, src: Gpr, amount: Gpr) {
-        self.shift_register(ShiftOp::Shr, W32, dst, src, amount);
+        self.shift_register(ShiftX::Shr, W32, dst, src, amount);
     }
 
     fn shr32_imm(&mut self, dst: Gpr, src: Gpr, amount: u8) {
@@ -879,7 +899,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn sar32(&mut self, dst: Gpr, src: Gpr, amount: Gpr) {
-        self.shift_register(ShiftOp::Sar, W32, dst, src, amount);
+        self.shift_register(ShiftX::Sar, W32, dst, src, amount);
     }
 
     fn sar32_imm(&mut self, dst: Gpr, src: Gpr, amount: u8) {

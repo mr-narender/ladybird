@@ -258,7 +258,7 @@ bool hub_web_ui_consume_user_activation(u64 web_ui_id)
     return web_ui && web_ui->consume_user_activation();
 }
 
-static Requests::Request* start_request(RequestOptions options, URL::URL const& url, HTTP::HeaderList const& headers, ReadonlyBytes body, WebView::IsPrivate is_private)
+static Requests::Request* start_request(RequestOptions options, URL::URL url, HTTP::HeaderList const& headers, ReadonlyBytes body, WebView::IsPrivate is_private)
 {
     WebView::UIRequestSession session(is_private);
     auto cache_mode = options.no_store ? HTTP::CacheMode::NoStore : HTTP::CacheMode::Default;
@@ -343,6 +343,15 @@ void hub_skip_update_version(Arguments::SkipUpdateVersion& arguments)
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
     if (auto* update_checker = Application::the().update_checker())
         update_checker->skip_version(version);
+#endif
+}
+
+void hub_download_update(Arguments::DownloadUpdate& arguments)
+{
+    [[maybe_unused]] auto& version = arguments.version;
+#if defined(LADYBIRD_HAS_UPDATE_CHECK)
+    if (auto* update_checker = Application::the().update_checker())
+        update_checker->download_update(version);
 #endif
 }
 
@@ -711,10 +720,7 @@ void hub_gamepad_states_changed(Arguments::GamepadStatesChanged& arguments)
 
 void hub_system_time_zone_changed()
 {
-    WebView::WebContentClient::for_each_client([](WebView::WebContentClient& client) {
-        client.async_system_time_zone_changed();
-        return IterationDecision::Continue;
-    });
+    WebView::Application::the().system_time_zone_did_change();
 }
 
 void hub_translator_languages_changed()

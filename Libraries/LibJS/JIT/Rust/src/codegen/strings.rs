@@ -39,6 +39,77 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         );
     }
 
+    /// Map an inline ASCII word and return the input for unchanged text.
+    /// A changed word probes the same cache as short concatenations.
+    /// Keep the boxed receiver in the second argument register so the
+    /// runtime can handle every miss, including deferred strings.
+    pub(super) fn emit_short_ascii_case(&mut self, node: NodeId, uppercase: bool, helper: u64) {
+        let layout = self.runtime.layout;
+        let done = self.masm.new_label();
+        let fallback = self.masm.new_label();
+        let changed = self.masm.new_label();
+        let receiver = M::ARGUMENT_GPRS[1];
+        // A CallIntrinsic clobbers the argument registers on all targets.
+        let word = M::ARGUMENT_GPRS[0];
+        let first = M::ARGUMENT_GPRS[2];
+        let last = M::ARGUMENT_GPRS[3];
+        let result = self.output(node);
+        self.emit_unbox_cell(word, receiver);
+        self.masm.branch32_memory_imm(
+            Condition::AboveOrEqual,
+            &Address::new(word, layout.primitive_string_length as i32),
+            size_of::<usize>() as i32,
+            fallback,
+        );
+        self.branch_if_string_is_deferred(word, fallback);
+        self.masm
+            .load64(word, &Address::new(word, layout.primitive_string_storage as i32));
+        let mask = ak::STATIC_STRING_TAG | ak::SHORT_UTF16_FLAG | ak::SHORT_LATIN1_FLAG;
+        self.masm.and32_imm(first, word, mask as u32);
+        self.masm
+            .branch32_imm(Condition::NotEqual, first, ak::SHORT_STRING_FLAG as i32, fallback);
+
+        // Like AK's change_short_ascii_case(). No byte can carry into its
+        // neighbor. The two high bits differ exactly for letters to flip.
+        let start = if uppercase { b'a' } else { b'A' };
+        let threshold = |byte: u8| i64::from_ne_bytes([0x80 - byte; 8]);
+        self.masm.add64_imm(first, word, threshold(start));
+        self.masm.add64_imm(last, word, threshold(start + 26));
+        self.masm.xor64(first, first, last);
+        self.masm.and64_imm(first, first, 0x8080_8080_8080_8080);
+        self.masm.branch_test64(Condition::NonZero, first, u64::MAX, changed);
+        self.masm.move64(result, receiver);
+        self.masm.jump(done);
+        self.masm.bind(changed);
+        self.masm.shr64_imm(first, first, 2);
+        self.masm.xor64(word, word, first);
+        // Single ASCII characters have their own cache.
+        if layout.single_ascii_character_strings != 0 {
+            let multiple = self.masm.new_label();
+            self.masm.and32_imm(first, word, ak::SHORT_STRING_LENGTH_MASK as u32);
+            self.masm
+                .branch32_imm(Condition::NotEqual, first, 1 << ak::SHORT_STRING_LENGTH_SHIFT, multiple);
+            self.masm.shr64_imm(first, word, 8);
+            self.masm.and32_imm(first, first, 0x7f);
+            self.load_single_character_string(first, result);
+            self.masm.jump(done);
+            self.masm.bind(multiple);
+        }
+        let miss = self.masm.new_label();
+        self.emit_cached_fly_string(node, [word, first, last], miss, done);
+        // Keep the mapped word on a cache miss. The runtime can use
+        // it directly without converting the input again.
+        self.masm.bind(miss);
+        self.masm.move64(receiver, word);
+        self.masm.move64(M::ARGUMENT_GPRS[0], self.pinned.vm);
+        self.masm.call_absolute(self.runtime.short_string_cache_miss);
+        self.masm.jump(done);
+        self.masm.bind(fallback);
+        self.masm.move64(M::ARGUMENT_GPRS[0], self.pinned.vm);
+        self.masm.call_absolute(helper);
+        self.masm.bind(done);
+    }
+
     /// Strings with the same bits are equal. Other strings are unequal if both
     /// are interned or if their lengths differ. Compare short strings by their
     /// storage words. For longer strings, check for shared storage or a mismatch
@@ -85,19 +156,22 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
 
         self.masm.bind(contents);
         if lhs_is_interned {
-            // NB: Interned strings are never deferred.
             self.emit_unbox_cell(left, lhs);
-        } else {
-            self.branch_if_string_is_deferred(left, slow);
         }
-        self.branch_if_string_is_deferred(right, slow);
+        // NB: Deferred strings know their lengths too, so this comes before the calls for them.
         let length = layout.primitive_string_length as i32;
         self.masm.load32(scratch, &Address::new(left, length));
         self.masm
             .branch32_memory(Condition::NotEqual, &Address::new(right, length), scratch, different);
+        // NB: Interned strings are never deferred.
+        if !lhs_is_interned {
+            self.branch_if_string_is_deferred(left, slow);
+        }
+        self.branch_if_string_is_deferred(right, slow);
         let long = self.masm.new_label();
         let storage = layout.primitive_string_storage as i32;
         let short_flag = u32::from(layout.utf16_short_string_flag);
+        self.masm.load32(scratch, &Address::new(left, length));
         self.masm.load64(left, &Address::new(left, storage));
         self.masm.load64(right, &Address::new(right, storage));
         self.masm.branch_test32(Condition::Zero, left, short_flag, long);
@@ -237,7 +311,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             match self.graph.node(node).op {
                 // Loosely equal strings are strictly equal too.
                 Op::StringsEqual { equal } | Op::StringEqualsValue { equal, .. } => {
-                    self.emit_strictly_equals(node, equal);
+                    self.emit_comparison_call(node, self.runtime.strictly_equals, !equal);
                 }
                 _ => self.emit_same_value_call(node),
             }
@@ -271,7 +345,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     }
 
     /// Strict equality cannot run JavaScript or collect.
-    pub(super) fn emit_strictly_equals(&mut self, node: NodeId, equal: bool) {
+    pub(super) fn emit_comparison_call(&mut self, node: NodeId, helper: u64, invert: bool) {
         let output = self.output(node);
         let saved = self.registers_live_across_call(node);
         self.emit_save_across_call(node, &saved);
@@ -280,11 +354,11 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.move64(self.pinned.scratch, self.input(node, 1));
         self.masm.move64(args[0], self.input(node, 0));
         self.masm.move64(args[1], self.pinned.scratch);
-        self.masm.call_absolute(self.runtime.strictly_equals);
-        if equal {
-            self.masm.move32(output, M::RETURN_GPRS[0]);
-        } else {
+        self.masm.call_absolute(helper);
+        if invert {
             self.masm.xor32_imm(output, M::RETURN_GPRS[0], 1);
+        } else {
+            self.masm.move32(output, M::RETURN_GPRS[0]);
         }
         self.emit_restore_after_call(node, &saved);
     }
@@ -456,7 +530,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
 
     /// `SingleCharacterString`: the VM's string of an ASCII code unit.
     pub(super) fn emit_single_character_string(&mut self, node: NodeId) {
-        let (code_unit, output) = (self.input(node, 0), self.output(node));
+        self.load_single_character_string(self.input(node, 0), self.output(node));
+    }
+
+    fn load_single_character_string(&mut self, code_unit: Gpr, output: Gpr) {
         let scratch = self.pinned.scratch;
         self.masm
             .move_imm64(scratch, self.runtime.layout.single_ascii_character_strings);

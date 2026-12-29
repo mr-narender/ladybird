@@ -30,8 +30,7 @@ use crate::animations::animation::AnyAnimation;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::dom_node::{
-    DomNode, check_validity, dom_exception, hook_exception, kept_object, validate_and_extract_exception,
-    validity_exception,
+    DomNode, check_validity, hook_exception, kept_object, validate_and_extract_exception, validity_exception,
 };
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{Ref, allocate, cell_from_abi};
@@ -59,8 +58,8 @@ use crate::html::html_insertion::{
     FragmentFastPath, FragmentParserMode, InsertionOptions, create_body_element, create_body_element_with_registry_of,
     filter_and_pre_insert_html, filter_and_set_html, filter_and_set_html_with_fast_path,
     fragment_parsing_algorithm_steps, fragment_serializing_algorithm_steps,
-    get_trusted_type_compliant_input_for_legacy_sink, html_fragment_serialization, insert, is_in_xml_document,
-    target_for_html_insertion,
+    get_trusted_type_compliant_input_for_legacy_sink, get_trusted_type_compliant_input_for_unsafe_sink,
+    html_fragment_serialization, insert, is_in_xml_document, target_for_html_insertion,
 };
 use crate::html::navigable_scrolling::scroll_into_view::scroll_element_into_view;
 use crate::html::sanitizer::SetHTMLOptions;
@@ -73,8 +72,7 @@ use crate::trusted_types::trusted_html_parser_options::{
 use crate::trusted_types::trusted_script::TrustedScript;
 use crate::trusted_types::trusted_script_url::TrustedScriptURL;
 use crate::trusted_types::trusted_type_policy::{
-    DocumentType, SCRIPT_SINK_GROUP, TrustedType, TrustedTypeOrString, get_trusted_type_compliant_input,
-    get_trusted_types_compliant_attribute_value,
+    SCRIPT_SINK_GROUP, TrustedType, TrustedTypeOrString, get_trusted_types_compliant_attribute_value,
 };
 use crate::trusted_types::trusted_type_policy_factory::HTML_NAMESPACE;
 use libweb_rust::dom::attributes;
@@ -331,7 +329,7 @@ pub(crate) fn remove_attribute_ns(
 #[cold]
 #[inline(never)]
 fn invalid_attribute_name() -> crate::bindings::Exception {
-    dom_exception(
+    Exception::dom(
         "InvalidCharacterError",
         "Attribute name must not be empty or contain invalid characters",
     )
@@ -590,7 +588,7 @@ pub(crate) fn set_attribute_node(
     let mut exception = HookException::new();
     match dom_bindings::set_attribute_node(cx, this.cell(), attr.cell(), &mut exception) {
         Ok(old_attr) => Ok(old_attr.map(node_of)),
-        Err(SetAnAttributeResult::InUseAttribute) => Err(dom_exception(
+        Err(SetAnAttributeResult::InUseAttribute) => Err(Exception::dom(
             "InUseAttributeError",
             "Attribute must not already be in use",
         )),
@@ -615,7 +613,7 @@ pub(crate) fn remove_attribute_node(
     attr: DomNode,
 ) -> WebIdlResult<DomNode> {
     if !dom_bindings::remove_attribute_node(cx, this.cell(), attr.cell()) {
-        return Err(dom_exception("NotFoundError", "Attribute not found"));
+        return Err(Exception::dom("NotFoundError", "Attribute not found"));
     }
     Ok(attr)
 }
@@ -838,7 +836,7 @@ pub(crate) fn attach_shadow(
     // SAFETY: The registry is null or live.
     match unsafe { dom_bindings::attach_shadow(cx, this.cell(), &init) } {
         Ok(shadow_root) => Ok(node_of(shadow_root)),
-        Err(error) => Err(dom_exception("NotSupportedError", error.message())),
+        Err(error) => Err(Exception::dom("NotSupportedError", error.message())),
     }
 }
 
@@ -1202,15 +1200,8 @@ pub(crate) fn set_html_unsafe(
 ) -> WebIdlResult<()> {
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "Element setHTMLUnsafe".
-    let (compliant_html, compliant_options) = get_trusted_type_compliant_input(
-        cx.vm(),
-        relevant_global_object_of_node_document(this),
-        html,
-        options,
-        "Element setHTMLUnsafe",
-        DocumentType::Html,
-        true,
-    )?;
+    let (compliant_html, compliant_options) =
+        get_trusted_type_compliant_input_for_unsafe_sink(cx.vm(), this, html, options, "Element setHTMLUnsafe")?;
 
     // 2. Let target be the target for HTML insertion given this.
     let target = target_for_html_insertion(this, cx);
@@ -1234,15 +1225,8 @@ pub(crate) fn append_html_unsafe(
 ) -> WebIdlResult<()> {
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "Element appendHTMLUnsafe".
-    let (compliant_html, compliant_options) = get_trusted_type_compliant_input(
-        cx.vm(),
-        relevant_global_object_of_node_document(this),
-        html,
-        options,
-        "Element appendHTMLUnsafe",
-        DocumentType::Html,
-        true,
-    )?;
+    let (compliant_html, compliant_options) =
+        get_trusted_type_compliant_input_for_unsafe_sink(cx.vm(), this, html, options, "Element appendHTMLUnsafe")?;
 
     // 2. Let target be the target for HTML insertion given this.
     let target = target_for_html_insertion(this, cx);
@@ -1267,15 +1251,8 @@ pub(crate) fn prepend_html_unsafe(
 ) -> WebIdlResult<()> {
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "Element prependHTMLUnsafe".
-    let (compliant_html, compliant_options) = get_trusted_type_compliant_input(
-        cx.vm(),
-        relevant_global_object_of_node_document(this),
-        html,
-        options,
-        "Element prependHTMLUnsafe",
-        DocumentType::Html,
-        true,
-    )?;
+    let (compliant_html, compliant_options) =
+        get_trusted_type_compliant_input_for_unsafe_sink(cx.vm(), this, html, options, "Element prependHTMLUnsafe")?;
 
     // 2. Let target be the target for HTML insertion given this.
     let target = target_for_html_insertion(this, cx);
@@ -1414,7 +1391,7 @@ fn set_outer_html_to_compliant_input(
 
     // 4. If parent is a Document, throw a "NoModificationAllowedError" DOMException.
     if node_is_a(&parent, cx, NodeClassId::Document) {
-        return Err(dom_exception(
+        return Err(Exception::dom(
             "NoModificationAllowedError",
             "Cannot set outer HTML on document",
         ));
@@ -1484,7 +1461,7 @@ pub(crate) fn insert_adjacent_html(
     } else {
         // -> Otherwise
         //    Throw a "SyntaxError" DOMException.
-        return Err(dom_exception(
+        return Err(Exception::dom(
             "SyntaxError",
             "insertAdjacentHTML: invalid position argument",
         ));
@@ -1500,7 +1477,7 @@ pub(crate) fn insert_adjacent_html(
             match context {
                 Some(context) if !node_is_a(&context, cx, NodeClassId::Document) => context,
                 _ => {
-                    return Err(dom_exception(
+                    return Err(Exception::dom(
                         "NoModificationAllowedError",
                         "insertAdjacentHTML: context is null or a Document",
                     ));

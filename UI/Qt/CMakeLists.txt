@@ -83,6 +83,7 @@ add_library(ladybird_impl STATIC
     SuggestionProvider.cpp
     SystemAppearance.cpp
     SystemIdleTime.cpp
+    SystemPrompt.cpp
     Tab.cpp
     TabBar.cpp
     Theme.cpp
@@ -318,10 +319,16 @@ if (HAS_DIRECTX)
 endif()
 
 if (WIN32)
-    target_sources(ladybird_impl PRIVATE CaptureAuthorizerWindows.cpp DefaultBrowserWindows.cpp DisplaySourcesWindows.cpp SpellCheckerWindows.cpp TouchpadGesturesWindows.cpp)
-    target_link_libraries(ladybird_impl PRIVATE dwmapi runtimeobject shlwapi)
+    target_sources(ladybird_impl PRIVATE CaptureAuthorizerWindows.cpp DefaultBrowserWindows.cpp DisplaySourcesWindows.cpp SpellCheckerWindows.cpp TouchpadGesturesWindows.cpp UpdateInstallerWindows.cpp)
+    target_link_libraries(ladybird_impl PRIVATE advapi32 crypt32 dwmapi runtimeobject shlwapi version wintrust)
 else()
     target_sources(ladybird_impl PRIVATE DisplaySources.cpp)
+endif()
+
+if (LINUX AND LADYBIRD_ENABLE_UPDATE_CHECK)
+    target_sources(ladybird_impl PRIVATE UpdateInstallerLinux.cpp)
+elseif (NOT WIN32)
+    target_sources(ladybird_impl PRIVATE UpdateInstaller.cpp)
 endif()
 
 qt_add_executable(ladybird main.cpp ladybird.qrc)
