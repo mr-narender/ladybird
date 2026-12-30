@@ -144,12 +144,6 @@ public:
     void set_needs_compositor_background_color_frame(bool value) { set_needs_compositor_animation_frame(RustFFI::CompositorAnimationFrameKind::BackgroundColor, value); }
 
     bool is_generated_for_pseudo_element() const { return generated_for() != 0; }
-    Optional<CSS::PseudoElement> generated_for_pseudo_element() const
-    {
-        if (!is_generated_for_pseudo_element())
-            return {};
-        return static_cast<CSS::PseudoElement>(generated_for() - 1);
-    }
     static constexpr u8 encode_generated_for(CSS::PseudoElement pseudo_element)
     {
         static_assert(static_cast<u8>(CSS::PseudoElement::UnknownWebKit) < 0xff);
@@ -263,7 +257,7 @@ public:
     // The inherited longhands the style holds as bits, and its effective zoom.
     CSS::ComputedValuesFFI::InheritedSetValues const& inherited_set_values() const { return CSS::style_record_inherited_values(m_style_record); }
 
-    CSS::Display display() const { return CSS::display_from_ffi_display(style_group<CSS::ComputedValues::BoxValues>().display); }
+    CSS::Display display() const { return CSS::Display { style_group<CSS::ComputedValues::BoxValues>().display }; }
     CSS::ComputedValuesFFI::ResetBits reset_bits() const { return CSS::style_record_reset_bits(m_style_record); }
     CSS::Positioning position() const { return CSS::position_from_reset_bits(reset_bits()); }
     CSS::Overflow overflow_x() const { return CSS::overflow_x_from_reset_bits(reset_bits()); }

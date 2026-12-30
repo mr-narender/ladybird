@@ -71,6 +71,21 @@ impl<'w, T: Copy> Part<'w, T> {
         }
     }
 
+    /// Insert while copying a shared list, so the copy has room for
+    /// the new entry and its tail moves only once.
+    fn insert(&mut self, zone: &'w Zone, index: usize, value: T) {
+        match self {
+            Part::Owned(values) => values.insert(index, value),
+            Part::Frozen(values) => {
+                let mut copy = ZoneVec::with_capacity_in(values.len() + 1, zone);
+                copy.extend_from_slice(&values[..index]);
+                copy.push(value);
+                copy.extend_from_slice(&values[index..]);
+                *self = Part::Owned(copy);
+            }
+        }
+    }
+
     /// Freezes the list, and returns another handle of it.
     fn share(&mut self) -> Self {
         let values: &'w [T] = match core::mem::replace(self, Part::new()) {
@@ -235,7 +250,7 @@ impl<'w, K: Ord + Copy, V: Copy> FactMap<'w, K, V> {
         match self.find(&key) {
             Ok(index) if self.as_slice()[index].1 == value => {}
             Ok(index) => self.0.make_mut(zone)[index].1 = value,
-            Err(index) => self.0.make_mut(zone).insert(index, (key, value)),
+            Err(index) => self.0.insert(zone, index, (key, value)),
         }
     }
 
@@ -318,7 +333,7 @@ impl<'w, K: Ord + Copy> FactSet<'w, K> {
 
     fn insert(&mut self, zone: &'w Zone, key: K) {
         if let Err(index) = self.as_slice().binary_search(&key) {
-            self.0.make_mut(zone).insert(index, key);
+            self.0.insert(zone, index, key);
         }
     }
 
@@ -835,8 +850,8 @@ impl<'w> Facts<'w> {
 
         // Both edges insert the same key into the same sorted list.
         let mut passed = self.share();
-        passed.branch_outcomes.0.make_mut(self.zone).insert(index, (key, true));
-        self.branch_outcomes.0.make_mut(self.zone).insert(index, (key, false));
+        passed.branch_outcomes.0.insert(self.zone, index, (key, true));
+        self.branch_outcomes.0.insert(self.zone, index, (key, false));
         ControlFlow::Continue(passed)
     }
 
@@ -989,10 +1004,15 @@ impl<'w> Facts<'w> {
         self.contents.insert(self.zone, location, value);
     }
 
-    /// `object` gets a new shape: the values that may be it, which are those
-    /// that may have a shape it may have, may have the new shape too.
+    /// Forget the shapes of the object and its possible aliases. Until
+    /// the object is exposed no other value can be the same object.
     pub fn forget_shapes_of(&mut self, object: NodeId) {
         if self.shapes.is_empty() {
+            return;
+        }
+        if self.unexposed.contains(&object) {
+            self.shapes.remove(self.zone, &object);
+            self.anchors.remove(self.zone, &(object, Established::Shapes));
             return;
         }
         match self.shapes(object) {
@@ -1005,8 +1025,14 @@ impl<'w> Facts<'w> {
         self.forget_anchors_of_killed_facts();
     }
 
-    /// A store to `offset` of some object, which may alias any object.
-    pub fn forget_named_properties_at(&mut self, offset: u32) {
+    pub fn store_named(&mut self, object: NodeId, offset: u32, value: NodeId) {
+        if !self.unexposed.contains(&object) {
+            self.forget_named_properties_at(offset);
+        }
+        self.set_contents(Location::Named { object, offset }, value);
+    }
+
+    fn forget_named_properties_at(&mut self, offset: u32) {
         if !self
             .contents
             .keys()
@@ -1380,6 +1406,32 @@ mod tests {
         };
         facts.apply(&write, &[]);
         assert!(!facts.is_unvalidated(value));
+    }
+
+    #[test]
+    fn stores_to_an_unexposed_object_leave_other_objects_alone() {
+        let (a, b, value) = (NodeId(1), NodeId(2), NodeId(3));
+        let mut facts = facts();
+        facts.set_unexposed(a);
+        facts.set_shapes(b, &[shape(1)]);
+        facts.set_anchor(b, Established::Shapes, b);
+        facts.set_contents(named(b, 0), b);
+
+        for exposed in [false, true] {
+            if exposed {
+                facts.expose(a);
+            }
+            facts.set_shapes(a, &[shape(1)]);
+            facts.set_anchor(a, Established::Shapes, a);
+            facts.store_named(a, 0, value);
+            facts.forget_shapes_of(a);
+            assert_eq!(facts.contents(named(a, 0)), Some(value));
+            assert_eq!(facts.anchor(a, Established::Shapes), None);
+            assert_eq!(facts.shapes(a), None);
+            assert_eq!(facts.contents(named(b, 0)), (!exposed).then_some(b));
+            assert_eq!(facts.anchor(b, Established::Shapes), (!exposed).then_some(b));
+            assert_eq!(facts.shapes(b).is_some(), !exposed);
+        }
     }
 
     #[test]

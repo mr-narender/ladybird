@@ -26,6 +26,7 @@ use libweb_rust::NativeMediaList;
 use libweb_rust::computed_style_read::computed_style_declarations;
 use libweb_rust::dom::bindings::OnMainThread;
 use libweb_rust::dom::bindings::{self as dom_bindings, CloseWatcherManager, OnMainThreadByContract};
+use libweb_rust::dom::event_target::EventTargetCell;
 use libweb_rust::dom::find_in_page;
 use libweb_rust::domurl;
 use libweb_rust::html::navigable::{NavigateParams, UserNavigationInvolvement, WindowType};
@@ -35,6 +36,7 @@ use libweb_rust::html::tokenized_features::{
 };
 use libweb_rust::html::web_view_hints::web_view_hints_from_tokenized_features;
 use libweb_rust::html::window::WindowCore;
+use libweb_rust::html::window_hooks::WindowHooks;
 use libwebcommon_rust::html::url_length::is_url_too_long_to_navigate_to;
 use libwebcommon_rust::referrer_policy::ReferrerPolicy as RequestReferrerPolicy;
 
@@ -54,8 +56,8 @@ use crate::bindings::interface::{
 use crate::bindings::lent_string::LentUtf16String;
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::realm_data::{realm_data, wrapper_world_of};
-use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue, ToWorldValue};
+use crate::bindings::world::{on_main_thread, with_call_context};
 use crate::bindings::wrapper::main_world_wrapper;
 use crate::bindings::wrapper_world::WrapperWorld;
 use crate::bindings::{Exception, WebIdlResult};
@@ -68,7 +70,7 @@ use crate::css::visual_viewport::VisualViewport;
 use crate::dom::document::{self, CppDocument, document_of};
 use crate::dom::event::AnyEvent;
 use crate::html::bar_prop::BarProp;
-use crate::html::custom_element_registry::CustomElementRegistry;
+use crate::html::custom_element_registry::{CustomElementRegistry, registry_of};
 use crate::html::environments::{entry_settings_object, incumbent_settings_object, incumbent_window};
 use crate::html::external::External;
 use crate::html::history::{History, HistoryHandlingBehavior};
@@ -870,16 +872,27 @@ pub extern "C" fn web_html_window_media_devices_if_created(window: WindowRef) ->
     window.media_devices.get().map_or(core::ptr::null_mut(), cell_into_abi)
 }
 
-/// The close watcher manager, which the Window keeps.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_window_close_watcher_manager(window: WindowRef) -> *const CloseWatcherManager {
-    &raw const window.close_watcher_manager
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn web_html_window_navigation(window: WindowRef) -> *mut c_void {
     cell_into_abi(window.navigation(Vm::of_this_thread()))
 }
+
+fn window_of(target: &EventTargetCell) -> CppWindow {
+    CppWindow::of_event_target(on_main_thread(Vm::of_this_thread()), target).expect("the event target is a Window")
+}
+
+pub(crate) const HOOKS: WindowHooks = WindowHooks {
+    has_transient_activation: |window| window_of(window).has_transient_activation(),
+    consume_user_activation: |window| window_of(window).consume_user_activation(),
+    has_history_action_activation: |window| window_of(window).state().has_history_action_activation(),
+    consume_history_action_user_activation: |window| {
+        window_of(window)
+            .state()
+            .consume_history_action_user_activation(Vm::of_this_thread());
+    },
+    close_watcher_manager: |window| NonNull::from(&window_of(window).state().close_watcher_manager),
+    inner_height: |window| window_of(window).state().inner_height(),
+};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_html_window_has_sticky_activation(window: WindowRef) -> bool {
@@ -892,21 +905,11 @@ pub extern "C" fn web_html_window_has_transient_activation(window: WindowRef) ->
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_html_window_has_history_action_activation(window: WindowRef) -> bool {
-    window.has_history_action_activation()
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn web_html_consume_user_activation_of_windows_hosted_by(
     page: &LentCppCell<cpp_class::Page>,
     consumption: UserActivationConsumption,
 ) {
     Window::consume_user_activation_of_windows_hosted_by(page.vm(), &CppPage::from_lent(page), consumption);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_window_consume_history_action_user_activation(window: WindowRef) {
-    window.consume_history_action_user_activation(Vm::of_this_thread());
 }
 
 #[unsafe(no_mangle)]
@@ -920,18 +923,6 @@ pub extern "C" fn web_html_run_activation_notification_steps(
     notify_page_client: NotifyPageClient,
 ) {
     Window::run_activation_notification_steps(document.vm(), &CppDocument::from_lent(document), notify_page_client);
-}
-
-/// For Rust/src/html/navigable.rs.
-#[unsafe(no_mangle)]
-extern "C" fn web_html_has_transient_activation(window: &LentCppCell<cpp_class::Window>) -> bool {
-    CppWindow::from_lent(window).has_transient_activation()
-}
-
-/// For Rust/src/html/navigable.rs.
-#[unsafe(no_mangle)]
-extern "C" fn web_html_consume_user_activation(window: &LentCppCell<cpp_class::Window>) {
-    CppWindow::from_lent(window).consume_user_activation();
 }
 
 #[unsafe(no_mangle)]
@@ -1535,12 +1526,10 @@ pub(crate) fn custom_elements(
     // 1. Assert: this's associated Document's custom element registry is a CustomElementRegistry object.
     // Note: A Window's associated Document is always created with a new CustomElementRegistry object.
     let document = window_state(this).associated_document();
-    let registry = dom_bindings::custom_element_registry_of_document(cx, document.cell()).as_ptr();
-    assert!(!registry.is_null());
+    let registry = dom_bindings::look_up_a_custom_element_registry(cx, document.cell());
 
     // 2. Return this's associated Document's custom element registry.
-    // SAFETY: The registry is the cell of a live CustomElementRegistry.
-    Ok(Some(unsafe { cell_from_abi(registry) }))
+    Ok(Some(registry_of(registry.expect("a Window's document has a registry"))))
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-name

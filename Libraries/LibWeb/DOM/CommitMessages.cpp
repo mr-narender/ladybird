@@ -6,6 +6,7 @@
 
 #include <AK/ScopeGuard.h>
 #include <LibWeb/CSS/StyleComputer.h>
+#include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/CommitMessages.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
@@ -124,11 +125,11 @@ void CommitMessages::apply(Layout::BegunRead const& read, Message const& message
         return;
     case Kind::ListItemCounterValueRendered:
         if (auto* element = as_if<Element>(message.identity.resolve(m_document).ptr()))
-            m_document->did_render_list_item_counter_value(*element);
+            RustFFI::rust_dom_did_render_list_item_counter_value(element);
         return;
     case Kind::ListItemCountersLeftStale:
         if (auto* element = as_if<Element>(message.identity.resolve(m_document).ptr()))
-            m_document->did_leave_list_item_counters_stale(*element);
+            RustFFI::rust_dom_did_leave_list_item_counters_stale(element);
         return;
     case Kind::SvgResourceReferenced: {
         // Either element may have left the document since the build placed the resource box; the registration only
@@ -147,7 +148,7 @@ void CommitMessages::apply(Layout::BegunRead const& read, Message const& message
         if (auto* element = as_if<Element>(message.identity.resolve(m_document).ptr()); element && element->is_connected()) {
             if (!element->has_style())
                 m_document->update_style_for_element({ *element });
-            element->set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::StyleChange);
+            element->set_needs_layout_tree_update(RustFFI::LayoutTreeUpdateReason::StyleChange);
         }
         return;
     case Kind::StyleDependsOnSizeContainerQuery:

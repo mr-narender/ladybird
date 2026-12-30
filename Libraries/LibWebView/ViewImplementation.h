@@ -400,13 +400,13 @@ public:
     // Gives the view a copy of another view's session history, and loads its current entry. Returns false, and changes
     // nothing, if no document was ever loaded for that entry.
     [[nodiscard]] bool copy_session_history_from(ViewImplementation const&);
+    void copy_tab_state_from(u64 source_id, bool discarded);
 
     // The UI keeps the session history of a discarded tab. The Hub keeps what else the tab should have once it is
     // loaded again, until the UI restores or forgets it. The UI asks the Hub to keep it as it discards the tab.
     Optional<u64> keep_state_for_discarding(u64 generation);
     void restore_state_of_discarded_tab(u64 discarded_tab_state_id);
     static void forget_state_of_discarded_tab(u64 discarded_tab_state_id);
-    void update_state_of_discarded_tab();
 
     // A view whose windows and tabs the application keeps tells it of each change to its session history.
     void set_reports_session_history(bool);
@@ -732,6 +732,7 @@ public:
     DiscardBlockers discard_blockers_of_activity(MonotonicTime now) const;
     // Whether the tab was asked to close since it was last shown.
     bool was_asked_to_close() const { return m_was_asked_to_close; }
+    void end_extension_discard();
 
     bool tab_indicator_visible(TabIndicator indicator) const { return m_tab_indicators.is_visible(indicator); }
     Vector<TabIndicator> visible_tab_indicators() const { return m_tab_indicators.visible_indicators(); }
@@ -1047,6 +1048,7 @@ protected:
     bool shows_background_activity() const;
     void save_history_for_discard();
     void did_save_history_for_discard();
+    void run_after_queued_history_steps_of_discard(Function<void()>);
     void finish_discard_request();
     void end_discard_request();
     Optional<u64> commit_discard();
@@ -1166,6 +1168,7 @@ protected:
     void request_context_menu_dictionary_lookup(Function<void(Optional<DictionaryLookup> const&)> on_complete);
     NonnullRefPtr<Core::Promise<Optional<DictionaryLookup>>> request_dictionary_lookup(Optional<Web::DevicePixelPoint>);
     void finish_closing_browsing_context();
+    void unregister_view();
 
     String m_window_handle;
     NonnullOwnPtr<PageBackingStores> m_backing_stores { make<PageBackingStores>() };

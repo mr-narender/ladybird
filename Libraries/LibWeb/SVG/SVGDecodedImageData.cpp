@@ -163,11 +163,6 @@ NonnullRefPtr<SVGImageDecodePromise> decode_svg_image(GC::Ref<Page> host_page, U
     ScopedSVGImageDocument scoped_document { *document, ScopedSVGImageDocument::FrameRequests::Suppress };
 
     auto parse_failed = [&] {
-        document->set_suppresses_attribute_style_invalidation(true);
-        ScopeGuard restore_attribute_style_invalidation = [&] {
-            document->set_suppresses_attribute_style_invalidation(false);
-        };
-
         if (auto error = XMLParser::parse_document(document, source.value(), XMLScriptingSupport::Disabled, PreserveXMLComments::No); error.has_value()) {
             dbgln("SVGDecodedImageData: Failed to parse SVG: {}", *error);
             return true;
@@ -207,6 +202,48 @@ NonnullRefPtr<SVGImageDecodePromise> decode_svg_image(GC::Ref<Page> host_page, U
     return promise;
 }
 
+static RefPtr<Gfx::Bitmap const> rasterize_icon(HTML::DecodedImageData const& image, Gfx::IntSize size, CSS::PreferredColorScheme color_scheme)
+{
+    auto natural = image.natural_size();
+    for (auto dimension : { natural.width, natural.height }) {
+        if (dimension.has_value() && *dimension <= 0)
+            return {};
+    }
+
+    auto frame_size = size;
+    if (natural.aspect_ratio.has_value()) {
+        auto ratio = natural.aspect_ratio->to_double();
+        if (ratio > size.aspect_ratio())
+            frame_size.set_height(max(1, static_cast<int>(round(size.width() / ratio))));
+        else
+            frame_size.set_width(max(1, static_cast<int>(round(size.height() * ratio))));
+    }
+    auto frame = image.vector_frame(frame_size, color_scheme);
+    if (!frame.has_value())
+        return {};
+    auto bitmap = frame->bitmap_sharing_pixels();
+    if (frame_size == size)
+        return bitmap;
+
+    auto padded = bitmap->cropped({ (frame_size.width() - size.width()) / 2, (frame_size.height() - size.height()) / 2, size.width(), size.height() }, Gfx::Color::Transparent);
+    if (padded.is_error())
+        return {};
+    return padded.release_value();
+}
+
+NonnullRefPtr<Core::Promise<RefPtr<Gfx::Bitmap const>>> render_svg_icon(GC::Ref<Page> host_page, ReadonlyBytes data, Gfx::IntSize size, CSS::PreferredColorScheme color_scheme)
+{
+    auto result = Core::Promise<RefPtr<Gfx::Bitmap const>>::construct();
+    decode_svg_image(host_page, URL::about_blank(), data)
+        ->when_resolved([result, size, color_scheme](auto& image) {
+            result->resolve(rasterize_icon(*image, size, color_scheme));
+        })
+        .when_rejected([result](Error&) {
+            result->resolve(nullptr);
+        });
+    return result;
+}
+
 static SVGPageClient& page_client_of(DOM::Document& document)
 {
     return as<SVGPageClient>(document.page().client());
@@ -244,7 +281,6 @@ void web_svg_image_sizing(SVGSVGElement& root, DOM::RustFFI::VectorSizing* sizin
 Layout::RustFFI::DocumentHost const* web_svg_image_kept_rendering(SVGSVGElement& root, i32 css_width, i32 css_height, float raster_scale, u8 color_scheme);
 Layout::RustFFI::DocumentHost const* web_svg_image_render(SVGSVGElement& root, i32 css_width, i32 css_height, float raster_scale, u8 color_scheme, bool color_scheme_changed);
 Gfx::DecodedImageFrame* web_svg_image_rasterize(SVGSVGElement& root, Layout::RustFFI::DocumentHost const* host, i32 css_width, i32 css_height, u8 color_scheme, i32 width, i32 height);
-void web_svg_image_forget_renderings(SVGSVGElement& root);
 void web_svg_image_continue_animations(SVGSVGElement& root);
 void web_svg_image_tear_down(SVGSVGElement& root);
 }
@@ -378,12 +414,6 @@ Gfx::DecodedImageFrame* web_svg_image_rasterize(SVGSVGElement& root, Layout::Rus
     if (frame.is_error())
         return nullptr;
     return new Gfx::DecodedImageFrame { frame.release_value() };
-}
-
-void web_svg_image_forget_renderings(SVGSVGElement& root)
-{
-    if (auto* arena = root.document().layout_node_arena_if_created())
-        Layout::RustFFI::render_state_forget_vector_images(arena->host());
 }
 
 void web_svg_image_continue_animations(SVGSVGElement& root)

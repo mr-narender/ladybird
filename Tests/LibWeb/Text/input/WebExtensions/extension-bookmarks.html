@@ -9,8 +9,8 @@
                 { id: "b2", type: "bookmark", url: "https://two.example/path", title: "Second", dateAdded: 30, lastModified: 30 },
             ] },
         ];
-        println(`set: ${await internals.changeHistoryForTesting("bookmarks-set", JSON.stringify(items))}`);
         const own = JSON.parse(await internals.loadTestExtension("bookmarks"));
+        println(`set: ${await internals.changeHistoryForTesting("bookmarks-set", JSON.stringify({ extension: own.id, items }))}`);
         const messages = [];
         let waiter = null;
         addEventListener("message", event => {
@@ -27,7 +27,9 @@
         const iframe = document.createElement("iframe");
         iframe.src = `moz-extension://${own.uuid}/bookmarks-page.html`;
         document.body.appendChild(iframe);
-        const { events } = await nextMessage(message => message.ready);
+        const { events, types, unmodifiable } = await nextMessage(message => message.ready);
+        println(`bookmark types: ${JSON.stringify(types)}`);
+        println(`unmodifiable: ${JSON.stringify(unmodifiable)}`);
         let nextId = 0;
         const call = async (name, ...args) => {
             const id = ++nextId;

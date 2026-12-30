@@ -51,7 +51,7 @@ pub(crate) enum LayoutChange {
     /// which its box takes as [`LayoutNodeArena::apply_layout_tree_update_mark`] says.
     ApplyLayoutTreeUpdateMark {
         node: Option<StyleNodeID>,
-        mark: super::tree_update_marks::FfiLayoutTreeUpdateMark,
+        mark: super::tree_update_marks::LayoutTreeUpdateMark,
     },
     RecordPartialRelayoutEscape,
     /// https://drafts.csswg.org/css-anchor-position-1/#record-the-last-successful-position-option
@@ -774,8 +774,7 @@ pub(crate) fn set_owned_image_natural_size(host: &DocumentHost, node: NodeSlotId
     queue(host, change);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_restamp_table_spans(host: &DocumentHost, node: NodeSlotId) {
+pub(crate) fn render_state_restamp_table_spans(host: &DocumentHost, node: NodeSlotId) {
     queue(host, LayoutChange::RestampTableSpans { node });
 }
 

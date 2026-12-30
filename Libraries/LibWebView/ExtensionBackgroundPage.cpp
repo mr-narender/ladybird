@@ -96,7 +96,7 @@ void ExtensionBackgroundPage::browser_system_theme_did_change()
         m_view->update_system_theme(m_view->system_theme());
 }
 
-void ExtensionBackgroundPage::when_loaded_for_testing(Function<void(Optional<String>)> callback)
+void ExtensionBackgroundPage::when_loaded(Function<void(Optional<String>)> callback)
 {
     // NB: A page that loaded and then stopped for good is not loaded any more.
     if (m_stopped_for_good_because.has_value()) {
@@ -107,13 +107,17 @@ void ExtensionBackgroundPage::when_loaded_for_testing(Function<void(Optional<Str
         callback({});
         return;
     }
-    m_on_load_for_testing.append(move(callback));
+    if (m_load_failed_because.has_value()) {
+        callback(m_load_failed_because);
+        return;
+    }
+    m_on_load.append(move(callback));
 }
 
 void ExtensionBackgroundPage::did_stop_for_good(String reason)
 {
     m_stopped_for_good_because = move(reason);
-    for (auto& callback : exchange(m_on_load_for_testing, {}))
+    for (auto& callback : exchange(m_on_load, {}))
         callback(m_stopped_for_good_because);
 }
 
@@ -145,6 +149,7 @@ void ExtensionBackgroundPage::start()
     //     page may change its URL, or go to another page of its extension, as it loads, so any load of the extension's
     //     origin counts.
     m_load_finished_at = {};
+    m_load_failed_because = {};
     m_started_document_id = {};
     m_start_has_ended = false;
     m_holds_messages = true;
@@ -155,8 +160,14 @@ void ExtensionBackgroundPage::start()
         //     do, as nothing tells whether it added its listeners.
         stop_holding_messages();
         auto const& background_page_url = m_extension.background_page_url();
-        if (!background_page_url.has_value() || !loaded_url.origin().is_same_origin(background_page_url->origin()))
+        if (!background_page_url.has_value() || !loaded_url.origin().is_same_origin(background_page_url->origin())) {
+            m_load_finished_at = {};
+            m_load_failed_because = "The background page left the extension origin"_string;
+            for (auto& callback : exchange(m_on_load, {}))
+                callback(m_load_failed_because);
             return;
+        }
+        m_load_failed_because = {};
         m_restarts_after_crashes = 0;
         m_load_finished_at = MonotonicTime::now();
         fire_installed_once();
@@ -164,7 +175,7 @@ void ExtensionBackgroundPage::start()
         // NB: A page that starts again after a crash is in the same session of the browser, so it is not told again.
         if (m_fires_startup && deliver_event("runtime.onStartup"_string, "[]"_string))
             m_fires_startup = false;
-        for (auto& callback : exchange(m_on_load_for_testing, {}))
+        for (auto& callback : exchange(m_on_load, {}))
             callback({});
     };
     // NB: Placement gives the page the extension's process as it loads, since the page's origin is the extension's.

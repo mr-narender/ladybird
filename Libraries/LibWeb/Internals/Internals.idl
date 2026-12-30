@@ -124,7 +124,7 @@ interface Internals {
     const unsigned short BUTTON_RIGHT = 2;
 
     undefined sendText(HTMLElement target, DOMString text, optional unsigned short modifiers = 0);
-    undefined sendTextThroughUIProcess(DOMString text);
+    undefined sendTextThroughUIProcess(DOMString text, optional unsigned short modifiers = 0);
     undefined sendKeyThroughUIProcess(DOMString keyName, optional unsigned short modifiers = 0);
     // Presses the key with Ctrl, as one that the platform binds to the text editing command, or to none for null.
     undefined sendTextEditingKeyThroughUIProcess(DOMString keyName, DOMString? commandName);
@@ -514,16 +514,24 @@ interface Internals {
     Promise<DOMString> extensionRequestHeldAtStart();
     Promise<DOMString> noExtensionEventWaitsForRequest(USVString url);
     // Plays the part of the UI for the history, bookmarks and closed tabs that extensions read.
-    // "history-visit" with {url, title, time} records a visit. "history-remove" with {url} removes the page.
-    // "bookmarks-set" sets the tree to the given array of items. "bookmarks-change" reports a bookmark edit.
+    // "history-visit" with {url, title, time, typed} records a visit. "history-title" with {url, title} changes its title.
+    // "history-remove" with {url} removes the page.
+    // "history-hold-clear" takes {observer, extension} to hold the reply to a history clear for the observer.
+    // "history-finish-clear" takes {observer} to deliver that reply.
+    // "bookmarks-set" takes {extension, items}. "bookmarks-change" reports a bookmark edit.
     // "sessions-close" with {extension, url, time} records a closed tab for the extension with that ID.
+    // sessions-keep-values saves a tab or window's extension values before close.
+    // sessions-release-values restores or forgets those values.
     // Resolves with the empty string, or with why it could not.
     Promise<DOMString> changeHistoryForTesting(DOMString action, DOMString json);
     // How many speculative connections, lookups and prefetches this process made so far.
     unsigned long long speculativeRequestCount();
     // Clicks the toolbar button of the extension with the ID, in the tab of this page. Resolves with the empty string
     // once the click is sent, or with why it was not.
-    Promise<DOMString> clickExtensionAction(DOMString id);
+    Promise<DOMString> clickExtensionAction(DOMString id, optional unsigned long button = 0, optional unsigned long modifiers = 0);
+    // Pins the extension's button to the toolbar or unpins it, as the user would.
+    Promise<DOMString> setExtensionPinned(DOMString id, boolean pinned);
+    Promise<DOMString> extensionOmniboxForTesting(DOMString action, DOMString query);
     // Resolves with what the toolbar button of the extension with the ID shows for the tab of this page, as JSON.
     Promise<DOMString> extensionActionState(DOMString id);
     // Resolves with the empty string once the background page of the loaded extension with the ID has loaded, or with

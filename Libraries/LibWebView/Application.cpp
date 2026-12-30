@@ -73,6 +73,7 @@
 #include <LibWebView/ExtensionIdentity.h>
 #include <LibWebView/ExtensionIdle.h>
 #include <LibWebView/ExtensionNativeApplication.h>
+#include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionPopup.h>
 #include <LibWebView/ExtensionPorts.h>
 #include <LibWebView/ExtensionRegistry.h>
@@ -1115,6 +1116,7 @@ ErrorOr<void, String> Application::unload_extension(StringView id)
     //     if it had been answered.
     ExtensionIdentity::cancel_for_extension(uuid);
     NotificationManager::the().close_extension_notifications(*extension);
+    ExtensionPlaces::extension_did_unload(*extension);
     ExtensionPorts::extension_did_unload(uuid);
     WebContentPage::extension_did_unload(uuid);
     deny_extension_permission_prompts_if([&](auto const& pending) { return pending.extension == extension; });
@@ -3205,6 +3207,7 @@ ErrorOr<void> Application::launch_services()
         m_download_store = DownloadStore::create_disabled();
     }
 
+    m_default_session->cookie_jar->set_lax_allowing_unsafe(m_browser_options.lax_allowing_unsafe_cookies);
     m_default_session->cookie_jar->set_on_cookie_change([](HTTP::Cookie::Cookie const& cookie, CookieChange change) {
         ExtensionCookies::cookie_did_change(cookie, change, IsPrivate::No);
     });
@@ -3259,7 +3262,13 @@ ErrorOr<void> Application::launch_services()
     m_image_decoder_manager = make<ImageDecoderManager>();
     TRY(launch_request_server());
     if (prepare_platform_features() == CompositorLaunch::Now) {
-        TRY(launch_compositor_process());
+        auto generation = m_compositor_generation;
+        if (auto result = launch_compositor_process(); result.is_error()) {
+            // A launch leaves the generation unchanged if its process can't be started at all, which trying again won't fix.
+            if (m_compositor_generation == generation)
+                return result.release_error();
+            retry_compositor_launch_later(result.error());
+        }
     } else {
         // Pages opened in the meantime are attached to the Compositor once it is up, as after a crash.
         when_platform_features_are_current([this] {
@@ -3729,17 +3738,20 @@ void Application::recover_compositor_process()
     if (counts_as_crash && MonotonicTime::now() - m_compositor_launch_time >= m_compositor_stable_uptime)
         m_compositor_restart_count = 0;
 
+    if (counts_as_crash)
+        relaunch_compositor_process_after_failure();
+    else
+        relaunch_compositor_process(false);
+}
+
+void Application::relaunch_compositor_process_after_failure()
+{
     // A Compositor started from cached facts may have died because the system changed. Wait for the probe or the
     // startup deadline, and only count a crash if the features are the same.
-    if (counts_as_crash && m_platform_features_startup_timer) {
-        when_platform_features_are_current([this] {
-            auto features = m_platform_feature_decisions->features_for(FeatureProcess::Compositor).to_byte_string();
-            relaunch_compositor_process(features == m_compositor_launched_features);
-        });
-        return;
-    }
-
-    relaunch_compositor_process(counts_as_crash);
+    when_platform_features_are_current([this] {
+        auto features = m_platform_feature_decisions->features_for(FeatureProcess::Compositor).to_byte_string();
+        relaunch_compositor_process(features == m_compositor_launched_features);
+    });
 }
 
 void Application::relaunch_compositor_process(bool counts_as_crash)
@@ -3772,20 +3784,25 @@ void Application::relaunch_compositor_process(bool counts_as_crash)
     bring_up_compositor_process();
 }
 
+void Application::retry_compositor_launch_later(Error const& error)
+{
+    warnln("Unable to launch Compositor process: {}", error);
+    // The launch is tried again as a crash, so a Compositor that never launches ends as one that keeps crashing does.
+    m_compositor_relaunch_timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(1), [this] {
+        m_compositor_relaunch_timer = nullptr;
+        if (!m_compositor_client)
+            relaunch_compositor_process_after_failure();
+    });
+    m_compositor_relaunch_timer->start();
+}
+
 void Application::bring_up_compositor_process()
 {
     if (Core::EventLoop::current().was_exit_requested())
         return;
 
     if (auto result = launch_compositor_process(); result.is_error()) {
-        warnln("Unable to launch Compositor process: {}", result.error());
-        // The launch is tried again as a crash, so a Compositor that never launches ends as one that keeps crashing does.
-        m_compositor_relaunch_timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(1), [this] {
-            m_compositor_relaunch_timer = nullptr;
-            if (!m_compositor_client)
-                relaunch_compositor_process(true);
-        });
-        m_compositor_relaunch_timer->start();
+        retry_compositor_launch_later(result.error());
         return;
     }
 
@@ -4504,8 +4521,10 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
         did_change_history = true;
     }
 
-    if (options.delete_download_history == ClearBrowsingDataOptions::Delete::Yes)
-        m_file_downloader.remove_inactive_downloads_created_since(options.since);
+    if (options.delete_download_history == ClearBrowsingDataOptions::Delete::Yes) {
+        if (!m_file_downloader.remove_inactive_downloads_created_since(options.since, { .all_private_sessions = true }))
+            display_error_dialog("Could not clear all finished downloads from the list."sv);
+    }
 
     if (options.delete_site_data == ClearBrowsingDataOptions::Delete::Yes) {
         m_default_session->cookie_jar->expire_cookies_accessed_since(options.since);

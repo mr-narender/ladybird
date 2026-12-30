@@ -108,6 +108,23 @@ impl TextSink {
         }
     }
 
+    /// Writes each item with `write`, and `separator` between two items.
+    // NB: Always inlined, so that a constant separator is as cheap as it is in a loop written by hand.
+    #[inline(always)]
+    pub fn push_separated<T>(
+        &mut self,
+        items: impl IntoIterator<Item = T>,
+        separator: &str,
+        mut write: impl FnMut(&mut Self, T),
+    ) {
+        for (index, item) in items.into_iter().enumerate() {
+            if index > 0 {
+                self.push_ascii(separator);
+            }
+            write(self, item);
+        }
+    }
+
     #[inline]
     pub fn push_code_unit(&mut self, unit: u16) {
         if self.is_ascii {
@@ -472,12 +489,15 @@ pub fn serialize_a_string_sink(sink: &mut TextSink, contents: &TextSink) {
 
 /// Transfers a native `AK::Utf16String` ownership reference without copying.
 pub fn sink_into_raw(sink: TextSink) -> usize {
-    let string = if sink.is_ascii {
+    sink_into_string(sink).into_raw()
+}
+
+pub fn sink_into_string(sink: TextSink) -> ak::Utf16String {
+    if sink.is_ascii {
         // SAFETY: The ASCII representation is valid UTF-8.
         let text = unsafe { str::from_utf8_unchecked(&sink.ascii) };
         ak::Utf16String::from_utf8(text)
     } else {
         ak::Utf16String::from_utf16(&sink.utf16)
-    };
-    string.into_raw()
+    }
 }

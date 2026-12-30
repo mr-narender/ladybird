@@ -99,12 +99,6 @@ void StyleScope::invalidate_counter_style_cache() const
     StyleEngineFFI::rust_style_scope_invalidate_counter_style_cache(m_node.ptr());
 }
 
-bool StyleScope::list_style_type_depends_on_counter_value(StyleValueFFI::StyleValueData const* list_style_type) const
-{
-    Layout::ForcedReadScope read { document() };
-    return StyleEngineFFI::rust_style_scope_list_style_type_depends_on_counter_value(m_node.ptr(), read, list_style_type);
-}
-
 void StyleScope::invalidate_user_style_sheet() const
 {
     set_flag(StyleEngineFFI::STYLE_SCOPE_USER_STYLE_SHEET_NEEDS_UPDATE, true);
@@ -209,8 +203,10 @@ void StyleScope::build_user_style_sheet_if_needed() const
     Parser::ParsingParams params(document());
     if (user_style_source.has_value() && !user_style_source->is_empty())
         fields().user_style_sheet = &parse_css_stylesheet(params, user_style_source->utf16_view()).leak_ref();
-    if (!content_blocker_style_source.is_empty())
-        fields().content_blocker_sheet = &parse_css_stylesheet(params, content_blocker_style_source.utf16_view()).leak_ref();
+    if (!content_blocker_style_source.is_empty()) {
+        Parser::ParsingParams blocker_params(document(), Parser::ParsingMode::ContentBlocker);
+        fields().content_blocker_sheet = &parse_css_stylesheet(blocker_params, content_blocker_style_source.utf16_view()).leak_ref();
+    }
 
     Utf16StringBuilder source;
     if (!document().is_decoded_svg()) {
@@ -346,11 +342,6 @@ void StyleScope::for_each_stylesheet(CascadeOrigin cascade_origin, Function<void
     if (cascade_origin == CascadeOrigin::Author) {
         for_each_active_css_style_sheet(move(callback));
     }
-}
-
-TreeScopeID StyleScope::style_engine_tree_scope() const
-{
-    return style_engine_tree_scope_for(*m_node);
 }
 
 DOM::Document& StyleScope::document() const

@@ -6,6 +6,7 @@
 
 import argparse
 import json
+import os
 import runpy
 import subprocess
 import tempfile
@@ -132,6 +133,135 @@ def run_test(webdriver_binary):
                 time.sleep(0.05)
             open_settings()
             assert not note_shown(), "The warning stayed after the first-run setup saved the settings"
+
+            def clear_data(*categories, reopen=False):
+                return command(
+                    "execute/async",
+                    {
+                        "script": """
+                        const [categories, reopen, done] = arguments;
+                        const dialog = document.querySelector('#browsing-data-settings-dialog');
+                        const remove = document.querySelector('#clear-browsing-data-remove-data');
+                        if (!dialog.open) dialog.showModal();
+                        for (const box of dialog.querySelectorAll('input[type=checkbox]')) {
+                            const selected = categories.some(category => box.id === 'clear-browsing-data-' + category);
+                            if (box.checked !== selected) box.click();
+                        }
+                        let warned = false;
+                        const alert = window.alert;
+                        window.alert = () => { warned = true; };
+                        document.addEventListener('WebUIMessage', function listener(event) {
+                            const name = event.detail.name;
+                            if (name !== 'clearedBrowsingData' && name !== 'browsingDataRemovalFailed') return;
+                            document.removeEventListener('WebUIMessage', listener);
+                            window.alert = alert;
+                            done([name, warned, dialog.open, remove.disabled]);
+                        });
+                        remove.click();
+                        if (reopen) {
+                            dialog.close();
+                            dialog.showModal();
+                        }
+                    """,
+                        "args": [categories, reopen],
+                    },
+                )
+
+            failure = ["browsingDataRemovalFailed", True, True, False]
+            success = ["clearedBrowsingData", False, False, False]
+
+            # Finish a removal while the user is making a new selection.
+            reopened = clear_data("history", reopen=True)
+            assert reopened == ["clearedBrowsingData", False, True, False], reopened
+
+            script("""
+                const range = document.querySelector('#clear-browsing-data-time-range');
+                range.value = 'lastHour';
+                range.dispatchEvent(new Event('change', {bubbles: true}));
+            """)
+
+            # A file in place of the site cache directory makes the cache impossible to enumerate.
+            sites = Path(directory) / "cache" / "RequestServer" / "Sites"
+            sites.parent.mkdir(parents=True, exist_ok=True)
+            sites.touch()
+            failed = clear_data("cached-files")
+            assert failed == failure, failed
+            retry_hidden = "return document.querySelector('#clear-browsing-data-retry').hidden"
+            assert not script(retry_hidden)
+            sites.unlink()
+
+            # Two hours later the retry must still cover the original time range.
+            site = sites / ("a" * 64)
+            cache = site / "Cache"
+            cache.mkdir(parents=True)
+            recent = cache / "recent"
+            recent.touch()
+            script("""
+                const later = Temporal.Now.zonedDateTimeISO().add({hours: 2});
+                window.realTime = Temporal.Now.zonedDateTimeISO;
+                Temporal.Now.zonedDateTimeISO = () => later;
+            """)
+            retried = clear_data("cached-files")
+            assert retried == success, retried
+            assert not recent.exists()
+            assert script(retry_hidden)
+            script("Temporal.Now.zonedDateTimeISO = window.realTime; delete window.realTime;")
+
+            # Removing a dormant site cache can fail after its newest file is already gone.
+            # The retry should finish that directory, without clearing a new cache at the old path.
+            cache.mkdir(parents=True)
+            # A blocked subdirectory must not strand the responses or their index in the set-aside cache.
+            cache_files = [cache / name for name in ("b" * 32, "INDEX.db", "INDEX.db-wal", "INDEX.db-shm")]
+            # Distinguish the saved last use from the time the cleanup marker is created.
+            last_use = int(time.time()) - 120
+            for file in cache_files:
+                file.touch()
+                os.utime(file, (last_use, last_use))
+            blocked = cache / "blocked"
+            blocked.mkdir()
+            older = blocked / "older"
+            older.touch()
+            os.utime(older, (1, 1))
+            blocked.chmod(0o555)
+            try:
+                # A privileged process can still unlink the old file.
+                if os.access(blocked, os.W_OK):
+                    assert clear_data("cached-files") == success
+                else:
+                    assert clear_data("cached-files") == failure
+                    # Older builds uninstall an extension by removing only its site directory.
+                    (pending,) = site.glob("removing-*")
+                    assert not cache.exists()
+                    for file in cache_files:
+                        assert not list(site.rglob(file.name)), file
+                    older = pending / "cache" / "Cache" / "blocked" / "older"
+                    assert older.exists()
+                    # Older builds look at regular file times on retry, even if the newest file is gone.
+                    assert max(int(path.stat().st_mtime) for path in pending.rglob("*") if path.is_file()) == last_use
+            finally:
+                for folder in sites.glob("**/blocked"):
+                    folder.chmod(0o755)
+            cache.mkdir(parents=True, exist_ok=True)
+            replacement = cache / "replacement"
+            replacement.touch()
+            os.utime(replacement, (1, 1))
+            assert clear_data("cached-files") == success
+            assert not older.exists()
+            assert not any(site.glob("removing-*"))
+            assert replacement.exists()
+
+            # A time-limited clear cannot decide whether to skip an unreadable directory.
+            hidden = site / "unreadable"
+            hidden.mkdir()
+            (hidden / "recent").touch()
+            hidden.chmod(0)
+            try:
+                if not os.access(hidden, os.R_OK):
+                    assert clear_data("cached-files") == failure
+            finally:
+                hidden.chmod(0o755)
+            assert clear_data("cached-files") == success
+            assert not site.exists()
 
             print("PASS: the settings page warns while settings can't be saved")
         finally:

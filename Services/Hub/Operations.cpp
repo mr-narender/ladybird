@@ -24,6 +24,7 @@
 #include <LibWebView/DefaultBrowser.h>
 #include <LibWebView/ExtensionActions.h>
 #include <LibWebView/ExtensionMenus.h>
+#include <LibWebView/ExtensionOmnibox.h>
 #include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionPopup.h>
 #include <LibWebView/ExtensionRegistry.h>
@@ -112,6 +113,11 @@ PreparedClose hub_prepare_close(View* view)
 void hub_close_immediately(View* view)
 {
     view->prepare_for_immediate_close();
+}
+
+void hub_keep_extension_session_values(u64 source, bool is_window, View const* tab)
+{
+    WebView::ExtensionPlaces::keep_session_values(source, is_window, tab);
 }
 
 template<typename... Fields>
@@ -228,6 +234,14 @@ void hub_create_view(Arguments::CreateView& arguments, void* reply)
         state.crash_overlay_active = true;
         return respond(reply, static_cast<u64>(0), state);
     }
+    if (request.wait_for_window_report)
+        WebView::ExtensionTabs::wait_for_window_report(view->view_id());
+    // The Hub can announce the tab to extensions before the UI reports its window. Finish
+    // restoring or duplicating it here so tabs.onCreated sees the values and can edit them.
+    if (request.restore_extension_values_from.has_value())
+        WebView::ExtensionPlaces::release_session_values(*request.restore_extension_values_from, false, view->view_id());
+    else if (request.duplicate.has_value())
+        view->copy_tab_state_from(request.duplicate->view_id, request.duplicate->discarded);
     return respond(reply, view->view_id(), view->current_state());
 }
 
@@ -373,6 +387,8 @@ void hub_process_snapshots(void* reply)
     for (auto& snapshot : snapshots) {
         if (snapshot.type == WebView::ProcessType::Browser)
             snapshot.type = WebView::ProcessType::Hub;
+        if (snapshot.site_url.has_value())
+            snapshot.extension = Application::the().extension_snapshot_for_url(*snapshot.site_url);
     }
     return respond(reply, snapshots);
 }
@@ -592,10 +608,25 @@ void hub_extension_command_activated(View* view, Arguments::ExtensionCommandActi
     WebView::ExtensionActions::dispatch_command(*view, arguments.shortcut);
 }
 
+void hub_view_extension_omnibox_query(View* view, u64 load_serial, u64 query_id, Arguments::ViewExtensionOmniboxQuery& arguments)
+{
+    WebView::ExtensionOmnibox::change(*view, load_serial, query_id, arguments.query);
+}
+
+void hub_view_delete_extension_suggestion(View* view, u64 load_serial, u64 suggestion_id)
+{
+    WebView::ExtensionOmnibox::delete_suggestion(*view, load_serial, suggestion_id);
+}
+
+void hub_view_extension_omnibox_entered(View* view, u64 load_serial, u64 suggestion_id, Arguments::ViewExtensionOmniboxEntered& arguments)
+{
+    WebView::ExtensionOmnibox::enter(*view, load_serial, arguments.query, arguments.disposition, suggestion_id);
+}
+
 void hub_extension_action_clicked(View* view, Arguments::ExtensionActionClicked& arguments)
 {
-    auto& [extension_id, sidebar] = arguments;
-    if (auto result = sidebar ? WebView::ExtensionActions::toggle_sidebar(*view, extension_id) : WebView::ExtensionActions::click(*view, extension_id); result.is_error())
+    auto& [extension_id, sidebar, button, modifiers] = arguments;
+    if (auto result = sidebar ? WebView::ExtensionActions::toggle_sidebar(*view, extension_id) : WebView::ExtensionActions::click(*view, extension_id, button, modifiers); result.is_error())
         dbgln("Hub: Unable to run the toolbar button of the extension {}: {}", extension_id, result.error());
 }
 
@@ -611,6 +642,13 @@ void hub_view_tab_menu_items(View* view, u64 request_id, void* reply)
     if (!view)
         return respond(reply, Vector<WebView::ExtensionMenu> {});
     return respond(reply, WebView::ExtensionMenus::tab_menu_for(*view, request_id));
+}
+
+void hub_view_tools_menu_items(View* view, u64 request_id, void* reply)
+{
+    if (!view)
+        return respond(reply, Vector<WebView::ExtensionMenu> {});
+    return respond(reply, WebView::ExtensionMenus::tools_menu_for(*view, request_id));
 }
 
 void hub_extension_button_menu_items(View* view, u64 request_id, Arguments::ExtensionButtonMenuItems& arguments, void* reply)

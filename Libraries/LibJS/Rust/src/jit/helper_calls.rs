@@ -18,7 +18,7 @@ use libjs_jit::snapshot::{HelperCall, HelperOperand, HelperResult, Intrinsic};
 use libjs_jit::snapshot::{RegExpFlag, TemporalField};
 use libjs_runtime_macros::{jit_abi, jit_function_address, jit_function_signature};
 
-use crate::bytecode::property_access::{keyed_cache_applies, keyed_cache_property_value};
+use crate::bytecode::property_access::keyed_cache_property_value;
 use crate::gc::class::{Extends, GcCell};
 use crate::interpreter::slow_paths::property_access::try_get_indexed_element_without_lookup;
 use crate::interpreter::vm::Vm;
@@ -875,14 +875,17 @@ extern "C" fn function_prototype_to_string(vm: &Vm, receiver: u64) -> ValueResul
 }
 
 /// Reflect.get(target, key) and Reflect.get(target, key, receiver) of a data property (or a missing one) that the VM's
-/// keyed property lookup cache knows for an object and a string key, or of an element that indexed storage alone
+/// keyed property lookup cache knows for an object and a string or symbol key, or of an element that indexed storage alone
 /// decides for an index, as keyed gets read them, or the empty value.
 #[jit_abi]
 extern "C" fn reflect_get(vm: &Vm, _receiver: u64, target: u64, key: u64) -> LookupResult {
     let (target, key) = (Value::from_bits(target), Value::from_bits(key));
     // NB: The calls the helper declines return before the frame of the lookup. The VM's caches know nothing of
     //     proxies, whose [[Get]] runs their handlers.
-    if !target.is_object() || !(key.is_string() || key.is_int32()) || target.as_object().is_proxy_object() {
+    if !target.is_object()
+        || !(key.is_string() || key.is_symbol() || key.is_int32())
+        || target.as_object().is_proxy_object()
+    {
         return LookupResult::DECLINED;
     }
     LookupResult(reflect_get_of_object(vm, target.as_object(), key))
@@ -899,7 +902,7 @@ fn reflect_get_of_object(vm: &Vm, target: Gc<Object>, key: Value) -> u64 {
             .unwrap_or(Value::EMPTY)
             .0;
     }
-    // NB: ToPropertyKey of a string makes no cell and runs no code.
+    // NB: ToPropertyKey of a string or symbol makes no cell and runs no code.
     let key = key.to_property_key(vm).must();
     // NB: A string that is an array index names an element, like the int32 of the index.
     if key.is_number() {
@@ -912,9 +915,6 @@ fn reflect_get_of_object(vm: &Vm, target: Gc<Object>, key: Value) -> u64 {
         && let Some(array) = target.downcast::<Array>()
     {
         return Value::from_f64(f64::from(array.indexed_array_like_size())).0;
-    }
-    if !keyed_cache_applies(&target, &key) {
-        return Value::EMPTY.0;
     }
     match keyed_cache_property_value(vm, target, &key) {
         Some((value, _)) if !value.is_accessor() => value.0,

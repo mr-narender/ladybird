@@ -17,6 +17,12 @@
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
 
+namespace WebView::FFI {
+
+struct WindowModel;
+
+}
+
 namespace WebView {
 
 enum class WindowState : u8 {
@@ -108,6 +114,7 @@ struct WindowRequest {
 // events of tabs to the documents of extensions that listen to them.
 namespace WebView::ExtensionTabs {
 
+FFI::WindowModel& window_model();
 void close_tab(ViewImplementation&);
 void request_tab_close(ViewImplementation&, Function<void(bool closed)>);
 WEBVIEW_API bool confirm_tab_close(ViewImplementation&);
@@ -128,11 +135,14 @@ bool when_placed(WebContentPage&, ReadonlySpan<u64> tab_ids, Function<void()>&& 
 Optional<ViewImplementation&> active_tab_of(u64 window_id);
 WEBVIEW_API Optional<u64> window_id_of(ViewImplementation const&);
 WEBVIEW_API Optional<u64> window_key_of(u64 window_id);
+Optional<u64> window_key_for(Extension const&, u64 window_id);
 // The window that has the focus, if one has.
 Optional<u64> focused_window();
 
 // The UI reported one of its windows. Returns whether the Hub took the report.
 WEBVIEW_API bool window_did_report(WindowReport const&);
+// A tab prepared for a window restore will either appear in a report or close without being shown.
+WEBVIEW_API void wait_for_window_report(u64 tab_id);
 
 using WindowRequestCallback = Function<void(Optional<String> error, Optional<u64> window_key)>;
 using WindowRequestHandler = Function<void(WindowRequest const&, WindowRequestCallback)>;
@@ -156,6 +166,8 @@ WEBVIEW_API void reset_test_ui_for_testing(ViewImplementation const&);
 
 // The JSON of the tab, as the extension sees it, if extensions heard of the tab.
 Optional<String> tab_json(Extension const&, ViewImplementation const& tab);
+// A restored window and its tabs, as windows.get() would show them to this extension.
+Optional<String> window_json_for_key(Extension const&, u64 window_key);
 // Calls the callback with the tab with the ID once it is in a window, or with nothing if it is no tab or goes away.
 void when_tab_placed(u64 tab_id, Function<void(ViewImplementation const*)>);
 
@@ -164,6 +176,9 @@ void when_tab_placed(u64 tab_id, Function<void(ViewImplementation const*)>);
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/openOptionsPage
 // FIXME: Show an options page that does not ask to open in a tab as part of about:extensions, rather than in a tab.
 ErrorOr<void, String> open_options_page(Extension const&, Optional<ViewImplementation&> opener);
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/commands/openShortcutSettings
+ErrorOr<void, String> open_shortcut_settings(Extension const&, Optional<ViewImplementation&> opener);
 
 // The JSON of the tab that the page is part of, as the extension sees it, if the page is part of a tab.
 Optional<String> tab_json_of_page(Extension const&, WebContentPage const&);

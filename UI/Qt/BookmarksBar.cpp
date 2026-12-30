@@ -7,8 +7,8 @@
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/BookmarkStore.h>
 #include <UI/Qt/Application.h>
-#include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/BookmarksBar.h>
 #include <UI/Qt/BrowserWindow.h>
@@ -575,7 +575,7 @@ QPixmap BookmarksBar::bookmark_button_image(QIcon const& icon, QString const& ti
     return button.grab();
 }
 
-void BookmarksBar::show_context_menu(QPoint position, Optional<BookmarkItem const&> item, Optional<String const&> target_folder_id, Optional<String const&> parent_folder_id)
+void BookmarksBar::show_context_menu(QPoint position, Optional<WebView::BookmarkItem const&> item, Optional<String const&> target_folder_id, Optional<String const&> parent_folder_id)
 {
     if (!current_view())
         return;
@@ -1079,7 +1079,7 @@ void BookmarksBar::drop_dragged_item(QPoint global_position)
         folder_menu = nullptr;
     auto folder_id = folder_menu ? ak_string_from_qstring(folder_menu->property("id").toString()) : Optional<String> {};
 
-    auto parent_folder = folder_id.has_value() ? store.find_item_by_id(*folder_id) : Optional<BookmarkItem const&> {};
+    auto parent_folder = folder_id.has_value() ? store.find_item_by_id(*folder_id) : Optional<WebView::BookmarkItem const&> {};
     auto const& siblings = parent_folder.has_value() ? parent_folder->folder().children : store.root_items();
     auto current_index = siblings.find_first_index_if([&](auto const& item) { return item.id == id; });
 
@@ -1623,7 +1623,10 @@ void BookmarksBarContainer::update_geometry()
         setGeometry(m_page_stack.x(), m_page_stack.y(), m_page_stack.width(), height);
     m_bar->setGeometry(0, height - full_height, width(), full_height);
     set_view_overlay_height(on_hover && visible ? height : 0);
+    auto visibility_changed = visible == isHidden();
     setVisible(visible);
+    if (visibility_changed && show_bookmarks_bar == WebView::ShowBookmarksBar::OnNewTabPage)
+        parentWidget()->layout()->activate();
 
     if (on_hover && visible) {
         raise();

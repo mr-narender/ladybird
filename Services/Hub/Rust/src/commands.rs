@@ -16,6 +16,7 @@ unsafe extern "C" {
     pub fn hub_quit();
     pub fn hub_prepare_close(view: *mut CppView) -> PreparedClose;
     pub fn hub_close_immediately(view: *mut CppView);
+    pub fn hub_keep_extension_session_values(source: u64, is_window: bool, tab: *const CppView);
 }
 
 macro_rules! application_commands {
@@ -414,6 +415,14 @@ impl Handler for Rc<Service> {
         Ok(message.apply(view))
     }
 
+    fn view_tools_menu_items(
+        &mut self,
+        message: messages::ViewToolsMenuItems,
+    ) -> Result<messages::ViewToolsMenuItemsResponse, Misbehavior> {
+        let view = self.browser.tab(message.view_id);
+        Ok(message.apply(view))
+    }
+
     fn view_session_history_snapshot(
         &mut self,
         message: messages::ViewSessionHistorySnapshot,
@@ -479,6 +488,9 @@ impl Handler for Rc<Service> {
     // Extension commands and toolbar actions belong to tabs, never popups or picture-in-picture windows.
     view_commands! { tab {
         extension_command_activated => ExtensionCommandActivated,
+        view_extension_omnibox_query => ViewExtensionOmniboxQuery,
+        view_delete_extension_suggestion => ViewDeleteExtensionSuggestion,
+        view_extension_omnibox_entered => ViewExtensionOmniboxEntered,
     } }
 
     fn extension_action_clicked(&mut self, message: messages::ExtensionActionClicked) -> Result<(), Misbehavior> {
@@ -506,6 +518,21 @@ impl Handler for Rc<Service> {
     ) -> Result<messages::ExtensionButtonMenuItemsResponse, Misbehavior> {
         let view = self.browser.tab(message.owner_view_id);
         Ok(message.apply(view))
+    }
+
+    fn extension_keep_session_values(
+        &mut self,
+        message: messages::ExtensionKeepSessionValues,
+    ) -> Result<(), Misbehavior> {
+        let tab = if message.is_window {
+            None
+        } else {
+            self.browser.tab_for_closed_session(message.source)
+        };
+        let view = tab.as_ref().map_or(std::ptr::null(), |tab| tab.as_ptr().cast_const());
+        // SAFETY: We retain the optional tab for the duration of the call.
+        unsafe { hub_keep_extension_session_values(message.source, message.is_window, view) };
+        Ok(())
     }
 
     application_commands! {
@@ -559,8 +586,10 @@ impl Handler for Rc<Service> {
         window_did_report => WindowDidReport,
         bookmark_changed => BookmarkChanged,
         history_page_visited => HistoryPageVisited,
+        history_title_changed => HistoryTitleChanged,
         history_pages_removed => HistoryPagesRemoved,
-        closed_tabs_changed => ClosedTabsChanged,
+        closed_sessions_changed => ClosedSessionsChanged,
+        extension_release_session_values => ExtensionReleaseSessionValues,
         update_settings => UpdateSettings,
         set_private_force_dark_for_host => SetPrivateForceDarkForHost,
         destroy_view => DestroyView,

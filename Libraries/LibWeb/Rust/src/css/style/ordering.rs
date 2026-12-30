@@ -70,7 +70,7 @@ impl RetainedState {
         let tree_scope = self.projection.tree_scope(node);
         let (origin, element_attachment) = match kind {
             ElementDeclarationKind::InlineStyle => (CascadeOrigin::Author, ElementAttachment::InlineStyle),
-            ElementDeclarationKind::PresentationalHint | ElementDeclarationKind::SvgPresentationAttribute => (
+            ElementDeclarationKind::PresentationalHint => (
                 CascadeOrigin::AuthorPresentationalHint,
                 ElementAttachment::PresentationalHint,
             ),
@@ -246,6 +246,18 @@ impl StyleEngine {
         transaction.rule_changes = self.commit_staged_program();
         self.settle_tree_at_barrier();
         self.retained.projection.commit_noting(note_changes);
+        if let Some(mut texts) = self.retained.projection.texts.take() {
+            let document = self.retained.document_matching();
+            if texts.needs_update(&self.retained.projection, note_changes) {
+                std::sync::Arc::make_mut(&mut texts).update(
+                    &self.retained.tree,
+                    &mut self.retained.projection,
+                    document,
+                    note_changes,
+                );
+            }
+            self.retained.projection.texts = Some(texts);
+        }
     }
 
     /// Normalize and apply the staged inputs into one transaction. A required style observation

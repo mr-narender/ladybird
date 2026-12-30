@@ -7,8 +7,15 @@
 //! The take-in of the subtrees waiting to arrive: every node in them takes its style node identity, every element
 //! records its arrival, and a publication writes the features an element arrives with in the same row.
 
-use crate::dom::entry_node::EntryNode;
+use crate::css::style::presentational_hints::publish_presentational_hints;
+use crate::dom::attributes::synchronize_attribute;
+use crate::dom::cssom_view::host_of;
+use crate::dom::element::as_element;
+use crate::dom::element::inline_style_declarations;
 use crate::fast_hash::{FastMap, FastSet};
+use crate::html::body::has_link_color_hints;
+use crate::html::navigable_container::container_of_node_navigable;
+use crate::html::presentational_hints::has_attribute;
 use core::ffi::c_void;
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
@@ -54,13 +61,6 @@ use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
 use crate::stage::MainThread;
 
 unsafe extern "C" {
-    /// Answers the element the hover is on or inside of, or null.
-    fn web_css_begin_subtree_arrivals(document: &NodeCell) -> *const NodeCell;
-    /// Gives `element` the style node identity `style_node`, or none where it is zero.
-    fn web_css_set_element_style_node_id(element: &NodeCell, style_node: u32);
-    /// Answers the facts of `element` that live in its C++ state, as `asks` asks for them, adding the states C++ keeps the
-    /// input of to those `facts` holds.
-    fn web_css_element_arrival_facts(element: &NodeCell, asks: u8, facts: &mut FfiElementArrivalFacts);
     /// Publishes what is published of `element` beside its row: its inline style, and the hints and replaced content
     /// input `publishes` names.
     fn web_css_publish_element_beside_row(element: &NodeCell, publishes: u8);
@@ -70,24 +70,33 @@ unsafe extern "C" {
     fn web_css_finish_subtree_arrivals(roots: *const NodeRef, root_count: usize);
 }
 
-pub const ARRIVAL_ASKS_SYNCHRONIZE_ATTRIBUTES: u8 = 1 << 0;
-pub const ARRIVAL_ASKS_LOCAL_LINK: u8 = 1 << 1;
-pub const ARRIVAL_ASKS_MEDIA_STATES: u8 = 1 << 2;
+pub const BESIDE_ROW_REPLACED_CONTENT: u8 = 1 << 0;
+pub const BESIDE_ROW_PARTS_AND_INLINE_STYLE: u8 = 1 << 1;
+/// Published here, which C++ is not told of.
+const BESIDE_ROW_HINTS: u8 = 1 << 2;
 
-pub const ARRIVAL_ANSWERS_NOSCRIPT_WITHOUT_BOX: u16 = 1 << 0;
-pub const ARRIVAL_ANSWERS_HINTS_FROM_CONTEXT: u16 = 1 << 1;
-pub const ARRIVAL_ANSWERS_HAS_INLINE_STYLE: u16 = 1 << 2;
-
-pub const BESIDE_ROW_HINTS: u8 = 1 << 0;
-pub const BESIDE_ROW_REPLACED_CONTENT: u8 = 1 << 1;
-pub const BESIDE_ROW_PARTS_AND_INLINE_STYLE: u8 = 1 << 2;
-
-/// The facts of an arriving element that C++ answers.
-#[repr(C)]
-#[derive(Default)]
-pub struct FfiElementArrivalFacts {
-    pub states: u64,
-    pub answers: u16,
+/// Whether `element` has hints to publish that come from beside its own presentational attributes.
+fn has_presentational_hints_from_context(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
+    let class = element.class_id();
+    // A table cell can take hints from its table's border and cellpadding, and an image from its <picture>'s <source>,
+    // without a presentational attribute of its own.
+    if class.is_a(NodeClassId::SVGElement)
+        || class == NodeClassId::HTMLTableCellElement
+        || class == NodeClassId::HTMLImageElement
+    {
+        return true;
+    }
+    // A body takes its margins from its frame's marginwidth and marginheight.
+    if class == NodeClassId::HTMLBodyElement
+        && let Some(container) = container_of_node_navigable(element.document())
+    {
+        let container = as_element(main_thread, container);
+        return has_attribute(container, ak::fly_string_raw!("marginwidth"))
+            || has_attribute(container, ak::fly_string_raw!("marginheight"));
+    }
+    // A body's link, vlink and alink attributes are presentational hints on every link, by the link's :link, :visited
+    // and :active state.
+    has_link_color_hints(main_thread, element)
 }
 
 /// The elements whose initial features wait for the next submit, and those waiting to be prepared for their style
@@ -164,9 +173,22 @@ fn set_element_style_node_id(main_thread: &mut MainThread<'_>, element: NodeRef,
     if old_style_node == style_node {
         return;
     }
-    // SAFETY: The element is live.
-    unsafe { web_css_set_element_style_node_id(element.cell(), style_node.map_or(0, StyleNodeID::raw)) };
+    // An element gives its identity up as it leaves the document, before it can take another one.
+    assert!(old_style_node.is_none() || style_node.is_none());
+    if let Some(animations) = element.element_animations_pointer() {
+        // SAFETY: The element is live, and nothing else holds a reference to its lists.
+        unsafe { &mut *animations.as_ptr() }.forget_published_effect_descriptions();
+    }
+    // NB: A newly minted identity holds no style on the render side, whatever the element and its pseudo-elements
+    //     still hold: the render side styles the element as it arrives, and swaps in what it computed.
+    element.set_style_node_id(style_node);
     element::style_node_changed(main_thread, element, old_style_node);
+}
+
+/// Publishes what the natural size of the replaced content of `element`, which has an identity, is worked out from.
+pub(super) fn publish_replaced_content_input(element: NodeRef) {
+    // SAFETY: The element is live.
+    unsafe { web_css_publish_element_beside_row(element.cell(), BESIDE_ROW_REPLACED_CONTENT) };
 }
 
 /// Takes the identity off `element`, if it has one.
@@ -435,11 +457,7 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
             element_states::elements_that_have_the_focus(crate::html::focus::focused_area(self.document))
                 .map(NodeRef::pointer)
                 .collect();
-        // SAFETY: The document is live.
-        let hovered = unsafe { web_css_begin_subtree_arrivals(self.document.cell()) };
-        // SAFETY: The document holds the hovered node.
-        self.hovered_element =
-            core::ptr::NonNull::new(hovered.cast_mut()).map(|cell| unsafe { NodeRef::from_cell_unchecked(cell) });
+        self.hovered_element = self.document.document_core().hovered_element();
     }
 
     /// The entry of the element's parent on the stack of the elements just published, which a parent that is not on
@@ -497,13 +515,13 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
         let parent_or_host = element.parent_or_shadow_host().filter(|parent| parent.is_element());
         let asks_parent = self.pop_to_parent(parent_or_host);
 
-        let mut asks = 0;
-        if self.engine_reads_style_attribute {
-            asks |= ARRIVAL_ASKS_SYNCHRONIZE_ATTRIBUTES;
-        }
+        // OPTIMIZATION: A style attribute whose declarations script changed is written only where something of the
+        //               engine reads the attribute, so that the engine reads it as it is. Where nothing does, the
+        //               engine leaves the attribute out of the row, and the document writes it for the first style
+        //               update that something reads it at (see document_style::synchronize_dirty_style_attributes()).
+        synchronize_attribute(main_thread, element, || self.engine_reads_style_attribute);
         let focused = self.focused_elements.contains(&element.pointer());
-        let (states, state_asks) = element_states::arrival_states(main_thread, element, self.host, focused);
-        asks |= state_asks;
+        let states = element_states::arrival_states(main_thread, element, self.host, focused);
         self.custom_states.clear();
         with_custom_states(element, |states| {
             for state in states {
@@ -512,12 +530,6 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
                     .push(unsafe { host_atoms::intern(self.host, state.raw_identity()) }.0);
             }
         });
-        let mut facts = FfiElementArrivalFacts {
-            states,
-            ..Default::default()
-        };
-        // SAFETY: The element is live, and the caller roots it.
-        unsafe { web_css_element_arrival_facts(element.cell(), asks, &mut facts) };
 
         // NB: The tag is computed afresh. One cached where the element used to be says nothing about where it arrives, as
         //     a subtree that moves while detached is never reached by the walk a `lang` change runs.
@@ -568,18 +580,14 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
         } else {
             0
         };
-        let box_kind = if facts.answers & ARRIVAL_ANSWERS_NOSCRIPT_WITHOUT_BOX != 0 {
-            super::bridge::ElementBoxKind::NoBox
-        } else {
-            crate::dom::element_steps::element_box_kind(main_thread, element)
-        };
+        let box_kind = element_facts::box_kind_for_layout(main_thread, element);
         let associated_pseudo_kind_plus_one = element_facts::associated_pseudo_kind_plus_one(element);
         let adjustment_facts =
             element_facts::open_style_adjustment_facts(main_thread, element, associated_pseudo_kind_plus_one);
         let construction_facts = element_facts::open_construction_facts(main_thread, element);
 
         let mut beside_row = 0;
-        if facts.answers & ARRIVAL_ANSWERS_HINTS_FROM_CONTEXT != 0
+        if has_presentational_hints_from_context(main_thread, element)
             || crate::dom::element_steps::has_presentational_hint_attribute(main_thread, element)
         {
             beside_row |= BESIDE_ROW_HINTS;
@@ -587,7 +595,7 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
         if element_facts::needs_replaced_content_input(element, box_kind) {
             beside_row |= BESIDE_ROW_REPLACED_CONTENT;
         }
-        if facts.answers & ARRIVAL_ANSWERS_HAS_INLINE_STYLE != 0
+        if inline_style_declarations(main_thread, element).is_some_and(|declarations| !declarations.is_empty())
             || !super::element_parts::with_part_names(element, <[ak::Utf16FlyString]>::is_empty)
         {
             beside_row |= BESIDE_ROW_PARTS_AND_INLINE_STYLE;
@@ -604,7 +612,7 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
                 .expect("an arriving element is an element"),
             node,
             FfiElementArrival {
-                states: facts.states,
+                states,
                 node: node.raw(),
                 language_atom: language_atom.0,
                 directionality_atom: self.directionality_atom(directionality).0,
@@ -640,7 +648,10 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
             {
                 super::element_parts::record_element_parts_changed(main_thread, element);
             }
-            if beside_row != 0 {
+            if beside_row & BESIDE_ROW_HINTS != 0 {
+                publish_presentational_hints(main_thread, element);
+            }
+            if beside_row & !BESIDE_ROW_HINTS != 0 {
                 // SAFETY: The element is live, and the list roots it.
                 unsafe { web_css_publish_element_beside_row(element.cell(), beside_row) };
             }
@@ -1068,7 +1079,7 @@ fn record_subtree_arrivals_with(
 /// Publishes the initial features of the elements whose arrivals were submitted without them. An inserted subtree takes
 /// its identities before its insertion steps mark its nodes connected, so a step that submits the recorded input on
 /// the way finds the elements after it unconnected: their features wait for the next submit.
-fn publish_pending_element_features(
+pub(super) fn publish_pending_element_features(
     main_thread: &mut MainThread<'_>,
     host: &DocumentHost,
     document: NodeRef,
@@ -1115,26 +1126,9 @@ fn publish_pending_element_features(
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
-/// Publishes the initial features of the elements of `document`, the document of `host`, whose arrivals were submitted
-/// without them, under `read`.
-///
-/// # Safety
-///
-/// `host` must be the live host of `document`, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_publish_pending_element_features(
-    host: &DocumentHost,
-    document: EntryNode<'_>,
-    read: &BegunRead,
-) {
-    let (mut main_thread, document) = document.enter();
-    publish_pending_element_features(&mut main_thread, host, document, read);
-}
-
 /// Whether elements of the document of `host` wait for their initial features or to be prepared for their style
 /// computation.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_has_elements_awaiting_initial_style_work(host: &DocumentHost) -> bool {
+pub(super) fn has_elements_awaiting_initial_style_work(host: &DocumentHost) -> bool {
     !host.engine_memo().initial_features.is_empty()
 }
 
@@ -1143,10 +1137,11 @@ pub(crate) fn has_pending_list_box_updates(host: &DocumentHost) -> bool {
     host.engine_memo().initial_features.pending_list_box_updates.get()
 }
 
-/// Has the element whose identity is `style_node`, which needs it, prepared for its style computation.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_note_element_awaiting_preparation(host: &DocumentHost, style_node: u32) {
-    if let Some(style_node) = StyleNodeID::from_raw(style_node) {
+pub(crate) fn note_awaiting_preparation_for_style_computation(main_thread: &MainThread<'_>, element: NodeRef) {
+    // NB: An element that has not arrived in the style engine yet is prepared for style computation as it arrives.
+    if let Some(host) = host_of(main_thread, element)
+        && let Some(style_node) = element.style_node_id()
+    {
         host.engine_memo()
             .initial_features
             .note_awaiting_preparation(style_node);

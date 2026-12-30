@@ -2169,7 +2169,7 @@ impl<'pass> InlineContentPreparer<'pass> {
             return true;
         }
         let style = self.style(self.pass.parent(node));
-        let line_break_language = if style.line_break() == line_break::LOOSE {
+        let line_break_language = if text_chunker::LineBreakLanguage::matters_for(style.line_break()) {
             self.pass.arena().text_line_break_language(text_node)
         } else {
             text_chunker::LineBreakLanguage::Other
@@ -2780,7 +2780,7 @@ impl<'pass> InlineContentPreparer<'pass> {
                 can_break_before = text_chunker::soft_wrap_opportunity_after_atomic_inline(&full_text[chunk.start()..]);
             } else {
                 let style = text_context.style;
-                let line_break_language = if style.line_break() == line_break::LOOSE {
+                let line_break_language = if text_chunker::LineBreakLanguage::matters_for(style.line_break()) {
                     self.pass.arena().text_line_break_language(text_node)
                 } else {
                     text_chunker::LineBreakLanguage::Other
@@ -4603,14 +4603,22 @@ fn sequence_length<'item>(
     include_first_whole_item: bool,
 ) -> (usize, SequenceEnd) {
     let mut length = 0;
+    let mut has_content = false;
     for item in items {
         match item.type_ {
             ItemType::ForcedBreak => return (length, SequenceEnd::ForcedBreak),
             ItemType::BlockLevelBox => break,
             // NB: The edges of an inline box that no item took, such as those after white space that was removed at
             //     the end of the block, offer no soft wrap opportunity: They stay on the line with the content
-            //     before them.
-            ItemType::InlineEdge => {
+            //     before them. Neither does an absolutely positioned box, which takes no room on the line.
+            ItemType::InlineEdge | ItemType::AbsolutelyPositionedElement => {
+                length += 1;
+                continue;
+            }
+            // NB: A float offers no opportunity within a word either. One before the word goes beside the line it is on,
+            //     whether or not the word fits there.
+            // FIXME: A float that fits beside the start of the word leaves less room for the rest of it.
+            ItemType::FloatingElement if has_content => {
                 length += 1;
                 continue;
             }
@@ -4646,6 +4654,7 @@ fn sequence_length<'item>(
             return (length, SequenceEnd::SoftWrapInText);
         }
         length += 1;
+        has_content = true;
     }
     (length, SequenceEnd::Other)
 }
@@ -4725,6 +4734,13 @@ fn sequence_inline_extent<'item>(
 ) -> CssPixels {
     let mut last_content = None::<(usize, CssPixels)>;
     for (index, item) in items.clone().enumerate() {
+        // NB: White space at the end of a line hangs or is removed no matter which boxes out of flow come after it.
+        if matches!(
+            item.type_,
+            ItemType::AbsolutelyPositionedElement | ItemType::FloatingElement
+        ) {
+            continue;
+        }
         let whitespace = item.trailing_whitespace;
         if whitespace.length_in_code_units == 0 {
             last_content = Some((index, CssPixels::default()));

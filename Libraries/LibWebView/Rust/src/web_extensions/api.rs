@@ -42,6 +42,12 @@ const MAX_WEB_REQUEST_FILTER_LENGTH: usize = 16 * 1024 * 1024;
 /// The longest JSON of the arguments of the functions of the tabs API that take URLs.
 const MAX_TABS_URL_ARGUMENTS_LENGTH: usize = 8 * 1024 * 1024;
 
+/// The URL and title of a visit made by an extension.
+const MAX_HISTORY_ARGUMENTS_LENGTH: usize = 64 * 1024;
+
+/// The URL, title and target folder of a bookmark edit.
+const MAX_BOOKMARK_EDIT_ARGUMENTS_LENGTH: usize = 64 * 1024;
+
 /// The longest JSON of the arguments of tabs.remove() and tabs.discard(), which take many tab IDs.
 const MAX_TABS_REMOVE_ARGUMENTS_LENGTH: usize = 64 * 1024;
 
@@ -187,8 +193,12 @@ pub enum Answer {
     ResolveHost(String),
     /// i18n.detectLanguage(): the browser asks the platform for the language of the text.
     DetectLanguage(String),
+    /// Clear the requested browsing data, after validating every filter.
+    RemoveBrowsingData(String),
     /// notifications: the browser manages notifications with the platform backend.
     Notification(String),
+    /// The default description or a batch of suggestions for an address bar keyword.
+    Omnibox(String),
     LaunchWebAuthFlow(String),
     /// permissions.request(): the browser asks the user for the permissions, as JSON, unless permissions::needs_prompt()
     /// says it need not, and the call resolves with whether they were granted.
@@ -237,6 +247,34 @@ pub struct Context<'a> {
     pub uninstall_url: Option<&'a mut Option<String>>,
     /// The directories with the manifests of native messaging hosts, for runtime.connectNative().
     pub native_messaging_directories: &'a [PathBuf],
+}
+
+// Keep the original value returned to onInputEntered distinct from what the browser can show on one line.
+fn omnibox_suggestions(arguments: &[Value]) -> Result<Answer, String> {
+    use super::ui_text::{MAX_TEXT_LENGTH, MAX_TITLE_LENGTH, sanitize_ui_text};
+
+    let [token, Value::Array(items)] = arguments else {
+        return Err("Expected a callback ID and suggestions".to_owned());
+    };
+    let token = token.as_u64().ok_or("Expected a callback ID")?;
+    let suggestions: Vec<_> = items
+        .iter()
+        .take(32)
+        .filter_map(|item| {
+            let content = item.get("content")?.as_str()?;
+            let description = item.get("description")?.as_str()?;
+            Some(json!({
+                "content": content,
+                "display": sanitize_ui_text(content, MAX_TEXT_LENGTH),
+                "description": description,
+                "label": sanitize_ui_text(description, MAX_TITLE_LENGTH),
+                "deletable": item.get("deletable").and_then(Value::as_bool).unwrap_or_default(),
+            }))
+        })
+        .collect();
+    Ok(Answer::Omnibox(
+        json!({ "token": token, "items": suggestions }).to_string(),
+    ))
 }
 
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/notifications
@@ -509,6 +547,23 @@ pub fn handle_request(context: Context, namespace: &str, function: &str, argumen
         ("runtime", "setUninstallURL") if !context.is_content_script => {
             set_uninstall_url(context.uninstall_url, &arguments)
         }
+        ("omnibox", "setDefaultSuggestion") if !context.is_content_script => {
+            use super::ui_text::{MAX_TITLE_LENGTH, sanitize_ui_text};
+
+            match &arguments[..] {
+                [Value::String(description)] if !description.is_empty() => {
+                    Ok(Answer::Omnibox(sanitize_ui_text(description, MAX_TITLE_LENGTH)))
+                }
+                _ => Err("Expected a non-empty description".to_owned()),
+            }
+        }
+        ("omnibox", "suggest") if !context.is_content_script => omnibox_suggestions(&arguments),
+        ("browsingData", "remove") => {
+            if context.is_content_script || !context.permissions.has("browsingData") {
+                return Answer::Error("The extension does not have the browsingData permission".to_owned());
+            }
+            super::browsing_data::request(&arguments)
+        }
         ("notifications", _) => {
             if context.is_content_script || !context.permissions.has("notifications") {
                 return Answer::Error("The extension does not have the notifications permission".to_owned());
@@ -543,7 +598,7 @@ pub fn handle_request(context: Context, namespace: &str, function: &str, argumen
 /// The longest JSON of the arguments of the function of the namespace, or none if the Hub has no such function.
 fn arguments_limit(namespace: &str, function: &str) -> Option<usize> {
     match (namespace, function) {
-        ("commands", "getAll" | "reset" | "update") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("commands", "getAll" | "reset" | "update" | "openShortcutSettings") => Some(SMALL_ARGUMENTS_LENGTH),
         ("runtime", "getPlatformInfo" | "openOptionsPage") => Some(SMALL_ARGUMENTS_LENGTH),
         // NB: Each character of the URL may take six bytes of JSON, as an escape.
         ("runtime", "setUninstallURL") => Some(6 * MAX_UNINSTALL_URL_LENGTH + 16),
@@ -592,10 +647,24 @@ fn arguments_limit(namespace: &str, function: &str) -> Option<usize> {
         ("permissions", "getAll") => Some(SMALL_ARGUMENTS_LENGTH),
         ("identity", "launchWebAuthFlow") => Some(MAX_TABS_URL_ARGUMENTS_LENGTH),
         ("dns", "resolve") => Some(SMALL_ARGUMENTS_LENGTH),
-        ("sessions", "getRecentlyClosed" | "restore") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("sessions", "getRecentlyClosed" | "restore" | "forgetClosedTab" | "forgetClosedWindow") => {
+            Some(SMALL_ARGUMENTS_LENGTH)
+        }
+        (
+            "sessions",
+            "getTabValue" | "setTabValue" | "removeTabValue" | "getWindowValue" | "setWindowValue"
+            | "removeWindowValue",
+        ) => Some(MAX_ARGUMENTS_LENGTH),
         // NB: JSON writes a character of the text in at most six bytes.
         ("history", "search") => Some(SMALL_ARGUMENTS_LENGTH + 6 * history::MAX_TEXT_LENGTH),
-        ("bookmarks", "getTree" | "getSubTree" | "getChildren" | "getRecent") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("history", "addUrl" | "deleteUrl") => Some(MAX_HISTORY_ARGUMENTS_LENGTH),
+        ("browsingData", "remove") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("history", "deleteAll") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("topSites", "get") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("bookmarks", "create" | "update" | "move") => Some(MAX_BOOKMARK_EDIT_ARGUMENTS_LENGTH),
+        ("bookmarks", "getTree" | "getSubTree" | "getChildren" | "getRecent" | "remove" | "removeTree") => {
+            Some(SMALL_ARGUMENTS_LENGTH)
+        }
         // NB: A query has a text, a URL and a title.
         ("bookmarks", "search") => Some(SMALL_ARGUMENTS_LENGTH + 3 * 6 * bookmarks::MAX_QUERY_LENGTH),
         // NB: The IDs of the bookmarks of the browser are short.
@@ -607,6 +676,7 @@ fn arguments_limit(namespace: &str, function: &str) -> Option<usize> {
         ("downloads", "download") => Some(SMALL_ARGUMENTS_LENGTH + 2 * downloads::MAX_URL_LENGTH),
         ("downloads", "search" | "erase") => Some(MAX_COOKIES_ARGUMENTS_LENGTH),
         ("downloads", "cancel" | "pause" | "resume") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("omnibox", "setDefaultSuggestion" | "suggest") => Some(MAX_ACTION_ARGUMENTS_LENGTH),
         ("notifications", "create" | "update" | "clear") => Some(MAX_NOTIFICATION_ARGUMENTS_LENGTH),
         ("notifications", "getAll") => Some(SMALL_ARGUMENTS_LENGTH),
         // The renderer sends at most PageTranslation::MAXIMUM_LANGUAGE_SAMPLE_LENGTH UTF-16 code units.

@@ -207,15 +207,6 @@ pub(crate) fn compare_document_position(this: NodeRef, other: NodeRef) -> u16 {
     compare_tree_positions(node1, node2, attr1.is_some(), attr2.is_some())
 }
 
-/// The result of compareDocumentPosition(other) on `this`.
-/// https://dom.spec.whatwg.org/#dom-node-comparedocumentposition
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_compare_document_position(this: EntryNode<'_>, other: &NodeCell) -> u16 {
-    let (main_thread, this) = this.enter();
-    let other = NodeRef::from_cell(other, &main_thread);
-    compare_document_position(this, other)
-}
-
 /// https://dom.spec.whatwg.org/#concept-shadow-including-root
 pub(super) fn shadow_including_root(node: NodeRef) -> NodeRef {
     // The shadow-including root of an object is its root's host's shadow-including root, if the object's root is a
@@ -241,6 +232,14 @@ pub unsafe extern "C" fn rust_dom_shadow_including_root(node: EntryNode<'_>) -> 
     let (_, node) = node.enter();
     // SAFETY: The root is live as long as the node is.
     unsafe { &*core::ptr::from_ref(shadow_including_root(node).cell()) }
+}
+
+/// The element that the mouse hovers with `node`: a node that is no element hovers the element it is inside of.
+pub(crate) fn hovered_element_of(node: NodeRef) -> Option<NodeRef> {
+    if node.is_element() {
+        return Some(node);
+    }
+    node.parent().filter(|parent| parent.is_element())
 }
 
 /// The parent of `node` in the flat tree, as the flat tree is built from the steps below: the node that appends it to

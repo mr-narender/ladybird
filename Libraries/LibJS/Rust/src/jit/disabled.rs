@@ -234,7 +234,6 @@ pub mod translate {
 pub mod calls {
     use super::Vm;
     use crate::bytecode::encoding::Operand;
-    use crate::bytecode::op;
     use crate::interpreter::runtime_functions::SlowPathControl;
     use crate::layout::cell::Gc;
     use crate::layout::function_object::FunctionObject;
@@ -252,15 +251,6 @@ pub mod calls {
         unreachable!("only JIT code calls its slow paths");
     }
 
-    pub fn get_by_id_from_jit(
-        _vm: &Vm,
-        _pc: u32,
-        _instruction: &op::GetById,
-        _values: &mut op::GetByIdValues,
-    ) -> Option<SlowPathControl> {
-        unreachable!("only JIT code calls its slow paths");
-    }
-
     pub fn call_setter_from_jit(
         _vm: &Vm,
         _pc: u32,
@@ -275,6 +265,7 @@ pub mod calls {
 
 pub mod dependencies {
     use super::Vm;
+    use crate::bytecode::executable_data::{EnvironmentLayout, OuterBindingStore};
     use crate::layout::cell::Gc;
     use crate::layout::object::Object;
 
@@ -294,6 +285,7 @@ pub mod dependencies {
         GlobalDeclarations { environment: CellId, serial: u64 },
         GlobalBindingUnassigned { environment: CellId, index: u32 },
         StableShape(CellId),
+        OnlyClosure(CellId),
     }
 
     pub struct Dependents;
@@ -303,6 +295,16 @@ pub mod dependencies {
     }
 
     pub fn invalidate_dependents(_vm: &Vm, _dependency: Dependency) {}
+
+    pub fn note_layout_binding_assignment(_vm: &Vm, _layout: &EnvironmentLayout, _index: usize) {}
+
+    pub fn note_outer_binding_stores(_vm: &Vm, _stores: &[OuterBindingStore]) {}
+
+    pub fn note_all_binding_assignments<'l>(
+        _vm: &Vm,
+        _layouts: impl Iterator<Item = &'l std::sync::Arc<EnvironmentLayout>>,
+    ) {
+    }
 
     /// Without the JIT, nothing depends on the slots of global objects, and the caches may write to any of them.
     pub fn global_object_slot_may_have_been_assigned(_vm: &Vm, _object: &Object, _offset: u32) -> bool {

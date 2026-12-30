@@ -5,6 +5,7 @@ commands: object
 windows: object
 idle: object
 management: object
+topSites: undefined
 privacy: object
 browserAction: object
 theme.getCurrent(): resolves {"colors":null,"images":null,"properties":null}
@@ -27,9 +28,15 @@ tabGroups.get(): rejects No group with id: 42
 tabGroups.move(): rejects No group with id: 42
 tabGroups.update(): rejects No group with id: 42
 tabGroups events: true
+omnibox suggestion: undefined
+missing description: TypeError
+omnibox extra field: TypeError
+omnibox extra argument: TypeError
+omnibox events: true
+omnibox disposition: newBackgroundTab
 notifications events: true
 contextMenus.onClicked: true
-commands.getAll(): resolves [{"name":"lock","description":"Lock the extension","shortcut":""}]
+commands.getAll(): resolves [{"name":"lock","description":"Lock the extension","shortcut":"MediaStop"}]
 commands.update(): rejects Unknown command "x"
 commands.onCommand: true
 windows.WINDOW_ID_NONE: -1, WINDOW_ID_CURRENT: -2

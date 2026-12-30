@@ -6,27 +6,29 @@
 
 //! The boolean pseudo-classes an element is in, as the style engine publishes them as facts and the matchers ask them.
 
-use crate::css::style::arrival_walk::{ARRIVAL_ASKS_LOCAL_LINK, ARRIVAL_ASKS_MEDIA_STATES};
 use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::css::style::input_types::StateFact;
+use crate::css::style::presentational_hints::republish_presentational_hints;
 use crate::dom::editability::{is_editable_or_editing_host_even_if_inert, may_be_editable_or_editing_host};
 use crate::dom::element::{as_element, custom_element_state};
 use crate::dom::element_core::{
     ELEMENT_EXTRA_FULLSCREEN, ELEMENT_STATE_BEING_ACTIVATED, ELEMENT_STATE_MARKED_ON_FOCUS_WITHIN_CHAIN,
     INPUT_TYPE_STATE_CHECKBOX, INPUT_TYPE_STATE_HIDDEN, INPUT_TYPE_STATE_RADIO_BUTTON,
 };
-use crate::dom::hooks::{self, InputStep};
-use crate::dom::node::NodeCell;
+use crate::dom::layout_invalidation::set_needs_repaint;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::flat_tree_parent;
 use crate::dom::strings::StringField;
 use crate::dom::top_layer::rendered_in_top_layer;
+use crate::html::body::{has_link_color_hints, has_link_colors};
 use crate::html::constraint_validation::{is_candidate_for_constraint_validation, satisfies_its_constraints};
 use crate::html::dialog;
 use crate::html::focus::{focused_area, should_indicate_focus};
-use crate::html::form_controls::{is_actually_disabled, is_disabled_form_control, is_submit_button};
+use crate::html::form_controls::{
+    is_actually_disabled, is_disabled_form_control, is_submit_button, push_form_control_paint_facts,
+};
 use crate::html::form_owner::{associated_elements, default_button, form_owner, is_form_associated_element};
 use crate::html::gauges::{MeterValueState, meter_values};
 use crate::html::hyperlink::href_value;
@@ -36,6 +38,8 @@ use crate::html::input_state::{
     INPUT_FACT_REQUIRED_APPLIES, facts, supports_a_picker, type_state,
 };
 use crate::html::label;
+use crate::html::media::{MEDIA_MUTED, MEDIA_SEEKING, media_core};
+use crate::html::navigable::urls_equal_excluding_fragments;
 use crate::html::option::selectedness;
 use crate::html::presentational_hints::has_attribute;
 use crate::html::select::{SELECT_IS_OPEN, SELECT_USER_VALIDITY, has_flag, renders_as_list_box};
@@ -45,16 +49,9 @@ use crate::html::text_control::{
 };
 use crate::render_state::DocumentHost;
 use crate::stage::MainThread;
+use liburl_rust::url::ExcludeFragment;
 
 crate::stage::main_thread_ffi_entries!(without_host);
-
-unsafe extern "C" {
-    /// Whether `element` is in the state `fact`, one of those whose input C++ keeps: `:hover`, `:local-link`, `:target`,
-    /// `:picture-in-picture` and the states of a media element.
-    fn web_css_element_matches_state_fact(element: &NodeCell, fact: u8) -> bool;
-    /// Publishes the hints of `element`, a link, again where its document has an active link color.
-    fn web_css_republish_active_link_color_hint(element: &NodeCell);
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ValidityState {
@@ -85,13 +82,6 @@ fn is(element: NodeRef, class: NodeClassId) -> bool {
 #[inline(always)]
 fn has(main_thread: &MainThread<'_>, element: NodeRef, name: usize) -> bool {
     has_attribute(as_element(main_thread, element), name)
-}
-
-/// Whether `element` is in the state `fact`, which C++ keeps the input of.
-#[inline(always)]
-fn cpp_state(element: NodeRef, fact: StateFact) -> bool {
-    // SAFETY: The element is live for the call.
-    unsafe { web_css_element_matches_state_fact(element.cell(), fact as u8) }
 }
 
 /// https://html.spec.whatwg.org/multipage/semantics-other.html#selector-indeterminate
@@ -212,7 +202,7 @@ fn matches_placeholder_shown(main_thread: &mut MainThread<'_>, element: NodeRef)
 }
 
 /// https://html.spec.whatwg.org/multipage/semantics-other.html#selector-link
-fn matches_link(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
+pub(crate) fn matches_link(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
     // All a elements that have an href attribute, and all area elements that have an href attribute, must match one of
     // :link and :visited.
     link_href(main_thread, element).is_some()
@@ -237,8 +227,65 @@ fn is_link_kind(element: NodeRef) -> bool {
 /// https://drafts.csswg.org/selectors/#visited-pseudo
 // FIXME: For simplicity we currently have :visited never match, the first approach the specification suggests to
 //        preserve user privacy. We may want to rethink this in the future.
-fn matches_visited() -> bool {
+pub(crate) fn matches_visited() -> bool {
     false
+}
+
+/// https://drafts.csswg.org/selectors-4/#local-link-pseudo
+fn matches_local_link(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
+    // The :local-link pseudo-class allows authors to style hyperlinks based on the users current location
+    // within a site. It represents an element that is the source anchor of a hyperlink whose target’s
+    // absolute URL matches the element’s own document URL. If the hyperlink’s target includes a fragment
+    // URL, then the fragment URL of the current URL must also match; if it does not, then the fragment
+    // URL portion of the current URL is not taken into account in the comparison.
+    let document = element.document();
+    let Some(target_url) =
+        link_href(main_thread, element).and_then(|href| document.document_object().encoding_parse_url(href.units()))
+    else {
+        return false;
+    };
+    let document_url = document.document_core().url.get();
+    if target_url.fragment().is_some() {
+        return document_url.serialize(ExcludeFragment::No) == target_url.serialize(ExcludeFragment::No);
+    }
+    urls_equal_excluding_fragments(&document_url, &target_url)
+}
+
+/// https://drafts.csswg.org/selectors-4/#useraction-pseudos
+fn matches_hover(element: NodeRef) -> bool {
+    // NB: Match the top layer boundary used by the style engine's hover chain.
+    let mut is_hovered = false;
+    let mut current = element.document().document_core().hovered_node();
+    while let Some(node) = current {
+        if !node.is_connected() {
+            return false;
+        }
+        is_hovered |= node == element;
+        if node.is_document() || (node.is_element() && rendered_in_top_layer(node)) {
+            return is_hovered;
+        }
+        current = flat_tree_parent(node);
+    }
+    false
+}
+
+/// Whether the state `fact` of media elements holds on `element`.
+fn matches_media_state(element: NodeRef, fact: StateFact) -> bool {
+    if !is(element, NodeClassId::HTMLMediaElement) {
+        return false;
+    }
+    let media = media_core(&element);
+    match fact {
+        StateFact::Buffering => media.blocked(),
+        StateFact::Muted => media.has(MEDIA_MUTED),
+        StateFact::Paused => media.paused(),
+        // :playing tracks the paused attribute alone: it flips synchronously on play() and load(), and does not require
+        // a playable media resource.
+        StateFact::Playing => !media.paused(),
+        StateFact::Seeking => media.has(MEDIA_SEEKING),
+        // FIXME: Implement stall timeout. https://html.spec.whatwg.org/multipage/media.html#stall-timeout
+        _ => false,
+    }
 }
 
 fn is_default(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
@@ -278,6 +325,27 @@ pub(crate) fn is_being_activated(element: NodeRef) -> bool {
         .is_some_and(|core| core.has_state_flag(ELEMENT_STATE_BEING_ACTIVATED))
 }
 
+/// Publishes the states of `element` that follow from whether it is a link, and to where, which changed.
+pub(crate) fn hyperlink_state_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    if !element.is_connected() {
+        return;
+    }
+    let is_link = matches_link(main_thread, element);
+    let is_visited = matches_visited();
+    record_element_state_changed(element, FfiStateFact::Link, is_link);
+    record_element_state_changed(element, FfiStateFact::AnyLink, is_link || is_visited);
+    record_element_state_changed(
+        element,
+        FfiStateFact::LocalLink,
+        matches_local_link(main_thread, element),
+    );
+    record_element_state_changed(element, FfiStateFact::Visited, is_visited);
+    // The body's link colors are hints on the element by the link state it is now in.
+    if has_link_colors(element.document()) {
+        republish_presentational_hints(main_thread, element);
+    }
+}
+
 /// https://html.spec.whatwg.org/multipage/semantics-other.html#selector-active
 pub(crate) fn set_being_activated(main_thread: &mut MainThread<'_>, element: NodeRef, active: bool) {
     if is_being_activated(element) != active {
@@ -286,9 +354,8 @@ pub(crate) fn set_being_activated(main_thread: &mut MainThread<'_>, element: Nod
         }
         record_element_state_changed(element, FfiStateFact::Active, active);
         // The body's alink colour is a hint on an active link.
-        if matches_link(main_thread, element) {
-            // SAFETY: The element is live.
-            unsafe { web_css_republish_active_link_color_hint(element.cell()) };
+        if has_link_color_hints(main_thread, element) {
+            republish_presentational_hints(main_thread, element);
         }
     }
 
@@ -299,7 +366,8 @@ pub(crate) fn set_being_activated(main_thread: &mut MainThread<'_>, element: Nod
             INPUT_TYPE_STATE_CHECKBOX | INPUT_TYPE_STATE_RADIO_BUTTON
         )
     {
-        hooks::input_step(main_thread, element, InputStep::BeingActivatedChanged, active);
+        push_form_control_paint_facts(main_thread, element);
+        set_needs_repaint(main_thread, element);
     }
 
     // NB: A label element is being activated together with its labeled control.
@@ -481,24 +549,28 @@ fn bit(fact: FfiStateFact) -> u64 {
     1 << fact as u8
 }
 
-/// The states an arriving element is in, as bits by state fact, but for those C++ answers: `:target` and
-/// `:picture-in-picture` always, and those the returned ARRIVAL_ASKS_* bits ask for. `:hover` is left out, as the
-/// engine's hover chain holds it. The local link and validity states are left out where the selectors are known not to
-/// test them, which the returned bits have C++ note.
+/// The states an arriving element is in, as bits by state fact. `:hover` is left out, as the engine's hover chain holds
+/// it. The local link and validity states are left out where the selectors are known not to test them, which is noted.
 pub(crate) fn arrival_states(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     host: &DocumentHost,
     focused: bool,
-) -> (u64, u8) {
+) -> u64 {
     let mut states = 0;
-    let mut asks = 0;
     let mut set = |fact: FfiStateFact, holds: bool| {
         if holds {
             states |= bit(fact);
         }
     };
 
+    let document = element.document();
+    let document = document.document_core();
+    set(FfiStateFact::Target, document.target_element() == Some(element));
+    set(
+        FfiStateFact::PictureInPicture,
+        document.picture_in_picture_element() == Some(element),
+    );
     set(FfiStateFact::Active, is_being_activated(element));
     set(FfiStateFact::Defined, custom_element_state(element).is_defined());
     set(FfiStateFact::Focus, focused);
@@ -544,7 +616,7 @@ pub(crate) fn arrival_states(
         if is_link && host.known_selectors_test_local_link() == Some(false) {
             host.engine_memo().local_link_state_is_withheld.set(true);
         } else if is_link || is_visited {
-            asks |= ARRIVAL_ASKS_LOCAL_LINK;
+            set(FfiStateFact::LocalLink, matches_local_link(main_thread, element));
         }
     }
 
@@ -599,7 +671,16 @@ pub(crate) fn arrival_states(
     }
 
     if class.is_a(NodeClassId::HTMLMediaElement) {
-        asks |= ARRIVAL_ASKS_MEDIA_STATES;
+        for (fact, state) in [
+            (FfiStateFact::Buffering, StateFact::Buffering),
+            (FfiStateFact::Muted, StateFact::Muted),
+            (FfiStateFact::Paused, StateFact::Paused),
+            (FfiStateFact::Playing, StateFact::Playing),
+            (FfiStateFact::Seeking, StateFact::Seeking),
+            (FfiStateFact::Stalled, StateFact::Stalled),
+        ] {
+            set(fact, matches_media_state(element, state));
+        }
     }
 
     if class.is_a(NodeClassId::HTMLMeterElement) {
@@ -620,7 +701,7 @@ pub(crate) fn arrival_states(
         );
     }
 
-    (states, asks)
+    states
 }
 
 /// Whether one boolean pseudo-class holds on `element` right now.
@@ -683,16 +764,16 @@ pub(crate) fn element_matches_state(main_thread: &MainThread<'_>, element: NodeR
         StateFact::UserInvalid => user_validity_state(main_thread, element) == ValidityState::Invalid,
         StateFact::UserValid => user_validity_state(main_thread, element) == ValidityState::Valid,
         StateFact::Visited => matches_visited(),
-        StateFact::Hover
-        | StateFact::LocalLink
-        | StateFact::Target
-        | StateFact::PictureInPicture
-        | StateFact::Buffering
+        StateFact::Hover => matches_hover(element),
+        StateFact::LocalLink => matches_local_link(main_thread, element),
+        StateFact::Target => element.document().document_core().target_element() == Some(element),
+        StateFact::PictureInPicture => element.document().document_core().picture_in_picture_element() == Some(element),
+        StateFact::Buffering
         | StateFact::Muted
         | StateFact::Paused
         | StateFact::Playing
         | StateFact::Seeking
-        | StateFact::Stalled => cpp_state(element, fact),
+        | StateFact::Stalled => matches_media_state(element, fact),
         // FIXME: Nothing autofills yet, and volume is never locked, so no element is ever in these states.
         StateFact::Autofill | StateFact::VolumeLocked => false,
     }

@@ -16,7 +16,6 @@
 #include <LibGC/RootVector.h>
 #include <LibWeb/Animations/Animatable.h>
 #include <LibWeb/CSS/ComputedValues.h>
-#include <LibWeb/CSS/PresentationalHint.h>
 #include <LibWeb/CSS/Selector.h>
 #include <LibWeb/CSS/StyleProperty.h>
 #include <LibWeb/DOM/ChildNode.h>
@@ -29,9 +28,9 @@
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/EventLoop/Task.h>
 #include <LibWeb/HTML/TagNames.h>
-#include <LibWeb/HTML/UserNavigationInvolvement.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWeb/WebIDL/Promise.h>
+#include <LibWebCommon/HTML/UserNavigationInvolvement.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 #include <LibWebCommon/WebIDL/Types.h>
 
@@ -121,7 +120,6 @@ public:
 
     void append_attribute(QualifiedName, Utf16String value);
     void remove_attribute(Utf16FlyString const& name);
-    void remove_attribute_ns(Optional<Utf16FlyString> const& namespace_, Utf16FlyString const& name);
 
     size_t attribute_list_size() const;
 
@@ -153,25 +151,10 @@ public:
     bool has_class(Utf16FlyString const&, CaseSensitivity = CaseSensitivity::CaseSensitive) const;
     ReadonlySpan<Utf16FlyString> class_names() const { return m_element_core.data.classes().span(); }
 
-    // The element's StyleEngine identity, or 0 while it has none. Disconnected and never-styled
-    // elements keep 0, which is what makes them free.
-    void set_style_node_id(CSS::StyleNodeID);
-
     // Tells the hover of the render clock what link this element is, as its href or style node changed.
     void record_style_environment_change();
 
-    // https://html.spec.whatwg.org/multipage/embedded-content-other.html#dimension-attributes
-    virtual bool supports_dimension_attributes() const;
-
-    // https://html.spec.whatwg.org/multipage/rendering.html#presentational-hints
-    // Whether the attribute whose qualified name is `name` is a presentational hint for this element.
-    bool attribute_is_presentational_hint(Utf16FlyString const& name) const;
-    bool has_presentational_hint_attribute() const;
-    // Appends the hints the element's attributes map to, as its class maps them, in order.
-    void append_presentational_hints(Vector<CSS::PresentationalHint>&) const;
-
     void set_inline_style_declarations_from_text(Utf16View text, bool text_is_value);
-    void tell_style_engine_of_attribute_change(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_);
 
     [[nodiscard]] bool has_custom_highlight_styles() const;
 
@@ -263,7 +246,6 @@ public:
 
     bool is_being_activated() const { return has_element_state_flag(RustFFI::ELEMENT_STATE_BEING_ACTIVATED); }
 
-    bool is_target() const;
     bool is_document_element() const;
 
     bool is_shadow_host() const;
@@ -283,10 +265,6 @@ public:
     // Publish the environment the element's custom-property data moved to on its record, so the
     // engine reads the environment the element holds.
 
-    bool style_uses_attr_css_function() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_USES_ATTR_CSS_FUNCTION); }
-    // Whether this element's own style read its place among its siblings, which is what makes its
-    // computed values its own rather than a function of what decides for it.
-    bool style_uses_tree_counting_function() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_USES_TREE_COUNTING_FUNCTION); }
     // Whether this element's style resolution called a custom function. Which one is not reported by
     // the substitution machinery, so an `@function` change reaches the elements that called any.
     bool style_uses_custom_function() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_USES_CUSTOM_FUNCTION); }
@@ -321,9 +299,6 @@ public:
     // The name of the role of the element, a static string, if it has one.
     // https://w3c.github.io/core-aam/#roleMappingComputedRole
 
-    GC::Ptr<HTML::CustomElementDefinition> custom_element_definition() const;
-
-    bool is_defined() const;
     bool is_custom() const;
 
     // https://dom.spec.whatwg.org/#concept-element-is-value
@@ -343,7 +318,6 @@ public:
         Rtl,
     };
     Directionality directionality() const;
-    Optional<Directionality> directionality_unless_from_parent() const;
 
     Optional<Utf16FlyString> const& id() const { return m_element_core.data.id(); }
     Optional<Utf16FlyString> name() const;
@@ -359,14 +333,6 @@ public:
     // FIXME: and el has overlay: auto.
     // NB: libweb_rust keeps this, see Rust/src/dom/top_layer.rs.
     bool rendered_in_top_layer() const { return m_element_core.extra_flags & RustFFI::ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER; }
-
-    Optional<Utf16String> link_href() const;
-    bool matches_link_pseudo_class() const;
-    bool matches_visited_pseudo_class() const;
-    bool matches_local_link_pseudo_class() const;
-
-    bool list_item_renumber_affects_rendered_content() const;
-    bool after_pseudo_element_style_depends_on_list_item_counter() const;
 
     // https://drafts.csswg.org/css-images-4/#element-not-rendered
     bool not_rendered(Layout::BegunRead const& read) const;
@@ -390,10 +356,6 @@ public:
     bool has_element_style_flag(u16 flag) const { return m_element_core.style_flags & flag; }
 
 protected:
-    // Which principal box an element of a class whose box kind is in C++ asks for, before its computed style has a
-    // say, see Rust/src/dom/element_steps.rs, which Rust/src/css/style/element_facts.rs asks.
-    virtual CSS::ElementBoxKind box_kind() const;
-
     explicit Element(VtableProbe);
     explicit Element(RustMadePrefix);
     GC_ALLOW_CELL_DESTRUCTOR virtual ~Element() override;
@@ -474,7 +436,6 @@ inline bool Element::has_class(Utf16FlyString const& class_name, CaseSensitivity
 // The callbacks of the attribute algorithms in libweb_rust (see Rust/src/dom/attributes.rs), which DOM::Node registers
 // with the other DOM hooks.
 struct RustAttributeHooks {
-    static void synchronize_style_attribute(Node*);
     static bool trusted_types_compliant_attribute_value(RustFFI::HookException*, Node*, QualifiedName::Impl*, size_t value, size_t* verified_value);
 };
 

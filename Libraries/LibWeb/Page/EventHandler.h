@@ -25,7 +25,6 @@
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Page/Pointers.h>
 #include <LibWeb/Painting/Forward.h>
-#include <LibWeb/UIEvents/MouseEvent.h>
 #include <LibWebCommon/Clipboard/SystemClipboard.h>
 #include <LibWebCommon/Gamepad/GamepadSnapshot.h>
 #include <LibWebCommon/Page/EventResult.h>
@@ -45,9 +44,7 @@ enum class EventHandlerStep : uint8_t;
 enum class EventResult : uint8_t;
 enum class InputEventsTargetMovement : uint8_t;
 enum class InputType : uint8_t;
-enum class KeyScroll : uint8_t;
 enum class SelectedContentsCopy : uint8_t;
-enum class KeyboardActivationStep : uint8_t;
 
 }
 

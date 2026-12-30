@@ -19,6 +19,7 @@
 #include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentPage.h>
+#include <LibWebView/WebUI/ExtensionsUI.h>
 
 namespace WebView::ExtensionActions {
 
@@ -123,7 +124,8 @@ ErrorOr<Optional<String>, String> handle_sidebar_request(Extension& extension, O
                     return "Invalid arguments"_string;
                 auto const& details = array.at(0).as_object();
                 if (auto id = details.get_i64("windowId"sv); id.has_value() && *id != -2) {
-                    if (*id < 0 || !ExtensionTabs::active_tab_of(*id).has_value())
+                    auto active_tab = *id >= 0 ? ExtensionTabs::active_tab_of(*id) : Optional<ViewImplementation&> {};
+                    if (!active_tab.has_value() || !ExtensionTabs::is_tab_of(extension, *active_tab))
                         return MUST(String::formatted("Invalid window ID: {}", *id));
                     window = *id;
                 }
@@ -143,7 +145,7 @@ ErrorOr<Optional<String>, String> handle_sidebar_request(Extension& extension, O
         return Optional<String> {};
     }
     auto tab_ids = ExtensionTabs::tab_ids_of(extension);
-    auto answer = extension.handle_action_request(namespace_name, function_name, arguments_json, tab_ids);
+    auto answer = extension.handle_action_request(namespace_name, function_name, arguments_json, tab_ids, current_window);
     if (answer.is_error)
         return move(answer.value);
     if (answer.changed) {
@@ -235,7 +237,7 @@ void handle_request(Extension& extension, Optional<u64> current_window, bool use
     }
     auto tab_ids = ExtensionTabs::tab_ids_of(extension);
     auto states_before = shown_states(extension);
-    auto answer = extension.handle_action_request(namespace_name, function_name, arguments_json, tab_ids);
+    auto answer = extension.handle_action_request(namespace_name, function_name, arguments_json, tab_ids, current_window);
     if (answer.is_error)
         reply(move(answer.value), {});
     else
@@ -314,6 +316,20 @@ String command_shortcut(Web::KeyEvent const& event)
 {
     using namespace Web::UIEvents;
     auto key = command_key(event);
+    if (!(event.modifiers & (Mod_Ctrl | Mod_Super | Mod_Alt | Mod_Shift))) {
+        switch (key) {
+        case Key_NextTrack:
+            return "MediaNextTrack"_string;
+        case Key_PreviousTrack:
+            return "MediaPrevTrack"_string;
+        case Key_PlayPause:
+            return "MediaPlayPause"_string;
+        case Key_Stop:
+            return "MediaStop"_string;
+        default:
+            break;
+        }
+    }
     if (!(event.modifiers & (Mod_Ctrl | Mod_Super | Mod_Alt)) && !(key >= Key_F1 && key <= Key_F12) && !(key >= Key_F13 && key <= Key_F19))
         return {};
 #if !defined(AK_OS_MACOS)
@@ -342,6 +358,27 @@ String command_shortcut(Web::KeyEvent const& event)
     return shortcut.to_string_without_validation();
 }
 
+Optional<bool> dispatch_action_command(ViewImplementation& tab, Extension const& extension, StringView name)
+{
+    if (name == "_execute_sidebar_action"sv)
+        return extension.has_sidebar_action() && !toggle_sidebar(tab, extension.id()).is_error();
+    if (name.is_one_of("_execute_action"sv, "_execute_browser_action"sv, "_execute_page_action"sv)) {
+        auto action = name == "_execute_action"sv ? "action"sv : name == "_execute_browser_action"sv ? "browserAction"sv
+                                                                                                     : "pageAction"sv;
+        return extension.action_namespace() == action && !click(tab, extension.id()).is_error();
+    }
+    return {};
+}
+
+void commands_changed(Extension const& extension, String const& change)
+{
+    Application::the().extensions_did_change();
+    ExtensionsUI::commands_changed(extension);
+    if (!change.is_empty()) {
+        WebContentPage::for_each_extension_document(extension, [&](WebContentPage& page, Web::HTML::CrossProcessId document_id) { page.async_deliver_extension_event(document_id, {}, 0, "commands.onChanged"_string, change); }, WebContentPage::IncludeDocumentsToCommit::Yes);
+    }
+}
+
 bool dispatch_command(ViewImplementation& source, StringView shortcut, CommandDispatch dispatch)
 {
     auto target = Application::extension_registry().command_target(shortcut);
@@ -357,17 +394,23 @@ bool dispatch_command(ViewImplementation& source, StringView shortcut, CommandDi
     if (&source != &*tab && !source.is_extension_popup() && !source.extension_sidebar_window().has_value())
         return false;
 
-    if (dispatch == CommandDispatch::CheckOnly)
-        return true;
-
     auto const& name = target->name;
-    if (name == "_execute_sidebar_action"sv)
-        return extension->has_sidebar_action() && !toggle_sidebar(*tab, extension->id()).is_error();
+    if (name == "_execute_sidebar_action"sv && !extension->has_sidebar_action())
+        return false;
     if (name.is_one_of("_execute_action"sv, "_execute_browser_action"sv, "_execute_page_action"sv)) {
         auto action = name == "_execute_action"sv ? "action"sv : name == "_execute_browser_action"sv ? "browserAction"sv
                                                                                                      : "pageAction"sv;
-        return extension->action_namespace() == action && !click(*tab, extension->id()).is_error();
+        if (extension->action_namespace() != action)
+            return false;
+        auto state = extension->action_state(tab->view_id());
+        if (!state.has_value() || (!state->opens_sidebar && !state->enabled))
+            return false;
     }
+    if (dispatch == CommandDispatch::CheckOnly)
+        return true;
+
+    if (auto executed = dispatch_action_command(*tab, *extension, name); executed.has_value())
+        return *executed;
 
     extension->grant_active_tab(*tab);
     auto tab_json = ExtensionTabs::tab_json(*extension, *tab);
@@ -395,8 +438,30 @@ ErrorOr<void, String> toggle_sidebar(ViewImplementation& tab, StringView extensi
     return app.open_extension_sidebar(*window, *extension);
 }
 
-ErrorOr<void, String> click(ViewImplementation& tab, StringView extension_id)
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/menus/OnClickData
+// NB: The names and their order are those of other browsers, which also name the Control key of macOS MacCtrl.
+JsonArray modifier_names(u32 modifiers)
 {
+    JsonArray names;
+    if (modifiers & Web::UIEvents::Mod_Shift)
+        names.must_append("Shift"sv);
+    if (modifiers & Web::UIEvents::Mod_Alt)
+        names.must_append("Alt"sv);
+    if (modifiers & Web::UIEvents::Mod_Super)
+        names.must_append("Command"sv);
+    if (modifiers & Web::UIEvents::Mod_Ctrl) {
+        names.must_append("Ctrl"sv);
+#if defined(AK_OS_MACOS)
+        names.must_append("MacCtrl"sv);
+#endif
+    }
+    return names;
+}
+
+ErrorOr<void, String> click(ViewImplementation& tab, StringView extension_id, u32 button, u32 modifiers)
+{
+    if (button > 1)
+        return "Only a primary or middle click can run an extension action"_string;
     auto extension = loaded_extension(extension_id);
     if (!extension)
         return "No extension has this ID"_string;
@@ -407,8 +472,11 @@ ErrorOr<void, String> click(ViewImplementation& tab, StringView extension_id)
     if (!ExtensionTabs::tab_json(*extension, tab).has_value())
         return "The tab is in no window yet"_string;
     auto state = extension->action_state(tab.view_id());
-    if (!state.has_value() || state->opens_sidebar)
+    if (!state.has_value() || state->opens_sidebar) {
+        if (button == 1)
+            return {};
         return toggle_sidebar(tab, extension_id);
+    }
     // NB: A disabled button does nothing, as a page action that is not shown for the tab does.
     if (!state->enabled)
         return {};
@@ -417,14 +485,16 @@ ErrorOr<void, String> click(ViewImplementation& tab, StringView extension_id)
     auto tab_json = ExtensionTabs::tab_json(*extension, tab);
     if (!tab_json.has_value())
         return "The tab is in no window yet"_string;
-    if (state->popup_url_path.has_value())
+    if (button == 0 && state->popup_url_path.has_value())
         return Application::the().open_extension_popup(tab, extension_id);
 
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/action/onClicked
-    // NB: The click is a left click with no modifier keys, as the UI tells of no other. A document that has yet to commit
-    //     may listen already, as its scripts run before it commits.
+    // NB: A document that has yet to commit may listen already, as its scripts run before it commits.
     auto event_name = MUST(String::formatted("{}.onClicked", *extension->action_namespace()));
-    auto arguments = MUST(String::formatted("[{},{{\"modifiers\":[],\"button\":0}}]", *tab_json));
+    JsonObject info;
+    info.set("modifiers"sv, modifier_names(modifiers));
+    info.set("button"sv, button);
+    auto arguments = MUST(String::formatted("[{},{}]", *tab_json, info.serialized()));
     auto activation = make_ref_counted<WebContentPage::ExtensionClick>(Extension::allocate_event_token());
     ClickAwaitingListeners click { .token = activation->token, .event_name = event_name, .awaited_documents = {} };
     WebContentPage::for_each_extension_document(*extension, [&](WebContentPage& page, Web::HTML::CrossProcessId document_id) {
@@ -457,9 +527,16 @@ ErrorOr<void, String> open_options_page(ViewImplementation& tab, StringView exte
     return ExtensionTabs::open_options_page(*extension, tab);
 }
 
-String click_for_testing(ViewImplementation& tab, StringView extension_id)
+String click_for_testing(ViewImplementation& tab, StringView argument)
 {
-    auto result = click(tab, extension_id);
+    auto parts = argument.split_view(' ');
+    if (parts.size() != 3)
+        return "Expected a button, modifiers and an extension ID"_string;
+    auto button = parts[0].to_number<u32>();
+    auto modifiers = parts[1].to_number<u32>();
+    if (!button.has_value() || !modifiers.has_value())
+        return "The button or the modifiers are not a number"_string;
+    auto result = click(tab, parts[2], *button, *modifiers);
     return result.is_error() ? result.release_error() : String {};
 }
 

@@ -207,6 +207,8 @@ pub enum BranchCondition {
     Shape(ShapeCheck),
     /// The two `Repr::Int32` inputs compare like `Op::Int32Compare`.
     Int32(Comparison),
+    /// Is the bitwise AND of the two int32 inputs zero (or nonzero)?
+    Int32Test { zero: bool },
     /// The two `Repr::Float64` inputs compare like `Op::Float64Compare`.
     Float64(Comparison),
     /// The two tagged inputs compare like `Op::TaggedEquals`.
@@ -1262,6 +1264,14 @@ define_ops! {
             shapes: &'z [ShapeCheck],
             targets: &'z [BlockId],
         },
+        /// Continues at the block of `targets` for the one of `cases` that the
+        /// `Repr::Int32` input 0 equals, or at the last block of `targets`,
+        /// which comes after those of the cases, if it equals none. The cases
+        /// are in ascending order, without duplicates.
+        Int32Switch {
+            cases: &'z [i32],
+            targets: &'z [BlockId],
+        },
         /// Returns input 0 from the function, as is: the `End` bytecode, and the
         /// `Return` bytecode of a value whose empty value became `undefined`.
         Return,
@@ -1566,14 +1576,13 @@ define_ops! {
         /// input 0 (or adds it) that an entry of property lookup cache `cache`
         /// of executable `executable` has for the object's shape, like the
         /// interpreter's handler of the `PutById` or `DefineField` instruction
-        /// at `pc`, as a `Repr::Bool` telling whether it did. Other values than
+        /// as a `Repr::Bool` telling whether it did. Other values than
         /// objects are not stored to. `property` is the index of the property's
         /// name in the executable's property key table, or `u32::MAX` for
         /// anything but normal puts: megamorphic caches with one also look in
         /// the VM's keyed store cache, which the runtime fills for them.
         ProbePropertyStore {
             executable: u32,
-            pc: u32,
             cache: u32,
             property: u32,
         },
@@ -1826,7 +1835,7 @@ impl<'z> Op<'z> {
                 if_false,
                 fallback,
             } => inline(&[*if_true, *if_false, *fallback]),
-            Op::ShapeSwitch { targets, .. } => Successors::Cases(targets),
+            Op::ShapeSwitch { targets, .. } | Op::Int32Switch { targets, .. } => Successors::Cases(targets),
             _ => inline(&[]),
         }
     }
@@ -1849,7 +1858,7 @@ impl<'z> Op<'z> {
                 visit(*if_false);
                 visit(*fallback);
             }
-            Op::ShapeSwitch { targets, .. } => {
+            Op::ShapeSwitch { targets, .. } | Op::Int32Switch { targets, .. } => {
                 for block in *targets {
                     visit(*block);
                 }
@@ -1858,8 +1867,8 @@ impl<'z> Op<'z> {
         }
     }
 
-    /// Makes a control node continue at `map(block)` where it continued at `block`. A shape switch that changes
-    /// gets its new list of blocks from `zone`.
+    /// Makes a control node continue at `map(block)` where it continued at `block`. A switch that changes gets
+    /// its new list of blocks from `zone`.
     fn map_successors(&mut self, zone: &'z Zone, map: impl Fn(BlockId) -> BlockId) {
         match self {
             Op::Jump { target } => *target = map(*target),
@@ -1876,7 +1885,9 @@ impl<'z> Op<'z> {
                 *if_false = map(*if_false);
                 *fallback = map(*fallback);
             }
-            Op::ShapeSwitch { targets, .. } if targets.iter().any(|block| map(*block) != *block) => {
+            Op::ShapeSwitch { targets, .. } | Op::Int32Switch { targets, .. }
+                if targets.iter().any(|block| map(*block) != *block) =>
+            {
                 *targets = zone.alloc_slice_from_iter(targets.iter().map(|block| map(*block)));
             }
             _ => {}
@@ -1885,7 +1896,7 @@ impl<'z> Op<'z> {
 }
 
 /// The blocks a control node can continue at (see `Op::successors()`):
-/// those of jumps and branches inline, and the cases of shape switches.
+/// those of jumps and branches inline, and the cases of switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Successors<'z> {
     Inline { blocks: [BlockId; 3], count: u8 },
@@ -2055,6 +2066,8 @@ pub struct Graph<'z> {
     pub has_virtual_objects: bool,
     /// Whether a constant standing in for an arguments object has been added to the graph.
     pub has_virtual_arguments: bool,
+    /// Stress exits can take a node's exit before running its check.
+    pub stress_exits: bool,
     /// Blocks in linear order. Block 0 is the entry, and every block comes
     /// after all its predecessors except those reaching it over a loop back
     /// edge, and cold ones once the passes moved cold blocks last.
@@ -2131,7 +2144,7 @@ pub struct Graph<'z> {
     pub unwritten_slots: ak::ZoneBitSet<'z>,
     /// The nodes whose input 0 is a value that a refinement knew to be an object, once `edit::remove_refinements()`
     /// made it an unrefined value.
-    pub object_inputs: ZoneVec<'z, NodeId>,
+    pub object_inputs: ak::ZoneBitSet<'z>,
 }
 
 impl<'z> Graph<'z> {
@@ -2158,6 +2171,7 @@ impl<'z> Graph<'z> {
             constants: ZoneMap::new_in(zone),
             has_virtual_objects: false,
             has_virtual_arguments: false,
+            stress_exits: false,
             blocks: ZoneVec::new_in(zone),
             frame_states: ZoneVec::new_in(zone),
             embedded_cells: ZoneVec::new_in(zone),
@@ -2182,7 +2196,7 @@ impl<'z> Graph<'z> {
             legacy_arguments: 0..0,
             legacy_arguments_guards: ZoneVec::new_in(zone),
             unwritten_slots: ak::ZoneBitSet::new_in(0, zone),
-            object_inputs: ZoneVec::new_in(zone),
+            object_inputs: ak::ZoneBitSet::new_in(0, zone),
         }
     }
 
@@ -2197,6 +2211,7 @@ impl<'z> Graph<'z> {
             constants,
             has_virtual_objects,
             has_virtual_arguments,
+            stress_exits,
             blocks,
             frame_states,
             embedded_cells,
@@ -2226,11 +2241,14 @@ impl<'z> Graph<'z> {
         let list = |values: &[NodeId]| ZoneVec::from_slice_in(values, zone);
         let mut unwritten = ak::ZoneBitSet::new_in(unwritten_slots.capacity(), zone);
         unwritten.union_with(unwritten_slots);
+        let mut objects = ak::ZoneBitSet::new_in(object_inputs.capacity(), zone);
+        objects.union_with(object_inputs);
         Graph {
             zone,
             constants: ZoneMap::from_iter_in(constants.iter().map(|(&key, &id)| (key, id)), zone),
             has_virtual_objects: *has_virtual_objects,
             has_virtual_arguments: *has_virtual_arguments,
+            stress_exits: *stress_exits,
             nodes: ZoneVec::from_iter_in(
                 nodes.iter().map(|node| Node {
                     op: node.op.clone(),
@@ -2293,7 +2311,7 @@ impl<'z> Graph<'z> {
                 zone,
             ),
             unwritten_slots: unwritten,
-            object_inputs: ZoneVec::from_slice_in(object_inputs, zone),
+            object_inputs: objects,
         }
     }
 
@@ -2644,7 +2662,7 @@ impl<'z> Graph<'z> {
     /// Like `known_tag()`, for the value that is input `index` of `node`, where a check that the input depended on may
     /// also tell.
     pub fn known_input_tag(&self, node: NodeId, index: usize) -> Option<u16> {
-        if index == 0 && self.object_inputs.binary_search(&node).is_ok() {
+        if index == 0 && node.index() < self.object_inputs.capacity() && self.object_inputs.contains(node.index()) {
             return Some(value::OBJECT_TAG);
         }
         self.known_tag(self.node(node).inputs[index])
@@ -2653,15 +2671,8 @@ impl<'z> Graph<'z> {
     /// Whether `id` is a refinement of a value to one that is an object.
     pub fn is_refined_to_object(&self, mut id: NodeId) -> bool {
         while let Some(index) = self.node(id).op.refined_input() {
-            if matches!(
-                self.node(id).op,
-                Op::CheckObject
-                    | Op::CheckShape { .. }
-                    | Op::Refine {
-                        condition: BranchCondition::Object,
-                        holds: true,
-                    }
-            ) {
+            let op = &self.node(id).op;
+            if op.checks_object() || matches!(op, Op::CheckShape { .. }) {
                 return true;
             }
             id = self.node(id).inputs[index];

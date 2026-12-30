@@ -22,9 +22,13 @@
 #include <LibWebView/Extension.h>
 #include <LibWebView/ExtensionBackgroundPage.h>
 #include <LibWebView/ExtensionIdle.h>
+#include <LibWebView/ExtensionMenus.h>
+#include <LibWebView/ExtensionOmnibox.h>
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionTabs.h>
+#include <LibWebView/ExtensionToolbarIcons.h>
 #include <LibWebView/ExtensionWebRequests.h>
+#include <LibWebView/URL.h>
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentPage.h>
 #include <RustFFI.h>
@@ -69,12 +73,15 @@ Extension::Extension(FFI::FfiExtension* extension)
     //     parses as it is.
     m_base_url = URL::Parser::basic_parse(string_view_of(info.base_url)).release_value();
     m_name = string_of(info.name);
+    m_omnibox_keyword = string_of(info.omnibox_keyword);
     m_version = string_of(info.version);
     m_content_security_policy = string_of(info.content_security_policy);
     m_has_browser_action = info.has_browser_action;
     m_has_sidebar_action = info.has_sidebar_action;
     if (info.action_icon_url_path.length != 0)
         m_action_icon_url_path = string_of(info.action_icon_url_path);
+    if (info.dark_theme_action_icon_url_path.length != 0)
+        m_dark_theme_action_icon_url_path = string_of(info.dark_theme_action_icon_url_path);
     if (info.sidebar_icon_url_path.length != 0)
         m_sidebar_icon_url_path = string_of(info.sidebar_icon_url_path);
     if (info.options_url_path.length != 0)
@@ -283,12 +290,12 @@ bool Extension::narrow_access_after_redirect(StringView url_path, URL::URL const
     return may_load_resource(url_path, access, redirecting_requester);
 }
 
-void Extension::read_resource_in_background(StringView url_path, ExtensionResourceAccess access, ExtensionResourceRequester const& requester, Function<void(Optional<ExtensionResource>)> on_complete) const
+void Extension::read_resource_in_background(StringView url_path, ExtensionResourceAccess access, ExtensionResourceRequester const& requester, Function<void(Optional<ExtensionResource>)> on_complete, size_t size_limit) const
 {
     auto located = locate_resource(m_extension, m_content_security_policy, url_path, access, requester);
     if (!located.has_value() || !located->file_reader.has_value()) {
         Optional<ExtensionResource> resource;
-        if (located.has_value())
+        if (located.has_value() && located->contents.size() <= size_limit)
             resource = resource_with_contents(move(located->response_headers), move(located->contents));
         Core::deferred_invoke([resource = move(resource), on_complete = move(on_complete)] mutable {
             on_complete(move(resource));
@@ -297,8 +304,8 @@ void Extension::read_resource_in_background(StringView url_path, ExtensionResour
     }
 
     // NB: The Hub reads the file off its main thread, and answers on the loop that asked.
-    Threading::ThreadPool::the().submit([file_reader = located->file_reader.release_value(), response_headers = move(located->response_headers), event_loop = Core::EventLoop::current_weak(), on_complete = move(on_complete)] mutable {
-        auto contents = file_reader.read(maximum_resource_size);
+    Threading::ThreadPool::the().submit([size_limit, file_reader = located->file_reader.release_value(), response_headers = move(located->response_headers), event_loop = Core::EventLoop::current_weak(), on_complete = move(on_complete)] mutable {
+        auto contents = file_reader.read(min(size_limit, maximum_resource_size));
         event_loop->deferred_invoke([contents = move(contents), response_headers = move(response_headers), on_complete = move(on_complete)] mutable {
             if (!contents.has_value()) {
                 on_complete({});
@@ -307,6 +314,18 @@ void Extension::read_resource_in_background(StringView url_path, ExtensionResour
             on_complete(resource_with_contents(move(response_headers), contents.release_value()));
         });
     });
+}
+
+ExtensionToolbarIcons& Extension::menu_icons() const
+{
+    if (!m_menu_icons)
+        m_menu_icons = make<ExtensionToolbarIcons>([this] { ExtensionMenus::icons_did_change(*this); }, ExtensionToolbarIcons::Use::Menu);
+    return *m_menu_icons;
+}
+
+Optional<String> const& Extension::action_icon_url_path(Web::CSS::PreferredColorScheme color_scheme) const
+{
+    return color_scheme == Web::CSS::PreferredColorScheme::Dark ? m_dark_theme_action_icon_url_path : m_action_icon_url_path;
 }
 
 Optional<URL::URL> Extension::options_url() const
@@ -348,13 +367,13 @@ ErrorOr<URL::URL, String> Extension::popup_url(Optional<u64> tab_id) const
     return url.release_value();
 }
 
-ExtensionActionAnswer Extension::handle_action_request(StringView namespace_name, StringView function_name, StringView arguments_json, ReadonlySpan<u64> tab_ids)
+ExtensionActionAnswer Extension::handle_action_request(StringView namespace_name, StringView function_name, StringView arguments_json, ReadonlySpan<u64> tab_ids, Optional<u64> current_window)
 {
     // NB: A page of the extension can still send requests after the extension is unloaded.
     if (!m_extension)
         return { .is_error = true, .value = "The extension is not loaded"_string };
     ExtensionActionAnswer answer;
-    FFI::web_extensions_extension_handle_action_request(m_extension, bytes_of(namespace_name), bytes_of(function_name), bytes_of(arguments_json), tab_ids.data(), tab_ids.size(), &answer, [](void* context, bool is_error, bool changed, FFI::FfiBytes string) {
+    FFI::web_extensions_extension_handle_action_request(m_extension, bytes_of(namespace_name), bytes_of(function_name), bytes_of(arguments_json), tab_ids.data(), tab_ids.size(), &ExtensionTabs::window_model(), current_window.value_or(0), &answer, [](void* context, bool is_error, bool changed, FFI::FfiBytes string) {
         auto& answer = *static_cast<ExtensionActionAnswer*>(context);
         answer.is_error = is_error;
         answer.changed = changed;
@@ -410,7 +429,25 @@ void Extension::register_side_panel(u64 window_id, u64 tab_id)
     m_side_panel_tabs.set(tab_id);
 }
 
-void Extension::update_side_panel_registration(FFI::FfiPlacementEvent const& event)
+void Extension::duplicate_tab_values(u64 source, u64 destination)
+{
+    if (m_extension)
+        FFI::web_extensions_extension_duplicate_tab_values(m_extension, source, destination);
+}
+
+void Extension::keep_session_values(u64 source, bool is_window)
+{
+    if (m_extension)
+        FFI::web_extensions_extension_keep_session_values(m_extension, &ExtensionTabs::window_model(), source, is_window);
+}
+
+void Extension::release_session_values(u64 source, bool is_window, Optional<u64> destination)
+{
+    if (m_extension)
+        FFI::web_extensions_extension_release_session_values(m_extension, &ExtensionTabs::window_model(), source, is_window, destination.value_or(0));
+}
+
+bool Extension::did_change_placement(FFI::FfiPlacementEvent const& event)
 {
     using Kind = FFI::FfiPlacementEventKind;
     if (event.kind == Kind::WindowRemoved)
@@ -421,6 +458,7 @@ void Extension::update_side_panel_registration(FFI::FfiPlacementEvent const& eve
         m_side_panel_windows.set(event.window_id);
     else if (has_side_panel_permission() && event.kind == Kind::TabCreated)
         m_side_panel_tabs.set(event.tab_id);
+    return m_extension && FFI::web_extensions_extension_did_change_placement(m_extension, &event);
 }
 
 bool Extension::has_side_panel_registration(u64 window_id, Optional<u64> tab_id) const
@@ -433,11 +471,11 @@ bool Extension::opens_sidebar_on_click() const
     return m_extension && FFI::web_extensions_extension_opens_sidebar_on_click(m_extension);
 }
 
-Optional<ExtensionSidebarState> Extension::sidebar_state(Optional<u64> tab_id) const
+Optional<ExtensionSidebarState> Extension::sidebar_state(Optional<u64> tab_id, Optional<u64> window_id) const
 {
     Optional<ExtensionSidebarState> result;
     if (m_extension) {
-        FFI::web_extensions_extension_sidebar_state(m_extension, tab_id.has_value(), tab_id.value_or(0), &result, [](void* context, FFI::FfiBytes title, FFI::FfiBytes path, u64 serial, u32 width, u32 height, FFI::FfiBytes pixels) {
+        FFI::web_extensions_extension_sidebar_state(m_extension, &ExtensionTabs::window_model(), window_id.value_or(0), tab_id.has_value(), tab_id.value_or(0), &result, [](void* context, FFI::FfiBytes title, FFI::FfiBytes path, u64 serial, u32 width, u32 height, FFI::FfiBytes pixels) {
             ExtensionSidebarState state;
             state.path = string_of(path);
             state.action.title = string_of(title);
@@ -457,7 +495,7 @@ Optional<ExtensionActionState> Extension::action_state(Optional<u64> tab_id) con
     if (!m_extension)
         return {};
     Optional<ExtensionActionState> result;
-    FFI::web_extensions_extension_action_state(m_extension, tab_id.has_value(), tab_id.value_or(0), &result, [](void* context, FFI::FfiActionState const* ffi_state) {
+    FFI::web_extensions_extension_action_state(m_extension, &ExtensionTabs::window_model(), tab_id.has_value(), tab_id.value_or(0), &result, [](void* context, FFI::FfiActionState const* ffi_state) {
         ExtensionActionState state;
         state.title = string_of(ffi_state->title);
         state.badge_text = string_of(ffi_state->badge_text);
@@ -491,7 +529,7 @@ Vector<u64> Extension::action_tabs() const
 {
     Vector<u64> tab_ids;
     if (m_extension) {
-        FFI::web_extensions_extension_action_tabs(m_extension, &tab_ids, [](void* context, u64 tab_id) {
+        FFI::web_extensions_extension_action_tabs(m_extension, &ExtensionTabs::window_model(), &tab_ids, [](void* context, u64 tab_id) {
             static_cast<Vector<u64>*>(context)->append(tab_id);
         });
     }
@@ -580,6 +618,12 @@ ExtensionAPIAnswer Extension::handle_api_request(Web::HTML::CrossProcessId docum
             break;
         case FFI::FfiAnswerKind::DetectLanguage:
             answer.kind = ExtensionAPIAnswer::Kind::DetectLanguage;
+            break;
+        case FFI::FfiAnswerKind::Omnibox:
+            answer.kind = ExtensionAPIAnswer::Kind::Omnibox;
+            break;
+        case FFI::FfiAnswerKind::RemoveBrowsingData:
+            answer.kind = ExtensionAPIAnswer::Kind::RemoveBrowsingData;
             break;
         case FFI::FfiAnswerKind::Notification:
             answer.kind = ExtensionAPIAnswer::Kind::Notification;
@@ -821,8 +865,8 @@ ErrorOr<ExtensionHistorySearch, String> Extension::history_search(StringView arg
         [](void* context, FFI::FfiBytes text, i64 start_time, i64 end_time, u32 max_results) {
             static_cast<Context*>(context)->search = ExtensionHistorySearch {
                 .text = string_of(text),
-                .visited_since = UnixDateTime::from_milliseconds_since_epoch(start_time),
-                .visited_until = UnixDateTime::from_milliseconds_since_epoch(end_time),
+                .visited_since_in_milliseconds = start_time,
+                .visited_until_in_milliseconds = end_time,
                 .max_results = max_results,
             };
         },
@@ -830,6 +874,50 @@ ErrorOr<ExtensionHistorySearch, String> Extension::history_search(StringView arg
     if (!context.search.has_value())
         return context.error;
     return context.search.release_value();
+}
+
+static HistoryVisitTransition history_transition(FFI::HistoryTransition transition)
+{
+    switch (transition) {
+    case FFI::HistoryTransition::Omnibox:
+        return HistoryVisitTransition::Omnibox;
+    case FFI::HistoryTransition::Link:
+        return HistoryVisitTransition::Link;
+    case FFI::HistoryTransition::Reload:
+        return HistoryVisitTransition::Reload;
+    case FFI::HistoryTransition::Other:
+        return HistoryVisitTransition::Other;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+ErrorOr<ExtensionHistoryVisit, String> Extension::history_visit(StringView arguments_json) const
+{
+    if (!m_extension)
+        return "The extension is not loaded"_string;
+    struct Context {
+        Optional<ExtensionHistoryVisit> visit;
+        String error;
+    } context;
+    FFI::web_extensions_extension_history_visit(
+        m_extension, bytes_of(arguments_json), UnixDateTime::now().milliseconds_since_epoch(), &context,
+        [](void* context, FFI::FfiBytes url_bytes, FFI::FfiBytes title, i64 time, FFI::HistoryTransition transition) {
+            auto url = URL::Parser::basic_parse(string_view_of(url_bytes));
+            if (!url.has_value() || !normalize_url_for_history(*url).has_value()) {
+                static_cast<Context*>(context)->error = "Invalid URL for history"_string;
+                return;
+            }
+            static_cast<Context*>(context)->visit = ExtensionHistoryVisit {
+                .url = url.release_value(),
+                .title = title.length ? Optional<String> { string_of(title) } : OptionalNone {},
+                .time_in_milliseconds = time,
+                .transition = history_transition(transition),
+            };
+        },
+        [](void* context, FFI::FfiBytes error) { static_cast<Context*>(context)->error = string_of(error); });
+    if (!context.visit.has_value())
+        return context.error;
+    return context.visit.release_value();
 }
 
 String Extension::history_search_result(StringView pages_json, u32 max_results)
@@ -850,6 +938,15 @@ Optional<String> Extension::history_visited_event(StringView page_json)
     return arguments;
 }
 
+String Extension::history_title_changed_event(StringView url, StringView title)
+{
+    String arguments;
+    FFI::web_extensions_history_title_changed_event(bytes_of(url), bytes_of(title), &arguments, [](void* context, FFI::FfiBytes json) {
+        *static_cast<String*>(context) = string_of(json);
+    });
+    return arguments;
+}
+
 String Extension::history_visit_removed_event(bool all_history, StringView urls_json)
 {
     String arguments;
@@ -866,15 +963,21 @@ void Extension::for_each_bookmark_event(StringView change_json, Function<void(St
     });
 }
 
-Optional<String> Extension::bookmarks_check(StringView function_name, StringView arguments_json) const
+ErrorOr<Optional<String>, String> Extension::bookmarks_request(StringView function_name, StringView arguments_json) const
 {
     if (!m_extension)
         return "The extension is not loaded"_string;
-    Optional<String> error;
-    FFI::web_extensions_extension_bookmarks_check(m_extension, bytes_of(function_name), bytes_of(arguments_json), &error, [](void* context, FFI::FfiBytes message) {
-        *static_cast<Optional<String>*>(context) = string_of(message);
-    });
-    return error;
+    struct Context {
+        Optional<String> edit;
+        Optional<String> error;
+    } context;
+    FFI::web_extensions_extension_bookmarks_request(
+        m_extension, bytes_of(function_name), bytes_of(arguments_json), &context,
+        [](void* context, FFI::FfiBytes edit) { static_cast<Context*>(context)->edit = string_of(edit); },
+        [](void* context, FFI::FfiBytes error) { static_cast<Context*>(context)->error = string_of(error); });
+    if (context.error.has_value())
+        return context.error.release_value();
+    return move(context.edit);
 }
 
 ExtensionAPIAnswer Extension::bookmarks_result(StringView function_name, StringView arguments_json, StringView items_json)
@@ -898,12 +1001,14 @@ ErrorOr<Extension::SessionsRequest, String> Extension::sessions_request(StringVi
     } context;
     FFI::web_extensions_extension_sessions_request(
         m_extension, bytes_of(function_name), bytes_of(arguments_json), &context,
-        [](void* context, bool restore, u64 value, bool has_closed_tab_id) {
-            static_cast<Context*>(context)->request = SessionsRequest {
-                .restore = restore,
-                .max_results = restore ? 0 : value,
-                .closed_tab_id = has_closed_tab_id ? Optional<u64> { value } : OptionalNone {},
-            };
+        [](void* context, u64 max_results) {
+            static_cast<Context*>(context)->request.emplace(GetRecentlyClosed { max_results });
+        },
+        [](void* context, u64 closed_session_id, bool has_closed_session_id) {
+            static_cast<Context*>(context)->request.emplace(RestoreClosedSession { has_closed_session_id ? Optional<u64> { closed_session_id } : OptionalNone {} });
+        },
+        [](void* context, i64 window_id, u64 closed_session_id, bool is_window) {
+            static_cast<Context*>(context)->request.emplace(ForgetClosedSession { window_id, closed_session_id, is_window });
         },
         [](void* context, FFI::FfiBytes error) { static_cast<Context*>(context)->error = string_of(error); });
     if (!context.request.has_value())
@@ -911,12 +1016,12 @@ ErrorOr<Extension::SessionsRequest, String> Extension::sessions_request(StringVi
     return context.request.release_value();
 }
 
-ExtensionAPIAnswer Extension::sessions_recently_closed_result(StringView closed_tabs_json, u64 max_results)
+ExtensionAPIAnswer Extension::sessions_recently_closed_result(StringView closed_sessions_json, u64 max_results)
 {
     ExtensionAPIAnswer answer { ExtensionAPIAnswer::Kind::Error, "The extension is not loaded"_string };
     if (!m_extension)
         return answer;
-    FFI::web_extensions_extension_sessions_recently_closed_result(m_extension, bytes_of(closed_tabs_json), max_results, &answer, [](void* context, bool is_error, FFI::FfiBytes string) {
+    FFI::web_extensions_extension_sessions_recently_closed_result(m_extension, &ExtensionTabs::window_model(), bytes_of(closed_sessions_json), max_results, &answer, [](void* context, bool is_error, FFI::FfiBytes string) {
         auto& answer = *static_cast<ExtensionAPIAnswer*>(context);
         answer.kind = is_error ? ExtensionAPIAnswer::Kind::Error : ExtensionAPIAnswer::Kind::Result;
         answer.value = string_of(string);
@@ -1617,7 +1722,10 @@ void Extension::fire_due_alarms()
 
 void Extension::did_unload(Badge<ExtensionRegistry>)
 {
+    m_is_unloading = true;
+    m_menu_icons = nullptr;
     ExtensionIdle::extension_did_unload(*this);
+    ExtensionOmnibox::extension_did_unload(*this);
     if (m_alarm_timer)
         m_alarm_timer->stop();
     m_background_page = nullptr;
@@ -1652,13 +1760,15 @@ void Extension::grant_active_tab(ViewImplementation const& tab) const
         ExtensionWebRequests::listeners_may_have_changed();
 }
 
-void Extension::tab_did_change(u64 tab_id, Optional<URL::URL> const& url) const
+bool Extension::tab_did_change(u64 tab_id, Optional<URL::URL> const& url) const
 {
     if (!m_extension)
-        return;
+        return false;
     auto serialized_url = url.has_value() ? url->serialize() : String {};
-    if (FFI::web_extensions_extension_tab_did_change(m_extension, tab_id, bytes_of(serialized_url), !url.has_value()) && m_uses_request_rules)
+    auto changes = FFI::web_extensions_extension_tab_did_change(m_extension, tab_id, bytes_of(serialized_url), !url.has_value());
+    if (changes.revoked && m_uses_request_rules)
         ExtensionWebRequests::listeners_may_have_changed();
+    return changes.page_action_changed;
 }
 
 String const& Extension::api_bootstrap_json(IsPrivate is_private) const

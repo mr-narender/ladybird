@@ -816,7 +816,7 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
     m_settings = adopt_own(*new WebView::Settings(WebView::Settings::create_from_json(state.settings_json)));
     create_session_store(state.data_directory, state.persists_sessions);
     create_history_store(state.data_directory, state.uses_sql_database);
-    m_bookmark_store = make<BookmarkStore>(BookmarkStore::create(LexicalPath::join(state.config_directory, "Bookmarks.json"sv).string(), *m_favicon_store));
+    m_bookmark_store = make<WebView::BookmarkStore>(WebView::BookmarkStore::create(LexicalPath::join(state.config_directory, "Bookmarks.json"sv).string(), *m_favicon_store));
 
     m_browser_options.disable_sandbox = state.sandbox_is_disabled ? WebView::DisableSandbox::Yes : WebView::DisableSandbox::No;
     WebView::CrashReport::set_sandbox_is_disabled(m_browser_options.disable_sandbox);
@@ -1249,15 +1249,31 @@ void Application::initialize_platform_actions(PageOptions const& options)
 }
 
 #if defined(AK_OS_WINDOWS)
-// Windows 11 draws its own interface with Segoe UI Variable, but still reports Segoe UI as the font for messages, which is
-// the one Qt takes. A font that the user or the language of the system chose stays.
-static void use_windows_11_interface_font()
+// Windows reports Segoe UI as the font for messages, which is the one Qt takes. Adjust how Qt draws it, or replace it
+// with the font that Windows 11 draws its own interface with. A font that the user or the language of the system chose
+// stays.
+static void adjust_interface_font()
 {
     auto font = QApplication::font();
-    auto const family = QStringLiteral("Segoe UI Variable Text");
-    if (font.family() != QStringLiteral("Segoe UI") || !QFontDatabase::hasFamily(family))
+    if (font.family() != QStringLiteral("Segoe UI"))
         return;
-    font.setFamily(family);
+
+    if (qFuzzyCompare(qApp->devicePixelRatio(), 1.0)) {
+        // At a scale of 100%, Qt draws small text in the classic GDI mode by default, which rounds the advance of each
+        // glyph to whole pixels. That pushes letters into each other, such as the dot of an "i" into the hook of an "f"
+        // before it. Hint only vertically to keep the advances of the font. Qt already does so for small text at other
+        // scales.
+        //
+        // Note that Segoe UI Variable is not used at this scale, as its hints place the dot of an "i" a pixel above the
+        // "f" at the size of the address field.
+        font.setHintingPreference(QFont::PreferVerticalHinting);
+    } else if (auto const family = QStringLiteral("Segoe UI Variable"); QFontDatabase::hasFamily(family)) {
+        // The optical size is that of the "Segoe UI Variable Text" family. Qt only finds the regular and bold weights
+        // in that family, and would draw semibold text in bold.
+        font.setFamily(family);
+        font.setVariableAxis(QFont::Tag("opsz"), 10.5f);
+    }
+
     QApplication::setFont(font);
 }
 #endif
@@ -1279,7 +1295,7 @@ void Application::will_create_event_loop(Main::Arguments& arguments)
 #endif
     m_application = make<LadybirdQApplication>(arguments);
 #if defined(AK_OS_WINDOWS)
-    use_windows_11_interface_font();
+    adjust_interface_font();
 #endif
     // NB: Qt names the application after its executable by default, but accessibility tools and window managers know
     //     it by this name.
@@ -1449,10 +1465,12 @@ BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, Win
     window->for_each_tab([&](Tab& tab) {
         if (initial_url_index >= initial_urls.size())
             return;
+        auto const& url = initial_urls[initial_url_index];
+        window->tab_widget().prepare_hidden_tab_for(tab, url);
         if (initial_url_index++ == 0 && initial_navigation.has_value())
             tab.view().load(initial_navigation.release_value());
         else
-            tab.navigate(initial_urls[initial_url_index - 1]);
+            tab.navigate(url);
     });
     if (arrange)
         arrange(*window);
@@ -1480,7 +1498,7 @@ static void show_in_front(HubWindow& window, WindowConfiguration const& configur
     widget.raise();
 }
 
-void Application::present_window(BrowserWindow& window, WindowConfiguration const& configuration, ShowWindow show_window)
+void Application::present_window(BrowserWindow& window, WindowConfiguration const& configuration, ShowWindow show_window, RestoredSessionWindow const* restored)
 {
     set_active_window(window);
     QObject::connect(&window, &QObject::destroyed, m_application.ptr(), [this, window = &window] {
@@ -1489,6 +1507,8 @@ void Application::present_window(BrowserWindow& window, WindowConfiguration cons
     });
 
     window.set_window_rect(configuration.x, configuration.y, configuration.width, configuration.height);
+    if (restored)
+        window.restore_tabs(restored->tabs, restored->active_tab_index);
     if (show_window == ShowWindow::Yes) {
         show_in_front(window, configuration);
 
@@ -1647,15 +1667,15 @@ SessionStore& Application::session_store(WebView::IsPrivate is_private)
 
 void Application::did_clear_history_since(UnixDateTime since)
 {
-    // NB: Extensions hear which pages went, or for too many, that all did.
-    auto removed = m_history_store->list_entries({}, 0, WebView::ExtensionPlaces::max_removed_history_urls + 1, { .visited_since = since, .with_favicons = false });
-    m_history_store->remove_entries_accessed_since(since);
-    if (removed.size() > WebView::ExtensionPlaces::max_removed_history_urls) {
+    // If we cannot enumerate the URLs or there are too many, ask extensions to refresh the entire list.
+    auto removed = m_history_store->try_list_entries({}, 0, WebView::ExtensionPlaces::max_removed_history_urls + 1, { .visited_since = since, .with_favicons = false });
+    bool success = m_autocomplete_service->clear_history_since(*m_history_store, since);
+    if (success && (removed.is_error() || removed.value().size() > WebView::ExtensionPlaces::max_removed_history_urls)) {
         HubConnection::the().async_history_pages_removed(true, {});
-    } else if (!removed.is_empty()) {
+    } else if (success && !removed.value().is_empty()) {
         Vector<String> removed_urls;
-        removed_urls.ensure_capacity(removed.size());
-        for (auto& entry : removed)
+        removed_urls.ensure_capacity(removed.value().size());
+        for (auto& entry : removed.value())
             removed_urls.unchecked_append(move(entry.url));
         HubConnection::the().async_history_pages_removed(false, removed_urls);
     }
@@ -1714,8 +1734,7 @@ BrowserWindow* Application::restore_previous_session(WindowConfiguration const& 
             : (i == plan.size() - 1 ? frontmost_window_configuration : configuration_for_new_window());
 
         auto* window = new BrowserWindow({}, BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, restored.window_id);
-        window->restore_tabs(restored.tabs, restored.active_tab_index);
-        present_window(*window, configuration, ShowWindow::Yes);
+        present_window(*window, configuration, ShowWindow::Yes, &restored);
         frontmost_window = window;
     }
     return frontmost_window;
@@ -1943,6 +1962,52 @@ void Application::focus_location_editor()
         tab->focus_location_editor();
 }
 
+static BrowserWindow* source_window_for_closed_tab(Optional<SessionWindowId> source_window_id, WebView::IsPrivate is_private)
+{
+    if (!source_window_id.has_value())
+        return nullptr;
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        auto* window = as_if<BrowserWindow>(widget);
+        if (window && window->is_private() == is_private && window->session_window_id() == source_window_id)
+            return window;
+    }
+    return nullptr;
+}
+
+Optional<Application::RestoredSession> Application::reopen_closed_session_for_extension(RecentlyClosedSessionUnit const& closed)
+{
+    // A window always reopens on its own. A tab prefers its old window if it's still open.
+    BrowserWindow* window = nullptr;
+    if (!closed.was_window) {
+        window = source_window_for_closed_tab(closed.source_window_id, WebView::IsPrivate::No);
+        if (!window)
+            window = non_private_window_if_any();
+        if (window && !window->isVisible())
+            return {};
+    }
+
+    OwnPtr<BrowserWindow> pending;
+    if (!window) {
+        pending = make<BrowserWindow>(Vector<URL::URL> {});
+        window = pending.ptr();
+    }
+
+    auto restored = window->restore_closed_session_for_extension(closed, [&](auto const& geometry) {
+        if (pending) {
+            auto configuration = geometry.has_value() ? window_configuration_for(*geometry) : configuration_for_new_window();
+            present_window(*pending.leak_ptr(), configuration, ShowWindow::Yes);
+        }
+    });
+    if (!restored.has_value()) {
+        if (pending && window->session_window_id().has_value())
+            window->session().window_detached(*window->session_window_id());
+        return {};
+    }
+    if (closed.was_window)
+        return RestoredSession { .window_key = window->hub_window_key() };
+    return RestoredSession { .tab_id = *restored };
+}
+
 Tab* Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optional<SessionWindowId> unit_id, ReopenClosedWindow reopen_closed_window)
 {
     auto is_private = target_window ? target_window->is_private() : WebView::IsPrivate::No;
@@ -1957,21 +2022,14 @@ Tab* Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
 
     auto unit = closed_unit.value().release_value();
 
-    auto* window = target_window;
-    bool restoring_to_source_window = false;
-    if (!unit.was_window && unit.source_window_id.has_value()) {
-        for (auto* widget : QApplication::topLevelWidgets()) {
-            auto* candidate = as_if<BrowserWindow>(widget);
-            if (!candidate || candidate->is_private() != is_private || candidate->session_window_id() != unit.source_window_id)
-                continue;
-            window = candidate;
-            restoring_to_source_window = true;
-            break;
-        }
-    }
+    auto* source = unit.was_window ? nullptr : source_window_for_closed_tab(unit.source_window_id, is_private);
+    auto* window = source ? source : target_window;
+    bool restoring_to_source_window = source != nullptr;
     if ((unit.was_window && reopen_closed_window == ReopenClosedWindow::InNewWindow) || !window) {
         auto configuration = unit.geometry.has_value() ? window_configuration_for(*unit.geometry) : configuration_for_new_window();
         window = &new_window({}, configuration, BrowserWindow::IsPopupWindow::No, is_private);
+        if (unit.extension_values)
+            window->restore_extension_values(*unit.extension_values);
     }
 
     Optional<int> next_insertion_index;
@@ -1985,7 +2043,9 @@ Tab* Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
         Optional<SessionStore::ReopenedTab> reopened;
         if (closed_tab.tab_id.has_value())
             reopened = SessionStore::ReopenedTab { .unit_id = unit.id, .tab_id = *closed_tab.tab_id, .active_url = closed_tab.active_url, .current_used_step_index = closed_tab.current_used_step_index };
-        auto& tab = window->create_new_tab(Web::HTML::ActivateTab::No, location, move(reopened));
+        auto batch = window->batch_reports_to_hub();
+        auto& tab = window->create_new_tab(Web::HTML::ActivateTab::No, location, { .extension_values = move(closed_tab.extension_values) }, move(reopened));
+        window->tab_widget().prepare_hidden_tab_for(tab, closed_tab.active_url);
         if (next_insertion_index.has_value())
             ++*next_insertion_index;
 
@@ -2013,7 +2073,7 @@ Tab* Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
 
     update_reopen_recently_closed_actions();
     if (auto* hub = HubConnection::the_if_connected(); hub && is_private == WebView::IsPrivate::No)
-        hub->async_closed_tabs_changed();
+        hub->async_closed_sessions_changed();
     return tab_to_activate;
 }
 
@@ -2637,19 +2697,19 @@ void Application::open_url_in_new_tab_from_notification(URL::URL const& url, Opt
     window->bring_to_front();
 }
 
-Vector<BookmarkItem::Bookmark> Application::bookmarks_for_all_tabs_in_active_window() const
+Vector<WebView::BookmarkItem::Bookmark> Application::bookmarks_for_all_tabs_in_active_window() const
 {
     auto* window = m_active_window;
     if (!window)
         return {};
 
     // Every tab gets a bookmark, so this walks the tabs directly: for_each_tab() skips the ones that haven't loaded.
-    Vector<BookmarkItem::Bookmark> bookmarks;
+    Vector<WebView::BookmarkItem::Bookmark> bookmarks;
     for (int i = 0; i < window->tab_count(); ++i) {
         auto& tab = *window->tab_at(i);
         if (tab.is_loaded()) {
             auto const& view = tab.view();
-            bookmarks.append(BookmarkItem::Bookmark {
+            bookmarks.append(WebView::BookmarkItem::Bookmark {
                 .url = view.url(),
                 .title = view.title().is_empty() ? Optional<String> {} : view.title().to_utf8(),
                 .favicon_hash = view.favicon_hash(),
@@ -2663,7 +2723,7 @@ Vector<BookmarkItem::Bookmark> Application::bookmarks_for_all_tabs_in_active_win
         auto url = tab.url();
         auto title = tab.title();
         auto has_title = !title.isEmpty() && title != qstring_from_ak_string(url.serialize());
-        bookmarks.append(BookmarkItem::Bookmark {
+        bookmarks.append(WebView::BookmarkItem::Bookmark {
             .url = url,
             .title = has_title ? ak_string_from_qstring(title) : Optional<String> {},
             .favicon_hash = {},
@@ -2803,6 +2863,7 @@ void Application::open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescri
     }
 
     auto& tab = window->create_new_tab(activate_tab, BrowserWindow::TabLocation::after_current_tab());
+    window->tab_widget().prepare_hidden_tab_for(tab, navigation.url);
     tab.view().load(move(navigation));
 }
 
@@ -3551,7 +3612,7 @@ void Application::rebuild_bookmarks_menu() const
     }
 }
 
-void Application::show_bookmark_context_menu(Gfx::IntPoint content_position, Optional<BookmarkItem const&> item, Optional<String const&> target_folder_id, Optional<String const&> parent_folder_id)
+void Application::show_bookmark_context_menu(Gfx::IntPoint content_position, Optional<WebView::BookmarkItem const&> item, Optional<String const&> target_folder_id, Optional<String const&> parent_folder_id)
 {
     if (auto* active_tab = this->active_tab(); active_tab && m_active_window) {
         auto position = active_tab->view().mapToGlobal(QPoint { content_position.x(), content_position.y() });
@@ -3600,7 +3661,7 @@ static NonnullRefPtr<Application::BookmarkPromise> display_add_or_edit_bookmark_
             target_folder_id = move(target_folder_id_text);
 
         promise->resolve(Application::BookmarkDialogResult {
-            .data = BookmarkItem::Bookmark {
+            .data = WebView::BookmarkItem::Bookmark {
                 .url = url.release_value(),
                 .title = move(title),
                 .favicon_hash = {},
@@ -3627,7 +3688,7 @@ NonnullRefPtr<Application::BookmarkPromise> Application::display_add_bookmark_di
     return display_add_or_edit_bookmark_dialog(active_tab(), BookmarkDialog::Type::AddBookmark, current_url, current_title, target_folder_id);
 }
 
-NonnullRefPtr<Application::BookmarkPromise> Application::display_edit_bookmark_dialog(BookmarkItem const& current_bookmark, Optional<String const&> parent_folder_id) const
+NonnullRefPtr<Application::BookmarkPromise> Application::display_edit_bookmark_dialog(WebView::BookmarkItem const& current_bookmark, Optional<String const&> parent_folder_id) const
 {
     return display_add_or_edit_bookmark_dialog(active_tab(), BookmarkDialog::Type::EditBookmark, current_bookmark.bookmark().url, current_bookmark.bookmark().title, parent_folder_id);
 }
@@ -3657,7 +3718,7 @@ static NonnullRefPtr<Application::BookmarkPromise> display_add_or_edit_bookmark_
             target_folder_id = move(target_folder_id_text);
 
         promise->resolve(Application::BookmarkDialogResult {
-            .data = BookmarkItem::Folder {
+            .data = WebView::BookmarkItem::Folder {
                 .title = move(title),
                 .children = {},
             },
@@ -3674,7 +3735,7 @@ NonnullRefPtr<Application::BookmarkPromise> Application::display_add_bookmark_fo
     return display_add_or_edit_bookmark_folder_dialog(active_tab(), BookmarkDialog::Type::AddFolder, default_title, target_folder_id);
 }
 
-NonnullRefPtr<Application::BookmarkPromise> Application::display_edit_bookmark_folder_dialog(BookmarkItem const& current_folder, Optional<String const&> parent_folder_id) const
+NonnullRefPtr<Application::BookmarkPromise> Application::display_edit_bookmark_folder_dialog(WebView::BookmarkItem const& current_folder, Optional<String const&> parent_folder_id) const
 {
     return display_add_or_edit_bookmark_folder_dialog(active_tab(), BookmarkDialog::Type::EditFolder, current_folder.folder().title, parent_folder_id, current_folder.id);
 }
@@ -3805,7 +3866,7 @@ void Application::on_recently_closed_entries_changed() const
     // NB: Only the closed tabs outside private windows are told of, as only those are given to extensions.
     // NB: The Hub may be gone by the time a window or tab closes during shutdown.
     if (auto* hub = HubConnection::the_if_connected())
-        hub->async_closed_tabs_changed();
+        hub->async_closed_sessions_changed();
 }
 
 }

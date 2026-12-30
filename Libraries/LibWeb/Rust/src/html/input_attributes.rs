@@ -13,6 +13,7 @@
 use ak::Utf16StringUnits;
 
 use crate::css::element_states::element_matches_state;
+use crate::css::state_invalidation::can_record_state_changes as element_can_record_state_changes;
 use crate::css::state_invalidation::invalidate_after_default_state_change;
 use crate::css::state_invalidation::invalidate_after_read_write_state_change;
 use crate::css::state_invalidation::invalidate_after_validity_change;
@@ -20,6 +21,7 @@ use crate::css::state_invalidation::record_current_state;
 use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::css::style::input_types::StateFact;
+use crate::css::style::presentational_hints::republish_presentational_hints;
 use crate::dom::attributes::set_an_attribute_value;
 use crate::dom::element::as_element;
 use crate::dom::element_core::ElementCore;
@@ -253,7 +255,7 @@ pub(crate) fn attribute_change_steps(
             }
         }
         b"disabled" | b"readonly" | b"hidden" => {
-            close_data_list_suggestions(main_thread, input);
+            close_data_list_suggestions(input);
         }
         b"list" => {
             input_shadow_tree::suggestions_source_element_did_change(main_thread, input);
@@ -429,8 +431,8 @@ fn update_rendering_and_behavior_to_type_state(
     old_state: u8,
     new_state: u8,
 ) {
-    close_data_list_suggestions(main_thread, input);
-    close_picker_of_previous_type(main_thread, input);
+    close_data_list_suggestions(input);
+    close_picker_of_previous_type(input);
 
     // NB: A focused input changing type can change whether it is sensitive, such as a password field.
     let focused_area = focused_area(input.document());
@@ -442,7 +444,7 @@ fn update_rendering_and_behavior_to_type_state(
     //               the states it matched before the change, nor for the ones it matches after it. Only a form owner,
     //               which restyles its default button as well, takes the :default state the element had.
     let form = form_owner(input);
-    let can_record_state_changes = hooks::input_step(main_thread, input, InputStep::CanRecordStateChanges, false);
+    let can_record_state_changes = element_can_record_state_changes(input);
     let was_default =
         (can_record_state_changes || form.is_some()) && element_matches_state(main_thread, input, StateFact::Default);
     let was_read_write = can_record_state_changes && element_matches_state(main_thread, input, StateFact::ReadWrite);
@@ -463,12 +465,10 @@ fn update_rendering_and_behavior_to_type_state(
     //     leaving it changes the element's hints without any attribute changing.
     let presentational_hints_changed =
         (old_state == INPUT_TYPE_STATE_IMAGE_BUTTON) != (new_state == INPUT_TYPE_STATE_IMAGE_BUTTON);
-    hooks::input_step(
-        main_thread,
-        input,
-        InputStep::TypeStateChanged,
-        presentational_hints_changed,
-    );
+    hooks::input_step(main_thread, input, InputStep::TypeStateChanged, false);
+    if presentational_hints_changed {
+        republish_presentational_hints(main_thread, input);
+    }
     clear_element_reference_pseudo_elements(input);
 
     radio_button_group::update_radio_button_group_registration_if_needed(main_thread, input);
@@ -561,8 +561,8 @@ fn type_attribute_changed(main_thread: &mut MainThread<'_>, input: NodeRef, old_
     }
 
     update_rendering_and_behavior_to_type_state(main_thread, input, old_state, new_state);
-    let should_materialize_shadow_tree = input.shadow_root().is_some()
-        || hooks::input_step(main_thread, input, InputStep::InstalledStyleNeedsShadowTree, false);
+    let should_materialize_shadow_tree =
+        input.shadow_root().is_some() || input_shadow_tree::installed_style_needs_shadow_tree(main_thread, input);
     image_button::update_image_client(input);
     input_shadow_tree::type_changed(main_thread, input, old_state, should_materialize_shadow_tree);
 

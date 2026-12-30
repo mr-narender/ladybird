@@ -593,7 +593,7 @@ impl RetainedState {
     /// names for `node`, or for its pseudo-element `pseudo`, as the lengths that read their metrics
     /// would once they load: the element's or pseudo-element's own, its parent's, and the document
     /// element's.
-    pub(crate) fn want_first_available_font_loads_for(
+    pub(crate) fn want_font_metric_loads_for(
         &self,
         node: StyleNodeID,
         pseudo: Option<u8>,
@@ -604,7 +604,7 @@ impl RetainedState {
                 .and_then(|record| self.published_record_view(record))
                 .map(|view| view.font());
             if let Some(list) = font.and_then(|font| font.frozen_font_list.list()) {
-                list.want_first_available_font_loads();
+                list.want_font_metric_loads(reads.ideographic_advance);
             }
         };
         let element_record =
@@ -997,6 +997,13 @@ impl RetainedState {
 
     /// Record the characters the text node now holds.
     pub fn set_text_data(&mut self, node: StyleNodeID, data: ak::Utf16String) {
+        if let Some(texts) = &mut self.projection.texts
+            && self.tree.text_data(node) != Some(&data)
+        {
+            std::sync::Arc::make_mut(texts)
+                .dirty
+                .extend(self.tree.text_parent(node));
+        }
         self.tree.set_text_data(node, data);
     }
 
@@ -1145,10 +1152,18 @@ impl RetainedState {
     /// Splice nodes into the DOM child sequence, given as `(node, parent, previous sibling)`
     /// triples of raw identities in tree order, so that each previous sibling is linked first.
     pub fn link_style_nodes_in_dom_order(&mut self, links: &[[u32; 3]]) {
+        if let Some(texts) = &mut self.projection.texts {
+            std::sync::Arc::make_mut(texts)
+                .dirty
+                .extend(links.iter().filter_map(|link| StyleNodeID::from_raw(link[1])));
+        }
         self.tree.link_nodes_in_dom_order(links);
     }
 
     pub fn unlink_style_node_from_dom_order(&mut self, node: StyleNodeID, parent: Option<StyleNodeID>) {
+        if let Some(texts) = &mut self.projection.texts {
+            std::sync::Arc::make_mut(texts).dirty.extend(parent);
+        }
         self.tree.unlink_from_dom_order(node, parent);
     }
 
@@ -1685,29 +1700,24 @@ impl RetainedState {
         self.scope_roots.get(tree_scope.0 as usize).copied().flatten()
     }
 
-    /// Record that a rule sits in a cascade layer.
-    ///
-    /// Said as the rule is compiled rather than as an input: which layer a rule is in is part of what
-    /// the rule is, and a rule that moves between layers is recompiled.
-    /// Record which longhand properties an element's presentation attributes cover, each with the value it was written
+    /// Record which longhand properties an element's presentational hints cover, each with the value it was written
     /// with.
     ///
     /// An element-attached declaration is a cascade component above layers: a style attribute beats
     /// every layered and unlayered rule in its context, whatever layer they are in.
-    pub fn set_element_declared_properties(
+    pub fn set_presentational_hints(
         &mut self,
         node: StyleNodeID,
-        kind: ElementDeclarationKind,
         declarations: Vec<(DeclarationEntry, RetainedStyleValueData)>,
     ) {
-        let current = self.element_declarations.declarations(node, kind).unwrap_or_default();
+        let current = self.element_declarations.hints(node);
         if current
             .iter()
             .eq(declarations.iter().map(|(declared, written)| (declared, written)))
         {
             return;
         }
-        self.element_declarations.set(node, kind, declarations);
+        self.element_declarations.set_hints(node, declarations);
     }
 }
 
@@ -1844,7 +1854,8 @@ impl StyleEngine {
 
     #[must_use]
     pub fn has_pending_transaction(&self) -> bool {
-        (self.host.deferred_element_style_inputs_are_pending && !self.host.deferred_element_style_inputs.is_empty())
+        self.retained.projection.has_pending_text_changes()
+            || (self.host.deferred_element_style_inputs_are_pending && !self.host.deferred_element_style_inputs.is_empty())
             || !self.host.element_inputs.is_empty()
             || self.retained.projection.has_pending_changes()
             || self.retained.projection.has_sealed_changes()
@@ -2214,7 +2225,8 @@ impl StyleEngine {
     /// usually avoid layout: anything not explicitly known to preserve geometry remains observable.
     #[must_use]
     pub fn pending_transaction_may_affect_layout_geometry(&mut self) -> bool {
-        self.host.element_inputs.moves_environment()
+        self.retained.projection.has_pending_text_changes()
+            || self.host.element_inputs.moves_environment()
             || self.retained.projection.has_written_links()
             || self.host.program_staging.is_dirty()
             || self.host.sheet_rule_replacement.is_some()

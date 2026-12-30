@@ -413,7 +413,7 @@ private:
     virtual Web::PageClient::StartedWorkerAgent start_worker_agent(Web::HTML::WorkerAgentStartRequest&&) override;
     virtual RefPtr<Web::HTML::DedicatedWorkerThreadLink> start_dedicated_worker(Web::HTML::WorkerAgentStartRequest&&, Optional<Web::CompositorContextId> display_tick_context_id) override;
     virtual void close_worker_agent(Web::HTML::WorkerAgentId, Web::HTML::WorkerAgentOwnerToken) override;
-    virtual void page_did_mutate_dom(Utf16FlyString const& type, Web::DOM::Node const& target, Web::DOM::NodeList& added_nodes, Web::DOM::NodeList& removed_nodes, GC::Ptr<Web::DOM::Node> previous_sibling, GC::Ptr<Web::DOM::Node> next_sibling, Optional<Utf16FlyString> const& attribute_name) override;
+    virtual void page_did_mutate_dom(Web::DOM::Node const& target, WebView::Mutation::Type) override;
     virtual void flush_pending_dom_mutations() override;
     virtual void page_did_change_accessibility_tree() override;
     virtual void received_message_from_web_ui(Utf16String const& name, JsonValue data) override;
@@ -502,6 +502,7 @@ private:
     bool m_rendering_opportunity_for_current_update { false };
     bool m_manual_rendering_opportunities { false };
     Optional<Gfx::IntSize> m_last_reported_preferred_size;
+    Optional<Gfx::Color> m_last_reported_background_color;
     bool m_has_reported_first_paint { false };
     bool m_has_reported_first_contentful_paint { false };
     Optional<double> m_granted_rendering_opportunity_time;

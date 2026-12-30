@@ -39,6 +39,7 @@
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/CustomPropertyData.h>
 #include <LibWeb/CSS/Parser/ErrorReporter.h>
+#include <LibWeb/CSS/SerializationMode.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleSheetState.h>
@@ -96,6 +97,7 @@
 #include <LibWeb/Platform/FontPlugin.h>
 #include <LibWeb/Platform/ImageDecoder.h>
 #include <LibWeb/PointerLock/PointerLock.h>
+#include <LibWeb/SVG/SVGDecodedImageData.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
 #include <LibWeb/UIEvents/EventNames.h>
 #include <LibWeb/UIEvents/InputTypes.h>
@@ -1495,11 +1497,11 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
             dbgln("+ {}", title);
             for (size_t i = to_underlying(Web::CSS::first_longhand_property_id); i <= to_underlying(Web::CSS::last_longhand_property_id); ++i) {
                 auto property_id = static_cast<Web::CSS::PropertyID>(i);
-                dbgln("|  {} = {}", Web::CSS::string_from_property_id(property_id), style.computed_style_value(property_id)->to_string(Web::CSS::SerializationMode::Normal));
+                dbgln("|  {} = {}", Web::CSS::string_from_property_id(property_id), style.computed_style_value(property_id).to_utf16_string(Web::CSS::SerializationMode::Normal));
             }
             if (custom_property_data) {
                 custom_property_data->for_each_property([](Utf16FlyString const& name, Web::CSS::StyleProperty const& property) {
-                    dbgln("|  {} = {}", name, property.value->to_string(Web::CSS::SerializationMode::Normal));
+                    dbgln("|  {} = {}", name, property.value.to_utf16_string(Web::CSS::SerializationMode::Normal));
                 });
             }
             dbgln("---");
@@ -1838,13 +1840,13 @@ void ConnectionFromClient::inspect_dom_node(Web::PageId page_id, WebView::DOMNod
             auto value = computed_values->computed_style_value(property_id);
             serialized.set(
                 Web::CSS::string_from_property_id(property_id).to_utf16_string().to_utf8_but_should_be_ported_to_utf16(),
-                value->to_string(Web::CSS::SerializationMode::Normal));
+                value.to_utf16_string(Web::CSS::SerializationMode::Normal).to_utf8());
         }
 
         // FIXME: Custom properties are not included in ComputedValues, so add them manually.
         if (auto custom_property_data = element.custom_property_data(pseudo_element)) {
             custom_property_data->for_each_property([&](Utf16FlyString const& name, Web::CSS::StyleProperty const& value) {
-                serialized.set(name.to_utf16_string().to_utf8_but_should_be_ported_to_utf16(), value.value->to_string(Web::CSS::SerializationMode::Normal));
+                serialized.set(name.to_utf16_string().to_utf8_but_should_be_ported_to_utf16(), value.value.to_utf16_string(Web::CSS::SerializationMode::Normal).to_utf8());
             });
         }
 
@@ -1879,7 +1881,7 @@ void ConnectionFromClient::inspect_dom_node(Web::PageId page_id, WebView::DOMNod
         serialized.set("border-left-width"sv, box_model.border.left.to_double());
 
         auto serialize_property = [&](Web::CSS::PropertyID property_id) {
-            return computed_values->computed_style_value(property_id)->to_string(Web::CSS::SerializationMode::Normal);
+            return computed_values->computed_style_value(property_id).to_utf16_string(Web::CSS::SerializationMode::Normal).to_utf8();
         };
         serialized.set("box-sizing"sv, serialize_property(Web::CSS::PropertyID::BoxSizing));
         serialized.set("display"sv, serialize_property(Web::CSS::PropertyID::Display));
@@ -2341,7 +2343,7 @@ void ConnectionFromClient::perform_accessibility_press(Web::PageId page_id, Web:
 
     Web::HTML::Window::run_activation_notification_steps(document, Web::HTML::Window::NotifyPageClient::No);
     reply(document.id());
-    Web::UIEvents::fire_a_synthetic_pointer_event(*element, Web::UIEvents::EventNames::click, false);
+    Web::UIEvents::fire_a_click_event(*element);
     page->schedule_accessibility_tree_update(PageClient::AccessibilityUpdateDelay::Minimum);
 }
 
@@ -3632,6 +3634,25 @@ void ConnectionFromClient::set_force_dark_for_local_roots(Web::PageId page_id, b
 void ConnectionFromClient::set_autoplay_settings(Web::PageId, Web::HTML::AutoplayPolicy policy, OrderedHashMap<String, Web::HTML::AutoplayPolicy> site_policies)
 {
     Web::HTML::AutoplaySettings::the().set_policy(policy, site_policies);
+}
+
+void ConnectionFromClient::render_svg_icon(Web::PageId page_id, Core::AnonymousBuffer data, Gfx::IntSize size, Web::CSS::PreferredColorScheme color_scheme, IPC::Reply<Optional<Gfx::ShareableBitmap>> reply)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value() || !data.is_valid()) {
+        reply({});
+        return;
+    }
+    m_page_host->ensure_compositor_host();
+    page->set_preferred_color_scheme(color_scheme);
+    Web::SVG::render_svg_icon(page->page(), data.bytes(), size, color_scheme)
+        ->when_resolved([reply = move(reply)](RefPtr<Gfx::Bitmap const> const& bitmap) {
+            auto result = bitmap ? bitmap->to_shareable_bitmap() : Gfx::ShareableBitmap {};
+            if (result.is_valid())
+                reply(result);
+            else
+                reply({});
+        });
 }
 
 void ConnectionFromClient::set_preferred_color_scheme(Web::PageId page_id, Web::CSS::PreferredColorScheme color_scheme)

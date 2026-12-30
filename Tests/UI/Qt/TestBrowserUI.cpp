@@ -24,7 +24,7 @@
 #include <LibWebView/BrowserProcess.h>
 #include <Tests/LibWebView/PageServer.h>
 #include <UI/Qt/Application.h>
-#include <UI/Qt/BookmarkStore.h>
+#include <UI/Qt/BackgroundTabLoader.h>
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/ChromeLayout.h>
@@ -598,6 +598,40 @@ TEST_CASE(vertical_tabs_share_the_toolbar_background)
     }
 }
 
+TEST_CASE(ladybird_button_keeps_its_place_as_the_sidebar_toggles)
+{
+    auto& window = new_window_with_blank_tabs(1);
+    auto cleanup = delete_after_test(window);
+    auto& tabs = window.tab_widget();
+    VERIFY(QTest::qWaitFor([&] { return tabs.isVisible(); }));
+    tabs.set_vertical_tabs_enabled(true);
+    auto* navigation = tabs.findChild<QWidget*>("LadybirdNavigationButtons");
+    VERIFY(navigation);
+
+    auto toggle = [&](bool expanded) {
+        tabs.set_vertical_tabs_expanded(expanded);
+        auto* animation = tabs.findChild<QAbstractAnimation*>("LadybirdSidebarToggleAnimation");
+        if (animation && animation->state() == QAbstractAnimation::Running) {
+            animation->setCurrentTime(animation->duration() - 1);
+            auto navigation_x = navigation->mapTo(&tabs, QPoint()).x();
+            animation->setCurrentTime(animation->duration());
+            // The toolbar reaches its place as the animation ends, rather than after it.
+            if (!expanded)
+                EXPECT_EQ(navigation->mapTo(&tabs, QPoint()).x(), navigation_x);
+        }
+        VERIFY(QTest::qWaitFor([&] { return !tabs.vertical_tabs_are_toggling() && window.ladybird_button().isVisible(); }));
+        QCoreApplication::sendPostedEvents();
+        return window.ladybird_button().mapTo(&tabs, QPoint()).x();
+    };
+
+    for (bool everything_in_sidebar : { false, true }) {
+        tabs.set_everything_in_sidebar(everything_in_sidebar);
+        auto expanded_x = toggle(true);
+        EXPECT_EQ(toggle(false), expanded_x);
+        EXPECT_EQ(toggle(true), expanded_x);
+    }
+}
+
 TEST_CASE(toolbar_buttons_have_equal_outer_margins)
 {
     auto& window = new_window_with_blank_tabs(1);
@@ -930,7 +964,7 @@ TEST_CASE(context_menu_of_a_bookmark_opens_between_two_pixels)
 TEST_CASE(bookmark_dialog_only_saves_when_accepted)
 {
     auto& store = Application::bookmark_store();
-    auto folder = store.add_folder("Folder"_string);
+    auto folder = store.add_folder("Folder"_string).release_value();
     auto& window = Application::the().new_window({ URL::about_blank() });
     VERIFY(QTest::qWaitFor([&] { return QApplication::activeWindow() == &window; }));
 
@@ -977,9 +1011,9 @@ TEST_CASE(bookmark_dialog_only_saves_when_accepted)
 TEST_CASE(menu_for_several_bookmarks_also_opens_the_ones_in_folders)
 {
     auto& store = Application::bookmark_store();
-    auto folder = store.add_folder("Folder"_string);
-    auto nested_folder = store.add_folder("Nested folder"_string, folder);
-    auto empty_folder = store.add_folder("Empty folder"_string);
+    auto folder = store.add_folder("Folder"_string).release_value();
+    auto nested_folder = store.add_folder("Nested folder"_string, folder).release_value();
+    auto empty_folder = store.add_folder("Empty folder"_string).release_value();
     store.add_bookmark(URL::about_blank(), "In the folder"_string, {}, folder);
     store.add_bookmark(URL::about_blank(), "In the nested folder"_string, {}, nested_folder);
     auto bookmark_in_folder = store.find_item_by_id(folder)->folder().children.last().id;
@@ -1605,6 +1639,27 @@ static QToolButton* button_of_slow_popup(BrowserWindow& window)
     return button_of_extension(window, slow_popup_extension_id);
 }
 
+TEST_CASE(extension_toolbar_button_shows_its_svg_icon)
+{
+    auto& window = Application::the().new_window({ URL::about_blank() });
+    auto* button = button_of_slow_popup(window);
+    VERIFY(button);
+    auto shows = [&](QColor color) {
+        return QTest::qWaitFor([&] {
+            auto image = button->icon().pixmap(16, 16).toImage();
+            return !image.isNull() && image.pixelColor(image.rect().center()) == color;
+        });
+    };
+    auto& appearance = SystemAppearance::the();
+    appearance.apply_interface_theme(WebView::ThemePreference::Light);
+    EXPECT(shows(QColor(0x11, 0x22, 0x44)));
+    appearance.apply_interface_theme(WebView::ThemePreference::Dark);
+    EXPECT(shows(QColor(0xff, 0xaa, 0xbb)));
+    appearance.apply_interface_theme(WebView::ThemePreference::Light);
+    EXPECT(shows(QColor(0x11, 0x22, 0x44)));
+    appearance.apply_interface_theme(WebView::ThemePreference::System);
+}
+
 static ExtensionPopover* extension_popover(BrowserWindow& window)
 {
     for (auto* widget : window.findChildren<QWidget*>()) {
@@ -1924,6 +1979,251 @@ static void send_key_event(QWidget& widget, QEvent::Type type, Qt::Key key, Qt::
 {
     QKeyEvent event(type, key, modifiers, text);
     send_input_from_user(widget, event);
+}
+
+static constexpr auto page_that_measures_its_viewport = R"HTML(
+    <!doctype html>
+    <script>
+        const size = () => innerWidth + "x" + innerHeight;
+        const initial = size();
+        addEventListener("load", () => {
+            document.title = [document.visibilityState, initial, size()].join(" ");
+            let resizes = 0;
+            addEventListener("resize", () => ++resizes);
+            document.addEventListener("visibilitychange", () => {
+                if (document.hidden)
+                    return;
+                requestAnimationFrame(() => requestAnimationFrame(() => {
+                    document.title = "shown " + size() + " " + resizes;
+                }));
+            });
+        });
+    </script>
+)HTML"sv;
+
+static void check_background_viewport(BrowserWindow& window, int index)
+{
+    auto& tab = *window.tab_at(index);
+    auto title = [&] { return qstring_from_utf16_string(tab.view().title()); };
+    VERIFY(QTest::qWaitFor([&] { return tab.is_loaded() && title().startsWith("hidden "); }));
+    auto hidden = title().split(' ');
+    VERIFY(hidden.size() == 3);
+    window.activate_tab(index);
+    VERIFY(QTest::qWaitFor([&] { return title().startsWith("shown "); }));
+    auto shown = title().split(' ');
+    VERIFY(shown.size() == 3);
+    EXPECT_EQ(shown[1], QString("%1x%2").arg(tab.view().width()).arg(tab.view().height()));
+    EXPECT_EQ(hidden[1], shown[1]);
+    EXPECT_EQ(hidden[2], shown[1]);
+    EXPECT_EQ(shown[2], QStringLiteral("0"));
+}
+
+static URL::URL viewport_page_url()
+{
+    return URL::create_with_data("text/html"sv, page_that_measures_its_viewport);
+}
+
+TEST_CASE(background_viewport_of_middle_clicked_link)
+{
+    Test::PageServer server([](StringView path) {
+        if (path == "/"sv)
+            return Test::PageResponse { .body = R"(<a style="position:fixed;inset:0" href="/child">Link</a><title>Ready</title>)"sv };
+        return Test::PageResponse { .body = page_that_measures_its_viewport };
+    });
+    auto& window = Application::the().new_window({ server.url("127.0.0.1"sv, "/"sv) });
+    auto cleanup = delete_after_test(window);
+    auto& view = window.view();
+    VERIFY(QTest::qWaitFor([&] { return view.title() == "Ready"_utf16 && !view.is_loading(); }));
+    auto position = view.rect().center();
+    QMouseEvent press(QEvent::MouseButtonPress, position, view.mapToGlobal(position), Qt::MiddleButton, Qt::MiddleButton, Qt::NoModifier);
+    QMouseEvent release(QEvent::MouseButtonRelease, position, view.mapToGlobal(position), Qt::MiddleButton, Qt::NoButton, Qt::NoModifier);
+    send_input_from_user(view, press);
+    send_input_from_user(view, release);
+    VERIFY(QTest::qWaitFor([&] { return window.tab_count() == 2; }));
+    check_background_viewport(window, 1);
+}
+
+TEST_CASE(background_viewport_after_resizing_while_queued)
+{
+    size_t held = 0;
+    Test::PageServer server([&](StringView path) {
+        if (path == "/last"sv)
+            return Test::PageResponse { .body = page_that_measures_its_viewport };
+        ++held;
+        return Test::PageResponse { .body = "<title>Ready</title>"sv, .hold = true };
+    });
+    auto& window = Application::the().new_window({ URL::about_blank() });
+    auto cleanup = delete_after_test(window);
+    auto& store = Application::bookmark_store();
+    auto folder = store.add_folder("Links"_string).release_value();
+    ScopeGuard remove_folder = [&] { store.remove_item(folder); };
+    for (auto path : { "/one"sv, "/two"sv, "/three"sv, "/four"sv, "/last"sv })
+        store.add_bookmark(server.url("127.0.0.1"sv, path), {}, {}, folder);
+    auto& menu = Application::bookmarks().create_context_menu_for_items(window, Array { folder }, [] { }, [] { });
+    menu.actions().first()->trigger();
+    VERIFY(window.tab_count() == 6);
+    VERIFY(QTest::qWaitFor([&] { return held == 4; }));
+    EXPECT(!window.tab_at(5)->is_loaded());
+    auto first_size = window.tab_at(1)->view().size();
+    auto old_size = window.view().size();
+    window.resize(window.size() + QSize(120, 80));
+    VERIFY(QTest::qWaitFor([&] { return window.view().size() != old_size; }));
+    server.send_held_responses();
+    check_background_viewport(window, 5);
+    EXPECT_EQ(window.tab_at(1)->view().size(), first_size);
+}
+
+TEST_CASE(background_viewport_of_restored_pinned_tab)
+{
+    auto& window = Application::the().new_window({}, {}, BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, ShowWindow::No);
+    auto cleanup = delete_after_test(window);
+    window.restore_tabs({ { .tab_id = -1, .url = viewport_page_url(), .pinned = true }, { .tab_id = -2, .url = URL::about_blank() } }, 1);
+    VERIFY(QTest::qWaitFor([&] { return qstring_from_utf16_string(window.tab_at(0)->view().title()).startsWith("hidden "); }));
+    window.show();
+    check_background_viewport(window, 0);
+}
+
+TEST_CASE(background_viewport_with_bookmarks_only_on_the_new_tab_page)
+{
+    auto& settings = Application::settings();
+    auto appearance = settings.appearance();
+    ScopeGuard restore = [&] { settings.set_appearance(appearance); };
+    settings.set_appearance({ .show_bookmarks_bar = WebView::ShowBookmarksBar::OnNewTabPage });
+    auto& window = Application::the().new_window({ settings.new_tab_page_url() });
+    auto cleanup = delete_after_test(window);
+    VERIFY(QTest::qWaitFor([&] { return window.bookmarks_bar().isVisible(); }));
+    auto height = window.view().height();
+    window.new_tab_from_url(viewport_page_url(), Web::HTML::ActivateTab::No, BrowserWindow::TabLocation::end());
+    EXPECT_EQ(window.view().height(), height);
+    check_background_viewport(window, 1);
+    EXPECT(!window.bookmarks_bar().isVisible());
+    EXPECT(window.view().height() > height);
+}
+
+TEST_CASE(background_viewport_of_another_new_tab_page)
+{
+    auto& settings = Application::settings();
+    auto appearance = settings.appearance();
+    ScopeGuard restore = [&] { settings.set_appearance(appearance); };
+    settings.set_appearance({ .show_bookmarks_bar = WebView::ShowBookmarksBar::OnNewTabPage });
+    for (bool fullscreen : { false, true }) {
+        Vector<URL::URL> urls { settings.new_tab_page_url() };
+        if (!fullscreen)
+            urls.append(settings.new_tab_page_url());
+        auto& window = Application::the().new_window(urls);
+        auto cleanup = delete_after_test(window);
+        if (fullscreen)
+            window.showFullScreen();
+        VERIFY(QTest::qWaitFor([&] { return window.isFullScreen() == fullscreen && window.bookmarks_bar().isVisible() && !window.view().is_loading(); }));
+        window.duplicate_tab(*window.current_tab(), Web::HTML::ActivateTab::No);
+        window.new_tab_from_url(settings.new_tab_page_url(), Web::HTML::ActivateTab::No, BrowserWindow::TabLocation::end());
+        EXPECT_EQ(window.tab_count(), fullscreen ? 3 : 4);
+        window.for_each_tab([&](Tab& tab) { EXPECT_EQ(tab.view().size(), window.view().size()); });
+    }
+}
+
+TEST_CASE(background_viewport_of_restored_pinned_new_tab_page)
+{
+    auto& settings = Application::settings();
+    auto appearance = settings.appearance();
+    ScopeGuard restore = [&] { settings.set_appearance(appearance); };
+    settings.set_appearance({ .show_bookmarks_bar = WebView::ShowBookmarksBar::OnNewTabPage });
+    auto url = settings.new_tab_page_url();
+    auto& window = Application::the().new_window({}, {}, BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, ShowWindow::No);
+    auto cleanup = delete_after_test(window);
+    window.restore_tabs({ { .tab_id = -1, .url = url, .pinned = true }, { .tab_id = -2, .url = url } }, 1);
+    window.show();
+    VERIFY(QTest::qWaitFor([&] { return window.bookmarks_bar().isVisible() && !window.view().is_loading(); }));
+    EXPECT_EQ(window.tab_at(0)->view().size(), window.view().size());
+}
+
+TEST_CASE(background_viewport_with_extension_side_panel)
+{
+    auto& window = Application::the().new_window({ URL::about_blank() });
+    auto cleanup = delete_after_test(window);
+    window.resize(1100, 720);
+    auto width = window.view().width();
+    auto& panel = window.open_extension_side_panel({}, "example"_string);
+    VERIFY(QTest::qWaitFor([&] { return window.view().width() == width - panel.width(); }));
+    Application::background_tab_loader().enqueue(window.create_deferred_tab(viewport_page_url(), BrowserWindow::TabLocation::end()));
+    check_background_viewport(window, 1);
+    window.close_extension_side_panel(panel);
+}
+
+TEST_CASE(background_viewport_with_vertical_tabs)
+{
+    auto& window = Application::the().new_window({ URL::about_blank() });
+    auto cleanup = delete_after_test(window);
+    auto& tabs = window.tab_widget();
+    tabs.set_vertical_tabs_enabled(true);
+    for (bool expanded : { false, true }) {
+        tabs.set_vertical_tabs_expanded(expanded);
+        Application::background_tab_loader().enqueue(window.create_deferred_tab(viewport_page_url(), BrowserWindow::TabLocation::end()));
+        VERIFY(QTest::qWaitFor([&] { return !tabs.vertical_tabs_are_toggling(); }));
+        check_background_viewport(window, window.tab_count() - 1);
+    }
+}
+
+TEST_CASE(background_viewport_in_minimized_window)
+{
+    auto& window = Application::the().new_window({ URL::about_blank() });
+    auto cleanup = delete_after_test(window);
+    window.showMinimized();
+    auto& tab = window.create_deferred_tab(viewport_page_url(), BrowserWindow::TabLocation::end());
+    Application::background_tab_loader().enqueue(tab);
+    VERIFY(QTest::qWaitFor([&] { return tab.is_loaded() && qstring_from_utf16_string(tab.view().title()).startsWith("hidden "); }));
+    window.showNormal();
+    check_background_viewport(window, 1);
+}
+
+TEST_CASE(background_viewport_of_tab_moved_before_loading)
+{
+    auto& source = Application::the().new_window({ URL::about_blank() });
+    auto cleanup_source = delete_after_test(source);
+    auto& destination = Application::the().new_window({ URL::about_blank() });
+    auto cleanup_destination = delete_after_test(destination);
+    destination.resize(950, 710);
+    auto& tab = source.create_deferred_tab(viewport_page_url(), BrowserWindow::TabLocation::end());
+    source.move_tab_to_window(1, destination, 1, Web::HTML::ActivateTab::No);
+    EXPECT_NE(source.view().size(), destination.view().size());
+    Application::background_tab_loader().enqueue(tab);
+    check_background_viewport(destination, 1);
+}
+
+TEST_CASE(background_viewport_of_tab_moved_after_loading)
+{
+    auto& source = Application::the().new_window({ URL::about_blank() });
+    auto cleanup_source = delete_after_test(source);
+    auto& destination = Application::the().new_window({ URL::about_blank() });
+    auto cleanup_destination = delete_after_test(destination);
+    destination.resize(950, 710);
+    auto& tab = source.new_tab_from_url(viewport_page_url(), Web::HTML::ActivateTab::No, BrowserWindow::TabLocation::end());
+    VERIFY(QTest::qWaitFor([&] { return tab.has_had_real_size() && qstring_from_utf16_string(tab.view().title()).startsWith("hidden "); }));
+    auto size = tab.view().size();
+    EXPECT_NE(size, destination.view().size());
+    source.move_tab_to_window(1, destination, 1, Web::HTML::ActivateTab::No);
+    EXPECT_EQ(tab.view().size(), size);
+    auto destination_size = destination.view().size();
+    destination.activate_tab(1);
+    EXPECT(QTest::qWaitFor([&] { return tab.view().size() == destination_size; }));
+}
+
+TEST_CASE(background_viewport_while_another_page_is_fullscreen)
+{
+    auto& window = Application::the().new_window({ URL::about_blank() });
+    auto cleanup = delete_after_test(window);
+    window.resize(750, 520);
+    auto size = window.view().size();
+    window.fullscreen_mode().enter(window.current_tab());
+    VERIFY(QTest::qWaitFor([&] { return window.isFullScreen() && window.view().size() != size; }));
+    window.new_tab_from_url(viewport_page_url(), Web::HTML::ActivateTab::No, BrowserWindow::TabLocation::end());
+    auto& view = window.tab_at(1)->view();
+    auto measured = QString("%1x%2").arg(size.width()).arg(size.height());
+    VERIFY(QTest::qWaitFor([&] { return qstring_from_utf16_string(view.title()).startsWith("hidden "); }));
+    EXPECT_EQ(qstring_from_utf16_string(view.title()), QString("hidden %1 %1").arg(measured));
+
+    window.activate_tab(1);
+    EXPECT(QTest::qWaitFor([&] { return !window.isFullScreen() && view.size() == size; }));
 }
 
 TEST_CASE(javascript_dialogs_identify_a_cross_origin_frame)
@@ -2428,7 +2728,7 @@ TEST_CASE(escape_does_not_close_a_find_bar_opened_after_keydown)
 TEST_CASE(page_does_not_get_the_rest_of_a_key_press_that_closed_a_dialog)
 {
     auto& store = Application::bookmark_store();
-    auto folder = store.add_folder("Folder"_string);
+    auto folder = store.add_folder("Folder"_string).release_value();
     auto& window = Application::the().new_window({ URL::about_blank() });
     auto& view = window.view();
     load_html(view, R"~~~(
@@ -3166,8 +3466,11 @@ TEST_CASE(close_check_of_an_extension_window_approves_only_the_page_that_it_aske
     window->request_close_preflight([&](bool is_approved) { approved = is_approved; });
     VERIFY(QTest::qWaitFor([&] { return approved == true; }));
     EXPECT(window->is_window_close_approved());
-    load_html(window->view(), "Next page"sv);
-    EXPECT(QTest::qWaitFor([&] { return !window->is_window_close_approved(); }));
+
+    // The Hub can report a different document before Qt handles the navigation commit and withdraws the approval.
+    load_html(window->view(), "<title>Next</title>"sv);
+    VERIFY(QTest::qWaitFor([&] { return window->windowTitle() == "Next - Extension"; }));
+    EXPECT(!window->is_window_close_approved());
 
     window->close();
     EXPECT(QTest::qWaitFor([&] { return !window; }));
@@ -3526,7 +3829,7 @@ TEST_CASE(hub_closes_an_extension_sidebar_when_its_view_is_destroyed)
     auto& hub = HubConnection::the();
     auto tab_id = window.view().view_id();
     hub.async_ui_did_start();
-    hub.async_extension_action_clicked(tab_id, MUST(String::from_utf8(slow_popup_extension_id)), true);
+    hub.async_extension_action_clicked(tab_id, MUST(String::from_utf8(slow_popup_extension_id)), true, 0, 0);
     VERIFY(QTest::qWaitFor([&] { return window.tab_widget().extension_side_panel() != nullptr; }));
     auto& panel = *window.tab_widget().extension_side_panel();
     EXPECT_EQ(panel.extension_id(), slow_popup_extension_id);
@@ -3666,7 +3969,7 @@ TEST_CASE(extension_icon_keeps_its_pixels_when_its_bitmap_changes)
         for (auto alpha : { 0x80, 0xff }) {
             auto bitmap = MUST(Gfx::Bitmap::create_shareable(format, alpha_type, { 48, 48 }));
             fill(*bitmap, Gfx::Color(0x40, 0x40, 0x40, alpha));
-            auto icon = icon_of_extension_action({ .icon = bitmap->to_shareable_bitmap() });
+            auto icon = icon_of_extension_action({ .icon = bitmap->to_shareable_bitmap() }, Qt::white);
             auto before = icon.pixmap(QSize { 48, 48 }, 1.0).toImage().copy();
             EXPECT(!before.isNull());
 
@@ -3674,6 +3977,51 @@ TEST_CASE(extension_icon_keeps_its_pixels_when_its_bitmap_changes)
             EXPECT(icon.pixmap(QSize { 48, 48 }, 1.0).toImage() == before);
         }
     }
+}
+
+TEST_CASE(extension_icon_for_a_dark_surface)
+{
+    auto bitmap_of = [](Gfx::Color color) {
+        auto bitmap = MUST(Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { 32, 32 }));
+        for (int y = 0; y < bitmap->height(); ++y) {
+            for (int x = 0; x < bitmap->width(); ++x)
+                bitmap->set_pixel(x, y, color);
+        }
+        return bitmap->to_shareable_bitmap();
+    };
+    auto color_of = [](QIcon const& icon) { return icon.pixmap(QSize { 32, 32 }, 1.0).toImage().pixelColor(16, 16); };
+    Hub::ExtensionActionState state { .icon = bitmap_of(Gfx::Color::Red), .dark_icon = bitmap_of(Gfx::Color::Blue) };
+    EXPECT(color_of(icon_of_extension_action(state, Qt::white)) == QColor(Qt::red));
+    EXPECT(color_of(icon_of_extension_action(state, Qt::black)) == QColor(Qt::blue));
+    EXPECT(color_of(icon_of_extension_action(state, QColor(0xf0, 0xf0, 0x00))) == QColor(Qt::red));
+    EXPECT(color_of(icon_of_extension_action(state, QColor(0x60, 0x60, 0xff))) == QColor(Qt::blue));
+    state.dark_icon.clear();
+    EXPECT(color_of(icon_of_extension_action(state, Qt::black)) == QColor(Qt::red));
+}
+
+TEST_CASE(extension_side_panel_header_in_a_private_window_has_the_icon_for_its_own_color)
+{
+    auto bitmap_of = [](Gfx::Color color) {
+        auto bitmap = MUST(Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { 1, 1 }));
+        bitmap->set_pixel(0, 0, color);
+        return bitmap->to_shareable_bitmap();
+    };
+    set_extension_actions({ { .extension_id = "example"_string, .state = { .icon = bitmap_of(Gfx::Color::Red), .dark_icon = bitmap_of(Gfx::Color::Blue) }, .is_sidebar = true } }, true);
+    auto& window = Application::the().open_new_window(WebView::IsPrivate::Yes);
+    auto close_window = delete_after_test(window);
+
+    auto& panel = window.open_extension_side_panel({}, "example"_string);
+    auto* icon = panel.findChild<QLabel*>()->parentWidget()->findChild<QToolButton*>();
+
+    for (auto surface : { Qt::white, Qt::black, Qt::white }) {
+        auto palette = window.palette();
+        palette.setColor(QPalette::Window, surface);
+        window.setPalette(palette);
+        EXPECT(icon->parentWidget()->palette().color(QPalette::Window) == QColor(surface));
+        EXPECT(icon->icon().pixmap(QSize { 1, 1 }, 1.0).toImage().pixelColor(0, 0) == QColor(surface == Qt::white ? Qt::red : Qt::blue));
+    }
+    window.close_extension_side_panel(panel);
+    set_extension_actions({}, false);
 }
 
 TEST_CASE(extension_side_panel_header_uses_the_selected_tabs_sidebar_action)
@@ -5030,7 +5378,19 @@ TEST_CASE(a_hidden_tab_awaiting_a_close_decision_cannot_be_unloaded)
     EXPECT(!window.other_tabs_to_unload_with(*tab).has_value());
     dialog->dismiss();
     EXPECT(window.other_tabs_to_unload_with(*tab).has_value());
-    EXPECT(QTest::qWaitFor([&] { return window.tab_count() == 2; }));
+    VERIFY(QTest::qWaitFor([&] { return window.tab_count() == 2; }));
+
+    // Unloading the tab should drop the process ID from its label without losing the page title.
+    VERIFY(window.tab_at(1) == tab);
+    auto& settings = Application::settings();
+    auto option = WebView::ConfigVariableID::ShowWebContentProcessIDInTabTitle;
+    auto previous = settings.config_variable_as_bool(option);
+    ScopeGuard restore_setting = [&] { settings.set_config_variable(option, previous); };
+    settings.set_config_variable(option, true);
+    EXPECT(tab->title().startsWith("Drafta ["));
+    window.unload_tab(*tab);
+    VERIFY(QTest::qWaitFor([&] { return !window.tab_at(1)->is_loaded(); }));
+    EXPECT_EQ(window.tab_at(1)->title(), QStringLiteral("Drafta"));
 }
 
 TEST_CASE(close_other_tabs_continues_after_a_crash_and_the_tab_can_prompt_again)

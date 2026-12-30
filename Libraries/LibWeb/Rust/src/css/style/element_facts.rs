@@ -359,18 +359,15 @@ pub extern "C" fn style_engine_record_element_facts(element: EntryNode<'_>, whic
     record_element_facts(&mut main_thread, element, which);
 }
 
-/// The box `element` asks layout for, as a CSS::ElementBoxKind.
+/// Whether `element` asks layout for an image box.
 #[unsafe(no_mangle)]
-pub extern "C" fn style_engine_element_box_kind(element: EntryNode<'_>) -> u8 {
+pub extern "C" fn style_engine_element_asks_for_image_box(element: EntryNode<'_>) -> bool {
     let (mut main_thread, element) = element.enter();
-    box_kind_for_layout(&mut main_thread, element) as u8
+    box_kind_for_layout(&mut main_thread, element) == ElementBoxKind::Image
 }
 
 /// The element style adjustment facts of `element` that the box type transformation reads.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_element_box_type_adjustment_facts(element: EntryNode<'_>) -> u32 {
-    let (mut main_thread, element) = element.enter();
-    let read = element.read(&main_thread).as_element().expect("the node is an element");
-    (kind_facts(read).adjustment & BOX_TYPE_ADJUSTMENT_FACTS)
-        | open_box_type_adjustment_facts(&mut main_thread, element)
+pub(super) fn box_type_adjustment_facts(main_thread: &mut MainThread<'_>, element: NodeRef) -> u32 {
+    let read = element.read(main_thread).as_element().expect("the node is an element");
+    (kind_facts(read).adjustment & BOX_TYPE_ADJUSTMENT_FACTS) | open_box_type_adjustment_facts(main_thread, element)
 }

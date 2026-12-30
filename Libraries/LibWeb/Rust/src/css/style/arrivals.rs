@@ -54,7 +54,6 @@ unsafe extern "C" {
         document: &NodeCell,
         flush_deferred_geometry_transaction: bool,
     );
-    pub(crate) fn web_css_record_element_id_changed(element: &NodeCell);
 }
 
 /// How a take-in treats the children of an element that arrives in a display:none subtree. They have no boxes, and their
@@ -188,7 +187,7 @@ impl Arrivals {
         );
     }
 
-    pub(super) fn request_frame_for_first_recorded_input(&self, host: &DocumentHost, document: NodeRef, flush: bool) {
+    pub(crate) fn request_frame_for_first_recorded_input(&self, host: &DocumentHost, document: NodeRef, flush: bool) {
         let flush = flush && document.document_core().may_have_deferred_style_change_event();
         if !flush && (self.pending.get() > 0 || host.engine_memo().has_unpublished_element_writes()) {
             return;
@@ -719,7 +718,7 @@ fn take_listed_arrival_roots(
     None
 }
 
-fn take_in_pending_style_arrivals(
+pub(super) fn take_in_pending_style_arrivals(
     main_thread: &mut MainThread<'_>,
     host: &DocumentHost,
     document: NodeRef,
@@ -738,6 +737,9 @@ fn take_in_pending_style_arrivals(
     if !has(document, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING) {
         arrivals.listed.take();
         return;
+    }
+    if host.non_author_sheets().has_text_selectors.get() {
+        hidden_child_arrivals = HiddenChildArrivals::TakeIn;
     }
     // Children that wait in a display:none subtree go on waiting until a node connects, something notes they may have
     // to arrive, or the keys they were looked at against move. Until then, the marks on the path to them lead to nothing
@@ -795,49 +797,9 @@ fn take_in_pending_style_arrivals(
     arrivals.taking_in.set(false);
 }
 
-/// Takes in the subtrees that wait to arrive in the document of `host`, their children too.
-///
-/// # Safety
-///
-/// `host` must be the live host of `document`, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_take_in_pending_style_arrivals(
-    host: &DocumentHost,
-    document: EntryNode<'_>,
-    read: &BegunRead,
-) {
-    let (mut main_thread, document) = document.enter();
-    take_in_pending_style_arrivals(
-        &mut main_thread,
-        host,
-        document,
-        HiddenChildArrivals::TakeIn,
-        read,
-        false,
-    );
-}
-
-/// As for [`style_engine_take_in_pending_style_arrivals`], and publishes the elements that arrive under `read`.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_take_in_and_publish_pending_style_arrivals(
-    host: &DocumentHost,
-    document: EntryNode<'_>,
-    hidden_child_arrivals: HiddenChildArrivals,
-    read: &BegunRead,
-) {
-    let (mut main_thread, document) = document.enter();
-    take_in_pending_style_arrivals(&mut main_thread, host, document, hidden_child_arrivals, read, true);
-}
-
 /// Whether a take-in may find a subtree to take in: one connected since, or children waiting in a display:none subtree
 /// that the keys they were looked at against moved for.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_subtree_arrivals_may_be_due(
-    host: &DocumentHost,
-    document: EntryNode<'_>,
-    read: &BegunRead,
-) -> bool {
-    let (_, document) = document.enter();
+pub(super) fn subtree_arrivals_may_be_due(host: &DocumentHost, document: NodeRef, read: &BegunRead) -> bool {
     if !has(document, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING) {
         return false;
     }
@@ -849,13 +811,7 @@ pub extern "C" fn style_engine_subtree_arrivals_may_be_due(
 
 /// A rule a style update compiled can move the keys the waiting children were looked at against, and the children have
 /// to be looked at again before the update ends.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_note_waiting_arrivals_if_keys_moved(
-    host: &DocumentHost,
-    document: EntryNode<'_>,
-    read: &BegunRead,
-) {
-    let (_, document) = document.enter();
+pub(super) fn note_waiting_arrivals_if_keys_moved(host: &DocumentHost, document: NodeRef, read: &BegunRead) {
     let arrivals = &host.engine_memo().arrivals;
     if arrivals.may_have_waiting_children.get()
         && arrivals.waiting_children_checked_against_keys_version.get()
@@ -873,24 +829,14 @@ pub extern "C" fn style_engine_has_pending_arrivals(host: &DocumentHost) -> bool
 
 /// Whether no pending arrival in the document of `host` can affect the style of an element in the chain, given by its
 /// elements' style nodes, nor an element waiting for its initial features or its preparation for style computation.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, and `chain` must point at `chain_len` readable style
-/// node IDs.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_pending_arrivals_cannot_affect_chain(
-    host: &DocumentHost,
-    read: &BegunRead,
-    chain: *const u32,
-    chain_len: usize,
-) -> bool {
+pub(super) fn pending_arrivals_cannot_affect_chain(host: &DocumentHost, read: &BegunRead, chain: &[u32]) -> bool {
     let arrivals = &host.engine_memo().arrivals;
-    if !host.engine_memo().initial_features.is_empty() || arrivals.may_have_waiting_children.get() {
+    if host.non_author_sheets().has_text_selectors.get()
+        || !host.engine_memo().initial_features.is_empty()
+        || arrivals.may_have_waiting_children.get()
+    {
         return false;
     }
-    // SAFETY: Guaranteed by the caller.
-    let chain = unsafe { super::bridge::borrow(chain, chain_len) };
     let chain_contains = |node: NodeRef| node.style_node_id().is_some_and(|id| chain.contains(&id.raw()));
     // NB: An arrival can change whether its parent is :empty, which a sibling combinator reads from the parent's
     //     following siblings and their subtrees.
@@ -973,20 +919,15 @@ fn record_waiting_element_change(element: NodeRef, reaches_anchor: impl FnOnce(&
     }
 }
 
-/// Notes that `element` took the name whose raw identity is `name`, as its ID or as the name of an attribute, which
-/// is folded where `fold_always` or the document is in quirks mode.
-///
-/// # Safety
-///
-/// `name` must be the raw identity of a live `AK::Utf16FlyString`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_record_waiting_element_name_changed(
-    element: EntryNode<'_>,
-    name: usize,
-    fold_always: bool,
-) {
-    let (_, element) = element.enter();
-    let folds = fold_always || element.document_core().in_quirks_mode();
+/// Notes that the ID of `element` changed.
+pub(crate) fn record_waiting_element_id_changed(element: NodeRef) {
+    if let Some(id) = element.element_core().and_then(|core| core.id()) {
+        record_waiting_element_name_changed(element, id.raw_identity(), element.document_core().in_quirks_mode());
+    }
+}
+
+/// Notes that `element` took the live name whose raw identity is `name`, which is folded where `folds`.
+pub(super) fn record_waiting_element_name_changed(element: NodeRef, name: usize, folds: bool) {
     record_waiting_element_change(element, |keys| {
         keys.reached_by_any_arrival || (!keys.names.is_empty() && name_answers_to_keys(name, folds, keys))
     });
@@ -1016,16 +957,12 @@ pub(super) fn record_waiting_element_state_changed(element: NodeRef, fact: u8) {
 }
 
 /// What changed of an element that the style engine publishes facts from.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
-pub enum ElementInputChange {
+pub(crate) enum ElementInputChange {
     /// The lang or xml:lang attribute of the element.
     Language,
     /// The dir attribute of the element.
     DirAttribute,
-    /// Something that the element's own directionality resolves from, other than its dir attribute.
-    Directionality,
     /// The text under the element, which an element with auto directionality above it resolves from.
     TextUnder,
     /// The nodes assigned to the element, a slot.
@@ -1037,12 +974,6 @@ pub enum ElementInputChange {
 }
 
 /// Republishes the facts that `change` to `element` moves.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_element_input_changed(element: EntryNode<'_>, change: ElementInputChange) {
-    let (mut main_thread, element) = element.enter();
-    record_element_input_changed(&mut main_thread, element, change);
-}
-
 pub(crate) fn record_element_input_changed(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
@@ -1054,9 +985,6 @@ pub(crate) fn record_element_input_changed(
             if element.is_connected() && has_auto_directionality(main_thread, element) {
                 element.document_core().set_has_element_with_auto_directionality();
             }
-            language_inputs::invalidate_style_after_directionality_change(main_thread, element);
-        }
-        ElementInputChange::Directionality => {
             language_inputs::invalidate_style_after_directionality_change(main_thread, element);
         }
         ElementInputChange::TextUnder => {
@@ -1079,14 +1007,6 @@ pub extern "C" fn style_engine_record_element_state_changed(
 ) {
     let (_, element) = element.enter();
     super::dom_inputs::record_element_state_changed(element, fact, new_value);
-}
-
-/// Whether a state `element`, an element waiting in a display:none subtree, takes matters: where a `:has()` argument
-/// may reach the element by a state, for the children waiting with it to be released.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_waiting_element_state_change_matters(element: EntryNode<'_>) -> bool {
-    let (_, element) = element.enter();
-    waiting_element_state_change_matters(element)
 }
 
 /// Whether a state that `element`, which waits to arrive, takes may release the children waiting with it.

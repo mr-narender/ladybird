@@ -18,7 +18,6 @@
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/CustomPropertyData.h>
 #include <LibWeb/CSS/InstalledStyle.h>
-#include <LibWeb/CSS/PresentationalHint.h>
 #include <LibWeb/CSS/RustDeclarationBlock.h>
 #include <LibWeb/CSS/Selector.h>
 #include <LibWeb/CSS/StyleInvalidation.h>
@@ -37,8 +36,6 @@ class WEB_API StyleComputer final : public GC::Cell {
 
 public:
     static Optional<Utf16String> user_agent_style_sheet_source(Utf16View name);
-
-    static Vector<PresentationalHint> collect_presentational_hint_properties(DOM::AbstractElement);
 
     explicit StyleComputer(DOM::Document&);
     virtual ~StyleComputer() override = default;
@@ -60,9 +57,6 @@ public:
     // DevTools resolves native identities to CSSOM wrappers only when requested.
 
     static CSSPixels default_user_font_size();
-
-    void begin_style_update() const { StyleEngineFFI::style_engine_begin_style_update_scope(m_style_engine.host()); }
-    void end_style_update() const { StyleEngineFFI::style_engine_end_style_update_scope(m_style_engine.host()); }
 
     [[nodiscard]] ComputedStyleRecordView computed_style_record_view(InstalledStyle const&) const;
     void begin_style_record_view_epoch() const { StyleEngineFFI::style_engine_begin_style_record_view_epoch(m_style_engine.host()); }

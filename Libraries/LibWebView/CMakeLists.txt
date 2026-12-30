@@ -11,6 +11,7 @@ set(SOURCES
     AutocompleteRanker.cpp
     AutocompleteService.cpp
     BlobURLStore.cpp
+    BookmarkStore.cpp
     BrowsingSession.cpp
     CameraServerControlClient.cpp
     CanonicalBrowsingContext.cpp
@@ -36,6 +37,8 @@ set(SOURCES
     Extension.cpp
     ExtensionActions.cpp
     ExtensionBackgroundPage.cpp
+    ExtensionBookmarks.cpp
+    ExtensionBrowsingData.cpp
     ExtensionContentScripts.cpp
     ExtensionCookies.cpp
     ExtensionDownloads.cpp
@@ -48,6 +51,7 @@ set(SOURCES
     ExtensionSidebar.cpp
     ExtensionMenus.cpp
     ExtensionNativeApplication.cpp
+    ExtensionOmnibox.cpp
     ExtensionTabs.cpp
     ExtensionToolbarIcons.cpp
     ExtensionWebNavigation.cpp
@@ -83,6 +87,7 @@ set(SOURCES
     PictureInPictureManager.cpp
     PictureInPictureWindow.cpp
     Passkeys.cpp
+    PendingFileRemovals.cpp
     PermissionManager.cpp
     PlatformAuthenticatorBackend.cpp
     PlatformFeatureDecisions.cpp

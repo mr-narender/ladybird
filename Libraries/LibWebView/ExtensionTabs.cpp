@@ -15,12 +15,14 @@
 #include <AK/NeverDestroyed.h>
 #include <AK/QuickSort.h>
 #include <AK/TemporaryChange.h>
+#include <AK/TypeCasts.h>
 #include <AK/Weakable.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Timer.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ShareableBitmap.h>
 #include <LibThreading/ThreadPool.h>
+#include <LibURL/InternalURLs.h>
 #include <LibURL/Origin.h>
 #include <LibURL/Parser.h>
 #include <LibUnicode/Locale.h>
@@ -43,6 +45,7 @@
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
+#include <LibWebView/WebUI/ExtensionsUI.h>
 #include <RustFFI.h>
 
 namespace WebView::ExtensionTabs {
@@ -123,7 +126,7 @@ static u16 events_of(FFI::FfiPlacementEvent const& event)
 
 // Which window each tab is in, where, and which window has the focus, as the Hub derives it from the reports of the UI's
 // windows and the lifetime of views. See window_model.rs.
-static FFI::WindowModel& window_model()
+FFI::WindowModel& window_model()
 {
     static FFI::WindowModel* model = FFI::web_extensions_window_model_create();
     return *model;
@@ -213,10 +216,17 @@ static ExtensionTabSharingState sharing_state_of(ViewImplementation const& view)
     return sharing_state;
 }
 
+// A discarded tab can have a URL before its first navigation. Match page actions against the same URL
+// that extensions see in tabs.Tab.
+static URL::URL url_of(ViewImplementation const& view)
+{
+    return view.deferred_first_load().value_or_lazy_evaluated([&] { return view.url(); });
+}
+
 static TabState state_of(ViewImplementation const& view)
 {
     return {
-        .url = view.deferred_first_load().value_or(view.url()).serialize().to_byte_string(),
+        .url = url_of(view).serialize().to_byte_string(),
         .title = view.title().to_utf8().to_byte_string(),
         .favicon_url = view.favicon_url_for_extensions(),
         .loading = view.is_loading(),
@@ -260,11 +270,14 @@ static Vector<PlacedView> placed_tab_views()
 //     then on too, so that their changes reach extensions as those of tabs opened later do.
 void extension_did_load(Extension& extension)
 {
-    if (s_an_extension_is_loaded && !extension.has_side_panel_permission())
+    auto has_page_action = extension.action_namespace() == "pageAction"sv;
+    if (s_an_extension_is_loaded && !extension.has_side_panel_permission() && !has_page_action)
         return;
     for (auto const& placed : placed_tab_views()) {
         if (!s_an_extension_is_loaded)
             tab_states().set(placed.view->view_id(), state_of(*placed.view));
+        if (has_page_action && extension.may_run_in(placed.view->is_private()))
+            extension.tab_did_change(placed.view->view_id(), url_of(*placed.view));
         if (extension.has_side_panel_permission())
             extension.register_side_panel(placed.placement.window_id, placed.view->view_id());
     }
@@ -487,6 +500,16 @@ static void send_window_to_background_pages()
     });
 }
 
+static bool tab_url_changed(ViewImplementation const& view, URL::URL const& url)
+{
+    bool refresh_actions = false;
+    for (auto const& extension : Application::extension_registry().extensions()) {
+        if (extension->may_run_in(view.is_private()))
+            refresh_actions |= extension->tab_did_change(view.view_id(), url);
+    }
+    return refresh_actions;
+}
+
 static NeverDestroyed<TabSuccessorHandler> s_ui_tab_successor_handler;
 
 void set_ui_tab_successor_handler(TabSuccessorHandler handler)
@@ -518,12 +541,13 @@ void release_tab_links(u64 tab_id, Optional<u64> replacement)
 static void placement_did_change(Vector<FFI::FfiPlacementEvent> events, DeliverEvents when = DeliverEvents::Now)
 {
     schedule_tick();
+    bool refresh_actions = false;
     send_changed_successors();
     for (auto const& event : events) {
         using Kind = FFI::FfiPlacementEventKind;
-        if (s_an_extension_is_loaded && first_is_one_of(event.kind, Kind::WindowCreated, Kind::WindowRemoved, Kind::TabCreated, Kind::TabRemoved)) {
+        if (s_an_extension_is_loaded && first_is_one_of(event.kind, Kind::WindowCreated, Kind::WindowRemoved, Kind::TabCreated, Kind::TabRemoved, Kind::TabDetached, Kind::TabActivated)) {
             for (auto const& extension : Application::extension_registry().extensions())
-                extension->update_side_panel_registration(event);
+                refresh_actions |= extension->did_change_placement(event);
         }
         if (event.kind == FFI::FfiPlacementEventKind::TabDetached)
             Application::the().close_extension_sidebar_for_tab(event.other_id, event.tab_id);
@@ -541,10 +565,15 @@ static void placement_did_change(Vector<FFI::FfiPlacementEvent> events, DeliverE
         auto view = ViewImplementation::find_view_by_id(event.tab_id);
         if (!view.has_value())
             continue;
-        if (event.kind == FFI::FfiPlacementEventKind::TabCreated && s_an_extension_is_loaded)
+        if (event.kind == FFI::FfiPlacementEventKind::TabCreated && s_an_extension_is_loaded) {
             tab_states().set(event.tab_id, state_of(*view));
+            if (auto url = url_of(*view); url != URL::about_blank())
+                refresh_actions |= tab_url_changed(*view, url);
+        }
         send_window_to_pages(*view);
     }
+    if (refresh_actions)
+        Application::the().extensions_did_change();
     // Schedule delivery before the callbacks that wait for the change, so that windows.onRemoved
     // also precedes the resolution of windows.remove() when the last tab closes.
     if (when == DeliverEvents::Later)
@@ -589,6 +618,12 @@ static void schedule_tick()
 }
 
 static_assert(WindowReport::max_view_count == FFI::WINDOW_REPORT_MAX_TABS);
+
+void wait_for_window_report(u64 tab_id)
+{
+    FFI::web_extensions_window_model_wait_for_window_report(&window_model(), tab_id);
+    schedule_tick();
+}
 
 bool window_did_report(WindowReport const& report)
 {
@@ -1056,6 +1091,12 @@ Optional<u64> window_key_of(u64 window_id)
     return key ? Optional<u64> { key } : Optional<u64> {};
 }
 
+Optional<u64> window_key_for(Extension const& extension, u64 window_id)
+{
+    auto key = FFI::web_extensions_window_model_visible_key_of(&window_model(), window_id, extension.may_run_in(IsPrivate::Yes));
+    return key ? Optional<u64> { key } : Optional<u64> {};
+}
+
 Optional<u64> focused_window()
 {
     auto window_id = FFI::web_extensions_window_model_focused_window(&window_model());
@@ -1180,10 +1221,8 @@ void view_did_change(ViewImplementation const& view)
     if (changes.is_empty() && !zoom_changed)
         return;
     tab_states().set(view.view_id(), move(state));
-    if (changes.url) {
-        for (auto const& extension : Application::extension_registry().extensions())
-            extension->tab_did_change(view.view_id(), view.url());
-    }
+    if (changes.url && tab_url_changed(view, url_of(view)))
+        Application::the().extensions_did_change();
     if (listening_documents().is_empty())
         return;
     if (!changes.is_empty())
@@ -1368,8 +1407,8 @@ void reset_test_ui_for_testing(ViewImplementation const& view)
 // NB: The tab was where extensions last heard it was, which the window model keeps for it.
 void view_will_close(ViewImplementation const& view)
 {
-    // NB: Only a tab has grants, and the views that close as the extensions unload are none.
-    if (is_tab(view) && tab_states().contains(view.view_id())) {
+    // A duplicate may already have session values even if it closes before the UI reports it.
+    if (is_tab(view) && Application::has_extension_registry()) {
         for (auto const& extension : Application::extension_registry().extensions())
             extension->tab_did_change(view.view_id(), {});
     }
@@ -1400,49 +1439,77 @@ Vector<u64> tab_ids(IsPrivate is_private)
     return ids;
 }
 
-ErrorOr<void, String> open_options_page(Extension const& extension, Optional<ViewImplementation&> opener)
+static ErrorOr<void, String> open_settings_page(URL::URL const& url, Optional<ViewImplementation&> opener)
 {
-    auto url = extension.options_url();
-    if (!url.has_value())
-        return "The extension has no options page"_string;
     // NB: The call answers once the UI was asked to show the tab, as another tab may be shown before this one is.
     // NB: The tab may be the current tab of a window behind the one that the user asked from, which comes forward too.
     auto show = [](ViewImplementation& view) {
         if (view.on_activate_tab_and_window)
             view.on_activate_tab_and_window();
     };
-    // NB: The tab that was opened last for the options page of each extension, which may still load it.
-    static NeverDestroyed<HashMap<String, WeakPtr<ViewImplementation>>> opened_tabs;
-    // INTEROP: A tab that shows the options page already is shown, rather than another one opened.
+    // INTEROP: Show a tab that already has the settings page open.
     // NB: That is any tab, also one that the UI did not report in a window yet, as one opened by the call before.
-    // NB: Only a tab as private as the opener counts, so that the options page never brings another kind of window
+    // NB: Only a tab as private as the opener counts, so that the settings page never brings another kind of window
     //     forward.
     auto is_private = opener.has_value() ? opener->is_private() : IsPrivate::No;
+    // An options page can change its own fragment. On about:extensions it identifies the section to focus.
+    auto shortcuts = url.equals(URL::about_extensions(), URL::ExcludeFragment::Yes);
     Optional<ViewImplementation&> showing;
     ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        if (!is_tab(view) || view.is_private() != is_private || !view.url().equals(*url, URL::ExcludeFragment::Yes))
+        if (!is_tab(view) || view.is_private() != is_private || !view.url().equals(url, URL::ExcludeFragment::Yes))
             return IterationDecision::Continue;
         showing = view;
         return IterationDecision::Break;
     });
     if (showing.has_value()) {
+        if (shortcuts && showing->url() != url) {
+            showing->load_for_extension(url);
+        } else if (shortcuts && showing->has_traversable()) {
+            // The same fragment won't fire hashchange. Focus the editor without losing drafts.
+            if (auto page = showing->traversable().display_page()) {
+                if (auto* ui = as_if<ExtensionsUI>(page->web_ui().ptr()))
+                    ui->focus_shortcuts(url.serialize());
+            }
+        }
         show(*showing);
         return {};
     }
-    // NB: The tab that was opened for the options page shows about:blank until it loads the page, and also once
-    //     something navigates it there. It loads the options page again, so that it never stays blank.
-    if (auto opened = opened_tabs->get(extension.id()).value_or(nullptr); opened && opened->url() == URL::about_blank() && is_tab(*opened) && opened->is_private() == is_private) {
-        opened->load_for_extension(*url);
+    // NB: The tab that was opened for the settings page shows about:blank until it loads the page, and also once
+    //     something navigates it there. It loads the settings page again, so that it never stays blank.
+    // A private tab can be loading the same URL while a normal tab is still blank.
+    using Tabs = HashMap<String, WeakPtr<ViewImplementation>>;
+    static NeverDestroyed<Tabs> normal_tabs;
+    static NeverDestroyed<Tabs> private_tabs;
+    auto& opened_tabs = is_private == IsPrivate::Yes ? *private_tabs : *normal_tabs;
+    auto key = url.serialize(URL::ExcludeFragment::Yes);
+    if (auto opened = opened_tabs.get(key).value_or(nullptr); opened && opened->url() == URL::about_blank() && is_tab(*opened) && opened->is_private() == is_private) {
+        opened->load_for_extension(url);
         show(*opened);
         return {};
     }
     auto view = opener.has_value() ? opener->open_blank_new_tab_for_extension(Web::HTML::ActivateTab::Yes, is_private) : Optional<ViewImplementation&> {};
     if (!view.has_value())
         return "The tab could not be opened"_string;
-    opened_tabs->set(extension.id(), view->make_weak_ptr());
-    view->load_from_browser_ui(*url);
+    opened_tabs.set(move(key), view->make_weak_ptr());
+    view->load_from_browser_ui(url);
     show(*view);
     return {};
+}
+
+ErrorOr<void, String> open_options_page(Extension const& extension, Optional<ViewImplementation&> opener)
+{
+    auto url = extension.options_url();
+    if (!url.has_value())
+        return "The extension has no options page"_string;
+    return open_settings_page(*url, opener);
+}
+
+ErrorOr<void, String> open_shortcut_settings(Extension const& extension, Optional<ViewImplementation&> opener)
+{
+    auto url = URL::about_extensions();
+    auto fragment = MUST(String::formatted("shortcuts/{}", URL::percent_encode(extension.id(), URL::PercentEncodeSet::Component)));
+    url.set_fragment(fragment);
+    return open_settings_page(url, opener);
 }
 
 Optional<String> tab_json(Extension const& extension, ViewImplementation const& view)
@@ -1451,6 +1518,23 @@ Optional<String> tab_json(Extension const& extension, ViewImplementation const& 
     if (!tab.has_value())
         return {};
     return extension.tab_json(*tab);
+}
+
+static ExtensionTabsAction get_window(Extension const& extension, u64 window_id, bool populate)
+{
+    auto arguments = MUST(String::formatted("[{},{{\"populate\":{}}}]", window_id, populate));
+    return extension.handle_tabs_request("windows.get"sv, arguments, placed_tabs(), window_model(), {});
+}
+
+Optional<String> window_json_for_key(Extension const& extension, u64 window_key)
+{
+    auto id = FFI::web_extensions_window_model_window_with_key(&window_model(), window_key);
+    if (!id)
+        return {};
+    auto action = get_window(extension, id, true);
+    if (action.kind != ExtensionTabsAction::Kind::Result)
+        return {};
+    return move(action.string);
 }
 
 Optional<String> tab_json_of_page(Extension const& extension, WebContentPage const& page)
@@ -1601,6 +1685,7 @@ private:
 
     void start()
     {
+        m_view->end_extension_discard();
         auto& traversable = m_view->traversable();
         // NB: A tab that shows a dialog, or whose pages are asked whether they may unload by a check that can prompt,
         //     stays open, as the user decides about it already. Only a page that reported a beforeunload handler can
@@ -1748,8 +1833,7 @@ struct PendingCall : public RefCounted<PendingCall> {
     // Answers with the window, as windows.get() describes it, with its tabs if `populate`.
     void answer_with_window(u64 window_id, bool populate) const
     {
-        auto arguments = MUST(String::formatted("[{},{{\"populate\":{}}}]", window_id, populate));
-        auto action = extension->handle_tabs_request("windows.get"sv, arguments, placed_tabs(), window_model(), {});
+        auto action = get_window(*extension, window_id, populate);
         if (action.kind == ExtensionTabsAction::Kind::Result)
             respond({}, move(action.string));
         else
@@ -2147,16 +2231,14 @@ static void handle_request(WebContentPage& page, Extension const& extension, Can
             view->allow_scripts_to_close();
         if (action.opener_tab_id.has_value())
             FFI::web_extensions_window_model_set_opener(&window_model(), view->view_id(), *action.opener_tab_id);
-        if (action.muted == true) {
-            // Duplicating a muted tab keeps the reason it was muted, even if another extension duplicates it.
-            auto muted_by = function_name == "duplicate"sv ? view_of_tab(action.tab_id)->last_mute_extension_id().value_or(String {}) : extension.id();
-            view->set_page_mute_state(Web::HTML::MuteState::Muted, muted_by);
-        }
         bool restored_history = false;
         if (function_name == "duplicate"sv) {
+            view->copy_tab_state_from(action.tab_id, false);
             auto& source = *view_of_tab(action.tab_id);
             if (!source.deferred_first_load().has_value())
                 restored_history = view->copy_session_history_from(source);
+        } else if (action.muted == true) {
+            view->set_page_mute_state(Web::HTML::MuteState::Muted, extension.id());
         }
         if (action.discarded_title.has_value()) {
             view->defer_first_load(*action.url, *action.discarded_title);

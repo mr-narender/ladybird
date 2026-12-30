@@ -52,14 +52,7 @@ pub(crate) fn comma_items(value: &StyleValueData) -> SmallVec<[&StyleValueData; 
 }
 
 pub(crate) fn is_abstract_image(value: &StyleValueData) -> bool {
-    matches!(
-        value,
-        StyleValueData::Image { .. }
-            | StyleValueData::ImageSet { .. }
-            | StyleValueData::LinearGradient { .. }
-            | StyleValueData::ConicGradient { .. }
-            | StyleValueData::RadialGradient { .. }
-    )
+    value.is_image()
 }
 
 pub(crate) fn has_css_borders(style: ComputedValuesView<'_>) -> bool {
@@ -305,6 +298,17 @@ pub(crate) fn kind_is_svg_element_box(kind: NodeKind) -> bool {
 /// element. Like ownerSVGElement, this takes an svg element in a foreignObject for an outermost one.
 pub(crate) fn kind_nests_svg_element(kind: NodeKind) -> bool {
     kind_is_svg_element_box(kind) && kind != NodeKind::SVGForeignObjectBox
+}
+
+/// The box of the outermost svg element around `node` if that is SVG content, or else `node`.
+pub(crate) fn closest_css_box(arena: &impl PaintRead, node: NodeSlotId) -> NodeSlotId {
+    let mut node = node;
+    while let Some(parent) = arena.node_parent_if_live(node)
+        && arena.node_kind_if_live(parent).is_some_and(kind_nests_svg_element)
+    {
+        node = parent;
+    }
+    node
 }
 
 /// Whether `node` is clipped by a clip-path as a CSS box is: in its own border box space rather than an SVG user space.

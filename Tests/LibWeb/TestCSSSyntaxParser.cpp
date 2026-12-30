@@ -6,14 +6,14 @@
 
 #include <AK/RefPtr.h>
 #include <LibTest/TestCase.h>
+#include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/Parser/RustSyntaxParsing.h>
 #include <LibWeb/CSS/Parser/SyntaxParsing.h>
-#include <LibWeb/CSS/PresentationalHint.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/RustRule.h>
 #include <LibWeb/CSS/StyleEngineBridge.h>
 #include <LibWeb/CSS/StyleSheetImport.h>
-#include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
+#include <LibWeb/CSS/StyleValues/RustStyleValueHandle.h>
 #include <LibWeb/Layout/RenderDocument.h>
 #include <LibWeb/StyleValueRustFFI.h>
 #include <LibWeb/ValueParserRustFFI.h>
@@ -38,20 +38,6 @@ TEST_CASE(native_import_resource_owner_retains_rules_without_cssom)
     EXPECT(!import->loaded_style_sheet());
     EXPECT(!import->parent_style_sheet());
     EXPECT_EQ(import->loading_state(), StyleSheetState::LoadingState::Unloaded);
-}
-
-TEST_CASE(style_engine_expands_presentation_hint_shorthands_in_rust)
-{
-    StyleEngine engine;
-    auto node = engine.mint_style_node();
-    auto inherited = KeywordStyleValue::create(Keyword::Inherit);
-    Vector<PresentationalHint> hints { PresentationalHint { PropertyID::Border, RustStyleValueHandle::retained(inherited->rust_style_value_data()) } };
-    engine.set_element_presentational_hint_properties(node, StyleEngineFFI::FfiElementDeclarationKind::PresentationalHint, hints);
-    EXPECT(!engine.css_transitions_may_observe_style_changes());
-    Vector<PresentationalHint> transition_hints { PresentationalHint { PropertyID::TransitionDuration, RustStyleValueHandle::retained(inherited->rust_style_value_data()) } };
-    engine.set_element_presentational_hint_properties(node, StyleEngineFFI::FfiElementDeclarationKind::PresentationalHint, transition_hints);
-    EXPECT(engine.css_transitions_may_observe_style_changes());
-    engine.set_element_presentational_hint_properties(node, StyleEngineFFI::FfiElementDeclarationKind::PresentationalHint, {});
 }
 
 static void compare_parsed_syntax_serialization(Utf16View source, Utf16View expected)

@@ -7,8 +7,6 @@
 //! What the style engine hears as the boolean pseudo-classes of elements move: each element whose state can have moved
 //! hears the state it now has.
 
-use crate::dom::entry_node::EntryNode;
-use crate::dom::entry_node::LentNode;
 use std::collections::HashSet;
 use std::iter::once;
 
@@ -16,14 +14,24 @@ use crate::css::element_states::{
     ValidityState, element_matches_state, element_range_state, elements_that_have_the_focus, focus_within_chain,
     matches_focus_within, user_validity_state, validity_state,
 };
+use crate::css::style::arrivals::{queue_change_of_document, waiting_element_state_change_matters};
+use crate::css::style::boundary::StyleChange;
 use crate::css::style::bridge::FfiStateFact;
-use crate::css::style::dom_inputs::record_element_state_changed;
+use crate::css::style::dom_inputs::{published_host, record_element_state_changed};
+use crate::css::style::host_atoms::withholds_validity;
+use crate::css::style::input_types::STYLE_REACTION_RECOMPUTE_STYLE;
 use crate::css::style::input_types::StateFact;
 use crate::css::style::language_inputs::invalidate_style_after_directionality_change;
+use crate::css::style::presentational_hints::presentational_hint_attribute_changed;
+use crate::css::style::tree::StyleNodeID;
 use crate::dom::element::as_element;
+use crate::dom::element_core::ELEMENT_STYLE_USES_ATTR_CSS_FUNCTION;
+use crate::dom::element_steps::attribute_is_presentational_hint;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::pseudo_element::associated_shadow_host_pseudo_element_plus_one;
+use crate::dom::queries::flat_tree_parent;
 use crate::dom::rooted_nodes::{RootedNodes, with_rooted_nodes};
 use crate::dom::slots::is_slot;
 use crate::dom::subtree_insertion_scope::{
@@ -39,16 +47,13 @@ use crate::stage::MainThread;
 crate::stage::main_thread_ffi_entries!(without_host);
 
 unsafe extern "C" {
-    /// Has the style engine hear the validity states `element` now has, where something may read them.
-    fn web_css_record_validity_states(element: &NodeCell);
-    /// Has the style engine hear the validity states `element` has once the style is next updated, where something may
-    /// read them.
-    fn web_css_defer_validity_states(element: &NodeCell);
+    /// Has the style engine hear that the inline style of `element` changed.
+    fn web_css_record_element_inline_style_changed(element: &NodeCell, had_declarations: bool, has_declarations: bool);
 }
 
 /// Has the style engine hear the validity states `element` now has: `:valid`, `:invalid`, their user-interacted
 /// counterparts, and for an input element, `:in-range` and `:out-of-range`.
-pub(crate) fn record_validity_state_facts(main_thread: &mut MainThread<'_>, element: NodeRef) {
+fn record_validity_state_facts(main_thread: &mut MainThread<'_>, element: NodeRef) {
     let validity = validity_state(main_thread, element);
     record_element_state_changed(element, FfiStateFact::Valid, validity == ValidityState::Valid);
     record_element_state_changed(element, FfiStateFact::Invalid, validity == ValidityState::Invalid);
@@ -155,6 +160,10 @@ pub(crate) fn invalidate_after_pseudo_class_state_change(
 
 /// Has the style engine hear whether `element` is in the state `fact` now.
 pub(crate) fn record_current_state(main_thread: &MainThread<'_>, element: NodeRef, fact: FfiStateFact) {
+    // OPTIMIZATION: No style engine tracks an element that is not connected, so there is no use for its state.
+    if !element.is_connected() {
+        return;
+    }
     let value = element_matches_state(main_thread, element, StateFact::ALL[fact as usize]);
     record_element_state_changed(element, fact, value);
 }
@@ -288,14 +297,6 @@ fn record_states_implied_by_attribute(
     }
 }
 
-/// See [`subtree_holds_focus_within_source`], for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_subtree_holds_focus_within_source(subtree: EntryNode<'_>, source: &LentNode) -> bool {
-    let (main_thread, subtree) = subtree.enter();
-    let source = source.hold(&main_thread);
-    subtree_holds_focus_within_source(subtree, source)
-}
-
 /// Whether moving `subtree` would move the `:focus-within` chain of `source`.
 /// A shadow root does not itself occur on the path from its children to its host.
 pub(crate) fn subtree_holds_focus_within_source(subtree: NodeRef, source: NodeRef) -> bool {
@@ -306,14 +307,6 @@ pub(crate) fn subtree_holds_focus_within_source(subtree: NodeRef, source: NodeRe
     }
     let shadow_root = subtree.is_shadow_root();
     focus_within_chain(Some(source)).any(|node| node == subtree || (shadow_root && node.parent() == Some(subtree)))
-}
-
-/// Has the style engine hear whether each element `:focus-within` would hold on with `from` as the focused area matches
-/// `:focus-within` now, for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_republish_focus_within_chain(from: EntryNode<'_>) {
-    let (_, from) = from.enter();
-    republish_focus_within(from);
 }
 
 /// Ask the elements on this chain for their current match. A change to a slot
@@ -342,6 +335,26 @@ pub(crate) fn invalidate_after_subtree_connecting(subtree: NodeRef) {
     }
 }
 
+/// Has the style engine hear which elements have the focus within them, after `subtree`, whose parent in the flat tree
+/// is still the same, started or stopped being rendered in the top layer.
+// A state that propagates to ancestors is a statement about the subtree below them, so moving a
+// subtree that holds one moves the state: the chain above where it was stops holding it and the
+// chain above where it landed starts, and no feature of any element in either chain moved to say
+// so. The source has not moved relative to itself, so each element is asked its own answer rather
+// than being told a transition.
+pub(crate) fn invalidate_after_subtree_place_changed(subtree: NodeRef) {
+    let Some(source) = focused_area(subtree.document()) else {
+        return;
+    };
+    if !subtree_holds_focus_within_source(subtree, source) {
+        return;
+    }
+    republish_focus_within(source);
+    if let Some(parent) = flat_tree_parent(subtree) {
+        republish_focus_within(parent);
+    }
+}
+
 /// Has the style engine hear which elements have the focus within them, after `subtree`, which holds it, left.
 // NB: A slot leaving takes the flat tree chain of the elements assigned to it along, though they stay where they are, so
 //     that the source stands in no chain through the subtree by the time the subtree has left.
@@ -363,30 +376,72 @@ fn is_form_or_fieldset(node: NodeRef) -> bool {
 // NB: A control leaving the tree takes its constraints with it, so the form and the fieldsets it was under answer
 //     differently for `:valid`/`:invalid` without anything about them having moved. The control is gone by the time
 //     this runs, so the containers are reached from where it was.
-pub(crate) fn invalidate_after_form_control_left(_: &mut MainThread<'_>, old_ancestor: NodeRef) {
+pub(crate) fn invalidate_after_form_control_left(main_thread: &mut MainThread<'_>, old_ancestor: NodeRef) {
     for ancestor in once(old_ancestor).chain(old_ancestor.ancestors()) {
         if is_form_or_fieldset(ancestor) {
-            // SAFETY: The element is live.
-            unsafe { web_css_defer_validity_states(ancestor.cell()) };
+            defer_validity_states(main_thread, ancestor);
         }
     }
 }
 
-pub(crate) fn record_validity_states(element: NodeRef) {
-    // SAFETY: The element is live.
-    unsafe { web_css_record_validity_states(element.cell()) };
+/// Whether the style engine hears of the states that `element` takes.
+pub(crate) fn can_record_state_changes(element: NodeRef) -> bool {
+    // An element whose initial features are pending publishes its current state when those features are recorded.
+    // A state an element waiting in a display:none subtree takes matters where a `:has()` argument may reach the
+    // element by a state, for record_element_state_changed() to release the children waiting with it.
+    published_host(&element).is_some()
+        || (element.style_node_id().is_none() && waiting_element_state_change_matters(element))
+}
+
+fn validity_is_withheld(element: NodeRef) -> bool {
+    element.is_connected()
+        && element
+            .document_core()
+            .style_engine_host()
+            .is_some_and(withholds_validity)
+}
+
+/// Has the style engine hear the validity states `element` now has, where something may read them.
+// A control's validity is also its form's and its ancestor fieldsets': `:invalid` on a form is a statement about the
+// controls under it. Each element whose truth can have moved hears the state it now has, which is what lets a change
+// that moved nothing publish nothing.
+pub(crate) fn record_validity_states(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    // OPTIMIZATION: Checking a control's constraints is the cost of this, which a value set by script pays each time.
+    if can_record_state_changes(element) && !validity_is_withheld(element) {
+        record_validity_state_facts(main_thread, element);
+    }
+}
+
+/// Has the style engine hear the validity states `element` has once its input is next submitted, where something may
+/// read them.
+///
+/// A form's or fieldset's validity is a statement about each control under it, so recording it as each of its controls
+/// moves would check every control of the form again for each one.
+fn defer_validity_states(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    // An element waiting in a display:none subtree has no identity to defer under, and the state it takes may release
+    // the children waiting with it.
+    let Some((host, node)) = published_host(&element) else {
+        record_validity_states(main_thread, element);
+        return;
+    };
+    if withholds_validity(host) {
+        return;
+    }
+    let memo = host.engine_memo();
+    memo.arrivals
+        .request_frame_for_first_recorded_input(host, element.document(), false);
+    memo.nodes_with_deferred_validity_states.borrow_mut().insert(node);
 }
 
 /// Has the style engine hear the validity states of `element`, whose validity may have changed, and those of its form
 /// and its ancestor fieldsets.
 ///
 /// Allocates. Runs no script, and leaves the tree as it is.
-pub(crate) fn invalidate_after_validity_change(_: &mut MainThread<'_>, element: NodeRef) {
-    record_validity_states(element);
+pub(crate) fn invalidate_after_validity_change(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    record_validity_states(main_thread, element);
 
     if let Some(form) = form_owner(element) {
-        // SAFETY: The element is live.
-        unsafe { web_css_defer_validity_states(form.cell()) };
+        defer_validity_states(main_thread, form);
     }
 
     // OPTIMIZATION: The ancestors of an element that is not connected are not connected either, and so none of them
@@ -416,25 +471,10 @@ pub(crate) fn invalidate_after_validity_change(_: &mut MainThread<'_>, element: 
             return;
         };
         if node.class_id().is_a(NodeClassId::HTMLFieldSetElement) {
-            // SAFETY: The element is live.
-            unsafe { web_css_defer_validity_states(node.cell()) };
+            defer_validity_states(main_thread, node);
         }
         ancestor = node.parent();
     }
-}
-
-/// See [`invalidate_after_validity_change`], for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_invalidate_after_validity_change(element: EntryNode<'_>) {
-    let (mut main_thread, element) = element.enter();
-    invalidate_after_validity_change(&mut main_thread, element);
-}
-
-/// Has the style engine hear whether `element` is in the state `fact` now, for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_element_state(element: EntryNode<'_>, fact: FfiStateFact) {
-    let (main_thread, element) = element.enter();
-    record_current_state(&main_thread, element, fact);
 }
 
 /// Has the style engine hear whether the focused element of `document` indicates focus, which whether it takes keyboard
@@ -449,26 +489,56 @@ pub(crate) fn invalidate_after_focused_element_keyboard_input_change(main_thread
     }
 }
 
-/// Has the style engine hear the states of `element` that the attribute named `local_name`, which had a value before
-/// it changed as `had_old_value` says, decides, for C++.
-///
-/// # Safety
-///
-/// The element must be live, `local_name` the raw word of a live AK::Utf16FlyString, and the call must be made on the
-/// main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_record_states_implied_by_attribute(
-    element: EntryNode<'_>,
-    local_name: usize,
+/// Has the style of `element` follow the attribute named `name`, whose value changed.
+pub(crate) fn invalidate_style_after_attribute_change(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    name: usize,
     had_old_value: bool,
+    has_value: bool,
 ) {
-    let (mut main_thread, element) = element.enter();
-    record_states_implied_by_attribute(&mut main_thread, element, local_name, had_old_value);
+    let Some(style_node) = element.style_node_id() else {
+        return;
+    };
+
+    // An attribute that sources declarations changes what wins on this element. That is a
+    // declaration input, not a selector one, and StyleEngine reaches the element from it directly.
+    if name == ak::fly_string_raw!("style") {
+        // SAFETY: The element is live.
+        unsafe { web_css_record_element_inline_style_changed(element.cell(), had_old_value, has_value) };
+    } else {
+        let core = element.element_core().expect("only an element has attributes");
+        if core.style_flags() & ELEMENT_STYLE_USES_ATTR_CSS_FUNCTION != 0 {
+            // An attr() substitutes the attribute's value, which the engine holds beside the element's
+            // other facts: the element's record is driven again there, like any derived recompute. A
+            // shadow host's element-backed pseudo-elements read its attributes too, and are driven
+            // again with it.
+            record_style_to_recompute(element, style_node);
+            for shadow_element in element.shadow_root().into_iter().flat_map(NodeRef::descendants) {
+                if associated_shadow_host_pseudo_element_plus_one(shadow_element) != 0
+                    && let Some(style_node) = shadow_element.style_node_id()
+                {
+                    record_style_to_recompute(shadow_element, style_node);
+                }
+            }
+        }
+        if attribute_is_presentational_hint(main_thread, element, name) {
+            presentational_hint_attribute_changed(main_thread, element);
+        }
+    }
+
+    // The pseudo-classes an attribute implies are separate facts about the element, and each is its
+    // own input: `disabled` makes an element `:disabled`, `required` makes it `:required`.
+    record_states_implied_by_attribute(main_thread, element, name, had_old_value);
 }
 
-/// Has the style engine hear the validity states `element` now has, for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_validity_state_facts(element: EntryNode<'_>) {
-    let (mut main_thread, element) = element.enter();
-    record_validity_state_facts(&mut main_thread, element);
+fn record_style_to_recompute(element: NodeRef, style_node: StyleNodeID) {
+    if let Some(host) = element.document_core().style_engine_host() {
+        let change = StyleChange::RecordDerivedElementStyleInput {
+            node: Some(style_node),
+            reaction: STYLE_REACTION_RECOMPUTE_STYLE,
+            inherited_style_groups: 0,
+        };
+        queue_change_of_document(host, element.document(), change);
+    }
 }

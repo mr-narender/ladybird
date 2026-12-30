@@ -3436,6 +3436,7 @@ impl<'a> SyntaxParseBuilder<'a> {
             &declared_namespaces,
             selector_type,
             self.parse_context.is_some_and(|context| context.is_ua_style_sheet),
+            self.parse_context.is_some_and(|context| context.is_content_blocker),
         )
         .ok()?;
         let (list, ordinal) = selector_list
@@ -3835,11 +3836,13 @@ impl<'a> SyntaxParseBuilder<'a> {
                 container_conditions = Some(Arc::new(ContainerConditionsData {
                     conditions: conditions
                         .into_iter()
-                        .map(|condition| ContainerConditionData {
-                            name: condition.name.map(|name| CssString::from_utf16(&name)),
-                            query: condition
-                                .query
-                                .map(|expression| expression_query_handle(expression, QueryKind::Size)),
+                        .map(|condition| {
+                            ContainerConditionData::new(
+                                condition.name.map(|name| CssString::from_utf16(&name)),
+                                condition
+                                    .query
+                                    .map(|expression| expression_query_handle(expression, QueryKind::Size)),
+                            )
                         })
                         .collect(),
                 }));
@@ -4270,12 +4273,9 @@ pub(crate) fn parse_keyframe_selector_list(source: TokenizerInput<'_>) -> Option
 /// The text of a list of page selectors.
 pub(crate) fn serialized_page_selectors(list: &PageSelectorList) -> ak::Utf16String {
     let mut text = TextSink::new();
-    for (index, selector) in list.selectors.iter().enumerate() {
-        if index != 0 {
-            text.push_ascii(", ");
-        }
+    text.push_separated(list.selectors.iter(), ", ", |text, selector| {
         if let Some(name) = &selector.name {
-            serialize_an_identifier(&mut text, &StringUnits::Utf16(name));
+            serialize_an_identifier(text, &StringUnits::Utf16(name));
         }
         for pseudo_class in &selector.pseudo_classes {
             let name = match pseudo_class {
@@ -4286,7 +4286,7 @@ pub(crate) fn serialized_page_selectors(list: &PageSelectorList) -> ak::Utf16Str
             };
             text.push_ascii(name);
         }
-    }
+    });
     text.into_utf16_string()
 }
 

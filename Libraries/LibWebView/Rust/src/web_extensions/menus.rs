@@ -11,11 +11,14 @@
 
 use std::collections::HashMap;
 
+use liburl_rust::url::ExtensionFlavor;
+use liburl_rust::{BasicParseOptions, basic_parse};
 use libwebcommon_rust::web_extensions::match_pattern::MatchPatternSet;
 use serde_json::{Map, Value, json};
 
 use super::parse_url;
 use super::tabs::{optional_bool, optional_string};
+use super::toolbar::TOOLBAR_ICON_SIZE;
 use super::web_request::DocumentKey;
 
 /// The most items that an extension may have.
@@ -26,6 +29,11 @@ const MAX_DEPTH: usize = 8;
 
 /// The longest title of an item, in characters.
 const MAX_TITLE_LENGTH: usize = 1024;
+
+// Icons may include entire images as data URLs. Keep only the best size and bound the
+// total text kept for one extension. A missing icon leaves the command usable.
+const MAX_ICON_URL_BYTES: usize = 64 * 1024;
+const MAX_ICON_BYTES: usize = 1024 * 1024;
 
 /// The longest string ID of an item, in bytes.
 pub const MAX_ID_LENGTH: usize = 1024;
@@ -81,20 +89,14 @@ const BUTTON_CONTEXT: u16 = 1 << 8;
 /// The menu of a tab in the tab strip. "all" does not include this context.
 const TAB_CONTEXT: u16 = 1 << 9;
 const BOOKMARK_CONTEXT: u16 = 1 << 10;
+const TOOLS_CONTEXT: u16 = 1 << 11;
 
 /// The most top-level items of the extension that the menu of its toolbar button shows, as other browsers show.
 const MAX_BUTTON_TOP_LEVEL_ITEMS: usize = 6;
 
 /// The contexts that the other browser takes, but that no menu of this browser is for, so an item for them alone is
 /// never shown.
-const OTHER_CONTEXTS: [&str; 6] = [
-    "action",
-    "browser_action",
-    "page_action",
-    "password",
-    "tools_menu",
-    "launcher",
-];
+const OTHER_CONTEXTS: [&str; 5] = ["action", "browser_action", "page_action", "password", "launcher"];
 
 #[derive(Clone, Debug)]
 struct Item {
@@ -103,6 +105,8 @@ struct Item {
     parent: Option<Value>,
     kind: Kind,
     title: String,
+    icon_path: Option<String>,
+    command: Option<String>,
     contexts: u16,
     /// Empty when no view type filter was supplied.
     view_types: Vec<&'static str>,
@@ -122,6 +126,7 @@ pub enum MenuLocation<'a> {
     Page,
     Button,
     Tab,
+    Tools,
     Bookmark(&'a str),
 }
 
@@ -129,7 +134,7 @@ pub enum MenuLocation<'a> {
 #[derive(Debug, Default)]
 pub struct MenuContext<'a> {
     pub location: MenuLocation<'a>,
-    /// The view containing the document. The browser's own tab, bookmark and button menus have none.
+    /// The view containing the document. The browser's own menus have none.
     pub view_type: Option<&'a str>,
     /// The document that overrode its menu to point to a tab or bookmark.
     pub original_view_url: Option<&'a str>,
@@ -165,6 +170,7 @@ impl MenuContext<'_> {
         match self.location {
             MenuLocation::Button => return BUTTON_CONTEXT,
             MenuLocation::Tab => return TAB_CONTEXT,
+            MenuLocation::Tools => return TOOLS_CONTEXT,
             MenuLocation::Bookmark(_) => return BOOKMARK_CONTEXT,
             MenuLocation::Page => {}
         }
@@ -259,11 +265,12 @@ pub struct ExtensionMenus {
     button_context: &'static str,
     /// The host of the URLs of the extension's pages.
     extension_host: String,
+    flavor: ExtensionFlavor,
 }
 
 impl Default for ExtensionMenus {
     fn default() -> Self {
-        Self::new("action", "")
+        Self::new("action", "", ExtensionFlavor::Firefox)
     }
 }
 
@@ -324,12 +331,40 @@ impl Tree {
 impl ExtensionMenus {
     /// An item for another kind of toolbar button is valid too, but no menu shows it. The host is that of the URLs of the
     /// extension's pages.
-    pub fn new(button_context: &'static str, extension_host: &str) -> Self {
+    pub fn new(button_context: &'static str, extension_host: &str, flavor: ExtensionFlavor) -> Self {
         Self {
             items: Vec::new(),
             button_context,
             extension_host: extension_host.to_owned(),
+            flavor,
         }
+    }
+
+    // Prefer the smallest size at least as large as the menu icon, otherwise the largest.
+    // Resolve paths against the extension root, never the document that made the item.
+    fn icon_path(&self, icons: &Value) -> Option<String> {
+        let (_, path) = icons
+            .as_object()?
+            .iter()
+            .filter_map(|(size, path)| Some((size.parse::<u32>().ok()?, path.as_str()?)))
+            .filter(|(size, _)| *size > 0)
+            .min_by_key(|(size, _)| (*size < TOOLBAR_ICON_SIZE, size.abs_diff(TOOLBAR_ICON_SIZE)))?;
+        if path.is_empty() || path.len() > MAX_ICON_URL_BYTES {
+            return None;
+        }
+        let base = parse_url(&format!("{}://{}/", self.flavor.scheme(), self.extension_host))?;
+        let url = basic_parse(path, BasicParseOptions::new().base_url(&base))?;
+        if url.scheme() == "data" {
+            return Some(url.as_str().to_owned());
+        }
+        if url.scheme() != base.scheme()
+            || url.serialized_host() != base.serialized_host()
+            || url.includes_credentials()
+            || url.port().is_some()
+        {
+            return None;
+        }
+        Some(url.serialize_path().to_owned())
     }
 
     /// Forgets all items, as removeAll() does.
@@ -403,6 +438,18 @@ impl ExtensionMenus {
             }
             title.clone_into(&mut item.title);
         }
+        if let Some(icons) = properties.get("icons") {
+            item.icon_path = self.icon_path(icons).filter(|path| {
+                let other_bytes: usize = self
+                    .items
+                    .iter()
+                    .filter(|other| other.id != item.id)
+                    .filter_map(|other| other.icon_path.as_ref())
+                    .map(String::len)
+                    .sum();
+                path.len() <= MAX_ICON_URL_BYTES && path.len() + other_bytes <= MAX_ICON_BYTES
+            });
+        }
         if let Some(contexts) = properties.get("contexts").filter(|contexts| !contexts.is_null()) {
             let Some(contexts) = contexts.as_array().filter(|contexts| !contexts.is_empty()) else {
                 return Err("contexts is not a list of contexts".to_owned());
@@ -416,6 +463,8 @@ impl ExtensionMenus {
                     item.contexts |= BUTTON_CONTEXT;
                 } else if name == "tab" {
                     item.contexts |= TAB_CONTEXT;
+                } else if name == "tools_menu" {
+                    item.contexts |= TOOLS_CONTEXT;
                 } else if name == "bookmark" {
                     item.contexts |= BOOKMARK_CONTEXT;
                 } else if let Some((_, bit)) = CONTEXTS.iter().find(|(context, _)| *context == name) {
@@ -558,6 +607,10 @@ impl ExtensionMenus {
                     parent: None,
                     kind: Kind::Normal,
                     title: String::new(),
+                    icon_path: None,
+                    command: optional_string(&properties, "command")?
+                        .filter(|command| command.len() <= MAX_ID_LENGTH)
+                        .map(str::to_owned),
                     contexts: CONTEXTS[0].1,
                     view_types: Vec::new(),
                     document_patterns: None,
@@ -713,6 +766,7 @@ impl ExtensionMenus {
                     "title": selection.as_ref().map_or_else(|| item.title.clone(), |selection| item.title.replace("%s", selection)),
                     "enabled": item.enabled,
                     "checked": item.checked,
+                    "iconPath": item.icon_path,
                 })
             })
             .collect();
@@ -726,6 +780,7 @@ impl ExtensionMenus {
         let mut contexts = Vec::new();
         match context.location {
             MenuLocation::Tab => contexts.push("tab"),
+            MenuLocation::Tools => contexts.push("tools_menu"),
             MenuLocation::Bookmark(_) => contexts.push("bookmark"),
             MenuLocation::Button => contexts.extend([self.button_context, "all"]),
             MenuLocation::Page => {
@@ -743,6 +798,11 @@ impl ExtensionMenus {
         info.insert("contexts".to_owned(), json!(contexts));
         context.fill_event_info(&mut info, access, false);
         Value::Object(info)
+    }
+
+    /// A menu may also invoke a built-in action command before dispatching menus.onClicked.
+    pub fn command(&self, id: &Value) -> Option<&str> {
+        self.items[self.find(id)?].command.as_deref()
     }
 
     /// The document whose onclick runs when the user clicks the item with the ID, see Item::onclick_document.
@@ -847,7 +907,7 @@ mod tests {
             view_type: None,
             ..PAGE
         };
-        let mut menus = ExtensionMenus::new("browser_action", "");
+        let mut menus = ExtensionMenus::new("browser_action", "", ExtensionFlavor::Firefox);
         for (id, contexts) in [
             ("page", json!(["page"])),
             ("all", json!(["all"])),
@@ -923,6 +983,40 @@ mod tests {
             .is_ok()
         );
         assert_eq!(ids(&menus.shown_items(&button)), [json!("v3")]);
+    }
+
+    #[test]
+    fn menu_icon_paths_belong_to_the_extension_and_follow_the_item() {
+        let mut menus = ExtensionMenus::new("action", "own", ExtensionFlavor::Firefox);
+        let icons = json!({ "16": "small.png", "64": "large.png", "48": "icons/../medium.svg?version=1" });
+        create(&mut menus, json!({ "id": "item", "title": "Open", "icons": icons })).unwrap();
+        assert_eq!(menus.shown_items(&PAGE)[0]["iconPath"], "/medium.svg");
+        menus
+            .handle((2, 1), "update", &[json!("item"), json!({ "title": "Renamed" })])
+            .unwrap();
+        assert_eq!(menus.shown_items(&PAGE)[0]["iconPath"], "/medium.svg");
+        for (icons, expected) in [
+            (
+                json!({ "16": "/small.svg", "24": "moz-extension://own/larger.svg" }),
+                json!("/larger.svg"),
+            ),
+            (Value::Null, Value::Null),
+            (
+                json!({ "32": "data:image/png;base64,IA==" }),
+                json!("data:image/png;base64,IA=="),
+            ),
+            (json!({}), Value::Null),
+            (json!({ "16": "https://example.org/icon.png" }), Value::Null),
+            (json!({ "16": "moz-extension://other/icon.png" }), Value::Null),
+            (json!({ "16": "x".repeat(MAX_ICON_URL_BYTES + 1) }), Value::Null),
+        ] {
+            menus
+                .handle(DOCUMENT, "update", &[json!("item"), json!({ "icons": icons })])
+                .unwrap();
+            let items = menus.shown_items(&PAGE);
+            assert_eq!(items[0]["iconPath"], expected);
+            assert_eq!(items[0]["title"], "Renamed");
+        }
     }
 
     #[test]
@@ -1009,7 +1103,7 @@ mod tests {
 
     #[test]
     fn document_patterns_may_name_the_pages_of_the_extension() {
-        let mut menus = ExtensionMenus::new("action", "own");
+        let mut menus = ExtensionMenus::new("action", "own", ExtensionFlavor::Firefox);
         for (id, pattern) in [
             ("any", "moz-extension://*/*"),
             ("own", "moz-extension://own/*"),

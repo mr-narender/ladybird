@@ -17,6 +17,7 @@ use ak::Utf16String;
 use libjs_rust::api::{Gc, MarkedVec, PropertyKey, Realm, Value, Vm};
 use libweb_rust::dom::bindings::{self as dom_bindings, HAVE_NOTHING, VideoFrameCallbackMetadata};
 use libweb_rust::dom::node::NodeCell;
+use libweb_rust::dom::promise::PromiseRef;
 
 use crate::bindings::Exception;
 use crate::bindings::WebIdlResult;
@@ -151,7 +152,7 @@ fn run_request_picture_in_picture_steps(vm: &Vm, this: &DomNode, promise: Stored
     let picture_in_picture_element =
         dom_bindings::picture_in_picture_element_of_document(this.on_main_thread(), this.cell());
     if picture_in_picture_element.is_none() {
-        let global_object = realm_of_node_document(this.as_ptr()).global_object();
+        let global_object = realm_of_node_document(this.cell()).global_object();
         let window = window_from_global_object(global_object).expect("a document of a page has a Window");
 
         // 1. If this's relevant global object does not have a transient activation, then return a promise rejected
@@ -181,12 +182,12 @@ fn run_request_picture_in_picture_steps(vm: &Vm, this: &DomNode, promise: Stored
     // NB: The controller takes the global from this when it queues its tasks.
 
     // 10. Let p be a new promise created in this's relevant realm.
-    let raw_promise = NonNull::new(promise.raw().as_ptr().cast()).expect("a promise is a cell");
+    let raw_promise = PromiseRef::from(promise);
     dom_bindings::append_pending_picture_in_picture_promise(this.on_main_thread(), this.cell(), raw_promise);
 
     // 11. Return p, and enqueue the following steps to doc's picture-in-picture parallel queue:
     // SAFETY: The node is a live video element, and the promise is live.
-    unsafe { web_html_video_element_enqueue_picture_in_picture_request(this.as_ptr(), raw_promise.as_ptr()) };
+    unsafe { web_html_video_element_enqueue_picture_in_picture_request(this.as_ptr(), raw_promise.cell().as_ptr()) };
 }
 
 /// https://w3c.github.io/media-playback-quality/#dom-htmlvideoelement-getvideoplaybackquality

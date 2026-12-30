@@ -7,6 +7,7 @@
 #include <LibWeb/CSS/RustDeclarationBlock.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
+#include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
@@ -20,24 +21,10 @@ namespace Web::SVG {
 // presentation attributes and inline style over the initial values, or none where the engine computes none.
 static CSS::InstalledStyle declared_only_style(Layout::BegunRead const& read, CSS::StyleComputer& style_computer, DOM::Document const& document, SVGGeometryElement& element)
 {
-    auto hints = CSS::StyleComputer::collect_presentational_hint_properties({ element });
-    Vector<CSS::Parser::ValueParserFFI::FfiDeclaredProperty> declarations;
-    declarations.ensure_capacity(hints.size());
-    for (auto const& hint : hints) {
-        declarations.unchecked_append({
-            .property_id = to_underlying(hint.property_id),
-            .important = false,
-            .value = hint.value.data(),
-            .name = {},
-        });
-    }
     return CSS::InstalledStyle::adopt(CSS::StyleEngineFFI::style_engine_declared_only_record(
         style_computer.style_engine().host(),
         &read, document.style_node_id().value(),
-        CSS::StyleEngineFFI::style_engine_element_box_type_adjustment_facts(&element),
-        CSS::StyleEngineFFI::FfiElementDeclarationKind::SvgPresentationAttribute,
-        declarations.data(),
-        declarations.size(),
+        &element,
         element.inline_style_declarations()));
 }
 

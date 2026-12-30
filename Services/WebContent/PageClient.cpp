@@ -35,9 +35,7 @@
 #include <LibWeb/DOM/CharacterData.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
-#include <LibWeb/DOM/MutationType.h>
 #include <LibWeb/DOM/Node.h>
-#include <LibWeb/DOM/NodeList.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
@@ -555,6 +553,8 @@ Gfx::Palette PageClient::palette() const
 void PageClient::set_palette_impl(Gfx::PaletteImpl& impl)
 {
     m_palette_impl = impl;
+    // NB: The UI process falls back to the color of the system canvas when its theme changes.
+    m_last_reported_background_color.clear();
     page().invalidate_style_for_preference_change();
     // NB: Painting reads the palette's selection colors, which no style depends on.
     for (auto const& navigable : page().hosted_navigables()) {
@@ -566,6 +566,8 @@ void PageClient::set_palette_impl(Gfx::PaletteImpl& impl)
 
 void PageClient::set_preferred_color_scheme(Web::CSS::PreferredColorScheme color_scheme)
 {
+    // NB: The UI process falls back to the color of the system canvas when it sends this.
+    m_last_reported_background_color.clear();
     if (m_preferred_color_scheme == color_scheme)
         return;
     m_preferred_color_scheme = color_scheme;
@@ -2603,6 +2605,10 @@ void PageClient::page_did_change_theme_color(Gfx::Color color)
 
 void PageClient::page_did_change_background_color(Gfx::Color color)
 {
+    // NB: Every recording of a display list reports the color, also those of an animation that never changes it.
+    if (m_last_reported_background_color == color)
+        return;
+    m_last_reported_background_color = color;
     client().async_did_change_background_color(m_id, color);
 }
 
@@ -2835,39 +2841,9 @@ void PageClient::close_worker_agent(Web::HTML::WorkerAgentId agent_id, Web::HTML
     client().async_close_worker_agent(m_id, agent_id, owner_token);
 }
 
-void PageClient::page_did_mutate_dom(Utf16FlyString const& type, Web::DOM::Node const& target, Web::DOM::NodeList& added_nodes, Web::DOM::NodeList& removed_nodes, GC::Ptr<Web::DOM::Node>, GC::Ptr<Web::DOM::Node>, Optional<Utf16FlyString> const& attribute_name)
+void PageClient::page_did_mutate_dom(Web::DOM::Node const& target, WebView::Mutation::Type mutation)
 {
-    Optional<WebView::Mutation::Type> mutation;
-
-    if (type == Web::DOM::MutationType::attributes) {
-        VERIFY(attribute_name.has_value());
-
-        auto const& element = as<Web::DOM::Element>(target);
-        mutation = WebView::AttributeMutation {
-            *attribute_name,
-            element.attribute(*attribute_name)
-        };
-    } else if (type == Web::DOM::MutationType::characterData) {
-        auto const& character_data = as<Web::DOM::CharacterData>(target);
-        mutation = WebView::CharacterDataMutation { Web::DOM::data_of(character_data).to_utf8_but_should_be_ported_to_utf16() };
-    } else if (type == Web::DOM::MutationType::childList) {
-        Vector<Web::UniqueNodeID> added;
-        added.ensure_capacity(added_nodes.length());
-
-        Vector<Web::UniqueNodeID> removed;
-        removed.ensure_capacity(removed_nodes.length());
-
-        for (auto i = 0u; i < added_nodes.length(); ++i)
-            added.unchecked_append(added_nodes.item(i)->unique_id());
-        for (auto i = 0u; i < removed_nodes.length(); ++i)
-            removed.unchecked_append(removed_nodes.item(i)->unique_id());
-
-        mutation = WebView::ChildListMutation { move(added), move(removed), target.child_count() };
-    } else {
-        VERIFY_NOT_REACHED();
-    }
-
-    auto mutation_message = WebView::Mutation { type.to_utf16_string().to_utf8(), target.unique_id(), {}, mutation.release_value() };
+    WebView::Mutation mutation_message { target.unique_id(), {}, move(mutation) };
     if (m_pending_dom_mutations.is_empty() && layout_read_by_serialization_is_up_to_date(target)) {
         send_dom_mutation(target, move(mutation_message));
         return;

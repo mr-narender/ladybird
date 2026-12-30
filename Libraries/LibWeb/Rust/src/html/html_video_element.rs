@@ -35,25 +35,28 @@ use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
 use crate::dom::entry_node::EntryNode;
 use crate::dom::entry_node::LentNode;
-use crate::dom::hooks;
-use crate::dom::hooks::ImageRequestStep;
 use crate::dom::hooks::MediaStep;
 use crate::dom::layout_invalidation::LayoutUpdateReason;
 use crate::dom::layout_invalidation::set_needs_layout_update;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
+use crate::dom::node_object_hooks::with_temporary_execution_context;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::node_ref::RawNodeRef;
 use crate::dom::node_ref::RawNullableNodeRef;
+use crate::dom::promise::{self, PromiseMember, PromiseRef, PromiseRoots};
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
 use crate::dom::trace::WrappableMember;
 use crate::editing::document_editing::WeakNode;
+use crate::html::decoded_image::DecodedImageDataRef;
 use crate::html::event_loop::task::TaskRetention;
 use crate::html::event_loop::task::queue_a_media_element_task;
+use crate::html::image_hooks;
 use crate::html::image_provider::ElementImage;
+use crate::html::image_provider::SharedResourceRequestMember;
+use crate::html::image_provider::SharedResourceRequestRef;
 use crate::html::image_provider::absent_natural_size;
-use crate::html::image_provider::natural_size_of_image_data;
 use crate::html::media;
 use crate::html::media::HAVE_CURRENT_DATA;
 use crate::html::media::HAVE_NOTHING;
@@ -84,7 +87,7 @@ struct VideoCore {
     /// The poster frame, https://html.spec.whatwg.org/multipage/media.html#poster-frame
     poster_frame: ElementImage,
     /// The HTML::SharedResourceRequest of the poster frame being fetched, or null.
-    pending_poster_request: WrappableMember,
+    pending_poster_request: SharedResourceRequestMember,
     pending_poster_url: RefCell<Option<Url>>,
     current_poster_fetch_id: Cell<u64>,
 
@@ -97,7 +100,7 @@ struct VideoCore {
     load_event_delayer: RefCell<Option<DocumentLoadEventDelayer>>,
 
     picture_in_picture_window: WrappableMember,
-    pending_picture_in_picture_promises: RefCell<Vec<WrappableMember>>,
+    pending_picture_in_picture_promises: RefCell<Vec<PromiseMember>>,
 
     /// The element whose frames this element shows in place of its own, such as in a Picture-in-Picture window.
     visual_source: NodeMember,
@@ -159,10 +162,10 @@ unsafe extern "C" {
     ) -> bool;
 
     /// Returns the HTML::SharedResourceRequest of the poster frame of `video` for `url`, a URL::FFI::RustUrl.
-    fn web_html_video_element_poster_request(video: RawNodeRef, url: *const c_void) -> NonNull<c_void>;
+    fn web_html_video_element_poster_request(video: RawNodeRef, url: *const c_void) -> SharedResourceRequestRef;
     /// Fetches `poster_request` if nothing has yet, and calls rust_html_video_element_poster_fetch_ended() once the
     /// fetch ends.
-    fn web_html_video_element_fetch_poster(video: RawNodeRef, poster_request: NonNull<c_void>, fetch_id: u64);
+    fn web_html_video_element_fetch_poster(video: RawNodeRef, poster_request: SharedResourceRequestRef, fetch_id: u64);
 }
 
 // SAFETY: Visits the members in place. The other fields hold no cells, as the delayer holds its document weakly.
@@ -195,7 +198,7 @@ impl RustPayload for VideoPayload {
             media: MediaCore::new(),
             video: VideoCore {
                 poster_frame: ElementImage::default(),
-                pending_poster_request: WrappableMember::null(),
+                pending_poster_request: SharedResourceRequestMember::null(),
                 pending_poster_url: RefCell::new(None),
                 current_poster_fetch_id: Cell::new(0),
                 intrinsic_video_dimensions: Cell::new(None),
@@ -395,8 +398,7 @@ pub(crate) fn update_representation(main_thread: &mut MainThread<'_>, video: Nod
         poster_frame = core.poster_frame.image_data();
     }
     let mut natural_size = match poster_frame {
-        // SAFETY: The element keeps its poster frame alive.
-        Some(poster_frame) => unsafe { natural_size_of_image_data(poster_frame) },
+        Some(poster_frame) => poster_frame.natural_size(),
         None => absent_natural_size(),
     };
     // NB: An SVG image may lack a natural width or height, which the video resource then gives.
@@ -423,14 +425,15 @@ pub(crate) fn update_representation(main_thread: &mut MainThread<'_>, video: Nod
         };
     }
 
+    let represented_poster_frame = poster_frame.map(DecodedImageDataRef::cell);
     if core.representation.get() == Some(representation)
-        && core.represented_poster_frame.get() == poster_frame
+        && core.represented_poster_frame.get() == represented_poster_frame
         && core.natural_size.get() == natural_size
     {
         return;
     }
     core.representation.set(Some(representation));
-    core.represented_poster_frame.set(poster_frame);
+    core.represented_poster_frame.set(represented_poster_frame);
 
     if core.natural_size.get() != natural_size {
         set_needs_layout_update(
@@ -495,7 +498,7 @@ fn determine_element_poster_frame(main_thread: &mut MainThread<'_>, video: NodeR
 
 /// Ends the algorithm that determines the poster frame of `video`, with the request whose image that is, if there is
 /// one.
-fn set_poster_frame(main_thread: &mut MainThread<'_>, video: NodeRef, request: Option<NonNull<c_void>>) {
+fn set_poster_frame(main_thread: &mut MainThread<'_>, video: NodeRef, request: Option<SharedResourceRequestRef>) {
     let core = video_core(&video);
     core.poster_frame.set_resource_request(video, request);
     core.poster_frame.register_client(video);
@@ -535,14 +538,10 @@ pub extern "C" fn rust_html_video_element_poster_fetch_ended(
             // When an Element element's associated image request has become completely available, run the algorithm to
             // process an image that finished loading passing in element and its associated image request as inputs.
             let url = ak::Utf16String::from_utf8(url.serialize(ExcludeFragment::No));
-            hooks::image_request_step(
-                main_thread,
-                video,
-                ImageRequestStep::ProcessAnImageThatFinishedLoading,
-                core.poster_frame.image_data().map_or(null_mut(), NonNull::as_ptr),
-                url.raw_identity(),
-                0.0,
-                None,
+            (image_hooks::hooks(main_thread).process_an_image_that_finished_loading)(
+                video.cell(),
+                url,
+                core.poster_frame.image_data(),
             );
         }
         ImageElementFetchEnd::Failed => set_poster_frame(main_thread, video, None),
@@ -568,14 +567,14 @@ pub(crate) fn natural_size(video: NodeRef) -> FfiNaturalSize {
     video_core(&video).natural_size.get()
 }
 
-/// The HTML::DecodedImageData of the poster frame of `video`, if it has one.
-pub(crate) fn poster_frame(video: NodeRef) -> Option<NonNull<c_void>> {
+/// The decoded image data of the poster frame of `video`, if it has one.
+pub(crate) fn poster_frame(video: NodeRef) -> Option<DecodedImageDataRef> {
     video_core(&video).poster_frame.image_data()
 }
 
-/// The HTML::DecodedImageData of the poster frame that the box of `video` shows when it shows one: that of the element
+/// The decoded image data of the poster frame that the box of `video` shows when it shows one: that of the element
 /// whose frames it shows in place of its own, if there is one.
-pub(crate) fn shown_poster_frame(video: NodeRef) -> Option<NonNull<c_void>> {
+pub(crate) fn shown_poster_frame(video: NodeRef) -> Option<DecodedImageDataRef> {
     poster_frame(visual_source(&video).unwrap_or(video))
 }
 
@@ -641,24 +640,21 @@ pub(crate) fn picture_in_picture_window(video: NodeRef) -> Option<NonNull<c_void
     video_core(&video).picture_in_picture_window.get()
 }
 
-pub(crate) fn append_pending_picture_in_picture_promise(video: NodeRef, promise: NonNull<c_void>) {
-    let member = WrappableMember::null();
-    member.set(promise);
+pub(crate) fn append_pending_picture_in_picture_promise(video: NodeRef, promise: PromiseRef) {
     video_core(&video)
         .pending_picture_in_picture_promises
         .borrow_mut()
-        .push(member);
+        .push(promise.into());
 }
 
 /// https://w3c.github.io/picture-in-picture/#disable-pip
 fn run_disable_picture_in_picture_steps(main_thread: &mut MainThread<'_>, video: NodeRef) {
     // 1. Reject any pending promises returned by the requestPictureInPicture() method with InvalidStateError.
-    let pending_promises = media::roots_of(video_core(&video).pending_picture_in_picture_promises.take());
-    for promise in &pending_promises {
-        hooks::with_temporary_execution_context(main_thread, video, |main_thread| {
-            hooks::reject_promises(
-                main_thread,
-                &[promise.cell().as_ptr()],
+    let pending_promises = PromiseRoots::new(&video_core(&video).pending_picture_in_picture_promises.take());
+    for promise in pending_promises.promises() {
+        with_temporary_execution_context(main_thread, video, |_| {
+            (promise::hooks().reject)(
+                &[promise],
                 "InvalidStateError",
                 "Picture-in-Picture was disabled for the video",
             );
@@ -901,7 +897,7 @@ pub extern "C" fn rust_html_video_element_has_pending_picture_in_picture_promise
         .pending_picture_in_picture_promises
         .borrow()
         .iter()
-        .any(|pending_promise| pending_promise.get() == Some(promise))
+        .any(|pending_promise| pending_promise.get().cell() == promise)
 }
 
 #[unsafe(no_mangle)]
@@ -913,7 +909,7 @@ pub extern "C" fn rust_html_video_element_take_pending_picture_in_picture_promis
     let mut pending_promises = video_core(&video).pending_picture_in_picture_promises.borrow_mut();
     let index = pending_promises
         .iter()
-        .position(|pending_promise| pending_promise.get() == Some(promise));
+        .position(|pending_promise| pending_promise.get().cell() == promise);
     index.map(|index| pending_promises.remove(index)).is_some()
 }
 

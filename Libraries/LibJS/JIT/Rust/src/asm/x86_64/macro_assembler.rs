@@ -979,13 +979,16 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         });
     }
 
-    fn branch_high16(&mut self, condition: Condition, value: Gpr, imm: u16, temp: Gpr, target: Label) {
+    fn extract_high16_for_compare(&mut self, dst: Gpr, value: Gpr) {
+        // Only the low word matters, so a rotate saves the copy before a shift.
+        self.assembler.rorx(W64, dst, value, 48);
+    }
+
+    fn branch_extracted_high16(&mut self, condition: Condition, extracted: Gpr, imm: u16, target: Label) {
         assert!(matches!(condition, Condition::Equal | Condition::NotEqual));
-        // NB: Comparing the low word takes no care of what is above it. An immediate of a word would be slow to decode.
         let imm = i8::try_from(imm.cast_signed()).expect("the immediate fits in a byte");
-        self.assembler.rorx(W64, temp, value, 48);
         self.branch_group(|m| {
-            m.assembler.cmp16_ri8(temp, imm);
+            m.assembler.cmp16_ri8(extracted, imm);
             m.assembler.jcc(condition_code(condition), target);
         });
     }
@@ -1035,10 +1038,45 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         });
     }
 
-    fn branch_test8_memory(&mut self, condition: Condition, address: &Address, target: Label) {
+    fn branch_test8_memory(&mut self, condition: Condition, address: &Address, mask: u8, target: Label) {
         debug_assert!(matches!(condition, Condition::Zero | Condition::NonZero));
         self.branch_group(|m| {
-            m.assembler.test8_mi(address, u8::MAX);
+            m.assembler.test8_mi(address, mask);
+            m.assembler.jcc(condition_code(condition), target);
+        });
+    }
+
+    fn branch_test16_memory(&mut self, condition: Condition, address: &Address, mask: u16, target: Label) {
+        debug_assert!(matches!(condition, Condition::Zero | Condition::NonZero));
+        // NB: Instructions with a 16-bit immediate are slow to decode, so avoid them where one byte has all the bits.
+        match mask.to_le_bytes() {
+            [low, 0] => return self.branch_test8_memory(condition, address, low, target),
+            [0, high] => {
+                let high_byte = Address {
+                    displacement: address.displacement + 1,
+                    ..*address
+                };
+                return self.branch_test8_memory(condition, &high_byte, high, target);
+            }
+            _ => {}
+        }
+        self.branch_group(|m| {
+            m.assembler.test16_mi(address, mask);
+            m.assembler.jcc(condition_code(condition), target);
+        });
+    }
+
+    fn branch8_memory_imm(&mut self, condition: Condition, address: &Address, imm: u8, target: Label) {
+        // Both operands are zero-extended bytes, so their order is unsigned.
+        let condition = match condition {
+            Condition::LessThan | Condition::Negative => Condition::Below,
+            Condition::LessThanOrEqual => Condition::BelowOrEqual,
+            Condition::GreaterThan => Condition::Above,
+            Condition::GreaterThanOrEqual | Condition::PositiveOrZero => Condition::AboveOrEqual,
+            other => other,
+        };
+        self.branch_group(|m| {
+            m.assembler.cmp8_mi(address, imm);
             m.assembler.jcc(condition_code(condition), target);
         });
     }
@@ -1091,11 +1129,19 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         });
     }
 
+    fn branch_test32_register(&mut self, condition: Condition, value: Gpr, mask: Gpr, target: Label) {
+        self.branch_group(|m| {
+            m.assembler.test_rr(W32, value, mask);
+            m.assembler.jcc(condition_code(condition), target);
+        });
+    }
+
     fn branch_test64(&mut self, condition: Condition, value: Gpr, mask: u64, target: Label) {
-        if mask != u64::MAX && i32::try_from(mask as i64).is_err() {
-            self.assembler.mov_ri(SCRATCH, mask);
+        if i32::try_from(mask as i64).is_err() {
+            self.pool.check_plain_bits(mask);
+            let label = self.constant(mask);
             self.branch_group(|m| {
-                m.assembler.test_rr(W64, value, SCRATCH);
+                m.assembler.test_label_r(label, value);
                 m.assembler.jcc(condition_code(condition), target);
             });
             return;
@@ -1140,6 +1186,18 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn jump(&mut self, target: Label) {
         self.assembler.jmp_unless_next(target);
+    }
+
+    fn jump_through_table(&mut self, value: Gpr, first: i32, targets: &[Label], otherwise: Label) {
+        let table = self.pool.jump_table(self.assembler.buffer_mut(), targets);
+        self.add32_imm(SCRATCH, value, first.wrapping_neg());
+        self.branch32_imm(Condition::AboveOrEqual, SCRATCH, targets.len() as i32, otherwise);
+        self.assembler.lea_label(SCRATCH2, table);
+        // NB: This clears the upper half of the register, like every 32-bit operation.
+        self.assembler
+            .mov_rm(W32, SCRATCH, &Address::indexed(SCRATCH2, SCRATCH, Scale::Four, 0));
+        self.assembler.sub_rr(W64, SCRATCH2, SCRATCH);
+        self.assembler.jmp_r(SCRATCH2);
     }
 
     fn jump_passing_index(&mut self, index: u32, target: Label) {
@@ -1380,8 +1438,9 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn branch_convert_double_to_int32_or_nan(&mut self, dst: Gpr, src: Fpr, fail: Label, nan: Label) {
         self.assembler.cvttsd2si(W32, dst, src);
-        self.assembler.xorpd(FP_SCRATCH, FP_SCRATCH);
-        self.assembler.cvtsi2sd(W32, FP_SCRATCH, dst);
+        // CVTSI2SD preserves the upper half of the destination. Take it from the original
+        // double, which the integer already depends on, to avoid a dependency on FP_SCRATCH.
+        self.assembler.vcvtsi2s(Precision::Double, W32, FP_SCRATCH, src, dst);
         self.assembler.ucomisd(FP_SCRATCH, src);
         // Unordered operands set the zero flag too, so only ordered ones are not equal.
         self.assembler.jcc(Cond::NotEqual, fail);

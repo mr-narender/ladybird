@@ -175,10 +175,7 @@ class SubtleCrypto;
 
 namespace Web::CSS {
 
-enum class ElementBoxKind : u8;
-
 class CustomPropertyData;
-class ColorStyleValue;
 class ComputedValues;
 class ComputedStyleRecordView;
 class CSSStyleProperties;
@@ -186,24 +183,15 @@ class RustDeclarationBlock;
 class StyleSheetState;
 class CursorStyleValue;
 class Display;
-class KeywordStyleValue;
-class Length;
-class LengthStyleValue;
-class NumberStyleValue;
-class Percentage;
-class PercentageStyleValue;
 class PropertyNameAndID;
 class StyleComputer;
 class StyleScope;
 class StyleSheetImport;
-class StyleValue;
-class StyleValueList;
 class URL;
 
 enum class Keyword : u16;
 enum class LayoutTreeRebuildRoot : u8;
 enum class PropertyID : u16;
-enum class ValueType : u8;
 
 enum class AbsoluteSize : u8;
 enum class AnchorSize : u8;
@@ -247,6 +235,7 @@ enum class RelativeSize : u8;
 enum class Repetition : u8;
 enum class RoundingStrategy : u8;
 enum class Scroller : u8;
+enum class SerializationMode : u8;
 enum class StepPosition : u8;
 enum class StrokeLinecap : u8;
 enum class StrokeLinejoin : u8;
@@ -258,13 +247,12 @@ enum class TextUnderlinePositionVertical : u8;
 enum class TransitionBehavior : u8;
 enum class WritingMode : u8;
 
+class RustStyleValueHandle;
 struct ColorResolutionStyle;
-struct LogicalAliasMappingContext;
 struct RequiredInvalidationAfterStyleChange;
 struct StyleProperty;
 
 using PaintOrderList = Array<PaintOrder, 3>;
-using StyleValueVector = Vector<ValueComparingNonnullRefPtr<StyleValue const>>;
 
 }
 
@@ -315,11 +303,9 @@ class Element;
 class Event;
 class EventHandler;
 class EventTarget;
-class HTMLCollection;
 class NamedNodeMap;
 class Node;
 class NodeIdentity;
-class NodeList;
 class ParentNode;
 class Position;
 class ProcessingInstruction;
@@ -330,7 +316,6 @@ class Text;
 class XMLDocument;
 
 enum class QuirksMode;
-enum class SetNeedsLayoutReason;
 enum class StyleEnvironmentChange : u8;
 using UpdateLayoutReason = RustFFI::UpdateLayoutReason;
 
@@ -433,7 +418,6 @@ class AutoplaySettings;
 class BrowsingContext;
 class CheckUnloadingCanceledState;
 class ClassicScript;
-class CustomElementDefinition;
 class CustomElementRegistry;
 class DecodedImageData;
 class DedicatedWorkerThreadLink;
@@ -762,7 +746,6 @@ class SVGViewElement;
 
 namespace Web::UIEvents {
 
-struct MouseEventData;
 class UIEvent;
 
 }

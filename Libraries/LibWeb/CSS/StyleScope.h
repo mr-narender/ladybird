@@ -103,13 +103,9 @@ public:
 
     void build_user_style_sheet_if_needed() const;
 
-    [[nodiscard]] TreeScopeID style_engine_tree_scope() const;
-
     void for_each_active_css_style_sheet(Function<void(CSS::StyleSheetState&)> const& callback) const;
 
     void invalidate_counter_style_cache() const;
-    // Whether the marker text of a list item with this `list-style-type` value differs between counter values.
-    bool list_style_type_depends_on_counter_value(StyleValueFFI::StyleValueData const* list_style_type) const;
 
 private:
     void injected_user_style_sheets_did_change() const;

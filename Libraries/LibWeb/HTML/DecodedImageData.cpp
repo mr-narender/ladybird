@@ -12,6 +12,7 @@
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/Compositor/CompositorRustFFI.h>
+#include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentObserver.h>
 #include <LibWeb/HTML/DecodedImageData.h>
@@ -28,7 +29,7 @@
 namespace Web::HTML {
 
 extern "C" {
-void web_rust_decoded_image_data_restart_animation(DecodedImageData*);
+void const* web_rust_decoded_image_data_render_at_scale(DecodedImageData const*, i32 css_width, i32 css_height, float raster_scale, u8 color_scheme);
 void web_rust_decoded_image_data_document_state_changed(DecodedImageData*, DOM::RustFFI::DocumentStateChange);
 Gfx::DecodedImageFrame const* web_rust_decoded_image_data_animated_first_frame(DecodedImageData const*, bool premultiply_alpha);
 Gfx::DecodedImageFrame const* web_rust_decoded_image_data_vector_frame(DecodedImageData const*, i32 width, i32 height, u8 color_scheme);
@@ -162,18 +163,13 @@ Optional<Gfx::DecodedImageFrame> DecodedImageData::vector_frame(Gfx::IntSize siz
     auto css_size = size.to_type<CSSPixels>();
     auto css_width = css_size.width().raw_value();
     auto css_height = css_size.height().raw_value();
-    auto const* host = static_cast<Layout::RustFFI::DocumentHost const*>(web_rust_decoded_image_data_render_at_scale(const_cast<DecodedImageData*>(this), css_width, css_height, 1, to_underlying(color_scheme)));
+    auto const* host = static_cast<Layout::RustFFI::DocumentHost const*>(web_rust_decoded_image_data_render_at_scale(this, css_width, css_height, 1, to_underlying(color_scheme)));
     if (!host)
         return {};
     auto frame = adopt_own_if_nonnull(web_svg_image_rasterize(svg_root_element(), host, css_width, css_height, to_underlying(color_scheme), size.width(), size.height()));
     if (!frame)
         return {};
     return *frame;
-}
-
-void DecodedImageData::restart_animation()
-{
-    web_rust_decoded_image_data_restart_animation(this);
 }
 
 CSS::SizeWithAspectRatio DecodedImageData::natural_size() const
@@ -322,7 +318,7 @@ bool web_html_decoded_image_data_have_clients_that_may_render(void* const* slots
         // NB: An object or embed element whose box is not an image box shows its document or its fallback content
         //     instead of its image.
         auto const& element = *static_cast<DOM::Element const*>(slot);
-        if (element.has_layout_box() && (!(is<HTML::HTMLObjectElement>(element) || is<HTML::HTMLEmbedElement>(element)) || static_cast<CSS::ElementBoxKind>(CSS::StyleEngineFFI::style_engine_element_box_kind(&element)) == CSS::ElementBoxKind::Image))
+        if (element.has_layout_box() && (!(is<HTML::HTMLObjectElement>(element) || is<HTML::HTMLEmbedElement>(element)) || CSS::StyleEngineFFI::style_engine_element_asks_for_image_box(&element)))
             return true;
     }
     return false;

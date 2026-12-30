@@ -20,7 +20,6 @@ add_library(ladybird_impl STATIC
     Autocomplete.cpp
     BackgroundTabLoader.cpp
     BookmarkDialog.cpp
-    BookmarkStore.cpp
     BookmarkPopover.cpp
     Bookmarks.cpp
     BookmarksBar.cpp
@@ -364,6 +363,10 @@ qt_deploy_runtime_dependencies(
 
     add_custom_command(TARGET ladybird POST_BUILD
         COMMAND ${CMAKE_COMMAND}
+            -DLOG=${CMAKE_CURRENT_BINARY_DIR}/ladybird-qt-deploy.log
+            -P "${LADYBIRD_SOURCE_DIR}/Meta/CMake/run_quiet.cmake"
+            --
+            ${CMAKE_COMMAND}
             -P ${ladybird_deploy_script}
         COMMAND_EXPAND_LISTS
     )

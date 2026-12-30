@@ -32,7 +32,6 @@ use std::ffi::c_void;
 
 use crate::abort_on_panic;
 use crate::css::custom_properties::CustomPropertyRegistry;
-use crate::css::declaration_block::{DeclarationBlockBuilder, DeclaredProperty};
 use crate::css::host_shared::HostShared;
 use crate::css::selector::SelectorListRef;
 use crate::css::style_compute::FfiFontMetrics;
@@ -815,8 +814,7 @@ pub mod element_construction_fact {
 
 /// Which principal box an element asks for before its computed style has a say. The element's own
 /// type and state decide this; the tree build resolves it against the computed `display` and
-/// `appearance`. Mirrors the C++ `CSS::ElementBoxKind`, which lists the same kinds in the same
-/// order and crosses the boundary as its underlying byte.
+/// `appearance`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 #[repr(u8)]
 pub enum ElementBoxKind {
@@ -856,12 +854,6 @@ pub enum ElementBoxKind {
 }
 
 impl ElementBoxKind {
-    pub(crate) fn from_raw(raw: u8) -> Self {
-        assert!(raw <= Self::WordBreakOpportunity as u8);
-        // SAFETY: The kinds are numbered from zero without gaps.
-        unsafe { core::mem::transmute::<u8, Self>(raw) }
-    }
-
     /// Whether `appearance: none` suppresses the kind's native widget, leaving the box to the
     /// element's computed display.
     /// https://drafts.csswg.org/css-ui/#appearance-switching
@@ -990,17 +982,6 @@ pub struct FfiStateDelta {
     pub new_value: bool,
 }
 
-/// Which element-sourced declaration block changed. Each kind keeps its language-defined cascade
-/// placement; a presentational hint is not inline style wearing a different name.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
-pub enum FfiElementDeclarationKind {
-    InlineStyle = 0,
-    PresentationalHint = 1,
-    SvgPresentationAttribute = 2,
-}
-
 /// One change to a declaration block sourced from a style node. Zero means "no block".
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -1121,14 +1102,6 @@ impl super::projection_writes::ProjectionWrites<'_> {
             return;
         };
         self.record_state(node, decode_state_fact(delta.fact), delta.new_value);
-    }
-}
-
-fn decode_element_declaration_kind(kind: FfiElementDeclarationKind) -> ElementDeclarationKind {
-    match kind {
-        FfiElementDeclarationKind::InlineStyle => ElementDeclarationKind::InlineStyle,
-        FfiElementDeclarationKind::PresentationalHint => ElementDeclarationKind::PresentationalHint,
-        FfiElementDeclarationKind::SvgPresentationAttribute => ElementDeclarationKind::SvgPresentationAttribute,
     }
 }
 
@@ -1320,17 +1293,6 @@ fn collect_native_custom_declarations(
         .collect()
 }
 
-pub(super) fn register_element_declared_properties<'a>(
-    engine: &mut StyleEngine,
-    node: StyleNodeID,
-    kind: FfiElementDeclarationKind,
-    declarations: impl ExactSizeIterator<Item = crate::css::declaration_block::DeclarationRef<'a>>,
-) {
-    let declarations = super::specified_value::element_declared_properties(declarations);
-    engine.set_element_declared_properties(node, decode_element_declaration_kind(kind), declarations);
-    // The engine holds the declarations as they were published.
-}
-
 /// Records the custom properties an element's inline declaration block declares.
 pub(super) fn register_element_custom_properties(
     engine: &mut StyleEngine,
@@ -1397,82 +1359,6 @@ pub extern "C" fn style_engine_set_element_inline_style_properties(
             super::engine_calls::EngineWrite::InlineCustomProperties { node, data },
         );
     }
-}
-
-/// Registers borrowed presentation hints.
-///
-/// # Safety
-/// `host` must be a live document host, on its document's thread. `properties` must borrow `count`
-/// `FfiDeclaredProperty` entries whose values point at live, Arc-backed `StyleValueData` roots.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_set_element_presentational_hint_properties(
-    host: &DocumentHost,
-    node: u32,
-    kind: FfiElementDeclarationKind,
-    properties: *const c_void,
-    count: usize,
-) {
-    use crate::css::declaration_block::{FfiDeclaredProperty, declaration_from_view};
-    let Some(node) = StyleNodeID::from_raw(node) else {
-        return;
-    };
-    let properties = if count == 0 {
-        &[]
-    } else {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { ak::slice_from_raw_parts(properties.cast::<FfiDeclaredProperty>(), count) }
-    };
-    // A hint may name a shorthand. Expanded as any declaration block is, it declares every longhand it decides, and so
-    // do all declarations the engine is given.
-    let hints = DeclarationBlockBuilder::from_specified_properties(
-        // SAFETY: Guaranteed by the caller.
-        properties
-            .iter()
-            .map(|property| unsafe { declaration_from_view(property) }),
-    );
-    queue_presentational_hints(host, node, kind, hints);
-}
-
-/// Publishes the presentation attributes of an SVG element whose hints all come from its own attributes.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_publish_svg_presentation_attributes(host: &DocumentHost, element: EntryNode<'_>) {
-    let (main_thread, element) = element.enter();
-    let node = element
-        .style_node_id()
-        .expect("a published element has a style node identity");
-    let element = element
-        .read(&main_thread)
-        .as_element()
-        .expect("an SVG element is an element");
-    // NB: Each attribute maps to a distinct property on a given element. Only one of transform,
-    //     gradientTransform and patternTransform applies to any one class.
-    let hints = crate::svg::svg_element::with_presentation_attribute_style(element, |style| {
-        DeclarationBlockBuilder::from_specified_properties(style.iter().map(|(property_id, value)| DeclaredProperty {
-            property_id: *property_id,
-            important: false,
-            value: value.clone(),
-        }))
-    });
-    queue_presentational_hints(host, node, FfiElementDeclarationKind::SvgPresentationAttribute, hints);
-}
-
-fn queue_presentational_hints(
-    host: &DocumentHost,
-    node: StyleNodeID,
-    kind: FfiElementDeclarationKind,
-    hints: DeclarationBlockBuilder,
-) {
-    if declares_transitions(hints.properties.iter().map(DeclaredProperty::borrowed)) {
-        host.engine_memo().css_transitions_may_observe_style_changes.set(true);
-    }
-    super::engine_calls::queue(
-        host,
-        super::engine_calls::EngineWrite::PresentationalHints {
-            node,
-            kind,
-            properties: hints.properties.into_boxed_slice(),
-        },
-    );
 }
 
 /// The record of the document's own style, whose computed values are `values`, with the flags

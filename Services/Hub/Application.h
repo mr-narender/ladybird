@@ -16,6 +16,7 @@
 #include <LibWebView/ExtensionToolbarIcons.h>
 #include <LibWebView/NotificationBackend.h>
 #include <LibWebView/PictureInPictureWindow.h>
+#include <LibWebView/ProcessSnapshot.h>
 
 namespace Hub {
 
@@ -51,6 +52,9 @@ public:
 
     // Puts the toolbar button of the extension with the ID in the toolbar, or takes it off, as the user asked.
     void set_extension_pinned(StringView extension_id, bool pinned);
+
+    // What the task manager shows for the extension that the URL belongs to, if it belongs to one.
+    Optional<WebView::ProcessExtensionSnapshot> extension_snapshot_for_url(URL::URL const&);
 
 private:
     Application();
@@ -132,7 +136,6 @@ private:
     FFI::Browser const* m_browser;
     // NB: The Hub lives as long as the process does, and so does what its icons call back.
     WebView::ExtensionToolbarIcons m_extension_toolbar_icons { [this] { send_extension_actions_to_ui(); } };
-    WebView::ExtensionToolbarIcons m_extension_sidebar_icons { [this] { send_extension_actions_to_ui(); } };
     // The icons that extensions set their toolbar buttons to show, by their serials.
     HashMap<u64, Gfx::ShareableBitmap> m_extension_action_icons;
     IPC::ReplyScope m_extension_permission_prompt;

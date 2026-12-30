@@ -30,9 +30,13 @@ public:
     virtual ~HubConnection() override;
 
     Vector<String> const& extension_shortcuts(bool is_private) const { return is_private ? m_private_extension_shortcuts : m_extension_shortcuts; }
+    Vector<Hub::ExtensionKeyword> const& extension_keywords() const { return m_extension_keywords; }
 
     static HubConnection& the();
     static HubConnection* the_if_connected();
+
+    bool record_history_visit(WebView::ExtensionHistoryVisit const&);
+    bool remove_history_entry(URL::URL const&);
 
     // The Hub has answered initialize(), so from now on the UI cannot go on without it.
     void did_initialize(Optional<URL::URL> new_tab_page_override);
@@ -83,9 +87,12 @@ private:
     virtual void pip_close(u64 view_id) override;
     Optional<URL::URL> m_new_tab_page_override;
     virtual void new_tab_page_override_changed(Optional<URL::URL>) override;
+    Vector<Hub::ExtensionKeyword> m_extension_keywords;
     Vector<String> m_extension_shortcuts;
     Vector<String> m_private_extension_shortcuts;
-    virtual void extension_shortcuts_changed(Vector<String>, Vector<String>) override;
+    virtual void extension_suggestions_changed(u64 view_id, u64 load_serial, u64 query_id, Vector<WebView::ExtensionOmnibox::Suggestion>) override;
+    virtual void extension_default_suggestion_changed(u64 load_serial, String description) override;
+    virtual void extension_shortcuts_changed(Vector<String>, Vector<String>, Vector<Hub::ExtensionKeyword>) override;
     virtual void extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions) override;
     virtual void extension_sidebar_open(u64 view_id, u64 window_key, String extension_id) override;
     virtual void extension_sidebar_visibility(u64 view_id, bool visible) override;
@@ -152,10 +159,15 @@ private:
     virtual void app_open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate is_private, Web::HTML::ActivateTab activate_tab) override;
     virtual void window_request(WebView::WindowRequest request, IPC::Reply<Optional<String>, Optional<u64>> reply) override;
     virtual void extension_idle_time(IPC::Reply<u64> reply) override;
-    virtual void extension_history_search(WebView::ExtensionHistorySearch search, IPC::Reply<Vector<WebView::ExtensionHistoryPage>> reply) override;
+    virtual void extension_history_search(WebView::ExtensionHistorySearch search, IPC::Reply<Optional<Vector<WebView::ExtensionHistoryPage>>> reply) override;
+    virtual void extension_add_history_visit(WebView::ExtensionHistoryVisit visit, IPC::Reply<bool> reply) override;
+    virtual void extension_remove_history_entry(URL::URL url, IPC::Reply<bool> reply) override;
+    virtual void extension_clear_history(IPC::Reply<bool> reply) override;
     virtual void extension_bookmarks_read(IPC::Reply<String> reply) override;
-    virtual void extension_read_closed_tabs(IPC::Reply<String> reply) override;
-    virtual void extension_restore_closed_tab(Optional<u64> closed_tab_id, IPC::Reply<Optional<String>, u64> reply) override;
+    virtual void extension_bookmarks_edit(String edit_json, IPC::Reply<String> reply) override;
+    virtual void extension_read_closed_sessions(u64 max_results, IPC::Reply<String> reply) override;
+    virtual void extension_forget_closed_session(Optional<u64> source_window_key, u64 closed_session_id, bool is_window, IPC::Reply<bool> reply) override;
+    virtual void extension_restore_closed_session(Optional<u64> closed_session_id, IPC::Reply<Optional<String>, u64, Optional<u64>> reply) override;
     virtual void app_display_error_dialog(String message) override;
     virtual void app_display_openssl_mismatch(String curl_openssl_version, String linked_openssl_version) override;
     virtual void app_display_update_check_result(WebView::UpdateCheckResult::Kind, Optional<String> version, Optional<URL::URL> release_notes, WebView::InstallMethod, bool has_artifact, WebView::UpdateCheckTrigger) override;

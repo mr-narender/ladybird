@@ -330,8 +330,6 @@ unsafe extern "C" {
     fn web_internals_drag_image_rect(window: *mut c_void) -> usize;
     /// The color of the pixel of the drag image, an AK::Utf16String that the callee gives up, or 0 for none.
     fn web_internals_drag_image_pixel(window: *mut c_void, x: i32, y: i32) -> usize;
-    /// The theme color, an AK::Utf16String that the callee gives up.
-    fn web_internals_theme_color(window: *mut c_void) -> usize;
     /// The text a copy would place on the clipboard, an AK::Utf16String that the callee gives up.
     fn web_internals_selected_text_for_clipboard(window: *mut c_void) -> usize;
     fn web_internals_find_in_page(
@@ -454,7 +452,6 @@ unsafe extern "C" {
         wakeup_is_armed: &mut bool,
         observation_is_armed: &mut bool,
     );
-    fn web_internals_style_update_statistics(window: *mut c_void, statistics: &mut StyleUpdateStatistics);
     /// Hands `append` the active document of each local navigable of the document of the window and its descendants.
     fn web_internals_for_each_active_document_of_frames(
         window: *mut c_void,
@@ -497,7 +494,6 @@ unsafe extern "C" {
     fn web_internals_screen_wake_lock_active(window: *mut c_void) -> bool;
     fn web_internals_needs_repaint(window: *mut c_void) -> bool;
     fn web_internals_needs_display_list_record(window: *mut c_void) -> bool;
-    fn web_internals_update_style(window: *mut c_void);
     fn web_internals_set_user_style(window: *mut c_void, source: usize);
     fn web_internals_set_preferred_color_scheme(window: *mut c_void, color_scheme: usize);
     fn web_internals_set_page_focus(window: *mut c_void, has_focus: bool);
@@ -1132,22 +1128,6 @@ fn layout_tree_dump(node: &NodeCell) -> Utf16String {
     }
 }
 
-/// The statistics of the style updates of a document, laid out as InternalsStyleUpdateStatistics in Internals.cpp.
-#[repr(C)]
-#[derive(Default)]
-struct StyleUpdateStatistics {
-    reaction_batch_runs: u64,
-    reaction_elements: u64,
-    published_reactions: u64,
-    transaction_setups: u64,
-    transaction_setup_microseconds: u64,
-    update_microseconds: u64,
-    submission_microseconds: u64,
-    bridge_microseconds: u64,
-    apply_microseconds: u64,
-    remainder_microseconds: u64,
-}
-
 struct DisplayListDumpForChanges {
     document_id: i64,
     jsonl: Utf16String,
@@ -1197,9 +1177,7 @@ impl Internals {
 
     pub(crate) fn style_engine_counters<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
         let counters = render_state_testing::style_engine_counters(&*cx, associated_document(cx));
-        let mut statistics = StyleUpdateStatistics::default();
-        // SAFETY: The window is live.
-        unsafe { web_internals_style_update_statistics(self.window.as_ptr(), &mut statistics) };
+        let statistics = render_state_testing::style_update_statistics(&*cx, associated_document(cx));
         let statistics = [
             ("styleEngineReactionBatchRuns", statistics.reaction_batch_runs),
             ("styleEngineReactionElements", statistics.reaction_elements),
@@ -2098,10 +2076,17 @@ impl Internals {
     ) -> WebIdlResult<world::Promise<'w>> {
         if ![
             "history-visit",
+            "history-title",
             "history-remove",
+            "history-hold-clear",
+            "history-finish-clear",
             "bookmarks-set",
             "bookmarks-change",
+            "bookmarks-edit-folder",
+            "bookmarks-last-modified",
             "sessions-close",
+            "sessions-keep-values",
+            "sessions-release-values",
         ]
         .iter()
         .any(|known| action == *known)
@@ -2592,8 +2577,35 @@ impl Internals {
         &self,
         cx: &mut BrandedCallContext<'w>,
         id: Utf16String,
+        button: u32,
+        modifiers: u32,
     ) -> WebIdlResult<world::Promise<'w>> {
-        Ok(ask(cx, "click-action", id))
+        let prefix = text(format_args!("{button} {modifiers} "));
+        let argument = Utf16String::from_units_concatenation([prefix.as_units(), id.as_units()]);
+        Ok(ask(cx, "click-action", argument))
+    }
+
+    pub(crate) fn set_extension_pinned<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        id: Utf16String,
+        pinned: bool,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        Ok(ask(cx, if pinned { "pin-action" } else { "unpin-action" }, id))
+    }
+
+    pub(crate) fn extension_omnibox_for_testing<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        action: Utf16String,
+        query: Utf16String,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        let argument = Utf16String::from_units_concatenation([
+            action.as_units(),
+            ak::Utf16StringUnits::Ascii(b" "),
+            query.as_units(),
+        ]);
+        Ok(ask(cx, "omnibox", argument))
     }
 
     pub(crate) fn extension_action_state<'w>(
@@ -2912,9 +2924,8 @@ impl Internals {
         Ok(unsafe { nullable_string(web_internals_drag_image_pixel(self.window.as_ptr(), x, y)) })
     }
 
-    pub(crate) fn theme_color(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
-        // SAFETY: The window is live, and the callee gives up the color.
-        Ok(unsafe { Utf16String::from_raw_owned(web_internals_theme_color(self.window.as_ptr())) })
+    pub(crate) fn theme_color(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+        Ok(render_state_testing::theme_color(cx, associated_document(cx)))
     }
 
     pub(crate) fn selected_text_for_clipboard(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
@@ -4129,9 +4140,8 @@ impl Internals {
         ))
     }
 
-    pub(crate) fn update_style(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
-        // SAFETY: The window is live.
-        unsafe { web_internals_update_style(self.window.as_ptr()) };
+    pub(crate) fn update_style(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        render_state_testing::update_style(cx, associated_document(cx));
         Ok(())
     }
 
@@ -4801,8 +4811,7 @@ impl Internals {
         options: StyleRecordsDumpOptions,
     ) -> WebIdlResult<Utf16String> {
         if !options.layout {
-            // SAFETY: The window is live.
-            unsafe { web_internals_update_style(self.window.as_ptr()) };
+            render_state_testing::update_style(cx, associated_document(cx));
         }
         Ok(render_state_testing::dump_style_records(
             cx,

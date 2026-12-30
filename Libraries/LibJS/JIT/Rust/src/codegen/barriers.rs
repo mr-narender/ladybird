@@ -63,6 +63,16 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         }
     }
 
+    /// Stores an input `offset` bytes into the new cell at `base`, without a write barrier (see
+    /// `PortableMacroAssembler::new_cell()`).
+    pub(super) fn store_input_in_new_cell(&mut self, base: Gpr, offset: i32, node: NodeId, index: usize) {
+        let slot = self.masm.new_cell(base).at(offset);
+        match self.input_value(node, index) {
+            InputValue::Constant(value) => self.store_value(&slot, value),
+            InputValue::Register(value) => self.masm.store64(&slot, value),
+        }
+    }
+
     /// Like `store_value_in_cell()`, for a constant value.
     pub(super) fn store_constant_value_in_cell(&mut self, slot: &Address, value: u64) {
         let address = StoreAddress::with_barrier(*slot, TakesBarrier);
@@ -72,20 +82,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         } else {
             self.masm.store_imm64(&address, value);
         }
-    }
-
-    /// Stores the address `pointer`, which is in another cell that this one keeps alive, into a field of a cell.
-    /// Clobbers the scratch register.
-    pub(super) fn store_pointer_in_cell(&mut self, field: &Address, pointer: Gpr) {
-        self.masm
-            .store64(&StoreAddress::with_barrier(*field, TakesBarrier), pointer);
-        self.dirty_card(field);
-    }
-
-    /// Stores null into a field of a cell that holds a pointer.
-    pub(super) fn store_null_pointer_in_cell(&mut self, field: &Address) {
-        self.masm
-            .store_imm64(&StoreAddress::with_barrier(*field, TakesBarrier), 0);
     }
 
     /// Stores the cell pointer `cell` to the compressed cell pointer field `field` of a cell, through `temp`, which may

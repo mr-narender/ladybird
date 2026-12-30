@@ -752,6 +752,7 @@ fn instanceof_depends_on_the_prototype_chain_of_the_target() {
                 bits: value::tagged(value::OBJECT_TAG) | function.test_address(),
                 cell: Some(function),
                 is_plain_object: false,
+                stable_shape: None,
                 intrinsic: None,
                 inline_executable: None,
                 typed_array: None,
@@ -1659,10 +1660,16 @@ pub(crate) mod property_access {
             (10, TypedArrayElement::Float32),
             (11, TypedArrayElement::Float64),
         ] {
+            let store = match element {
+                TypedArrayElement::Uint8Clamped => TypedArrayElement::Uint8,
+                _ => element,
+            };
+            let store = format!("StoreElementAt TypedArray({store:?})");
             assert!(
-                unprofiled.contains(&format!("StoreElementAt TypedArray({element:?})")),
+                unprofiled.contains(&format!("BranchElementsKind TypedArray({element:?})")),
                 "{unprofiled}"
             );
+            assert!(unprofiled.contains(&store), "{unprofiled}");
             snapshot.executables[0].feedback.keyed = snapshot.add(&[crate::snapshot::KeyedFeedbackSnapshot {
                 bits: 1 | (1 << (9 + kind)),
             }]);
@@ -1672,9 +1679,10 @@ pub(crate) mod property_access {
                 assert!(text.contains(name), "{text}");
             }
             assert!(
-                text.contains(&format!("StoreElementAt TypedArray({element:?})")),
+                text.contains(&format!("CheckElements TypedArray({element:?})")),
                 "{text}"
             );
+            assert!(text.contains(&store), "{text}");
             match element {
                 TypedArrayElement::Uint8Clamped => assert!(text.contains("Float64ToUint8Clamped"), "{text}"),
                 TypedArrayElement::Float32 | TypedArrayElement::Float64 => {
@@ -1857,7 +1865,10 @@ pub(crate) mod inlining {
         callee_snapshot.cell = CellId::from_address(0x200);
         callee_snapshot.function = Some(function);
         callee_snapshot.supports_legacy_arguments = !function.strict;
-        callee_snapshot.environment = Some(CellId::from_address(ENVIRONMENT));
+        callee_snapshot.function_fields = Some(crate::snapshot::FunctionFrameFields {
+            environment: CellId::from_address(ENVIRONMENT),
+            ..Default::default()
+        });
         snapshot.options.inlining = InliningLimits {
             always_inlined_instructions: 10,
             max_construct_instructions: 50,
@@ -1923,7 +1934,10 @@ pub(crate) mod inlining {
         add_program(&mut nested, &identity, test_layout());
         nested.executables[2].cell = CellId::from_address(0x300);
         nested.executables[2].function = Some(inner);
-        nested.executables[2].environment = Some(CellId::from_address(ENVIRONMENT));
+        nested.executables[2].function_fields = Some(crate::snapshot::FunctionFrameFields {
+            environment: CellId::from_address(ENVIRONMENT),
+            ..Default::default()
+        });
         nested.executables[0].closure_templates = nested.add(&[template(function.shared_data, 1)]);
         nested.executables[1].closure_templates = nested.add(&[template(inner.shared_data, 2)]);
         nested.options.inlining.always_inlined_instructions = 0;
@@ -2423,7 +2437,10 @@ pub(crate) mod inlining {
             let executable = &mut snapshot.executables[index];
             let function = executable.function.as_mut().unwrap();
             function.function = CellId::from_address(CALLEE_FUNCTION + (index as u64 - 1) * 0x100);
-            executable.environment = Some(CellId::from_address(ENVIRONMENT + (index as u64 - 1) * 0x100));
+            executable.function_fields = Some(crate::snapshot::FunctionFrameFields {
+                environment: CellId::from_address(ENVIRONMENT + (index as u64 - 1) * 0x100),
+                ..Default::default()
+            });
             executable.feedback.call = calls;
         }
         let text = dump(&optimized_graph(&snapshot), &test_layout());
@@ -3046,6 +3063,7 @@ fn captured_object_bindings_are_guarded_before_becoming_constants() {
             bits,
             cell: Some(object),
             is_plain_object: false,
+            stable_shape: None,
             intrinsic: None,
             inline_executable: None,
             typed_array: None,
@@ -3099,6 +3117,7 @@ fn captured_typed_arrays_use_guarded_fixed_lengths() {
             bits,
             cell: Some(object),
             is_plain_object: false,
+            stable_shape: None,
             intrinsic: None,
             inline_executable: None,
             has_instance: None,
@@ -3249,6 +3268,7 @@ mod globals {
                 inline_executable: None,
                 cell: None,
                 is_plain_object: false,
+                stable_shape: None,
                 intrinsic: None,
                 has_instance: None,
                 typed_array: None,

@@ -6,9 +6,7 @@
 
 //! Rust-owned CSS style value data.
 //!
-//! The C++ StyleValue subclasses keep their data in a Rust-owned, reference-counted
-//! [`StyleValueData`] allocation instead of C++ member variables. The layout of
-//! [`StyleValueData`] is exposed to C++
+//! A value is a reference-counted [`StyleValueData`] allocation. Its layout is exposed to C++
 //! through cbindgen so that hot accessors compile to inline field reads with no FFI call.
 
 use crate::css::style_value_arc::OwnedStyleValue;
@@ -738,16 +736,6 @@ impl RetainedStyleValueDataList {
 
     pub fn from_retained_values(values: Vec<RetainedStyleValueData>) -> Self {
         Self::from_iterator(values.into_iter())
-    }
-
-    /// Takes ownership of one strong reference to each value.
-    ///
-    /// # Safety
-    /// `values` must point to `length` strong references returned by `rust_style_value_retain`.
-    unsafe fn from_retained_pointers(values: *const *const StyleValueData, length: usize) -> Self {
-        Self::from_iterator(
-            (0..length).map(|i| unsafe { RetainedStyleValueData::from_retained_pointer(*values.add(i)) }),
-        )
     }
 }
 
@@ -1841,11 +1829,9 @@ pub(crate) const COUNTER_FUNCTION_COUNTERS: u8 = 1;
 
 /// The data of a single immutable CSS style value.
 ///
-/// Variant payload fields are read directly by the corresponding C++ StyleValue subclass, so
-/// changing a payload changes the C++ accessors reading it.
 /// The byte discriminant shares each variant's padding instead of preceding a separate union.
 #[repr(u8)]
-// NB: Variant payload fields are only read by C++ through the exposed layout.
+// NB: Some payload fields are only read by C++, through the exposed layout.
 #[derive(Clone, PartialEq)]
 pub enum StyleValueData {
     /// A CSS keyword. The value is the generated C++ `enum class Keyword : u16`, opaque to Rust.
@@ -1994,6 +1980,8 @@ pub enum StyleValueData {
     /// position values, the retained color stops, the repeating flag, an optional retained
     /// interpolation method and the color syntax.
     RadialGradient(StyleValueBox<RadialGradientPayload>),
+    /// image() with its retained color, an image of that color and any size.
+    ColorImage { color: RetainedStyleValueData },
     /// A url() image. The resource context is snapshotted into computed images so a later C++
     /// wrapper can remain a lazy consumer adapter. Loading state stays on the C++ side.
     Image(StyleValueBox<ImagePayload>),
@@ -2992,6 +2980,36 @@ pub const FILTER_KIND_HUE_ROTATE: u8 = 2;
 pub const FILTER_KIND_COLOR: u8 = 3;
 
 impl StyleValueData {
+    /// A color function in the modern syntax with these channels, followed by the alpha value.
+    pub fn absolute_color(color_type: u8, components: [Self; 4]) -> Self {
+        let [channel_0, channel_1, channel_2, alpha] =
+            components.map(|component| RetainedStyleValueData::from_arc(shared_style_value(component)));
+        Self::ColorFunction(StyleValueBox::new(ColorFunctionPayload {
+            color_base: ColorBase {
+                has_color_type: true,
+                color_type,
+                color_syntax: crate::css::value_codes::COLOR_SYNTAX_MODERN,
+            },
+            has_name: false,
+            channel_0,
+            channel_1,
+            channel_2,
+            alpha,
+            name: CssString::none(),
+            origin_color: RetainedStyleValueData::none(),
+        }))
+    }
+
+    /// A number, or the none keyword of a missing color component.
+    pub fn number_or_none(value: Option<f64>) -> Self {
+        match value {
+            Some(value) => Self::Number { value },
+            None => Self::Keyword {
+                keyword: crate::css::css_enums::keyword::NONE,
+            },
+        }
+    }
+
     /// The shared prefix of every color variant.
     pub fn color_base(&self) -> Option<&ColorBase> {
         match self {
@@ -3170,7 +3188,7 @@ impl StyleValueData {
                     values(&[percentage]);
                 }
             }
-            Self::ContrastColor { color, .. } => values(&[color]),
+            Self::ContrastColor { color, .. } | Self::ColorImage { color } => values(&[color]),
             Self::LightDark(light_dark) => values(&[&light_dark.light, &light_dark.dark]),
             Self::Superellipse { parameter } => values(&[parameter]),
             Self::ScrollbarColor(scrollbar) => values(&[&scrollbar.thumb_color, &scrollbar.track_color]),
@@ -3278,15 +3296,20 @@ impl StyleValueData {
 }
 
 impl StyleValueData {
-    /// Whether this is an `<image>` value: a URL image, an `image-set()` or a gradient.
+    /// Whether this is an `<image>` value: a URL image, an `image-set()`, a gradient or an `image()` of a color.
     pub fn is_image(&self) -> bool {
+        matches!(self, Self::Image { .. } | Self::ImageSet { .. }) || self.is_generated_image()
+    }
+
+    /// Whether this is an `<image>` that paints from the style alone, without anything to load: a gradient or an
+    /// `image()` of a color.
+    pub fn is_generated_image(&self) -> bool {
         matches!(
             self,
-            Self::Image { .. }
-                | Self::ImageSet { .. }
-                | Self::LinearGradient { .. }
+            Self::LinearGradient { .. }
                 | Self::RadialGradient { .. }
                 | Self::ConicGradient { .. }
+                | Self::ColorImage { .. }
         )
     }
 }
@@ -3460,6 +3483,7 @@ impl StyleValueData {
                 hasher.write_u8(payload.url_type);
             }
             Self::ImageSet(payload) => payload.hash(hasher),
+            Self::ColorImage { color } => color.hash(hasher),
             Self::Easing(payload) => payload.hash(hasher),
             Self::Cursor(payload) => payload.hash(hasher),
             Self::GridTrackSizeList(payload) => payload.hash(hasher),
@@ -3540,40 +3564,6 @@ impl Hash for StyleValueData {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_create_keyword(keyword: u16) -> *const StyleValueData {
-    StyleValueArc::into_raw(shared_style_value(StyleValueData::Keyword { keyword }))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_create_number(value: f64) -> *const StyleValueData {
-    StyleValueArc::into_raw(shared_style_value(StyleValueData::Number { value }))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_create_length(value: f64, unit: u8) -> *const StyleValueData {
-    StyleValueArc::into_raw(shared_style_value(StyleValueData::Length { value, unit }))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_create_percentage(value: f64) -> *const StyleValueData {
-    StyleValueArc::into_raw(shared_style_value(StyleValueData::Percentage { value }))
-}
-
-/// Takes ownership of one strong reference to each of the numerator and denominator.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_create_ratio(
-    numerator: OwnedStyleValue,
-    denominator: OwnedStyleValue,
-) -> *const StyleValueData {
-    StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::Ratio(StyleValueBox::new(
-        RatioPayload {
-            numerator: RetainedStyleValueData::from_arc(numerator.into_arc()),
-            denominator: RetainedStyleValueData::from_arc(denominator.into_arc()),
-        },
-    ))))
-}
-
 /// Takes ownership of one strong reference to each track size.
 pub(crate) unsafe fn style_value_create_grid_track_size_list(
     track_sizes: *const *const StyleValueData,
@@ -3615,21 +3605,6 @@ pub extern "C" fn rust_style_value_create_guaranteed_invalid() -> *const StyleVa
     StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::GuaranteedInvalid))
 }
 
-/// Takes ownership of one strong reference to each of the `length` values.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn rust_style_value_create_value_list(
-    values: *const *const StyleValueData,
-    length: usize,
-    separator: u8,
-    collapsible: bool,
-) -> *const StyleValueData {
-    StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::ValueList {
-        values: unsafe { RetainedStyleValueDataList::from_retained_pointers(values, length) },
-        separator,
-        collapsible,
-    }))
-}
-
 /// An unresolved value of the borrowed token source, which keeps its text as it is written.
 pub(crate) fn unresolved_style_value_from_source(
     token_source: TokenizerInput<'_>,
@@ -3646,39 +3621,6 @@ pub(crate) fn unresolved_style_value_from_source(
         false,
         RetainedStyleValueData::none(),
     ))
-}
-
-/// Takes ownership of one strong reference to each non-null value and one leaked reference to
-/// the name when present.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn rust_style_value_create_color_function(
-    has_color_type: bool,
-    color_type: u8,
-    color_syntax: u8,
-    channel_0: OwnedStyleValue,
-    channel_1: OwnedStyleValue,
-    channel_2: OwnedStyleValue,
-    alpha: OwnedStyleValue,
-    has_name: bool,
-    name: usize,
-    origin_color: OwnedStyleValue,
-) -> *const StyleValueData {
-    StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::ColorFunction(StyleValueBox::new(
-        ColorFunctionPayload {
-            color_base: ColorBase {
-                has_color_type,
-                color_type,
-                color_syntax,
-            },
-            channel_0: RetainedStyleValueData::from_arc(channel_0.into_arc()),
-            channel_1: RetainedStyleValueData::from_arc(channel_1.into_arc()),
-            channel_2: RetainedStyleValueData::from_arc(channel_2.into_arc()),
-            alpha: RetainedStyleValueData::from_optional_arc(alpha.into_option()),
-            has_name,
-            name: unsafe { CssString::from_leaked_raw(name) },
-            origin_color: RetainedStyleValueData::from_optional_arc(origin_color.into_option()),
-        },
-    ))))
 }
 
 /// # Safety
@@ -3701,12 +3643,6 @@ pub extern "C" fn rust_style_value_release(value: OwnedStyleValue) {
 /// The addresses are compared first because a shared allocation is the common case, and the values
 /// otherwise: two allocations built from the same declaration are equal, and a caller holding a
 /// freshly computed one has no way to know that from the pointer alone. Null stands for no value.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_equals(first: Option<&StyleValueData>, second: Option<&StyleValueData>) -> bool {
-    optional_style_values_equal(first, second)
-}
-
-/// `rust_style_value_equals` for two handles.
 pub fn retained_style_values_equal(first: &RetainedStyleValueData, second: &RetainedStyleValueData) -> bool {
     optional_style_values_equal(first.optional_data(), second.optional_data())
 }

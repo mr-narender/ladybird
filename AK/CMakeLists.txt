@@ -197,10 +197,3 @@ if (ENABLE_INSTALL_HEADERS)
 endif()
 
 test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME ak IN libhttp_rust)
-test_rust_crate(
-    MANIFEST_PATH ../Libraries/LibAllocator/FFI/Cargo.toml
-    CRATE_NAME allocator_ffi
-    IN ak_ffi
-    FEATURES ${ak_ffi_features}
-)
-test_rust_crate(MANIFEST_PATH ../Libraries/LibAllocator/Cargo.toml CRATE_NAME liballocator IN allocation_replay)

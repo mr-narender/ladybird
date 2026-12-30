@@ -23,6 +23,7 @@
 #include <UI/Qt/Application.h>
 #include <UI/Qt/BackgroundTabLoader.h>
 #include <UI/Qt/BrowserWindow.h>
+#include <UI/Qt/CardDialog.h>
 #include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/DevToolsBanner.h>
@@ -702,6 +703,9 @@ void BrowserWindow::update_extension_shortcuts()
             continue;
         }
         auto* shortcut = new QShortcut(sequence, this, [this, key] { activate_extension_command(key); });
+        // The play/pause button can arrive as either of these two keys.
+        if (sequence[0].key() == Qt::Key_MediaPlay && !reserved.contains(QKeySequence(Qt::Key_MediaTogglePlayPause)))
+            shortcut->setKeys({ sequence, QKeySequence(Qt::Key_MediaTogglePlayPause) });
         shortcut->setAutoRepeat(false);
         m_extension_shortcuts.append(shortcut);
     }
@@ -914,6 +918,7 @@ void BrowserWindow::on_devtools_disabled()
 Tab& BrowserWindow::new_tab_from_url(URL::URL const& url, Web::HTML::ActivateTab activate_tab, TabLocation location)
 {
     auto& tab = create_new_tab(activate_tab, location);
+    m_tabs_container->prepare_hidden_tab_for(tab, url);
     tab.navigate(url);
     return tab;
 }
@@ -933,6 +938,16 @@ void BrowserWindow::open_new_tab(TabLocation location, bool allow_scripts_to_clo
 
 void BrowserWindow::duplicate_tab(Tab& source_tab, Web::HTML::ActivateTab activate_tab, Optional<i32> history_step)
 {
+    // A restored tab can still be waiting for its first view. Retry before reading its
+    // history and copying its state, including the extension values kept for the retry.
+    if (source_tab.is_loaded() && source_tab.view().view_id() == 0) {
+        source_tab.view().reload();
+        if (source_tab.view().view_id() == 0) {
+            show_notice_dialog(this, "Duplicate Tab", "Could not duplicate the tab", "Try reloading the original tab first.");
+            return;
+        }
+    }
+
     // A tab that hasn't loaded keeps its history in the session store.
     Optional<WebView::SessionHistorySnapshot> history;
     if (source_tab.is_loaded() && !source_tab.view().deferred_first_load().has_value())
@@ -952,7 +967,22 @@ void BrowserWindow::duplicate_tab(Tab& source_tab, Web::HTML::ActivateTab activa
             fallback_url = WebView::display_url_for_session_history_entry(*top_level_entry);
     }
 
-    auto& duplicate = create_new_tab(activate_tab, TabLocation::after_tab(source_tab));
+    auto batch = batch_reports_to_hub();
+    InitialTabState state;
+    if (auto source_id = source_tab.last_view_id(); !history_step.has_value() && source_id.has_value())
+        state.duplicate = Hub::TabToDuplicate { *source_id, !source_tab.is_loaded() };
+    cancel_window_close_preflight();
+    // A retry only has the source view ID. If the source closes first, the new tab
+    // would get its history without its session storage or extension values.
+    bool copying_tab_state = state.duplicate.has_value();
+    auto* tab = new Tab(this, {}, AK::move(state));
+    if (copying_tab_state && !tab->view().view_id()) {
+        delete tab;
+        show_notice_dialog(this, "Duplicate Tab", "Could not duplicate the tab", "Try duplicating the tab again.");
+        return;
+    }
+    auto& duplicate = insert_new_tab(*tab, activate_tab, TabLocation::after_tab(source_tab), {});
+    m_tabs_container->prepare_hidden_tab_for(duplicate, fallback_url);
     if (!history.has_value() || duplicate.view().restore_session_history_from_snapshot(history.release_value()).is_error())
         duplicate.navigate(fallback_url);
 }
@@ -1035,6 +1065,7 @@ Tab& BrowserWindow::create_restored_tab(RestoredSessionTab const& restored, int 
         set_current_tab(tab);
     m_tabs_container->insert_tab(index, tab, "New Tab");
     initialize_tab(tab);
+    m_tabs_container->prepare_hidden_tab_for(*tab, restored.url);
 
     auto history = session().load_tab_history(restored.tab_id);
     if (!history.has_value() || tab->view().restore_session_history_from_snapshot(history.release_value()).is_error())
@@ -1112,10 +1143,62 @@ bool BrowserWindow::has_chrome_in_titlebar()
     return use_native_macos_window_controls() || uses_client_side_decorations();
 }
 
-Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocation location, Optional<SessionStore::ReopenedTab> reopened)
+Optional<u64> BrowserWindow::restore_closed_session_for_extension(RecentlyClosedSessionUnit const& closed, Function<void(Optional<SessionWindowGeometry> const&)> const& present)
+{
+    if (!m_session_window_id.has_value() || m_closing_for_hub || static_cast<size_t>(tab_count()) + closed.tab_count > WebView::WindowReport::max_view_count)
+        return {};
+
+    // Leave the entire entry available for a retry if even one of its views can't be created.
+    Vector<NonnullOwnPtr<Tab>> prepared;
+    prepared.ensure_capacity(closed.tab_count);
+    for (size_t i = 0; i < closed.tab_count; ++i) {
+        auto tab = make<Tab>(this, Optional<u64> {}, InitialTabState { .wait_for_window_report = true });
+        if (!tab->view().view_id())
+            return {};
+        prepared.unchecked_append(AK::move(tab));
+    }
+
+    SessionStore::WindowRestore restore { *m_session_window_id, closed.tab_count };
+    if (!closed.was_window) {
+        auto index = tab_count();
+        if (closed.source_window_id == m_session_window_id && closed.source_tab_index.has_value())
+            index = static_cast<int>(clamp(*closed.source_tab_index, 0, static_cast<i64>(index)));
+        restore.insertion_index = constrain_insertion_index(index, closed.pinned);
+    }
+    auto result = session().take_closed_unit(closed.id, restore);
+    if (result.is_error() || !result.value().has_value())
+        return {};
+
+    auto& unit = *result.value();
+    cancel_window_close_preflight();
+    // The empty window report gives the Hub the key for the window's saved values.
+    // Send the next report only when the whole set of tabs is in place.
+    present(unit.geometry);
+    if (unit.extension_values)
+        restore_extension_values(*unit.extension_values);
+    auto batch = batch_reports_to_hub();
+    auto* active_tab = prepared[unit.active_tab_index].ptr();
+    for (size_t i = 0; i < unit.tabs.size(); ++i) {
+        auto& saved = unit.tabs[i];
+        auto& tab = *prepared[i].leak_ptr();
+        tab.set_session_tab_id(*saved.tab_id);
+        tab.set_pinned(saved.pinned);
+        if (saved.extension_values)
+            saved.extension_values->restore(tab.view().view_id());
+        auto location = restore.insertion_index.has_value() ? TabLocation::at_index(static_cast<int>(*restore.insertion_index)) : TabLocation::end();
+        insert_new_tab(tab, Web::HTML::ActivateTab::No, location, {});
+        m_tabs_container->prepare_hidden_tab_for(tab, saved.active_url);
+        if (!saved.history.has_value() || tab.view().restore_session_history_from_snapshot(saved.history.release_value()).is_error())
+            tab.navigate(saved.active_url);
+    }
+    activate_tab(tab_index(active_tab));
+    return active_tab->view().view_id();
+}
+
+Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocation location, InitialTabState state, Optional<SessionStore::ReopenedTab> reopened)
 {
     cancel_window_close_preflight();
-    return insert_new_tab(*new Tab(this), activate_tab, location, AK::move(reopened));
+    return insert_new_tab(*new Tab(this, {}, AK::move(state)), activate_tab, location, AK::move(reopened));
 }
 
 Tab& BrowserWindow::create_deferred_tab(Variant<URL::URL, Web::HTML::PreparedNavigationDescriptor> first_load, TabLocation location)
@@ -1183,8 +1266,8 @@ Tab& BrowserWindow::insert_new_tab(Tab& new_tab, Web::HTML::ActivateTab activate
         insertion_index = location.index();
         break;
     }
-    // A new tab is unpinned, so it never lands inside the pinned group.
-    m_tabs_container->insert_tab(constrain_insertion_index(insertion_index, false), tab, "New Tab");
+    // A restored tab can already be pinned.
+    m_tabs_container->insert_tab(constrain_insertion_index(insertion_index, tab->is_pinned()), tab, "New Tab");
 
     if (activate_tab == Web::HTML::ActivateTab::Yes)
         m_tabs_container->set_current_tab(tab);
@@ -1535,6 +1618,33 @@ void BrowserWindow::close_tab_without_keeping_it(int index)
     (void)close_tab(index, SessionStore::KeepForReopening::No);
 }
 
+static RefPtr<SavedSessionValues> keep_session_values(u64 source, bool is_window)
+{
+    auto* hub = HubConnection::the_if_connected();
+    if (!hub || !has_loaded_extensions())
+        return nullptr;
+    hub->async_extension_keep_session_values(source, is_window);
+    return adopt_ref(*new SavedSessionValues(source, [source, is_window](Optional<u64> destination) {
+        if (auto* connection = HubConnection::the_if_connected())
+            connection->async_extension_release_session_values(source, is_window, destination);
+    }));
+}
+
+static RefPtr<SavedSessionValues> keep_tab_values(Tab& tab)
+{
+    // A discarded tab or a tab waiting for a retry still has its saved values.
+    if (!tab.is_loaded() || tab.view().view_id() == 0)
+        return tab.deferred_extension_values();
+    return keep_session_values(tab.view().view_id(), false);
+}
+
+void BrowserWindow::restore_extension_values(SavedSessionValues& values)
+{
+    // Give the Hub the window's key before the first tab makes the window visible to extensions.
+    report_window_to_hub();
+    values.restore(hub_window_key());
+}
+
 bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for_reopening, CloseForExtension for_extension)
 {
     // The window's download prompt runs an event loop. Removing its last tab here
@@ -1562,6 +1672,10 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
         return false;
     if (stop_downloads && m_tabs_container->count() == 1)
         stop_downloads();
+    // Save extension values before reporting the removal of the view to the Hub.
+    RefPtr<SavedSessionValues> extension_values;
+    if (keep_for_reopening == SessionStore::KeepForReopening::Yes && tab->session_tab_id().has_value())
+        extension_values = keep_tab_values(*tab);
     {
         auto batch = batch_reports_to_hub();
         // An extension can name the tab to select on close. It may have moved or closed since
@@ -1582,6 +1696,7 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
             .tab_id = *session_tab_id,
             .closed_at = UnixDateTime::now(),
             .keep_for_reopening = keep_for_reopening,
+            .extension_values = AK::move(extension_values),
         };
         if (auto result = session().tab_closed(AK::move(closed)); result.is_error())
             dbgln("Unable to record the closed tab in the session store: {}", result.error());
@@ -1590,7 +1705,7 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
     }
     Application::the().update_reopen_recently_closed_actions();
     if (auto* hub = HubConnection::the_if_connected(); hub && is_private() == WebView::IsPrivate::No)
-        hub->async_closed_tabs_changed();
+        hub->async_closed_sessions_changed();
     tab->deleteLater();
 
     if (m_tabs_container->count() == 0) {
@@ -1630,12 +1745,13 @@ void BrowserWindow::discard_tab(Tab& tab, u64 generation)
     DeferredTab deferred_tab {
         .session_tab_id = *tab.session_tab_id(),
         .url = tab.url(),
-        .title = tab.title(),
+        .title = tab.page_title(),
         .favicon = tab.favicon(),
         .history = history.release_value(),
         .discarded_tab_state_id = discarded_tab_state_id,
         .allow_scripts_to_close = tab.view().allows_scripts_to_close(),
         .first_load = {},
+        .extension_values = keep_tab_values(tab),
     };
     auto* discarded_tab = new Tab(this, AK::move(deferred_tab));
     discarded_tab->set_needs_attention(tab.needs_attention());
@@ -2045,6 +2161,7 @@ void BrowserWindow::update_chrome_style()
 {
     if (auto* panel = m_tabs_container->extension_side_panel())
         panel->update_chrome_style();
+    update_extension_side_panel_header();
     menuBar()->setStyleSheet(ChromeStyle::menu_bar_style_sheet(Theme::chrome_palette(*this)));
     if (m_ladybird_menu_zoom_row)
         m_ladybird_menu_zoom_row->update_style();
@@ -2823,7 +2940,7 @@ void BrowserWindow::update_extension_side_panel_header()
         return;
     auto tab_id = m_current_tab ? Optional<u64> { m_current_tab->view().view_id() } : Optional<u64> {};
     auto const& state = extension_action_state(*sidebar, tab_id);
-    panel->set_header(qstring_from_ak_string(state.title), icon_of_extension_action(state));
+    panel->set_header(qstring_from_ak_string(state.title), icon_of_extension_action(state, panel->palette().color(QPalette::Window)));
 }
 
 void BrowserWindow::close_extension_side_panel(ExtensionSidePanel& panel)
@@ -3074,6 +3191,11 @@ void BrowserWindow::closeEvent(QCloseEvent* event)
         return;
     }
 
+    // Keep window values before a closing report can remove its last live tab from the Hub.
+    RefPtr<SavedSessionValues> window_values;
+    if (m_session_window_id.has_value() && m_is_private == WebView::IsPrivate::No)
+        window_values = keep_session_values(hub_window_key(), true);
+
     // NB: The Hub hears that the window closes before its tabs do, so that it tells extensions why they closed.
     m_closing_for_hub = true;
     report_window_to_hub();
@@ -3108,14 +3230,22 @@ void BrowserWindow::closeEvent(QCloseEvent* event)
             .window_id = *m_session_window_id,
             .active_tab_index = active_tab_index,
             .closed_at = UnixDateTime::now(),
+            .extension_values = AK::move(window_values),
         };
+        for (int i = 0; i < m_tabs_container->count(); ++i) {
+            auto* tab = m_tabs_container->tab(i);
+            if (auto id = tab->session_tab_id(); id.has_value()) {
+                if (auto values = keep_tab_values(*tab))
+                    closing.tab_extension_values.set(*id, AK::move(values));
+            }
+        }
         if (auto result = session().window_closing(AK::move(closing)); result.is_error())
             dbgln("Unable to record the closing window in the session store: {}", result.error());
         for (int i = 0; i < m_tabs_container->count(); ++i)
             m_tabs_container->tab(i)->clear_session_tab_id();
         Application::the().update_reopen_recently_closed_actions();
         if (auto* hub = HubConnection::the_if_connected(); hub && is_private() == WebView::IsPrivate::No)
-            hub->async_closed_tabs_changed();
+            hub->async_closed_sessions_changed();
     }
 }
 

@@ -597,6 +597,13 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, Nonnull
         update_location_icon();
     };
 
+    m_omnibox.on_extension_input_accepted = [this] {
+        clearFocus();
+        setText(m_url.has_value() ? display_url() : QString {});
+        setCursorPosition(0);
+        emit focus_return_requested();
+    };
+
     m_omnibox.on_commit = [this](String const& committed_text) {
         auto destination_kind = m_omnibox.destination_kind_for_last_commit();
         auto input_text = qstring_from_ak_string(committed_text);
@@ -1037,8 +1044,7 @@ void LocationEdit::focusInEvent(QFocusEvent* event)
         return;
     }
 
-    m_focused_by_mouse = event->reason() == Qt::MouseFocusReason;
-    auto should_defer_full_url = m_focused_by_mouse
+    auto should_defer_full_url = event->reason() == Qt::MouseFocusReason
         && m_url.has_value()
         && text() == display_url();
 
@@ -1124,7 +1130,7 @@ void LocationEdit::show_focus_ring()
 // While the field lists suggestions, it is part of their surface, and the ring goes around the whole surface instead.
 qreal LocationEdit::focus_ring_opacity_while_editing() const
 {
-    return m_focused_by_mouse || property("autocompleteOpen").toBool() ? 0 : 1;
+    return property("autocompleteOpen").toBool() ? 0 : 1;
 }
 
 void LocationEdit::animate_focus_ring()
@@ -1202,6 +1208,10 @@ void LocationEdit::apply_text_editing_command(Web::TextEditingCommand const& com
 
 void LocationEdit::keyPressEvent(QKeyEvent* event)
 {
+    if (event->key() == Qt::Key_Delete && event->modifiers() == Qt::ShiftModifier && m_omnibox.delete_selected_suggestion()) {
+        event->accept();
+        return;
+    }
     if (handle_native_text_editing_key(*event))
         return;
 #ifdef AK_OS_MACOS
@@ -1509,6 +1519,11 @@ void LocationEdit::update_editing_icon()
     auto muted = Theme::chrome(*this).muted;
     if (icon.kind == WebView::Omnibox::EditingIcon::Kind::Search) {
         m_leading_icon_button->setIcon(create_chrome_icon(ChromeIcon::Search, muted));
+        return;
+    }
+
+    if (icon.kind == WebView::Omnibox::EditingIcon::Kind::Extension) {
+        m_leading_icon_button->setIcon(create_chrome_icon(ChromeIcon::Extensions, muted));
         return;
     }
 

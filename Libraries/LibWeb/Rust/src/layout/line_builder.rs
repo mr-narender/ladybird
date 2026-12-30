@@ -174,8 +174,6 @@ pub(crate) struct LineBuilder<'builder, 'context> {
     /// The outside markers that the first line box this builder lays out contributes to.
     outside_marker_line: Option<block_formatting_context::OutsideMarkerLine>,
     unbreakable_run_inline_size_interrupted_by_float: CssPixels,
-    /// The advance of the preserved white space that a line is breaking at, which hangs at the end of that line.
-    hanging_whitespace_inline_size: CssPixels,
     /// The end edges of the inline boxes that end with the white space a line is breaking at, which stay on that line.
     end_edges_of_whitespace_at_break: CssPixels,
     /// How many lines from the first are known to hold no content, while no line is known to: Every line until the
@@ -282,10 +280,9 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
             nodes_with_edges_of_collapsed_whitespace: Vec::new(),
             outside_marker_line: context.parent.pending_outside_marker_line(),
             unbreakable_run_inline_size_interrupted_by_float: CssPixels::default(),
-            hanging_whitespace_inline_size: CssPixels::default(),
             end_edges_of_whitespace_at_break: CssPixels::default(),
             lines_known_to_hold_no_content: Some(0),
-            text_indentation: inline_formatting_context::TextIndentation::of(style, containing_inline_size),
+            text_indentation: inline_formatting_context::TextIndentation::of(context, containing_inline_size),
             direction: style.direction(),
             may_justify_lines: may_justify_lines(style),
             plaintext_direction_of_next_content: None,
@@ -556,9 +553,16 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
             self.lines_known_to_hold_no_content = holds_no_content.then_some(checked + 1);
         }
         let is_first_formatted_line = !self.is_continuation && self.lines_known_to_hold_no_content.is_some();
+        // NB: The lines that a block-level box ends count as ended by a forced break. Lines that nothing fit on beside a
+        //     float can come between that line and this one.
+        let follows_forced_break_or_block = forced == ForcedBreak::Yes
+            || (0..line_index)
+                .rev()
+                .find(|&index| self.line(index).counts_toward_widows_and_orphans())
+                .is_some_and(|index| self.line(index).has_forced_break);
         let indent = self
             .text_indentation
-            .indent_of_line(is_first_formatted_line, forced == ForcedBreak::Yes);
+            .indent_of_line(is_first_formatted_line, follows_forced_break_or_block);
         {
             let mut line = self.line_mut(line_index);
             line.original_available_inline_size = self.available_inline_size_for_current_line;
@@ -644,6 +648,11 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
             // Only floats can force us past this line. Otherwise the next item goes
             // here even if it overflows, and its size at the new position does not matter.
             if !intrusions.intrudes() {
+                break;
+            }
+            // NB: A line stays where a forced break starts it if the block container doesn't wrap, as its first line
+            //     does. Content that wraps itself can still move down when it's placed.
+            if forced == ForcedBreak::Yes && self.containing_style().text_wrap_mode() != text_wrap_mode::WRAP {
                 break;
             }
             if let AvailableSize::Definite(width) = self.context().input.available_space.inline_size
@@ -760,7 +769,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
     }
 
     pub(crate) fn break_if_needed(&mut self, next_item_inline_size: CssPixels) -> bool {
-        if !self.should_break(next_item_inline_size, false) {
+        if !self.needs_break(next_item_inline_size, false) {
             return false;
         }
         self.break_line(ForcedBreak::No, None, Some(next_item_inline_size));
@@ -774,7 +783,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         next_item_inline_size: CssPixels,
         size_at: &mut dyn FnMut(CssPixels) -> CssPixels,
     ) -> bool {
-        if !self.should_break(next_item_inline_size, false) {
+        if !self.needs_break(next_item_inline_size, false) {
             return false;
         }
         self.break_line_sized_by(ForcedBreak::No, None, Some(next_item_inline_size), Some(size_at));
@@ -782,7 +791,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
     }
 
     pub(crate) fn break_if_needed_before_overflow_breakable_item(&mut self, next_item_inline_size: CssPixels) -> bool {
-        if !self.should_break(next_item_inline_size, true) {
+        if !self.needs_break(next_item_inline_size, true) {
             return false;
         }
         self.break_line(ForcedBreak::No, None, None);
@@ -1569,7 +1578,8 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         candidate.max(self.context().block_axis_float_clearance())
     }
 
-    fn should_break(&mut self, next_item_inline_size: CssPixels, can_break_inside_item: bool) -> bool {
+    /// Whether the line has to break for the next content to fit.
+    pub(crate) fn needs_break(&mut self, next_item_inline_size: CssPixels, can_break_inside_item: bool) -> bool {
         // Check the line and read its extent together. If it already has content, its
         // width alone decides whether to break, even if the item can itself break.
         if let Some(line) = self.context().line_data().line_boxes.last()
@@ -2329,9 +2339,23 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         }
         line.reorder_bidi_fragments(self.context());
         line.measure_hanging_spaces();
+        line.measure_hanging_preserved_spaces(|style_source| {
+            self.context().style(style_source).text_wrap_mode() == text_wrap_mode::WRAP
+        });
         if let Some(inline_size) = composition_inline_size {
             line.compress_to_inline_size(inline_size);
         }
+        // NB: Before a soft wrap, all of the preserved spaces hang. Before a forced break or the end of the block, only
+        //     what doesn't fit of them does.
+        let preserved = line.hanging_preserved_space_inline_size;
+        let hanging = if line.ends_in_soft_wrap() {
+            preserved
+        } else if let AvailableSize::Definite(available) = line.original_available_inline_size {
+            preserved.min((line.inline_length - available).max(CssPixels::default()))
+        } else {
+            CssPixels::default()
+        };
+        line.hanging_space_inline_size += hanging;
 
         let current_line_block_size = if line.inline_length_before_block_ellipsis.is_some() {
             line.visible_fragments()
@@ -2471,21 +2495,17 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
             marker.block_offset += block_offset + current_block_offset + shift;
         }
         {
-            // NB: An inline box after preserved white space that hangs at the end of the line comes after that white
-            //     space, even though the line's inline length doesn't count it.
-            let hanging_whitespace_inline_size = self.hanging_whitespace_inline_size;
             let fragments_are_mirrored = self.context().atomic_items_are_right_to_left;
             let mut line = self.line_mut(line_index);
             let content_inline_length = line.inline_length;
             let indent = line.indent;
             let is_right_to_left = line.direction == direction::RTL;
             for strut in &mut line.inline_box_struts {
-                let line_end = content_inline_length + hanging_whitespace_inline_size;
-                let offset = strut.inline_offset.min(line_end);
+                let offset = strut.inline_offset.min(content_inline_length);
                 // NB: A box between two fragments sits between them as they're laid out, which is in logical order
                 //     unless the fragments are mirrored, and moved by the line's indent as they are. A box at either
                 //     end of a right-to-left line is at that end in the line's own direction.
-                let is_at_line_edge = offset <= indent || offset >= line_end;
+                let is_at_line_edge = offset <= indent || offset >= content_inline_length;
                 strut.inline_offset = marker_inline_offset
                     + if is_right_to_left && (fragments_are_mirrored || is_at_line_edge) {
                         content_inline_length - offset
@@ -3335,6 +3355,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
             }
         }
         self.current_block_offset = self.current_block_offset.max(clearance);
+        self.recalculate_available_space();
     }
 
     /// Gives the whitespace that a line break before it dropped from the start of the current line to the end of the
@@ -3365,10 +3386,6 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
 
     pub(crate) fn current_block_offset(&self) -> CssPixels {
         self.current_block_offset
-    }
-
-    pub(crate) fn set_hanging_whitespace_inline_size(&mut self, inline_size: CssPixels) {
-        self.hanging_whitespace_inline_size = inline_size;
     }
 
     pub(crate) fn set_end_edges_of_whitespace_at_break(&mut self, inline_size: CssPixels) {

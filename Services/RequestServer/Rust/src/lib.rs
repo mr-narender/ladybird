@@ -249,6 +249,7 @@ mod entry {
         let guess_mime_type = ffi_options.guess_mime_type;
         let options = Options {
             stats_log,
+            disk_cache_initialization_failed: disk_cache_mode.is_some() && disk_cache.is_none(),
             disk_cache,
             certificate_path: (!certificate_path.is_empty())
                 .then(|| CString::new(certificate_path).ok())
@@ -280,6 +281,12 @@ mod entry {
         // NB: The sandbox goes in before the runtime starts its threads, since Landlock only confines threads that
         //     start after it is applied.
         apply_sandbox(ffi_options, &substituted_files, disk_cache_directory.as_deref())?;
+
+        #[cfg(windows)]
+        {
+            tls::read_certificates_of_system_ahead();
+            crate::dns::prepare_system_resolver();
+        }
 
         // SAFETY: The caller promises that the bytes are readable.
         let mach_server_name = unsafe { ffi_options.mach_server_name.to_string() };

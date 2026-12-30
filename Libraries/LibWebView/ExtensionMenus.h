@@ -30,11 +30,17 @@ Vector<ExtensionMenu> menus_for(ViewImplementation&, ContextMenuRequest&, Option
 // The items for the menu of the tab itself or, given an extension ID, of its toolbar button.
 WEBVIEW_API Vector<ExtensionMenu> tab_menu_for(ViewImplementation&, u64 request_id, Optional<StringView> button_of = {});
 
+// The tools supplied by extensions for the active tab of a window.
+WEBVIEW_API Vector<ExtensionMenu> tools_menu_for(ViewImplementation&, u64 request_id);
+
 // The items of a bookmark or folder. The view determines the window's private browsing mode.
 WEBVIEW_API Vector<ExtensionMenu> bookmark_menu_for(ViewImplementation&, u64 request_id, StringView bookmark_id);
 
 // Rebuild the extension's part of an open menu for menus.refresh().
 void refresh(Extension const&);
+
+// Fill in newly decoded icons without picking up edits made since the menu opened.
+void icons_did_change(Extension const&);
 
 // The user clicked the item with the ID in the last context menu of the view, with the keyboard modifiers as the bits of
 // Web::UIEvents::KeyModifier, which fires menus.onClicked in the pages of its extension.

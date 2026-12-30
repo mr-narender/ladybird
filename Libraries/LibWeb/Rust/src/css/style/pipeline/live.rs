@@ -1329,6 +1329,7 @@ impl Live {
                     }
                 }
                 // An element arriving is restyled with its descendants.
+                ElementChange::Text(argument) => add_trigger(by_element, node, Trigger::Text(argument)),
                 ElementChange::State(fact) => add_trigger(by_element, node, Trigger::State(fact)),
                 ElementChange::Feature(feature) => {
                     match feature {
@@ -2051,6 +2052,7 @@ impl Live {
             ElementChange::Id(old, new) => [old, new]
                 .into_iter()
                 .all(|id| id.is_none() || untested(Trigger::Id(id))),
+            ElementChange::Text(argument) => untested(Trigger::Text(argument)),
             ElementChange::State(fact) => untested(Trigger::State(fact)),
             ElementChange::Relations { .. } => false,
             ElementChange::Feature(feature) => match feature {
@@ -2845,6 +2847,7 @@ fn trigger_order(trigger: Trigger) -> (u8, u32) {
             (12 + kind * 4 + u8::from(of_type) * 2 + u8::from(from_end), atom)
         }
         Trigger::Relative(query) => (28, query),
+        Trigger::Text(argument) => (29, argument.0),
     }
 }
 
@@ -3700,7 +3703,8 @@ impl<'a> Follower<'a> {
                         anchors
                             .chain_keys_carried
                             .entry(reached)
-                            .or_insert_with(|| self.chain_keys_carried(row))[word]
+                            .or_insert_with(|| self.map.queries_with_chain_keys_among(&unordered_triggers_of(row)))
+                            [word]
                             & bit
                             != 0
                     }
@@ -3711,25 +3715,6 @@ impl<'a> Follower<'a> {
                 }
             }
         }
-    }
-
-    /// The queries an element with the facts `row` carries a key of the argument chain of, or that
-    /// name no keys, as bits by query.
-    fn chain_keys_carried(&self, row: ProjectionRow<'_>) -> SmallVec<[u64; 1]> {
-        let triggers = unordered_triggers_of(row);
-        let mut carried: SmallVec<[u64; 1]> = smallvec::smallvec![0; self.map.query_count().div_ceil(64)];
-        for query in self.map.queries() {
-            let entry = self.map.relative(query);
-            let query = self.map.query_slot(query);
-            if entry
-                .chain_keys
-                .as_ref()
-                .is_none_or(|keys| keys.iter().any(|key| triggers.contains(key)))
-            {
-                carried[query / 64] |= 1 << (query % 64);
-            }
-        }
-        carried
     }
 
     /// Test the anchors of the relative query `query` that `element`, on `side`, stands to as the

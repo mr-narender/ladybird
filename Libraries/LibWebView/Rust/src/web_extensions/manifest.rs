@@ -13,7 +13,7 @@
 use std::fmt;
 
 use libwebcommon_rust::web_extensions::content_script::{ContentScriptMatcher, ContentScriptMatcherInit};
-use libwebcommon_rust::web_extensions::match_pattern::MatchPattern;
+use libwebcommon_rust::web_extensions::match_pattern::{MatchPattern, MatchPatternSet};
 use serde_json::{Map, Value};
 
 use super::permission_text::is_data_collection_permission;
@@ -27,7 +27,7 @@ pub const MAX_LOCALIZED_MANIFEST_LENGTH: usize = 16 * 1024 * 1024;
 pub const MAX_VERSION_LENGTH: usize = 128;
 /// The most bytes that the name of a locale may take, as in "en" or "pt_BR".
 pub const MAX_LOCALE_LENGTH: usize = 32;
-/// The most match patterns and globs that a manifest may have, in its content scripts and permissions together. Each
+/// The most match patterns and globs that a manifest may have, in its content scripts, page action and permissions. Each
 /// one is checked against the URL of every document the extension might touch.
 pub const MAX_MATCH_PATTERNS: usize = 4096;
 
@@ -87,11 +87,22 @@ pub enum Background {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BrowserAction {
     pub is_page_action: bool,
+    pub theme_icons: Vec<ThemeIcon>,
+    pub default_disabled: bool,
+    pub show_matches: MatchPatternSet,
+    pub hide_matches: MatchPatternSet,
     pub default_icon: Option<Icon>,
     pub default_title: Option<String>,
     pub default_popup: Option<String>,
     pub default_area: Option<String>,
     pub browser_style: Option<bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThemeIcon {
+    pub size: u32,
+    pub light: String,
+    pub dark: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -948,7 +959,12 @@ impl Manifest {
             .filter_map(|entry| entry.allowed.as_ref())
             .map(|allowed| allowed.matches.len())
             .sum();
+        let page_action_patterns = self
+            .browser_action
+            .as_ref()
+            .map_or(0, |action| action.show_matches.len() + action.hide_matches.len());
         let count = content_script_patterns
+            + page_action_patterns
             + web_accessible_resources_patterns
             + self.permissions.hosts.len()
             + self.optional_permissions.hosts.len();
@@ -1109,6 +1125,38 @@ fn read_icon(reader: &Reader<'_>, key: &str) -> Result<Option<Icon>> {
     }
 }
 
+fn read_theme_icons(action: &Reader<'_>) -> Result<Vec<ThemeIcon>> {
+    let Some(value) = action.value("theme_icons") else {
+        return Ok(Vec::new());
+    };
+    let key = action.key_path("theme_icons");
+    let icons = value
+        .as_array()
+        .filter(|icons| !icons.is_empty())
+        .ok_or_else(|| ManifestError::new(&key, "Expected a nonempty array"))?;
+    icons
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let path = format!("{key}[{index}]");
+            let object = value
+                .as_object()
+                .ok_or_else(|| ManifestError::new(&path, "Expected an object"))?;
+            let icon = Reader::new(object, &path);
+            let size = icon
+                .value("size")
+                .and_then(Value::as_u64)
+                .and_then(|size| u32::try_from(size).ok())
+                .ok_or_else(|| ManifestError::new(icon.key_path("size"), "Expected an icon size in pixels"))?;
+            Ok(ThemeIcon {
+                size,
+                light: icon.required_string("light")?,
+                dark: icon.required_string("dark")?,
+            })
+        })
+        .collect()
+}
+
 fn read_browser_action(reader: &Reader<'_>, manifest_version: u64) -> Result<Option<BrowserAction>> {
     let key = if manifest_version >= 3 {
         "action"
@@ -1124,8 +1172,38 @@ fn read_browser_action(reader: &Reader<'_>, manifest_version: u64) -> Result<Opt
     let Some(action) = action else {
         return Ok(None);
     };
+    let page_action_patterns = |key| -> Result<MatchPatternSet> {
+        if !is_page_action {
+            return Ok(MatchPatternSet::default());
+        }
+        let patterns = action.string_list(key)?.unwrap_or_default();
+        MatchPatternSet::parse_naming_invalid(patterns.iter().map(String::as_str))
+            .map_err(|error| ManifestError::new(action.key_path(key), error))
+    };
+    let default_disabled = if manifest_version >= 3 && !is_page_action {
+        match action.string("default_state")?.as_deref() {
+            None | Some("enabled") => false,
+            Some("disabled") => true,
+            Some(_) => {
+                return Err(ManifestError::new(
+                    action.key_path("default_state"),
+                    "Expected \"enabled\" or \"disabled\"",
+                ));
+            }
+        }
+    } else {
+        false
+    };
     Ok(Some(BrowserAction {
         is_page_action,
+        theme_icons: if is_page_action {
+            Vec::new()
+        } else {
+            read_theme_icons(&action)?
+        },
+        default_disabled,
+        show_matches: page_action_patterns("show_matches")?,
+        hide_matches: page_action_patterns("hide_matches")?,
         default_icon: read_icon(&action, "default_icon")?,
         default_title: action.string("default_title")?,
         default_popup: action.string("default_popup")?,
@@ -2124,6 +2202,47 @@ mod tests {
     }
 
     #[test]
+    fn manifest_v3_action_default_state() {
+        for (action, disabled) in [
+            (r#"{}"#, false),
+            (r#"{ "default_state": "enabled" }"#, false),
+            (r#"{ "default_state": "disabled" }"#, true),
+        ] {
+            let manifest = manifest_v3(&format!(r#""action": {action}"#)).unwrap();
+            assert_eq!(manifest.browser_action.unwrap().default_disabled, disabled);
+        }
+        let error = manifest_v3(r#""action": { "default_state": "hidden" }"#).unwrap_err();
+        assert_eq!(error.key, "action.default_state");
+    }
+
+    #[test]
+    fn theme_icons_override_manifest_icons_for_action() {
+        let manifest = manifest_v3(
+            r#""icons": {"32":"fallback.png"}, "action": {"theme_icons": [
+                {"size":32, "light":"light.svg", "dark":"dark.svg"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            super::super::toolbar::action_icon_path(&manifest, 32, false),
+            Some("dark.svg")
+        );
+    }
+
+    #[test]
+    fn theme_icons_require_a_size_and_both_paths() {
+        for (icons, key) in [
+            ("[]", ""),
+            (r#"[{"size":32, "dark":"a"}]"#, "[0].light"),
+            (r#"[{"size":32, "light":"a", "dark":false}]"#, "[0].dark"),
+            (r#"[{"size":"32", "light":"a", "dark":"b"}]"#, "[0].size"),
+        ] {
+            let error = manifest_v3(&format!(r#""action": {{"theme_icons": {icons}}}"#)).unwrap_err();
+            assert_eq!(error.key, format!("action.theme_icons{key}"));
+        }
+    }
+
+    #[test]
     fn the_toolbar_button_is_the_action_of_the_manifest_version() {
         let manifest = manifest_v3(
             r#""action": { "default_popup": "popup.html", "default_title": "Title", "default_icon": "icon.png" },
@@ -2142,6 +2261,20 @@ mod tests {
         .unwrap();
         assert_eq!(manifest.browser_action, None);
         assert_eq!(manifest.warnings, ["action: Is not used in Manifest V2"]);
+    }
+
+    #[test]
+    fn page_action_patterns_are_validated() {
+        for key in ["show_matches", "hide_matches"] {
+            let error = manifest_v3(&format!(r#""page_action": {{ "{key}": ["invalid"] }}"#)).unwrap_err();
+            assert_eq!(error.key, format!("page_action.{key}"));
+        }
+        let patterns = vec![r#""https://example.org/*""#; MAX_MATCH_PATTERNS].join(",");
+        let error = manifest_v3(&format!(
+            r#""page_action": {{ "show_matches": [{patterns}], "hide_matches": ["https://example.org/hidden/*"] }}"#,
+        ))
+        .unwrap_err();
+        assert!(error.message.contains("match patterns"));
     }
 
     #[test]

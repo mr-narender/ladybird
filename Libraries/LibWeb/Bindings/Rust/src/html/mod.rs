@@ -13,6 +13,7 @@
 pub(crate) mod canvas_path;
 pub(crate) mod color_stops;
 pub(crate) mod predefined_color_space;
+pub(crate) mod request_fields;
 
 // What follows runs on the JS runtime, which the tests of the crate do not link.
 pub(crate) mod animation_frame_callbacks;
@@ -202,6 +203,7 @@ pub(crate) mod script_interrupter;
 pub(crate) mod script_registry;
 pub(crate) mod scripts;
 pub(crate) mod shared_resource_request;
+pub(crate) mod shared_responses;
 pub(crate) mod shared_worker;
 pub(crate) mod shared_worker_global_scope;
 pub(crate) mod speculative_html_parser;

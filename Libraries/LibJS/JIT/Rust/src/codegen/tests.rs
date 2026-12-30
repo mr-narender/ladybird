@@ -133,8 +133,6 @@ struct TestState {
     generic_calls: u32,
     /// How often `libjs_jit_create_arguments` ran.
     arguments_created: u32,
-    /// The receiver, site cache and property name passed to `libjs_jit_remember_vm_cache_get`.
-    vm_cache_lesson: Option<(u64, u64, u64)>,
     /// What direct calls did.
     direct: direct_calls::DirectCallState,
 }
@@ -3034,6 +3032,73 @@ mod property_access {
         assert_eq!(result.status, RESUME);
         assert_eq!(exit_kinds_taken(&machine, &compiled), [ExitKind::BadShape]);
         assert_eq!(object.storage[0], accessor(), "nothing was stored");
+    }
+}
+
+/// How many tables the code of a switch over an int32 with `cases` jumps through, which `disassemble` shows as
+/// `table_jump`.
+fn table_jumps_of_switch<M: PortableMacroAssembler>(
+    cases: &[i32],
+    disassemble: fn(&[u8]) -> Vec<String>,
+    table_jump: &str,
+) -> usize {
+    let program = assemble(|label| {
+        let mut instructions = vec![
+            Instruction::Enter,
+            Instruction::ToInt32 {
+                arith_feedback: 0,
+                dst: r(5),
+                value: a(0),
+            },
+        ];
+        // NB: Each test is followed by its clause, which the test after it skips.
+        for (index, case) in cases.iter().enumerate() {
+            let next = 2 + 2 * (index + 1);
+            instructions.push(Instruction::JumpStrictlyEqualsRhsInt32 {
+                arith_feedback: 0,
+                lhs: r(5),
+                rhs: *case,
+                true_target: label(next - 1),
+                false_target: label(next),
+            });
+            instructions.push(Instruction::Return { value: c(0) });
+        }
+        instructions.push(Instruction::Return { value: r(5) });
+        instructions
+    });
+    let mut snapshot = crate::builder::tests::snapshot_for(&program, test_layout());
+    snapshot.runtime = runtime();
+    snapshot.executables[0].feedback.arith = snapshot.add(&[crate::snapshot::arith_feedback::INT32]);
+    let compiled = compile_for::<M>(&snapshot, &|_| true, &mut crate::scratch::Scratch::new()).unwrap();
+    disassemble(&compiled.code[..compiled.data_offset as usize])
+        .iter()
+        .filter(|instruction| instruction.starts_with(table_jump))
+        .count()
+}
+
+#[test]
+fn switches_over_cases_that_are_close_to_each_other_jump_through_tables() {
+    let clusters: Vec<i32> = (0..3)
+        .flat_map(|cluster| (0..6).map(move |case| 1000 * cluster + case))
+        .collect();
+    for (cases, tables) in [
+        (vec![1, 2, 3, 4], 0),
+        (vec![1, 2, 3, 4, 5], 1),
+        (vec![0, 5, 10, 15, 20], 1),
+        (vec![0, 100, 200, 300, 400, 500], 0),
+        (clusters, 3),
+    ] {
+        let aarch64 = table_jumps_of_switch::<crate::asm::aarch64::MacroAssembler>(
+            &cases,
+            crate::asm::disassembler::aarch64,
+            "br x16",
+        );
+        let x86_64 = table_jumps_of_switch::<crate::asm::x86_64::MacroAssembler>(
+            &cases,
+            crate::asm::disassembler::x86_64,
+            "jmp r",
+        );
+        assert_eq!((aarch64, x86_64), (tables, tables), "{cases:?}");
     }
 }
 

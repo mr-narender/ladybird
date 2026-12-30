@@ -31,6 +31,7 @@
 #include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/ContextMenuRequest.h>
 #include <LibWebView/DefaultBrowser.h>
+#include <LibWebView/ExtensionOmnibox.h>
 #include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/FileDownloader.h>
@@ -100,15 +101,26 @@ struct WebView::ExtensionHistoryPage {
     Optional<String> title;
     i64 visit_count;
     i64 typed_count;
-    UnixDateTime last_visit_time;
+    i64 last_visit_time_in_milliseconds;
+    Optional<String> favicon;
+}
+
+[ExistingCpp]
+struct WebView::ExtensionHistoryVisit {
+    URL::URL url;
+    Optional<String> title;
+    i64 time_in_milliseconds;
+    WebView::HistoryVisitTransition transition;
 }
 
 [ExistingCpp]
 struct WebView::ExtensionHistorySearch {
     String text;
-    UnixDateTime visited_since;
-    UnixDateTime visited_until;
+    i64 visited_since_in_milliseconds;
+    i64 visited_until_in_milliseconds;
     u32 max_results;
+    WebView::ExtensionHistorySearch::Order order;
+    bool with_favicons;
 }
 
 [ExistingCpp]
@@ -219,12 +231,29 @@ struct Hub::DownloadState {
     Vector<WebView::FileDownloader::SegmentProgress> segments;
 }
 
+[ExistingCpp]
+struct WebView::ExtensionOmnibox::Suggestion {
+    u64 id;
+    String content;
+    String description;
+    bool deletable;
+}
+
+struct Hub::ExtensionKeyword {
+    u64 load_serial;
+    String keyword;
+    String description;
+    bool runs_in_private_windows;
+}
+
 // What the toolbar button of an extension shows, with its texts as the UI may show them.
 struct Hub::ExtensionActionState {
     // The tooltip of the button.
     String title;
     // The icon of the button, once it is decoded, if the extension has one.
     Optional<Gfx::ShareableBitmap> icon;
+    // The icon for a dark surface, unless the extension set one with setIcon().
+    Optional<Gfx::ShareableBitmap> dark_icon;
     // The text of the badge over the icon, if any, and its colors, if the extension set them. Otherwise they are the
     // UI's own.
     String badge_text;
@@ -355,6 +384,9 @@ struct WebView::ExtensionMenuItem {
     String title;
     bool enabled;
     bool checked;
+    Gfx::IntSize icon_size;
+    ByteBuffer icon_rgba;
+    bool icon_is_premultiplied;
 }
 
 [ExistingCpp]
@@ -362,6 +394,7 @@ struct WebView::ExtensionMenu {
     String extension_id;
     String extension_name;
     Vector<WebView::ExtensionMenuItem> items;
+    bool icons_only;
 }
 
 [ExistingCpp]
@@ -456,7 +489,9 @@ endpoint HubClient
     pip_set_video_size(u64 view_id, Gfx::IntSize video_size) =|
     pip_close(u64 view_id) =|
     new_tab_page_override_changed(Optional<URL::URL> url) =|
-    extension_shortcuts_changed(Vector<String> shortcuts, Vector<String> private_shortcuts) =|
+    extension_suggestions_changed(u64 view_id, u64 load_serial, u64 query_id, Vector<WebView::ExtensionOmnibox::Suggestion> suggestions) =|
+    extension_default_suggestion_changed(u64 load_serial, String description) =|
+    extension_shortcuts_changed(Vector<String> shortcuts, Vector<String> private_shortcuts, Vector<Hub::ExtensionKeyword> keywords) =|
     extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions) =|
     extension_sidebar_open(u64 view_id, u64 window_key, String extension_id) =|
     extension_sidebar_visibility(u64 view_id, bool visible) =|
@@ -524,10 +559,15 @@ endpoint HubClient
     // A request of extensions for the UI's tabs and windows. See LibWebView/ExtensionTabs.h.
     window_request(WebView::WindowRequest request) => async (Optional<String> error, Optional<u64> window_key)
     extension_idle_time() => async (u64 seconds)
-    extension_history_search(WebView::ExtensionHistorySearch search) => async (Vector<WebView::ExtensionHistoryPage> pages)
+    extension_history_search(WebView::ExtensionHistorySearch search) => async (Optional<Vector<WebView::ExtensionHistoryPage>> pages)
+    extension_add_history_visit(WebView::ExtensionHistoryVisit visit) => async (bool recorded)
+    extension_remove_history_entry(URL::URL url) => async (bool success)
+    extension_clear_history() => async (bool success)
     extension_bookmarks_read() => async (String items_json)
-    extension_read_closed_tabs() => async (String closed_tabs_json)
-    extension_restore_closed_tab(Optional<u64> closed_tab_id) => async (Optional<String> error, u64 tab_id)
+    extension_bookmarks_edit(String edit_json) => async (String result_json)
+    extension_read_closed_sessions(u64 max_results) => async (String closed_sessions_json)
+    extension_forget_closed_session(Optional<u64> source_window_key, u64 closed_session_id, bool is_window) => async (bool forgotten)
+    extension_restore_closed_session(Optional<u64> closed_session_id) => async (Optional<String> error, u64 tab_id, Optional<u64> window_key)
     app_display_error_dialog(String message) =|
     app_display_openssl_mismatch(String curl_openssl_version, String linked_openssl_version) =|
     app_display_update_check_result(WebView::UpdateCheckResult::Kind kind, Optional<String> version, Optional<URL::URL> release_notes, WebView::InstallMethod install_method, bool has_artifact, WebView::UpdateCheckTrigger trigger) =|

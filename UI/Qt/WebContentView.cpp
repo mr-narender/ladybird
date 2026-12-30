@@ -168,6 +168,9 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
               .page_host_id = initial_state.id_of_page_host_in_hub,
               .websites_prefer_dark = websites_prefer_dark(),
               .is_tab = initial_state.is_tab,
+              .wait_for_window_report = initial_state.wait_for_window_report,
+              .restore_extension_values_from = initial_state.restore_extension_values_from,
+              .duplicate = initial_state.duplicate,
           })
 {
 #if defined(LADYBIRD_QT_USE_IOSURFACE_LAYER)
@@ -699,6 +702,7 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key(Qt::Key key)
         { Qt::Key_9, Web::UIEvents::Key_9 },
         { Qt::Key_A, Web::UIEvents::Key_A },
         { Qt::Key_Alt, Web::UIEvents::Key_LeftAlt },
+        { Qt::Key_AltGr, Web::UIEvents::Key_AltGr },
         { Qt::Key_Ampersand, Web::UIEvents::Key_Ampersand },
         { Qt::Key_Apostrophe, Web::UIEvents::Key_Apostrophe },
         { Qt::Key_AsciiCircum, Web::UIEvents::Key_Circumflex },
@@ -763,6 +767,11 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key(Qt::Key key)
         { Qt::Key_Left, Web::UIEvents::Key_Left },
         { Qt::Key_Less, Web::UIEvents::Key_LessThan },
         { Qt::Key_M, Web::UIEvents::Key_M },
+        { Qt::Key_MediaNext, Web::UIEvents::Key_NextTrack },
+        { Qt::Key_MediaPlay, Web::UIEvents::Key_PlayPause },
+        { Qt::Key_MediaPrevious, Web::UIEvents::Key_PreviousTrack },
+        { Qt::Key_MediaStop, Web::UIEvents::Key_Stop },
+        { Qt::Key_MediaTogglePlayPause, Web::UIEvents::Key_PlayPause },
         { Qt::Key_Menu, Web::UIEvents::Key_Menu },
         { Qt::Key_Meta, Web::UIEvents::Key_LeftSuper },
         { Qt::Key_Minus, Web::UIEvents::Key_Minus },
@@ -776,6 +785,7 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key(Qt::Key key)
         { Qt::Key_ParenLeft, Web::UIEvents::Key_LeftParen },
         { Qt::Key_ParenRight, Web::UIEvents::Key_RightParen },
         { Qt::Key_Paste, Web::UIEvents::Key_Paste },
+        { Qt::Key_Pause, Web::UIEvents::Key_PauseBreak },
         { Qt::Key_Percent, Web::UIEvents::Key_Percent },
         { Qt::Key_Period, Web::UIEvents::Key_Period },
         { Qt::Key_Plus, Web::UIEvents::Key_Plus },

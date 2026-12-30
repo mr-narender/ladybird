@@ -47,12 +47,14 @@
 #include <LibWebView/DisplayCaptureManager.h>
 #include <LibWebView/ExtensionActions.h>
 #include <LibWebView/ExtensionBackgroundPage.h>
+#include <LibWebView/ExtensionBrowsingData.h>
 #include <LibWebView/ExtensionContentScripts.h>
 #include <LibWebView/ExtensionCookies.h>
 #include <LibWebView/ExtensionDownloads.h>
 #include <LibWebView/ExtensionIdentity.h>
 #include <LibWebView/ExtensionIdle.h>
 #include <LibWebView/ExtensionMenus.h>
+#include <LibWebView/ExtensionOmnibox.h>
 #include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionPorts.h>
 #include <LibWebView/ExtensionRegistry.h>
@@ -1887,6 +1889,16 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
         return;
     }
 
+    if (namespace_name == "commands"sv && function_name == "openShortcutSettings"sv) {
+        auto opener = sender->navigable.top_level_traversable().view();
+        auto result = ExtensionTabs::open_shortcut_settings(*extension, opener);
+        if (result.is_error())
+            reply(result.release_error(), {});
+        else
+            reply({}, {});
+        return;
+    }
+
     if (namespace_name == "commands"sv) {
         auto answer = Application::extension_registry().command_request(extension->id(), function_name, arguments_json);
         if (answer.is_error()) {
@@ -1894,10 +1906,7 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
             return;
         }
         if (function_name != "getAll"sv)
-            Application::the().extensions_did_change();
-        if (!answer.value().change.is_empty()) {
-            for_each_extension_document(*extension, [&](WebContentPage& page, Web::HTML::CrossProcessId id) { page.async_deliver_extension_event(id, {}, 0, "commands.onChanged"_string, answer.value().change); }, IncludeDocumentsToCommit::Yes);
-        }
+            ExtensionActions::commands_changed(*extension, answer.value().change);
         reply({}, move(answer.value().result));
         return;
     }
@@ -1912,9 +1921,16 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
         return;
     }
 
+    // The windows API and the session value functions use the live tabs and windows visible to this extension.
+    if (namespace_name == "windows"sv || (namespace_name == "sessions"sv && function_name.ends_with_bytes("Value"sv))) {
+        auto qualified_name = MUST(String::formatted("{}.{}", namespace_name, function_name));
+        ExtensionTabs::handle_request(*this, *extension, sender->navigable, sender->url, document_id, move(reply), qualified_name, arguments_json);
+        return;
+    }
+
     // NB: Private sessions keep no history, and the closed tabs that are kept are those outside them.
-    if (namespace_name.is_one_of("history"sv, "bookmarks"sv, "sessions"sv)) {
-        ExtensionPlaces::handle_request(*extension, move(reply), namespace_name, function_name, arguments_json);
+    if (namespace_name.is_one_of("history"sv, "bookmarks"sv, "sessions"sv, "topSites"sv)) {
+        ExtensionPlaces::handle_request(*extension, sender->navigable, move(reply), namespace_name, function_name, arguments_json);
         return;
     }
 
@@ -1980,13 +1996,6 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
         return;
     }
 
-    // NB: The windows that tabs are in are those of the tabs API, so its functions run under their qualified names.
-    if (namespace_name == "windows"sv) {
-        auto qualified_name = MUST(String::formatted("windows.{}", function_name));
-        ExtensionTabs::handle_request(*this, *extension, sender->navigable, sender->url, document_id, move(reply), qualified_name, arguments_json);
-        return;
-    }
-
     // NB: The functions of the search API load the search into a tab, as tabs.update() and tabs.create() do.
     if (namespace_name == "search"sv && function_name.is_one_of("get"sv, "query"sv, "search"sv)) {
         auto qualified_name = MUST(String::formatted("search.{}", function_name));
@@ -2032,6 +2041,20 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
         break;
     case ExtensionAPIAnswer::Kind::DetectLanguage:
         detect_extension_text_language(answer.value, move(reply));
+        break;
+    case ExtensionAPIAnswer::Kind::Omnibox:
+        if (extension->omnibox_keyword().is_empty()) {
+            reply("The extension has no address bar keyword"_string, {});
+            break;
+        }
+        if (function_name == "setDefaultSuggestion"sv)
+            ExtensionOmnibox::set_default_suggestion(*extension, move(answer.value));
+        else
+            ExtensionOmnibox::suggest(*extension, answer.value);
+        reply({}, "null"_string);
+        break;
+    case ExtensionAPIAnswer::Kind::RemoveBrowsingData:
+        ExtensionBrowsingData::remove(*extension, answer.value, move(reply));
         break;
     case ExtensionAPIAnswer::Kind::Notification:
         NotificationManager::the().handle_extension_request(*extension, id(), function_name, answer.value, move(reply));
@@ -2167,7 +2190,9 @@ void WebContentPage::did_send_content_script_api_request(Web::HTML::CrossProcess
     case ExtensionAPIAnswer::Kind::DisconnectPort:
         ExtensionPorts::disconnect(*extension, { this, document_id, extension_uuid }, reply, answer.port_id);
         break;
+    case ExtensionAPIAnswer::Kind::RemoveBrowsingData:
     case ExtensionAPIAnswer::Kind::Notification:
+    case ExtensionAPIAnswer::Kind::Omnibox:
     case ExtensionAPIAnswer::Kind::Reload:
     case ExtensionAPIAnswer::Kind::LaunchWebAuthFlow:
     case ExtensionAPIAnswer::Kind::ResolveHost:
@@ -3148,6 +3173,7 @@ void WebContentPage::did_change_theme_color(Gfx::Color color)
 
 void WebContentPage::did_change_background_color(Gfx::Color color)
 {
+    m_background_color = color;
     if (displays_tab())
         view().did_change_background_color({}, color);
 }
@@ -3541,6 +3567,8 @@ void WebContentPage::did_request_close_of_traversable(Web::HTML::CrossProcessId 
     auto endpoint = endpoint_hosting_navigable_represented_by(navigable_id);
     if (!endpoint)
         return;
+    if (auto view = traversable().view(); view.has_value())
+        view->end_extension_discard();
     endpoint->async_close_traversable_from_script(navigable_id);
 }
 
@@ -4941,7 +4969,7 @@ Messages::WebContentClient::DidRequestNewWebViewResponse WebContentPage::did_req
 
     auto environment_id = traversable.active_document().relevant_global_object().relevant_settings_object().id();
     Optional<u64> browsing_context_group_id = traversable.active_browsing_context().group()->id();
-    return { new_page_id, root_navigable_id, traversable.active_session_history_entry()->descriptor(), move(environment_id), document_id, browsing_context_group_id, window_type, traversable.system_visibility_state(), move(window_handle) };
+    return { new_page_id, root_navigable_id, traversable.session_history().entry_descriptor(*traversable.active_session_history_entry()), move(environment_id), document_id, browsing_context_group_id, window_type, traversable.system_visibility_state(), move(window_handle) };
 }
 
 void WebContentPage::did_close_browsing_context()
