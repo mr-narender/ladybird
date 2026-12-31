@@ -26,15 +26,11 @@
 #include <LibGC/Heap.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/FontComputer.h>
-#include <LibWeb/CSS/Parser/Parser.h>
-#include <LibWeb/CSS/Parser/SyntaxParsing.h>
 #include <LibWeb/CSS/PropertyNameAndID.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleProperty.h>
-#include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleSheetIdentifier.h>
-#include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/CSS/Zoom.h>
 #include <LibWeb/ComputedValuesRustFFI.h>
 #include <LibWeb/DOM/AbstractElement.h>
@@ -201,14 +197,10 @@ u64 StyleEngineFFI::web_css_timeline_declarations_generation(DOM::Node const* do
     return as<DOM::Document>(*document).timeline_declarations_generation();
 }
 
-StyleEngineFFI::FfiTransitionStepFacts StyleEngineFFI::web_css_transition_step_facts(DOM::Node const* document_node)
+bool StyleEngineFFI::web_css_is_in_rendering_update(DOM::Node const* document)
 {
-    auto const& document = as<DOM::Document>(*document_node);
     auto const& event_loop = HTML::main_thread_event_loop();
-    return {
-        .transition_generation = document.transition_generation(),
-        .is_in_rendering_update = event_loop.running_rendering_task() || event_loop.has_rendering_update_in_flight_of(document),
-    };
+    return event_loop.running_rendering_task() || event_loop.has_rendering_update_in_flight_of(as<DOM::Document>(*document));
 }
 
 JsonValue StyleComputer::collect_devtools_applied_style_rules(Layout::BegunRead const& read, DOM::AbstractElement abstract_element, bool include_inherited, bool include_user_agent_styles)

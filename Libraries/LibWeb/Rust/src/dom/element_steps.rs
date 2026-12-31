@@ -18,10 +18,9 @@ use smallvec::SmallVec;
 
 use super::clone::CloneError;
 use super::clone::Cloning;
-use super::element;
 use super::element::Element;
+use super::element_kind_facts::HTML_ELEMENT_CATEGORIES;
 use super::element_kind_facts::HTML_ELEMENT_IS_FORM_ASSOCIATED;
-use super::element_kind_facts::ladybird_html_element_categories;
 use super::element_objects::PayloadClass;
 use super::event::EventRef;
 use super::hooks::IsSubtreeRoot;
@@ -45,6 +44,7 @@ use super::slots;
 use super::strings::BorrowedString;
 use super::strings::StringField;
 use super::svg_geometry_element;
+use super::{content_blocker, element};
 use crate::css::style::bridge::ElementBoxKind;
 use crate::css::style_value_arc::StyleValueArc;
 use crate::html::attribute_change_steps;
@@ -1193,7 +1193,7 @@ pub(super) static CLASS_STEPS: [u16; NODE_CLASS_ID_COUNT] = {
                 | NODE_CLASS_HAS_ADOPTING_STEPS;
         }
         // NB: Every form-associated element runs these, see html/html_element.rs.
-        if ladybird_html_element_categories[index] & HTML_ELEMENT_IS_FORM_ASSOCIATED != 0 {
+        if HTML_ELEMENT_CATEGORIES[index] & HTML_ELEMENT_IS_FORM_ASSOCIATED != 0 {
             bits[index] |= NODE_CLASS_HAS_INSERTION_STEPS
                 | NODE_CLASS_HAS_REMOVING_STEPS
                 | NODE_CLASS_HAS_MOVING_STEPS
@@ -1387,7 +1387,7 @@ pub(super) fn run_moving_steps(
     subtree_root: NodeRef,
 ) {
     node::moving_steps(main_thread, node);
-    element::queue_content_blocker_removals_if_observed(node);
+    content_blocker::queue_removals_if_observed(node);
     if !node.is_element() {
         return;
     }
@@ -1421,7 +1421,7 @@ pub(super) fn run_children_changed_steps(
     removed_child: Option<NodeRef>,
     old_previous_sibling: Option<NodeRef>,
 ) {
-    element::queue_content_blocker_removals_if_observed(node);
+    content_blocker::queue_removals_if_observed(node);
     if !node.is_element() {
         return;
     }
@@ -1602,6 +1602,8 @@ pub(crate) fn element_box_kind(main_thread: &mut MainThread<'_>, element: NodeRe
                 .as_element()
                 .expect("only an element asks for a box"),
         ),
+        // NB: A ::view-transition-old() or a ::view-transition-new() is a replaced element showing its captured image.
+        None if super::view_transition_tree::shows_captured_image(element) => ElementBoxKind::Image,
         None => ElementBoxKind::FromDisplay,
     }
 }

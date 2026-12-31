@@ -28,8 +28,10 @@
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/SuggestionProvider.h>
+#include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/SystemIdleTime.h>
 #include <UI/Qt/Tab.h>
+#include <UI/Qt/Theme.h>
 #include <UI/Qt/WebContentView.h>
 #include <UI/Qt/WebUIPage.h>
 #include <UI/Qt/WindowToolbar.h>
@@ -351,9 +353,9 @@ void HubConnection::app_update_tabs_display()
     Application::the().update_tabs_display();
 }
 
-void HubConnection::app_did_clear_history_since(UnixDateTime since)
+void HubConnection::app_clear_history_since(UnixDateTime since, IPC::Reply<bool> reply)
 {
-    Application::the().did_clear_history_since(since);
+    reply(Application::the().clear_history_since(since));
 }
 
 void HubConnection::app_quit_for_signal()
@@ -662,6 +664,14 @@ void HubConnection::extension_default_suggestion_changed(u64 load_serial, String
     }
 }
 
+void HubConnection::extension_theme_changed(u64 window_key, String colors_json)
+{
+    if (auto* window = as_if<BrowserWindow>(Application::window_with_hub_key(window_key))) {
+        if (Theme::set_extension_colors(*window, colors_json))
+            SystemAppearance::notify_widgets_of_palette_change(window);
+    }
+}
+
 void HubConnection::extension_shortcuts_changed(Vector<String> shortcuts, Vector<String> private_shortcuts, Vector<Hub::ExtensionKeyword> keywords)
 {
     m_extension_keywords = move(keywords);
@@ -721,7 +731,7 @@ void HubConnection::extension_sidebar_close(u64 view_id)
 
 // The popup opens in the window of the tab that it is part of, while that window shows the tab. Otherwise, the user has
 // moved on before it opened, so it closes. It stays hidden until its page is ready to be seen.
-void HubConnection::extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, Gfx::IntSize size)
+void HubConnection::extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, WebView::ExtensionButton button, Gfx::IntSize size)
 {
     auto* owner_view = RemoteView::find(owner_view_id);
     auto* window = Application::the().window_of_view(owner_view_id);
@@ -737,7 +747,7 @@ void HubConnection::extension_popup_open(u64 view_id, u64 owner_view_id, String 
         if (action.extension_id == extension_id)
             extension_name = qstring_from_ak_string(action.display_name);
     }
-    window->toolbar().open_extension_popup(*owner_view, view_id, extension_id, extension_name, size);
+    window->toolbar().open_extension_popup(*owner_view, view_id, extension_id, button, extension_name, size);
 }
 
 void HubConnection::extension_popup_resize(u64 view_id, Gfx::IntSize size)

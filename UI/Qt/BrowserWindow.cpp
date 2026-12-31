@@ -623,6 +623,7 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
 
 BrowserWindow::~BrowserWindow()
 {
+    Theme::clear_extension_colors(*this);
     qApp->removeEventFilter(this);
     clear_resize_cursor();
 
@@ -2625,28 +2626,34 @@ bool BrowserWindow::event(QEvent* event)
     if (event->type() == QEvent::WinIdChange)
         give_frameless_window_native_frame_styles();
 #endif
+
 #if defined(AK_OS_MACOS)
-    // NB: Qt sends the show event before the native window appears, so it never shows with its controls unmoved.
+
+    // Qt sends the show event before the native window appears, so it never shows with its controls unmoved.
     if (event->type() == QEvent::Show) {
         hide_appkit_window_title(*this);
         offset_appkit_window_controls(*this, NATIVE_WINDOW_CONTROL_X_OFFSET, NATIVE_WINDOW_CONTROL_Y_OFFSET);
+        m_tabs_container->place_native_window_controls();
     }
-    // NB: Qt sends this right after it sets the native title, which also puts the controls back in their default place.
+
+    // Qt sends this right after it sets the native title, which also puts the controls back in their default place.
     if (event->type() == QEvent::WindowTitleChange)
         reapply_appkit_window_control_offsets(*this);
+
     if (event->type() == QEvent::PlatformSurface) {
         auto* platform_surface_event = static_cast<QPlatformSurfaceEvent*>(event);
         if (platform_surface_event->surfaceEventType() == QPlatformSurfaceEvent::SurfaceCreated) {
             QTimer::singleShot(0, this, [this] {
                 hide_appkit_window_title(*this);
                 offset_appkit_window_controls(*this, NATIVE_WINDOW_CONTROL_X_OFFSET, NATIVE_WINDOW_CONTROL_Y_OFFSET);
+                m_tabs_container->place_native_window_controls();
             });
         }
     }
 #endif
 
-    // NB: Qt activates the window that gains the focus before it deactivates the one that loses it, so the Hub never
-    //     sees the focus leave the browser as it moves between two of its windows.
+    // Qt activates the window that gains the focus before it deactivates the one that loses it, so the Hub never sees
+    // the focus leave the browser as it moves between two of its windows.
     if (event->type() == QEvent::WindowActivate || event->type() == QEvent::WindowDeactivate)
         report_window_to_hub();
 
@@ -2933,7 +2940,7 @@ void BrowserWindow::update_extension_side_panel_header()
         if (action.extension_id != panel->extension_id())
             continue;
         sidebar = &action;
-        if (action.is_sidebar)
+        if (action.button == WebView::ExtensionButton::Sidebar)
             break;
     }
     if (!sidebar)
@@ -3024,6 +3031,7 @@ void BrowserWindow::new_tab_page_url_changed()
 {
     if (Application::settings().appearance().show_bookmarks_bar == WebView::ShowBookmarksBar::OnNewTabPage)
         m_tabs_container->update_bookmarks_bar_visibility();
+    m_tabs_container->hold_sidebar_on_new_tab_page();
 }
 
 void BrowserWindow::config_variable_changed(WebView::ConfigVariableID variable)
@@ -3096,7 +3104,7 @@ QColor BrowserWindow::window_background() const
 {
     auto palette = Theme::chrome_palette(*this);
     if (m_sidebar_layout.has_value() && m_sidebar_layout->vertical_tabs_enabled)
-        return ChromeStyle::chrome_background(palette);
+        return Theme::chrome(palette).sidebar_background();
     return ChromeStyle::chrome_tab_strip_background(palette);
 }
 

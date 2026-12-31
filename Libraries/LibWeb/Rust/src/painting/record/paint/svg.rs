@@ -26,8 +26,9 @@ use crate::painting::space::Space;
 use crate::painting::svg_paint_resources::{
     PublishedSvgGradient, PublishedSvgPaintServer, PublishedSvgPattern, SvgPaintResourceKind,
 };
-use crate::svg::stroke_style::{SvgStrokeStyle, svg_stroke_style_for_percentage_basis};
+use crate::svg::stroke_style::{StrokeSpace, SvgStrokeStyle, svg_stroke_style_for_percentage_basis};
 use libgfx_rust::filter::Filter;
+use libgfx_rust::path::StrokeStyle;
 use libgfx_rust::{AffineTransform, CapStyle, Color, FloatRect, JoinStyle, ShouldAntiAlias, WindingRule};
 
 #[derive(Clone, Copy, Default)]
@@ -188,6 +189,8 @@ fn gradient_paint_style(gradient: &PublishedSvgGradient, paint_context: &SvgPain
     if description.units_are_object_bounding_box && (bounding_box.width <= 0.0 || bounding_box.height <= 0.0) {
         return None;
     }
+    // NB: A gradient that is squashed to a line or a point has no color to give, so the fallback color paints.
+    description.gradient_transform.inverse()?;
     let viewport = paint_context.viewport;
     // NB: In bounding box units, the points and radii stay in the unit square, which the transform maps onto the box.
     let point_in_bounding_box = |x: f32, y: f32| libgfx_rust::FloatPoint { x, y };
@@ -304,21 +307,6 @@ fn pattern_paint_style<O: Observer>(
     if tile_rect.is_empty() {
         return None;
     }
-    // Only a pattern needs the scale to size its tile. Reading it for every path would make even
-    // solid fills and gradients depend on the scales of their ancestors.
-    let mut content_scale = recorder.own_accumulated_2d_scale(paintable);
-    if !(content_scale.width > 0.0 && content_scale.height > 0.0) {
-        content_scale = libgfx_rust::FloatSize {
-            width: 1.0,
-            height: 1.0,
-        };
-    }
-    let mut recorded_to_surface = AffineTransform::identity().scaled(content_scale.width, content_scale.height);
-    if !description.has_view_box && description.content_units_are_object_bounding_box {
-        recorded_to_surface = recorded_to_surface.scaled(bounding_box.width, bounding_box.height);
-    }
-    let tile_content_transform = affine_to_matrix(recorded_to_surface);
-    let mut pattern_transform = AffineTransform::identity();
     let user_space_pattern_transform = if pattern.css_transform.is_empty() {
         description.pattern_transform_attribute
     } else {
@@ -338,6 +326,46 @@ fn pattern_paint_style<O: Observer>(
             .extract_2d_affine(),
         )
     };
+    // Only a pattern needs the scale to size its tile. Reading it for every path would make even
+    // solid fills and gradients depend on the scales of their ancestors.
+    let mut content_scale = recorder.own_accumulated_2d_scale(paintable);
+    // The pattern's own transform applies to the finished tile, which stays sharp only if it's as big as it is shown.
+    // The limit keeps a pattern that is scaled up a lot from asking for a huge surface.
+    if let Some(transform) = user_space_pattern_transform {
+        const LARGEST_SCALED_UP_TILE_SIZE: f32 = 4096.0;
+        let scaled = |scale: f32, shown_scale: f32, tile_size: f32| {
+            shown_scale.min(scale.max(LARGEST_SCALED_UP_TILE_SIZE / tile_size))
+        };
+        // NB: The transform can turn an axis of the tile, so each is scaled by what its two components are scaled by.
+        let shown_scale = |x: f32, y: f32| ak::math::hypot(x * content_scale.width, y * content_scale.height);
+        let shown_scale_of_x = shown_scale(transform.a(), transform.b());
+        let shown_scale_of_y = shown_scale(transform.c(), transform.d());
+        content_scale.width = scaled(content_scale.width, shown_scale_of_x, tile_rect.width);
+        content_scale.height = scaled(content_scale.height, shown_scale_of_y, tile_rect.height);
+    }
+    if !(content_scale.width > 0.0 && content_scale.height > 0.0) {
+        content_scale = libgfx_rust::FloatSize {
+            width: 1.0,
+            height: 1.0,
+        };
+    }
+    // The player rasterizes the tile records into a surface of this size, which it then fits to the tile. So the
+    // tile has to fill the whole surface.
+    let tile_surface_rect = FloatRect::new(
+        0.0,
+        0.0,
+        (tile_rect.width * content_scale.width).ceil(),
+        (tile_rect.height * content_scale.height).ceil(),
+    );
+    let mut recorded_to_surface = AffineTransform::identity().scaled(
+        tile_surface_rect.width / tile_rect.width,
+        tile_surface_rect.height / tile_rect.height,
+    );
+    if !description.has_view_box && description.content_units_are_object_bounding_box {
+        recorded_to_surface = recorded_to_surface.scaled(bounding_box.width, bounding_box.height);
+    }
+    let tile_content_transform = affine_to_matrix(recorded_to_surface);
+    let mut pattern_transform = AffineTransform::identity();
     if let Some(user_space_pattern_transform) = user_space_pattern_transform {
         user_space_pattern_transform.inverse()?;
         if let Some(inverse) = paint_context.paint_transform.inverse() {
@@ -347,13 +375,6 @@ fn pattern_paint_style<O: Observer>(
             );
         }
     }
-    // The player rasterizes the tile records into a surface of this size.
-    let tile_surface_rect = FloatRect::new(
-        0.0,
-        0.0,
-        (tile_rect.width * content_scale.width).ceil(),
-        (tile_rect.height * content_scale.height).ceil(),
-    );
     Some(PaintStyle::Pattern {
         tile_records: recorder.pattern_tile_records(pattern_box, tile_content_transform, tile_surface_rect),
         tile_rect,
@@ -634,14 +655,15 @@ fn paint_path_parts<O: Observer>(
     // https://svgwg.org/svg2-draft/painting.html#PaintingVectorEffects
     // With the non-scaling-stroke vector effect, stroke outline shall be calculated in
     // the "host" coordinate space instead of user coordinate system.
-    let mut stroke_scale = device_scale;
-    if facts.non_scaling_stroke {
-        let accumulated_scale = recorder.own_accumulated_2d_scale(paintable);
-        let accumulated_scale_area = accumulated_scale.width * accumulated_scale.height;
-        if accumulated_scale_area > 0.0 {
-            stroke_scale = device_scale / accumulated_scale_area.sqrt();
-        }
-    }
+    let stroke_space = if facts.non_scaling_stroke {
+        recorder.non_scaling_stroke_space(paintable)
+    } else {
+        StrokeSpace::USER
+    };
+    let stroke_scale = match stroke_space {
+        StrokeSpace::User { length_scale } => device_scale * length_scale,
+        StrokeSpace::Host(_) => device_scale,
+    };
     let stroke_thickness = facts.stroke_width * stroke_scale;
     let shadow_group = if matches!(
         recorder.source.node_kind_if_live(paintable),
@@ -659,7 +681,8 @@ fn paint_path_parts<O: Observer>(
             }
         }
         if facts.stroke_color.is_some() || facts.references_paint_server {
-            let extent = stroke_thickness * facts.miter_limit.max(1.0);
+            let extent =
+                facts.stroke_width * device_scale * stroke_space.greatest_length_scale() * facts.miter_limit.max(1.0);
             ink = ink.inflated(extent, extent);
         }
         let ink = libgfx_rust::enclosing_int_rect(ink);
@@ -730,7 +753,36 @@ fn paint_path_parts<O: Observer>(
                         }
                     }
 
-                    if let Some(paint_style) = paint_server_style(recorder, paintable, true, &paint_context) {
+                    if matches!(stroke_space, StrokeSpace::Host(_)) {
+                        let (paint, opacity) =
+                            if let Some(paint_style) = paint_server_style(recorder, paintable, true, &paint_context) {
+                                (PaintStyleOrColor::PaintStyle(paint_style), stroke_opacity)
+                            } else if let Some(stroke_color) = facts.stroke_color {
+                                let color = Color(stroke_color).with_opacity(stroke_opacity);
+                                (PaintStyleOrColor::Color(color), 1.0)
+                            } else {
+                                continue;
+                            };
+                        if stroke_thickness <= 0.0 {
+                            continue;
+                        }
+                        let style = StrokeStyle {
+                            thickness: stroke_thickness,
+                            cap_style: facts.cap_style,
+                            join_style: facts.join_style,
+                            miter_limit: facts.miter_limit,
+                            dash_array: stroke_dasharray,
+                            dash_offset: stroke_dashoffset,
+                        };
+                        recorder.recorder.fill_path(FillPathParams {
+                            force_dark_role: svg_role,
+                            path: &stroke_space.outline(path, &style),
+                            opacity,
+                            paint_style_or_color: paint,
+                            winding_rule: WindingRule::Nonzero,
+                            should_anti_alias: anti_alias,
+                        });
+                    } else if let Some(paint_style) = paint_server_style(recorder, paintable, true, &paint_context) {
                         recorder.recorder.stroke_path(StrokePathParams {
                             force_dark_role: svg_role,
                             cap_style: facts.cap_style,
@@ -762,7 +814,7 @@ fn paint_path_parts<O: Observer>(
                         });
                     }
                 }
-                paint_order::MARKERS => recorder.paint_svg_markers(&computed_path.marker_placements),
+                paint_order::MARKERS => recorder.paint_svg_markers(paintable, &computed_path.marker_placements),
                 _ => unreachable!("the three paint-order operations are fill, stroke and markers"),
             }
         }
@@ -934,9 +986,24 @@ pub(crate) fn paint_image_element<O: Observer>(
         recorder.content_box_rect(paintable),
         recorder.inputs.device_pixels_per_css_pixel,
     );
+    // https://svgwg.org/svg2-draft/embedded.html#ImageElement
+    // The preserveAspectRatio attribute on the root element of an SVG image must be ignored, and treated as none.
+    // NB: The root element has nothing to align in an object with the proportions of its view box, which is then
+    //     stretched to the rectangle.
+    let view_box_proportions = match image.content {
+        crate::painting::image_content::ImageContent::Vector {
+            view_box_proportions, ..
+        } => Some(view_box_proportions),
+        _ => None,
+    };
     let natural_size = match (image.natural.width, image.natural.height) {
         (Some(width), Some(height)) => (width.to_float(), height.to_float()),
-        _ => (image_rect.width, image_rect.height),
+        // NB: The natural aspect ratio has the size of the view box in CSS pixels, which is imprecise for a small one.
+        _ => view_box_proportions
+            .filter(|proportions| !proportions.is_empty())
+            .map_or((image_rect.width, image_rect.height), |proportions| {
+                (proportions.width.to_float(), proportions.height.to_float())
+            }),
     };
     let draw_rect = image_draw_rect(
         image_rect,
@@ -970,7 +1037,7 @@ pub(crate) fn paint_image_element<O: Observer>(
             paintable,
             &image.content,
             draw_rect,
-            None,
+            view_box_proportions,
             image_rendering,
         );
     });

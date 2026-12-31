@@ -15,13 +15,12 @@ use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use libgc_api::WeakImpl;
-
 use super::layout_changes::render_state_set_needs_layout_update;
 use super::node_data::NodeSlotId;
-use super::style_images::{ImageClientSet, request_document_repaint, resolution_and_resource, weak_node};
+use super::style_images::{ImageClientSet, request_document_repaint, resolution_and_resource};
 use crate::css::css_pixels::CssPixels;
 use crate::dom::node::NodeCell;
+use crate::dom::weak_node::WeakNode;
 use crate::html::decoded_image::{DecodedImageDataRef, WeakDecodedImageData};
 use crate::html::image_hooks::{ImageClient, ImageUpdate};
 use crate::painting::host::FfiNaturalSize;
@@ -35,7 +34,7 @@ pub(crate) struct GeneratedImage {
     host: NonNull<DocumentHost>,
     slot: NodeSlotId,
     /// The document of the box, which repaints as the image changes.
-    document: WeakImpl,
+    document: WeakNode,
     /// The client set of the image, or none for an image that names no resource, or whose box left the layout tree.
     client_set: Cell<Option<ImageClientSet>>,
     /// The image data of the image. NB: The request of the resource keeps the image data alive while the client set is
@@ -113,30 +112,28 @@ impl ImageClient for GeneratedImage {
 }
 
 /// Gives the image box `slot` the image of generated content that it shows, the `<image>` `image`, a StyleValueData, as
-/// a device with `device_pixels_per_css_pixel` device pixels per CSS pixel shows it: the resource of the CSS image
-/// resources `resources` of the document `document` that it names, if any. Answers whether the image is already there.
+/// a device with `device_pixels_per_css_pixel` device pixels per CSS pixel shows it: the CSS image
+/// resource of the document `document` that it names, if any. Answers whether the image is already there.
 ///
 /// # Safety
 ///
-/// `host` must be a live document host, on its document's thread, `document` its live document, `resources` the live
-/// CSS image resources of the document, and `image` a live style value.
+/// `host` must be a live document host, on its document's thread, `document` its live document, and
+/// `image` a live style value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layout_attach_generated_image(
     host: EntryHost<'_>,
     slot: NodeSlotId,
     document: &NodeCell,
-    resources: NonNull<c_void>,
     image: *const c_void,
     device_pixels_per_css_pixel: f64,
 ) -> bool {
     let (mut main_thread, host) = host.enter();
     // SAFETY: Guaranteed by the caller.
     let (resolution, image) = resolution_and_resource(unsafe { &*image.cast() }, device_pixels_per_css_pixel);
-    let document = weak_node(document);
     let generated = Box::new(GeneratedImage {
         host: NonNull::from(host),
         slot,
-        document,
+        document: WeakNode::of_cell(document),
         client_set: Cell::new(None),
         image_data: RefCell::new(None),
         resolution,
@@ -148,7 +145,7 @@ pub unsafe extern "C" fn layout_attach_generated_image(
         let client_set = unsafe {
             ImageClientSet::new(
                 &mut main_thread,
-                resources,
+                document,
                 &*generated,
                 None,
                 &[image],

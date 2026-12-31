@@ -120,7 +120,6 @@ public:
     static GC::Ref<LocalNavigable> create_stand_in(Badge<Page>, RemoteNavigable&, SessionHistoryEntryDescriptor const& current_history_entry);
     bool container_suppresses_viewport_scrolling() const;
     void set_root_container_state(ReplicatedContainerState);
-    void set_parent_compositor_context(Optional<Web::CompositorContextId>);
 
     bool is_closing() const { return m_local_core.is_closing; }
     void set_closing(bool value);
@@ -158,7 +157,7 @@ public:
 
     virtual Optional<URL::URL> active_document_url() const override;
     virtual Optional<URL::Origin> active_document_origin() const override;
-    virtual bool active_window_has_sticky_activation() const override;
+    bool active_window_has_sticky_activation() const;
     virtual bool active_document_is_completely_loaded() const override;
     virtual bool active_document_is(DOM::Document const&) const override;
     virtual Optional<URL::URL> active_document_top_level_creation_url() const override;
@@ -354,12 +353,8 @@ public:
     }
     u64 generation_of_current_content() const { return m_needs_repaint ? m_committed_generation + 1 : m_committed_generation; }
     bool needs_to_record_display_list() const { return m_needs_to_record_display_list; }
-    void set_needs_to_record_display_list()
-    {
-        m_needs_to_record_display_list = true;
-        invalidate_cached_background_darkness();
-    }
-    void invalidate_cached_background_darkness() { m_cached_document_is_already_dark = {}; }
+    void set_needs_to_record_display_list() { m_needs_to_record_display_list = true; }
+    void forget_darkness_of_active_document();
     void repaint_after_compositor_process_reconnect();
 
     [[nodiscard]] bool has_inclusive_ancestor_with_visibility_hidden() const;
@@ -383,7 +378,6 @@ public:
     void update_force_dark_for_active_document();
     void set_force_dark_enabled(bool);
     void set_force_dark_thresholds(i32 foreground, i32 background);
-    bool active_document_opts_out_of_force_dark() const;
     bool force_dark_applies_to_active_document() const;
     bool force_dark_enabled() const { return m_force_dark_enabled; }
     PaintConfig stamp_paint_config(PaintConfig) const;
@@ -447,7 +441,6 @@ private:
     virtual void continue_navigation_in_active_document_agent(PreparedNavigation) override;
     void reset_cursor_blink_cycle();
 
-    void clear_parent_compositor_context();
     void destroy_compositor_context();
 
     NavigationObserver::NavigationObserversList m_navigation_observers;
@@ -483,7 +476,6 @@ private:
 
     bool m_should_show_line_box_borders { false };
     bool m_force_dark_enabled { false };
-    mutable Optional<bool> m_cached_document_is_already_dark;
     bool m_force_dark_default { false };
     HashMap<String, bool> m_force_dark_per_host;
     i32 m_force_dark_foreground_threshold { default_force_dark_foreground_threshold };

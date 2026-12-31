@@ -8,7 +8,6 @@
 
 #include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
 #include <LibGC/Heap.h>
-#include <LibWeb/CSS/Invalidation/EmbeddedContentInvalidator.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/AttributeNames.h>
@@ -81,11 +80,6 @@ void web_html_iframe_element_mark_resource_timing(Node* iframe, double start_tim
         Optional<Fetch::Infrastructure::Response::CacheState> {},
         Fetch::Infrastructure::Response::BodyInfo {},
         0);
-}
-
-void web_html_iframe_element_dimensions_changed(Node* iframe)
-{
-    CSS::Invalidation::invalidate_style_after_embedded_content_geometry_change(as<Element>(*iframe));
 }
 
 }

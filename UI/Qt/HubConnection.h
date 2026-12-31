@@ -92,12 +92,13 @@ private:
     Vector<String> m_private_extension_shortcuts;
     virtual void extension_suggestions_changed(u64 view_id, u64 load_serial, u64 query_id, Vector<WebView::ExtensionOmnibox::Suggestion>) override;
     virtual void extension_default_suggestion_changed(u64 load_serial, String description) override;
+    virtual void extension_theme_changed(u64 window_key, String colors_json) override;
     virtual void extension_shortcuts_changed(Vector<String>, Vector<String>, Vector<Hub::ExtensionKeyword>) override;
     virtual void extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions) override;
     virtual void extension_sidebar_open(u64 view_id, u64 window_key, String extension_id) override;
     virtual void extension_sidebar_visibility(u64 view_id, bool visible) override;
     virtual void extension_sidebar_close(u64 view_id) override;
-    virtual void extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, Gfx::IntSize size) override;
+    virtual void extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, WebView::ExtensionButton button, Gfx::IntSize size) override;
     virtual void extension_popup_resize(u64 view_id, Gfx::IntSize size) override;
     virtual void extension_popup_show(u64 view_id) override;
     virtual void extension_popup_close(u64 view_id) override;
@@ -150,7 +151,7 @@ private:
     virtual void app_set_clipboard_text(String text, WebView::Application::ClipboardType type) override;
     virtual void app_insert_clipboard_item(Web::Clipboard::SystemClipboardItem item) override;
     virtual void app_update_tabs_display() override;
-    virtual void app_did_clear_history_since(UnixDateTime since) override;
+    virtual void app_clear_history_since(UnixDateTime since, IPC::Reply<bool>) override;
     virtual void app_quit_for_signal() override;
     virtual void app_did_enable_devtools(u16 port) override;
     virtual void app_did_disable_devtools() override;

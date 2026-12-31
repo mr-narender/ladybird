@@ -123,7 +123,7 @@ struct TestBookmarks {
         using BookmarkStoreObserver::BookmarkStoreObserver;
         virtual void bookmark_changed(BookmarkChange const& change) override
         {
-            ExtensionPlaces::bookmark_changed(bookmark_change_json(change));
+            for_each_bookmark_change(change, ExtensionPlaces::bookmark_changed);
         }
     } observer;
 };
@@ -381,7 +381,7 @@ void clear_history(Extension const& extension, ExtensionAPIReply reply, Function
     if (s_pending_counts->get(extension.id()).value_or(0) >= max_pending_requests_per_extension)
         return reply("Too many pending history requests"_string, {});
     ++s_pending_counts->ensure(extension.id());
-    auto done = history_change_callback({ move(reply), extension.id() }, move(on_success));
+    auto done = history_change_callback({ move(reply), extension.id(), extension.load_serial() }, move(on_success));
     if (s_ui->clear_history) {
         s_ui->clear_history(move(done));
     } else if (is_test_mode()) {
@@ -701,12 +701,15 @@ String play_ui_for_testing(StringView action, StringView json)
         clear->reply(true);
         return {};
     }
-    if (action == "bookmarks-set"sv) {
+    if (action.is_one_of("bookmarks-set"sv, "bookmarks-import"sv)) {
         auto extension = Application::extension_registry().find_by_id(object.get_string("extension"sv).value_or({}));
         auto items = object.get_array("items"sv);
         if (!extension || !items.has_value())
             return "Expected an extension and its bookmarks"_string;
-        s_test_bookmarks->set(extension->load_serial(), make<TestBookmarks>(*items));
+        if (action == "bookmarks-set"sv)
+            s_test_bookmarks->set(extension->load_serial(), make<TestBookmarks>(*items));
+        else if (!bookmarks_for_testing(*extension).import_items(*items))
+            return "Could not import the bookmarks"_string;
         return {};
     }
     if (action.is_one_of("sessions-keep-values"sv, "sessions-release-values"sv)) {

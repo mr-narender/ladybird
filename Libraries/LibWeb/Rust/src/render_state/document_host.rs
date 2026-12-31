@@ -658,9 +658,9 @@ impl DocumentHost {
         self.adopts_lane_transitions.set(false);
     }
 
-    /// Notes that script changed an animation of the document: the animations of the plans sealed before no longer
-    /// stand.
-    pub(super) fn note_animation_change(&self) {
+    /// Notes that script changed an animation of the document, or that its viewport changed: the animations of the
+    /// plans sealed before no longer stand.
+    pub(crate) fn note_animation_change(&self) {
         if !self.adopts_lane_transitions.get() {
             self.ticks.note_animation_change();
         }
@@ -670,6 +670,7 @@ impl DocumentHost {
     /// to take its own with.
     pub(crate) fn keep_style_inputs(&self, root: StyleNodeID, inputs: Arc<SealedStyleInputs>) {
         *self.style_inputs.borrow_mut() = Some((root, inputs));
+        self.engine_memo.needs_pass_for_read.set(false);
     }
 
     /// The root and the sealed inputs of the last style update the host took or let fly.
@@ -1594,6 +1595,21 @@ impl DocumentHost {
         read(&rows, &PaintSource::over_rows(&rows.paintable, &self.page_rects))
     }
 
+    /// Answers `read` from the rows as of every write the host made, through the paint side's reads, and the row the
+    /// document's paint order starts at, spending `wait` where the rows have to be published again.
+    pub(crate) fn read_rows_from_viewport<R>(
+        &self,
+        wait: impl RenderWait,
+        read: impl FnOnce(&RowSnapshot, &PaintSource<'_>, crate::layout::node_data::NodeSlotId) -> R,
+    ) -> R {
+        let rows = self.rows_as_of_writes(wait, MeasuredOverflow::None);
+        read(
+            &rows,
+            &PaintSource::over_rows(&rows.paintable, &self.page_rects),
+            rows.viewport,
+        )
+    }
+
     /// Answers `read` from the rows as of every write the host made, through the paint side's reads, spending `wait`
     /// where the rows have to be published again, with every row's scrollable overflow settled where
     /// `settle_overflow`.
@@ -2121,7 +2137,7 @@ mod tests {
 
     fn record_input(host: &DocumentHost, node: StyleNodeID) {
         host.queue_change(ArenaChange::Style(StyleChange::RecordDerivedElementStyleInput {
-            node: Some(node),
+            node,
             reaction: STYLE_REACTION_PSEUDO_INPUTS_MAY_HAVE_CHANGED,
             inherited_style_groups: INHERITED_STYLE_GROUPS,
         }));

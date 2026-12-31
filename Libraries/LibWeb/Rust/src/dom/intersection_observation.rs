@@ -12,6 +12,7 @@
 use core::cell::RefCell;
 use core::ptr::NonNull;
 
+use crate::bindings_hooks::bindings_hooks;
 use crate::css::css_pixels::{CssPixelFraction, CssPixelRect, CssPixels};
 use crate::css::parser::value_parser::IntersectionObserverMargin;
 use crate::dom::cssom_view::{forced_read, host_of, layout_node, principal_box};
@@ -638,40 +639,22 @@ fn is_shadow_including_inclusive_ancestor_of(ancestor: NodeRef, node: NodeRef) -
 }
 
 impl<'l> CompositorObservations<'l> {
-    /// The observations of the document whose intersection observers are `observers`, which `collect` hands over,
-    /// with the nodes they read kept alive in `nodes`. A document without intersection observers passes null.
-    ///
-    /// # Safety
-    ///
-    /// `observers` must be the live cell of the intersection observers of a document, or null, and `collect` the
-    /// export of the bindings that fills a collector with them.
-    pub(crate) unsafe fn collect(
-        main_thread: &mut MainThread<'_>,
-        nodes: &'l mut RootedNodes<'_>,
-        observers: *mut core::ffi::c_void,
-        collect: Option<unsafe extern "C" fn(observers: *mut core::ffi::c_void, collector: *mut core::ffi::c_void)>,
-    ) -> Self {
-        let mut collected = Vec::new();
-        let mut facts = ObservationFacts::default();
-        if let Some(collect) = collect
-            && !observers.is_null()
-        {
-            let mut collector = IntersectionObserverCollector {
-                main_thread,
-                nodes: &mut *nodes,
-                observers: Vec::new(),
-                facts: ObservationFacts::default(),
-                is_collecting_observer: false,
-            };
-            // SAFETY: Guaranteed by the caller; the bindings fill in the collector synchronously.
-            unsafe { collect(observers, (&raw mut collector).cast()) };
-            collected = collector.observers;
-            facts = collector.facts;
-        }
+    /// The observations of `document`, with the nodes they read kept alive in `nodes`.
+    pub(crate) fn collect(main_thread: &mut MainThread<'_>, nodes: &'l mut RootedNodes<'_>, document: NodeRef) -> Self {
+        let collect_observers = intersection_observer_hooks(main_thread).collect_observers;
+        let mut collector = IntersectionObserverCollector {
+            main_thread,
+            nodes: &mut *nodes,
+            observers: Vec::new(),
+            facts: ObservationFacts::default(),
+            is_collecting_observer: false,
+        };
+        collect_observers(document.cell(), &mut collector);
+        let IntersectionObserverCollector { observers, facts, .. } = collector;
 
         let mut observations = Self {
             nodes,
-            observers: collected,
+            observers,
             facts,
             elements_with_intersection_observation_descendants: FastSet::default(),
             elements_with_visibility_observation_descendants: FastSet::default(),
@@ -828,4 +811,26 @@ impl<'l> CompositorObservations<'l> {
         }
         false
     }
+}
+
+/// What the bindings do with the IntersectionObserver objects that a document creates for itself. Runs no script.
+pub struct IntersectionObserverHooks {
+    /// Start intersection-observing a lazy loading element.
+    pub observe_a_lazy_loading_element: fn(document: &NodeCell, element: &NodeCell),
+    /// Stop intersection-observing a lazy loading element. The document must have observed one.
+    pub unobserve_a_lazy_loading_element: fn(document: &NodeCell, element: &NodeCell),
+    /// Has the document observe whether the video is in or near the viewport.
+    pub observe_a_video: fn(document: &NodeCell, video: &NodeCell),
+    pub unobserve_a_video: fn(document: &NodeCell, video: &NodeCell),
+    /// Whether the video is in or near the viewport, or none if no rendering update has observed it yet.
+    pub video_is_near_the_viewport: fn(document: &NodeCell, video: &NodeCell) -> Option<bool>,
+    /// Whether an intersection observer observes the element.
+    pub is_intersection_observation_target: fn(element: &NodeCell) -> bool,
+    /// Hands each observer of the document that has observation targets, and then each of its live targets, to the
+    /// collector. Runs no script.
+    pub collect_observers: fn(document: &NodeCell, collector: &mut IntersectionObserverCollector<'_, '_, '_>),
+}
+
+pub(crate) fn intersection_observer_hooks(_: &mut MainThread<'_>) -> &'static IntersectionObserverHooks {
+    &bindings_hooks().intersection_observers
 }

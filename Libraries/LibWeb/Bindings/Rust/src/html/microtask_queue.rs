@@ -18,6 +18,7 @@ use libjs_rust::api::{
     AgentRecord, EmbedderClass, EmbedderValue, ForeignCellSlot, FunctionObject, Gc, JobCallback, Object,
     OwnedExecutionContext, PromiseJob, Realm, ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm, call,
 };
+use libweb_rust::bindings_hooks::MicrotaskHooks;
 
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
@@ -28,8 +29,7 @@ use crate::html::async_wait_hooks::install_async_wait_hooks;
 use crate::html::diagnostic_hooks::install_diagnostic_hooks;
 use crate::html::environments::{
     agent_data, clean_up_after_running_a_callback, clean_up_after_running_script, incumbent_settings_object,
-    prepare_to_run_a_callback, prepare_to_run_script, realm_execution_context, run_in_realm_of_world,
-    set_up_agent_data,
+    prepare_to_run_a_callback, prepare_to_run_script, run_in_realm_of_world, set_up_agent_data,
 };
 use crate::html::exception_reporting::{OmitError, report_an_exception};
 use crate::html::finalization_registry_cleanup::host_enqueue_finalization_registry_cleanup_job;
@@ -182,7 +182,7 @@ pub(crate) fn did_reject_promise_without_handler(vm: &Vm) {
 }
 
 /// Runs the steps in the decoded SVG document if there is one, as a task with that document does.
-fn run_in_decoded_svg_document<F: FnOnce()>(decoded_svg_document: Option<&CppCell>, steps: F) {
+pub(crate) fn run_in_decoded_svg_document<F: FnOnce()>(decoded_svg_document: Option<&CppCell>, steps: F) {
     unsafe extern "C" fn run_steps<F: FnOnce()>(context: *mut c_void) {
         // SAFETY: The context is the steps, which outlive the call.
         let steps = unsafe { &mut *context.cast::<Option<F>>() };
@@ -291,20 +291,10 @@ fn run_promise_job(vm: &Vm, job: &PromiseJobMicrotask) {
     //                         when getting the incumbent settings object.
     prepare_to_run_a_callback(vm, &job_settings);
 
-    // IMPLEMENTATION DEFINED: Per the previous "implementation defined" comment, we must now make the script or module
-    //                         the active script or module. Since the only active execution context currently is the
-    //                         realm execution context of job settings, lets attach it here.
-    // SAFETY: The settings object owns its live realm execution context.
-    unsafe { realm_execution_context(&job_settings).as_ref() }.set_script_or_module(job.script_or_module);
-
     // 2. Let result be job().
-    let result = run_in_realm_of_world(vm, job.realm, &job_settings, job.script_or_module, || job.job.run(vm));
+    let result = run_in_realm_of_world(vm, job.realm, &job_settings, || job.job.run(vm));
 
     // 3. If job settings is not null, then clean up after running script with job settings.
-    // IMPLEMENTATION DEFINED: Disassociate the realm execution context from the script or module.
-    // SAFETY: As above.
-    unsafe { realm_execution_context(&job_settings).as_ref() }.set_script_or_module(ScriptOrModule::Empty);
-
     // IMPLEMENTATION DEFINED: See comment above, we need to clean up the non-standard prepare_to_run_callback() call.
     clean_up_after_running_a_callback(vm, &job_settings);
 
@@ -401,7 +391,7 @@ pub(crate) fn perform_a_microtask_checkpoint(vm: &Vm) {
     }
 
     // 5. Cleanup Indexed Database transactions.
-    cleanup_indexed_database_transactions(vm, &event_loop.event_loop);
+    cleanup_indexed_database_transactions(vm);
 
     // 6. Perform ClearKeptObjects().
     vm.clear_kept_objects();
@@ -419,10 +409,9 @@ pub(crate) fn perform_a_microtask_checkpoint(vm: &Vm) {
 
 /// HostEnqueuePromiseJob(job, realm), https://html.spec.whatwg.org/multipage/webappapis.html#hostenqueuepromisejob
 fn host_enqueue_promise_job(vm: &Vm, job: PromiseJob, realm: Option<Gc<Realm>>) {
-    // IMPLEMENTATION DEFINED: The JS spec says we must take implementation defined steps to make the currently active
-    //                         script or module at the time of HostEnqueuePromiseJob being invoked also be the active
-    //                         script or module of the job at the time of its invocation. This means taking it here
-    //                         now and passing it through to the microtask.
+    // AD-HOC: ECMA-262 requires the script or module that is active now to be the active one of the job too. But HTML's
+    //         HostEnqueuePromiseJob doesn't do that: A job's callback only gets the script that was active when
+    //         HostMakeJobCallback made it. So, this only picks the realm, and mutes the errors of an exception.
     let script_or_module = vm.get_active_script_or_module();
 
     let active_script_realm = active_script_realm(script_or_module);
@@ -691,6 +680,33 @@ pub extern "C" fn web_html_queue_a_microtask(
         }),
     );
 }
+
+pub(crate) const HOOKS: MicrotaskHooks = MicrotaskHooks {
+    perform_a_checkpoint: || perform_a_microtask_checkpoint(Vm::of_this_thread()),
+    perform_a_checkpoint_if_no_script_runs: || {
+        let vm = Vm::of_this_thread();
+        if vm.execution_context_stack_size() == 0 {
+            perform_a_microtask_checkpoint(vm);
+        }
+    },
+    perform_a_checkpoint_outside_of_script: || {
+        let vm = Vm::of_this_thread();
+        // OPTIMIZATION: Mostly, there is nothing to run.
+        if agent_data(vm)
+            .event_loop()
+            .checkpoint_state()
+            .microtask_queue_size
+            .get()
+            == 0
+        {
+            return;
+        }
+        vm.save_execution_context_stack();
+        vm.clear_execution_context_stack();
+        perform_a_microtask_checkpoint(vm);
+        vm.restore_execution_context_stack();
+    },
+};
 
 /// perform_a_microtask_checkpoint(), for C++.
 #[unsafe(no_mangle)]

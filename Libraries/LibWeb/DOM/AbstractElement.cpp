@@ -117,11 +117,6 @@ RefPtr<CSS::CustomPropertyData const> AbstractElement::custom_property_data() co
     return m_element->custom_property_data(m_pseudo_element);
 }
 
-bool AbstractElement::custom_property_data_is_animation_overlay() const
-{
-    return m_element->custom_property_data_is_animation_overlay(m_pseudo_element);
-}
-
 Utf16String AbstractElement::debug_description() const
 {
     if (m_pseudo_element.has_value()) {
@@ -137,11 +132,6 @@ Utf16String AbstractElement::debug_description() const
         return builder.to_string();
     }
     return m_element->debug_description();
-}
-
-CSS::StyleScope AbstractElement::style_scope() const
-{
-    return m_element->style_scope();
 }
 
 }

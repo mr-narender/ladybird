@@ -23,7 +23,6 @@ use std::sync::Arc;
 
 use super::RelationalArrivalKeys;
 use super::boundary::StyleChange;
-use super::bridge::FfiStateFact;
 use super::document_style::is_in_style_stabilization_epoch;
 use super::engine_calls::with_engine;
 use super::host_atoms;
@@ -42,7 +41,7 @@ use crate::dom::node_core::{
 use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::is_before;
 use crate::dom::rooted_nodes::{RootedNodes, with_rooted_nodes};
-use crate::editing::document_editing::WeakNode;
+use crate::dom::weak_node::WeakNode;
 use crate::html::directionality::has_auto_directionality;
 use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
 use crate::stage::MainThread;
@@ -270,7 +269,7 @@ pub(super) fn set(node: NodeRef, flag: u8, value: bool) {
     node.cpp_flags().set(flag, value);
 }
 
-pub(super) fn has_associated_animations(element: NodeRef) -> bool {
+pub(crate) fn has_associated_animations(element: NodeRef) -> bool {
     element
         .element_animations()
         .is_some_and(|animations| !animations.associated().is_empty())
@@ -344,6 +343,7 @@ fn name_answers_to_keys(raw: usize, folds: bool, keys: &RelationalArrivalKeys) -
 /// the top layer has an effect beyond its subtree, or a place in the engine's tree other than its parent's child, even
 /// while it is hidden. An animated element keeps its style while hidden.
 fn element_can_wait_to_arrive(main_thread: &MainThread<'_>, element: NodeRef, keys: &RelationalArrivalKeys) -> bool {
+    note_unpublished_inline_style_that_may_follow_scrolling(main_thread, element);
     let class = element.class_id();
     if keys.reached_by_any_arrival
         || class.is_a(NodeClassId::SVGElement)
@@ -589,32 +589,41 @@ fn collect_pending_style_arrival_roots(
     decision: &mut HiddenChildArrivalDecision<'_>,
 ) -> bool {
     let mut waits_below = false;
-    let mut visit = |child: NodeRef, roots: &mut PendingArrivalRoots<'_, '_>| {
-        if child.is_element() && has(child, CPP_NODE_CHILD_STYLE_ARRIVALS_WAIT) {
-            if decision.waiting_children_can_go_on_waiting(main_thread, child) {
-                waits_below = true;
-                return;
-            }
-            release_waiting_children(&decision.host.engine_memo().arrivals, child);
-        }
-        if has(child, CPP_NODE_STYLE_ARRIVAL_PENDING) {
-            let children_wait = decision.children_of_arrival_can_wait(main_thread, child);
-            roots.push(child, children_wait);
-            waits_below |= children_wait;
-        } else if has(child, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING) {
-            waits_below |= collect_pending_style_arrival_roots(main_thread, child, roots, decision);
-        }
-    };
     if let Some(shadow_root) = node.shadow_root() {
-        visit(shadow_root, roots);
+        waits_below |= collect_pending_style_arrival_roots_of_child(main_thread, shadow_root, roots, decision);
     }
     let mut child = node.first_child();
     while let Some(current) = child {
-        visit(current, roots);
+        waits_below |= collect_pending_style_arrival_roots_of_child(main_thread, current, roots, decision);
         child = current.next_sibling();
     }
     set(node, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING, waits_below);
     waits_below
+}
+
+/// The subtrees waiting to arrive at or below `child`, a child or shadow root of a node on the path the walk of
+/// [`collect_pending_style_arrival_roots`] follows, and whether anything still waits below it once they arrive.
+fn collect_pending_style_arrival_roots_of_child(
+    main_thread: &mut MainThread<'_>,
+    child: NodeRef,
+    roots: &mut PendingArrivalRoots<'_, '_>,
+    decision: &mut HiddenChildArrivalDecision<'_>,
+) -> bool {
+    if child.is_element() && has(child, CPP_NODE_CHILD_STYLE_ARRIVALS_WAIT) {
+        if decision.waiting_children_can_go_on_waiting(main_thread, child) {
+            return true;
+        }
+        release_waiting_children(&decision.host.engine_memo().arrivals, child);
+    }
+    if has(child, CPP_NODE_STYLE_ARRIVAL_PENDING) {
+        let children_wait = decision.children_of_arrival_can_wait(main_thread, child);
+        roots.push(child, children_wait);
+        children_wait
+    } else if has(child, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING) {
+        collect_pending_style_arrival_roots(main_thread, child, roots, decision)
+    } else {
+        false
+    }
 }
 
 /// The closest common ancestor, including either node, of two nodes in one tree.
@@ -775,7 +784,17 @@ pub(super) fn take_in_pending_style_arrivals(
             take_listed_arrival_roots(main_thread, document, &listed, &mut roots, &mut decision)
         };
         if let Some(root) = walk_from {
-            let waits_below = collect_pending_style_arrival_roots(main_thread, root, &mut roots, &mut decision);
+            let mut waits_below = collect_pending_style_arrival_roots(main_thread, root, &mut roots, &mut decision);
+            // NB: The view transition tree hangs off the document element, but is no shadow-including descendant of
+            //     it, and arrives after it. A node that waits in it starts the walk at the document, as a node of a
+            //     shadow tree does.
+            if root == document
+                && let Some(tree_root) = crate::dom::view_transition_tree::view_transition_tree_root(document)
+                && collect_pending_style_arrival_roots_of_child(main_thread, tree_root, &mut roots, &mut decision)
+            {
+                waits_below = true;
+                set(document, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING, true);
+            }
             for ancestor in root.ancestors() {
                 set(ancestor, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING, waits_below);
             }
@@ -949,6 +968,18 @@ pub(crate) fn record_waiting_element_classes_changed(main_thread: &MainThread<'_
     });
 }
 
+/// The style update that shows a waiting element publishes its inline style only once the event loop has decided which
+/// tasks wait for that update, so what the decision needs is noted ahead of it.
+pub(crate) fn note_unpublished_inline_style_that_may_follow_scrolling(main_thread: &MainThread<'_>, element: NodeRef) {
+    if element.style_node_id().is_none()
+        && let Some(host) = tracking_host(&element)
+        && !host.engine_memo().style_may_follow_scrolling.get()
+        && let Some(declarations) = crate::dom::element::inline_style_declarations(main_thread, element)
+    {
+        host.engine_memo().note_style_that_may_follow_scrolling(&declarations);
+    }
+}
+
 /// Notes that `element` took or left the state of the state fact `fact`.
 pub(super) fn record_waiting_element_state_changed(element: NodeRef, fact: u8) {
     record_waiting_element_change(element, |keys| {
@@ -998,17 +1029,6 @@ pub(crate) fn record_element_input_changed(
     }
 }
 
-/// Records that `element` took the value `new_value` of the state `fact`.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_element_state_changed(
-    element: EntryNode<'_>,
-    fact: FfiStateFact,
-    new_value: bool,
-) {
-    let (_, element) = element.enter();
-    super::dom_inputs::record_element_state_changed(element, fact, new_value);
-}
-
 /// Whether a state that `element`, which waits to arrive, takes may release the children waiting with it.
 pub(crate) fn waiting_element_state_change_matters(element: NodeRef) -> bool {
     let Some(host) = tracking_host(&element) else {
@@ -1030,9 +1050,7 @@ pub(super) fn record_shadow_host_connected(host: &DocumentHost, shadow_host: Nod
 
 /// An animated element keeps its style while hidden, so it cannot wait to arrive itself, and an animation can hold a
 /// display:none element visible, revealing whatever waited to arrive below it.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_element_associated_with_animation(element: EntryNode<'_>) {
-    let (main_thread, element) = element.enter();
+pub(crate) fn record_element_associated_with_animation(main_thread: &MainThread<'_>, element: NodeRef) {
     let Some(host) = tracking_host(&element) else {
         return;
     };
@@ -1044,7 +1062,7 @@ pub extern "C" fn style_engine_record_element_associated_with_animation(element:
     }
     // NB: A list item without animations may hold no style for its ::marker, which the animation applies to.
     if has_marker_animation(element) {
-        record_published_style_to_recompute(&main_thread, element);
+        record_published_style_to_recompute(main_thread, element);
     }
 }
 

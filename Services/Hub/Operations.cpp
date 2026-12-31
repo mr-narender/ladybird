@@ -625,8 +625,8 @@ void hub_view_extension_omnibox_entered(View* view, u64 load_serial, u64 suggest
 
 void hub_extension_action_clicked(View* view, Arguments::ExtensionActionClicked& arguments)
 {
-    auto& [extension_id, sidebar, button, modifiers] = arguments;
-    if (auto result = sidebar ? WebView::ExtensionActions::toggle_sidebar(*view, extension_id) : WebView::ExtensionActions::click(*view, extension_id, button, modifiers); result.is_error())
+    auto& [extension_id, kind, button, modifiers] = arguments;
+    if (auto result = WebView::ExtensionActions::click(*view, extension_id, button, modifiers, kind); result.is_error())
         dbgln("Hub: Unable to run the toolbar button of the extension {}: {}", extension_id, result.error());
 }
 
@@ -655,7 +655,7 @@ void hub_extension_button_menu_items(View* view, u64 request_id, Arguments::Exte
 {
     if (!view)
         return respond(reply, Vector<WebView::ExtensionMenu> {});
-    return respond(reply, WebView::ExtensionMenus::tab_menu_for(*view, request_id, arguments.extension_id));
+    return respond(reply, WebView::ExtensionMenus::button_menu_for(*view, request_id, arguments.extension_id, arguments.button));
 }
 
 void hub_open_extension_options_page(View* view, Arguments::OpenExtensionOptionsPage& arguments)

@@ -3498,10 +3498,27 @@ impl<'pass> BlockFormattingContext<'pass> {
             let intrusions = self.intrusions_for_band_into_rect(band, containing_block_rect_in_root);
             let available_inline_size =
                 available_space.inline_size.to_px_or_zero() - intrusions.left - intrusions.right;
-            let has_floats_present = band.left_intrusion.is_some() || band.right_intrusion.is_some();
+            // https://www.w3.org/TR/CSS22/visuren.html#float-rules
+            // A float that is too wide for its containing block sticks out of it, unless a float of the same side is
+            // beside it or it would overlap a float of the opposite side.
+            let (intrusion_of_same_side, room_until_opposite_side) = match side {
+                FloatSide::Left => (
+                    band.left_intrusion,
+                    band.right_intrusion.map(|intrusion| {
+                        self.root_cells.content_inline_size - intrusion - containing_block_rect_in_root.x
+                    }),
+                ),
+                FloatSide::Right => (
+                    band.right_intrusion,
+                    band.left_intrusion
+                        .map(|intrusion| containing_block_rect_in_root.right() - intrusion),
+                ),
+            };
+            let may_stick_out = intrusion_of_same_side.is_none()
+                && room_until_opposite_side.is_none_or(|room| margin_box_inline_size <= room);
             let fits = available_space.inline_size == AvailableSize::Indefinite
                 || margin_box_inline_size <= available_inline_size
-                || !has_floats_present;
+                || may_stick_out;
             if !fits && let Some(next) = self.next_float_band_block_start_after(candidate_block_start) {
                 candidate_block_start = next;
                 continue;
@@ -5042,8 +5059,22 @@ impl<'pass> BlockFormattingContext<'pass> {
         // A disc, circle or square marker is its symbol followed by a space, which leaves it closer to the list item's
         // text than markers usually sit. So it ends a little further from the list item's border box.
         let end_spacing = if super::generated_content::marker_shows_predefined_symbol(*marker_style, *list_item_style) {
+            // INTEROP: The letter-spacing and word-spacing of the list item don't move its symbol away in other engines,
+            //          so what they add between the symbol and the list item is left out.
+            // NB: Negative spacing that leaves the marker no size at all doesn't show in its size.
+            let spacing_after_symbol = if marker_inline_size == CssPixels::default() {
+                CssPixels::default()
+            } else {
+                let letters_after_symbol = if list_item_style.direction() == direction::LTR {
+                    2
+                } else {
+                    1
+                };
+                marker_style.letter_spacing() * letters_after_symbol + marker_style.word_spacing()
+            };
             CssPixels::from_integer(generated_content::PREDEFINED_SYMBOL_MARKER_END_SPACING)
                 .scaled(f64::from(marker_style.effective_zoom()))
+                - spacing_after_symbol
         } else if generated_content::marker_shows_list_style_image(*marker_style) {
             CssPixels::from_integer(generated_content::IMAGE_MARKER_END_SPACING)
         } else {

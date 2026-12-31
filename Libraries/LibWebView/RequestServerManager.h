@@ -23,6 +23,7 @@
 #include <LibURL/URL.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/SystemCertificates.h>
 #include <RequestServer/SiteBinding.h>
 
 namespace RequestServer {
@@ -89,7 +90,7 @@ private:
 
     RequestServerInstance(BrowsingSession&, Optional<Utf16String> site, ByteString cache_path);
 
-    bool is_idle() const { return m_client_ids.is_empty() && m_pending_cache_clears == 0; }
+    bool is_idle() const;
 
     WeakPtr<BrowsingSession> m_session;
     Optional<Utf16String> m_site;
@@ -99,6 +100,7 @@ private:
     RefPtr<Requests::RequestClient> m_ui_client;
     HashTable<int> m_client_ids;
     HashTable<int> m_client_ids_retiring_without_delay;
+    HashTable<int> m_host_permission_client_ids;
     HashMap<int, Utf16String> m_fallback_client_sites;
     struct NavigationClient {
         // The client's top-level site, or nothing for one bound to no site.
@@ -109,7 +111,11 @@ private:
     HashMap<int, NavigationClient> m_navigation_clients;
     RefPtr<Core::Timer> m_idle_timer;
     size_t m_pending_cache_clears { 0 };
+    bool m_has_detached_websockets { false };
+    bool m_retire_once_idle { false };
     bool m_retired { false };
+    bool m_has_system_certificates { false };
+    bool m_may_ask_for_system_certificates { false };
 
     // As last reported by the RequestServer.
     u64 m_disk_cache_size { 0 };
@@ -145,6 +151,8 @@ public:
     // the session's RequestServer with no site.
     ErrorOr<RequestServerClientConnection> connect_navigation_client(BrowsingSession&, Optional<NavigationRequestSites> const&, Optional<u64> performance_owner, Optional<NavigationFrame> = {});
 
+    ErrorOr<RequestServerClientConnection> connect_host_permission_client(BrowsingSession&, Utf16String const& site, Utf16String extension_site);
+
     // The recently rejected certificate for this session, host and port, if unambiguous.
     Optional<BrowsingSession::RejectedCertificate> rejected_certificate(BrowsingSession&, URL::URL const&) const;
     void did_reject_certificate(BrowsingSession&, BrowsingSession::CertificateException);
@@ -158,14 +166,14 @@ public:
     void web_request_interception_changed();
 
     NonnullRefPtr<Core::Promise<Requests::CacheSizes>> estimate_cache_size_accessed_since(UnixDateTime since);
-    NonnullRefPtr<Core::Promise<Empty>> clear_cache(UnixDateTime since);
+    NonnullRefPtr<Core::Promise<Empty>> clear_cache(UnixDateTime since, BrowsingDataScope);
     // Clears what the disk cache keeps of the documents whose top-level site is the one given.
     void clear_cache_of_site(Utf16String const& site);
 
     bool uses_site_request_servers() const { return m_maximum_site_instances > 0; }
 
     // The process of the client is about to exit for good, such as for a discarded tab. If no other client of its
-    // RequestServer is left then, nothing is likely to need that server soon, so it is retired right away.
+    // RequestServer is left then, nothing is likely to need that server soon, so it is retired without the idle timeout.
     void retire_without_delay_once_disconnected(int client_id);
 
     void retire_session(BrowsingSession&);
@@ -175,8 +183,13 @@ private:
     ErrorOr<void> launch_process(RequestServerInstance&);
     void did_lose_process(RequestServerInstance&);
     void client_disconnected(RequestServerInstance&, int client_id);
+    NonnullRefPtr<Core::Promise<Empty>> clear_live_cache(RequestServerInstance&, UnixDateTime since);
     void retire(RequestServerInstance&);
+    void retire_once_idle(RequestServerInstance&);
+    void did_finish_work(RequestServerInstance&);
     void retire_idle_instances();
+    void read_system_certificates_for(RequestServerInstance&);
+    void did_read_system_certificates(SystemCertificates::Changed);
 
     ByteString sites_directory() const;
     ByteString cache_path_for_site(Utf16String const& site) const;
@@ -199,6 +212,9 @@ private:
 
     Vector<NonnullRefPtr<RequestServerInstance>> m_instances;
     size_t m_maximum_site_instances { 0 };
+
+    // Only on Windows, where every RequestServer gets them from here.
+    OwnPtr<SystemCertificates> m_system_certificates;
 
     // Only the UI process has this. It names the cache directories of sites, see cache_path_for_site().
     ByteBuffer m_site_cache_key;

@@ -28,11 +28,13 @@ use super::layout_invalidation::{
     set_needs_layout_tree_update,
 };
 use super::node_class::NodeClassId;
-use super::node_core::{CPP_NODE_CHILD_STYLE_ARRIVALS_WAIT, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING};
+use super::node_core::{CPP_NODE_CHILD_STYLE_ARRIVALS_WAIT, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING, NodeType};
 use super::node_ref::{NodeRef, RawNodeRef};
 use super::pseudo_element::{self, ensure_synthetic_pseudo_element, referenced_element, synthetic_pseudo_elements};
 use super::slots::{is_slot, slot_core};
 use super::tree::for_each_shadow_including_descendant;
+use super::view_transition_tree::view_transition_tree_root;
+use crate::animations::animatable::{cancel_css_animations_and_transitions, play_or_pause_css_animations};
 use crate::animations::element_animations::AnimationOwnerSlot;
 use crate::css::computed_value_types::AnimationValues;
 use crate::css::custom_properties::CustomPropertyStore;
@@ -51,6 +53,7 @@ use crate::css::style::custom_property_environments::environment_identity;
 use crate::css::style::engine_calls::{
     held_environment, set_element_custom_property_data, set_pseudo_element_custom_property_data,
 };
+use crate::css::style::environment_changes::note_element_whose_style_may_read_viewport;
 use crate::css::style::input_types::{STYLE_REACTION_PUBLISHED_STYLE, STYLE_REACTION_RECOMPUTE_STYLE};
 use crate::css::style::pipeline::Record;
 use crate::css::style::reaction_application::Application;
@@ -75,6 +78,7 @@ use crate::layout::tree_update_marks::{
 use crate::painting::paint_changes::render_state_sync_highlight_pseudo_styles;
 use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
 use crate::stage::MainThread;
+use crate::svg::referrers::followed_shape_changed;
 use crate::svg::{style_references, svg_element};
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -91,11 +95,6 @@ unsafe extern "C" {
     /// Answers whether `node` has a committed box.
     fn web_dom_repaint_committed_box_subtree(node: RawNodeRef, read: &BegunRead) -> bool;
 
-    fn web_dom_element_cancel_css_animations_and_transitions(element: RawNodeRef);
-    fn web_dom_element_cancel_css_animations_and_transitions_of(element: RawNodeRef, pseudo_element: u8);
-    fn web_dom_element_play_or_pause_css_animations(element: RawNodeRef);
-
-    fn web_dom_document_add_element_with_viewport_dependent_style(element: RawNodeRef);
     fn web_dom_document_did_change_timeline_declarations(document: RawNodeRef);
     fn web_dom_document_schedule_scroll_container_resnap(document: RawNodeRef);
 }
@@ -365,7 +364,7 @@ fn install_custom_property_environments_of_records(
     }
 }
 
-fn is_svg_element(element: NodeRef) -> bool {
+pub(crate) fn is_svg_element(element: NodeRef) -> bool {
     element.class_id().is_a(NodeClassId::SVGElement)
 }
 
@@ -617,6 +616,12 @@ fn publish_size_container_query_facts(main_thread: &MainThread<'_>, element: Nod
     );
 }
 
+/// Whether `node` is an element with a style that a size container query decides.
+pub(crate) fn style_depends_on_size_container_query(node: NodeRef) -> bool {
+    node.element_core()
+        .is_some_and(|core| core.style_flags() & ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY != 0)
+}
+
 fn set_style_depends_on_size_container_query(main_thread: &MainThread<'_>, element: NodeRef) {
     if set_style_flag(element, ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY) {
         publish_size_container_query_facts(main_thread, element);
@@ -649,10 +654,9 @@ pub extern "C" fn rust_dom_element_set_is_size_query_container(element: EntryNod
     set_is_size_query_container(&main_thread, element);
 }
 
-fn set_style_depends_on_viewport_metrics(element: NodeRef) {
+fn set_style_depends_on_viewport_metrics(main_thread: &mut MainThread<'_>, element: NodeRef) {
     if set_style_flag(element, ELEMENT_STYLE_DEPENDS_ON_VIEWPORT_METRICS) {
-        // SAFETY: The element is live.
-        unsafe { web_dom_document_add_element_with_viewport_dependent_style(element) };
+        note_element_whose_style_may_read_viewport(main_thread, element.document(), element);
     }
 }
 
@@ -660,19 +664,17 @@ pub(crate) fn set_style_uses_attr_css_function(element: NodeRef) {
     set_style_flag(element, ELEMENT_STYLE_USES_ATTR_CSS_FUNCTION);
 }
 
-pub(crate) fn set_style_uses_if_css_function(element: NodeRef) {
+pub(crate) fn set_style_uses_if_css_function(main_thread: &mut MainThread<'_>, element: NodeRef) {
     if set_style_flag(element, ELEMENT_STYLE_USES_IF_CSS_FUNCTION) {
-        // SAFETY: The element is live.
-        unsafe { web_dom_document_add_element_with_viewport_dependent_style(element) };
+        note_element_whose_style_may_read_viewport(main_thread, element.document(), element);
     }
 }
 
 // A custom function's declarations may be gated by @media conditions, which a viewport change
 // moves, as it moves an if() condition.
-pub(crate) fn set_style_uses_custom_function(element: NodeRef) {
+pub(crate) fn set_style_uses_custom_function(main_thread: &mut MainThread<'_>, element: NodeRef) {
     if set_style_flag(element, ELEMENT_STYLE_USES_CUSTOM_FUNCTION) {
-        // SAFETY: The element is live.
-        unsafe { web_dom_document_add_element_with_viewport_dependent_style(element) };
+        note_element_whose_style_may_read_viewport(main_thread, element.document(), element);
     }
 }
 
@@ -827,7 +829,9 @@ pub(crate) fn record_engine_container_query_effects(
                     set_needs_container_query_evaluation_after_layout(main_thread, container);
                 }
             }
-            ContainerEffectKind::SubjectViewportDependency => set_style_depends_on_viewport_metrics(element),
+            ContainerEffectKind::SubjectViewportDependency => {
+                set_style_depends_on_viewport_metrics(main_thread, element);
+            }
         }
     }
     if taken.depends_on_size {
@@ -846,16 +850,6 @@ pub(crate) fn note_subtree_style_moved(element: NodeRef) {
     let host = sheet_input::host_of(element.document());
     let generation = host.engine_memo().style_computer.subtree_style_generation_for_move();
     set_subtree_style_generation(element, generation);
-}
-
-fn cancel_css_animations_and_transitions(_: &mut MainThread<'_>, element: NodeRef) {
-    // SAFETY: The element is live.
-    unsafe { web_dom_element_cancel_css_animations_and_transitions(element) };
-}
-
-fn cancel_css_animations_and_transitions_of(_: &mut MainThread<'_>, element: NodeRef, pseudo_element: u8) {
-    // SAFETY: The element is live.
-    unsafe { web_dom_element_cancel_css_animations_and_transitions_of(element, pseudo_element) };
 }
 
 /// Swaps in the style record the render side installed for the element, or for one of its synthetic pseudo-elements, in
@@ -889,7 +883,7 @@ pub(crate) fn swap_in_style_record(
         // element.
         // NB: A pseudo-element that holds no style any more is no longer rendered, as an element under display: none
         //     is not.
-        cancel_css_animations_and_transitions_of(main_thread, element, pseudo_element);
+        cancel_css_animations_and_transitions(element, Some(AnimationOwnerSlot(pseudo_element + 1)));
         return;
     }
     note_style_moved_for_animations(element);
@@ -961,7 +955,7 @@ pub(crate) fn compose_style_pseudo_element_records(
                 !animations.css_animations(slot).is_empty() || !animations.transitions(slot).is_empty()
             })
         {
-            cancel_css_animations_and_transitions_of(main_thread, element, pseudo_element);
+            cancel_css_animations_and_transitions(element, Some(slot));
             // NB: The animations and transitions this terminated compose no more over the record.
             style_computer::compose_installed_engine_record(main_thread, read, abstract_element, None);
         }
@@ -1049,6 +1043,15 @@ pub(crate) fn apply_style_main_effects(
                 old_style.map(|style| &**style),
                 style.as_deref(),
             );
+        }
+    }
+
+    // NB: Text that follows the element takes its geometry and its own transform.
+    if element.class_id().is_a(NodeClassId::SVGGeometryElement) {
+        let transform = |style: &Arc<Record>| std::ptr::from_ref(style.computed_values().transform());
+        let style = abstract_element.held_style(main_thread);
+        if invalidation.needs_relayout() || old_style.map(transform) != style.as_ref().map(transform) {
+            followed_shape_changed(main_thread, element);
         }
     }
 
@@ -1162,6 +1165,14 @@ fn for_each_inclusive_descendant_element_in_flat_tree(root: NodeRef, callback: &
         if let Some(shadow_root) = node.shadow_root() {
             visit(shadow_root, root, callback);
         }
+        // NB: The view transition tree hangs off the document element, but is no shadow tree of it.
+        if node
+            .parent()
+            .is_some_and(|parent| parent.node_type() == NodeType::DOCUMENT_NODE)
+            && let Some(view_transition_tree_root) = view_transition_tree_root(node.document())
+        {
+            visit(view_transition_tree_root, root, callback);
+        }
         let mut child = node.first_child();
         while let Some(current) = child {
             visit(current, root, callback);
@@ -1180,7 +1191,7 @@ pub(crate) fn apply_display_none_change(main_thread: &mut MainThread<'_>, elemen
     }
     // NB: A transition that displays the element until it ends keeps the animations below it running, but not its own.
     if after.display_ignoring_animations_is_none {
-        cancel_css_animations_and_transitions(main_thread, element);
+        cancel_css_animations_and_transitions(element, None);
     }
     // Terminates or resumes the animations of the element and of what is below it in the flat tree.
     for_each_inclusive_descendant_element_in_flat_tree(element, &mut |element| {
@@ -1261,7 +1272,7 @@ pub(crate) fn clear_computed_style_below_display_none(
             host,
             document,
             StyleChange::RecordDerivedElementStyleInput {
-                node: Some(style_node),
+                node: style_node,
                 reaction: STYLE_REACTION_PUBLISHED_STYLE | STYLE_REACTION_RECOMPUTE_STYLE,
                 inherited_style_groups: 0,
             },
@@ -1569,12 +1580,11 @@ pub(crate) fn play_or_cancel_animations_after_display_property_change(
     // FIXME: Do we need to open a spec issue for this?
 
     if has_inclusive_ancestor_hidden_by_display_none(main_thread, element) {
-        cancel_css_animations_and_transitions(main_thread, element);
+        cancel_css_animations_and_transitions(element, None);
         return;
     }
 
-    // SAFETY: The element is live.
-    unsafe { web_dom_element_play_or_pause_css_animations(element) };
+    play_or_pause_css_animations(main_thread, element);
 }
 
 /// The caller takes over a reference to the store.
@@ -1584,13 +1594,4 @@ pub extern "C" fn rust_dom_element_custom_property_data(element: EntryNode<'_>, 
     AbstractElement::from_host(element, pseudo_element)
         .custom_property_data(&main_thread)
         .map_or(std::ptr::null(), |data| Arc::into_raw(data).cast())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_custom_property_data_is_animation_overlay(
-    element: EntryNode<'_>,
-    pseudo_element: u32,
-) -> bool {
-    let (main_thread, element) = element.enter();
-    AbstractElement::from_host(element, pseudo_element).custom_property_data_is_animation_overlay(&main_thread)
 }

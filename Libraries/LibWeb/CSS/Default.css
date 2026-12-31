@@ -930,6 +930,11 @@ select:not(:-libweb-list-box) {
     overflow-clip-margin: 0 !important;
 }
 
+select:-libweb-list-box {
+    overflow-inline: hidden;
+    overflow-block: scroll;
+}
+
 input, button {
     display: inline-block;
 }
@@ -1178,7 +1183,7 @@ button, meter, progress, select {
 }
 
 *|*:root::view-transition {
-    position: fixed;
+    position: absolute;
     inset: 0;
 }
 

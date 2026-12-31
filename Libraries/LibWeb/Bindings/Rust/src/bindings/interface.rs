@@ -26,7 +26,7 @@ use libjs_rust::api::{
     EmbedderValue, ErrorKind, ErrorType, ExternalMemorySize, FunctionObject, Gc, HostObject,
     JS_HOST_OBJECT_HOST_DATA_OFFSET, JS_HOST_OBJECT_WRAPPABLE_OFFSET, JSHostClass, JSHostObjectHooks,
     NativeAccessorFunctions, Object, PrimitiveString, PropertyAttributes, PropertyKey, RawNativeFunction,
-    RawNativeFunctionPointer, Realm, RecordedCell, ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm, WrapperOffsets,
+    RawNativeFunctionPointer, Realm, RecordedCell, ThrowCompletionOr, Trace, Value, Vm, WrapperOffsets,
     get_function_realm, host_class_of, host_data_of, is_host_instance_of,
 };
 use libweb_rust::dom::bindings::InterfaceObjectRef;
@@ -38,7 +38,7 @@ use libweb_rust::dom::node_class::NodeClassId;
 use crate::bindings::CallContext;
 use crate::bindings::conversions::implements_cpp_interface;
 use crate::bindings::cpp_cell::vm_of_cell;
-use crate::bindings::environment_settings_object::settings_object_of_realm;
+use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::global_object_is_window;
 use crate::bindings::intrinsics::{
@@ -946,6 +946,13 @@ pub(crate) fn with_temporary_execution_context<F: FnOnce() -> R, R>(realm: Gc<Re
     run_with_temporary_execution_context(realm, false, steps)
 }
 
+/// The relevant settings object of the node document of `node`.
+pub(crate) fn settings_object_of_node_document(node: &NodeCell) -> CppEnvironmentSettingsObject {
+    let node = core::ptr::from_ref(node).cast_mut().cast();
+    // SAFETY: The node is live, and so is the relevant settings object of its document.
+    unsafe { CppEnvironmentSettingsObject::from_raw(web_bindings_relevant_settings_object_of_node_document(node)) }
+}
+
 /// The relevant realm of the node document of `node`.
 #[inline]
 pub(crate) fn realm_of_node_document(node: &NodeCell) -> Gc<Realm> {
@@ -972,7 +979,7 @@ fn run_with_temporary_execution_context<F: FnOnce() -> R, R>(realm: Gc<Realm>, c
     if callbacks_enabled {
         prepare_to_run_a_callback(vm, &settings_object);
     }
-    let result = run_in_realm_of_world(vm, realm, &settings_object, ScriptOrModule::Empty, steps);
+    let result = run_in_realm_of_world(vm, realm, &settings_object, steps);
     // NB: In the reverse order of the preparation, so that the callback cleanup finds the topmost script-having
     //     execution context that its preparation found.
     if callbacks_enabled {

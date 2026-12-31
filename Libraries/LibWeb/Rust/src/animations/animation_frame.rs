@@ -13,36 +13,43 @@
 
 //! What an animation frame does with the animations of a document, and what keeps the next one coming.
 
-use super::animated_style_updates::{animations_of, request_rendering_update};
+use super::animated_style_updates::animations_of;
 use super::animation::AnimationRecordRef;
 use super::compositor_update::service_compositor_animation_wakeup;
-use super::ffi::{
-    AnimationRoots, element_tree_order, queue_animation_events, remove_replaced_animations,
-    web_animation_perform_host_effect,
-};
+use super::ffi::{element_tree_order, queue_animation_events, remove_replaced_animations};
+use super::host_effects::AnimationRoots;
 use super::pending_animation_events::PendingAnimationEvent;
 use super::rendering_trace::note_rendering_trace_event;
 use super::rendering_update::frame_pump;
 use super::timeline_host::update_timelines_to;
 use crate::css::style::document_style::is_in_style_stabilization_epoch;
 use crate::dom::dispatch::dispatch_pending_animation_event;
+use crate::dom::document::request_rendering_update;
 use crate::dom::entry_node::EntryNode;
+use crate::dom::node::NodeCell;
 use crate::dom::node_object_hooks::with_temporary_execution_context;
 use crate::dom::node_ref::NodeRef;
 use crate::painting::ffi::render_state_republish_visual_animations;
 use crate::render_state::BegunRead;
 use crate::stage::MainThread;
 use crate::svg::animation::update_animation_references;
-use std::ffi::c_void;
-use std::ptr::NonNull;
 
 unsafe extern "C" {
-    fn web_animation_schedule_wakeup(document: NonNull<c_void>, delay_ms: f64);
+    fn web_animation_schedule_wakeup(document: &NodeCell, delay_ms: f64);
+    /// Has the document ask for a frame again and again, or stop asking for them.
+    fn web_animation_set_observes_compositor_animations(document: &NodeCell, observes: bool);
 }
 
-fn schedule_wakeup(document: NodeRef, delay_ms: f64) {
+pub(super) fn schedule_wakeup(document: NodeRef, delay_ms: f64) {
     // SAFETY: The document is live.
-    unsafe { web_animation_schedule_wakeup(document.as_host_pointer(), delay_ms) };
+    unsafe { web_animation_schedule_wakeup(document.cell(), delay_ms) };
+}
+
+/// Has `document` update its rendering now and then while the compositor runs an animation that changes what
+/// intersection observers see.
+pub(super) fn set_observes_compositor_animations(document: NodeRef, observes: bool) {
+    // SAFETY: The document is live.
+    unsafe { web_animation_set_observes_compositor_animations(document.cell(), observes) };
 }
 
 fn pump_animation_frame(document: NodeRef) {
@@ -69,6 +76,14 @@ pub(super) fn append_pending_animation_event(document: NodeRef, event: PendingAn
     note_queued_events(1, provisional);
 }
 
+/// Commits the events `document` queued during its outermost style stabilization epoch to its pending animation event
+/// queue, as the epoch commits.
+pub(crate) fn commit_provisional_animation_events(document: NodeRef) {
+    // SAFETY: The document is live, and the borrow ends here.
+    let committed = unsafe { &mut *animations_of(document) }.commit_provisional_events();
+    note_queued_events(committed, false);
+}
+
 /// https://www.w3.org/TR/web-animations-1/#update-animations-and-send-events
 fn update_animations_and_send_events(main_thread: &mut MainThread<'_>, document: NodeRef, timestamp: f64) {
     let animations = animations_of(document);
@@ -82,12 +97,7 @@ fn update_animations_and_send_events(main_thread: &mut MainThread<'_>, document:
         // 1. Update the current time of all timelines associated with doc passing now as the timestamp.
         // NB: The animations the timelines update stay alive through it, which can run script.
         AnimationRoots::scope(|roots| {
-            update_timelines_to(
-                animations,
-                timestamp,
-                &|animation| roots.keep_alive(animation),
-                web_animation_perform_host_effect,
-            );
+            update_timelines_to(animations, timestamp, roots);
         });
 
         AnimationRoots::scope(|roots| {
@@ -175,7 +185,12 @@ mod ffi_test_stubs {
     use super::*;
 
     #[unsafe(no_mangle)]
-    extern "C" fn web_animation_schedule_wakeup(_document: NonNull<c_void>, _delay_ms: f64) {
+    extern "C" fn web_animation_schedule_wakeup(_document: &NodeCell, _delay_ms: f64) {
+        unreachable!("the tests update no document's animations")
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn web_animation_set_observes_compositor_animations(_document: &NodeCell, _observes: bool) {
         unreachable!("the tests update no document's animations")
     }
 }

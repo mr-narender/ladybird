@@ -22,7 +22,7 @@ use libgc_api::{Trace, Visitor};
 use liburl_rust::origin::Origin;
 
 use crate::css::state_invalidation::invalidate_after_pseudo_class_state_change;
-use crate::css::style::bridge::FfiStateFact;
+use crate::css::style::input_types::StateFact;
 use crate::dom::bindings;
 use crate::dom::cssom_view::{snap_align_positions, viewport_and_page_facts};
 use crate::dom::dispatch::{EVENT_INIT_BUBBLES, fire_an_event};
@@ -45,7 +45,7 @@ use crate::dom::rare_extras::{ensure_rare_extras, rare_extras};
 use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::scroll_hooks;
 use crate::dom::strings::{BorrowedString, units_equal};
-use crate::editing::document_editing::WeakNode;
+use crate::dom::weak_node::WeakNode;
 use crate::html::details::is_slotted_into_second_slot;
 use crate::html::event_loop::task::{TaskSource, queue_a_global_task};
 use crate::html::focus::{FocusTrigger, RequestedFocusVisibility, ScrollIntoViewOnFocus, run_focusing_steps};
@@ -168,7 +168,7 @@ fn set_target_element(main_thread: &mut MainThread<'_>, document: NodeRef, eleme
         return;
     }
 
-    invalidate_after_pseudo_class_state_change(main_thread, FfiStateFact::Target, old_target_element, element);
+    invalidate_after_pseudo_class_state_change(main_thread, StateFact::Target, old_target_element, element);
     document.document_core().set_target_element(element);
     // SAFETY: The document is live.
     unsafe { web_dom_document_set_needs_to_record_display_list(document) };

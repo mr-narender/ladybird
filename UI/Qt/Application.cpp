@@ -423,6 +423,11 @@ public:
         auto const event_type = event->type();
 
         switch (event_type) {
+        case QEvent::ApplicationPaletteChange:
+            // Qt can change the palette without reporting a new color scheme. Recompute the
+            // colors a theme left to us before the widgets pick them up.
+            Theme::refresh_extension_colors();
+            break;
         case QEvent::FileOpen: {
             if (!application.on_open_file)
                 break;
@@ -1665,7 +1670,7 @@ SessionStore& Application::session_store(WebView::IsPrivate is_private)
     return *s_the->m_private_session_store;
 }
 
-void Application::did_clear_history_since(UnixDateTime since)
+bool Application::clear_history_since(UnixDateTime since)
 {
     // If we cannot enumerate the URLs or there are too many, ask extensions to refresh the entire list.
     auto removed = m_history_store->try_list_entries({}, 0, WebView::ExtensionPlaces::max_removed_history_urls + 1, { .visited_since = since, .with_favicons = false });
@@ -1682,10 +1687,13 @@ void Application::did_clear_history_since(UnixDateTime since)
     for (auto* store : { m_session_store.ptr(), m_private_session_store.ptr() }) {
         if (!store)
             continue;
-        if (auto result = store->remove_entries_accessed_since(since); result.is_error())
+        if (auto result = store->remove_entries_accessed_since(since); result.is_error()) {
             dbgln("Unable to remove closed session entries: {}", result.error());
+            success = false;
+        }
     }
     on_recently_closed_entries_changed();
+    return success;
 }
 
 void Application::quit_for_signal()
@@ -3300,8 +3308,8 @@ void Application::show_update_popover(BrowserWindow& window)
     auto text = qformatted("You're on {}.", current_version);
     MessagePopover::Action primary { "Download", open_url(URL::Parser::basic_parse(download_page_url)) };
     if (WebView::updates_from_repository(offer.install_method)) {
-        text = qformatted("You're on {}. Your system's software updater installs it.", current_version);
-        primary = release_notes.release_value();
+        text = qformatted("You're on {}. Your system's software updater can install it, or you can get it from the downloads page.", current_version);
+        primary = go_to_downloads_action();
     }
     if (first_is_one_of(offer.install_method, WebView::InstallMethod::AppImage, WebView::InstallMethod::Installer) && offer.has_artifact)
         primary = { "Install update", [] { Application::the().download_update(); } };

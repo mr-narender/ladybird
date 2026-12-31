@@ -135,6 +135,7 @@ set(TEST_SOURCES
     TestSleepInhibitionReason.cpp
     TestStorageAreaRegistry.cpp
     TestStorageJar.cpp
+    TestSystemCertificates.cpp
     TestSystemDescription.cpp
     TestTabIndicators.cpp
     TestTabPerformanceStats.cpp
@@ -202,6 +203,7 @@ if (NOT WIN32)
         TestCrashOverlay.cpp
         TestCrashReportSubmission.cpp
         TestExtensionCommands.cpp
+        TestExtensionDiscard.cpp
         TestExtensionIdentity.cpp
         TestExtensionMessagesAtStart.cpp
         TestExtensionToolbarIcons.cpp

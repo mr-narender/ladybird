@@ -5,7 +5,6 @@
  */
 
 #include <LibWeb/CSS/StyleComputer.h>
-#include <LibWeb/CSS/StyleInvalidation.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Position.h>
@@ -134,14 +133,6 @@ bool is_navigable_container_viewport_paintable(Layout::Node const& node)
     return has_committed_box(node) && node.kind() == Layout::RustFFI::NodeKind::NavigableContainerViewport;
 }
 
-Optional<Layout::RustFFI::SvgGeometry> svg_geometry(Layout::Node const& node)
-{
-    Layout::RustFFI::SvgGeometry geometry;
-    if (!Layout::RustFFI::render_state_svg_geometry(node.document_host(), committed_row_slot(node), &geometry))
-        return {};
-    return geometry;
-}
-
 static Optional<Layout::RustFFI::FfiCaretPosition> layout_caret_position(Layout::BegunRead const& read, DOM::Node const& node, size_t offset, TextAffinity affinity)
 {
     auto const* layout_node = node.unsafe_layout_node(read);
@@ -207,13 +198,6 @@ Layout::RustFFI::FfiCaretPaint resolve_document_caret_paint(Layout::BegunRead co
     caret_paint.blink_cycle_start_time_ns = document.cursor_blink_cycle_start_time_ns();
     caret_paint.should_blink = !HTML::Window::in_test_mode();
     return caret_paint;
-}
-
-CSSPixelRect transform_reference_box(Layout::Node const& node)
-{
-    CSSPixelRect rect;
-    Layout::RustFFI::render_state_paintable_transform_reference_box(node.document_host(), committed_row_slot(node), &rect);
-    return rect;
 }
 
 Layout::RustFFI::FfiViewportMapping viewport_mapping(DOM::Document const& document)
@@ -339,17 +323,17 @@ static void invalidate_propagated_text_decoration_caches(Layout::Node const& nod
     mark_box(node, marks);
 }
 
-void repaint_after_style_change(Layout::Node const& node, CSS::RequiredInvalidationAfterStyleChange const& invalidation)
+void repaint_after_style_change(Layout::Node const& node, u32 damage)
 {
-    if (invalidation.needs_repaint())
-        set_needs_repaint(node, invalidation.invalidates_hit_test_display_list() ? InvalidateDisplayList::PaintCommandsAndHitTestList : InvalidateDisplayList::PaintCommands);
-    else if (invalidation.background_visibility_changed) {
-        if (auto navigable = node.document().navigable())
-            navigable->invalidate_cached_background_darkness();
-    }
-    if (invalidation.repaint_propagated_text_decorations)
+    using namespace CSS::StyleEngineFFI;
+    auto const repaint = rust_repaint_after_style_change(damage);
+    if (repaint.display_lists != DisplayListInvalidation::No)
+        set_needs_repaint(node, static_cast<InvalidateDisplayList>(repaint.display_lists));
+    if (repaint.background_visibility_changed)
+        const_cast<DOM::Document&>(node.document()).forget_page_darkness();
+    if (repaint.propagated_text_decorations)
         invalidate_propagated_text_decoration_caches(node);
-    if (invalidation.needs_stacking_context_tree_rebuild())
+    if (repaint.rebuilds_stacking_contexts)
         const_cast<DOM::Document&>(node.document()).schedule_accumulated_visual_context_update(node, DOM::Document::AccumulatedVisualContextUpdateScope::Structure);
 }
 

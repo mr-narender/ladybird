@@ -29,7 +29,7 @@ use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::DOCUMENT_OPEN_HAS_HAD_SVG_PAINT_RESOURCE;
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
 use crate::dom::qualified_name::QualifiedNameImpl;
-use crate::editing::document_editing::WeakNode;
+use crate::dom::weak_node::WeakNode;
 use crate::fast_hash::FastMap;
 use crate::html::html_or_svg_element;
 use crate::html::microsyntaxes::code_units;
@@ -236,7 +236,8 @@ pub(crate) fn parse_presentation_attribute(quirks: bool, property: u16, value: &
             .and_then(|path| path_value(path, 0))
             .map(StyleValueArc::new);
     }
-    // NB: The CSS transform property does not accept the SVG transform list grammar.
+    // NB: The CSS transform property does not accept the SVG transform list grammar, but as in CSS, an empty value is
+    //     invalid.
     if property == property_id::TRANSFORM {
         return parse_svg_transform_matrix(Utf16StringUnits::Utf16(value)).map(matrix_value);
     }
@@ -354,11 +355,15 @@ pub(crate) fn attribute_change_steps(
         set_needs_layout_update(main_thread, element, LayoutUpdateReason::SVGViewBoxChange);
     }
 
-    // NB: The width and height of an <svg> element give its box its natural size, also where author style overrides the
-    //     presentational hints they map to, so that no style changes.
+    // NB: The width and height of an <svg> element give its box its natural size, or its size where it is nested, as those
+    //     of a <symbol> do, also where author style overrides the presentational hints they map to, so that no style
+    //     changes.
     if !has_namespace
         && value_changed
-        && element.class_id() == NodeClassId::SVGSVGElement
+        && matches!(
+            element.class_id(),
+            NodeClassId::SVGSVGElement | NodeClassId::SVGSymbolElement
+        )
         && matches!(local_name, ak::fly_string_raw!("width") | ak::fly_string_raw!("height"))
     {
         set_needs_layout_update(main_thread, element, LayoutUpdateReason::SVGNaturalSizeChange);
@@ -448,7 +453,10 @@ fn layout_reads_attribute(class: NodeClassId, name: usize) -> bool {
         }
         ak::fly_string_raw!("width") | ak::fly_string_raw!("height") => matches!(
             class,
-            NodeClassId::SVGSVGElement | NodeClassId::SVGMaskElement | NodeClassId::SVGPatternElement
+            NodeClassId::SVGSVGElement
+                | NodeClassId::SVGSymbolElement
+                | NodeClassId::SVGMaskElement
+                | NodeClassId::SVGPatternElement
         ),
         _ => false,
     }
@@ -587,12 +595,6 @@ pub(crate) fn is_referenceable_in_display_none_subtree(element: NodeRef) -> bool
     core::iter::successors(Some(element), |&element| parent_or_shadow_host_element(element))
         .take_while(|element| element.class_id().is_a(NodeClassId::SVGElement))
         .any(is_resource_element)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_svg_element_is_referenceable_in_display_none_subtree(element: EntryNode<'_>) -> bool {
-    let (_, element) = element.enter();
-    is_referenceable_in_display_none_subtree(element)
 }
 
 /// Notes that the layout subtree of `referencing_element` holds a resource box built from `element`.

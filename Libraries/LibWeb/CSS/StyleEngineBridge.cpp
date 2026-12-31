@@ -8,7 +8,6 @@
 #include <AK/Time.h>
 #include <LibWeb/CSS/ComputedStyleWorkingSet.h>
 #include <LibWeb/CSS/FontComputer.h>
-#include <LibWeb/CSS/RustDeclarationBlock.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineBridge.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
@@ -67,11 +66,6 @@ Vector<StyleNodeID> StyleEngine::take_elements_awaiting_preparation_for_style_co
     return nodes;
 }
 
-void StyleEngine::set_element_inline_style_properties(StyleNodeID node, Parser::ValueParserFFI::DeclarationBlock const* declarations)
-{
-    StyleEngineFFI::style_engine_set_element_inline_style_properties(host(), node.value(), declarations);
-}
-
 #define ASSERT_DEMANDED_PSEUDO_ELEMENT_KIND(name) \
     static_assert(to_underlying(StyleEngineFFI::FfiDemandedPseudoElement::name) == to_underlying(PseudoElement::name));
 ASSERT_DEMANDED_PSEUDO_ELEMENT_KIND(After)
@@ -87,11 +81,6 @@ ASSERT_DEMANDED_PSEUDO_ELEMENT_KIND(SliderTrack)
 ASSERT_DEMANDED_PSEUDO_ELEMENT_KIND(ViewTransitionGroup)
 ASSERT_DEMANDED_PSEUDO_ELEMENT_KIND(ViewTransitionOld)
 #undef ASSERT_DEMANDED_PSEUDO_ELEMENT_KIND
-
-StyleEngineFFI::FfiRecordDemandAnswer StyleEngine::answer_record_demand(Layout::BegunRead const& read, StyleNodeID node, RecordDemand demand)
-{
-    return StyleEngineFFI::style_engine_answer_record_demand(m_render_document->host(), &read, node.value(), to_underlying(demand));
-}
 
 bool StyleEngine::has_starting_style_rules()
 {
@@ -153,30 +142,6 @@ void StyleEngine::note_staged_first_input()
     request_frame_for_staged_first_input(*this, m_style_computer, true);
 }
 
-void StyleEngine::record_element_declaration_delta(StyleEngineFFI::FfiElementDeclarationDelta const& delta)
-{
-    flush_deferred_geometry_transaction_before_non_replayable_input(m_style_computer);
-    request_frame_for_first_recorded_input(*this, m_style_computer);
-    StyleEngineFFI::style_engine_stage_element_declaration_delta(host(), &delta);
-}
-
-void StyleEngine::record_derived_element_style_input_change(StyleNodeID style_node, u8 reaction, u8 inherited_style_groups)
-{
-    if (style_node != 0 && reaction != 0) {
-        flush_deferred_geometry_transaction_before_non_replayable_input(m_style_computer);
-        request_frame_for_first_recorded_input(*this, m_style_computer);
-        StyleEngineFFI::style_engine_record_derived_element_style_input(host(), style_node, reaction, inherited_style_groups);
-    }
-}
-
-void StyleEngine::set_view_transition_classes(StyleNodeID document_element, ReadonlySpan<StyleAtomID> names, ReadonlySpan<StyleAtomID> classes)
-{
-    VERIFY(names.size() == classes.size());
-    flush_deferred_geometry_transaction_before_non_replayable_input(m_style_computer);
-    request_frame_for_first_recorded_input(*this, m_style_computer);
-    StyleEngineFFI::style_engine_set_view_transition_classes(host(), document_element, names, classes);
-}
-
 void StyleEngine::record_size_container_query_dependents(StyleNodeID container)
 {
     if (container == 0)
@@ -195,24 +160,9 @@ void StyleEngine::evaluate_size_containers_needing_evaluation_after_layout(Layou
     StyleEngineFFI::style_engine_evaluate_size_containers_needing_evaluation_after_layout(host());
 }
 
-Vector<StyleNodeID> StyleEngine::viewport_dependent_style_nodes(Layout::BegunRead const& read, u8 moved_axes)
-{
-    Vector<StyleNodeID> nodes;
-    StyleEngineFFI::style_engine_viewport_dependent_nodes(m_render_document->host(), &read, moved_axes, &nodes, [](void* context, u32 node) {
-        static_cast<Vector<StyleNodeID>*>(context)->append(StyleNodeID { node });
-    });
-    return nodes;
-}
-
 bool StyleEngine::has_recorded_input() const
 {
     return StyleEngineFFI::style_engine_has_recorded_input(host());
-}
-
-void StyleEngineFFI::web_css_lend_api_base_url(DOM::Node const* document, void* context, void (*call)(void*, ReadonlySpan<u8>))
-{
-    auto serialized_api_base_url = HTML::relevant_settings_object(*document).api_base_url().serialize();
-    call(context, serialized_api_base_url.bytes());
 }
 
 void StyleEngineFFI::web_css_fill_document_computation_inputs(DOM::Node const* document_node, FfiDocumentStyleComputationInputs* inputs)

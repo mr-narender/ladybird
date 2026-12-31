@@ -14,7 +14,7 @@
 //! The entries that find the layout node of an element, a document or a row take the read the host began, and the
 //! reads of a node found so spend that read (see [`NodeRead`]).
 
-use super::node_data::{CompositorAnimationFrameKind, FfiNodeLink, NodeSlotId};
+use super::node_data::{FfiNodeLink, NodeSlotId};
 use super::row_reads::{RowIdentities, RowSnapshot};
 use crate::css::style::tree::StyleNodeID;
 use crate::painting::paint_read::{PaintRead, PaintSource};
@@ -74,15 +74,6 @@ pub extern "C" fn layout_row_link_shell(host: &DocumentHost, id: NodeSlotId, lin
 #[unsafe(no_mangle)]
 pub extern "C" fn layout_row_generated_for(host: &DocumentHost, id: NodeSlotId) -> u8 {
     identities(host, node_read()).generated_for(id)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_has_compositor_animation_frame(
-    host: &DocumentHost,
-    id: NodeSlotId,
-    kind: CompositorAnimationFrameKind,
-) -> bool {
-    rows(host, node_read()).has_compositor_animation_frame(id, kind)
 }
 
 /// The style node of the row, or 0 for a row that is gone or carries none.
@@ -245,60 +236,4 @@ pub extern "C" fn layout_row_paintable_layout_node_shell(
 ) -> *mut c_void {
     let populated = rows(host, read).paintable.paintable_row_is_populated(slot);
     shell_of(host, read, populated.then_some(slot))
-}
-
-/// The z-index a box paints at, where it has one that applies; the boxes of the top layer have the highest.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_effective_z_index(host: &DocumentHost, id: NodeSlotId, z_index: &mut i32) -> bool {
-    read_rows(host, |rows| {
-        match crate::painting::style_queries::effective_z_index(rows, id) {
-            Some(value) => {
-                *z_index = value;
-                true
-            }
-            None => false,
-        }
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_order_for_painting(host: &DocumentHost, id: NodeSlotId) -> i32 {
-    read_rows(host, |rows| crate::painting::paint_order::order_for_painting(rows, id))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_background_samples(
-    host: &DocumentHost,
-    id: NodeSlotId,
-    viewport: &super::FfiCssPixelRect,
-    image_samples: &mut u64,
-) -> u64 {
-    let (color, images) = read_rows(host, |rows| {
-        crate::painting::record::paint::background_resolution::background_samples(rows, id, (*viewport).into())
-    });
-    *image_samples = images;
-    color
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_alters_what_it_paints(host: &DocumentHost, id: NodeSlotId) -> bool {
-    read_rows(host, |rows| {
-        rows.node_style_if_live(id)
-            .is_some_and(crate::painting::style_queries::alters_what_it_paints)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_establishes_stacking_context(host: &DocumentHost, id: NodeSlotId) -> bool {
-    read_rows(host, |rows| {
-        crate::painting::style_queries::establishes_stacking_context(rows, id)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_has_css_transform(host: &DocumentHost, id: NodeSlotId) -> bool {
-    read_rows(host, |rows| {
-        rows.node_style_if_live(id)
-            .is_some_and(|style| crate::painting::style_queries::has_css_transform(rows, id, style))
-    })
 }

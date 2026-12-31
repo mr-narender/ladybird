@@ -34,7 +34,7 @@ use crate::animations::animation::{AnimationHandle, AnimationKind, SmilHolder};
 use crate::animations::bindings_api::{parse_easing_function, set_effect_target_element};
 use crate::animations::easing::CompactEasing;
 use crate::animations::effect::EffectHandle;
-use crate::animations::ffi::{run_procedure, web_animation_perform_host_effect};
+use crate::animations::ffi::run_procedure;
 use crate::animations::keyframes::{
     CompositeOperationOrAuto, KeyframeProperty, KeyframeSet, ProcessedKeyframe, is_animatable_property, key_of_offset,
 };
@@ -126,7 +126,7 @@ unsafe impl Trace for SmilField {
         match self.0.get().map(|smil| &**smil) {
             Some(Smil::AnimationElement(state)) => {
                 if let Some((animation, _)) = &*state.animation.borrow() {
-                    animation.for_each_host_cell(|cell, _| {
+                    animation.for_each_host_cell(|cell| {
                         // SAFETY: The record of the animation names live cells.
                         unsafe { visitor.visit_foreign_cell(cell) };
                     });
@@ -311,7 +311,7 @@ impl TimeContainer {
         if !self.has_begun.get() {
             return;
         }
-        run_procedure(animation, web_animation_perform_host_effect, |procedures| {
+        run_procedure(animation, |procedures| {
             procedures.synchronize_with_smil_time_container(
                 self.zero_time.get(),
                 self.is_paused.get().then_some(self.paused_time.get()),
@@ -804,10 +804,14 @@ fn has_motion_path(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
             || element_state(element).is_some_and(|state| state.referenced_motion_path_vertices.borrow().is_some()))
 }
 
-fn use_size_attribute(target: NodeRef, property_id: u16) -> Option<usize> {
-    match (target.class_id(), property_id) {
-        (NodeClassId::SVGUseElement, property_id::WIDTH) => Some(ak::fly_string_raw!("width")),
-        (NodeClassId::SVGUseElement, property_id::HEIGHT) => Some(ak::fly_string_raw!("height")),
+/// The attribute that gives the size `property_id` of `target`, where that is an SVG length independent of CSS.
+fn size_attribute(target: NodeRef, property_id: u16) -> Option<usize> {
+    let class = target.class_id();
+    let is_sized_by_attributes = matches!(class, NodeClassId::SVGUseElement | NodeClassId::SVGSymbolElement)
+        || (class == NodeClassId::SVGSVGElement && owner_svg_element(target).is_some());
+    match property_id {
+        property_id::WIDTH if is_sized_by_attributes => Some(ak::fly_string_raw!("width")),
+        property_id::HEIGHT if is_sized_by_attributes => Some(ak::fly_string_raw!("height")),
         _ => None,
     }
 }
@@ -844,7 +848,7 @@ fn update_animation(main_thread: &mut MainThread<'_>, element: NodeRef) {
     let previous = state.animation.borrow_mut().take();
     if let Some((animation, time_container)) = previous {
         time_container.remove_animation(&animation);
-        run_procedure(&animation, web_animation_perform_host_effect, |procedures| {
+        run_procedure(&animation, |procedures| {
             procedures.cancel(Invalidate::Yes);
         });
         synchronize_animated_transform(&animation);
@@ -954,19 +958,25 @@ fn update_animation(main_thread: &mut MainThread<'_>, element: NodeRef) {
                 || attribute_value(main_thread, element, ak::fly_string_raw!("values")).is_some()
                 || attribute_value(main_thread, element, ak::fly_string_raw!("from")).is_some()
                 || attribute_value(main_thread, element, ak::fly_string_raw!("to")).is_none());
-        // NB: On use, width and height are SVG lengths independent of CSS. A to animation starts
-        //     at the value below it in the effect stack, and a by animation adds to that value.
-        let base_value = use_size_attribute(target, property_id)
-            .filter(|_| set.has_additive_keyframe() || set.has_implicit_keyframe())
+        // NB: On use, symbol and a nested svg, width and height are SVG lengths independent of CSS. A to animation starts
+        //     at the value below it in the effect stack, and a by animation adds to that value. Layout knows an animation
+        //     of the size of a viewport by its base value.
+        let is_viewport = target.class_id() != NodeClassId::SVGUseElement;
+        let base_value = size_attribute(target, property_id)
+            .filter(|_| is_viewport || set.has_additive_keyframe() || set.has_implicit_keyframe())
             .map(|name| {
-                attribute_value(main_thread, target, name)
-                    .and_then(|value| parse_for_target(main_thread, target, property_id, &code_units(value)))
+                attribute_in_no_namespace(as_element(main_thread, target), name)
+                    .and_then(|value| parse_for_target(main_thread, target, property_id, &code_units(value.units())))
                     .filter(|value| !matches!(**value, StyleValueData::Keyword { .. }))
                     .map(RetainedStyleValueData::from_arc)
                     .unwrap_or_else(|| {
-                        RetainedStyleValueData::from_owned(StyleValueData::Length {
-                            value: 0.0,
-                            unit: px_length_unit(),
+                        RetainedStyleValueData::from_owned(if is_viewport {
+                            StyleValueData::Percentage { value: 100.0 }
+                        } else {
+                            StyleValueData::Length {
+                                value: 0.0,
+                                unit: px_length_unit(),
+                            }
                         })
                     })
             });
@@ -980,10 +990,10 @@ fn update_animation(main_thread: &mut MainThread<'_>, element: NodeRef) {
         holders: SmilHolder::AnimationElement as u8,
     });
     let timeline = default_document_timeline(host_document(element));
-    run_procedure(&animation, web_animation_perform_host_effect, |procedures| {
+    run_procedure(&animation, |procedures| {
         procedures.set_timeline(Some(timeline));
     });
-    run_procedure(&animation, web_animation_perform_host_effect, |procedures| {
+    run_procedure(&animation, |procedures| {
         procedures.set_the_associated_effect(Some(&effect), Invalidate::Yes);
     });
     *state.animation.borrow_mut() = Some((animation.clone(), time_container.clone()));
@@ -1398,9 +1408,9 @@ pub(crate) fn animation_base_value_changed(
     let Some(animations) = target.element_animations() else {
         return;
     };
-    let use_size = target.class_id() == NodeClassId::SVGUseElement
-        && (units_equal_ascii(name, "width") || units_equal_ascii(name, "height"));
-    if !use_size && !units_equal_ascii(name, transform_attribute_name(target).0) {
+    let is_size = (units_equal_ascii(name, "width") || units_equal_ascii(name, "height"))
+        && size_attribute(target, property_id::WIDTH).is_some();
+    if !is_size && !units_equal_ascii(name, transform_attribute_name(target).0) {
         return;
     }
     with_rooted_nodes(main_thread, |main_thread, elements| {
@@ -1414,7 +1424,7 @@ pub(crate) fn animation_base_value_changed(
             let uses_base_value = record.effect().is_some_and(|effect| {
                 let effect = effect.borrow();
                 let Some(set) = effect.keyframes() else { return false };
-                if use_size {
+                if is_size {
                     set.smil_base_value().is_some()
                         && attribute_value(main_thread, element, ak::fly_string_raw!("attributeName"))
                             .is_some_and(|attribute| crate::dom::strings::units_equal(attribute, name))

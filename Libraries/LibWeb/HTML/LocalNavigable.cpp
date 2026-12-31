@@ -18,7 +18,6 @@
 #include <AK/Utf16String.h>
 #include <AK/Utf16StringBuilder.h>
 #include <AK/Variant.h>
-#include <LibCompositing/RustFFI.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Timer.h>
 #include <LibFetch/ContentSecurityPolicy/Directives/DirectiveOperations.h>
@@ -27,7 +26,6 @@
 #include <LibFetch/Loader/GeneratedPagesLoader.h>
 #include <LibGC/RootVector.h>
 #include <LibURL/RustIntegration.h>
-#include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/FontComputer.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/PseudoElement.h>
@@ -92,12 +90,9 @@
 #include <LibWeb/Painting/ScrollSnap.h>
 #include <LibWeb/Platform/Timer.h>
 #include <LibWeb/Selection/Selection.h>
-#include <LibWeb/UIEvents/EventNames.h>
 #include <LibWeb/WebDriver/BiDi/Network.h>
-#include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWeb/XHR/FormData.h>
-#include <LibWebCommon/CSS/SystemColor.h>
 #include <LibWebCommon/ContentSecurityPolicy/PolicyList.h>
 #include <LibWebCommon/Fetch/Infrastructure/URL.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicyEnforcement.h>
@@ -148,6 +143,7 @@ extern "C" {
 void web_html_inform_the_navigation_api_about_aborting_navigation(LocalNavigable*);
 void web_html_local_navigable_navigate_to_a_fragment(LocalNavigable*, URL::FFI::RustUrl const*, HistoryHandlingBehavior, u8 user_involvement, DOM::Element* source_element, ReadonlyBytes const* navigation_api_state, FlatPtr raw_navigation_id, NavigationAPIMethodTracker*, URL::FFI::FfiOrigin const* initiator_origin);
 void web_html_local_navigable_begin_navigation(LocalNavigable*, FfiPreparedNavigation const*);
+void web_html_listen_for_go_back(DOM::Document&);
 void web_html_local_navigable_navigate_to_a_javascript_url_from_hub_process(LocalNavigable*, URL::FFI::RustUrl const*, HistoryHandlingBehavior, URL::FFI::FfiOrigin const* initiator_origin, SourceSnapshotParams*, SandboxingFlagSet source_sandboxing_flags, TargetSnapshotParams const*, u8 user_involvement, DOM::RustFFI::CspNavigationType, FlatPtr raw_navigation_id);
 }
 
@@ -1082,6 +1078,7 @@ void LocalNavigable::set_active_document(GC::Ptr<DOM::Document> document)
         document->set_navigable(this);
     update_force_dark_for_active_document();
     set_needs_to_record_display_list();
+    forget_darkness_of_active_document();
 
     VERIFY(m_local_core.active_session_history_entry);
     Optional<UniqueNodeID> document_id;
@@ -1373,32 +1370,6 @@ static RejectedCertificateKind rejected_certificate_kind(LocalNavigable& navigab
     return RejectedCertificateKind::None;
 }
 
-// Script cannot tell whether to go back or open about:blank: history.length includes forward entries,
-// and the error page's opaque origin disables the Navigation API.
-static void add_go_back_listener(DOM::Document& document)
-{
-    auto button_id = "go-back"_utf16;
-    auto* button = const_cast<DOM::Node*>(DOM::RustFFI::rust_dom_get_element_by_id(&document, button_id.raw_identity()));
-    if (!button)
-        return;
-    auto callback = WebIDL::create_native_callback(document.relevant_settings_object(), GC::create_function(GC::Heap::the(), GC::captures(document), [](DOM::Document& document, DOM::Event*) {
-        auto navigable = document.navigable();
-        if (!navigable || !navigable->active_document_is(document))
-            return;
-        if (document.history()->index() > 0) {
-            document.page().history_executor().traverse_the_history_by_delta(-1, document);
-            return;
-        }
-        MUST(navigable->navigate({
-            .url = URL::about_blank(),
-            .source_document = document,
-            .history_handling = Bindings::NavigationHistoryBehavior::Replace,
-            .user_involvement = UserNavigationInvolvement::Activation,
-        }));
-    }));
-    button->add_event_listener(UIEvents::EventNames::click, *callback, {});
-}
-
 static void populate_navigation_error_document(GC::Ref<DOM::Document> document, NavigationParams const& navigation_params, URL::URL const& url, Utf16String const& error_message)
 {
     auto const& page = navigation_params.navigable->page();
@@ -1422,10 +1393,10 @@ static void populate_navigation_error_document(GC::Ref<DOM::Document> document, 
         : error_page.release_value();
     document->set_deferred_parser_start(GC::create_function(document->heap(), GC::captures(document, move(error_html), offer_to_trust_certificate), [](auto& document_ref, auto& error_html, auto& offer_to_trust_certificate) {
         auto& document = *document_ref;
-        auto scripting_mode = document.is_scripting_enabled() ? HTML::ParserScriptingMode::Normal : HTML::ParserScriptingMode::Disabled;
-        auto parser = HTMLParser::create_from_byte_string(document, error_html, scripting_mode, "utf-8"sv);
+        document.set_encoding("UTF-8"_utf16);
+        auto parser = HTMLParser::create_with_uncertain_encoding(document, error_html.bytes());
         parser->run();
-        add_go_back_listener(document);
+        web_html_listen_for_go_back(document);
 
         // FIXME: Directly calling parser->the_end results in a deadlock, because it waits for the warning image to load.
         //        However the response is never processed when parser->the_end is called.
@@ -1758,6 +1729,7 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
         .popup_sandboxing_flags = active_browsing_context()->popup_sandboxing_flag_set(),
         .referrer = {},
         .navigation_cache_mode = {},
+        .http_status = displayed_document->http_status(),
     };
     auto navigation_params = heap().allocate<NavigationParams>(
         navigation_id,
@@ -1837,6 +1809,7 @@ void web_html_local_navigable_save_persisted_state(LocalNavigable*);
 void web_html_local_navigable_finalize_a_same_document_navigation(LocalNavigable*, SessionHistoryEntry* target_entry, SessionHistoryEntry* entry_to_replace, HistoryHandlingBehavior, u8 user_involvement, SessionHistoryEntry* previous_entry, SameDocumentNavigationKind);
 void web_html_local_navigable_apply_the_reload_history_step(LocalNavigable*, SessionHistoryEntry* reloading_entry, ReadonlyBytes const* navigation_api_state, u8 user_involvement);
 bool web_html_navigable_is_of_an_svg_page(LocalNavigable*);
+bool web_html_document_viewport_size_in_device_pixels(DOM::Document const&, Gfx::IntSize*);
 void web_html_snapshot_target_snapshot_params(LocalNavigable*, TargetSnapshotParams*);
 bool web_html_is_fetch_scheme(ReadonlyBytes);
 XHR::FormData* web_html_prepared_navigation_create_form_data(PreparedNavigation const*);
@@ -1886,6 +1859,16 @@ void web_html_local_navigable_apply_the_reload_history_step(LocalNavigable* navi
 bool web_html_navigable_is_of_an_svg_page(LocalNavigable* navigable)
 {
     return navigable->active_browsing_context()->page().client().is_svg_page_client();
+}
+
+bool web_html_document_viewport_size_in_device_pixels(DOM::Document const& document, Gfx::IntSize* size)
+{
+    auto navigable = document.navigable();
+    auto const* local_navigable = navigable ? as_if<LocalNavigable>(*navigable) : nullptr;
+    if (!local_navigable)
+        return false;
+    *size = local_navigable->viewport_size_in_device_pixels();
+    return !size->is_empty();
 }
 
 void web_html_snapshot_target_snapshot_params(LocalNavigable* navigable, TargetSnapshotParams* target_snapshot_params)
@@ -2026,7 +2009,6 @@ GC::Ref<LocalNavigable> LocalNavigable::create_stand_in(Badge<Page>, RemoteNavig
         navigable->set_container(container);
     } else {
         navigable->m_root_container_state = remote_navigable.replicated_state().container;
-        navigable->set_parent_compositor_context(as<RemoteNavigable>(*parent_navigable).compositor_context_id());
         navigable->m_force_dark_enabled = page.force_dark_for_local_roots();
     }
 
@@ -2064,12 +2046,6 @@ void LocalNavigable::initialize_stand_in(RemoteNavigable& remote_navigable, Sess
     browsing_context->window_proxy()->set_remote_window_over_provisional_window(remote_navigable.active_window());
     m_provisional_for = remote_navigable;
     remote_navigable.set_provisional_navigable(*this);
-}
-
-void LocalNavigable::set_parent_compositor_context(Optional<Web::CompositorContextId> parent_context_id)
-{
-    if (has_compositor_context())
-        compositor_context().set_parent_context(parent_context_id);
 }
 
 CSSPixelRect LocalNavigable::to_page_rect(CSSPixelRect const& a_rect)
@@ -2164,6 +2140,8 @@ void LocalNavigable::set_viewport_size(CSSPixelSize size, InvalidateDisplayList 
 
     auto previous_viewport_size = m_viewport_size;
     m_viewport_size = size;
+    if (previous_viewport_size != size)
+        forget_darkness_of_active_document();
 
     if (has_compositor_context()) {
         compositor_context().viewport_size_updated(
@@ -2173,9 +2151,7 @@ void LocalNavigable::set_viewport_size(CSSPixelSize size, InvalidateDisplayList 
     }
 
     if (auto document = active_document()) {
-        if (previous_viewport_size != size)
-            document->invalidate_style_for_viewport_change(previous_viewport_size);
-        document->set_needs_media_query_evaluation_for_viewport_change();
+        CSS::StyleEngineFFI::rust_css_viewport_size_was_set(document.ptr(), &previous_viewport_size);
         document->set_needs_layout_update(DOM::RustFFI::LayoutUpdateReason::NavigableSetViewportSize);
     }
 
@@ -2694,21 +2670,13 @@ void LocalNavigable::stop_loading()
     document->abort_a_document_and_its_descendants();
 }
 
-void LocalNavigable::clear_parent_compositor_context()
-{
-    if (has_compositor_context())
-        compositor_context().set_parent_context({});
-}
-
 void LocalNavigable::destroy_compositor_context()
 {
-    clear_parent_compositor_context();
     m_compositor_context.clear();
 }
 
 OwnPtr<Compositor::CompositorContextHandle> LocalNavigable::take_compositor_context()
 {
-    clear_parent_compositor_context();
     return move(m_compositor_context);
 }
 
@@ -2719,12 +2687,8 @@ void LocalNavigable::repaint_after_compositor_process_reconnect()
 
     if (has_compositor_context()) {
         if (auto parent = this->parent()) {
-            if (auto* local_parent = as_if<LocalNavigable>(*parent)) {
-                if (local_parent->has_compositor_context())
-                    compositor_context().set_parent_context(local_parent->compositor_context().id());
-            } else {
-                compositor_context().set_parent_context(as<RemoteNavigable>(*parent).compositor_context_id());
-            }
+            if (auto* local_parent = as_if<LocalNavigable>(*parent); local_parent && local_parent->has_compositor_context())
+                compositor_context().set_parent_context(local_parent->compositor_context().id());
         }
         compositor_context().viewport_size_updated(
             viewport_size_in_device_pixels(),
@@ -2779,7 +2743,7 @@ void LocalNavigable::set_force_dark_enabled(bool value)
         return;
 
     m_force_dark_enabled = value;
-    invalidate_cached_background_darkness();
+    forget_darkness_of_active_document();
     set_needs_repaint();
 
     // The page presents a dark preferred color scheme while its local root has force-dark on, so flipping
@@ -2789,6 +2753,12 @@ void LocalNavigable::set_force_dark_enabled(bool value)
 
     for (auto const& child_navigable : child_navigables())
         child_navigable->set_force_dark_enabled(value);
+}
+
+void LocalNavigable::forget_darkness_of_active_document()
+{
+    if (auto document = active_document())
+        document->forget_page_darkness();
 }
 
 void LocalNavigable::set_force_dark_thresholds(i32 foreground, i32 background)
@@ -2819,218 +2789,13 @@ void LocalNavigable::set_should_show_caret_hit_test_debug_overlay(bool value)
         child_navigable->set_should_show_caret_hit_test_debug_overlay(value);
 }
 
-// A page listing 'dark' already offers a dark theme of its own; a page saying 'only' wants its colors kept as
-// written either way — CSS Color Adjust puts UA overrides like force-dark behind exactly that keyword.
-static bool lists_a_dark_scheme(ReadonlySpan<Utf16FlyString> schemes)
-{
-    auto const dark = CSS::preferred_color_scheme_to_utf16_fly_string(CSS::PreferredColorScheme::Dark);
-    for (auto const& scheme : schemes) {
-        if (scheme == dark)
-            return true;
-    }
-    return false;
-}
-
-// Each point takes the topmost opaque background, or the canvas where no box covers it. A background image makes
-// the color underneath it unreliable, so its points don't count toward the dark majority.
-static bool visible_page_background_is_dark(DOM::Document const& document, Layout::BegunRead const& read)
-{
-    auto is_dark = [](Color color) {
-        return Compositing::RustFFI::ladybird_web_force_dark_canvas_is_already_dark(color.value());
-    };
-    auto canvas = document.canvas_background_color(read);
-    auto const* viewport = document.layout_node(read);
-    if (!viewport)
-        return is_dark(canvas);
-    auto viewport_rect = Painting::absolute_rect(*viewport);
-
-    // The root's and the body's backgrounds are already in the canvas color.
-    auto const* html_element = document.html_element();
-    auto body_background_propagates = document.body_background_propagates_to_canvas(read);
-    auto is_in_the_canvas_color = [&](Layout::Node const& node) {
-        auto const* dom_node = node.dom_node();
-        return dom_node && (dom_node == html_element || (body_background_propagates && dom_node == document.body()));
-    };
-    auto paints_an_image_over_the_canvas = [&](DOM::Element const* element) {
-        auto const* box = element ? element->layout_node(read) : nullptr;
-        return box && is_in_the_canvas_color(*box) && box->has_background_image();
-    };
-    bool canvas_is_dark = is_dark(canvas)
-        && !paints_an_image_over_the_canvas(html_element)
-        && !paints_an_image_over_the_canvas(document.body());
-    u64 dark_samples = canvas_is_dark ? ~0ULL : 0;
-
-    // Of the covering boxes, the one that paints last shows. Two boxes paint in the order of the boxes that stand for
-    // them in the closest stacking context or painting group they share: by stack level, negative z-indices first,
-    // then the boxes that aren't positioned, then the positioned ones and other stacking contexts by z-index, and in
-    // order-modified document order within a level. And a box paints after the background of any group it's in.
-    auto establishes_stacking_context = [](Layout::NodeWithStyle const& box) {
-        return Layout::RustFFI::layout_row_establishes_stacking_context(box.document_host(), Layout::Node::slot_id(&box));
-    };
-    auto order_for_painting = [](Layout::NodeWithStyle const& box) {
-        return Layout::RustFFI::layout_row_order_for_painting(box.document_host(), Layout::Node::slot_id(&box));
-    };
-    struct StackLevel {
-        int tier { 0 };
-        i32 z_index { 0 };
-    };
-    auto stack_level = [&](Layout::NodeWithStyle const& box) -> StackLevel {
-        i32 z_index_value = 0;
-        Optional<i32> z_index;
-        if (Layout::RustFFI::layout_row_effective_z_index(box.document_host(), Layout::Node::slot_id(&box), &z_index_value))
-            z_index = z_index_value;
-        if (z_index.has_value() && *z_index < 0)
-            return { 0, *z_index };
-        if (!z_index.has_value() && !box.is_positioned() && !establishes_stacking_context(box))
-            return { 1, 0 };
-        return { 2, z_index.value_or(0) };
-    };
-    // https://drafts.csswg.org/css-display-3/#order-modified-document-order
-    auto comes_later_in_order_modified_document_order = [&](Layout::NodeWithStyle const& box, Layout::NodeWithStyle const& other) {
-        Vector<Layout::NodeWithStyle const*, 16> other_and_ancestors;
-        for (auto const* node = &other; node; node = node->parent())
-            other_and_ancestors.append(node);
-        Layout::NodeWithStyle const* child = nullptr;
-        for (auto const* node = &box; node; child = node, node = node->parent()) {
-            auto index = other_and_ancestors.find_first_index(node);
-            if (!index.has_value())
-                continue;
-            if (!child)
-                return false;
-            if (*index == 0)
-                return true;
-            auto const& other_child = *other_and_ancestors[*index - 1];
-            if (auto order = order_for_painting(*child), other_order = order_for_painting(other_child); order != other_order)
-                return order > other_order;
-            auto const* dom_node = child->dom_node();
-            auto const* other_dom_node = other_child.dom_node();
-            return !dom_node || !other_dom_node || other_dom_node->is_before(*dom_node);
-        }
-        return true;
-    };
-    // A positioned box that isn't a stacking context paints the boxes in flow inside it along with itself, so it stands
-    // for them, but not for the positioned boxes inside it.
-    auto box_and_painting_groups = [&](Layout::NodeWithStyle const& box) {
-        Vector<Layout::NodeWithStyle const*, 8> chain { &box };
-        for (auto const* ancestor = box.parent(); ancestor; ancestor = ancestor->parent()) {
-            auto const* innermost = chain.last();
-            auto in_flow = !innermost->is_positioned() && !establishes_stacking_context(*innermost);
-            if (establishes_stacking_context(*ancestor) || (in_flow && ancestor->is_positioned()))
-                chain.append(ancestor);
-        }
-        return chain;
-    };
-    auto paints_after = [&](Layout::NodeWithStyle const& box, Layout::NodeWithStyle const& covering_box) {
-        auto covering_chain = box_and_painting_groups(covering_box);
-        auto chain = box_and_painting_groups(box);
-        if (chain.contains_slow(&covering_box))
-            return true;
-        if (covering_chain.contains_slow(&box))
-            return false;
-        for (size_t i = 1; i < chain.size(); ++i) {
-            auto shared = covering_chain.find_first_index(chain[i]);
-            if (!shared.has_value())
-                continue;
-            auto const& covering_stand_in = *covering_chain[*shared - 1];
-            auto const& stand_in = *chain[i - 1];
-            auto covering_level = stack_level(covering_stand_in);
-            auto level = stack_level(stand_in);
-            if (level.tier != covering_level.tier)
-                return level.tier > covering_level.tier;
-            if (level.z_index != covering_level.z_index)
-                return level.z_index > covering_level.z_index;
-            return comes_later_in_order_modified_document_order(stand_in, covering_stand_in);
-        }
-        return true;
-    };
-
-    // Keep the visible samples of each box together so overlapping boxes only need one paint-order comparison.
-    struct VisibleBackground {
-        Layout::NodeWithStyle const* box;
-        u64 samples;
-    };
-    Vector<VisibleBackground, 8> backgrounds;
-    auto cover_samples = [&](Layout::NodeWithStyle const& box, Color color) {
-        u64 image_samples = 0;
-        auto color_samples = Layout::RustFFI::layout_row_background_samples(box.document_host(), Layout::Node::slot_id(&box), &viewport_rect, &image_samples);
-        auto samples = image_samples | (color.alpha() == 255 ? color_samples : 0);
-        if (!samples)
-            return;
-        backgrounds.remove_all_matching([&](VisibleBackground& background) {
-            if (!(samples & background.samples))
-                return false;
-            if (paints_after(box, *background.box))
-                background.samples &= ~samples;
-            else
-                samples &= ~background.samples;
-            return !background.samples;
-        });
-        if (!samples)
-            return;
-        backgrounds.append({ &box, samples });
-        dark_samples &= ~samples;
-        if (is_dark(color))
-            dark_samples |= samples & ~image_samples;
-    };
-
-    // A fixed box can cover the viewport even inside a collapsed wrapper. Search breadth-first so a deep subtree
-    // can't exhaust the budget before we reach the other wrappers near the root.
-    static constexpr size_t box_budget = 256;
-    size_t visited_boxes = 0;
-    Vector<Layout::Node const*, 32> queue { viewport };
-    for (size_t index = 0; index < queue.size() && visited_boxes < box_budget; ++index) {
-        for (auto const* child = queue[index]->first_child(); child && visited_boxes < box_budget; child = child->next_sibling()) {
-            if (!child->is_box() && !child->is_inline_node())
-                continue;
-            ++visited_boxes;
-            auto const& box = as<Layout::NodeWithStyle>(*child);
-            if (box.opacity() != 1 || Layout::RustFFI::layout_row_has_css_transform(box.document_host(), Layout::Node::slot_id(&box))
-                || Layout::RustFFI::layout_row_alters_what_it_paints(box.document_host(), Layout::Node::slot_id(&box)))
-                continue;
-            queue.append(&box);
-            if (!box.is_box())
-                continue;
-            auto color = box.background_color();
-            if ((color.alpha() == 255 || box.has_background_image()) && box.visibility() == CSS::Visibility::Visible && !is_in_the_canvas_color(box))
-                cover_samples(box, color);
-        }
-    }
-    return popcount(dark_samples) > 32;
-}
-
-// Decided the way canvas_color_scheme() decides it: The root element's own list wins outright, and the meta tag only
-// gets to weigh in when the root says nothing.
-bool LocalNavigable::active_document_opts_out_of_force_dark() const
-{
-    auto document = active_document();
-    if (!document)
-        return false;
-    Layout::ForcedReadScope read { *document };
-
-    auto has_dark_theme = [&](bool lists_a_dark_scheme) {
-        if (!lists_a_dark_scheme && !document->has_matching_dark_color_scheme_query())
-            return false;
-        if (!m_cached_document_is_already_dark.has_value())
-            m_cached_document_is_already_dark = visible_page_background_is_dark(*document, read);
-        return *m_cached_document_is_already_dark;
-    };
-    if (auto* html_element = document->html_element(); html_element && html_element->layout_node(read)) {
-        auto const& layout_node = *html_element->layout_node(read);
-        if (layout_node.color_scheme_only())
-            return true;
-        auto schemes = layout_node.color_schemes();
-        if (!schemes.is_empty())
-            return has_dark_theme(lists_a_dark_scheme(schemes));
-    }
-
-    if (document->supported_color_schemes_are_only())
-        return true;
-    return has_dark_theme(document->supports_color_scheme(CSS::preferred_color_scheme_to_utf16_fly_string(CSS::PreferredColorScheme::Dark)));
-}
-
 bool LocalNavigable::force_dark_applies_to_active_document() const
 {
-    return m_force_dark_enabled && !active_document_opts_out_of_force_dark();
+    auto document = active_document();
+    if (!m_force_dark_enabled || !document)
+        return m_force_dark_enabled;
+    Layout::ForcedReadScope read { *document };
+    return !CSS::StyleEngineFFI::style_engine_opts_out_of_force_dark(document.ptr(), read, to_underlying(page().preferred_color_scheme()));
 }
 
 bool LocalNavigable::commit_frame(PaintConfig paint_config)
@@ -3054,7 +2819,7 @@ bool LocalNavigable::commit_frame(PaintConfig paint_config)
     DOM::RustFFI::rust_html_publish_image_map_areas_if_needed(document.ptr(), document->layout_node_arena().host(), read);
     // Updating the compositor animations reads the visual context tree, which prepares the paint properties: a
     // preparation can ask for the recording decided below.
-    document->update_compositor_animations(read);
+    Animations::RustFFI::animations_document_update_compositor_animations(document.ptr(), read);
 
     // Hit testing can publish a display list before the next frame. Give both paths the same canvas fill so that
     // switching between them does not force another recording. Screenshots can supply their own fill rectangle.
@@ -3441,8 +3206,12 @@ void LocalNavigable::commit_screenshot_frame(ScreenshotFrame const& frame)
     page().prepare_canvas_contexts_for_compositing();
     auto navigables = hosted_inclusive_descendant_navigables();
     for (auto& navigable : navigables.in_reverse()) {
-        if (navigable.ptr() != this)
-            navigable->paint_next_frame_if_needed(DOM::UpdateLayoutReason::ProcessScreenshot);
+        if (navigable.ptr() == this)
+            continue;
+        // NB: A document whose rendering a view transition suppresses goes on showing the frame it painted before.
+        if (auto document = navigable->active_document(); document && document->rendering_suppression_for_view_transitions())
+            continue;
+        navigable->paint_next_frame_if_needed(DOM::UpdateLayoutReason::ProcessScreenshot);
     }
 
     // A transport that has closed leaves no connection behind, possibly before the page hears of the loss.
@@ -3490,17 +3259,8 @@ void LocalNavigable::reset_zoom()
 
 bool LocalNavigable::has_inclusive_ancestor_with_visibility_hidden() const
 {
-    if (auto container = this->container()) {
-        if (auto const* values = container->style_inherited_set_values()) {
-            if (CSS::visibility_from_inherited_bits(values->bits) == CSS::Visibility::Hidden)
-                return true;
-        }
-        if (auto ancestor_navigable = container->document().navigable()) {
-            if (auto ancestor_container = ancestor_navigable->container())
-                return ancestor_navigable->has_inclusive_ancestor_with_visibility_hidden();
-        }
-    }
-    return false;
+    auto container = this->container();
+    return container && DOM::RustFFI::rust_html_navigable_container_is_hidden(container.ptr());
 }
 
 }

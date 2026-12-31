@@ -753,6 +753,7 @@ CanonicalNavigable::InitializedDocument CanonicalNavigable::create_and_initializ
         .popup_sandboxing_flags = browsing_context->popup_sandboxing_flag_set(),
         .referrer = referrer ? Optional<URL::URL> { *referrer } : Optional<URL::URL> {},
         .navigation_cache_mode = navigation_cache_mode,
+        .http_status = request && Web::Fetch::Infrastructure::is_http_or_https_scheme(creation_url->scheme()) ? navigation_params.response->status() : static_cast<u16>(0),
         .text_directive_user_activation = request && request->text_directive_user_activation(),
         .browsing_context_group_has_multiple_contexts = request && request->browsing_context_group_has_multiple_contexts(),
         .redirect_count = redirect_count,
@@ -1831,6 +1832,7 @@ void CanonicalNavigable::give_sticky_activation_to_window_of(CanonicalDocument c
 
 void CanonicalNavigable::send_replicated_state() const
 {
+    CompositorContextNesting::frame_may_have_moved(*this);
     auto state = replicated_state();
     if (!state.has_value())
         return;
