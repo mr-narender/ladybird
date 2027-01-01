@@ -18,6 +18,7 @@ use super::tree::StyleNodeID;
 use crate::animations::animated_style_updates::animations_of;
 use crate::animations::animation_frame::commit_provisional_animation_events;
 use crate::animations::rendering_trace::note_rendering_trace_event;
+use crate::bindings_hooks::microtask_hooks;
 use crate::css::computed_value_types::InheritedUIValues;
 use crate::css::css_enums::keyword;
 use crate::css::custom_properties::CustomPropertyRegistry;
@@ -30,7 +31,6 @@ use crate::dom::content_blocker::ContentBlockerState;
 use crate::dom::cssom_view::document_element;
 use crate::dom::document_shadow_roots::shadow_roots;
 use crate::dom::entry_node::EntryNode;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::{DocumentReadyState, PageDarkness};
 use crate::dom::node_directory::{node_from_unique_id, unique_id};
@@ -38,7 +38,7 @@ use crate::dom::node_ref::NodeRef;
 use crate::fast_hash::{FastMap, FastSet};
 use crate::html::body::LinkColors;
 use crate::html::navigable_container::is_top_level_document;
-use crate::layout::shell_reads::read_arena;
+use crate::layout::host_reads::read_arena;
 use crate::layout::viewport_propagation::root_background_source;
 use crate::painting::force_dark::canvas_is_already_dark;
 use crate::painting::page_darkness::visible_page_background_is_dark;
@@ -49,14 +49,18 @@ use crate::render_state::BegunRead;
 use crate::stage::MainThread;
 use ak::Utf16FlyString;
 use libgfx_rust::Color;
+use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::Arc;
 
-unsafe extern "C" {
-    /// Holds back scripts and microtasks until the epoch ends.
-    fn web_css_enter_style_stabilization_epoch(document: &NodeCell);
-    fn web_css_leave_style_stabilization_epoch(document: &NodeCell);
+/// Runs `steps`, which must run no script.
+pub(super) fn without_script<R>(main_thread: &mut MainThread<'_>, steps: impl FnOnce(&mut MainThread<'_>) -> R) -> R {
+    let hooks = microtask_hooks(main_thread);
+    (hooks.forbid_script)();
+    let result = steps(main_thread);
+    (hooks.allow_script)();
+    result
 }
 
 /// Elements by their unique IDs, which do not keep them alive.
@@ -99,6 +103,8 @@ pub(crate) struct DocumentStyle {
     style_stabilization_pass_count: Cell<u64>,
     /// https://drafts.csswg.org/css-transitions-2/#current-transition-generation
     transition_generation: Cell<u64>,
+    /// Moves on whenever the timelines an element declares by name, or the timeline names it scopes, may have changed.
+    timeline_declarations_generation: Cell<u64>,
     style_stabilization_has_style_reactions: Cell<bool>,
     animated_custom_property_changes_in_stabilization_epoch: RefCell<FastMap<u32, u64>>,
     animated_custom_property_moves_in_stabilization_epoch: Cell<u64>,
@@ -133,6 +139,7 @@ impl Default for DocumentStyle {
             style_stabilization_epoch_depth: Cell::default(),
             style_stabilization_pass_count: Cell::default(),
             transition_generation: Cell::default(),
+            timeline_declarations_generation: Cell::default(),
             style_stabilization_has_style_reactions: Cell::default(),
             animated_custom_property_changes_in_stabilization_epoch: RefCell::default(),
             animated_custom_property_moves_in_stabilization_epoch: Cell::default(),
@@ -198,9 +205,7 @@ pub(crate) fn set_supported_color_schemes(document: NodeRef, schemes: Option<Vec
     supported_color_schemes_changed(document);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_has_supported_color_schemes(document: EntryNode<'_>) -> bool {
-    let (_, document) = document.enter();
+pub(crate) fn has_supported_color_schemes(document: NodeRef) -> bool {
     style_of(&document).supported_color_schemes.borrow().is_some()
 }
 
@@ -340,18 +345,12 @@ fn page_is_dark(document: NodeRef, read: &BegunRead, preferred: u8) -> bool {
     known.get() == PageDarkness::Dark
 }
 
-/// Writes the PreferredColorScheme codes of the color schemes `document` supports, each once and in order, and answers
-/// whether it has a list of them.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_supported_color_scheme_codes(
-    document: EntryNode<'_>,
-    codes: &mut [u8; 4],
-    count: &mut u8,
-) -> bool {
-    let (_, document) = document.enter();
+/// The PreferredColorScheme codes of the color schemes `document` supports, each once and in order, where it has a list
+/// of them.
+pub(super) fn supported_color_scheme_codes(document: NodeRef) -> Option<SmallVec<[u8; 2]>> {
     let schemes = style_of(&document).supported_color_schemes.borrow();
-    *count = 0;
-    for scheme in schemes.iter().flatten() {
+    let mut codes = SmallVec::new();
+    for scheme in schemes.as_ref()? {
         let name = scheme.as_units();
         let code = if name.eq_ignore_ascii_case("light") {
             LIGHT
@@ -360,12 +359,11 @@ pub extern "C" fn style_engine_supported_color_scheme_codes(
         } else {
             continue;
         };
-        if !codes[..usize::from(*count)].contains(&code) {
-            codes[usize::from(*count)] = code;
-            *count += 1;
+        if !codes.contains(&code) {
+            codes.push(code);
         }
     }
-    schemes.is_some()
+    Some(codes)
 }
 
 fn has_matching_dark_color_scheme_query(document: NodeRef) -> bool {
@@ -563,12 +561,21 @@ pub(super) fn note_style_stabilization_has_style_reactions(document: NodeRef) {
     style_of(&document).style_stabilization_has_style_reactions.set(true);
 }
 
+pub(crate) fn timeline_declarations_generation(document: NodeRef) -> u64 {
+    style_of(&document).timeline_declarations_generation.get()
+}
+
+pub(crate) fn note_timeline_declarations_changed(document: NodeRef) {
+    let generation = &style_of(&document).timeline_declarations_generation;
+    generation.set(generation.get() + 1);
+}
+
 /// https://drafts.csswg.org/css-transitions-2/#current-transition-generation
 pub(super) fn transition_generation(document: NodeRef) -> u64 {
     style_of(&document).transition_generation.get()
 }
 
-pub(crate) fn begin_style_stabilization_epoch(document: NodeRef) {
+pub(crate) fn begin_style_stabilization_epoch(main_thread: &mut MainThread<'_>, document: NodeRef) {
     let style = style_of(&document);
     let depth = style.style_stabilization_epoch_depth.get();
     style.style_stabilization_epoch_depth.set(depth + 1);
@@ -576,8 +583,10 @@ pub(crate) fn begin_style_stabilization_epoch(document: NodeRef) {
         return;
     }
 
-    // SAFETY: The document is live.
-    unsafe { web_css_enter_style_stabilization_epoch(document.cell()) };
+    // Scripts and microtasks are held back until the epoch ends.
+    let hooks = microtask_hooks(main_thread);
+    (hooks.forbid_script)();
+    (hooks.defer_checkpoints)();
     // SAFETY: The document is live, and the borrow ends here.
     unsafe { &mut *animations_of(document) }.begin_style_stabilization_epoch();
     style.transition_generation.set(style.transition_generation.get() + 1);
@@ -592,7 +601,7 @@ pub(crate) fn begin_style_stabilization_epoch(document: NodeRef) {
     note_rendering_trace_event("style stabilization epoch");
 }
 
-pub(crate) fn end_style_stabilization_epoch(document: NodeRef) {
+pub(crate) fn end_style_stabilization_epoch(main_thread: &mut MainThread<'_>, document: NodeRef) {
     let style = style_of(&document);
     let depth = style.style_stabilization_epoch_depth.get();
     assert!(depth > 0);
@@ -604,8 +613,9 @@ pub(crate) fn end_style_stabilization_epoch(document: NodeRef) {
     style.style_stabilization_epoch_depth.set(depth - 1);
     if depth == 1 {
         commit_provisional_animation_events(document);
-        // SAFETY: The document is live.
-        unsafe { web_css_leave_style_stabilization_epoch(document.cell()) };
+        let hooks = microtask_hooks(main_thread);
+        (hooks.resume_checkpoints)();
+        (hooks.allow_script)();
     }
 }
 
@@ -668,11 +678,7 @@ pub(super) fn note_animated_custom_properties_moved_in_stabilization_epoch(docum
 
 /// Whether the dependents of a size container whose box moved are computed again, as they are for its first few moves in
 /// a style stabilization epoch.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_note_size_container_moved_in_stabilization_epoch(
-    document: EntryNode<'_>,
-    style_node: u32,
-) -> bool {
+pub(crate) fn note_size_container_moved_in_stabilization_epoch(document: NodeRef, style_node: StyleNodeID) -> bool {
     // Inline-size containment keeps a container's content out of its intrinsic inline size, but the content can still
     // move its inline size through its block size: a grid item with a preferred aspect ratio stretched in its row has
     // its column sized from the row again, and the row grows to fit the content. Content sized in container-relative
@@ -680,10 +686,6 @@ pub extern "C" fn style_engine_note_size_container_moved_in_stabilization_epoch(
     // dependents keep the style they computed against its box from the moves before.
     const MOVES_OF_A_SIZE_CONTAINER_IN_AN_EPOCH: u64 = 8;
 
-    let (_, document) = document.enter();
-    let Some(style_node) = StyleNodeID::from_raw(style_node) else {
-        return true;
-    };
     if !is_in_style_stabilization_epoch(document) {
         return true;
     }

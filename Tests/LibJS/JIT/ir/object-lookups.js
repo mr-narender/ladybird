@@ -44,7 +44,7 @@ if (lookUp(3) !== 3) throw new Error("wrong lookups");
 
 // CHECK-FUNCTION: lookUp
 // CHECK-PASS: frame initialization
-// CHECK: CallIntrinsic ObjectPrototypeProtoGetter
+// CHECK: GetPrototypeOf
 // CHECK: CallIntrinsic ReflectGet
 // CHECK: CallIntrinsic ErrorIsError
 // CHECK-NOT: CallNative
@@ -59,6 +59,7 @@ jit.prepare(hasKey);
 for (let i = 0; i < 10; ++i) hasKey(objects[i % 3], "a");
 jit.compile(hasKey);
 if (hasKey("string", "length") !== true) throw new Error("wrong primitive");
+if (!hasKey(new Proxy({ a: 1 }, {}), "a")) throw new Error("wrong proxy");
 jit.discard(hasKey);
 jit.compile(hasKey);
 if (hasKey(objects[1], "a") !== true) throw new Error("wrong key");

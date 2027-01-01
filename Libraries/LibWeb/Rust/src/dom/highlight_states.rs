@@ -12,9 +12,7 @@ use super::document_highlights::{
 };
 use super::flat_tree::FlatRange;
 use super::inspector_overlays::inspector_overlay_inputs;
-use super::node::NodeCell;
 use super::node_class::NodeClassId;
-use super::node_core::NodeType;
 use super::node_ref::NodeRef;
 use super::range::{RangeCell, boundary_points_intersect_node, range_boundary_points, range_contains_node};
 use super::tree::for_each_shadow_including_inclusive_descendant;
@@ -22,8 +20,10 @@ use super::user_select::box_user_select_used_value;
 use crate::css::css_enums::user_select;
 use crate::css::style::host_atoms::intern;
 use crate::editing::spelling::for_each_spelling_marked_text;
+use crate::html::accessibility_actions::focus_target;
 use crate::html::focus::{focused_area, is_inert};
 use crate::html::fragment_scrolling::{for_each_text_fragment_range, has_text_fragment_ranges};
+use crate::html::image::next_image_associated_with_area;
 use crate::html::text_control::{is_text_control, text_control_core, text_node};
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::layout::row_reads::{RowIdentities, RowSnapshot};
@@ -63,20 +63,9 @@ impl<'a, 'm> HighlightReads<'a, 'm> {
         }
     }
 
-    /// The row of the layout node of `node`, as DOM::Node::unsafe_layout_node() finds it: the row the arena has bound
-    /// to the StyleNodeID of an element or a text node, or the viewport row for the document.
+    /// The row `node` is bound to, which is the viewport's for the document.
     pub(super) fn row_of(&self, node: NodeRef) -> Option<NodeSlotId> {
-        let row = if node.node_type() == NodeType::DOCUMENT_NODE {
-            self.identities.bound_viewport_row()
-        } else if node.is_element() || is_text(node) {
-            node.read(&*self.main_thread)
-                .core()
-                .style_node_id()
-                .and_then(|style_node| self.identities.bound_row(style_node))
-        } else {
-            None
-        };
-        row.filter(|&row| self.identities.shell_facts(row).is_some())
+        self.identities.row_of(node)
     }
 
     fn viewport_row(&self) -> NodeSlotId {
@@ -371,7 +360,7 @@ pub(super) fn paint_custom_highlights(
                     }
                     if reads
                         .identities
-                        .shell_facts(row)
+                        .row_facts(row)
                         .is_some_and(|facts| facts.kind == NodeKind::ImageBox)
                         && render_state_has_paintable_row(reads.host, row)
                         && range_contains_node(reads.main_thread, range, node.read(&*reads.main_thread))
@@ -409,6 +398,12 @@ pub(super) fn paint_custom_highlights(
 /// area element and of its text fragment directives, which it reads off the document rather than the boxes.
 pub(crate) struct DocumentRecordingFacts {
     pub document_id: i64,
+    /// The row of the viewport, or `INVALID` where the document has none.
+    pub viewport: NodeSlotId,
+    /// The row of the element that an assistive technology shows its focus ring on. The ring paints as an outline of
+    /// that box, whether or not the element has a CSS outline of its own, so the recorder learns up front which box it
+    /// is: its paint-phase mask would otherwise skip the outline phase of the box as empty.
+    pub accessibility_focus_target: Option<NodeSlotId>,
     pub focused_text_control: Option<FocusedTextControlSelection>,
     pub focused_area_outline: Option<FocusedAreaOutline>,
     pub text_fragment_indications: Box<[FfiTextFragmentIndicationRange]>,
@@ -418,11 +413,10 @@ pub(crate) struct DocumentRecordingFacts {
 /// The facts a recording of `document` reads off it. Runs no script.
 pub(crate) fn document_recording_facts(
     main_thread: &mut MainThread<'_>,
-    document: &NodeCell,
+    document: NodeRef,
     host: &DocumentHost,
     read: &BegunRead,
 ) -> DocumentRecordingFacts {
-    let document = NodeRef::from_cell(document, main_thread);
     let document_id = crate::dom::node_directory::unique_id(main_thread, document);
     let focused_area = focused_area(document);
     let mut reads = HighlightReads::new(main_thread, host, document, read);
@@ -458,10 +452,14 @@ pub(crate) fn document_recording_facts(
                     .row_of(img)
                     .filter(|&row| render_state_has_paintable_row(host, row))
             };
-            let image = crate::html::image::first_image_associated_with_area(main_thread, area, |img| {
-                image_row(img).is_some() && !is_inert(img)
-            })
-            .and_then(image_row)?;
+            // OPTIMIZATION: The rest of the tree is only searched for another image where this one does not do.
+            let mut img = next_image_associated_with_area(main_thread, area, None)?;
+            let image = loop {
+                if let Some(row) = image_row(img).filter(|_| !is_inert(img)) {
+                    break row;
+                }
+                img = next_image_associated_with_area(main_thread, area, Some(img))?;
+            };
             Some(FocusedAreaOutline {
                 image,
                 area: area_element.core().style_node_id()?.raw(),
@@ -476,7 +474,7 @@ pub(crate) fn document_recording_facts(
             let Some(text_node) = reads.row_of(node).filter(|&row| {
                 reads
                     .identities
-                    .shell_facts(row)
+                    .row_facts(row)
                     .is_some_and(|facts| matches!(facts.kind, NodeKind::TextNode | NodeKind::GeneratedTextNode))
             }) else {
                 return;
@@ -498,6 +496,8 @@ pub(crate) fn document_recording_facts(
     }
     DocumentRecordingFacts {
         document_id,
+        viewport: reads.viewport_row(),
+        accessibility_focus_target: focus_target(document).and_then(|target| reads.row_of(target)),
         focused_text_control,
         focused_area_outline,
         text_fragment_indications: text_fragment_indications.into(),

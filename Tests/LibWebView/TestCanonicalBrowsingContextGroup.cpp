@@ -538,6 +538,23 @@ TEST_CASE(origin_keyed_agent_clusters)
     EXPECT_EQ(origin_keyed_agent.ptr(), first_origin_again.ptr());
 }
 
+TEST_CASE(an_extension_gets_a_new_agent_when_it_loads_again)
+{
+    auto origin = origin_for("moz-extension://c0ffee00-0000-4000-8000-000000000001/"sv);
+    auto other_origin = origin_for("https://example.com/"sv);
+    for (auto requests_oac : { false, true }) {
+        auto top_level = WebView::CanonicalBrowsingContext::create_a_new_top_level_browsing_context_and_document({});
+        auto group = top_level.browsing_context->group();
+        auto previous = group->obtain_similar_origin_window_agent(origin, requests_oac);
+        auto other = group->obtain_similar_origin_window_agent(other_origin, false);
+
+        WebView::CanonicalBrowsingContextGroup::extension_did_unload(origin);
+        EXPECT_EQ(group->obtain_similar_origin_window_agent(other_origin, false).ptr(), other.ptr());
+        auto next = group->obtain_similar_origin_window_agent(origin, requests_oac);
+        EXPECT_NE(next.ptr(), previous.ptr());
+    }
+}
+
 TEST_CASE(cross_origin_isolated_group_keys_agent_clusters_by_origin)
 {
     auto group = WebView::CanonicalBrowsingContextGroup::create();
@@ -549,7 +566,7 @@ TEST_CASE(cross_origin_isolated_group_keys_agent_clusters_by_origin)
     auto second_agent = group->obtain_similar_origin_window_agent(second_origin, false);
 
     EXPECT_NE(first_agent.ptr(), second_agent.ptr());
-    EXPECT_EQ(group->similar_origin_window_agent_for(first_origin).ptr(), first_agent.ptr());
+    EXPECT_EQ(group->obtain_similar_origin_window_agent(first_origin, false).ptr(), first_agent.ptr());
 }
 
 static NonnullRefPtr<WebView::CanonicalDocument> navigate_to_a_new_group(WebView::CanonicalTraversable& traversable, Web::HTML::OpenerPolicyValue coop_value)

@@ -37,7 +37,7 @@ use crate::dom::node_core::NodeMember;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::queries::flat_tree_ancestor_html_element;
-use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
+use crate::dom::queries::flat_tree_parent;
 use crate::dom::rare_extras::ensure_rare_extras;
 use crate::dom::rare_extras::rare_extras;
 use crate::dom::slots::NodeListField;
@@ -449,6 +449,12 @@ fn show_a_modal_dialog(
     // 20. Run the dialog focusing steps given subject.
     focus::run_dialog_focusing_steps(main_thread, subject);
 
+    // INTEROP: The focused area can be inert by now, because the document is blocked and nothing in the dialog could
+    //          take the focus. Other engines reset it at once, rather than in the next rendering update.
+    if focused_area(subject).is_some_and(inertness::nearest_html_element_is_inert) {
+        focus::run_focus_fixup_rule(main_thread, subject.document());
+    }
+
     Ok(())
 }
 
@@ -611,8 +617,10 @@ pub(crate) fn close_the_dialog(
         //    descendant of subject, or wasModal is true, then run the focusing steps for element; the viewport should
         //    not be scrolled by doing this step.
         let focused_element = focused_area(subject);
-        let is_focus_within_dialog =
-            focused_element.is_some_and(|focused| is_shadow_including_inclusive_descendant_of(focused, subject));
+        // INTEROP: Other engines look at the flat tree, in which an element slotted into the dialog is in it too.
+        let is_focus_within_dialog = focused_element.is_some_and(|focused| {
+            core::iter::successors(Some(focused), |&node| flat_tree_parent(node)).any(|node| node == subject)
+        });
         if is_focus_within_dialog || was_modal {
             focus::run_focusing_steps(
                 main_thread,

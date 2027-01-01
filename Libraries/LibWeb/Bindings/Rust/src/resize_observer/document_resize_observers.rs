@@ -10,9 +10,8 @@
 //! broadcast their observations.
 
 use crate::bindings::world::on_main_thread;
-use core::ffi::c_void;
-use core::ptr::NonNull;
 use libweb_rust::dom::bindings::OnMainThread;
+use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_core::DocumentCell;
 
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcWeak, MarkedVec, Trace, Vm};
@@ -22,7 +21,7 @@ use super::resize_observer::{ResizeObserver, ResizeObserverBoxOptions};
 use super::resize_observer_entry::ResizeObserverEntry;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{Ref, Wrapped};
-use crate::dom::document::CppDocument;
+use crate::dom::document::{CppDocument, document_of};
 
 type WeakResizeObserver = GcWeak<EmbedderCell<Wrapped<ResizeObserver>>>;
 
@@ -75,17 +74,11 @@ pub(super) fn unregister_resize_observer(document: &CppDocument, observer: Ref<R
         .retain(|registered| registered.get().is_some_and(|registered| registered != observer));
 }
 
-/// The cell of the document's resize observers that C++ lends an export.
-///
-/// # Safety
-///
-/// `observers` must be a live cell of the class, which stays live for the call.
-unsafe fn observers_from_abi(observers: *mut c_void) -> DocumentResizeObserversRef {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { Gc::from_non_null(NonNull::new(observers.cast()).expect("C++ passes the resize observers")) }
-}
-
 impl DocumentResizeObservers {
+    fn has_observers(&self) -> bool {
+        self.observers.borrow().iter().any(|observer| observer.get().is_some())
+    }
+
     /// The live observers, rooted for steps that can run script, which can change the list.
     fn live_observers<'vm>(&self, vm: &'vm Vm) -> MarkedVec<'vm, Ref<ResizeObserver>> {
         let resize_observers = MarkedVec::new(vm);
@@ -98,13 +91,7 @@ impl DocumentResizeObservers {
     }
 
     // https://drafts.csswg.org/resize-observer-1/#gather-active-observations-h
-    /// Says whether the document has resize observers left.
-    fn gather_active_observations_at_depth(
-        &self,
-        cx: impl OnMainThread,
-        depth: usize,
-        rendering_update_serial: u64,
-    ) -> bool {
+    fn gather_active_observations_at_depth(&self, cx: impl OnMainThread, depth: usize, rendering_update_serial: u64) {
         // NB: Removing the observations whose targets are gone can unregister an observer, which is done for all of them
         //     first, so the list does not change while the observations are gathered, which runs no script.
         self.observers.borrow_mut().retain(|observer| {
@@ -158,8 +145,6 @@ impl DocumentResizeObservers {
                 }
             }
         }
-
-        !self.observers.borrow().is_empty()
     }
 
     // https://drafts.csswg.org/resize-observer-1/#broadcast-active-resize-observations
@@ -252,63 +237,28 @@ impl DocumentResizeObservers {
                 .is_some_and(|observer| !observer.active_targets().borrow().is_empty())
         })
     }
+}
 
-    // https://drafts.csswg.org/resize-observer-1/#has-skipped-observations-h
-    fn has_skipped_observations(&self) -> bool {
-        // 1. For each observer in [[resizeObservers]] run this step:
-        // 1. If observer.[[skippedTargets]] is not empty, return true.
-        // 2. Return false.
-        self.observers.borrow().iter().any(|observer| {
-            observer
-                .get()
-                .is_some_and(|observer| !observer.skipped_targets().borrow().is_empty())
-        })
+pub(crate) fn has_resize_observers(document: &CppDocument) -> bool {
+    resize_observers_of(document).is_some_and(|resize_observers| resize_observers.has_observers())
+}
+
+/// Gather active resize observations at the depth for the document.
+/// https://drafts.csswg.org/resize-observer-1/#gather-active-observations-h
+pub(crate) fn gather_active_observations_at_depth(document: &NodeCell, depth: usize, rendering_update_serial: u64) {
+    let vm = Vm::of_this_thread();
+    if let Some(observers) = resize_observers_of(&document_of(vm, document)) {
+        observers.gather_active_observations_at_depth(on_main_thread(vm), depth, rendering_update_serial);
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_document_resize_observers_is_empty(observers: *mut c_void) -> bool {
-    // SAFETY: The document lends its live resize observers.
-    !unsafe { observers_from_abi(observers) }
-        .observers
-        .borrow()
-        .iter()
-        .any(|observer| observer.get().is_some())
-}
-
-/// Gathers the active observations, and says whether the document has resize observers left. A document that has none
-/// lets go of the cell, so that its rendering updates make no call here.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_document_resize_observers_gather_active_observations_at_depth(
-    observers: *mut c_void,
-    depth: usize,
-    rendering_update_serial: u64,
-) -> bool {
-    // SAFETY: The document lends its live resize observers.
-    unsafe { observers_from_abi(observers) }.gather_active_observations_at_depth(
-        on_main_thread(Vm::of_this_thread()),
-        depth,
-        rendering_update_serial,
-    )
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_document_resize_observers_has_active_observations(observers: *mut c_void) -> bool {
-    // SAFETY: The document lends its live resize observers.
-    unsafe { observers_from_abi(observers) }.has_active_observations()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_document_resize_observers_has_skipped_observations(observers: *mut c_void) -> bool {
-    // SAFETY: The document lends its live resize observers.
-    unsafe { observers_from_abi(observers) }.has_skipped_observations()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_document_resize_observers_broadcast_active_observations(observers: *mut c_void) -> usize {
+/// Broadcast active resize observations given the document, if it has any.
+/// https://drafts.csswg.org/resize-observer-1/#broadcast-active-resize-observations
+pub(crate) fn broadcast_active_observations(document: &NodeCell) -> Option<usize> {
     let vm = Vm::of_this_thread();
-    // SAFETY: The document lends its live resize observers.
-    unsafe { observers_from_abi(observers) }.broadcast_active_resize_observations(vm)
+    resize_observers_of(&document_of(vm, document))
+        .filter(|observers| observers.has_active_observations())
+        .map(|observers| observers.broadcast_active_resize_observations(vm))
 }
 
 pub(crate) fn document_was_destroyed(vm: &Vm, document: &CppDocument) {

@@ -1547,14 +1547,13 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     }
 
     /// What builds a `Call`, in the order they are asked.
-    const CALL_BUILDERS: [InstructionBuilder<Self>; 21] = [
+    const CALL_BUILDERS: [InstructionBuilder<Self>; 20] = [
         Self::try_build_builtin_call,
-        Self::try_build_this_value_call,
+        Self::try_build_intrinsic_method_call,
         Self::try_build_console_assert,
         Self::try_build_is_extensible,
         Self::try_build_array_push,
         Self::try_build_array_pop,
-        Self::try_build_is_prototype_of,
         Self::try_build_array_splice,
         Self::try_build_math_min_max,
         Self::try_build_math_imul,
@@ -1563,8 +1562,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         Self::try_build_date_call,
         Self::try_build_array_is_array,
         Self::try_build_array_of,
-        Self::try_build_has_own_property,
         Self::try_build_has_property_call,
+        Self::try_build_object_construct,
         Self::try_build_builtin_constructor_call,
         Self::try_build_helper_call,
         Self::try_build_arguments_slice,
@@ -1868,6 +1867,13 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     return Ok(None);
                 }
             }
+            Instruction::NewObjectWithNoPrototype { dst } => {
+                let Some(shape) = self.function.executable.null_prototype_shape else {
+                    return Ok(None);
+                };
+                let object = self.allocate_object(shape, 0);
+                self.write(dst, object)?;
+            }
             Instruction::NewObject { dst, cache } => {
                 if !self.try_build_new_object(dst, cache)? {
                     return Ok(None);
@@ -1908,15 +1914,16 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 return self.try_inline_super_call(instruction);
             }
             Instruction::GetLength { dst, base, cache, .. } => {
-                // NB: Lengths of arrays never reach the cache, so where the site saw arrays, its cache does not show
-                //     all receivers.
-                let saw_arrays = self
+                // NB: Array and string lengths never reach the property cache.
+                use crate::snapshot::keyed_feedback_bits::{MAGICAL_LENGTH, STRING_LENGTH};
+                let saw_uncached_lengths = self
                     .keyed_feedback_bits(instruction)
-                    .is_some_and(|bits| bits & crate::snapshot::keyed_feedback_bits::MAGICAL_LENGTH != 0);
+                    .is_some_and(|bits| bits & (MAGICAL_LENGTH | STRING_LENGTH) != 0);
                 if !self.try_build_arguments_length(dst, base)?
                     && !self.try_build_array_length(instruction, dst, base)?
+                    && !self.try_build_string_length(instruction, dst, base)?
                     && !self.try_build_typed_array_length(dst, base, cache)?
-                    && (saw_arrays || !self.try_build_native_getter(dst, base, cache)?)
+                    && (saw_uncached_lengths || !self.try_build_native_getter(dst, base, cache)?)
                 {
                     return Ok(None);
                 }
@@ -2002,7 +2009,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 if self.try_build_get_namespace_export(dst, base, property)? {
                     return Ok(Some(Flow::Continue));
                 }
-                if self.try_build_primitive_method(dst, base, cache)? || self.try_build_proxy_get(dst, base, cache)? {
+                if self.try_build_primitive_property(dst, base, cache)? || self.try_build_proxy_get(dst, base, cache)? {
                     return Ok(Some(Flow::Continue));
                 }
                 if let Some(flow) = self.try_inline_getter(dst, base, cache)? {

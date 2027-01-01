@@ -7,7 +7,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/JsonObjectSerializer.h>
 #include <AK/JsonValue.h>
 #include <AK/Math.h>
 #include <AK/Utf16FlyString.h>
@@ -33,7 +32,7 @@
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/DOM/ShadowRoot.h>
-#include <LibWeb/Editing/EditingHistory.h>
+#include <LibWeb/Dump.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/Geolocation/GeolocationPositionResult.h>
@@ -53,10 +52,7 @@
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/InvalidateDisplayList.h>
-#include <LibWeb/Layout/Node.h>
-#include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/MediaClient/RemotePlaybackManager.h>
-#include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
@@ -127,52 +123,6 @@ static Optional<Web::Geolocation::GeolocationPositionResult> geolocation_result_
             .speed = position.speed.value_or(0),
         },
     };
-}
-
-// Whether the rendering update lays `document` out: It lays out every document but one whose navigable container, or
-// one of whose containers' further up, isn't rendered (a display: none iframe, e.g.).
-static bool rendering_lays_out(Web::DOM::Document const& document)
-{
-    auto navigable = document.navigable();
-    if (!navigable)
-        return false;
-    auto container = navigable->container();
-    if (!container)
-        return true;
-    return container->has_layout_box() && rendering_lays_out(container->document());
-}
-
-// Serializing a mutation's target reads the layout of each document it reaches: the target's own, and the document of
-// every navigable container in the target's shadow-including subtree, nested ones included. A document no rendering
-// update lays out is never waited for, which would hold back every mutation behind it; the serializer leaves out its
-// layout instead.
-static bool layout_read_by_serialization_is_up_to_date(Web::DOM::Node const& target)
-{
-    if (rendering_lays_out(target.document()) && !target.document().layout_is_up_to_date())
-        return false;
-    bool up_to_date = true;
-    const_cast<Web::DOM::Node&>(target).for_each_shadow_including_inclusive_descendant([&](Web::DOM::Node& node) {
-        auto* element = as_if<Web::DOM::Element>(node);
-        if (!element || !element->is_navigable_container())
-            return Web::TraversalDecision::Continue;
-        auto const* content_document = Web::HTML::content_document_without_origin_check(static_cast<Web::HTML::NavigableContainer const&>(*element));
-        if (content_document && !layout_read_by_serialization_is_up_to_date(*content_document)) {
-            up_to_date = false;
-            return Web::TraversalDecision::Break;
-        }
-        return Web::TraversalDecision::Continue;
-    });
-    return up_to_date;
-}
-
-static String serialize_dom_mutation_target(Web::DOM::Node const& target)
-{
-    Utf16StringBuilder builder;
-    auto serializer = MUST(JsonObjectSerializer<>::try_create(builder));
-    target.serialize_tree_as_json(serializer);
-    MUST(serializer.finish());
-    auto json = builder.to_string();
-    return MUST(json.utf16_view().to_utf8());
 }
 
 bool PageClient::is_headless() const
@@ -272,22 +222,6 @@ void PageClient::set_has_focus(bool has_focus)
 
     page().invalidate_compositor_keyboard_scroll_state();
     m_has_focus = has_focus;
-
-    // The focus ring, the text caret, and selection highlight colors all depend on the window focus state, so every
-    // document the page hosts records again, which records the output that read the focus state again.
-    for (auto const& navigable : page().hosted_navigables()) {
-        if (!has_focus)
-            navigable->release_held_scroll_key();
-        auto document = navigable->active_document();
-        if (!document)
-            continue;
-        if (has_focus && navigable->is_local_root())
-            document->reset_cursor_blink_cycle();
-        // A writing suggestion is for the user typing in the window, so leaving the window drops it.
-        if (!has_focus)
-            Web::Editing::dismiss_writing_suggestion(*document);
-        Web::Painting::request_document_repaint(*document, Web::InvalidateDisplayList::PaintCommands);
-    }
 
     page().system_focus_changed();
 }
@@ -1064,8 +998,7 @@ void PageClient::report_preferred_size_if_changed()
         return;
 
     document->update_layout(Web::DOM::UpdateLayoutReason::ExtensionPopupPreferredSize);
-    auto const* arena = document->layout_node_arena_if_created();
-    auto size_of_content = arena ? arena->size_of_content() : Optional<Web::CSSPixelSize> {};
+    auto size_of_content = document->size_of_content();
     if (!size_of_content.has_value())
         return;
 
@@ -1710,7 +1643,8 @@ String PageClient::page_did_make_request_for_testing(StringView action, Readonly
         //     before: wait for the one it sends back at this factor, as the UI process clamps it.
         m_pending_browser_zoom = WebView::clamp_zoom_level(factor);
         client().async_did_set_browser_zoom(m_id, factor);
-        Web::HTML::main_thread_event_loop().spin_until(GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
+        auto pause_handle = Web::HTML::main_thread_event_loop().pause(Web::HTML::EventLoop::UpdateTheRendering::No);
+        Web::Platform::EventLoopPlugin::the().spin_until(GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
             return !self.m_pending_browser_zoom.has_value() || !self.is_connection_open();
         }));
     } else if (action == "set-device-pixel-ratio"sv) {
@@ -1723,7 +1657,8 @@ String PageClient::page_did_make_request_for_testing(StringView action, Readonly
             return {};
         m_pending_device_pixel_ratio_for_testing = ratio;
         client().async_did_set_device_pixel_ratio_for_testing(m_id, ratio);
-        Web::HTML::main_thread_event_loop().spin_until(GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
+        auto pause_handle = Web::HTML::main_thread_event_loop().pause(Web::HTML::EventLoop::UpdateTheRendering::No);
+        Web::Platform::EventLoopPlugin::the().spin_until(GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
             return !self.m_pending_device_pixel_ratio_for_testing.has_value() || !self.is_connection_open();
         }));
     } else if (action == "expire-cookies-with-time-offset"sv) {
@@ -2812,7 +2747,7 @@ void PageClient::close_worker_agent(Web::HTML::WorkerAgentId agent_id, Web::HTML
 void PageClient::page_did_mutate_dom(Web::DOM::Node const& target, WebView::Mutation::Type mutation)
 {
     WebView::Mutation mutation_message { target.unique_id(), {}, move(mutation) };
-    if (m_pending_dom_mutations.is_empty() && layout_read_by_serialization_is_up_to_date(target)) {
+    if (m_pending_dom_mutations.is_empty() && Web::dom_tree_layout_is_up_to_date(target)) {
         send_dom_mutation(target, move(mutation_message));
         return;
     }
@@ -2828,7 +2763,7 @@ void PageClient::flush_pending_dom_mutations()
     }
 
     while (!m_pending_dom_mutations.is_empty()) {
-        if (!layout_read_by_serialization_is_up_to_date(*m_pending_dom_mutations.head().target))
+        if (!Web::dom_tree_layout_is_up_to_date(*m_pending_dom_mutations.head().target))
             break;
 
         auto pending_mutation = m_pending_dom_mutations.dequeue();
@@ -2843,7 +2778,7 @@ void PageClient::clear_pending_dom_mutations()
 
 void PageClient::send_dom_mutation(Web::DOM::Node const& target, WebView::Mutation mutation)
 {
-    mutation.serialized_target = serialize_dom_mutation_target(target);
+    mutation.serialized_target = Web::serialize_dom_tree(target).to_utf8();
     client().async_did_mutate_dom(m_id, move(mutation));
 
     schedule_accessibility_tree_update();

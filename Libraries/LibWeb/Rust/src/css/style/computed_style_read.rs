@@ -7,9 +7,7 @@
 //! The computed style of an element, or of one of its pseudo-elements, as the CSSOM and the CSS Typed OM read it.
 //! https://drafts.csswg.org/cssom/#resolved-values
 
-use super::bridge::{
-    FfiDemandedPseudoElement, FfiStyleRecordView, PseudoElementRecordDemand, host_record_identity, retain_host_record,
-};
+use super::bridge::{PseudoElementRecordDemand, demanded_pseudo_element, host_record_identity, retain_host_record};
 use super::computed::{IN_DISPLAY_NONE_SUBTREE, ViewLonghands};
 use super::document_style::{begin_style_stabilization_epoch, end_style_stabilization_epoch};
 use super::engine_calls::answer_pseudo_element_record_demand;
@@ -57,7 +55,7 @@ use crate::render_state::{BegunRead, DocumentHost};
 use crate::stage::MainThread;
 use ak::{Utf16FlyString, Utf16String};
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 unsafe extern "C" {
     fn web_css_prepare_to_take_frame_in(element: &NodeCell);
@@ -122,7 +120,7 @@ pub(crate) fn computed_style_value_without_animations(record: &Record, property:
     computed_style_value(base, property)
 }
 
-fn handle_value(handle: &ComputedStyleValueHandle) -> Option<StyleValueArc> {
+pub(crate) fn handle_value(handle: &ComputedStyleValueHandle) -> Option<StyleValueArc> {
     // SAFETY: A handle that is not null points at the counted value its group keeps.
     handle.data().map(|value| unsafe {
         StyleValueArc::increment_strong_count(value);
@@ -186,7 +184,10 @@ pub(crate) fn has_animated_overlay(record: &Record) -> bool {
 }
 
 pub(crate) fn is_in_display_none_subtree(record: &Record) -> bool {
-    FfiStyleRecordView::of_record(record).dependency_flags & IN_DISPLAY_NONE_SUBTREE != 0
+    let dependency_flags = record
+        .sample_of_animations()
+        .map_or_else(|| record.view_dependency_flags(), |sample| sample.dependency_flags);
+    dependency_flags & IN_DISPLAY_NONE_SUBTREE != 0
 }
 
 /// Whether the node, or a node its style descends from, is display: none both beneath its animations and with them. One
@@ -236,8 +237,8 @@ fn install_engine_pseudo_element_style(
 ) {
     let target = AbstractElement::of_pseudo_element(element, pseudo_element);
     let demand = PseudoElementRecordDemand::CssomRead;
-    let demanded = FfiDemandedPseudoElement::from_raw(u32::from(pseudo_element))
-        .expect("a synthetic pseudo-element is one that a demand reads");
+    let demanded =
+        demanded_pseudo_element(pseudo_element).expect("a synthetic pseudo-element is one that a demand reads");
     let Some(node) = element.style_node_id() else {
         return;
     };
@@ -260,13 +261,6 @@ fn install_engine_pseudo_element_style(
     if record.is_some() {
         compose_installed_engine_record(main_thread, read, target, None);
     }
-}
-
-/// See [`has_inclusive_ancestor_hidden_by_display_none`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_css_has_inclusive_ancestor_hidden_by_display_none(node: EntryNode<'_>) -> bool {
-    let (main_thread, node) = node.enter();
-    has_inclusive_ancestor_hidden_by_display_none(&main_thread, node)
 }
 
 /// What a read knows of the box of the element it brings the style up to date of.
@@ -372,11 +366,11 @@ impl AbstractElement {
             return;
         };
         let read = host.begun_read_of_script_call(forced_read());
-        begin_style_stabilization_epoch(document);
+        begin_style_stabilization_epoch(main_thread, document);
         for element in elements {
             install_engine_pseudo_element_style(main_thread, host, read, element, pseudo_element);
         }
-        end_style_stabilization_epoch(document);
+        end_style_stabilization_epoch(main_thread, document);
     }
 
     // NB: An element without a layout node may still generate a box whose layout is not up to date yet, so this only
@@ -645,6 +639,14 @@ fn standard_property_count() -> usize {
     usize::from(LAST_LONGHAND_PROPERTY_ID - FIRST_LONGHAND_PROPERTY_ID) + 1
 }
 
+/// The longhands in the order of the declarations of a computed style, which is lexicographical.
+// INTEROP: Other engines list the properties with a vendor prefix after the others.
+static LONGHANDS_IN_ORDER: LazyLock<Vec<u16>> = LazyLock::new(|| {
+    let mut longhands: Vec<u16> = (FIRST_LONGHAND_PROPERTY_ID..=LAST_LONGHAND_PROPERTY_ID).collect();
+    longhands.sort_by_key(|&property| (property_name(property).starts_with('-'), property_name(property)));
+    longhands
+});
+
 /// The names of the custom properties of a computed style, in order, and what they are the names for.
 struct ComputedCustomPropertyNames {
     names: Vec<Utf16String>,
@@ -747,8 +749,7 @@ impl ComputedStyleDeclarations {
             return Utf16String::default();
         }
         let Some(custom_property_index) = index.checked_sub(standard_property_count()) else {
-            let property = FIRST_LONGHAND_PROPERTY_ID + u16::try_from(index).expect("the index is that of a longhand");
-            return Utf16String::from_utf8(property_name(property));
+            return Utf16String::from_utf8(property_name(LONGHANDS_IN_ORDER[index]));
         };
         self.with_custom_property_names(&mut main_thread, owner, |names| {
             names.get(custom_property_index).cloned().unwrap_or_default()
@@ -840,13 +841,13 @@ impl ComputedStyleDeclarations {
         // A pseudo-element without a box has no durable style: a synthetic one without matching rules, one no element in
         // the shadow tree backs, or a named view transition one. The style engine derives the one it would have for this
         // read alone; a read it answers with none has no value.
-        let pseudo_element = u32::from(owner.pseudo_element?);
+        let pseudo_element = owner.pseudo_element?;
         let host = host_of(main_thread, owner.element)?;
         let name_argument = self.name_argument.as_ref().map_or(StyleAtomID(0), |name| {
             // SAFETY: The string is live.
             unsafe { super::host_atoms::intern(host, name.raw_identity()) }
         });
-        let record = FfiDemandedPseudoElement::from_raw(pseudo_element).and_then(|pseudo_element| {
+        let record = demanded_pseudo_element(pseudo_element).and_then(|pseudo_element| {
             let answer = answer_pseudo_element_record_demand(
                 host,
                 host.begun_read_of_script_call(forced_read()),
@@ -1224,11 +1225,59 @@ mod ffi_test_stubs {
     use super::*;
 
     #[unsafe(no_mangle)]
-    extern "C" fn web_css_enter_style_stabilization_epoch(_: &NodeCell) {}
-    #[unsafe(no_mangle)]
-    extern "C" fn web_css_leave_style_stabilization_epoch(_: &NodeCell) {}
-    #[unsafe(no_mangle)]
     extern "C" fn web_css_prepare_to_take_frame_in(_: &NodeCell) {}
     #[unsafe(no_mangle)]
     extern "C" fn web_css_update_view_transition_pseudo_element_styles(_: &NodeCell) {}
+}
+
+/// The font that text shows in, for the browser to draw the same text over the page.
+#[repr(C)]
+pub struct FfiShownFont {
+    /// The raw word of a string that the caller takes, or 0 where there is no font.
+    pub family: usize,
+    pub pixel_size: f32,
+    pub ascent: f32,
+    /// The value of the font's `opsz` axis, or NaN for a font that sets none.
+    pub optical_size: f32,
+    pub weight: u16,
+    pub slope: u8,
+}
+
+/// The first available font, as the document sees the cascade now, of the closest element with a style from `node` up.
+/// Loads no face.
+/// https://drafts.csswg.org/css-fonts/#first-available-font
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_node_shown_font(node: EntryNode<'_>) -> FfiShownFont {
+    let (main_thread, node) = node.enter();
+    let style = std::iter::successors(Some(node), |node| node.parent_or_shadow_host())
+        .filter(|node| node.is_element())
+        .find_map(|element| as_element(&main_thread, element).installed_style());
+    let Some(style) = style else {
+        return FfiShownFont {
+            family: 0,
+            pixel_size: 0.0,
+            ascent: 0.0,
+            optical_size: f32::NAN,
+            weight: 0,
+            slope: 0,
+        };
+    };
+    let values = style.computed_values();
+    let fonts = values.font().frozen_font_list.list();
+    let font = fonts
+        .expect("the style of a document has fonts")
+        .live_first_available_font();
+    let facts = font.facts();
+    let axes = facts.request.variations.as_slice();
+    FfiShownFont {
+        family: Utf16String::from(&font.typeface().facts().family).into_raw(),
+        pixel_size: facts.pixel_size,
+        ascent: facts.metrics.ascent,
+        optical_size: axes
+            .iter()
+            .find(|axis| axis.tag == *b"opsz")
+            .map_or(f32::NAN, |axis| axis.value),
+        weight: facts.style.weight,
+        slope: facts.style.slope,
+    }
 }

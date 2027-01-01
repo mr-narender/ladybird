@@ -1010,6 +1010,21 @@ fn stacking_context_needs_isolation(
     has_blending_descendants(arena, slot)
 }
 
+/// Whether the box in `slot` is an SVG shape without any segments, or an SVG image without an area.
+fn svg_geometry_disables_rendering(arena: &impl PaintRead, slot: NodeSlotId) -> bool {
+    match arena.node_kind_if_live(slot) {
+        Some(NodeKind::SVGGeometryBox) => {
+            paintable_geometry::committed_svg_path(arena, slot).is_none_or(|path| path.path.is_empty())
+        }
+        Some(NodeKind::SVGImageBox) => {
+            paintable_geometry::committed_svg_geometry(arena, slot).is_some_and(|geometry| {
+                geometry.object_bounding_box.width <= 0.0 || geometry.object_bounding_box.height <= 0.0
+            })
+        }
+        _ => false,
+    }
+}
+
 fn has_blending_descendants(arena: &impl PaintRead, slot: NodeSlotId) -> bool {
     let mut found = false;
     arena.for_each_node_in_layout_subtree_in_pre_order_with_pruning(slot, |descendant| {
@@ -1077,6 +1092,13 @@ pub(crate) fn resolve_effects_data(
     };
     let mut svg_filter_bounds = None;
     let filter = if crate::painting::css_filter::contains_url(&effects_values.filter) {
+        // NB: A filter can draw without any source graphic, but not for an element whose geometry disables rendering.
+        if svg_geometry_disables_rendering(layout_arena, slot) {
+            return Some(ResolvedEffects {
+                effects: None,
+                svg_filter_bounds: None,
+            });
+        }
         let resolved_svg_filter = published_svg_filter(
             layout_arena,
             slot,
@@ -1106,7 +1128,14 @@ pub(crate) fn resolve_effects_data(
         establishes_stacking_context,
         filter.is_some() || backdrop_filter.is_some(),
     ) || (mix_blend_mode != effects_values.mix_blend_mode
-        && has_blending_descendants(layout_arena, slot));
+        && has_blending_descendants(layout_arena, slot))
+        // NB: SVG boxes don't establish stacking contexts, but isolation still makes groups of them.
+        || (effects_values.isolation == crate::css::css_enums::isolation::ISOLATE
+            && layout_arena.may_need_isolation_for_descendants()
+            && layout_arena
+                .node_kind_if_live(slot)
+                .is_some_and(crate::painting::node_painting::is_svg)
+            && has_blending_descendants(layout_arena, slot));
     let keeps_effects_node_for_later_values = layout_arena
         .node_has_compositor_animation_frame(slot, crate::layout::node_data::CompositorAnimationFrameKind::Opacity)
         || style_queries::will_change_promotes_effects_node(style);

@@ -9,6 +9,7 @@
 
 use crate::animations::element_animations::record_memory_size;
 use crate::css::color_resolution::Rgba;
+use crate::css::css_enums::overflow;
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels};
 use crate::css::rule::{NativeRuleList, NativeRuleType};
 use crate::css::serialize::TextSink;
@@ -34,7 +35,9 @@ use crate::layout::node_data::{GENERATED_FOR_AFTER, GENERATED_FOR_BEFORE, GENERA
 use crate::layout::row_reads::{RowIdentities, RowSnapshot};
 use crate::painting::display_list::dump::compositor_animations;
 use crate::painting::ffi::read_arena;
+use crate::painting::layout_tree_dump::layout_tree_dump;
 use crate::painting::paint_passes::prepare_paint_properties;
+use crate::painting::paint_read::PaintRead;
 use crate::painting::paintable_data::{SELECTION_STATE_END, SELECTION_STATE_START, SELECTION_STATE_START_AND_END};
 use crate::painting::stacking_context::verify::verification_report;
 use crate::painting::visual_context::dump::dump_box_visual_context_nodes;
@@ -69,10 +72,57 @@ fn of_rendered_document<R>(
     Some(ask(&mut main_thread, document, host, read))
 }
 
+/// Deliberately tears down every layout node of `document`, so that the builder's full-tree path makes the next ones.
+pub fn tear_down_layout_tree(cx: impl OnMainThread, document: &NodeCell) {
+    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    crate::layout::tear_down_layout_tree(&mut main_thread, document);
+}
+
+/// Has the next layout of `document` build its whole layout tree.
+pub fn request_full_layout_tree_update(cx: impl OnMainThread, document: &NodeCell) {
+    with_host(
+        cx,
+        document,
+        crate::layout::layout_changes::set_needs_full_layout_tree_update,
+    );
+}
+
 /// Brings the layout of the document of `node` up to date.
 pub fn update_layout(cx: impl OnMainThread, node: &NodeCell) {
     let (mut main_thread, node) = crate::dom::bindings::main_thread_and_node(cx, node);
     crate::dom::document::update_layout(&mut main_thread, node.document(), UpdateLayoutReason::Debugging);
+}
+
+/// The dump of the layout tree of `node` as it is, or none where it has no layout node.
+pub fn dump_layout_tree(cx: impl OnMainThread, node: &NodeCell) -> Option<ak::Utf16String> {
+    let (mut main_thread, node) = crate::dom::bindings::main_thread_and_node(cx, node);
+    layout_tree_dump(&mut main_thread, node, false)
+}
+
+/// The used value of 'overflow-x' of the viewport of `document`, once its layout is up to date.
+pub fn viewport_overflow_x(cx: impl OnMainThread, document: &NodeCell) -> &'static str {
+    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    crate::dom::document::update_layout(&mut main_thread, document, UpdateLayoutReason::Debugging);
+    let host = document
+        .document_core()
+        .style_engine_host()
+        .expect("the document has layout");
+    let viewport = host
+        .row_identities(forced_read())
+        .bound_viewport_row()
+        .expect("the viewport has a box");
+    let value = host.read_rows(forced_read(), false, |rows| {
+        rows.node_style_if_live(viewport)
+            .expect("the viewport has a style")
+            .overflow_x()
+    });
+    match value {
+        overflow::AUTO => "auto",
+        overflow::CLIP => "clip",
+        overflow::HIDDEN => "hidden",
+        overflow::SCROLL => "scroll",
+        _ => "visible",
+    }
 }
 
 /// Brings the layout of `document` and then its paint and hit testing properties up to date.
@@ -543,8 +593,6 @@ pub struct LayoutMemory {
     pub slots: usize,
     /// The slots that hold a live row.
     pub live_rows: usize,
-    /// The rows the host made a layout node for.
-    pub layout_nodes: usize,
 }
 
 /// What the layout of `document` holds on the heap, by owner.
@@ -558,7 +606,6 @@ pub fn layout_memory(cx: impl OnMainThread, document: &NodeCell) -> LayoutMemory
             .collect(),
         slots: report.slots,
         live_rows: report.live_rows,
-        layout_nodes: report.layout_nodes,
     }
 }
 

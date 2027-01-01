@@ -525,8 +525,11 @@ pub(crate) fn fitted_content_navigable_rect(
         return None;
     }
     let style = arena.node_style_if_live(slot)?;
-    let natural_size = SizeWithAspectRatio::from_ffi(natural_size).zoomed(style.effective_zoom());
+    let mut natural_size = SizeWithAspectRatio::from_ffi(natural_size).zoomed(style.effective_zoom());
     let object_fit = style.misc_layout().object_fit;
+    if matches!(object_fit, object_fit::CONTAIN | object_fit::COVER) {
+        natural_size = natural_size.without_empty_size();
+    }
     // NB: `fill` stretches the document over the content box even where its natural size is zero.
     let object_size = if object_fit == object_fit::FILL {
         content_rect.size()
@@ -586,6 +589,7 @@ fn containing_block_fragment(arena: &impl GeometryRead, slot: NodeSlotId, data: 
     arena.committed_side_data(slot).containing_block_fragment
 }
 
+#[inline]
 pub(crate) fn fragment_count(arena: &impl GeometryRead, slot: NodeSlotId) -> usize {
     if !arena
         .paintable_data(slot)

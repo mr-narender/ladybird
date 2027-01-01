@@ -7,7 +7,7 @@
 //! What a font computer publishes for font resolution, and what a change of it does to the cascades resolved so far and
 //! to the styles that name them.
 
-use super::arrivals::web_css_request_frame_for_first_recorded_input;
+use super::arrivals::request_frame_for_first_recorded_input;
 use super::boundary::{LoadedFontFaceFills, StyleChange};
 use super::engine_calls::{EngineWrite, queue};
 use super::font_cascade::{generic_font_uses_feature_values_for_family, names_any_family};
@@ -19,6 +19,7 @@ use super::font_resolution::PublishedFontFaces;
 use super::scope_sheets::{FfiScopeSheets, for_each_sheet, style_engine_tree_scope};
 use super::sheet_input::host_of;
 use super::tree::TreeScopeID;
+use crate::bindings_hooks::bindings_hooks;
 use crate::css::custom_properties::Utf16SliceExt;
 use crate::css::font_palette_values::DeclaredFontPaletteValues;
 use crate::css::rule::{FfiRuleTraversalOrder, NativeRuleType};
@@ -28,14 +29,32 @@ use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::layout::layout_changes::relayout_users_of_font_lists;
 use crate::render_state::ArenaChange;
-use crate::stage::OnMainThread;
+use crate::stage::{MainThread, OnMainThread};
 use ak::Utf16FlyString;
 use libgfx_rust::font::{FrozenFontFills, FrozenFontList};
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-unsafe extern "C" {}
+/// What the bindings do with the font computer of a document, which they keep. None of it runs script.
+pub struct FontComputerHooks {
+    /// Gives the style engine the table and the cascades, where they moved since it was last given them.
+    pub publish: fn(document: &NodeCell),
+    /// Takes in the fonts passes resolved against a table older than the document's.
+    pub take_in_resolutions_against_older_tables: fn(document: &NodeCell),
+    /// Has the elements whose styles use a font that resolves differently since the transaction flew styled again.
+    pub did_end_flown_style_drain: fn(document: &NodeCell),
+    /// Has the FontFaceSet of the document, which may have stopped being pending on the environment, take a look.
+    pub did_change_environment: fn(document: &NodeCell),
+    /// The generation of the font environment, which moves as what a font resolution would answer changes.
+    pub environment_generation: fn(document: &NodeCell) -> u64,
+    /// Requests the loads that render passes wanted, once a pass has ended, and answers whether any face was requested.
+    pub request_wanted_pending_faces: fn() -> bool,
+}
+
+pub(crate) fn font_computer_hooks(_main_thread: &mut MainThread<'_>) -> &'static FontComputerHooks {
+    &bindings_hooks().font_computers
+}
 
 /// Adds the faces of a font computer to the table that it publishes.
 pub type AddFontFaces<'a> = &'a dyn Fn(&mut FontFaceTable);
@@ -444,8 +463,7 @@ fn address_of_font_list(font_list: &Arc<FrozenFontList>) -> u64 {
 // These are style inputs like any other: the transaction a geometry read deferred is flushed before them, and the first
 // one asks for a frame.
 fn prepare_font_style_inputs(document: NodeRef) {
-    // SAFETY: The document is live.
-    unsafe { web_css_request_frame_for_first_recorded_input(document.cell(), true) };
+    request_frame_for_first_recorded_input(host_of(document), document, true);
 }
 
 /// What the `@font-feature-values` and `@font-palette-values` rules of the tree scope of `document` declare, and of each

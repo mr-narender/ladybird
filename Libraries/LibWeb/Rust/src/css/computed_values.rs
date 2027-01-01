@@ -8,10 +8,7 @@
 //!
 //! Every style group defines its payload layout and lifecycle here. Rust owns
 //! allocation and reference counting; the atomic header is placed immediately
-//! before the payload, which the C++ side reads and updates inline so that
-//! sharing never crosses the FFI boundary.
-//!
-//! Layout contract with the C++ side (StyleStructRef):
+//! before the payload.
 //!
 //!   [ ArcHeader | payload ]
 //!               ^-- pointers exchanged over FFI point at the payload
@@ -38,7 +35,7 @@ pub use crate::css::computed_value_types::{
     ComputedOverflowClipMarginSide, ComputedPositionTryFallback, ComputedResolvedTransform, ComputedSize,
     ComputedSizeKind, ComputedStyleValueHandle, ComputedSvgDash, ComputedTextBoxEdge, ComputedTextIndent,
     ComputedTextUnderlineOffset, ComputedTextUnderlinePosition, ComputedVerticalAlign, ContentValues, EffectsValues,
-    FfiFontOfStyle, FontValues, GRID_NO_INDEX, GridValues, InheritedBits, InheritedListTableValues, InheritedSVGValues,
+    FontValues, GRID_NO_INDEX, GridValues, InheritedBits, InheritedListTableValues, InheritedSVGValues,
     InheritedSetValues, InheritedTextValues, InheritedUIValues, MaskValues, MiscInteractionValues, MiscLayoutValues,
     ResetBits, RetainedComputedCursorList, RetainedComputedFilterOperationList, RetainedComputedResolvedTransformList,
     RetainedComputedShadowList, RetainedComputedSvgDashList, RetainedGridAreaList, RetainedGridNameIndexList,
@@ -965,7 +962,7 @@ pub(crate) fn group_payload_allocation_bytes(group_index: usize, payload: *const
     allocation_layout(group_index).size()
 }
 
-/// Retains one reference to a payload, mirroring StyleStructRef::ref().
+/// Retains one reference to a payload.
 pub(crate) fn retain_group_payload(group_index: usize, payload: *const c_void) {
     refcount_of(payload, payload_align(group_index)).fetch_add(1, Ordering::Relaxed);
 }
@@ -1218,6 +1215,8 @@ const _: () = {
     assert!(crate::css::computed_value_types::STYLE_GROUP_RARE_SET_START == RARE_SET_GROUPS[0]);
     assert!(crate::css::computed_value_types::STYLE_GROUP_VISUAL_SET_START == VISUAL_SET_GROUPS[0]);
     assert!(crate::css::computed_value_types::STYLE_GROUP_ROOT_START == ROOT_GROUPS[0]);
+    // NB: The host counts the groups of the root up to the box group.
+    assert!(group_index::BOX + 1 == group_index::COUNT);
 };
 
 /// The place of each group, by group index.
@@ -2287,19 +2286,6 @@ pub(crate) unsafe fn clone_group_payload(group_index: usize, source: *const c_vo
     payload
 }
 
-/// Destroys and deallocates a payload whose reference count has reached zero.
-///
-/// # Safety
-/// `payload` must be a payload of the given group type with no remaining
-/// references, and must not be a static default payload.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_group_free(group_index: usize, payload: *mut c_void) {
-    unsafe {
-        debug_assert!(refcount_of(payload, payload_align(group_index)).load(Ordering::Relaxed) == 0);
-        destroy_allocation(group_index, payload);
-    };
-}
-
 pub(crate) fn release_group_payload(group_index: usize, payload: *const c_void) {
     let refcount = refcount_of(payload, payload_align(group_index));
     if refcount.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -2485,21 +2471,16 @@ unsafe fn group_with_values(
     }
 }
 
-/// The pixels of a computed size given as an absolute length, written to `pixels`. Returns false for any other size.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_computed_size_absolute_length_px(size: &ComputedSize, pixels: &mut f64) -> bool {
-    let Some(StyleValueData::Length { value, unit }) = size.value.style_value() else {
-        return false;
-    };
-    if size.kind != ComputedSizeKind::Length {
-        return false;
+impl ComputedSize {
+    /// The pixels of a size given as an absolute length.
+    pub(crate) fn absolute_length_px(&self) -> Option<f64> {
+        match self.value.style_value()? {
+            StyleValueData::Length { value, unit } if self.kind == ComputedSizeKind::Length => {
+                crate::css::style_compute::absolute_length_to_px(*value, *unit)
+            }
+            _ => None,
+        }
     }
-    let ratio = crate::css::style_compute::LENGTH_UNIT_CANONICAL_PX_RATIOS[*unit as usize];
-    if !ratio.is_finite() {
-        return false;
-    }
-    *pixels = value * ratio;
-    true
 }
 
 /// One field of a style group the generic builder can populate or check: a pokeable simple field
@@ -6330,36 +6311,6 @@ impl ContentValues {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_display_to_string(display: FfiDisplay) -> usize {
-    crate::css::serialize::display_to_string(display).into_raw()
-}
-
-/// https://drafts.csswg.org/css-fonts/#first-available-font
-/// The first available font as the document sees the cascade now. Asking for it loads no face.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_font_group_first_available_font(font: &FontValues) -> FfiFontOfStyle {
-    let fonts = font.frozen_font_list.list().expect("the style of a document has fonts");
-    FfiFontOfStyle::new(fonts.live_first_available_font())
-}
-
-/// Calls `visit` with each font of the cascade that is not a face waiting on its load.
-///
-/// # Safety
-/// `visit` must take the context.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_font_group_visit_fonts(
-    font: &FontValues,
-    context: *mut c_void,
-    visit: unsafe extern "C" fn(*mut c_void, &FfiFontOfStyle),
-) {
-    let fonts = font.frozen_font_list.list().expect("the style of a document has fonts");
-    for font in fonts.own_fonts() {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { visit(context, &FfiFontOfStyle::new(font)) };
-    }
-}
-
 impl InheritedListTableValues {
     fn initial() -> Self {
         use crate::css::property_metadata::property_id;
@@ -7245,9 +7196,7 @@ mod tests {
             let clone = unsafe { clone_group_payload(group_index, default) };
             // SAFETY: The payloads are live defaults and clones of this group.
             assert!(unsafe { style_group_payloads_equal(group_index, default, clone) });
-            refcount_of(clone, payload_align(group_index)).store(0, Ordering::Relaxed);
-            // SAFETY: The clone holds the last reference and is a payload of this group.
-            unsafe { rust_style_group_free(group_index, clone) };
+            release_group_payload(group_index, clone);
         }
 
         let table_default = defaults.groups()[group_index::INHERITED_LIST_TABLE].as_ptr();
@@ -7259,9 +7208,7 @@ mod tests {
         assert!(!unsafe {
             style_group_payloads_equal(group_index::INHERITED_LIST_TABLE, table_default, changed_payload)
         });
-        refcount_of(changed_payload, payload_align(group_index::INHERITED_LIST_TABLE)).store(0, Ordering::Relaxed);
-        // SAFETY: The clone holds the last reference and is a payload of this group.
-        unsafe { rust_style_group_free(group_index::INHERITED_LIST_TABLE, changed_payload) };
+        release_group_payload(group_index::INHERITED_LIST_TABLE, changed_payload);
     }
 }
 

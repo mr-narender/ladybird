@@ -5,14 +5,14 @@
  */
 
 use super::abspos_inputs::AbsposLayoutInputs;
+use super::host_reads::read_arena;
 use super::layout_changes::{LayoutChange, queue};
 use super::rendered_text::{FfiTextSourceRange, PublishedTextSlot, RenderedTextBoundary, TextContent, TextFragments};
-use super::shell_reads::read_arena;
 use super::tree_shape::{Chunk, PUBLISHED_ROWS_PER_CHUNK, ShapeWriter, ShapeWrites, TreeShape};
 use crate::cow_column::{ColumnSnapshot, CowColumn, CowVec};
 use crate::cow_map::{CowMap, CowSet};
 use crate::css::computed_values::StyleGroupImageValues;
-use crate::css::css_pixels::{CssPixelPoint, FfiCssPixelPoint};
+use crate::css::css_pixels::CssPixelPoint;
 use crate::css::style::bridge::{REBUILD_LEVEL, RELAYOUT_LEVEL};
 use crate::css::style::element_map::ElementMap;
 use crate::css::style::fast_hash::{FastMap as HashMap, FastSet as HashSet};
@@ -38,7 +38,6 @@ use crate::painting::paint_read::{GeometryRead, PaintRead, PaintRow};
 use crate::painting::record::change_ticks::RowPaintChange;
 use crate::render_state::DocumentHost;
 use crate::stage::MainThread;
-use std::ffi::c_void;
 use std::hash::Hash;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -769,61 +768,39 @@ impl InvalidatedAncestor {
     };
 }
 
-pub(crate) type ShellFactory = (*mut c_void, unsafe extern "C" fn(*mut c_void, NodeSlotId, NodeKind));
-
-/// The callback records box presence for the document (identity 0), embed elements and
-/// hosts without a DOM node table. It must not reenter the arena.
-#[derive(Clone, Copy)]
-pub(crate) struct BoxPresenceHost(*mut c_void, unsafe extern "C" fn(*mut c_void, u32, u8));
-
-// SAFETY: The arena calls the host only outside a job of its render state, which queues what the host is to hear and
-// pays it on the host's thread once it is over (see [`LayoutNodeArena::queue_box_presence`]).
-unsafe impl Send for BoxPresenceHost {}
-
-// SAFETY: The arena only carries the host's context and callback, to hand them out with what the host is due to hear.
-// Only [`DueBoxPresence::tell`], on the host's thread, calls the callback, so a shared arena reaches nothing of the host.
-unsafe impl Sync for BoxPresenceHost {}
-
-/// What the host is to hear of the boxes the nodes a change changed have: each node's identity, 0 for the document,
-/// and what boxes it has, as the change left them.
-#[derive(Default)]
-pub(crate) struct DueBoxPresence {
-    host: Option<BoxPresenceHost>,
-    nodes: Vec<(u32, u8)>,
+/// What boxes a node has, as a change left them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BoxPresence {
+    /// The identity of the node, or none for the document.
+    pub(crate) style_node: Option<StyleNodeID>,
+    /// Whether a row is bound to the node.
+    pub(crate) has_layout_box: bool,
+    /// Whether the bound row has a committed box.
+    pub(crate) has_committed_box: bool,
 }
 
-impl DueBoxPresence {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
-    }
-
-    /// Tells the host, if it listens.
-    pub(crate) fn tell(self, main_thread: &MainThread) {
-        let Some(BoxPresenceHost(context, callback)) = self.host else {
-            return;
+/// Tells the nodes of the document which of them have boxes now.
+pub(super) fn tell_nodes_of_boxes(main_thread: &mut MainThread<'_>, nodes: Vec<BoxPresence>) {
+    let Some(host) = main_thread.host() else {
+        return;
+    };
+    let Some(document) = host.host_tables().document_told_of_boxes() else {
+        return;
+    };
+    for boxes in nodes {
+        let node = match boxes.style_node {
+            Some(style_node) => host.engine_memo().style_nodes.node(style_node),
+            None => Some(document),
         };
-        for (style_node, bits) in self.nodes {
-            // The document has no style identity. An embed element needs its rendering
-            // change steps, which the callback runs. For the rest the callback would just look
-            // up the node in this same table and set these two flags.
-            if let Some(host) = main_thread.host()
-                && let Some(id) = StyleNodeID::from_raw(style_node)
-            {
-                let Some(node) = host.engine_memo().style_nodes.node(id) else {
-                    continue;
-                };
-                if node.class_id() != NodeClassId::HTMLEmbedElement {
-                    node.cpp_flags().set_box_presence(
-                        bits & BOX_PRESENCE_HAS_LAYOUT_BOX != 0,
-                        bits & BOX_PRESENCE_HAS_COMMITTED_BOX != 0,
-                    );
-                    continue;
-                }
-            }
-
-            // SAFETY: Registration and unregistration keep the host context live, and the host does not reenter the
-            // arena.
-            unsafe { callback(context, style_node, bits) };
+        let Some(node) = node else {
+            continue;
+        };
+        let flags = node.cpp_flags();
+        let had_layout_box = flags.has_layout_box();
+        flags.set_box_presence(boxes.has_layout_box, boxes.has_committed_box);
+        // NB: The documents of the unit tests have no embed elements.
+        if !cfg!(test) && had_layout_box != boxes.has_layout_box && node.class_id() == NodeClassId::HTMLEmbedElement {
+            crate::html::embed::rendering_changed(main_thread, node);
         }
     }
 }
@@ -837,27 +814,6 @@ struct ArenaStyleEngine(crate::css::style::StyleEngineHandle);
 // mutable borrow of the engine takes the arena exclusively (see [`LayoutNodeArena::with_style_store`] and
 // [`LayoutNodeArena::with_style_engine`]). What the handle asks of every borrow of the engine still holds.
 unsafe impl Sync for ArenaStyleEngine {}
-
-/// A row is bound to the node.
-pub const BOX_PRESENCE_HAS_LAYOUT_BOX: u8 = 1 << 0;
-/// The bound row has a committed box.
-pub const BOX_PRESENCE_HAS_COMMITTED_BOX: u8 = 1 << 1;
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct FfiStyleRecordHostCallbacks {
-    pub context: *mut c_void,
-    pub shell_style_changed: unsafe extern "C" fn(
-        *mut c_void,
-        *mut c_void,
-        NodeKind,
-        u64,
-        *const crate::css::computed_value_views::StyleRecordGroups,
-        bool,
-        bool,
-    ),
-    pub shell_style_damaged: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
-}
 
 /// Whether `a` and `b` hold equal payloads in the inherited groups, which are all an anonymous box inherits.
 fn style_payloads_equal_in_inherited_groups(a: Option<LayoutStyleRef>, b: Option<LayoutStyleRef>) -> bool {
@@ -981,8 +937,8 @@ struct FreedRow {
 pub(crate) struct FreedSubtree {
     /// Each freed row, as it was named before it was freed.
     rows: Vec<FreedRow>,
-    arena_pinned_style_records: Vec<u64>,
-    style_engine: crate::css::style::StyleEngineHandle,
+    /// The style records the rows pinned, which [`LayoutNodeArena::unpin_styles_of`] lets go of.
+    pinned_style_records: Vec<u64>,
 }
 
 /// The node a layout row can be bound to: an element or text node, named by its identity, a
@@ -1014,13 +970,12 @@ impl FreedSubtree {
     }
 
     #[cfg(test)]
-    pub(crate) fn arena_pinned_style_record_count(&self) -> usize {
-        self.arena_pinned_style_records.len()
+    pub(crate) fn pinned_style_record_count(&self) -> usize {
+        self.pinned_style_records.len()
     }
 
-    /// Deliver all detachment callbacks in tree order before destroying any shells,
-    /// then drop what the host holds for the rows by slot.
-    pub(crate) fn destroy_shells_and_invoke_callbacks(self, main_thread: &crate::stage::MainThread) {
+    /// Delivers all detachment callbacks in tree order, then drops what the host holds for the rows by slot.
+    pub(crate) fn tell_host(self, main_thread: &crate::stage::MainThread) {
         if let Some(host_tables) = main_thread.host_tables() {
             for row in &self.rows {
                 if let Some(kind) = row.detached_kind {
@@ -1028,10 +983,7 @@ impl FreedSubtree {
                 }
             }
             for &FreedRow { slot, .. } in &self.rows {
-                let shell = host_tables.shells.borrow_mut().remove(&slot);
-                if let Some(shell) = shell {
-                    crate::layout::tree_mutation::destroy_shell(main_thread, shell.as_ptr());
-                }
+                host_tables.shown_styles.borrow_mut().remove(&slot);
             }
             // OPTIMIZATION: Most documents have few rows with images or none, so a table without any is not looked at
             //               for each row.
@@ -1049,12 +1001,6 @@ impl FreedSubtree {
             }
             for &FreedRow { slot, .. } in &self.rows {
                 host_tables.drop_style_images(slot);
-            }
-        }
-        if !self.style_engine.is_null() {
-            for style_record in self.arena_pinned_style_records {
-                // SAFETY: Registration and unregistration keep the engine live.
-                unsafe { self.style_engine.get_mut() }.unpin_layout_style_record(style_record);
             }
         }
     }
@@ -1382,11 +1328,14 @@ enum StyleGroupChange {
     Unchanged,
 }
 
-/// Why the arena holds a pin on the style record a row names.
+/// Why the arena holds a pin on the style record a row names. A row holds one for as long as it shows the record.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum ArenaStylePin {
+    /// The row shows no record of the style engine's.
     #[default]
     None,
+    /// The host installed the record in the row.
+    Installed,
     /// The arena derived the record for the row: an anonymous box's, or a style layout adjusted.
     Derived,
     /// The record the row's node published when the build stamped the row, held until the row
@@ -1395,9 +1344,6 @@ enum ArenaStylePin {
     /// A sample of the row's element's animations a clock tick installed, held until the style the
     /// host installed is restored.
     Sampled,
-    /// The record the row shows, which the host asked to pin while its pin named an earlier one,
-    /// held until the row takes another.
-    PinnedAfterHost,
 }
 
 /// How a box lays out its children, as far as the boxes a build makes for them depend on it.
@@ -1416,20 +1362,9 @@ impl LayoutOfChildren {
     }
 }
 
-/// Which style record of a row the host pinned for its readers of the row.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum HostStylePin {
-    #[default]
-    None,
-    /// The record the row shows.
-    ShownRecord,
-    /// A record the row showed earlier, which `LayoutNodeArena::earlier_style_records_pinned_by_host` holds.
-    EarlierRecord,
-}
-
 /// What a sample a clock tick shows in a box samples: the animations the host runs on the box's element, or transitions
-/// a hover beside the host started on it, which leave a record the host pinned for its own readers theirs until the
-/// host starts the transitions in its turn.
+/// a hover beside the host started on it, which a box that keeps its style shows too until the host starts the
+/// transitions in its turn.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SampleKind {
     Animation,
@@ -1533,14 +1468,9 @@ pub(crate) struct LayoutNodeArena {
     /// row's record clears it, so it needs no copy of the record it was owed for.
     image_resources_owed: ForkVec<bool>,
     style_record_pins: ForkVec<ArenaStylePin>,
-    /// The style record the host pinned for its readers of a row that outlive the row's place in
-    /// the tree (a detached box is read until its row is freed). A pin is counted, so this is a pin
-    /// of its own beside the arena's, and it names the record it took rather than whichever record
-    /// the row holds when it goes. Most rows that hold one leave the tree and never take another
-    /// record, so `earlier_style_records_pinned_by_host` holds the record by slot index only for
-    /// those that did.
-    style_records_pinned_by_host: ForkVec<HostStylePin>,
-    earlier_style_records_pinned_by_host: CowMap<u32, u64>,
+    /// Whether the row keeps the style it shows, whatever its element holds: as the host asked (see
+    /// `LayoutChange::SetNodeKeepsStyle`), or because the row left the tree.
+    rows_keep_style: ForkVec<bool>,
     derived_styles_shown_before_host_installs: CowMap<NodeSlotId, DerivedStyleRecord>,
     /// How the boxes that took a style laying out their children another way laid them out when a build last planned
     /// them, until one plans them again.
@@ -1552,7 +1482,7 @@ pub(crate) struct LayoutNodeArena {
     style_nodes: ForkVec<Option<StyleNodeID>>,
     next_rows_with_same_style_node: ForkVec<NodeSlotId>,
     first_rows_by_style_node: RowsByStyleNode,
-    /// The row each element or text node is bound to: the row its layout node is. Carrying the
+    /// The row each element or text node is bound to. Carrying the
     /// identity does not make a row bound, since first-letter slices and rows awaiting a rebuild
     /// carry it too. The principal box each pseudo-element is bound to is keyed by its generator's
     /// identity and its kind; the generated content inside the box carries the same pair but is
@@ -1566,7 +1496,6 @@ pub(crate) struct LayoutNodeArena {
     /// The style engine the document registered, which owns the records rows are built from;
     /// null when it registered none, as in a layout test.
     style_engine: ArenaStyleEngine,
-    box_presence_host: Option<BoxPresenceHost>,
     /// The nodes whose boxes a running tree build or layout write changed, which the host hears of
     /// once it is over, or `None` while none runs.
     queued_box_presence: Option<Vec<BoundNode>>,
@@ -1818,8 +1747,7 @@ impl LayoutNodeArena {
         self.style_records.row_bytes()
             + self.image_resources_owed.row_bytes()
             + self.style_record_pins.row_bytes()
-            + self.style_records_pinned_by_host.row_bytes()
-            + self.earlier_style_records_pinned_by_host.heap_size()
+            + self.rows_keep_style.row_bytes()
     }
 
     pub(crate) fn new() -> Self {
@@ -1839,8 +1767,7 @@ impl LayoutNodeArena {
             rows_enrolled_since_sizes_were_recorded: Default::default(),
             image_resources_owed: ForkVec::default(),
             style_record_pins: ForkVec::default(),
-            style_records_pinned_by_host: ForkVec::default(),
-            earlier_style_records_pinned_by_host: CowMap::default(),
+            rows_keep_style: ForkVec::default(),
             derived_styles_shown_before_host_installs: Default::default(),
             layouts_children_were_built_for: Default::default(),
             style_nodes: ForkVec::default(),
@@ -1850,7 +1777,6 @@ impl LayoutNodeArena {
             viewport_scroll_offset: CssPixelPoint::default(),
             document_style_node: (None),
             style_engine: ArenaStyleEngine(crate::css::style::StyleEngineHandle::null()),
-            box_presence_host: None,
             queued_box_presence: None,
             suppresses_viewport_scrolling: false,
             force_dark_enabled: false,
@@ -2046,16 +1972,17 @@ impl LayoutNodeArena {
     #[cfg(test)]
     pub(crate) fn allocate(&mut self, construction_facts: super::node_data::NodeConstructionFacts) -> NodeSlotId {
         let slot = self.allocate_unbound();
-        self.bind_shell(slot, construction_facts);
+        self.construct_row(slot, construction_facts);
         slot
     }
 
     #[cfg(test)]
-    pub(crate) fn bind_shell(&mut self, slot: NodeSlotId, construction_facts: super::node_data::NodeConstructionFacts) {
-        assert!(
-            self.slot_is_live(slot),
-            "layout node arena bound a shell to a dead slot"
-        );
+    pub(crate) fn construct_row(
+        &mut self,
+        slot: NodeSlotId,
+        construction_facts: super::node_data::NodeConstructionFacts,
+    ) {
+        assert!(self.slot_is_live(slot), "layout node arena constructed a dead row");
         self.may_have_svg_resource_boxes |= super::node_facts::kind_is_svg_resource_box(construction_facts.kind);
         let mut data = self.write_shape(slot);
         data.set_kind(construction_facts.kind);
@@ -2227,7 +2154,7 @@ impl LayoutNodeArena {
         self.style_records.resize_with_default(end);
         self.image_resources_owed.resize_with_default(end);
         self.style_record_pins.resize_with_default(end);
-        self.style_records_pinned_by_host.resize_with_default(end);
+        self.rows_keep_style.resize_with_default(end);
         self.style_nodes.resize_with_default(end);
         self.next_rows_with_same_style_node.resize_with_default(end);
         self.next_rows_built_for_same_node.resize_with_default(end);
@@ -2270,7 +2197,7 @@ impl LayoutNodeArena {
             self.style_records.push(0);
             self.image_resources_owed.push(false);
             self.style_record_pins.push(ArenaStylePin::None);
-            self.style_records_pinned_by_host.push(HostStylePin::None);
+            self.rows_keep_style.push(false);
             self.style_nodes.push(None);
             self.next_rows_with_same_style_node.push(NodeSlotId::INVALID);
             self.next_rows_built_for_same_node.push(NodeSlotId::INVALID);
@@ -2366,27 +2293,37 @@ impl LayoutNodeArena {
             }
         }
 
-        let mut arena_pinned_style_records = Vec::new();
+        let mut pinned_style_records = Vec::new();
         for &FreedRow { slot, .. } in &rows {
             if self.style_record_pins[slot.slot_index() as usize] != ArenaStylePin::None {
-                arena_pinned_style_records.push(self.style_records[slot.slot_index() as usize]);
+                pinned_style_records.push(self.style_records[slot.slot_index() as usize]);
             }
-            let host_pinned_style_record = self.take_style_record_pinned_by_host(slot.slot_index() as usize);
-            if host_pinned_style_record != 0 {
-                arena_pinned_style_records.push(host_pinned_style_record);
-            }
+            self.set_node_keeps_style(slot, false);
             if let Some(shown) = self.derived_styles_shown_before_host_installs.remove(&slot) {
-                arena_pinned_style_records.push(shown.record);
+                pinned_style_records.push(shown.record);
             }
-            arena_pinned_style_records.extend(self.forget_first_line_style(slot));
+            pinned_style_records.extend(self.forget_first_line_style(slot));
             self.free_unlinked_slot(slot);
         }
         self.stop_storing_rows_of_free_chunks(&rows);
         FreedSubtree {
             rows,
-            arena_pinned_style_records,
-            style_engine: self.style_engine.0,
+            pinned_style_records,
         }
+    }
+
+    /// Lets go of the style records the rows of `freed` pinned.
+    pub(crate) fn unpin_styles_of(&mut self, freed: &mut FreedSubtree) {
+        let records = std::mem::take(&mut freed.pinned_style_records);
+        // The arenas of some unit tests have no style engine.
+        if records.is_empty() || self.style_engine.0.is_null() {
+            return;
+        }
+        self.with_style_engine(|engine| {
+            for record in records {
+                engine.unpin_layout_style_record(record);
+            }
+        });
     }
 
     /// Lets the columns stop storing the rows of each chunk of slots that freeing `freed` left without a live row.
@@ -2448,7 +2385,7 @@ impl LayoutNodeArena {
     }
 
     fn prepare_detached_row(&mut self, row: NodeSlotId) -> NodeKind {
-        self.pin_style_record_for_detachment(row);
+        self.keep_style_of_detached_row(row);
         self.note_paint_change(row, RowPaintChange::DRAWING | RowPaintChange::HIT_TESTING);
         self.data(row).kind.get()
     }
@@ -2864,7 +2801,7 @@ impl LayoutNodeArena {
         let previously_bound = self.bound_row_of(node);
         if !previously_bound.is_invalid() {
             self.note_rows_share_dom_node(previously_bound, slot);
-            self.pin_style_record_for_detachment(previously_bound);
+            self.keep_style_of_detached_row(previously_bound);
         }
         self.bind_row(slot);
     }
@@ -3277,6 +3214,7 @@ impl LayoutNodeArena {
         self.replace_node_style(id, style_record, payloads, StyleGroupChange::Possible)
     }
 
+    /// Shows `payloads`, the style of `style_record`, in the row `id`, which pins the record.
     fn replace_node_style(
         &mut self,
         id: NodeSlotId,
@@ -3284,6 +3222,12 @@ impl LayoutNodeArena {
         payloads: Option<LayoutStyleRef>,
         groups: StyleGroupChange,
     ) -> bool {
+        let pin = if style_record != 0 && payloads.is_some() {
+            self.with_style_engine(|engine| engine.pin_layout_style_record(style_record));
+            ArenaStylePin::Installed
+        } else {
+            ArenaStylePin::None
+        };
         let mut shape = self.write_shape(id);
         let previous_payloads = shape.style.get();
         shape.install_style_record(payloads);
@@ -3332,11 +3276,7 @@ impl LayoutNodeArena {
             }
         }
         let previous = self.replace_style_record(id.slot_index() as usize, style_record);
-        if std::mem::replace(
-            &mut self.style_record_pins[id.slot_index() as usize],
-            ArenaStylePin::None,
-        ) != ArenaStylePin::None
-        {
+        if std::mem::replace(&mut self.style_record_pins[id.slot_index() as usize], pin) != ArenaStylePin::None {
             self.with_style_engine(|engine| engine.unpin_layout_style_record(previous));
         }
         self.enroll_node_for_replaced_content_facts_sync_if_eligible(id);
@@ -3471,15 +3411,15 @@ impl LayoutNodeArena {
 
     /// Whether the box `slot` is one the host has work for as its style moves. The host styles the boxes the render side
     /// does not (see [`Self::box_takes_style_moves`]), and publishes the paint facts that images and media take from
-    /// their element. A box that holds a style of the arena's or one the host pins is styled in a way of its own. So is
-    /// a table box, whose wrapper may take properties of it and so give it a style of the arena's, which its layout node
-    /// hears of only as the host installs its record.
+    /// their element. A box that holds a style of the arena's or keeps the one it shows is styled in a way of its own. So
+    /// is a table box, whose wrapper may take properties of it and so give it a style of the arena's, which the host
+    /// hears of only as it installs the record of the box.
     fn box_is_styled_by_host(&self, slot: NodeSlotId) -> bool {
         let parent = self.data(slot).parent.get();
         !self.box_takes_style_moves(slot)
             || super::node_facts::kind_takes_paint_facts_from_element(self.data(slot).kind.get())
             || self.node_style_record_is_derived(slot)
-            || self.node_style_record_pinned_by_host(slot) != 0
+            || self.node_keeps_style(slot)
             || (!parent.is_invalid() && self.data(parent).kind.get() == NodeKind::TableWrapper)
     }
 
@@ -3559,8 +3499,6 @@ impl LayoutNodeArena {
         if !self.box_takes_style_moves(slot) || (level >= RELAYOUT_LEVEL && !kind_is_plain_box(kind)) {
             return Some(format!("a {kind:?} box at damage level {level}"));
         }
-        // A record the host pinned for its own readers stays theirs until the host installs the row, beside the one
-        // the box shows.
         if self.style_records[slot.slot_index() as usize] != row.old_style_record {
             return Some("a box that shows another record".into());
         }
@@ -3646,7 +3584,7 @@ impl LayoutNodeArena {
 
     /// Whether the box `row` shows `sample`, a sample of `kind` of the effects of its element, where
     /// [`Self::install_sample`] would. A box the host styles in a way of its own shows no sample, and neither does one
-    /// whose sample moves the style of an anonymous box: its layout node would have to hear of a style no host reads.
+    /// whose sample moves the style of an anonymous box: the host would have to hear of a style it does not read.
     pub(crate) fn takes_sample(&self, row: NodeSlotId, sample: &DerivedStyleRecord, kind: SampleKind) -> bool {
         self.takes_sample_beside_anonymous_boxes(row, kind)
             && !self.sample_moves_anonymous_box_style(row, Some(sample.payloads))
@@ -3661,7 +3599,7 @@ impl LayoutNodeArena {
             self.data(row).kind.get(),
             NodeKind::Box | NodeKind::BlockContainer | NodeKind::InlineNode
         ) && self.style_record_pins[row.slot_index() as usize] != ArenaStylePin::Derived
-            && (kind == SampleKind::Transition || self.node_style_record_pinned_by_host(row) == 0)
+            && (kind == SampleKind::Transition || !self.node_keeps_style(row))
             && self.node_style_node(row).is_some()
             && (parent.is_invalid() || self.data(parent).kind.get() != NodeKind::TableWrapper)
             // NB: What the content of a first line shows there derives from the style of the row, which only an update
@@ -4007,10 +3945,6 @@ impl LayoutNodeArena {
     fn replace_style_record(&mut self, index: usize, record: u64) -> u64 {
         let previous = std::mem::replace(&mut self.style_records[index], record);
         if previous != record {
-            if self.style_records_pinned_by_host[index] == HostStylePin::ShownRecord {
-                self.style_records_pinned_by_host[index] = HostStylePin::EarlierRecord;
-                self.earlier_style_records_pinned_by_host.insert(index as u32, previous);
-            }
             self.image_resources_owed[index] = false;
             self.rows_naming_uninstalled_records += u32::from(crate::css::style::names_an_uninstalled_record(record));
             self.rows_naming_uninstalled_records -= u32::from(crate::css::style::names_an_uninstalled_record(previous));
@@ -4077,86 +4011,37 @@ impl LayoutNodeArena {
         )
     }
 
-    /// Pins the style record of a row that is leaving the layout tree for the host's readers, which
-    /// read it until the row is freed. A text row has no record of its own.
-    pub(crate) fn pin_style_record_for_detachment(&mut self, row: NodeSlotId) {
-        if !super::tree_builder::node_kind_is_node_with_style(self.data(row).kind.get()) {
-            return;
-        }
-        let style_record = self.style_records[row.slot_index() as usize];
-        if style_record != 0 {
-            self.pin_node_style_record_for_host(row, style_record);
-        }
-    }
-
-    /// Pins `record` for the host's readers of `id`. A row holds at most one such pin; asking again
-    /// while one is held keeps the one it has. The arena then holds `record` itself if the row shows
-    /// it: The pin names a record the row showed earlier, and the node's style holds the one shown now
-    /// only while the row is bound to the node.
-    pub(crate) fn pin_node_style_record_for_host(&mut self, id: NodeSlotId, record: u64) {
-        assert!(record != 0, "a row pinned a null style record for its host");
-        let index = id.slot_index() as usize;
-        let pinned = self.node_style_record_pinned_by_host(id);
-        if pinned == 0 {
-            self.note_style_record_pinned_by_host(index, record);
-            self.with_style_engine(|engine| engine.pin_layout_style_record(record));
-            return;
-        }
-        if pinned != record
-            && self.style_records[index] == record
-            && self.style_record_pins[index] == ArenaStylePin::None
+    /// Has a row that is leaving the layout tree keep its style. A text row has no record of its own.
+    pub(crate) fn keep_style_of_detached_row(&mut self, row: NodeSlotId) {
+        if super::tree_builder::node_kind_is_node_with_style(self.data(row).kind.get())
+            && self.style_records[row.slot_index() as usize] != 0
         {
-            self.style_record_pins[index] = ArenaStylePin::PinnedAfterHost;
-            self.with_style_engine(|engine| engine.pin_layout_style_record(record));
+            self.set_node_keeps_style(row, true);
         }
     }
 
-    fn note_style_record_pinned_by_host(&mut self, index: usize, record: u64) {
-        self.style_records_pinned_by_host[index] = if self.style_records[index] == record {
-            HostStylePin::ShownRecord
-        } else {
-            self.earlier_style_records_pinned_by_host.insert(index as u32, record);
-            HostStylePin::EarlierRecord
-        };
-    }
-
-    /// Releases the pin the host holds on `id`'s style record, if it holds one.
-    pub(crate) fn release_node_style_record_pin_for_host(&mut self, id: NodeSlotId) {
-        let record = self.take_style_record_pinned_by_host(id.slot_index() as usize);
-        if record != 0 {
-            self.with_style_engine(|engine| engine.unpin_layout_style_record(record));
+    pub(crate) fn set_node_keeps_style(&mut self, id: NodeSlotId, keeps_style: bool) {
+        if self.node_keeps_style(id) != keeps_style {
+            self.rows_keep_style[id.slot_index() as usize] = keeps_style;
         }
     }
 
-    /// The style record the host pinned for `id`, or zero.
-    pub(crate) fn node_style_record_pinned_by_host(&self, id: NodeSlotId) -> u64 {
-        let index = id.slot_index() as usize;
-        match self.style_records_pinned_by_host[index] {
-            HostStylePin::None => 0,
-            HostStylePin::ShownRecord => self.style_records[index],
-            HostStylePin::EarlierRecord => self
-                .earlier_style_records_pinned_by_host
-                .get(&(index as u32))
-                .copied()
-                .unwrap_or(0),
-        }
+    /// Whether the row keeps the style it shows, whatever its element holds.
+    fn node_keeps_style(&self, id: NodeSlotId) -> bool {
+        self.rows_keep_style[id.slot_index() as usize]
     }
 
-    /// Clears the host's pin of the row at `index` without releasing it, and answers the record it named, or zero.
-    fn take_style_record_pinned_by_host(&mut self, index: usize) -> u64 {
-        match self.style_records_pinned_by_host[index] {
-            HostStylePin::None => 0,
-            HostStylePin::ShownRecord => {
-                self.style_records_pinned_by_host[index] = HostStylePin::None;
-                self.style_records[index]
-            }
-            HostStylePin::EarlierRecord => {
-                self.style_records_pinned_by_host[index] = HostStylePin::None;
-                self.earlier_style_records_pinned_by_host
-                    .remove(&(index as u32))
-                    .unwrap_or(0)
-            }
+    /// The style the row shows, for the host to hold.
+    pub(crate) fn held_node_style(
+        &self,
+        id: NodeSlotId,
+    ) -> Option<std::sync::Arc<crate::css::style::pipeline::Record>> {
+        // The arenas of some unit tests have no style engine.
+        if self.style_engine.0.is_null() {
+            return None;
         }
+        let record = self.node_style_record(id);
+        self.with_style_store(|engine| engine.host_record(record).cloned())
     }
 
     pub(crate) fn set_style_engine(&mut self, style_engine: crate::css::style::StyleEngineHandle) {
@@ -4887,7 +4772,7 @@ impl LayoutNodeArena {
     }
 
     // The engine outlives the arena's live nodes. No host callback runs while this
-    // native style-store borrow is active; shell notifications follow publication.
+    // native style-store borrow is active; the host hears of style changes after publication.
     pub(crate) fn with_style_engine<T>(&mut self, callback: impl FnOnce(&mut StyleEngine) -> T) -> T {
         unsafe { callback(self.style_engine().get_mut()) }
     }
@@ -5032,10 +4917,10 @@ impl LayoutNodeArena {
             self.set_needs_layout_update(slot, true);
         }
         if self.owe_style_image_resources_once(slot) {
-            self.notify_shell_of_style_change(host_calls, slot, true);
+            host_calls.row_style_changed(slot, true);
         }
         if damage & crate::css::style::bridge::FfiStyleInvalidationField::LevelMask as u32 != 0 {
-            host_calls.shell_style_damaged(slot, damage);
+            host_calls.row_style_damaged(slot, damage);
         }
     }
 
@@ -5186,7 +5071,7 @@ impl LayoutNodeArena {
                     self.apply_reinherited_style_record(host_calls, child, derived);
                     self.set_node_flag(child, NodeFlag::FollowsPrincipalStyle, true);
                     self.reinherit_anonymous_descendants(host_calls, child);
-                    self.notify_shell_of_style_change(host_calls, child, true);
+                    host_calls.row_style_changed(child, true);
                 } else {
                     // A writing suggestion's box is derived from its parent again, so its text stays faded.
                     let derived = if self.is_writing_suggestion_box(child) {
@@ -5249,17 +5134,8 @@ impl LayoutNodeArena {
             self.invalidate_fragments_and_intrinsic_sizes_of_self_and_ancestors(slot);
         }
         let attach_resources = cursor_images_changed && self.owe_style_image_resources_once(slot);
-        self.notify_shell_of_style_change(host_calls, slot, attach_resources);
+        host_calls.row_style_changed(slot, attach_resources);
         changes_layout_affecting_style
-    }
-
-    pub(crate) fn notify_shell_of_style_change(
-        &self,
-        host_calls: HostCalls<'_>,
-        slot: NodeSlotId,
-        attach_resources: bool,
-    ) {
-        host_calls.shell_style_changed(slot, attach_resources);
     }
 
     pub(crate) fn continue_containing_block_search(
@@ -5526,8 +5402,7 @@ impl LayoutNodeArena {
 
     /// Stamps a row the build allocated for a DOM node, with the facts the style mirror publishes
     /// under the node's identity. The document names no identity of its own, and its row is
-    /// recognized by its kind. The layout node made for the row answers for the paint facts the row
-    /// is built with, which are not published.
+    /// recognized by its kind. The paint facts the row is built with are not published.
     pub(crate) fn stamp_dom_row(&mut self, slot: NodeSlotId, kind: NodeKind, style_node: Option<StyleNodeID>) {
         assert_eq!(
             self.data(slot).kind.get(),
@@ -5573,22 +5448,22 @@ impl LayoutNodeArena {
     }
 
     /// Gives a row stamped for an element the style record the element published, the one
-    /// [`Self::element_box_style_record`] names, as a layout node built from the element's record
-    /// gave it.
+    /// [`Self::element_box_style_record`] names.
     pub(crate) fn stamp_published_style(&mut self, slot: NodeSlotId, record: u64) {
         let published = self.with_style_engine(|engine| DerivedStyleRecord::pin(engine, record));
         self.stamp_published_style_record(slot, published);
     }
 
     /// Gives a row being built the record its node published, pinned by the arena until the row
-    /// takes another. The node hands the row its next record through the row's layout node, which
-    /// is made when first asked for and reads the row's style as it is made, so the record must
+    /// takes another. The host reads the style of the row only once it needs it, so the record must
     /// outlive a publication that replaces it before then.
     fn stamp_published_style_record(&mut self, slot: NodeSlotId, published: DerivedStyleRecord) {
         if self.set_node_style(slot, published.record, Some(published.payloads)) {
             self.refresh_style_flags(slot);
         }
         self.style_record_pins[slot.slot_index() as usize] = ArenaStylePin::Published;
+        // The row took a pin of its own.
+        self.with_style_engine(|engine| engine.unpin_layout_style_record(published.record));
         self.enroll_node_for_svg_paint_resources_sync(slot);
     }
 
@@ -5663,7 +5538,7 @@ impl LayoutNodeArena {
         if bound.is_invalid() {
             return;
         }
-        self.pin_style_record_for_detachment(bound);
+        self.keep_style_of_detached_row(bound);
         self.set_node_flag(bound, NodeFlag::IsPseudoElementPrincipalBox, false);
         self.unbind_row(bound);
         // The outgoing box no longer holds the offset the pseudo-element has scrolled to.
@@ -5708,42 +5583,36 @@ impl LayoutNodeArena {
         self.set_node_flag(slot, NodeFlag::InsetsUseAnchorFunctions, insets_use_anchor_functions);
     }
 
-    pub(crate) fn set_box_presence_host(&mut self, host: Option<BoxPresenceHost>) {
-        self.box_presence_host = host;
-    }
-
-    /// What boxes the node bound to `row` has. An invalid row means the node has none.
-    fn box_presence_bits(&self, row: NodeSlotId) -> u8 {
-        if row.is_invalid() {
-            return 0;
-        }
-        let mut bits = BOX_PRESENCE_HAS_LAYOUT_BOX;
-        if self.paintable_rows().paintable_row_is_populated(row) {
-            bits |= BOX_PRESENCE_HAS_COMMITTED_BOX;
-        }
-        bits
-    }
-
     /// Queues what the host is to hear of the boxes `node` has now, once the change under way is over. No row list may
     /// be borrowed here. A pseudo-element's boxes stay unmirrored, since nothing on the DOM side reads them as a bit.
     fn notify_box_presence(&mut self, node: BoundNode) {
-        if self.box_presence_host.is_none() {
-            return;
+        if let Some(queued) = self.box_presence_queue() {
+            queued.push(node);
         }
-        self.queued_box_presence
-            .as_mut()
-            .expect("boxes change only in a change that queues what the host hears of them")
-            .push(node);
     }
 
-    /// The identity of `node`, 0 for the document, and what boxes it has, for a node whose boxes the host mirrors.
-    fn box_presence_of(&self, node: BoundNode) -> Option<(u32, u8)> {
+    /// Where the change under way notes the nodes whose boxes it changes. The unit tests change boxes outside a change.
+    fn box_presence_queue(&mut self) -> Option<&mut Vec<BoundNode>> {
+        assert!(
+            self.queued_box_presence.is_some() || cfg!(test),
+            "boxes change only in a change that queues what the host hears of them"
+        );
+        self.queued_box_presence.as_mut()
+    }
+
+    /// What boxes `node` has, if the host mirrors them.
+    fn box_presence_of(&self, node: BoundNode) -> Option<BoxPresence> {
         let (style_node, row) = match node {
-            BoundNode::Identity(style_node) => (style_node.raw(), self.bound_row(style_node)),
-            BoundNode::Document => (0, self.bound_viewport_row()),
+            BoundNode::Identity(style_node) => (Some(style_node), self.bound_row(style_node)),
+            BoundNode::Document => (None, self.bound_viewport_row()),
             BoundNode::PseudoElement(..) => return None,
         };
-        Some((style_node, self.box_presence_bits(row)))
+        let has_layout_box = !row.is_invalid();
+        Some(BoxPresence {
+            style_node,
+            has_layout_box,
+            has_committed_box: has_layout_box && self.paintable_rows().paintable_row_is_populated(row),
+        })
     }
 
     /// Holds back what the host hears of the boxes nodes gain and lose until the tree build or
@@ -5755,19 +5624,12 @@ impl LayoutNodeArena {
 
     /// What the host is to hear of the boxes the nodes the finished change changed have now. A node it unbound and
     /// bound again is told once per change, each time with its final state.
-    pub(crate) fn take_queued_box_presence(&mut self) -> DueBoxPresence {
+    pub(crate) fn take_queued_box_presence(&mut self) -> Vec<BoxPresence> {
         let queued = self.queued_box_presence.take().expect("a change queued box presence");
-        let Some(host) = self.box_presence_host else {
-            return DueBoxPresence::default();
-        };
-        let nodes = queued
+        queued
             .into_iter()
             .filter_map(|node| self.box_presence_of(node))
-            .collect();
-        DueBoxPresence {
-            host: Some(host),
-            nodes,
-        }
+            .collect()
     }
 
     /// Tells the host what boxes the node `row` can be bound to has now, after `row` gained or lost
@@ -7223,7 +7085,7 @@ impl LayoutNodeArena {
             }
             self.reinherit_anonymous_children(host_calls, wrapper, derived.record);
             if damage & crate::css::style::bridge::FfiStyleInvalidationField::LevelMask as u32 != 0 {
-                host_calls.shell_style_damaged(wrapper, damage);
+                host_calls.row_style_damaged(wrapper, damage);
             }
         }
     }
@@ -8259,7 +8121,7 @@ impl LayoutNodeArena {
     /// needs the root element's box for. A row the build freed again is left out. Where no box was
     /// ever given a scroll snap type, none of them snaps, and the document has no snapped areas for
     /// them to forget, so it takes none.
-    pub(crate) fn take_built_scroll_containers(&mut self) -> Vec<super::formatting_context::FfiBuiltScrollContainer> {
+    pub(crate) fn take_built_scroll_containers(&mut self) -> Vec<super::formatting_context::BuiltScrollContainer> {
         let mut built = std::mem::take(&mut self.built_scroll_containers);
         if !self.may_have_scroll_snap_areas {
             built.clear();
@@ -8271,7 +8133,7 @@ impl LayoutNodeArena {
             .filter(|&slot| self.slot_is_live(slot))
             .map(|slot| {
                 let axes = crate::painting::scroll_snap::snap_axes_of_scroll_container(self, slot);
-                super::formatting_context::FfiBuiltScrollContainer {
+                super::formatting_context::BuiltScrollContainer {
                     slot,
                     is_scroll_snap_container: axes.x || axes.y,
                 }
@@ -8370,32 +8232,6 @@ pub(crate) fn set_node_needs_compositor_animation_frame(
     );
 }
 
-/// What the row is scrolled to, as the document published it.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_row_scroll_offset(host: &DocumentHost, slot: NodeSlotId, out: &mut FfiCssPixelPoint) {
-    *out = {
-        read_arena(host, node_read(), slot, |arena, slot| {
-            arena.row_scroll_offset(slot).into()
-        })
-    };
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_set_node_style(
-    host: &DocumentHost,
-    id: NodeSlotId,
-    style_record: u64,
-    payloads: *const c_void,
-) {
-    let change = LayoutChange::SetNodeStyle {
-        node: id,
-        record: style_record,
-        // SAFETY: The host keeps the record it names alive while the row holds it.
-        payloads: unsafe { LayoutStyleRef::from_raw(payloads) },
-    };
-    queue(host, change);
-}
-
 /// Prepares `row` for leaving the layout tree. A detached box is read until its row is freed, so
 /// the host pins its style record, and its paint cache is cleaned now rather than through the
 /// journal, which would resolve the node's identity after a replacement row was bound. The image
@@ -8425,67 +8261,6 @@ pub(crate) fn prepare_subtree_for_detach(host_calls: HostCalls<'_>, arena: &mut 
     for row in rows {
         prepare_row_for_detach(host_calls, arena, row);
     }
-}
-
-/// Pins the style record `record` for the host's readers of the row `slot`, until the host
-/// releases it or the row is freed.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_pin_node_style_record_for_host(host: &DocumentHost, slot: NodeSlotId, record: u64) {
-    queue(host, LayoutChange::PinNodeStyleRecordForHost { node: slot, record });
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_release_node_style_record_pin_for_host(host: &DocumentHost, slot: NodeSlotId) {
-    queue(host, LayoutChange::ReleaseNodeStyleRecordPinForHost { node: slot });
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn document_host_set_shell_factory(
-    host: &DocumentHost,
-    context: *mut c_void,
-    factory: unsafe extern "C" fn(*mut c_void, NodeSlotId, NodeKind),
-) {
-    host.host_tables().shell_factory.set(Some((context, factory)));
-}
-
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread. The host must stay registered only while
-/// its context is live, and must not reenter the arena from the callback.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_set_box_presence_host(
-    host: &DocumentHost,
-    context: *mut c_void,
-    callback: unsafe extern "C" fn(*mut c_void, u32, u8),
-) {
-    queue(
-        host,
-        LayoutChange::SetBoxPresenceHost(Some(BoxPresenceHost(context, callback))),
-    );
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_clear_box_presence_host(host: &DocumentHost) {
-    queue(host, LayoutChange::SetBoxPresenceHost(None));
-}
-
-/// Forgets every callback the document registered with its host, as the document is finalized.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_clear_callbacks(host: &DocumentHost) {
-    host.host_tables().clear_callbacks();
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn document_host_attach_shell(host: &DocumentHost, id: NodeSlotId, shell: *mut c_void) {
-    host.host_tables().attach_shell(id, shell);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn document_host_set_style_record_host_callbacks(
-    host: &DocumentHost,
-    callbacks: FfiStyleRecordHostCallbacks,
-) {
-    host.host_tables().style_record_host.set(Some(callbacks));
 }
 
 /// Whether the layout of `host`'s document is up to date, where the host knows it without asking and no frame brings
@@ -8715,7 +8490,6 @@ mod tests {
     use crate::layout::node_data::{NodeConstructionFacts, NodeFlag, NodeKind, NodeSlotId};
     use crate::layout::{CssPixels, fragment_tree};
     use crate::painting::paint_read::{GeometryRead, PaintRead};
-    use std::ffi::c_void;
 
     fn test_construction_facts() -> NodeConstructionFacts {
         test_construction_facts_with_kind(NodeKind::Box)
@@ -8784,16 +8558,14 @@ mod tests {
 
         arena
             .free_subtree(rows[1])
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         arena.forget_style_node(style_node);
         assert_eq!(arena.node_style_node(rows[0]), None);
         assert_eq!(arena.node_style_node(rows[2]), None);
         assert_eq!(arena.node_style_node(generated), None);
 
         for row in [rows[0], rows[2], generated] {
-            arena
-                .free_subtree(row)
-                .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            arena.free_subtree(row).tell_host(&crate::stage::MainThread::for_test());
         }
     }
 
@@ -8866,61 +8638,48 @@ mod tests {
 
         arena
             .free_subtree(principal)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         assert_eq!(arena.commit_message_style_node(principal), None);
         for row in [viewport, anonymous, pseudo_element] {
-            arena
-                .free_subtree(row)
-                .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            arena.free_subtree(row).tell_host(&crate::stage::MainThread::for_test());
         }
         arena.forget_style_node(element);
     }
 
     #[test]
-    fn the_box_presence_host_hears_each_change_to_a_nodes_boxes() {
-        use super::{BOX_PRESENCE_HAS_COMMITTED_BOX, BOX_PRESENCE_HAS_LAYOUT_BOX};
+    fn each_change_to_a_nodes_boxes_is_owed_to_the_host() {
         use crate::css::style::tree::StyleNodeID;
-        unsafe extern "C" fn record(context: *mut c_void, style_node: u32, bits: u8) {
-            // SAFETY: The test registers a live Vec as the context, and reads it only after unregistering.
-            unsafe { &mut *context.cast::<Vec<(u32, u8)>>() }.push((style_node, bits));
-        }
-        let mut reports: Vec<(u32, u8)> = Vec::new();
+        let mut reports = Vec::new();
         let mut arena = LayoutNodeArena::new();
-        arena.set_box_presence_host(Some(super::BoxPresenceHost(
-            std::ptr::from_mut(&mut reports).cast::<c_void>(),
-            record,
-        )));
         let element = StyleNodeID::element(3);
         let row = arena.allocate(NodeConstructionFacts {
             style_node: element.raw(),
             ..test_construction_facts()
         });
-        fn in_a_change(arena: &mut LayoutNodeArena, change: impl FnOnce(&mut LayoutNodeArena)) {
+        let mut in_a_change = |change: &dyn Fn(&mut LayoutNodeArena)| {
             arena.queue_box_presence();
-            change(arena);
-            arena
-                .take_queued_box_presence()
-                .tell(&crate::stage::MainThread::for_test());
-        }
-        in_a_change(&mut arena, |arena| arena.bind_row(row));
-        in_a_change(&mut arena, |arena| arena.populate_paintable_row(row));
-        in_a_change(&mut arena, |arena| arena.clear_committed_box(row));
-        in_a_change(&mut arena, |arena| {
-            arena
-                .free_subtree(row)
-                .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            change(&mut arena);
+            reports.extend(arena.take_queued_box_presence());
+        };
+        in_a_change(&|arena| arena.bind_row(row));
+        in_a_change(&|arena| arena.populate_paintable_row(row));
+        in_a_change(&|arena| arena.clear_committed_box(row));
+        in_a_change(&|arena| {
+            arena.free_subtree(row).tell_host(&crate::stage::MainThread::for_test());
         });
-        arena.set_box_presence_host(None);
 
-        let both = BOX_PRESENCE_HAS_LAYOUT_BOX | BOX_PRESENCE_HAS_COMMITTED_BOX;
-        let element = element.raw();
+        let boxes = |has_layout_box, has_committed_box| super::BoxPresence {
+            style_node: Some(element),
+            has_layout_box,
+            has_committed_box,
+        };
         assert_eq!(
             reports,
             [
-                (element, BOX_PRESENCE_HAS_LAYOUT_BOX),
-                (element, both),
-                (element, BOX_PRESENCE_HAS_LAYOUT_BOX),
-                (element, 0),
+                boxes(true, false),
+                boxes(true, true),
+                boxes(true, false),
+                boxes(false, false),
             ]
         );
     }
@@ -8929,11 +8688,6 @@ mod tests {
     fn a_change_that_forgets_a_style_node_owes_the_host_its_box_presence() {
         use crate::css::style::tree::StyleNodeID;
         use crate::layout::layout_changes::LayoutChange;
-        unsafe extern "C" fn record(context: *mut c_void, style_node: u32, bits: u8) {
-            // SAFETY: The test registers a live Vec as the context, and reads it only after unregistering.
-            unsafe { &mut *context.cast::<Vec<(u32, u8)>>() }.push((style_node, bits));
-        }
-        let mut reports: Vec<(u32, u8)> = Vec::new();
         let mut arena = LayoutNodeArena::new();
         let element = StyleNodeID::element(3);
         let row = arena.allocate(NodeConstructionFacts {
@@ -8941,21 +8695,16 @@ mod tests {
             ..test_construction_facts()
         });
         arena.bind_row(row);
-        arena.set_box_presence_host(Some(super::BoxPresenceHost(
-            std::ptr::from_mut(&mut reports).cast::<c_void>(),
-            record,
-        )));
 
         let owed = LayoutChange::ForgetStyleNodes(smallvec::smallvec![element]).apply_owing(&mut arena);
-        assert!(reports.is_empty(), "the change tells the host nothing while it applies");
-        assert!(!owed.is_empty());
-        owed.pay(&crate::stage::MainThread::for_test());
-        arena.set_box_presence_host(None);
-        assert_eq!(reports, [(element.raw(), 0)]);
+        let no_boxes = super::BoxPresence {
+            style_node: Some(element),
+            has_layout_box: false,
+            has_committed_box: false,
+        };
+        assert_eq!(owed.box_presence(), [no_boxes]);
 
-        arena
-            .free_subtree(row)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+        arena.free_subtree(row).tell_host(&crate::stage::MainThread::for_test());
     }
 
     #[test]
@@ -8984,7 +8733,7 @@ mod tests {
         // Freeing the bound row binds the node to a row that still shares it.
         arena
             .free_subtree(new_row)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         assert_eq!(arena.bound_row(element), old_row);
         arena.unbind_row(old_row);
         assert!(arena.bound_row(element).is_invalid());
@@ -8997,13 +8746,11 @@ mod tests {
         assert_eq!(arena.bound_viewport_row(), viewport);
         arena
             .free_subtree(viewport)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         assert!(arena.bound_viewport_row().is_invalid());
 
         for row in [old_row, slice_row] {
-            arena
-                .free_subtree(row)
-                .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            arena.free_subtree(row).tell_host(&crate::stage::MainThread::for_test());
         }
     }
 
@@ -9027,7 +8774,7 @@ mod tests {
         let work = OwedHostWork::default();
         arena.queue_box_presence();
         crate::layout::tree_builder::clear_synthetic_pseudo_element_boxes(HostCalls(&work), &mut arena, generator);
-        work.resolve(&mut arena).pay(&crate::stage::MainThread::for_test());
+        work.resolve(&mut arena).pay(&mut crate::stage::MainThread::for_test());
         arena.publish_rows().paintable_data(child);
     }
 
@@ -9061,11 +8808,11 @@ mod tests {
         arena.bind_row(principal_box);
         arena
             .free_subtree(principal_box)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         assert!(arena.bound_pseudo_element_row(generator, 1).is_invalid());
         arena
             .free_subtree(content)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
     }
 
     #[test]
@@ -9120,30 +8867,28 @@ mod tests {
         arena.set_node_style_node(text_row, Some(StyleNodeID::text(5)));
         assert_eq!(arena.node_style_node(text_row), Some(StyleNodeID::text(5)));
         for row in [element_row, text_row] {
-            arena
-                .free_subtree(row)
-                .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            arena.free_subtree(row).tell_host(&crate::stage::MainThread::for_test());
         }
     }
 
     #[test]
-    fn an_unbound_slot_has_no_shell_until_a_shell_is_bound() {
+    fn a_slot_has_no_kind_until_its_row_is_constructed() {
         let mut arena = LayoutNodeArena::new();
         let slot = arena.allocate_unbound();
         assert!(arena.slot_is_live(slot));
         assert_eq!(arena.data(slot).kind.get(), NodeKind::Unset);
 
-        let unbound_freed = arena.free_subtree(slot);
-        unbound_freed.destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+        let freed = arena.free_subtree(slot);
+        freed.tell_host(&crate::stage::MainThread::for_test());
         assert!(!arena.slot_is_live(slot));
 
         let slot = arena.allocate_unbound();
-        arena.bind_shell(slot, test_construction_facts());
+        arena.construct_row(slot, test_construction_facts());
         assert_eq!(arena.data(slot).kind.get(), NodeKind::Box);
         assert!(arena.data(slot).flags.get() & NodeFlag::HasStyle as u32 != 0);
         arena
             .free_subtree(slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
     }
 
     #[test]
@@ -9157,14 +8902,14 @@ mod tests {
 
         arena
             .free_subtree(rebuilt)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         assert_eq!(arena.layout_root(), viewport);
         assert_eq!(arena.take_pending_rebuilt_subtree_roots(), vec![rebuilt]);
 
         arena.set_pending_rebuilt_subtree_roots(vec![viewport]);
         arena
             .free_subtree(viewport)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         assert!(arena.layout_root().is_invalid());
         assert_eq!(arena.take_pending_rebuilt_subtree_roots(), Vec::new());
     }
@@ -9189,16 +8934,16 @@ mod tests {
         assert!(arena.node_style_record_is_derived(slot));
 
         let element = arena.allocate(test_construction_facts_with_kind(NodeKind::InlineNode));
-        arena.set_node_style(element, 9, Some(style.style()));
-        assert_eq!(arena.node_style_record(element), 9);
+        arena.set_node_style(element, 0, Some(style.style()));
+        assert_eq!(arena.node_style_record(element), 0);
         assert!(!arena.node_style_record_is_derived(element));
 
         let freed = arena.free_subtree(slot);
-        assert_eq!(freed.arena_pinned_style_record_count(), 1);
-        freed.destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+        assert_eq!(freed.pinned_style_record_count(), 1);
+        freed.tell_host(&crate::stage::MainThread::for_test());
         let freed = arena.free_subtree(element);
-        assert_eq!(freed.arena_pinned_style_record_count(), 0);
-        freed.destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+        assert_eq!(freed.pinned_style_record_count(), 0);
+        freed.tell_host(&crate::stage::MainThread::for_test());
     }
 
     #[test]
@@ -9213,7 +8958,7 @@ mod tests {
         assert!(arena.may_have_svg_resource_boxes());
         arena
             .free_subtree(mask)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         assert!(arena.may_have_svg_resource_boxes());
     }
 
@@ -9235,17 +8980,13 @@ mod tests {
         let row = arena.allocate_unbound();
         arena.stamp_dom_row(row, NodeKind::TextNode, Some(text));
         assert_eq!(arena.data(row).dom_paint_facts.get(), DomPaintFact::Inert as u8);
-        arena
-            .free_subtree(row)
-            .destroy_shells_and_invoke_callbacks(&main_thread);
+        arena.free_subtree(row).tell_host(&main_thread);
 
         engine.set_node_dom_paint_facts(text, 0);
         let row = arena.allocate_unbound();
         arena.stamp_dom_row(row, NodeKind::TextNode, Some(text));
         assert_eq!(arena.data(row).dom_paint_facts.get(), 0);
-        arena
-            .free_subtree(row)
-            .destroy_shells_and_invoke_callbacks(&main_thread);
+        arena.free_subtree(row).tell_host(&main_thread);
         arena.set_style_engine(crate::css::style::StyleEngineHandle::null());
     }
 
@@ -9276,13 +9017,11 @@ mod tests {
         arena.reset_layout_update_flags_in_subtree(cell);
         crate::layout::layout_changes::LayoutChange::RestampTableSpans { node: cell }
             .apply_owing(&mut arena)
-            .pay(&crate::stage::MainThread::for_test());
+            .pay(&mut crate::stage::MainThread::for_test());
         assert_eq!(arena.data(cell).table_column_span, 1);
         assert_eq!(arena.data(cell).table_row_span, 1);
         assert!(arena.node_needs_layout_update(cell));
-        arena
-            .free_subtree(cell)
-            .destroy_shells_and_invoke_callbacks(&main_thread);
+        arena.free_subtree(cell).tell_host(&main_thread);
         arena.set_style_engine(crate::css::style::StyleEngineHandle::null());
     }
 
@@ -9333,7 +9072,7 @@ mod tests {
         assert!(!arena.rows_positioned_against_implicit_anchor.is_empty());
         arena
             .free_subtree(principal)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         assert!(arena.rows_positioned_against_implicit_anchor.is_empty());
         arena.set_style_engine(crate::css::style::StyleEngineHandle::null());
     }
@@ -9359,16 +9098,12 @@ mod tests {
         assert_eq!(arena.unique_node_ids().id(principal), 42);
         assert_eq!(arena.unique_node_ids().id(pseudo_element), 42);
 
-        arena
-            .free_subtree(pseudo_element)
-            .destroy_shells_and_invoke_callbacks(&main_thread);
+        arena.free_subtree(pseudo_element).tell_host(&main_thread);
         let recycled = arena.allocate_unbound();
         assert_eq!(recycled.slot_index(), pseudo_element.slot_index());
         assert_eq!(arena.unique_node_ids().id(recycled), 0);
         for row in [principal, recycled] {
-            arena
-                .free_subtree(row)
-                .destroy_shells_and_invoke_callbacks(&main_thread);
+            arena.free_subtree(row).tell_host(&main_thread);
         }
         arena.set_style_engine(crate::css::style::StyleEngineHandle::null());
     }
@@ -9424,11 +9159,11 @@ mod tests {
             assert!(!has_scroll_offset(&arena, content));
             arena
                 .free_subtree(content)
-                .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+                .tell_host(&crate::stage::MainThread::for_test());
         }
         arena
             .free_subtree(fieldset)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
     }
 
     #[test]
@@ -9480,38 +9215,33 @@ mod tests {
                 .contains_key(&element)
         );
         for row in [principal, first, second] {
-            arena
-                .free_subtree(row)
-                .destroy_shells_and_invoke_callbacks(&main_thread);
+            arena.free_subtree(row).tell_host(&main_thread);
         }
         arena.set_style_engine(crate::css::style::StyleEngineHandle::null());
     }
 
     #[test]
-    fn freeing_a_row_releases_the_style_record_its_host_pinned_once() {
+    fn a_reused_slot_does_not_keep_the_style_of_its_earlier_row() {
         let mut arena = LayoutNodeArena::new();
         let element = arena.allocate(test_construction_facts_with_kind(NodeKind::InlineNode));
-        let index = element.slot_index() as usize;
-        arena.replace_style_record(index, 11);
-        // The host's pin, as pin_node_style_record_for_host takes it, without an engine to count it.
-        arena.note_style_record_pinned_by_host(index, 11);
-        assert_eq!(arena.node_style_record_pinned_by_host(element), 11);
-        // The pin names the record it took, whatever the row shows later.
-        arena.replace_style_record(index, 12);
-        assert_eq!(arena.node_style_record_pinned_by_host(element), 11);
-        arena.replace_style_record(index, 11);
-        assert_eq!(arena.node_style_record_pinned_by_host(element), 11);
+        arena.keep_style_of_detached_row(element);
+        assert!(!arena.node_keeps_style(element));
+        arena.replace_style_record(element.slot_index() as usize, 11);
+        arena.keep_style_of_detached_row(element);
+        assert!(arena.node_keeps_style(element));
+        arena.set_node_keeps_style(element, false);
+        assert!(!arena.node_keeps_style(element));
+        arena.set_node_keeps_style(element, true);
 
-        let freed = arena.free_subtree(element);
-        assert_eq!(freed.arena_pinned_style_record_count(), 1);
-        freed.destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
-
+        arena
+            .free_subtree(element)
+            .tell_host(&crate::stage::MainThread::for_test());
         let reused = arena.allocate(test_construction_facts_with_kind(NodeKind::InlineNode));
         assert_eq!(reused.slot_index(), element.slot_index());
-        assert_eq!(arena.node_style_record_pinned_by_host(reused), 0);
+        assert!(!arena.node_keeps_style(reused));
         arena
             .free_subtree(reused)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
     }
 
     #[test]
@@ -9525,7 +9255,7 @@ mod tests {
 
         arena
             .free_subtree(element)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         assert!(!arena.node_is_dom_backed(element));
         let reoccupant = arena.allocate_for_test();
         assert_eq!(reoccupant.slot.slot_index(), element.slot_index());
@@ -9534,10 +9264,10 @@ mod tests {
 
         arena
             .free_subtree(anonymous)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         arena
             .free_subtree(reoccupant.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         assert_eq!(arena.live_slot_count(), 0);
     }
 
@@ -9668,11 +9398,11 @@ mod tests {
         assert_eq!(arena.data(first.slot).table_column_span, 42);
         arena
             .free_subtree(first.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         for allocation in allocations {
             arena
                 .free_subtree(allocation.slot)
-                .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+                .tell_host(&crate::stage::MainThread::for_test());
         }
     }
 
@@ -9684,7 +9414,7 @@ mod tests {
         assert_eq!(std::ptr::from_ref(arena.data(allocation.slot)) as usize % 64, 0);
         arena
             .free_subtree(allocation.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
     }
 
     #[test]
@@ -9693,7 +9423,7 @@ mod tests {
         let first = arena.allocate_for_test();
         arena
             .free_subtree(first.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
 
         let second = arena.allocate_for_test();
         assert_eq!(second.slot.slot_index(), first.slot.slot_index());
@@ -9701,7 +9431,7 @@ mod tests {
         assert_ne!(second.slot.generation(), first.slot.generation());
         arena
             .free_subtree(second.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
     }
 
     #[test]
@@ -9719,7 +9449,7 @@ mod tests {
 
         arena
             .free_subtree(anchor.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         assert!(arena.default_scroll_shift_anchor(positioned.slot).is_invalid());
 
         let anchor_slot_reoccupant = arena.allocate_for_test();
@@ -9739,7 +9469,7 @@ mod tests {
 
         arena
             .free_subtree(positioned.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         let positioned_slot_reoccupant = arena.allocate_for_test();
         assert_eq!(
             positioned_slot_reoccupant.slot.slot_index(),
@@ -9748,16 +9478,16 @@ mod tests {
         arena.set_default_scroll_shift(positioned_slot_reoccupant.slot, anchor_slot_reoccupant.slot, true, true);
         arena
             .free_subtree(positioned_slot_reoccupant.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         let next_reoccupant = arena.allocate_for_test();
         assert!(arena.default_scroll_shift_anchor(next_reoccupant.slot).is_invalid());
 
         arena
             .free_subtree(next_reoccupant.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         arena
             .free_subtree(anchor_slot_reoccupant.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
     }
 
     #[test]
@@ -9804,17 +9534,17 @@ mod tests {
         assert_eq!(anchored_pairs, vec![(positioned.slot, anchor.slot)]);
         arena
             .free_subtree(anchor.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         anchored_pairs.clear();
         arena.for_each_default_scroll_shift_anchor(|positioned, anchor| anchored_pairs.push((positioned, anchor)));
         assert!(anchored_pairs.is_empty());
 
         arena
             .free_subtree(positioned.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         arena
             .free_subtree(other_anchor.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
     }
 
     #[test]
@@ -9865,13 +9595,13 @@ mod tests {
         arena.remove_child(root.slot, child.slot);
         arena
             .free_subtree(root.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         arena
             .free_subtree(child.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         arena
             .free_subtree(detached.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
     }
 
     #[test]
@@ -9907,7 +9637,7 @@ mod tests {
         arena.set_node_flag(boundaries[0].0.slot, NodeFlag::NeedsLayoutUpdate, true);
         arena
             .free_subtree(viewport.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         // Freed nodes in the list are not looked at.
         let viewport = arena.allocate_for_test();
         arena.write_shape(viewport.slot).set_kind(NodeKind::Viewport);
@@ -9915,7 +9645,7 @@ mod tests {
         assert!(arena.nodes_with_layout_update_flags.is_empty());
         arena
             .free_subtree(viewport.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
     }
 
     #[test]
@@ -9947,10 +9677,10 @@ mod tests {
         assert_eq!(arena.nodes_with_layout_update_flags.len(), 64);
         arena
             .free_subtree(viewport.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         arena
             .free_subtree(detached.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
     }
 
     #[test]
@@ -9967,14 +9697,14 @@ mod tests {
         );
         arena
             .free_subtree(first.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         assert!(arena.node_data_if_live(first.slot).is_none());
         let second = arena.allocate_for_test();
         assert!(arena.node_data_if_live(first.slot).is_none());
         assert!(arena.node_data_if_live(second.slot).is_some());
         arena
             .free_subtree(second.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
     }
 
     #[test]
@@ -9984,7 +9714,7 @@ mod tests {
         let first = arena.allocate_for_test();
         arena
             .free_subtree(first.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         let _second = arena.allocate_for_test();
         arena.data(first.slot);
     }
@@ -10032,9 +9762,7 @@ mod tests {
 
         arena.populate_paintable_row(row);
         let epoch = arena.page_rect_memo_epoch();
-        arena
-            .free_subtree(row)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+        arena.free_subtree(row).tell_host(&crate::stage::MainThread::for_test());
         assert_ne!(arena.page_rect_memo_epoch(), epoch);
     }
 
@@ -10052,9 +9780,7 @@ mod tests {
             }]),
         );
         assert!(arena.image_map_areas().has_areas(row));
-        arena
-            .free_subtree(row)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+        arena.free_subtree(row).tell_host(&crate::stage::MainThread::for_test());
         assert!(!arena.image_map_areas().has_areas(row));
     }
 
@@ -10076,7 +9802,7 @@ mod tests {
         assert_eq!(arena.saved_abspos_layout_inputs(allocation.slot), None);
         arena
             .free_subtree(allocation.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
     }
 
     #[test]
@@ -10108,10 +9834,10 @@ mod tests {
         assert_eq!(arena.saved_abspos_layout_inputs(new.slot), None);
         arena
             .free_subtree(old.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         arena
             .free_subtree(new.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
     }
 
     #[test]
@@ -10183,7 +9909,7 @@ mod tests {
             .intrinsic_inline_size_measurement_cache_put(first.slot, key, inline_measurement);
         arena
             .free_subtree(first.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         let second = arena.allocate_for_test();
         assert_eq!(second.slot.slot_index(), first.slot.slot_index());
         assert_ne!(second.slot, first.slot);
@@ -10203,7 +9929,7 @@ mod tests {
         );
         arena
             .free_subtree(second.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
     }
 
     #[test]
@@ -10302,10 +10028,10 @@ mod tests {
         );
         arena
             .free_subtree(allocation.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         arena
             .free_subtree(dependent_allocation.slot)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
     }
 
     fn inline_size_cache_key(
@@ -10374,7 +10100,7 @@ mod tests {
             }
             arena
                 .free_subtree(allocation.slot)
-                .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+                .tell_host(&crate::stage::MainThread::for_test());
         }
     }
 
@@ -10447,7 +10173,7 @@ mod tests {
         for allocation in [independent, dependent] {
             arena
                 .free_subtree(allocation.slot)
-                .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+                .tell_host(&crate::stage::MainThread::for_test());
         }
     }
 }

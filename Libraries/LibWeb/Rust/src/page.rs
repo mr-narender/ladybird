@@ -73,6 +73,10 @@ pub struct PageHooks {
     pub exit_picture_in_picture: fn(document: &NodeCell),
     /// Tells the Picture-in-Picture window that shows the video element, if any, that the size of the video changed.
     pub video_size_did_change: fn(video: &NodeCell, width: u32, height: u32),
+    /// See [`clear_active_find_in_page_match`].
+    pub clear_active_find_in_page_match: fn(document: &NodeCell),
+    /// See [`did_drop_highlighted_find_in_page_matches`].
+    pub did_drop_highlighted_find_in_page_matches: fn(document: &NodeCell),
     /// See [`queue_editing_tasks`].
     pub queue_editing_tasks: fn(document: &NodeCell, tasks: u8),
     /// Asks the user interface to check the spelling of the text, and to hand the misspellings it finds to
@@ -89,10 +93,28 @@ pub struct PageHooks {
     /// Queues a global task on the DOM manipulation task source, given the relevant global object of the document, that
     /// calls translation::rescan() and then sends what is waiting to be translated.
     pub schedule_translation_rescan: fn(document: &NodeCell),
+    /// The editing services of the document, as EDITING_SERVICE_* flags.
+    pub editing_services: fn(document: &NodeCell) -> u8,
 }
 
 pub(crate) fn hooks() -> &'static PageHooks {
     &bindings_hooks().page
+}
+
+/// Has the search of the page of `document`, if there is one, have no active match.
+pub(crate) fn clear_active_find_in_page_match(document: NodeRef) {
+    (hooks().clear_active_find_in_page_match)(document.cell());
+}
+
+/// Tells the page that `document` stopped highlighting the last of its find-in-page matches, which ends the dim of the
+/// page once no document highlights any.
+pub(crate) fn did_drop_highlighted_find_in_page_matches(document: NodeRef) {
+    (hooks().did_drop_highlighted_find_in_page_matches)(document.cell());
+}
+
+/// The editing services of `document`, as the EDITING_SERVICE_* flags of editing/document_editing.rs say them.
+pub(crate) fn editing_services(document: NodeRef) -> u8 {
+    (hooks().editing_services)(document.cell())
 }
 
 /// Queues the global tasks (see EDITING_TASK_*) that the spellchecker and the writing suggestions of the document want.

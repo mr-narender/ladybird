@@ -373,10 +373,11 @@ fn keyword_of(value: &StyleValueData) -> u16 {
 }
 
 fn edge_offset(value: &StyleValueData) -> LengthPercentageRef<'_> {
-    let StyleValueData::Edge { offset, .. } = value else {
-        unreachable!("computed position component is an edge value");
-    };
-    LengthPercentageRef::over(offset.data())
+    match value {
+        StyleValueData::Edge { offset, .. } => LengthPercentageRef::over(offset.data()),
+        // NB: The parser makes an edge value of an offset, but the typed OM sets values that are just the offset.
+        offset => LengthPercentageRef::over(offset),
+    }
 }
 
 fn length_percentage_or_auto(value: &StyleValueData) -> Option<LengthPercentageRef<'_>> {
@@ -398,7 +399,13 @@ fn computed_layer_size(size_item: &StyleValueData) -> ComputedLayerSize<'_> {
                 y: length_percentage_or_auto(size_y.data()),
             }
         }
-        _ => unreachable!("computed background-size holds an unknown value"),
+        // https://drafts.csswg.org/css-backgrounds-3/#background-size
+        // If only one value is given the second is assumed to be auto.
+        // NB: The parser fills in the second value, but the typed OM sets values that are just the first one.
+        size_x => ComputedLayerSize::LengthPercentage {
+            x: length_percentage_or_auto(size_x),
+            y: None,
+        },
     }
 }
 
@@ -885,7 +892,7 @@ fn resolve_layers<'a, O: Observer>(
                     ComputedLayerSize::LengthPercentage { x, y } => (x.is_none(), y.is_none()),
                     _ => (false, false),
                 };
-                if size_x_is_auto {
+                if size_x_is_auto && layer.repeat_y == repetition::ROUND {
                     image_rect_size.width =
                         image_rect_size
                             .height
@@ -894,7 +901,7 @@ fn resolve_layers<'a, O: Observer>(
                                 concrete_image_size.height,
                             ));
                 }
-                if size_y_is_auto {
+                if size_y_is_auto && layer.repeat_x == repetition::ROUND {
                     image_rect_size.height =
                         image_rect_size
                             .width

@@ -8,6 +8,7 @@ use core::cell::{Cell, Ref, RefCell};
 use core::mem::ManuallyDrop;
 use core::ops::ControlFlow;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
@@ -27,10 +28,13 @@ pub use crate::layout::shape::Shape;
 use crate::layout::value::Value;
 use crate::runtime::descriptor_array::{DescriptorArray, PropertyMetadata, PropertyTable};
 use crate::runtime::object::{CopyPropertiesWith, IntegrityLevel};
+use crate::runtime::object_constructor::OwnPropertyList;
 use crate::runtime::property_attributes::{DEFAULT_ATTRIBUTES, PropertyAttributes};
 use crate::runtime::property_key::{NonSymbolPropertyKey, PropertyKey};
 use crate::runtime::realm::Realm;
 use crate::runtime::special_property_cache::SpecialPropertyCache;
+use crate::runtime::static_properties::StaticPropertyTable;
+use crate::runtime::value_storage::SharedValues;
 use crate::runtime::watchpoint_set::WatchpointSet;
 
 type RandomState = foldhash::fast::RandomState;
@@ -53,7 +57,7 @@ impl TransitionKey {
 }
 
 /// The bits of Shape::flags, the flags of a shape that are not its forward transition storage.
-mod shape_flag {
+pub(crate) mod shape_flag {
     pub const DICTIONARY: u8 = 1 << 0;
     pub const HAS_PARAMETER_MAP: u8 = 1 << 1;
     /// Something relies on the value in a slot of the object of this prototype shape (see
@@ -63,12 +67,15 @@ mod shape_flag {
     pub const NON_EXTENSIBLE: u8 = 1 << 3;
     /// At least one property of the shape was added or reconfigured with `configurable: false`.
     pub const HAS_NON_CONFIGURABLE_PROPERTIES: u8 = 1 << 4;
-    /// The flags a shape gets from the shape it comes from.
-    pub const INHERITED: u8 = HAS_PARAMETER_MAP | NON_EXTENSIBLE | HAS_NON_CONFIGURABLE_PROPERTIES;
     /// An object may have left the shape (see `Shape::is_stable()`).
     pub const UNSTABLE: u8 = 1 << 5;
     /// JIT code depends on the shape staying stable.
     pub const HAS_DEPENDENT_CODE: u8 = 1 << 6;
+    /// A symbol, non-default attributes or a dictionary deletion may require filtering or reordering the slots.
+    pub const NEEDS_PROPERTY_FILTER: u8 = 1 << 7;
+    /// The flags a shape gets from the shape it comes from.
+    pub const INHERITED: u8 =
+        HAS_PARAMETER_MAP | NON_EXTENSIBLE | HAS_NON_CONFIGURABLE_PROPERTIES | NEEDS_PROPERTY_FILTER;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,6 +122,11 @@ struct RareData {
     delete_transitions: HashMap<u32, GcWeak<Shape>, RandomState>,
     child_prototype_shapes: Vec<GcWeak<Shape>>,
     own_keys: Option<OwnKeys>,
+    enumerable_string_offsets: Option<Rc<EnumerableStringOffsets>>,
+    /// The ordinary object shape for the descriptors of the public keys.
+    descriptor_map_shape: Option<GcWeak<Shape>>,
+    /// An empty target shape and the shape ObjectDefineProperties gave it.
+    definition_shapes: Option<(GcWeak<Shape>, GcWeak<Shape>)>,
     /// How objects of the new object shape and of up to two other shapes take a copy of the properties of an object of
     /// this shape (see `Object::copy_properties_in_one_go()`). Boxed, as most shapes with rare data are never copied
     /// from.
@@ -197,6 +209,7 @@ pub struct CopyMove {
 /// source to objects with different prototypes.
 #[derive(Default)]
 struct SetCreatesPropertiesCache {
+    dictionary_generation: u32,
     first: Option<GcWeak<WatchpointSet>>,
     #[expect(
         clippy::box_collection,
@@ -268,17 +281,40 @@ impl ShapeKey {
     }
 }
 
-/// The string and symbol keys of the properties of a shape, as with_own_keys() caches them.
+/// The slots of the enumerable own string properties in insertion order. Unlike the own keys,
+/// the offsets contain no cells, so a caller can keep them while allocating the entry pairs.
+pub(crate) struct EnumerableStringOffsets {
+    generation: u32,
+    pub offsets: Vec<u32>,
+}
+
+/// The string and symbol keys cached by the shape, in enumeration order.
 struct OwnKeys {
     /// The dictionary generation of the shape when the keys were collected. Changing the properties of a shape in
     /// place changes its generation.
     generation: u32,
-    keys: Box<[Value]>,
+    keys: SharedValues,
     /// The enumerable subset of `keys` when at least one string property is non-enumerable, or `None` when every entry
     /// in `keys` is enumerable.
-    enumerable_keys: Option<Box<[Value]>>,
+    enumerable_keys: Option<SharedValues>,
     /// The symbol keys, without private names.
-    symbol_keys: Box<[Value]>,
+    symbol_keys: SharedValues,
+}
+
+impl OwnKeys {
+    /// The second list is empty unless Reflect.ownKeys needs both strings and symbols.
+    fn lists(&self, types: OwnPropertyList) -> [SharedValues; 2] {
+        let first = match types {
+            OwnPropertyList::Keys | OwnPropertyList::Values | OwnPropertyList::Entries => {
+                self.enumerable_keys.unwrap_or(self.keys)
+            }
+            OwnPropertyList::Names => self.keys,
+            OwnPropertyList::Symbols => self.symbol_keys,
+            OwnPropertyList::AllKeys if self.keys.is_empty() => self.symbol_keys,
+            OwnPropertyList::AllKeys => return [self.keys, self.symbol_keys],
+        };
+        [first, SharedValues::default()]
+    }
 }
 
 /// The parts of a shape the interpreter does not read: one word that is null, a forward transition (an owned GcWeak)
@@ -398,14 +434,9 @@ unsafe impl Trace for ShapeStorage {
 // SAFETY: Visits the keys.
 unsafe impl Trace for OwnKeys {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        // SAFETY: The keys are the shape's own, which only with_own_keys() replaces, and nothing writes them.
-        unsafe { visitor.visit_owned_values(&self.keys) };
-        if let Some(enumerable_keys) = &self.enumerable_keys {
-            // SAFETY: As above.
-            unsafe { visitor.visit_owned_values(enumerable_keys) };
-        }
-        // SAFETY: As above.
-        unsafe { visitor.visit_owned_values(&self.symbol_keys) };
+        self.keys.trace(visitor);
+        self.enumerable_keys.trace(visitor);
+        self.symbol_keys.trace(visitor);
     }
 }
 
@@ -564,20 +595,25 @@ impl PrototypeTransitionCache {
         }
     }
 
-    fn entry(&self, from: Gc<Shape>, prototype: usize) -> &Cell<PrototypeTransition> {
-        let hash = (from.as_ptr().addr() as u32 ^ prototype as u32).wrapping_mul(0x9e37_79b9);
+    #[inline]
+    fn entry(&self, from: &Shape, prototype: usize) -> &Cell<PrototypeTransition> {
+        let address = core::ptr::from_ref(from).addr();
+        let hash = (address as u32 ^ prototype as u32).wrapping_mul(0x9e37_79b9);
         &self.entries[(hash >> (32 - PROTOTYPE_TRANSITION_CACHE_INDEX_BITS)) as usize]
     }
 
-    fn get(&self, from: Gc<Shape>, prototype: usize) -> Option<Gc<Shape>> {
+    #[inline]
+    fn get(&self, from: &Shape, prototype: usize) -> Option<Gc<Shape>> {
         let transition = self.entry(from, prototype).get();
-        (transition.from == Some(from) && transition.prototype == prototype)
-            .then_some(transition.target)
-            .flatten()
+        if transition.prototype == prototype && core::ptr::eq(transition.from?.as_ptr(), from) {
+            transition.target
+        } else {
+            None
+        }
     }
 
     fn set(&self, from: Gc<Shape>, prototype: usize, target: Gc<Shape>) {
-        self.entry(from, prototype).set(PrototypeTransition {
+        self.entry(&from, prototype).set(PrototypeTransition {
             from: Some(from),
             prototype,
             target: Some(target),
@@ -639,7 +675,11 @@ impl Shape {
         let shape = Self::new(defer_gc, previous_shape.realm());
         shape.flags.set(previous_shape.flags.get() & shape_flag::INHERITED);
         shape.prototype.set(previous_shape.prototype());
-        shape.previous.set(Some(previous_shape.as_gc()));
+        // NB: Nothing goes back to the shape of a prototype, which belongs to that object alone. Keeping it would keep
+        //     every shape the object ever had alive.
+        if !previous_shape.is_prototype_shape() {
+            shape.previous.set(Some(previous_shape.as_gc()));
+        }
         let mut property_count = previous_shape.property_count();
         match property_count_change {
             PropertyCountChange::Preserve => {}
@@ -733,7 +773,7 @@ impl Shape {
         Gc::from_ref(self)
     }
 
-    /// A dictionary can change the entire array in place, so it must have its own copy.
+    /// A dictionary uses the entire descriptor array, including any separate enumeration order.
     fn set_dictionary_properties(&self, descriptors: Gc<DescriptorArray>) {
         assert!(!self.is_dictionary());
         self.descriptors.set(Some(descriptors));
@@ -816,31 +856,170 @@ impl Shape {
         callback(rare_data.get_or_insert_with(Box::default))
     }
 
+    /// An extensible ordinary object of the current realm with the same keys
+    /// and offsets as this shape. Leave private keys to OrdinaryOwnPropertyKeys.
+    pub(crate) fn descriptor_map_shape(&self, vm: &Vm, realm: Gc<Realm>) -> Option<Gc<Shape>> {
+        if !self.is_dictionary()
+            && let Some(shape) = self
+                .rare_data()
+                .and_then(|data| data.descriptor_map_shape.as_ref()?.get())
+            && shape.realm() == realm
+        {
+            return Some(shape);
+        }
+        let descriptors = self
+            .descriptors
+            .get()?
+            .copy_with_default_attributes(vm, self.property_count())?;
+        let shape = Self::create(vm, realm);
+        shape.set_prototype_without_transition(vm, realm.object_prototype());
+        // NB: The source may contain symbols or a separate enumeration order.
+        shape
+            .flags
+            .set(shape.flags.get() | (self.flags.get() & shape_flag::NEEDS_PROPERTY_FILTER));
+        if self.is_dictionary() {
+            shape.set_dictionary_properties(descriptors);
+        } else {
+            shape.descriptors.set(Some(descriptors));
+            shape.property_count.set(self.property_count());
+            let weak = GcWeak::new(vm.heap(), shape);
+            self.with_rare_data(vm, |data| data.descriptor_map_shape = Some(weak));
+        }
+        Some(shape)
+    }
+
     /// A copy can keep all slots and attributes if no keys are private and all attributes are the defaults.
+    #[inline]
     pub(crate) fn has_only_default_properties(&self) -> bool {
-        let mut all_default = true;
-        self.for_each_property_in_insertion_order(|key, metadata| {
-            if key.is_private() || metadata.attributes != DEFAULT_ATTRIBUTES {
-                all_default = false;
-                return ControlFlow::Break(());
+        self.has_default_string_properties_in_order() || self.check_for_default_properties()
+    }
+
+    #[inline(never)]
+    fn check_for_default_properties(&self) -> bool {
+        self.all_properties(|key, metadata| !key.is_private() && metadata.attributes == DEFAULT_ATTRIBUTES)
+    }
+
+    /// Shape of an initially empty object after defining all the properties
+    /// of a descriptor map with default properties, in slot order.
+    pub(super) fn shape_after_definitions(
+        &self,
+        vm: &Vm,
+        target: Gc<Shape>,
+        attributes: &[PropertyAttributes],
+    ) -> Gc<Shape> {
+        debug_assert!(self.has_only_default_properties());
+        debug_assert!(!target.is_prototype_shape() && !target.is_dictionary());
+        debug_assert_eq!(target.property_count(), 0);
+        assert_eq!(self.property_count() as usize, attributes.len());
+
+        // Dictionary shapes are unique. Share the descriptors only if all
+        // definitions preserve the map's default attributes.
+        if self.is_dictionary() || self.property_count() > MAX_TRANSITIONS_BEFORE_CONVERTING_TO_DICTIONARY {
+            if attributes.iter().all(|&a| a == DEFAULT_ATTRIBUTES) {
+                return target.create_dictionary_transition_with_properties_of(vm, self);
             }
-            ControlFlow::Continue(())
+            let descriptors = self
+                .descriptors
+                .get()
+                .expect("a nonempty descriptor map")
+                .copy_with_attributes(vm, attributes);
+            return target.dictionary_transition(vm, descriptors, shape_flag::NEEDS_PROPERTY_FILTER);
+        }
+
+        // NB: The shape of the map fixes the keys but its values can
+        // request different attributes each time.
+        let cached = self.rare_data().and_then(|data| {
+            let (initial, result) = data.definition_shapes.as_ref()?;
+            Some((initial.get()?, result.get()?))
         });
-        all_default
+        if let Some((initial, result)) = cached
+            && initial == target
+            && result
+                .descriptors
+                .get()
+                .is_some_and(|table| table.starts_with_attributes(attributes))
+        {
+            return result;
+        }
+        let mut result = target;
+        for (index, &attributes) in attributes.iter().enumerate() {
+            let (key, _) = self.property_at_enum_index(index as u32);
+            result = result.create_put_transition(vm, &key, attributes);
+        }
+        // Avoid allocating weak pointers on every call when attributes
+        // or target prototypes alternate.
+        if cached.is_none() {
+            let shapes = (GcWeak::new(vm.heap(), target), GcWeak::new(vm.heap(), result));
+            self.with_rare_data(vm, |data| data.definition_shapes = Some(shapes));
+        }
+        result
+    }
+
+    /// The static property table that an object of this shape got its first properties from, if any.
+    pub(crate) fn static_table(&self) -> Option<&'static StaticPropertyTable> {
+        self.descriptors.get()?.static_table()
+    }
+
+    /// The shape that an object of this shape gets with the properties of `table` and no others: the shape of a
+    /// prototype, which no other object has, or, for a global object, a dictionary shape. The JIT only treats global
+    /// variables that are never assigned as constants in an object with such a shape.
+    ///
+    /// NB: Lookups in an object with placeholders have to go through the object, and the caches and the JIT only find
+    ///     the slot of a property after a lookup of it in an object of the same shape.
+    pub(crate) fn create_static_transition(
+        &self,
+        vm: &Vm,
+        table: &'static StaticPropertyTable,
+        is_global_object: bool,
+    ) -> Gc<Shape> {
+        self.mark_unstable(vm);
+        let new_shape = Self::create(vm, self.realm());
+        // Static tables can contain symbols and non-enumerable properties.
+        let mut flags = shape_flag::NEEDS_PROPERTY_FILTER | (self.flags.get() & shape_flag::INHERITED);
+        if table.has_non_configurable_properties() {
+            flags |= shape_flag::HAS_NON_CONFIGURABLE_PROPERTIES;
+        }
+        new_shape.flags.set(new_shape.flags.get() | flags);
+        new_shape.prototype.set(self.prototype());
+        if is_global_object {
+            // NB: A dictionary changes its descriptors in place, so it does not share those of the VM.
+            new_shape.set_dictionary_properties(DescriptorArray::create_static(vm, table));
+        } else {
+            new_shape.descriptors.set(Some(vm.static_descriptors(table)));
+            new_shape.property_count.set(table.len());
+        }
+        if self.is_prototype_shape() {
+            self.invalidate_prototype_if_needed_for_new_prototype(vm, new_shape);
+        } else if !is_global_object {
+            new_shape.set_prototype_shape(vm);
+        }
+        new_shape
     }
 
     pub fn create_dictionary_transition(&self, vm: &Vm) -> Gc<Shape> {
         self.create_dictionary_transition_with_properties_of(vm, self)
     }
 
-    /// Keep this shape's realm and prototype and give the new shape a private copy of the source's properties.
+    /// Keep this shape's realm and prototype. When copying a dictionary, the two distinct
+    /// shapes can share their descriptors until one of them changes a property.
     pub(crate) fn create_dictionary_transition_with_properties_of(&self, vm: &Vm, source: &Shape) -> Gc<Shape> {
+        let descriptors = if source.is_dictionary() {
+            let descriptors = source.descriptors.get().expect("a dictionary has descriptors");
+            descriptors.share_between_dictionaries();
+            descriptors
+        } else {
+            source.copy_descriptors(vm)
+        };
+        self.dictionary_transition(vm, descriptors, source.flags.get() & shape_flag::NEEDS_PROPERTY_FILTER)
+    }
+
+    fn dictionary_transition(&self, vm: &Vm, descriptors: Gc<DescriptorArray>, filter: u8) -> Gc<Shape> {
         self.mark_unstable(vm);
         let new_shape = Self::create(vm, self.realm());
-        new_shape.set_dictionary_properties(source.copy_descriptors(vm));
+        new_shape.set_dictionary_properties(descriptors);
         new_shape
             .flags
-            .set(new_shape.flags.get() | (self.flags.get() & shape_flag::INHERITED));
+            .set(new_shape.flags.get() | (self.flags.get() & shape_flag::INHERITED) | filter);
         new_shape.prototype.set(self.prototype());
         self.invalidate_prototype_if_needed_for_new_prototype(vm, new_shape);
         new_shape
@@ -880,7 +1059,10 @@ impl Shape {
         longest
     }
 
-    fn cached_forward_transition(
+    /// A shape with a cached transition was marked unstable when the transition
+    /// was first made. Only a miss needs to check for dependent code.
+    #[inline]
+    pub(crate) fn cached_forward_transition(
         &self,
         property_key: &PropertyKey,
         attributes: PropertyAttributes,
@@ -904,25 +1086,6 @@ impl Shape {
         }
     }
 
-    /// Remembers a transition that adds a property, which the word of the storage can hold when it is the only one.
-    fn cache_put_transition(&self, vm: &Vm, key: TransitionKey, shape: Gc<Shape>) {
-        assert!(!self.is_prototype_shape());
-        match self.storage.state() {
-            ShapeStorageState::Empty | ShapeStorageState::PutTransition(None) => {
-                self.storage.set_put_transition(GcWeak::new(vm.heap(), shape));
-            }
-            ShapeStorageState::PutTransition(Some(_)) | ShapeStorageState::Extra(_) => {
-                self.cache_forward_transition(vm, key, shape);
-            }
-        }
-    }
-
-    fn cache_forward_transition(&self, vm: &Vm, key: TransitionKey, shape: Gc<Shape>) {
-        assert!(!self.is_prototype_shape());
-        let target = GcWeak::new(vm.heap(), shape);
-        insert_transition(&mut self.ensure_extra().forward_transitions.borrow_mut(), key, target);
-    }
-
     fn cached_prototype_transition(&self, prototype: Option<Gc<Object>>) -> Option<Gc<Shape>> {
         // NB: Another object may have taken a prototype's former address after a collection.
         self.rare_data()?
@@ -932,6 +1095,7 @@ impl Shape {
             .filter(|shape| shape.prototype() == prototype)
     }
 
+    #[inline]
     pub fn create_put_transition(
         &self,
         vm: &Vm,
@@ -939,57 +1103,89 @@ impl Shape {
         attributes: PropertyAttributes,
     ) -> Gc<Shape> {
         debug_assert!(!property_key.is_number());
-        self.mark_unstable(vm);
         if let Some(existing_shape) = self.cached_forward_transition(property_key, attributes) {
             return existing_shape;
         }
-        let new_shape = vm
-            .heap()
-            .allocate(|defer_gc| Self::new_from_previous_shape(defer_gc, self, PropertyCountChange::Increment));
-        if !attributes.is_configurable() {
-            new_shape.set_has_non_configurable_properties();
-        }
-
-        let descriptors = match self.descriptors.get() {
-            Some(descriptors) if descriptors.size() == self.property_count() => descriptors,
-            _ => self.copy_descriptors(vm),
-        };
-        descriptors.append(vm, property_key, attributes);
-        new_shape.descriptors.set(Some(descriptors));
-        self.invalidate_prototype_if_needed_for_new_prototype(vm, new_shape);
-        if !self.is_prototype_shape() {
-            self.cache_put_transition(vm, TransitionKey::new(property_key, attributes), new_shape);
-        }
-        new_shape
+        self.build_forward_transition(vm, property_key, attributes, PropertyCountChange::Increment)
     }
 
+    #[inline]
     pub fn create_configure_transition(
         &self,
         vm: &Vm,
         property_key: &PropertyKey,
         attributes: PropertyAttributes,
     ) -> Gc<Shape> {
-        self.mark_unstable(vm);
         if let Some(existing_shape) = self.cached_forward_transition(property_key, attributes) {
             return existing_shape;
         }
-        let new_shape = vm
-            .heap()
-            .allocate(|defer_gc| Self::new_from_previous_shape(defer_gc, self, PropertyCountChange::Preserve));
-        if !attributes.is_configurable() {
-            new_shape.set_has_non_configurable_properties();
-        }
-        let descriptors = self.copy_descriptors(vm);
-        new_shape.descriptors.set(Some(descriptors));
-        descriptors.set_attributes(vm, property_key, attributes);
-        self.invalidate_prototype_if_needed_for_new_prototype(vm, new_shape);
-        if !self.is_prototype_shape() {
-            self.cache_forward_transition(vm, TransitionKey::new(property_key, attributes), new_shape);
-        }
-        new_shape
+        self.build_forward_transition(vm, property_key, attributes, PropertyCountChange::Preserve)
     }
 
+    /// Add a property or reconfigure an existing one after a cache miss.
+    fn build_forward_transition(
+        &self,
+        vm: &Vm,
+        property_key: &PropertyKey,
+        attributes: PropertyAttributes,
+        change: PropertyCountChange,
+    ) -> Gc<Shape> {
+        debug_assert!(change != PropertyCountChange::Decrement);
+        let adding = change == PropertyCountChange::Increment;
+        self.mark_unstable(vm);
+        let shape = vm
+            .heap()
+            .allocate(|defer_gc| Self::new_from_previous_shape(defer_gc, self, change));
+        shape.note_property(property_key, attributes);
+
+        // Only appending to the last shape sharing a descriptor array
+        // leaves all previous descriptions intact.
+        let descriptors = match self.descriptors.get() {
+            Some(table) if adding && table.size() == self.property_count() && !table.has_only_static_properties() => {
+                table
+            }
+            _ => self.copy_descriptors(vm),
+        };
+        if adding {
+            descriptors.append(vm, property_key, attributes);
+        } else {
+            descriptors.set_attributes(vm, property_key, attributes);
+        }
+        shape.descriptors.set(Some(descriptors));
+        self.invalidate_prototype_if_needed_for_new_prototype(vm, shape);
+        if !self.is_prototype_shape() {
+            let target = GcWeak::new(vm.heap(), shape);
+            // The common case of a single addition fits in the shape itself.
+            if adding
+                && matches!(
+                    self.storage.state(),
+                    ShapeStorageState::Empty | ShapeStorageState::PutTransition(None)
+                )
+            {
+                self.storage.set_put_transition(target);
+            } else {
+                let key = TransitionKey::new(property_key, attributes);
+                insert_transition(&mut self.ensure_extra().forward_transitions.borrow_mut(), key, target);
+            }
+        }
+        shape
+    }
+
+    #[inline]
     pub fn create_prototype_transition(&self, vm: &Vm, new_prototype: Option<Gc<Object>>) -> Gc<Shape> {
+        // A cached transition already made the source shape unstable.
+        if !self.is_dictionary()
+            && !self.is_prototype_shape()
+            && let Some(shape) = vm
+                .prototype_transition_cache()
+                .get(self, prototype_address(new_prototype))
+        {
+            return shape;
+        }
+        self.create_prototype_transition_slow(vm, new_prototype)
+    }
+
+    fn create_prototype_transition_slow(&self, vm: &Vm, new_prototype: Option<Gc<Object>>) -> Gc<Shape> {
         self.mark_unstable(vm);
         // Prototype and dictionary shapes belong to one object, so no other object can take this transition.
         if self.is_dictionary() || self.is_prototype_shape() {
@@ -997,9 +1193,6 @@ impl Shape {
         }
         let cache = vm.prototype_transition_cache();
         let prototype = prototype_address(new_prototype);
-        if let Some(existing_shape) = cache.get(self.as_gc(), prototype) {
-            return existing_shape;
-        }
         if let Some(existing_shape) = self.cached_prototype_transition(new_prototype) {
             cache.set(self.as_gc(), prototype, existing_shape);
             return existing_shape;
@@ -1112,21 +1305,27 @@ impl Shape {
         }
     }
 
+    fn writable_descriptors(&self, vm: &Vm) -> Gc<DescriptorArray> {
+        if let Some(descriptors) = self.descriptors.get()
+            && !descriptors.is_shared_by_dictionaries()
+        {
+            return descriptors;
+        }
+        let descriptors = self.copy_descriptors(vm);
+        self.descriptors.set(Some(descriptors));
+        descriptors
+    }
+
     pub fn add_property_without_transition(&self, vm: &Vm, property_key: &PropertyKey, attributes: PropertyAttributes) {
         debug_assert!(!property_key.is_number());
         self.invalidate_prototype_if_needed_for_change_without_transition(vm);
-        if !attributes.is_configurable() {
-            self.set_has_non_configurable_properties();
-        }
+        self.note_property(property_key, attributes);
         // NB: Apart from dictionaries only the premade shapes of intrinsics get properties this way,
         //     before any object has them, so nothing can have cached them.
-        let descriptors = self.descriptors.get().unwrap_or_else(|| {
-            let descriptors = DescriptorArray::create(vm, |_| PropertyTable::default());
-            self.descriptors.set(Some(descriptors));
-            descriptors
-        });
+        let descriptors = self.writable_descriptors(vm);
         let count = self.property_count();
         debug_assert_eq!(descriptors.size(), count);
+        debug_assert!(self.is_dictionary() || !descriptors.has_only_static_properties());
         descriptors.append(vm, property_key, attributes);
         self.property_count.set(count + 1);
         if self.is_dictionary() {
@@ -1142,12 +1341,8 @@ impl Shape {
     ) {
         self.invalidate_prototype_if_needed_for_change_without_transition(vm);
         assert!(self.is_dictionary());
-        if !attributes.is_configurable() {
-            self.set_has_non_configurable_properties();
-        }
-        self.descriptors
-            .get()
-            .expect("a dictionary has descriptors")
+        self.note_property(property_key, attributes);
+        self.writable_descriptors(vm)
             .set_attributes(vm, property_key, attributes);
         self.increment_dictionary_generation();
     }
@@ -1155,83 +1350,142 @@ impl Shape {
     pub fn remove_property_without_transition(&self, vm: &Vm, offset: u32) {
         self.invalidate_prototype_if_needed_for_change_without_transition(vm);
         assert!(self.is_dictionary());
-        self.descriptors
-            .get()
-            .expect("a dictionary has descriptors")
-            .swap_remove(vm, offset);
+        self.writable_descriptors(vm).swap_remove(vm, offset);
+        self.flags.set(self.flags.get() | shape_flag::NEEDS_PROPERTY_FILTER);
         self.property_count.set(self.property_count() - 1);
         self.increment_dictionary_generation();
     }
 
-    pub fn cached_enumerable_string_key_count(&self) -> Option<usize> {
-        let rare_data = self.rare_data()?;
-        let keys = rare_data.own_keys.as_ref()?;
-        (keys.generation == self.dictionary_generation())
-            .then(|| keys.enumerable_keys.as_deref().unwrap_or(&keys.keys).len())
+    pub(crate) fn enumerable_string_offsets(&self, vm: &Vm) -> Rc<EnumerableStringOffsets> {
+        debug_assert!(!self.has_default_string_properties_in_order());
+        let generation = self.dictionary_generation();
+        if let Some(data) = self.rare_data()
+            && let Some(cached) = &data.enumerable_string_offsets
+            && cached.generation == generation
+        {
+            return cached.clone();
+        }
+        let mut offsets = Vec::new();
+        self.for_each_property_in_insertion_order(|key, metadata| {
+            if key.is_string() && metadata.attributes.is_enumerable() {
+                offsets.push(metadata.offset);
+            }
+            ControlFlow::Continue(())
+        });
+        let offsets = Rc::new(EnumerableStringOffsets { generation, offsets });
+        self.with_rare_data(vm, |data| data.enumerable_string_offsets = Some(offsets.clone()));
+        offsets
     }
 
-    /// Calls `callback` with all own string keys of this shape in insertion order, the enumerable subset of those
-    /// string keys, and the own symbol keys other than private names in insertion order, as slices of values. They are
-    /// made the first time they are asked for, and kept on the shape until its properties change. The callback must not
-    /// allocate cells.
-    pub fn with_own_keys<R>(&self, vm: &Vm, callback: impl FnOnce(&[Value], &[Value], &[Value]) -> R) -> R {
+    /// Count named keys without materializing key strings, even for shapes that have not been enumerated yet.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn own_key_count(&self, types: OwnPropertyList) -> usize {
+        if self.has_default_string_properties_in_order() {
+            return if types == OwnPropertyList::Symbols {
+                0
+            } else {
+                self.property_count() as usize
+            };
+        }
+        self.count_non_default_own_keys(types)
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    fn count_non_default_own_keys(&self, types: OwnPropertyList) -> usize {
+        if let Some([first, second]) = self.cached_own_keys(types) {
+            return first.len() + second.len();
+        }
+        if types.enumerable_only()
+            && let Some(data) = self.rare_data()
+            && let Some(cached) = &data.enumerable_string_offsets
+            && cached.generation == self.dictionary_generation()
+        {
+            return cached.offsets.len();
+        }
+        let mut count = 0;
+        self.for_each_property_in_insertion_order(|key, metadata| {
+            let include = match types {
+                OwnPropertyList::Keys | OwnPropertyList::Values | OwnPropertyList::Entries => {
+                    key.is_string() && metadata.attributes.is_enumerable()
+                }
+                OwnPropertyList::Names => key.is_string(),
+                OwnPropertyList::Symbols => key.is_symbol() && !key.is_private(),
+                OwnPropertyList::AllKeys => !key.is_private(),
+            };
+            count += usize::from(include);
+            ControlFlow::Continue(())
+        });
+        count
+    }
+
+    /// Copy the two storage handles so callers need no outstanding borrow of the shape.
+    #[inline]
+    pub(crate) fn cached_own_keys(&self, types: OwnPropertyList) -> Option<[SharedValues; 2]> {
+        let data = self.rare_data()?;
+        let keys = data.own_keys.as_ref()?;
+        (keys.generation == self.dictionary_generation()).then(|| keys.lists(types))
+    }
+
+    #[inline]
+    pub(super) fn own_keys(&self, vm: &Vm, types: OwnPropertyList) -> [SharedValues; 2] {
+        self.cached_own_keys(types)
+            .unwrap_or_else(|| self.collect_own_keys(vm, types))
+    }
+
+    #[inline(never)]
+    fn collect_own_keys(&self, vm: &Vm, types: OwnPropertyList) -> [SharedValues; 2] {
         let generation = self.dictionary_generation();
-        let is_cached = self.rare_data().is_some_and(|rare_data| {
+        let mut property_keys = Vec::with_capacity(self.property_count() as usize);
+        let symbol_keys = MarkedVec::new(vm);
+        let mut all_enumerable = true;
+        self.for_each_property_in_insertion_order(|property_key, metadata| {
+            if property_key.is_string() {
+                let is_enumerable = metadata.attributes.is_enumerable();
+                all_enumerable &= is_enumerable;
+                property_keys.push((
+                    NonSymbolPropertyKey::from(property_key.as_string().clone()),
+                    is_enumerable,
+                ));
+            } else if property_key.is_symbol() && !property_key.is_private() {
+                symbol_keys.push(Value::from_symbol(property_key.as_symbol()));
+            }
+            ControlFlow::Continue(())
+        });
+        let keys = MarkedVec::with_capacity(vm, property_keys.len());
+        let enumerable = (!all_enumerable).then(|| MarkedVec::with_capacity(vm, property_keys.len()));
+        for (property_key, is_enumerable) in &property_keys {
+            let key = property_key.to_value(vm);
+            keys.push(key);
+            if *is_enumerable && let Some(enumerable) = &enumerable {
+                enumerable.push(key);
+            }
+        }
+        self.with_rare_data(vm, |rare_data| {
             rare_data
                 .own_keys
-                .as_ref()
-                .is_some_and(|own_keys| own_keys.generation == generation)
-        });
-        if !is_cached {
-            let mut property_keys = Vec::with_capacity(self.property_count() as usize);
-            let symbol_keys = MarkedVec::new(vm);
-            let mut all_enumerable = true;
-            self.for_each_property_in_insertion_order(|property_key, metadata| {
-                if property_key.is_string() {
-                    let is_enumerable = metadata.attributes.is_enumerable();
-                    all_enumerable &= is_enumerable;
-                    property_keys.push((
-                        NonSymbolPropertyKey::from(property_key.as_string().clone()),
-                        is_enumerable,
-                    ));
-                } else if property_key.is_symbol() && !property_key.is_private() {
-                    symbol_keys.push(Value::from_symbol(property_key.as_symbol()));
-                }
-                ControlFlow::Continue(())
-            });
-            let keys = MarkedVec::with_capacity(vm, property_keys.len());
-            for (property_key, _) in &property_keys {
-                keys.push(property_key.to_value(vm));
-            }
-            self.with_rare_data(vm, |rare_data| {
-                rare_data.own_keys = Some(OwnKeys {
+                .insert(OwnKeys {
                     generation,
-                    keys: keys.values().iter().copied().collect(),
-                    enumerable_keys: if all_enumerable {
-                        None
-                    } else {
-                        Some(
-                            keys.values()
-                                .iter()
-                                .zip(&property_keys)
-                                .filter_map(|(&key, &(_, is_enumerable))| is_enumerable.then_some(key))
-                                .collect(),
-                        )
-                    },
-                    symbol_keys: symbol_keys.values().iter().copied().collect(),
-                });
-            });
-        }
-        let rare_data = self.rare_data().expect("the shape has its own keys");
-        let own_keys = rare_data.own_keys.as_ref().expect("the shape has its own keys");
-        let enumerable_keys = own_keys.enumerable_keys.as_deref().unwrap_or(&own_keys.keys);
-        callback(&own_keys.keys, enumerable_keys, &own_keys.symbol_keys)
+                    keys: SharedValues::new(vm.heap(), &keys.values()),
+                    enumerable_keys: enumerable
+                        .as_ref()
+                        .map(|keys| SharedValues::new(vm.heap(), &keys.values())),
+                    symbol_keys: SharedValues::new(vm.heap(), &symbol_keys.values()),
+                })
+                .lists(types)
+        })
     }
 
     /// Which kept plan copies the properties of an object of this shape to an object of the shape `target`, if one
-    /// does, with the shape the target gets and the facts of the plan.
+    /// does, with the shape the target gets, the facts of the plan and whether [[Set]]
+    /// still needs to check the destination prototype chain.
     #[inline(always)]
-    pub fn find_copy_plan(&self, target: Gc<Shape>) -> Option<(usize, Gc<Shape>, CopyFacts)> {
+    pub fn find_copy_plan(
+        &self,
+        target: Gc<Shape>,
+        copy_with: CopyPropertiesWith,
+    ) -> Option<(usize, Gc<Shape>, CopyFacts, bool)> {
         let rare_data = self.rare_data()?;
         let (index, plan) = rare_data
             .copy_plans
@@ -1244,7 +1498,18 @@ impl Shape {
                     .filter(|plan| plan.target.get() == Some(target))
                     .map(|plan| (index, plan))
             })?;
-        Some((index, plan.result.get()?, plan.facts))
+        let result = plan.result.get()?;
+        // NB: Check the common destination prototype chain while we have the shape's rare
+        //     data borrowed. Copy plans are never used with a dictionary shape.
+        let needs_check = copy_with == CopyPropertiesWith::Set
+            && result != target
+            && target.prototype().is_some_and(|prototype| {
+                let first = rare_data.set_creates_properties.first.as_ref().and_then(GcWeak::get);
+                first.is_none_or(|validity| {
+                    !validity.is_valid() || prototype.shape().prototype_chain_validity() != Some(validity)
+                })
+            });
+        Some((index, result, plan.facts, needs_check))
     }
 
     /// Calls `callback` with the kept plan that find_copy_plan() found at `index`.
@@ -1300,13 +1565,23 @@ impl Shape {
     pub fn set_of_properties_was_found_to_create_them(&self, validity: Gc<WatchpointSet>) -> bool {
         self.rare_data().is_some_and(|rare_data| {
             let cache = &rare_data.set_creates_properties;
-            cache.first.as_ref().and_then(GcWeak::get) == Some(validity) || cache.contains_other(validity)
+            cache.dictionary_generation == self.dictionary_generation()
+                && (cache.first.as_ref().and_then(GcWeak::get) == Some(validity) || cache.contains_other(validity))
         })
     }
 
     pub fn note_set_of_properties_creates_them(&self, vm: &Vm, validity: Gc<WatchpointSet>) {
-        assert!(!self.is_dictionary());
-        self.with_rare_data(vm, |rare_data| rare_data.set_creates_properties.insert(vm, validity));
+        self.with_rare_data(vm, |rare_data| {
+            let cache = &mut rare_data.set_creates_properties;
+            let dictionary_generation = self.dictionary_generation();
+            if cache.dictionary_generation != dictionary_generation {
+                *cache = SetCreatesPropertiesCache {
+                    dictionary_generation,
+                    ..Default::default()
+                };
+            }
+            cache.insert(vm, validity);
+        });
     }
 
     /// The key and the metadata of the property that objects of this shape, which is not a dictionary, got as their
@@ -1319,6 +1594,14 @@ impl Shape {
             .property_at_enum_index(enum_index)
     }
 
+    /// The key of the property that objects of this shape keep at `offset` of their storage.
+    pub(crate) fn key_at_offset(&self, offset: u32) -> Option<PropertyKey> {
+        if offset >= self.property_count() {
+            return None;
+        }
+        Some(self.descriptors.get()?.key_at_offset(offset))
+    }
+
     /// The attributes of the property that objects of this shape keep at `offset` of their storage, if they have one.
     pub fn attributes_at_offset(&self, offset: u32) -> Option<PropertyAttributes> {
         if offset >= self.property_count() {
@@ -1327,23 +1610,83 @@ impl Shape {
         Some(self.descriptors.get()?.attributes_at_offset(offset))
     }
 
-    /// The shape that SetIntegrityLevel with `level` gave objects of this shape that have no accessor properties, if
-    /// it was kept.
-    pub fn cached_integrity_level_shape(&self, level: IntegrityLevel) -> Option<Gc<Shape>> {
+    /// A dictionary owns its shape. Change every descriptor together,
+    /// switching tables first if another dictionary shares it.
+    pub(crate) fn set_integrity_level_without_transition(&self, vm: &Vm, level: IntegrityLevel) {
+        debug_assert!(self.is_dictionary() && !self.is_prototype_shape());
+        if self.is_non_extensible() && self.has_integrity_level(level) {
+            return;
+        }
+        let descriptors = self.descriptors.get().expect("a dictionary has descriptors");
+        if descriptors.is_shared_by_dictionaries() {
+            self.descriptors
+                .set(Some(descriptors.shared_with_integrity_level(vm, level)));
+        } else {
+            descriptors.set_integrity_level(vm, level);
+        }
+        self.flags.set(
+            self.flags.get()
+                | shape_flag::NON_EXTENSIBLE
+                | shape_flag::HAS_NON_CONFIGURABLE_PROPERTIES
+                | shape_flag::NEEDS_PROPERTY_FILTER,
+        );
+        self.increment_dictionary_generation();
+    }
+
+    /// Reapplying a known integrity level does not change any descriptors.
+    #[inline]
+    pub(crate) fn has_integrity_level(&self, level: IntegrityLevel) -> bool {
+        self.property_count() == 0
+            || self
+                .descriptors
+                .get()
+                .is_some_and(|descriptors| descriptors.has_integrity_level(level))
+    }
+
+    fn cached_integrity_level_shape(&self, level: IntegrityLevel) -> Option<Gc<Shape>> {
         self.rare_data()
             .and_then(|rare_data| rare_data.integrity_level_shapes[level as usize])
     }
 
-    pub fn set_cached_integrity_level_shape(&self, vm: &Vm, level: IntegrityLevel, shape: Gc<Shape>) {
-        assert!(!self.is_dictionary() && !self.is_prototype_shape());
-        self.with_rare_data(vm, |rare_data| {
-            rare_data.integrity_level_shapes[level as usize] = Some(shape);
-        });
+    /// SetIntegrityLevel changes the attributes of all public properties in one transition.
+    /// No intermediate shape is observable, and all objects with the same shape can use it.
+    pub(crate) fn integrity_level_transition(&self, vm: &Vm, level: IntegrityLevel) -> Gc<Shape> {
+        debug_assert!(!self.is_dictionary() && !self.is_prototype_shape());
+        if self.is_non_extensible() && self.has_integrity_level(level) {
+            return self.as_gc();
+        }
+        if let Some(target) = self.cached_integrity_level_shape(level) {
+            return target;
+        }
+        let target = if self.property_count() == 0 {
+            self.create_non_extensible_transition(vm)
+        } else {
+            self.mark_unstable(vm);
+            let shape = vm
+                .heap()
+                .allocate(|defer_gc| Self::new_from_previous_shape(defer_gc, self, PropertyCountChange::Preserve));
+            let descriptors = self.copy_descriptors(vm);
+            descriptors.set_integrity_level(vm, level);
+            shape.descriptors.set(Some(descriptors));
+            shape.flags.set(
+                shape.flags.get()
+                    | shape_flag::NON_EXTENSIBLE
+                    | shape_flag::HAS_NON_CONFIGURABLE_PROPERTIES
+                    | shape_flag::NEEDS_PROPERTY_FILTER,
+            );
+            shape
+        };
+        self.with_rare_data(vm, |data| data.integrity_level_shapes[level as usize] = Some(target));
+        target
     }
 
     fn increment_dictionary_generation(&self) {
         let generation = self.dictionary_generation.get();
         assert!(generation < u32::MAX);
+        #[cfg_attr(
+            ladybird_gc_lints,
+            expect(raw_generation_counter, reason = "the assertion stops it before it runs out")
+        )]
         self.dictionary_generation.set(generation + 1);
     }
 
@@ -1528,9 +1871,20 @@ impl Shape {
         self.flags.get() & shape_flag::HAS_NON_CONFIGURABLE_PROPERTIES != 0
     }
 
-    fn set_has_non_configurable_properties(&self) {
-        self.flags
-            .set(self.flags.get() | shape_flag::HAS_NON_CONFIGURABLE_PROPERTIES);
+    fn note_property(&self, key: &PropertyKey, attributes: PropertyAttributes) {
+        if attributes != DEFAULT_ATTRIBUTES || !key.is_string() {
+            let mut flags = self.flags.get() | shape_flag::NEEDS_PROPERTY_FILTER;
+            if !attributes.is_configurable() {
+                flags |= shape_flag::HAS_NON_CONFIGURABLE_PROPERTIES;
+            }
+            self.flags.set(flags);
+        }
+    }
+
+    /// A sufficient condition for copying all named slots in order. As with has_non_configurable_properties(),
+    /// changing or deleting a property can leave the flag set.
+    pub(crate) fn has_default_string_properties_in_order(&self) -> bool {
+        self.flags.get() & shape_flag::NEEDS_PROPERTY_FILTER == 0
     }
 
     pub fn has_parameter_map(&self) -> bool {
@@ -1726,10 +2080,16 @@ impl Shape {
     /// the callback must not allocate or call anything that takes the VM; callers that need to copy the keys out first.
     pub fn for_each_property_in_insertion_order(
         &self,
-        callback: impl FnMut(&PropertyKey, PropertyMetadata) -> ControlFlow<()>,
+        mut callback: impl FnMut(&PropertyKey, PropertyMetadata) -> ControlFlow<()>,
     ) {
-        if let Some(descriptors) = self.descriptors.get() {
-            descriptors.for_each_in_insertion_order(callback, self.property_count());
-        }
+        self.all_properties(|key, metadata| callback(key, metadata).is_continue());
+    }
+
+    /// Check the properties in insertion order, stopping at the first mismatch.
+    /// The same borrowing rules apply as for for_each_property_in_insertion_order().
+    pub(super) fn all_properties(&self, predicate: impl FnMut(&PropertyKey, PropertyMetadata) -> bool) -> bool {
+        self.descriptors
+            .get()
+            .is_none_or(|table| table.all_in_insertion_order(self.property_count(), predicate))
     }
 }

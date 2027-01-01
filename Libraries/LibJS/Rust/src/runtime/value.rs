@@ -15,6 +15,7 @@ use crate::build_configuration::HEAP_REGION_OFFSET_MASK;
 use crate::bytecode::executable::{PropertyLookupCache, StaticPropertyLookupCacheSite};
 use crate::bytecode::property_access::{CallAccessors, GetByIdMode, get_by_id};
 use crate::gc::class_id::ClassId;
+use crate::interpreter::slow_paths::feedback::record_property_test_argument;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::function_object::FunctionObject;
@@ -24,7 +25,6 @@ use crate::layout::value::Value;
 use crate::layout_forward::heap_region_base;
 use crate::runtime::abstract_operations::{call, call_function_object};
 use crate::runtime::accessor::Accessor;
-use crate::runtime::array::Array;
 use crate::runtime::array_prototype;
 use crate::runtime::big_int::{BigInt, SignedBigInteger};
 use crate::runtime::big_int_algorithms::{self, CompareResult};
@@ -325,7 +325,7 @@ impl Value {
         let object = self.as_object();
 
         // 2. If argument is an Array exotic object, return true.
-        if object.is::<Array>() {
+        if object.is_array_exotic_object() {
             return Ok(true);
         }
 
@@ -489,6 +489,46 @@ impl Value {
         Ok(self)
     }
 
+    /// Object.hasOwn, hasOwnProperty and propertyIsEnumerable convert the key
+    /// in different orders relative to ToObject. The caller has already checked
+    /// the receiver if ToObject must throw before key conversion.
+    #[inline(always)]
+    pub(crate) fn test_own_property(
+        self,
+        vm: &Vm,
+        key: &PropertyKey,
+        enumerable_only: bool,
+    ) -> ThrowCompletionOr<Value> {
+        if !self.is_object() && !self.is_nullish() {
+            return Ok(Value::from_bool(self.primitive_has_own_property(key, enumerable_only)));
+        }
+        let object = self.to_object(vm)?;
+        record_property_test_argument(vm, object, key);
+        if !enumerable_only {
+            return Ok(Value::from_bool(object.has_own_property(vm, key)?));
+        }
+        if let Some(enumerable) = object.own_property_is_enumerable(key) {
+            return Ok(Value::from_bool(enumerable));
+        }
+        let descriptor = object.internal_get_own_property(vm, key)?;
+        Ok(Value::from_bool(descriptor.is_some_and(|descriptor| {
+            descriptor.enumerable.expect("an own property descriptor is complete")
+        })))
+    }
+
+    /// Of the wrappers ToObject creates for primitives, only String objects have
+    /// own properties. The indices are enumerable, the length is not.
+    pub(crate) fn primitive_has_own_property(self, key: &PropertyKey, enumerable_only: bool) -> bool {
+        debug_assert!(!self.is_object() && !self.is_nullish());
+        if !self.is_string() {
+            return false;
+        }
+        if key.is_number() {
+            return (key.as_number() as usize) < self.as_string().length_in_utf16_code_units();
+        }
+        !enumerable_only && *key == NAMES.length
+    }
+
     // 7.1.18 ToObject ( argument ), https://tc39.es/ecma262/#sec-toobject
     #[inline]
     pub fn to_object(self, vm: &Vm) -> ThrowCompletionOr<Gc<Object>> {
@@ -526,7 +566,7 @@ impl Value {
             // String
             nan_box::STRING_TAG => {
                 // Return a new String object whose [[StringData]] internal slot is set to argument. See 22.1 for a description of String objects.
-                Ok(StringObject::create(vm, realm, self.as_string(), realm.intrinsics().string_prototype(vm)).upcast())
+                Ok(StringObject::wrap(vm, realm, self.as_string()).upcast())
             }
             // Symbol
             nan_box::SYMBOL_TAG => {
@@ -741,13 +781,13 @@ impl Value {
             return Ok(NAMES.undefined.clone());
         }
         if self.is_null() {
-            return Ok(PropertyKey::from_constant_string("null"));
+            return Ok(const { PropertyKey::from_constant_string("null") });
         }
         if self.is_boolean() {
             return Ok(if self.as_bool() {
-                PropertyKey::from_constant_string("true")
+                const { PropertyKey::from_constant_string("true") }
             } else {
-                PropertyKey::from_constant_string("false")
+                const { PropertyKey::from_constant_string("false") }
             });
         }
 
@@ -1007,26 +1047,43 @@ impl Value {
         }
     }
 
+    /// The prototype ToObject gives a non-nullish primitive, without making the wrapper.
+    #[inline]
+    pub(crate) fn primitive_prototype(self, vm: &Vm) -> Gc<Object> {
+        debug_assert!(!self.is_object() && !self.is_nullish());
+        let realm = vm.current_realm().expect("there is a current realm");
+        if self.is_number() {
+            realm.number_prototype(vm)
+        } else if self.is_string() {
+            realm.string_prototype(vm)
+        } else if self.is_boolean() {
+            realm.boolean_prototype(vm)
+        } else if self.is_bigint() {
+            realm.bigint_prototype(vm)
+        } else {
+            debug_assert!(self.is_symbol());
+            realm.symbol_prototype(vm)
+        }
+    }
+
+    /// The [[GetPrototypeOf]] of ToObject(self), as used by Object.getPrototypeOf and the __proto__ getter.
+    pub(crate) fn prototype_of_to_object(self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        if !self.is_object() && !self.is_nullish() {
+            return Ok(Value::from_object(self.primitive_prototype(vm)));
+        }
+        Ok(self
+            .to_object(vm)?
+            .internal_get_prototype_of(vm)?
+            .map_or(Value::NULL, Value::from_object))
+    }
+
     // 7.3.3 GetV ( V, P ), https://tc39.es/ecma262/#sec-getv
     pub fn get(self, vm: &Vm, property_key: &PropertyKey) -> ThrowCompletionOr<Value> {
         // 1. Let O be ? ToObject(V).
-        let object = {
-            // OPTIMIZATION: For primitive values, we can skip allocation of temporary object and look
-            //               directly into prototype where requested property is located.
-            let current_realm = || vm.current_realm().expect("there is a current realm");
-            if self.is_string() && *property_key != NAMES.length {
-                current_realm().string_prototype(vm)
-            } else if self.is_boolean() {
-                current_realm().boolean_prototype(vm)
-            } else if self.is_number() {
-                current_realm().number_prototype(vm)
-            } else if self.is_bigint() {
-                current_realm().bigint_prototype(vm)
-            } else if self.is_symbol() {
-                current_realm().symbol_prototype(vm)
-            } else {
-                self.to_object(vm)?
-            }
+        let object = if self.is_object() || self.is_nullish() || (self.is_string() && *property_key == NAMES.length) {
+            self.to_object(vm)?
+        } else {
+            self.primitive_prototype(vm)
         };
 
         // 2. Return ? O.[[Get]](P, V).
@@ -2616,6 +2673,7 @@ impl DecimalDigits {
         self.digits[self.start] = byte;
     }
 
+    #[inline]
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.digits[self.start..]
     }

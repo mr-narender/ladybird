@@ -62,30 +62,6 @@ pub struct DecodedImageDataFacts {
     pub content: *const c_void,
 }
 
-/// The sizing of an SVG image, from the style of its root element, in raw CSS pixels.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct VectorSizing {
-    pub has_width: bool,
-    pub has_height: bool,
-    pub width: i32,
-    pub height: i32,
-}
-
-/// How to paint an SVG image: the host of its document, which keeps it rendered for the key, the key in raw CSS pixels,
-/// and the size of the recording.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VectorImagePaint {
-    pub host: *const c_void,
-    pub css_width: i32,
-    pub css_height: i32,
-    pub raster_scale: f32,
-    pub color_scheme: u8,
-    pub list_width: i32,
-    pub list_height: i32,
-}
-
 /// What tests read of an animated image.
 #[repr(C)]
 pub struct AnimatedImageFactsForTesting {

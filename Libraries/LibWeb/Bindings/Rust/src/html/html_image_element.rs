@@ -10,7 +10,7 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use ak::{Utf16FlyString, Utf16String};
+use ak::{Generation, Utf16FlyString, Utf16String};
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, Realm, Trace, Value, Vm};
 use libweb_rust::dom::bindings::{self as dom_bindings, ReflectedAttribute};
 use libweb_rust::dom::cssom_view::LayoutMetric;
@@ -141,14 +141,15 @@ impl DecodeError {
     }
 }
 
-/// A decode() call that waits for the current request of its img element.
+/// A decode() call that waits for the current request of its img element or SVG image element.
 #[derive(Clone, Trace)]
 struct DecodeWaiter {
     /// NB: The call keeps the img element alive while it waits, as the old callbacks of the fetch did, so that a
     ///     detached img element that nothing else refers to still settles it.
     image: CppCell,
     /// The serial of the current request that the call waits for.
-    expected_request: u32,
+    #[gc(untraced)]
+    expected_request: Generation,
     promise: StoredPromise,
     /// The realm of the relevant global object of the img element as the call started waiting.
     global_realm: Gc<Realm>,
@@ -244,6 +245,16 @@ fn reject_now(vm: &Vm, promise: StoredPromise, error: DecodeError) {
     });
 }
 
+/// A decode() call until its microtask runs.
+#[derive(Clone, Copy, Trace)]
+struct DecodeCall {
+    image: DomNode,
+    promise: StoredPromise,
+    /// The current request as of the call, if a change of the URL replaces it at once.
+    #[gc(untraced)]
+    request: Option<Generation>,
+}
+
 /// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-decode
 pub(crate) fn decode(this: &DomNode, _: &BrandedCallContext<'_>, promise: StoredPromise) -> WebIdlResult<()> {
     // 1. Let promise be a new promise.
@@ -251,7 +262,21 @@ pub(crate) fn decode(this: &DomNode, _: &BrandedCallContext<'_>, promise: Stored
     // 2. Queue a microtask to perform the following steps:
     // NB: The microtask runs in the realm of the promise, which is that of the call.
     let vm = Vm::of_this_thread();
-    queue_a_microtask(vm, promise.realm(), (*this, promise), |vm, (image, promise)| {
+    // NB: An SVG image element starts a new request as soon as its href attribute changes, so the call is for the
+    //     request of now. An img element waits for a microtask, so its current request is still the same in the one below.
+    let facts = image_decode_facts(on_main_thread(vm), this.cell());
+    let call = DecodeCall {
+        image: *this,
+        promise,
+        request: facts.starts_requests_at_once.then_some(facts.serial),
+    };
+    queue_a_microtask(vm, promise.realm(), call, |vm, call| {
+        let DecodeCall {
+            image,
+            promise,
+            request,
+        } = call;
+
         // 1. Let global be this's relevant global object.
         // NB: The relevant settings object of the node document only names the global object that tasks are queued
         //     for, and the promise settles in its own realm.
@@ -264,6 +289,9 @@ pub(crate) fn decode(this: &DomNode, _: &BrandedCallContext<'_>, promise: Stored
         let facts = image_decode_facts(on_main_thread(vm), image.cell());
         if !facts.node_document_is_fully_active {
             return reject_now(vm, promise, DecodeError::NodeDocumentNotFullyActive);
+        }
+        if request.is_some_and(|request| request != facts.serial) {
+            return reject_now(vm, promise, DecodeError::CurrentRequestChanged);
         }
         if facts.state == IMAGE_REQUEST_STATE_BROKEN {
             return reject_now(vm, promise, DecodeError::CurrentRequestBroken);
@@ -348,7 +376,8 @@ fn wait_for_fetch(vm: &Vm, waiter: DecodeWaiter) {
         request_from_ref(shared_resource_request),
         Some(on_finish),
         Some(on_fail),
-        None,
+        // NB: A stopped fetch leaves no image to decode either.
+        Some(on_fail),
         PixelUse::Read,
         false,
     );

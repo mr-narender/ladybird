@@ -15,6 +15,7 @@ use ak::Utf16String;
 use liburl_rust::Url;
 
 use crate::animations::host_effects::AnimationHooks;
+use crate::css::style::font_computer::FontComputerHooks;
 use crate::css::style::sheet_imports::StyleSheetImport;
 use crate::css::style_sheet::NativeStyleSheet;
 use crate::dom::dispatch::EventHooks;
@@ -37,6 +38,7 @@ use crate::html::link::LinkedResourceSteps;
 use crate::html::media_data::MediaElementOps;
 use crate::html::navigable_container::EmbeddedContentHooks;
 use crate::html::navigation_hooks::NavigationHooks;
+use crate::html::rendering_update::RenderingUpdateHooks;
 use crate::html::script::{InlineScriptPosition, ScriptElementFetchOptions};
 use crate::html::window_hooks::WindowHooks;
 use crate::page::PageHooks;
@@ -135,6 +137,13 @@ pub struct MicrotaskHooks {
     /// Performs a microtask checkpoint with the JavaScript execution context stack set aside, as spinning the event
     /// loop does.
     pub perform_a_checkpoint_outside_of_script: fn(),
+    /// Has checkpoints wait until as many calls of `resume_checkpoints` follow.
+    pub defer_checkpoints: fn(),
+    pub resume_checkpoints: fn(),
+    /// Has checkpoints wait, and a script or a callback that starts assert, until as many calls of `allow_script`
+    /// follow.
+    pub forbid_script: fn(),
+    pub allow_script: fn(),
 }
 
 /// How the bindings perform a microtask checkpoint. The hooks can run script, so nothing borrowed from the tree may be
@@ -158,10 +167,13 @@ pub struct BindingsHooks {
     pub fetch_a_style_sheet_import:
         fn(import: &StyleSheetImport, document: &NodeCell, parent_style_sheet: &NativeStyleSheet) -> bool,
     pub file_lists: FileListOps,
+    pub font_computers: FontComputerHooks,
     pub form_submission: EntryListOps,
     pub highlight_registries: HighlightRegistryOps,
     pub images: ImageHooks,
     pub intersection_observers: IntersectionObserverHooks,
+    /// Makes the NamedNodeMap of the element, which has none, and which keeps it. Answers the start of its cell.
+    pub make_attribute_map: fn(element: &NodeCell) -> NonNull<c_void>,
     pub media_elements: MediaElementOps,
     pub microtasks: MicrotaskHooks,
     pub mutation_observers: MutationObserverHooks,
@@ -172,6 +184,7 @@ pub struct BindingsHooks {
     pub promises: PromiseHooks,
     /// Runs the steps for the link element. Can start fetches, and run script.
     pub run_linked_resource_steps: fn(link: &NodeCell, LinkedResourceSteps),
+    pub rendering_update: RenderingUpdateHooks,
     pub resource_documents: ResourceDocumentHooks,
     pub scripts: ScriptHooks,
     pub scrolling: ScrollHooks,

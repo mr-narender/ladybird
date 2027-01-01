@@ -1676,8 +1676,15 @@ pub(crate) fn compute(
             "a fragmented inline without fragments is an inline box the context entered"
         );
         let style = context.style(node);
+        // https://drafts.csswg.org/css-inline-3/#invisible-line-boxes
+        // NB: An inline box in a phantom line box has no size.
+        let has_only_phantom_lines = context.line_data().line_boxes.iter().all(|line| line.is_empty());
         let mut placeholder_rect = FfiCssPixelRect {
-            height: style.line_height(),
+            height: if has_only_phantom_lines {
+                CssPixels::default()
+            } else {
+                style.line_height()
+            },
             ..Default::default()
         };
         let mut placeholder_line_index = 0;
@@ -3499,7 +3506,7 @@ impl<'context> InlineFormattingContext<'context> {
                         .remaining_inline_size_for_overflow_break()
                         .expect("splitting text requires a definite line width");
                     // NB: The space text-autospace inserts before the prefix takes room on the line too.
-                    if prefix.autospace_gap(prepared) + prefix.border_box_inline_size() + hyphen + grapheme_continuation
+                    if prefix.inline_size_with_gap_and_negative_margins(prepared) + hyphen + grapheme_continuation
                         > physical_remaining
                     {
                         let split = self.split_for_overflow_break_before_hyphen(
@@ -3604,8 +3611,7 @@ impl<'context> InlineFormattingContext<'context> {
                 }
                 _ => CssPixels::default(),
             };
-            let needed_inline_size = autospace_gap
-                + item.border_box_inline_size()
+            let needed_inline_size = item.inline_size_with_gap_and_negative_margins(prepared)
                 + hyphen
                 + iterator.grapheme_continuation_inline_size(self, item);
             if needed_inline_size <= remaining_inline_size {

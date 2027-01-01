@@ -68,6 +68,7 @@ use crate::runtime::big_int::SignedBigInteger;
 use crate::runtime::completion::{Must, Throw, ThrowCompletionOr};
 use crate::runtime::cyclic_module::{CyclicModule, promise_of};
 use crate::runtime::declarative_environment::DeclarativeEnvironment;
+use crate::runtime::descriptor_array::DescriptorArray;
 use crate::runtime::environment_coordinate::EnvironmentCoordinate;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_data::{ErrorDataCell, StackFrameSyntax};
@@ -83,15 +84,16 @@ use crate::runtime::module::{Module, finish_loading_imported_module};
 use crate::runtime::module_loading::{ImportedModulePayload, ImportedModuleReferrer};
 use crate::runtime::module_request::ModuleRequest;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
-use crate::runtime::object::NativeIntrinsicAccessor;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::promise::{Promise, PromiseState, RejectionOperation};
 use crate::runtime::promise_jobs::PromiseJob;
+use crate::runtime::property_descriptor::DescriptorFieldCache;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::reference::Reference;
 use crate::runtime::regexp_prototype::RegexCache;
-use crate::runtime::shape::{ConstructShapeCache, PrototypeTransitionCache};
+use crate::runtime::shape::{ConstructShapeCache, PrototypeTransitionCache, ShapeKey};
 use crate::runtime::source_text_module::SourceTextModule;
+use crate::runtime::static_properties::StaticPropertyTable;
 use crate::runtime::symbol::{self, GlobalSymbolRegistry, Symbol, enumerate_well_known_symbols};
 use crate::runtime::synthetic_module::parse_json_module;
 use crate::source_code::SourceCode;
@@ -117,6 +119,10 @@ pub enum CompilationType {
     Function,
     Timer,
 }
+
+/// The descriptor arrays of static property tables, by the addresses of the tables.
+#[derive(Default, Trace)]
+struct StaticDescriptors(HashMap<usize, Gc<DescriptorArray>>);
 
 /// Backing memory for `Vm`'s native function table, which comes straight from the system so unused entries take no memory.
 struct NativeFunctionTableMemory {
@@ -146,13 +152,6 @@ impl NativeFunctionTableMemory {
         unsafe { ak::slice_from_raw_parts_mut(self.entries.base().as_ptr().cast(), NATIVE_FUNCTION_TABLE_CAPACITY) }
     }
 }
-
-/// The intrinsic accessors of each object that still has any, by the object's address.
-pub type IntrinsicAccessorMap = HashMap<
-    Gc<Object>,
-    HashMap<Utf16FlyString, NativeIntrinsicAccessor, foldhash::fast::RandomState>,
-    foldhash::fast::RandomState,
->;
 
 /// The properties defined with Object::define_unimplemented_property, by the address of their object.
 pub type UnimplementedPropertyMap =
@@ -515,7 +514,7 @@ pub const KEY_CONCATENATION_CACHE_SIZE: usize = 256;
 pub const FLY_STRING_CACHE_SIZE: usize = 1024;
 pub const NUMERIC_STRING_CACHE_SIZE: usize = 1000;
 pub const LARGE_NUMERIC_STRING_CACHE_SIZE: usize = 1024;
-const SINGLE_ASCII_CHARACTER_STRING_COUNT: usize = 128;
+const SINGLE_LATIN1_CHARACTER_STRING_COUNT: usize = 256;
 
 /// Remembers the property key of a string that is not stored as a fly string.
 #[derive(Default)]
@@ -537,8 +536,9 @@ pub struct CharactersToAtomCacheEntry {
 
 /// Remembers the string that the concatenation of the strings `lhs` and `rhs` made when it became a property key (see
 /// RopeString::remember_key_concatenations()) or the name of a bound function, so that JIT code takes that string for
-/// a later concatenation of the same two strings, and binding for the name of a later function. The three are string
-/// values, or 0 in an entry that remembers nothing. JIT code reads the entries, which it finds by a shift, so their
+/// a later concatenation of the same two strings, and binding for the name of a later function. Also remembers the
+/// result of wrapping a string tag in "[object " and "]", keyed by the empty value and the tag. The empty value can
+/// never match a string. All three words are zero in an unused entry. JIT code finds entries by a shift, so their
 /// size is a power of two (see RuntimeLayout::key_concatenation_cache).
 #[repr(align(32))]
 pub struct KeyConcatenationCacheEntry {
@@ -610,12 +610,20 @@ macro_rules! define_well_known_symbols {
 
         impl WellKnownSymbols {
             fn create(vm: &Vm) -> Self {
-                Self {
+                let symbols = Self {
                     $($snake_name: Symbol::create(
                         vm,
                         Some(Utf16String::from_utf8(concat!("Symbol.", stringify!($symbol_name)))),
                         symbol::Kind::Unique,
                     ),)*
+                };
+                $(symbols.$snake_name.set_well_known_symbol(symbol::WellKnownSymbol::$snake_name);)*
+                symbols
+            }
+
+            pub fn get(&self, symbol: symbol::WellKnownSymbol) -> Gc<Symbol> {
+                match symbol {
+                    $(symbol::WellKnownSymbol::$snake_name => self.$snake_name,)*
                 }
             }
         }
@@ -683,7 +691,7 @@ pub struct Vm {
     empty_realm: OnceCell<Gc<Realm>>,
     error_data_cell_without_frames: OnceCell<Gc<ErrorDataCell>>,
     cached_strings: OnceCell<CachedStrings>,
-    single_ascii_character_strings: OnceCell<[Gc<PrimitiveString>; SINGLE_ASCII_CHARACTER_STRING_COUNT]>,
+    single_latin1_character_strings: OnceCell<[Gc<PrimitiveString>; SINGLE_LATIN1_CHARACTER_STRING_COUNT]>,
     well_known_symbols: OnceCell<WellKnownSymbols>,
     /// What unwinds script after an interrupt (see request_interrupt()). Nothing can allocate it at that point, and
     /// script never gets to see it.
@@ -696,6 +704,8 @@ pub struct Vm {
     static_property_lookup_caches: StaticPropertyLookupCaches,
     keyed_property_lookup_cache: KeyedPropertyLookupCache,
     prototype_transition_cache: Box<PrototypeTransitionCache>,
+    descriptor_field_cache: DescriptorFieldCache,
+    from_entries_shapes: [Cell<Option<ShapeKey>>; 8],
     construct_shape_cache: Box<ConstructShapeCache>,
     /// The writable own data properties that stores change and the properties they add, by shape and name.
     keyed_property_store_cache: KeyedPropertyLookupCache,
@@ -740,11 +750,11 @@ pub struct Vm {
     module_async_evaluation_count: Cell<u64>, // [[ModuleAsyncEvaluationCount]]
     /// The id the next PrivateEnvironment gives its names. It starts at one such that 0 can be invalid / default
     /// initialized.
-    /// The properties defined with Object::define_intrinsic_accessor that have not been read yet, by the address of
-    /// their object. The objects are weak: the sweep callback forgets the ones that die.
-    intrinsic_accessors: RefCell<IntrinsicAccessorMap>,
     /// What the native accessors of the VM make their functions from (see NativeAccessor).
     native_accessor_records: NativeAccessorRecords,
+    /// The descriptor array of each static property table that the shape of an object has had, by the address of the
+    /// table.
+    static_descriptors: GcRefCell<StaticDescriptors>,
     /// The fly strings of the string literals that static_property_key() made keys of, by the address and length of
     /// each literal.
     static_property_names: RefCell<HashMap<(usize, usize), Utf16FlyString, foldhash::fast::RandomState>>,
@@ -886,7 +896,7 @@ impl Vm {
             empty_realm: OnceCell::new(),
             error_data_cell_without_frames: OnceCell::new(),
             cached_strings: OnceCell::new(),
-            single_ascii_character_strings: OnceCell::new(),
+            single_latin1_character_strings: OnceCell::new(),
             well_known_symbols: OnceCell::new(),
             interrupt_exception: OnceCell::new(),
             global_symbol_registry: OnceCell::new(),
@@ -894,6 +904,8 @@ impl Vm {
             static_property_lookup_caches: StaticPropertyLookupCaches::new(),
             keyed_property_lookup_cache: KeyedPropertyLookupCache::new(),
             prototype_transition_cache: Box::new(PrototypeTransitionCache::new()),
+            descriptor_field_cache: DescriptorFieldCache::default(),
+            from_entries_shapes: Default::default(),
             construct_shape_cache: Box::new(ConstructShapeCache::new()),
             keyed_property_store_cache: KeyedPropertyLookupCache::new(),
             host_ensure_can_add_private_element: Cell::new(default_host_ensure_can_add_private_element),
@@ -929,8 +941,8 @@ impl Vm {
             loaded_modules: OnceCell::new(),
             module_execution_depth: Cell::new(0),
             module_async_evaluation_count: Cell::new(0),
-            intrinsic_accessors: RefCell::new(HashMap::default()),
             native_accessor_records: NativeAccessorRecords::default(),
+            static_descriptors: GcRefCell::new(StaticDescriptors::default()),
             static_property_names: RefCell::default(),
             debugger: RefCell::new(None),
             last_throw: RefCell::new(None),
@@ -978,26 +990,23 @@ impl Vm {
     }
 
     fn allocate_preallocated_strings_and_symbols(&self) {
-        // NB: The empty and single ASCII character strings are interned without being in the table of interned
+        // NB: The empty and single Latin-1 character strings are interned without being in the table of interned
         //     strings, since every way to create one of them returns these.
-        let allocate_interned_string = |string: &str| {
-            let string = self
-                .heap()
-                .allocate(|_| PrimitiveString::new(Utf16String::from_utf8(string)));
+        let allocate_interned_string = |string: Utf16String| {
+            let string = self.heap().allocate(|_| PrimitiveString::new(string));
             string.set_interned();
             string
         };
 
-        let _ = self.empty_string.set(allocate_interned_string(""));
+        let _ = self.empty_string.set(allocate_interned_string(Utf16String::default()));
         let _ = self
             .error_data_cell_without_frames
             .set(ErrorDataCell::without_frames(self));
 
         let _ = self
-            .single_ascii_character_strings
+            .single_latin1_character_strings
             .set(core::array::from_fn(|character| {
-                let character = [character as u8];
-                allocate_interned_string(core::str::from_utf8(&character).expect("ASCII is UTF-8"))
+                allocate_interned_string(Utf16String::from_latin1(&[character as u8]))
             }));
 
         let create_interned = |string: &str| PrimitiveString::create_interned(self, &Utf16FlyString::from_utf8(string));
@@ -1516,10 +1525,11 @@ impl Vm {
         }
         self.roots.trace(visitor);
         self.native_accessor_records.trace(visitor);
+        self.static_descriptors.trace(visitor);
         self.empty_string.trace(visitor);
         self.empty_realm.trace(visitor);
         self.error_data_cell_without_frames.trace(visitor);
-        self.single_ascii_character_strings.trace(visitor);
+        self.single_latin1_character_strings.trace(visitor);
         self.json_parse_cache.trace(visitor);
         self.json_stringify_cache.trace(visitor);
         self.cached_strings.trace(visitor);
@@ -1630,18 +1640,15 @@ impl Vm {
         }
     }
 
-    /// Forgets the intrinsic accessors and unimplemented properties of objects that died in this collection. The maps
-    /// are keyed by the identity of the objects, which moves do not change, and a collection that moves an object
-    /// rewrites its key.
-    fn remove_dead_objects_from_intrinsic_accessors_and_unimplemented_properties(&self, sweep: &Sweep<'_>) {
-        let mut intrinsic_accessors = self.intrinsic_accessors.borrow_mut();
+    /// Forgets the unimplemented properties of objects that died in this collection. The map is keyed by the identity of
+    /// the objects, which moves do not change, and a collection that moves an object rewrites its key.
+    fn remove_dead_objects_from_unimplemented_properties(&self, sweep: &Sweep<'_>) {
         let mut unimplemented_properties = self.unimplemented_properties.borrow_mut();
-        intrinsic_accessors.retain(|object, _| !sweep.is_dead(*object));
         unimplemented_properties.retain(|object, _| !sweep.is_dead(*object));
         if sweep.moves_cells() {
-            for object in intrinsic_accessors.keys().chain(unimplemented_properties.keys()) {
-                // SAFETY: Only defining and reading the properties of objects changes the maps, which nothing does
-                //         until the collection is over.
+            for object in unimplemented_properties.keys() {
+                // SAFETY: Only defining the properties of objects changes the map, which nothing does until the
+                //         collection is over.
                 unsafe { sweep.record_slot(object) };
             }
         }
@@ -1660,8 +1667,15 @@ impl Vm {
         }
     }
 
-    pub fn intrinsic_accessors(&self) -> &RefCell<IntrinsicAccessorMap> {
-        &self.intrinsic_accessors
+    /// The descriptor array of `table`, which all the shapes with exactly its properties share.
+    pub(crate) fn static_descriptors(&self, table: &'static StaticPropertyTable) -> Gc<DescriptorArray> {
+        let address = core::ptr::from_ref(table).addr();
+        if let Some(descriptors) = self.static_descriptors.borrow().0.get(&address) {
+            return *descriptors;
+        }
+        let descriptors = DescriptorArray::create_static(self, table);
+        self.static_descriptors.borrow_mut(self).0.insert(address, descriptors);
+        descriptors
     }
 
     pub fn native_accessor_records(&self) -> &NativeAccessorRecords {
@@ -1920,9 +1934,20 @@ impl Vm {
     /// The source range of the innermost frame that has one, as the first such element of stack_trace() has, without
     /// walking the rest of the stack.
     pub fn innermost_source_range(&self) -> Option<SourceRange> {
+        self.innermost_source_range_matching(|_| true)
+    }
+
+    /// The source range of the innermost frame that has one and that script of the realm may see.
+    pub fn innermost_source_range_visible_to(&self, observer: Option<Gc<Realm>>) -> Option<SourceRange> {
+        self.innermost_source_range_matching(|frame| self.realm_may_see_frame(observer, frame))
+    }
+
+    fn innermost_source_range_matching(&self, matches: impl Fn(&StackFrame<'_>) -> bool) -> Option<SourceRange> {
         let mut source_range = None;
         self.for_each_stack_frame_top_to_bottom(|frame| {
-            source_range = frame.source_range();
+            if matches(&frame) {
+                source_range = frame.source_range();
+            }
             if source_range.is_some() {
                 return ControlFlow::Break(());
             }
@@ -2102,6 +2127,10 @@ impl Vm {
         self.static_property_lookup_caches.remove_dead_entries(sweep);
         self.keyed_property_lookup_cache.remove_dead_entries(sweep);
         self.prototype_transition_cache.remove_dead_entries(sweep);
+        self.descriptor_field_cache.clear();
+        for entry in &self.from_entries_shapes {
+            entry.set(None);
+        }
         self.construct_shape_cache.remove_dead_entries(sweep);
         self.json_stringify_cache.remove_dead_entries();
         self.keyed_property_store_cache.remove_dead_entries(sweep);
@@ -2147,6 +2176,18 @@ impl Vm {
 
     pub fn prototype_transition_cache(&self) -> &PrototypeTransitionCache {
         &self.prototype_transition_cache
+    }
+
+    pub(crate) fn descriptor_field_cache(&self) -> &DescriptorFieldCache {
+        &self.descriptor_field_cache
+    }
+
+    /// A hint for Object.fromEntries, keyed by the first name and the number
+    /// of entries. The caller checks all keys before using the shape.
+    #[inline]
+    pub(crate) fn cached_from_entries_shape(&self, first: &PropertyKey, count: u32) -> &Cell<Option<ShapeKey>> {
+        let hash = (first.raw_bits() as u64 ^ u64::from(count)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        &self.from_entries_shapes[(hash >> 61) as usize]
     }
 
     pub fn construct_shape_cache(&self) -> &ConstructShapeCache {
@@ -2481,9 +2522,8 @@ impl Vm {
         lhs: Gc<PrimitiveString>,
         rhs: Gc<PrimitiveString>,
     ) -> Option<Gc<PrimitiveString>> {
-        let (lhs, rhs) = (Value::from_string(lhs).0, Value::from_string(rhs).0);
-        let entry = &self.key_concatenation_cache[key_concatenation_cache_index(lhs, rhs)];
-        (entry.lhs.get() == lhs && entry.rhs.get() == rhs).then(|| Value::from_bits(entry.string.get()).as_string())
+        let result = self.remembered_string(Value::from_string(lhs), Value::from_string(rhs));
+        (!result.is_empty()).then(|| result.as_string())
     }
 
     /// Remembers that `string` is the concatenation of `lhs` and `rhs`, see KeyConcatenationCacheEntry.
@@ -2493,7 +2533,32 @@ impl Vm {
         rhs: Gc<PrimitiveString>,
         string: Gc<PrimitiveString>,
     ) {
-        let (lhs, rhs) = (Value::from_string(lhs).0, Value::from_string(rhs).0);
+        self.remember_string(Value::from_string(lhs), rhs, string);
+    }
+
+    /// The result of Object.prototype.toString for a string-valued @@toStringTag only depends on the tag.
+    #[inline]
+    pub(crate) fn remembered_object_string(&self, tag: Value) -> Value {
+        debug_assert!(tag.is_string());
+        self.remembered_string(Value::EMPTY, tag)
+    }
+
+    #[inline]
+    pub(crate) fn remember_object_string(&self, tag: Gc<PrimitiveString>, string: Gc<PrimitiveString>) {
+        self.remember_string(Value::EMPTY, tag, string);
+    }
+
+    #[inline]
+    fn remembered_string(&self, lhs: Value, rhs: Value) -> Value {
+        let entry = &self.key_concatenation_cache[key_concatenation_cache_index(lhs.0, rhs.0)];
+        if entry.lhs.get() == lhs.0 && entry.rhs.get() == rhs.0 {
+            return Value::from_bits(entry.string.get());
+        }
+        Value::EMPTY
+    }
+
+    fn remember_string(&self, lhs: Value, rhs: Gc<PrimitiveString>, string: Gc<PrimitiveString>) {
+        let (lhs, rhs) = (lhs.0, Value::from_string(rhs).0);
         let entry = &self.key_concatenation_cache[key_concatenation_cache_index(lhs, rhs)];
         entry.lhs.set(lhs);
         entry.rhs.set(rhs);
@@ -2534,20 +2599,21 @@ impl Vm {
         *self.empty_realm.get_or_init(|| Realm::create_empty(self))
     }
 
-    pub fn single_ascii_character_string(&self, character: u8) -> Gc<PrimitiveString> {
-        assert!(character < 0x80);
-        self.single_ascii_character_strings
+    pub(crate) fn single_latin1_character_strings(
+        &self,
+    ) -> &[Gc<PrimitiveString>; SINGLE_LATIN1_CHARACTER_STRING_COUNT] {
+        self.single_latin1_character_strings
             .get()
-            .expect("the VM allocates the single ASCII character strings")[usize::from(character)]
+            .expect("the VM allocates the single Latin-1 character strings")
     }
 
-    /// The address of the strings of the ASCII characters, indexed by character, for JIT code.
-    pub fn single_ascii_character_strings_address(&self) -> u64 {
-        self.single_ascii_character_strings
-            .get()
-            .expect("the VM allocates the single ASCII character strings")
-            .as_ptr()
-            .expose_provenance() as u64
+    pub fn single_latin1_character_string(&self, character: u8) -> Gc<PrimitiveString> {
+        self.single_latin1_character_strings()[usize::from(character)]
+    }
+
+    /// The address of the strings of the Latin-1 characters, indexed by character, for JIT code.
+    pub fn single_latin1_character_strings_address(&self) -> u64 {
+        self.single_latin1_character_strings().as_ptr().expose_provenance() as u64
     }
 
     pub fn regex_cache(&self) -> &RegexCache {
@@ -2958,7 +3024,7 @@ unsafe extern "C" fn sweep(context: *mut c_void) {
     vm.remove_dead_strings_from_weak_caches(&sweep);
     vm.remove_dead_cells_from_property_lookup_caches(&sweep);
     vm.clear_idle_collection_counts_of_running_executables();
-    vm.remove_dead_objects_from_intrinsic_accessors_and_unimplemented_properties(&sweep);
+    vm.remove_dead_objects_from_unimplemented_properties(&sweep);
     vm.remove_dead_functions_from_indexed_dictionaries(&sweep);
     if let Some(debugger) = vm.debugger() {
         debugger.remove_dead_executables(&sweep);

@@ -9,15 +9,18 @@
 
 use super::LayoutNodeArena;
 use super::math_formatting_context::MathAttributeFacts;
-use super::node_data::{NodeFlag, NodeSlotId};
+use super::node_data::{LayoutStyleRef, NodeFlag, NodeSlotId};
 use super::svg_formatting_context::{FfiFloatPoint, FfiSvgTextPosition, SvgAttributeFacts};
 use super::tree_mutation::{HostCalls, HostWorkDue, OwedHostWork};
 use crate::css::css_pixels::CssPixelPoint;
 use crate::css::style::NaturalSize;
+use crate::css::style::bridge::host_record_identity;
+use crate::css::style::pipeline::Record;
 use crate::css::style::tree::StyleNodeID;
 use crate::painting::host::FfiNaturalSize;
 use crate::render_state::{ArenaChange, DocumentHost, RenderWait};
 use smallvec::SmallVec;
+use std::sync::Arc;
 
 /// One write of the host to a document's layout marks or layout facts, which the render state applies to the arena
 /// before anything that reads it.
@@ -168,24 +171,17 @@ pub(crate) enum LayoutChange {
         kind: super::node_data::CompositorAnimationFrameKind,
         value: bool,
     },
-    /// The row takes the style record `record`, whose payloads `payloads` holds. Where the move changes what layout reads
-    /// of the row's style, the sizes the row and its ancestors cached are measured again.
+    /// The row takes the style `style`. Where the move changes what layout reads of the row's style, the sizes the row
+    /// and its ancestors cached are measured again.
     SetNodeStyle {
         node: NodeSlotId,
-        record: u64,
-        payloads: Option<super::node_data::LayoutStyleRef>,
+        style: Arc<Record>,
     },
-    /// The host's readers of the row hold the style record `record` until the host releases it or the row is freed.
-    PinNodeStyleRecordForHost {
+    /// Whether the row keeps the style it shows, whatever its element holds, until the host gives it another.
+    SetNodeKeepsStyle {
         node: NodeSlotId,
-        record: u64,
+        keeps_style: bool,
     },
-    /// The host's readers of the row let go of the style record they held.
-    ReleaseNodeStyleRecordPinForHost {
-        node: NodeSlotId,
-    },
-    /// How the host learns what boxes a DOM node has, or none.
-    SetBoxPresenceHost(Option<super::layout_node_arena::BoxPresenceHost>),
     /// The document's layout passes, and its layout tree builds where asked, are traced from now on.
     BeginLayoutTrace {
         tree_builds: bool,
@@ -244,9 +240,7 @@ impl LayoutChange {
             | Self::RestampTableSpans { .. }
             | Self::RestampFrameSetLayout { .. }
             | Self::SetNodeNeedsCompositorAnimationFrame { .. }
-            | Self::PinNodeStyleRecordForHost { .. }
-            | Self::ReleaseNodeStyleRecordPinForHost { .. }
-            | Self::SetBoxPresenceHost(_)
+            | Self::SetNodeKeepsStyle { .. }
             | Self::BeginLayoutTrace { .. }
             | Self::NameLayoutTraceOwners(_)
             | Self::CounterStyles { .. } => RowWrite::Rows,
@@ -254,8 +248,8 @@ impl LayoutChange {
     }
 
     /// Whether the change may move a fact the host knows of the render state (see
-    /// [`crate::render_state::StateFacts`]). Noting which nodes sit in a focused text control, pinning a row's style
-    /// record and tracing the layout never do.
+    /// [`crate::render_state::StateFacts`]). Noting which nodes sit in a focused text control, having a row keep
+    /// its style and tracing the layout never do.
     pub(crate) fn may_move_facts(&self) -> bool {
         match self {
             Self::MarkBox { marks, .. } => marks.may_lay_out(),
@@ -264,8 +258,7 @@ impl LayoutChange {
             | Self::RecordLastSuccessfulPositionOptions
             | Self::RecordLastRememberedSizes { .. }
             | Self::ForgetRowsEnrolledToRememberTheirSize
-            | Self::PinNodeStyleRecordForHost { .. }
-            | Self::ReleaseNodeStyleRecordPinForHost { .. }
+            | Self::SetNodeKeepsStyle { .. }
             | Self::BeginLayoutTrace { .. }
             | Self::NameLayoutTraceOwners(_) => false,
             _ => true,
@@ -385,7 +378,10 @@ impl LayoutChange {
             Self::SetNodeNeedsCompositorAnimationFrame { node, kind, value } => {
                 arena.set_node_needs_compositor_animation_frame(node, kind, value);
             }
-            Self::SetNodeStyle { node, record, payloads } => {
+            Self::SetNodeStyle { node, style } => {
+                let record = host_record_identity(&style);
+                debug_assert_ne!(record, 0, "a record that is held keeps its slot");
+                let payloads = Some(LayoutStyleRef::of(style.computed_values().record_groups()));
                 let previous_record = arena.slot_is_live(node).then(|| arena.node_style_record(node));
                 if arena.slot_is_live(node) && arena.node_style_record_is_derived(node) {
                     arena.install_style_record_in_place_of_derived_style(node, record, payloads);
@@ -408,9 +404,7 @@ impl LayoutChange {
                     );
                 }
             }
-            Self::PinNodeStyleRecordForHost { node, record } => arena.pin_node_style_record_for_host(node, record),
-            Self::ReleaseNodeStyleRecordPinForHost { node } => arena.release_node_style_record_pin_for_host(node),
-            Self::SetBoxPresenceHost(host) => arena.set_box_presence_host(host),
+            Self::SetNodeKeepsStyle { node, keeps_style } => arena.set_node_keeps_style(node, keeps_style),
             Self::BeginLayoutTrace { tree_builds } => arena.layout_trace.begin(tree_builds),
             Self::NameLayoutTraceOwners(names) => arena.name_layout_trace_owners(names),
             Self::CounterStyles { tree_scope, scope } => arena.publish_counter_styles(tree_scope, scope),
@@ -562,8 +556,7 @@ pub(crate) fn relayout_users_of_font_lists(host: &DocumentHost, font_lists: Box<
     queue(host, LayoutChange::RelayoutUsersOfFontLists { font_lists });
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_needs_full_layout_tree_update(host: &DocumentHost) {
+pub(crate) fn set_needs_full_layout_tree_update(host: &DocumentHost) {
     queue(host, LayoutChange::SetNeedsFullLayoutTreeUpdate);
 }
 
@@ -760,8 +753,7 @@ pub(crate) fn set_math_attribute_facts(host: &DocumentHost, element: StyleNodeID
     );
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_node_flag(host: &DocumentHost, node: NodeSlotId, flag: NodeFlag, value: bool) {
+pub(crate) fn render_state_set_node_flag(host: &DocumentHost, node: NodeSlotId, flag: NodeFlag, value: bool) {
     queue(host, LayoutChange::SetNodeFlag { node, flag, value });
 }
 
@@ -791,10 +783,10 @@ mod tests {
         let freed = node.slot;
         arena
             .free_subtree(freed)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
         LayoutChange::SetNeedsLayoutUpdate { node: freed }
             .apply_owing(&mut arena)
-            .pay(&crate::stage::MainThread::for_test());
+            .pay(&mut crate::stage::MainThread::for_test());
         assert!(!arena.slot_is_live(freed));
     }
 
@@ -807,11 +799,11 @@ mod tests {
         assert!(!arena.node_needs_layout_update(node));
         LayoutChange::SetNeedsLayoutUpdate { node }
             .apply_owing(&mut arena)
-            .pay(&crate::stage::MainThread::for_test());
+            .pay(&mut crate::stage::MainThread::for_test());
         assert!(arena.node_needs_layout_update(node));
         arena
             .free_subtree(node)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            .tell_host(&crate::stage::MainThread::for_test());
     }
 
     #[test]
@@ -823,10 +815,10 @@ mod tests {
         let written = LayoutWrite::DropSubtree { root: child }.apply(&mut arena);
         assert!(written.was_attached);
         assert!(!arena.slot_is_live(child));
-        written.host_work.pay(&crate::stage::MainThread::for_test());
+        written.host_work.pay(&mut crate::stage::MainThread::for_test());
         let written = LayoutWrite::DropSubtree { root: parent }.apply(&mut arena);
         assert!(!written.was_attached);
-        written.host_work.pay(&crate::stage::MainThread::for_test());
+        written.host_work.pay(&mut crate::stage::MainThread::for_test());
         assert_eq!(arena.live_slot_count(), 0);
     }
 }

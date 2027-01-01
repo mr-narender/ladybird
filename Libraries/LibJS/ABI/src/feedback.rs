@@ -89,6 +89,10 @@ pub mod call_feedback_flags {
     /// function, or a native one. Without it, every callee of a polymorphic site was a closure of the first callee's
     /// function: a function with its code, but its own environment.
     pub const OTHER_FUNCTIONS: u8 = 1 << 5;
+    /// A builtin's argument did not always determine the same shape.
+    pub const NO_SINGLE_ARGUMENT_SHAPE: u8 = 1 << 6;
+    /// An enumeration argument needed more than its shape's default string properties.
+    pub const NON_DEFAULT_ARGUMENT_PROPERTIES: u8 = 1 << 7;
 }
 
 /// What a keyed access or an iteration saw of its keys and receivers.
@@ -118,6 +122,10 @@ pub mod keyed_feedback_bits {
     pub const TYPED_ARRAY_MASK: u32 = MAGICAL_LENGTH - (1 << TYPED_ARRAY_SHIFT);
     /// GetLength receivers with the array's magical length property.
     pub const MAGICAL_LENGTH: u32 = 1 << 24;
+    /// GetLength on a primitive string. This instruction records no keys, so it can share a bit with STRING_KEY.
+    pub const STRING_LENGTH: u32 = STRING_KEY;
+    /// Indexed accesses to shared packed elements. GetLength sees no index keys.
+    pub const SHARED_ELEMENTS: u32 = MAGICAL_LENGTH;
     pub const DIRECT_INDEXED_GETTER: u32 = 1 << 25;
 
     // The kinds of iterators that GetIterator got, in the keyed feedback slot it shares with the IteratorStep and
@@ -130,9 +138,12 @@ pub mod keyed_feedback_bits {
     pub const FAST_ARRAY_MODE: u32 = 1 << 31;
     pub const ITERATOR_KINDS_MASK: u32 =
         ARRAY_ITERATOR | MAP_ITERATOR | SET_ITERATOR | STRING_ITERATOR | OTHER_ITERATOR | FAST_ARRAY_MODE;
+    // GetIterator records no keys, so these bits can share space with the key kinds.
     /// GetIterator got an iterator that was the iterable itself, like an array iterator that a for-of loop iterates.
-    /// GetIterator records no keys, so this shares its bit with INT32_INDEX.
     pub const ITERATED_ITERATOR: u32 = 1 << 0;
+    /// Array iterators producing keys or entries instead of values.
+    pub const ARRAY_KEYS: u32 = 1 << 1;
+    pub const ARRAY_ENTRIES: u32 = 1 << 2;
 
     pub const fn typed_array_bit(kind: u8) -> u32 {
         1 << (TYPED_ARRAY_SHIFT + kind as u32)

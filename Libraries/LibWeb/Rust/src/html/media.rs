@@ -12,6 +12,7 @@
 
 use crate::dom::entry_node::EntryNode;
 use crate::html::media_controls::{self, MediaControls};
+use ak::{Generation, GenerationCounter};
 use core::cell::Cell;
 use core::cell::OnceCell;
 use core::cell::RefCell;
@@ -138,9 +139,10 @@ pub struct MediaCore {
     pub playback_manager: PlaybackManagerField,
     /// The MEDIA_* flags of the element.
     pub flags: Cell<u32>,
-    /// How many times the resource selection algorithm of the element reached its waiting step, or started over, which
-    /// tells one wait from the next. NB: Only compared for equality, with a wait whose task is still queued.
-    pub source_selection_wait_count: Cell<u32>,
+    /// Moves on as the resource selection algorithm of the element reaches its waiting step, or starts over, which tells
+    /// one wait from the next.
+    #[gc(untraced)]
+    pub source_selection_wait: GenerationCounter,
     /// The candidate of the resource selection algorithm of the element in its children mode, a source element child
     /// of the element, or null.
     /// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-algorithm
@@ -150,7 +152,8 @@ pub struct MediaCore {
     pub node_before_pointer: NodeMember,
     /// Which run of the resource selection algorithm of the element in its children mode is the one that goes on,
     /// where MEDIA_HAS_SOURCE_SELECTION says that one does.
-    pub source_selection: Cell<u32>,
+    #[gc(untraced)]
+    pub source_selection: GenerationCounter,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-networkstate
     pub network_state: Cell<u8>,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-readystate
@@ -201,10 +204,10 @@ impl RustPayload for MediaCore {
                 generation: Cell::new(0),
             },
             flags: Cell::new(MEDIA_INITIAL_FLAGS),
-            source_selection_wait_count: Cell::new(0),
+            source_selection_wait: GenerationCounter::new(),
             source_candidate: NodeMember::null(),
             node_before_pointer: NodeMember::null(),
-            source_selection: Cell::new(0),
+            source_selection: GenerationCounter::new(),
             network_state: Cell::new(NETWORK_EMPTY),
             ready_state: Cell::new(HAVE_NOTHING),
             error_code: Cell::new(MEDIA_ERROR_NONE),
@@ -244,7 +247,7 @@ pub(crate) struct MediaElementState {
     play_promises_held_for_kept_tasks: RefCell<HashMap<u64, Vec<PromiseMember>>>,
     next_held_play_promises_id: Cell<u64>,
     pub(super) remote_fetch_data: RefCell<Option<Rc<RemoteFetchData>>>,
-    pub(super) current_fetch_generation: Cell<u32>,
+    pub(super) current_fetch_generation: GenerationCounter,
     /// The steps that a failure of the resource fetch algorithm returns to, until one has.
     pub(super) failure_steps: Cell<Option<FailureSteps>>,
     pub(crate) selected_video_track: InterfaceObjectMember,
@@ -260,6 +263,11 @@ pub(crate) struct MediaElementState {
     pub(super) timeline_update_serial: Cell<u64>,
     pub(super) video_sink: VideoSinkState,
     playback_position_update_timer: OnceCell<NodeTimer>,
+    /// The ranges of the media timeline that were played, in order and apart from each other, without what was played
+    /// since playback last jumped.
+    played_ranges: RefCell<Vec<(f64, f64)>>,
+    /// The position that playback last jumped to, unless it is still jumping.
+    played_range_start: Cell<Option<f64>>,
 }
 
 /// The playback of the MediaStream that a media element plays, which the Rust bindings implement.
@@ -651,6 +659,9 @@ pub(crate) fn attribute_change_steps(
     _: Option<BorrowedString>,
     _: bool,
 ) {
+    if name.namespace().is_some() {
+        return;
+    }
     let local_name = name.local_name().raw_identity();
     if local_name == ak::fly_string_raw!("src") {
         // https://html.spec.whatwg.org/multipage/media.html#attr-media-src
@@ -670,7 +681,7 @@ pub(crate) fn attribute_change_steps(
         update_ended_attribute(main_thread, element);
     } else if local_name == ak::fly_string_raw!("preload") || local_name == ak::fly_string_raw!("autoplay") {
         preload_or_autoplay_attribute_changed(main_thread, element);
-    } else if name.namespace().is_none() && local_name == ak::fly_string_raw!("muted") {
+    } else if local_name == ak::fly_string_raw!("muted") {
         muted_attribute_changed(main_thread, element);
         media_controls::volume_state_changed(main_thread, element);
     }
@@ -907,6 +918,57 @@ pub(crate) fn current_playback_position(main_thread: &mut MainThread<'_>, elemen
         return 0.0;
     };
     playback_manager.current_time().to_seconds_f64()
+}
+
+/// Notes that playback goes on from `position` after a jump to there.
+pub(super) fn start_played_range(element: NodeRef, position: f64) {
+    media_core(&element)
+        .state
+        .ensure()
+        .played_range_start
+        .set(Some(position));
+}
+
+/// Adds what was played since playback last jumped, up to the position that `end` gives, to the played ranges of
+/// `element`.
+fn add_current_played_range(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    end: fn(&mut MainThread<'_>, NodeRef) -> f64,
+) {
+    let core = media_core(&element);
+    // NB: The clock can still show the old timestamp during a seek.
+    if core.has(MEDIA_SEEKING) || core.has(MEDIA_PLAYS_MEDIA_STREAM) || !has_playback_manager(main_thread, element) {
+        return;
+    }
+    let Some(start) = core.state.get().and_then(|state| state.played_range_start.get()) else {
+        return;
+    };
+    let end = end(main_thread, element).min(core.duration.get());
+    if end > start {
+        add_range(&mut core.state.ensure().played_ranges.borrow_mut(), (start, end));
+    }
+}
+
+/// Adds `range` to `ranges`, which stay in order and apart from each other.
+fn add_range(ranges: &mut Vec<(f64, f64)>, mut range: (f64, f64)) {
+    ranges.retain(|other| {
+        let is_apart = other.1 < range.0 || range.1 < other.0;
+        if !is_apart {
+            range = (range.0.min(other.0), range.1.max(other.1));
+        }
+        is_apart
+    });
+    let index = ranges.partition_point(|other| other.0 < range.0);
+    ranges.insert(index, range);
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#dom-media-played
+pub(crate) fn played_ranges(main_thread: &mut MainThread<'_>, element: NodeRef) -> Vec<(f64, f64)> {
+    // NB: The range ends at the currentTime that script sees, which stays the same while a task runs.
+    add_current_played_range(main_thread, element, current_time);
+    let state = media_core(&element).state.get();
+    state.map_or_else(Vec::new, |state| state.played_ranges.borrow().clone())
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#playing-the-media-resource:current-playback-position-13
@@ -1660,6 +1722,10 @@ fn seek_element(main_thread: &mut MainThread<'_>, element: NodeRef, playback_pos
     // NOTE: PlaybackManager will restart any ongoing seek, and only exit the seeking state once, so we don't need to
     //       check the seeking attribute here.
 
+    // NB: What was played up to here is not part of what is played after the seek.
+    add_current_played_range(main_thread, element, current_playback_position);
+    media_core(&element).state.ensure().played_range_start.set(None);
+
     // 4. Set the seeking IDL attribute to true.
     set_seeking(main_thread, element, true);
 
@@ -1671,7 +1737,15 @@ fn seek_element(main_thread: &mut MainThread<'_>, element: NodeRef, playback_pos
     // NOTE: We implement the async nature of seeking through PlaybackManager, and the steps here are implemented as
     //       options that define how PlaybackManager's seeking behaves.
 
-    // NB: Steps 5 through 9 are handled by PlaybackManager.
+    // NB: The rest of steps 5 through 9 is handled by PlaybackManager.
+
+    // 6. If the new playback position is later than the end of the media resource, then let it be the end of the media
+    //    resource instead.
+    // NB: The result of this is the other number where the duration is NaN.
+    let playback_position = playback_position.min(media_core(&element).duration.get());
+
+    // 7. If the new playback position is less than the earliest possible position, let it be that position instead.
+    let playback_position = playback_position.max(earliest_possible_position(main_thread, element));
 
     // 10. Queue a media element task given the media element to fire an event named seeking at the element.
     // NB: This happens once the playback manager has decided whether the seek goes ahead, in seek_decided().
@@ -1729,6 +1803,7 @@ fn seek_decided(main_thread: &mut MainThread<'_>, element: NodeRef, seek: bool) 
         //     move.
         let position = current_playback_position(main_thread, element);
         set_official_playback_position(main_thread, element, position);
+        start_played_range(element, position);
         return;
     }
 
@@ -1742,6 +1817,9 @@ fn finish_seeking_element(main_thread: &mut MainThread<'_>, element: NodeRef) {
 
     // 14. ⌛ Set the seeking IDL attribute to false.
     set_seeking(main_thread, element, false);
+
+    let position = current_playback_position(main_thread, element);
+    start_played_range(element, position);
 
     // NOTE: We deferred setting the current playback position until the async steps have completed.
     //       This fulfills step 11.
@@ -2208,6 +2286,10 @@ pub(super) fn forget_media_resource_specific_tracks(main_thread: &mut MainThread
     media_core(&element).playback_manager.clear();
     update_pending_activity(main_thread, element);
     media_core(&element).last_known_current_playback_position.set(f64::NAN);
+    if let Some(state) = media_core(&element).state.get() {
+        state.played_ranges.borrow_mut().clear();
+        state.played_range_start.set(None);
+    }
     start_or_stop_playback_position_update_timer(main_thread, element);
     update_screen_wake_lock(main_thread, element);
 
@@ -2413,13 +2495,11 @@ fn select_resource_in_stable_state(main_thread: &mut MainThread<'_>, element: No
             //     insertions and removals of the node after pointer need nothing more. Removals of the node before
             //     pointer are reported to source_element_child_removed().
             let core = media_core(&element);
-            let selection = core.source_selection.get().wrapping_add(1);
-            core.source_selection.set(selection);
+            core.source_selection.advance();
             core.set(MEDIA_HAS_SOURCE_SELECTION, true);
             core.set(MEDIA_SOURCE_SELECTION_IS_WAITING, false);
             // NB: So that no wait of an earlier run of the algorithm is taken for one of this run.
-            core.source_selection_wait_count
-                .set(core.source_selection_wait_count.get().wrapping_add(1));
+            core.source_selection_wait.advance();
             core.source_candidate.set(Some(candidate.pointer()));
             core.node_before_pointer.set(Some(candidate.pointer()));
             process_candidate(main_thread, element);
@@ -2520,9 +2600,9 @@ fn node_after_pointer(element: NodeRef) -> Option<NodeRef> {
 
 /// Whether `selection` names the run of the resource selection algorithm of `element` in its children mode that goes
 /// on, which a later run of the media element load algorithm replaces.
-fn is_current_source_selection(element: &NodeRef, selection: u32) -> bool {
+fn is_current_source_selection(element: &NodeRef, selection: Generation) -> bool {
     let core = media_core(element);
-    core.has(MEDIA_HAS_SOURCE_SELECTION) && core.source_selection.get() == selection
+    core.has(MEDIA_HAS_SOURCE_SELECTION) && core.source_selection.current() == selection
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#dom-navigator-canplaytype
@@ -2561,7 +2641,7 @@ pub(crate) fn can_play_type(r#type: Utf16StringUnits<'_>) -> MediaSupport {
 /// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-algorithm
 fn process_candidate(main_thread: &mut MainThread<'_>, element: NodeRef) {
     let candidate = source_candidate(&element).expect("the resource selection algorithm processes a candidate");
-    let selection = media_core(&element).source_selection.get();
+    let selection = media_core(&element).source_selection.current();
 
     // 2. ⌛ Process candidate: If candidate does not have a src attribute, or if its src attribute's value is the empty
     //    string, then end the synchronous section, and jump down to the failed with elements step below.
@@ -2610,7 +2690,7 @@ fn process_candidate(main_thread: &mut MainThread<'_>, element: NodeRef) {
 /// The failed with elements step of the resource selection algorithm of `element`, for the run of the algorithm that
 /// `selection` names.
 /// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-algorithm
-pub(super) fn failed_with_elements(main_thread: &mut MainThread<'_>, element: NodeRef, selection: u32) {
+pub(super) fn failed_with_elements(main_thread: &mut MainThread<'_>, element: NodeRef, selection: Generation) {
     // 9. Failed with elements: If candidate is not null, then queue a media element task given the media element to
     //    fire an event named error at candidate.
     // NB: The steps after this one run in that same task (see the FIXME in continue_after_failure()), so it's queued
@@ -2715,8 +2795,8 @@ fn waiting(main_thread: &mut MainThread<'_>, element: NodeRef) {
     // NB: Only if this same wait still goes on when the task runs: Once it ends, the fetch it went on to start
     //     delays the load event, and a later wait queues a task of its own.
     let core = media_core(&element);
-    let wait = core.source_selection_wait_count.get().wrapping_add(1);
-    core.source_selection_wait_count.set(wait);
+    core.source_selection_wait.advance();
+    let wait = core.source_selection_wait.current();
     queue_a_media_element_task(
         main_thread,
         element,
@@ -2725,7 +2805,7 @@ fn waiting(main_thread: &mut MainThread<'_>, element: NodeRef) {
             let core = media_core(&element);
             if core.has(MEDIA_HAS_SOURCE_SELECTION)
                 && core.has(MEDIA_SOURCE_SELECTION_IS_WAITING)
-                && core.source_selection_wait_count.get() == wait
+                && core.source_selection_wait.current() == wait
             {
                 set_delaying_the_load_event(main_thread, element, false);
             }
@@ -2775,7 +2855,7 @@ pub(super) fn process_next_candidate(main_thread: &mut MainThread<'_>, element: 
 
     // NB: The pointer itself is still kept in place synchronously, by source_element_child_removed(). Each change
     //     queues a task of its own, and once one task has resumed the selection, the rest find it no longer waiting.
-    let selection = media_core(&element).source_selection.get();
+    let selection = media_core(&element).source_selection.current();
     queue_a_media_element_task(
         main_thread,
         element,

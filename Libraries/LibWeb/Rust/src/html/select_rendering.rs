@@ -31,6 +31,7 @@ use crate::dom::document::is_fully_active;
 use crate::dom::element::as_element;
 use crate::dom::element_factory;
 use crate::dom::element_factory::CreatedElementName;
+use crate::dom::element_steps::ActivationEventTarget;
 use crate::dom::element_steps::ChildrenChangeKind;
 use crate::dom::element_visibility::is_being_rendered;
 use crate::dom::event::EventRef;
@@ -596,7 +597,8 @@ fn update_list_box(main_thread: &mut MainThread<'_>, select: NodeRef) {
                     core.list_box_options.push(child);
                 }
                 NodeClassId::HTMLHRElement => assigned.push(child),
-                NodeClassId::HTMLOptGroupElement => {
+                NodeClassId::HTMLButtonElement => {}
+                _ if child.is_element() => {
                     assigned.push(child);
                     let mut node = child.first_child();
                     while let Some(current) = node {
@@ -773,7 +775,7 @@ fn request_the_picker(main_thread: &mut MainThread<'_>, select: NodeRef) -> bool
 }
 
 /// Closes the drop-down box of `select`, where it's open, without a choice.
-fn close_the_picker(main_thread: &mut MainThread<'_>, select: NodeRef) {
+pub(crate) fn close_the_picker(main_thread: &mut MainThread<'_>, select: NodeRef) {
     if !select::has_flag(select, SELECT_IS_OPEN) {
         return;
     }
@@ -816,7 +818,7 @@ pub(crate) fn show_picker(main_thread: &mut MainThread<'_>, select: NodeRef) -> 
 
     // 2. If this's relevant settings object's origin is not same origin with this's relevant settings object's
     //    top-level origin, and this is a select element, then throw a "SecurityError" DOMException.
-    if !window_hooks::is_same_origin_with_top_level_origin(main_thread, select) {
+    if !window_hooks::is_same_origin_with_top_level_origin(select) {
         return Err(ShowPickerException {
             name: "SecurityError",
             message: "Cross origin pickers are not allowed",
@@ -855,7 +857,12 @@ pub(crate) fn handle_dropdown_mousedown(main_thread: &mut MainThread<'_>, select
 }
 
 /// The activation behavior of select elements.
-pub(crate) fn activation_behavior(main_thread: &mut MainThread<'_>, select: NodeRef, event: EventRef, _: bool) {
+pub(crate) fn activation_behavior(
+    main_thread: &mut MainThread<'_>,
+    select: NodeRef,
+    event: EventRef,
+    _: ActivationEventTarget,
+) {
     // NB: A list box shows its options in place, and is interacted with there.
     if select::renders_as_list_box(main_thread, select) {
         return;

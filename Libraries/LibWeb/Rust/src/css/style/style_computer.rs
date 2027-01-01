@@ -11,25 +11,26 @@
 use super::arrivals::queue_change_of_document;
 use super::boundary::StyleChange;
 use super::bridge::{
-    AnimationOverlayPublication, AnimationOverlayPublicationInput, ElementRecordDemand, FfiDemandedPseudoElement,
-    PseudoElementRecordDemand, animation_working_set_changes_installed_style, host_record_identity,
+    AnimationOverlayPublication, AnimationOverlayPublicationInput, ElementRecordDemand, PseudoElementRecordDemand,
+    animation_working_set_changes_installed_style, demanded_pseudo_element, host_record_identity,
     publish_sampled_animation_overlays_in_engine, retain_host_record,
 };
 use super::computed_style_read::{display_is_none, has_animated_overlay, is_in_display_none_subtree};
 use super::custom_property_environments::environment_identity;
 use super::document_style::{
     is_in_style_stabilization_epoch, is_in_style_stabilization_feedback_epoch,
-    note_animated_custom_properties_moved_in_stabilization_epoch, transition_generation,
+    note_animated_custom_properties_moved_in_stabilization_epoch, supported_color_scheme_codes,
+    timeline_declarations_generation, transition_generation,
 };
 use super::engine_calls::{
     EngineWrite, answer_element_record_demand, answer_pseudo_element_record_demand,
     element_custom_property_environments, queue, with_engine,
 };
 use super::fast_hash::FastMap;
+use super::font_computer::font_computer_hooks;
 use super::index::StyleAtomID;
 use super::input_types::{STYLE_REACTION_PUBLISHED_STYLE, STYLE_REACTION_RECOMPUTE_STYLE};
 use super::pipeline::Record;
-use super::scope_sheets::layout_node_arena_host;
 use super::sheet_input;
 use super::style_nodes::node_for_style_node;
 use super::{StyleNodeID, StyleRecordView, TransitionBaseline, TransitionBaselines};
@@ -54,29 +55,31 @@ use crate::css::animated_overlay::{
     animated_overlay_animates_over_record, animated_overlay_may_read_custom_properties,
 };
 use crate::css::animation::KeyframeStores;
-use crate::css::css_pixels::FfiCssPixelRect;
+use crate::css::css_pixels::{CssPixels, FIXED_POINT_DENOMINATOR, FfiCssPixelRect};
 use crate::css::custom_properties::{CustomPropertyRegistry, CustomPropertyStore};
 use crate::css::media_features::{FfiViewportSize, MediaFeatureEnvironment};
 use crate::css::property_metadata::property_id;
 use crate::css::style::effect_descriptions::PublishedEffect;
+use crate::css::style::sheet_input::host_if_made;
 use crate::css::style_compute::{
-    self, AnimationSampleInput, AnimationWorkingSet, CssKeyframeValues, FfiStyleComputationEnvironment,
-    HostAnimationSampleOutcome, HostAnimationSampleResult, HostSampledEffects, SUBSTITUTION_MARK_ATTR,
-    SUBSTITUTION_MARK_CUSTOM_FUNCTION, SUBSTITUTION_MARK_IF, finalize_animated_box_type_of,
+    self, AnimationSampleInput, AnimationWorkingSet, CssKeyframeValues, FfiEffectiveColorSchemeInput,
+    FfiStyleComputationEnvironment, HostAnimationSampleOutcome, HostAnimationSampleResult, HostSampledEffects,
+    SUBSTITUTION_MARK_ATTR, SUBSTITUTION_MARK_CUSTOM_FUNCTION, SUBSTITUTION_MARK_IF, finalize_animated_box_type_of,
     style_records_compute_alike, working_set_current_color,
 };
 use crate::css::style_value::RetainedStyleValueData;
 use crate::css::transition::{FfiTransitionInput, has_matching_transition_entries};
 use crate::dom::abstract_element::AbstractElement;
 use crate::dom::cssom_view::{document_element, forced_read, host_of};
-use crate::dom::document::current_high_resolution_time;
+use crate::dom::document::{
+    current_high_resolution_time, device_pixels_per_css_pixel_for_style, request_rendering_update,
+};
 use crate::dom::element_style::{
     invalidate_descendant_styles_depending_on_style_container_query, record_engine_container_query_effects,
     set_style_uses_attr_css_function, set_style_uses_custom_function, set_style_uses_if_css_function,
     set_style_uses_tree_counting_function,
 };
 use crate::dom::entry_node::EntryNode;
-use crate::dom::event_listeners::request_rendering_update;
 use crate::dom::node::NodeCell;
 use crate::dom::node_object_hooks::with_temporary_execution_context;
 use crate::dom::node_ref::NodeRef;
@@ -89,36 +92,66 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+// FIXME: This value should be configurable by the user.
+pub(crate) const DEFAULT_USER_FONT_SIZE: CssPixels = CssPixels::from_raw(16 * FIXED_POINT_DENOMINATOR);
+
 unsafe extern "C" {
-    fn web_css_timeline_declarations_generation(document: &NodeCell) -> u64;
     /// Whether the event loop is updating the rendering of `document`, or has an update of it in flight.
     fn web_css_is_in_rendering_update(document: &NodeCell) -> bool;
-    /// Runs `run` with the document's side of the environment that styles compute in, which lives for the call.
-    fn web_css_with_style_computation_environment(
-        document: &NodeCell,
-        context: *mut c_void,
-        run: unsafe extern "C" fn(context: *mut c_void, environment: &FfiStyleComputationEnvironment),
-    );
+    fn web_css_preferred_color_scheme(document: &NodeCell) -> u8;
 }
 
-fn with_style_computation_environment<R, F: FnOnce(&FfiStyleComputationEnvironment) -> R>(
+/// The PreferredColorScheme code of the color scheme that the page of `document` prefers.
+pub(crate) fn preferred_color_scheme(document: NodeRef) -> u8 {
+    // SAFETY: The document is live.
+    unsafe { web_css_preferred_color_scheme(document.cell()) }
+}
+
+/// Runs `run` with the document's side of the environment that styles compute in.
+fn with_style_computation_environment<R>(
     document: NodeRef,
-    run: F,
+    run: impl FnOnce(&FfiStyleComputationEnvironment) -> R,
 ) -> R {
-    unsafe extern "C" fn run_once<R, F: FnOnce(&FfiStyleComputationEnvironment) -> R>(
-        context: *mut c_void,
-        environment: &FfiStyleComputationEnvironment,
-    ) {
-        // SAFETY: The context is the closure and the result below, which outlive the call.
-        let (run, result) = unsafe { &mut *context.cast::<(Option<F>, Option<R>)>() };
-        *result = Some((run.take().expect("the environment is lent once"))(environment));
-    }
-    let mut context = (Some(run), None);
-    // SAFETY: The document is live, and C++ runs `run_once` with the context before it returns.
-    unsafe {
-        web_css_with_style_computation_environment(document.cell(), (&raw mut context).cast(), run_once::<R, F>);
-    }
-    context.1.expect("the environment was lent")
+    let supported_schemes = supported_color_scheme_codes(document);
+    let supported_scheme_codes = supported_schemes.as_deref().unwrap_or_default();
+    let base_url = document.document_object().borrow_base_url();
+    let base_url = base_url.as_str();
+    run(&FfiStyleComputationEnvironment {
+        document_base_url: base_url.as_ptr(),
+        document_base_url_length: base_url.len(),
+        ..FfiStyleComputationEnvironment::outside_an_element(
+            FfiEffectiveColorSchemeInput {
+                preferred_color_scheme: preferred_color_scheme(document),
+                has_document_supported_schemes: supported_schemes.is_some(),
+                document_supported_scheme_codes: supported_scheme_codes.as_ptr(),
+                document_supported_scheme_count: supported_scheme_codes.len(),
+            },
+            device_pixels_per_css_pixel_for_style(document),
+        )
+    })
+}
+
+/// Interns the document's own style, the viewport's, which no element holds.
+pub(crate) fn intern_document_style(
+    main_thread: &mut MainThread<'_>,
+    host: &DocumentHost,
+    read: &BegunRead,
+    document: NodeRef,
+) -> Option<u64> {
+    let node = document
+        .style_node_id()
+        .expect("a document whose layout is updated has a style node");
+    let intern = || {
+        let record = with_style_computation_environment(document, |environment| {
+            style_compute::intern_document_style(host, read, environment, node)
+        });
+        (record != 0).then_some(record)
+    };
+    intern().or_else(|| {
+        // The engine resolves the document style's font, so a document never styled gives it its fonts first.
+        (font_computer_hooks(main_thread).publish)(document.cell());
+        intern()
+    })
 }
 
 pub(super) fn custom_property_registry(document: NodeRef) -> Arc<CustomPropertyRegistry> {
@@ -512,8 +545,7 @@ pub(super) fn media_features_for_style_update(document: NodeRef) -> *const Media
 }
 
 /// The engine keeps every style record it holds until the outermost epoch of `host` ends.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_begin_style_record_view_epoch(host: &DocumentHost) {
+pub(crate) fn style_engine_begin_style_record_view_epoch(host: &DocumentHost) {
     let depth = &host.engine_memo().style_computer.style_record_view_epoch_depth;
     depth.set(depth.get() + 1);
     if depth.get() == 1 {
@@ -521,8 +553,7 @@ pub extern "C" fn style_engine_begin_style_record_view_epoch(host: &DocumentHost
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_end_style_record_view_epoch(host: &DocumentHost) {
+pub(crate) fn style_engine_end_style_record_view_epoch(host: &DocumentHost) {
     let depth = &host.engine_memo().style_computer.style_record_view_epoch_depth;
     assert!(depth.get() > 0);
     depth.set(depth.get() - 1);
@@ -879,7 +910,7 @@ pub(crate) fn compute_css_keyframe_values(
     resource_context: Option<ResourceContext>,
 ) -> Option<CssKeyframeValues> {
     let style = target.held_style(main_thread)?;
-    let host = layout_node_arena_host(target.element.document(), true)?;
+    let host = sheet_input::host_of(target.element.document());
     let read = host.begun_read_of_script_call(forced_read());
     let working_set = AnimationWorkingSet::over(&style);
     let purpose = AnimationSamplePurpose::KeyframeReflection;
@@ -1030,15 +1061,13 @@ pub(crate) fn apply_settled_animation_plan(main_thread: &MainThread<'_>, read: &
         .is_some_and(|animations| !animations.css_animations(slot).is_empty());
     let pseudo_kind = target.pseudo_element_for_host();
     let apply = |definitions: &[_], in_display_none_subtree| {
-        // SAFETY: The document is live.
-        let generation = unsafe { web_css_timeline_declarations_generation(element.document().cell()) };
         let animations = ensure_element_animations(element).as_ptr();
         let owner = owning_element(target);
         let style_engine = Some(StyleEngineTarget { host, node });
         AnimationRoots::scope(|roots| {
             let application = CssAnimationApplication {
                 roots,
-                timeline_declarations_generation: generation,
+                timeline_declarations_generation: timeline_declarations_generation(element.document()),
             };
             // SAFETY: The lists are those of the live element, to which nothing holds a reference, and the plan keeps
             //         what the definitions name alive.
@@ -1239,7 +1268,7 @@ pub(super) fn sample_transition_step_for_installed_record(
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_css_adopt_lane_transitions(document: EntryNode<'_>) {
     let (mut main_thread, document) = document.enter();
-    let Some(host) = layout_node_arena_host(document, false) else {
+    let Some(host) = host_if_made(document) else {
         return;
     };
     let generation = transition_generation(document);
@@ -1362,7 +1391,7 @@ fn start_needed_transitions(
         if outcome.started_transitions {
             // NB: Construction does not invalidate animated style because the effects were just evaluated. Request the
             //     first animation frame directly so timeline updates can schedule subsequent animated style updates.
-            request_rendering_update(main_thread, document);
+            request_rendering_update(document);
             if !needed_animated_style_update {
                 clear_needs_animated_style_update(document);
             }
@@ -1396,7 +1425,7 @@ fn starting_style(
     let answer = match target.pseudo_element {
         // The engine holds the pseudo-element's starting style until its next read of the pseudo-element.
         Some(pseudo_element) => {
-            let demanded = FfiDemandedPseudoElement::from_raw(u32::from(pseudo_element))?;
+            let demanded = demanded_pseudo_element(pseudo_element)?;
             let demand = PseudoElementRecordDemand::StartingStyle;
             answer_pseudo_element_record_demand(host, read, node, demand, demanded, StyleAtomID(0))
         }

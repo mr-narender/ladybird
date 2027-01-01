@@ -16,7 +16,6 @@ use super::tree::StyleNodeID;
 use crate::css::custom_properties::{CustomPropertyRegistry, retain_custom_property_registry};
 use crate::css::media_features::MediaFeatureEnvironment;
 use crate::css::rule::CompiledFunction;
-use crate::painting::ffi::FfiFlightBlocker;
 use crate::painting::recording_slot::FlightLicense;
 use crate::render_state::{BegunRead, DocumentHost, FrameJob, RenderState, TaskBoundary, fly};
 use std::sync::Arc;
@@ -297,14 +296,6 @@ fn verify_installed_styles(
     }
 }
 
-/// Runs a style job for the transaction of the style engine of `host`, which has no document, under `root`.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_run_style_update(host: &DocumentHost, read: &BegunRead, root: u32) {
-    let root = StyleNodeID::from_raw(root).expect("the host names the root");
-    // SAFETY: The inputs borrow nothing.
-    unsafe { run_style_job(host, read, root, FfiDocumentStyleComputationInputs::default()) };
-}
-
 /// Runs a style job for the transaction under `root`, and answers what the host reads of its reactions, which stays
 /// valid until the host ends the transaction.
 ///
@@ -349,11 +340,8 @@ pub(super) unsafe fn let_style_job_fly(
     host: &DocumentHost,
     root: StyleNodeID,
     computation_inputs: FfiDocumentStyleComputationInputs,
-    blocker: FfiFlightBlocker,
+    license: &FlightLicense,
 ) -> bool {
-    let Some(license) = FlightLicense::for_blocker(blocker) else {
-        return false;
-    };
     if host.has_flown_style() {
         return false;
     }
@@ -364,7 +352,7 @@ pub(super) unsafe fn let_style_job_fly(
         flies: true,
     };
     host.keep_style_inputs(root, Arc::clone(&job.computation_inputs));
-    fly(host, FrameJob::Style(job), &license);
+    fly(host, FrameJob::Style(job), license);
     true
 }
 

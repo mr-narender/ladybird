@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 
 use super::document::{UpdateLayoutReason, update_layout};
 use super::element_steps;
-use super::element_steps::ActivationBehaviorStep;
+use super::element_steps::{ActivationBehaviorStep, ActivationEventTarget};
 use super::event::EVENT_PHASE_AT_TARGET;
 use super::event::EVENT_PHASE_BUBBLING;
 use super::event::EVENT_PHASE_CAPTURING;
@@ -27,7 +27,6 @@ use super::event::EventCore;
 use super::event::EventKind;
 use super::event::EventPathItem;
 use super::event::EventRef;
-use super::event_handlers::WindowOfDocument;
 use super::event_listeners;
 use super::event_listeners::ClonedListeners;
 use super::event_listeners::EventListenerRef;
@@ -37,15 +36,12 @@ use super::event_listeners::with_cloned_listeners;
 use super::event_target::EventTargetCell;
 use super::event_target::EventTargetMember;
 use super::event_target::EventTargetRef;
-use super::event_target::RawEventTargetRef;
-use super::event_target::RawNullableEventTargetRef;
 use super::event_target::RustEventTargetCore;
 use super::node::NodeCell;
 use super::node_class::NODE_CLASS_HAS_ACTIVATION_BEHAVIOR;
 use super::node_class::NodeClassId;
 use super::node_core::NodeType;
 use super::node_ref::NodeRef;
-use super::node_ref::RawNodeRef;
 use super::trace::InterfaceObjectRef;
 use crate::animations::animation::AnimationRecordRef;
 use crate::animations::pending_animation_events::FfiPendingAnimationEvent;
@@ -268,13 +264,6 @@ impl EventTimingEntry {
     }
 }
 
-unsafe extern "C" {
-    /// See [`window_of_document`].
-    fn web_dom_window_of_document(document: RawNodeRef, which: WindowOfDocument) -> RawNullableEventTargetRef;
-    /// See [`relevant_window`].
-    fn web_dom_relevant_window_of_event_target(target: RawEventTargetRef) -> RawNullableEventTargetRef;
-}
-
 /// The type of a focus event, https://html.spec.whatwg.org/multipage/interaction.html#fire-a-focus-event
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -456,7 +445,7 @@ pub(crate) fn fire_an_event(
 pub(crate) fn fire_an_event_at_the_window(main_thread: &mut MainThread<'_>, document: NodeRef, event_type: usize) {
     // NB: The event stays on the stack while listeners run, which keeps it alive.
     let event = create_event(main_thread, event_type, 0);
-    let window = relevant_window(main_thread, document.into()).expect("the document has a Window");
+    let window = document.relevant_window().expect("the document has a Window");
     let mut legacy_output_did_listeners_throw = false;
     dispatch_event(
         main_thread,
@@ -475,7 +464,7 @@ pub(crate) fn fire_an_event_at_the_window(main_thread: &mut MainThread<'_>, docu
 pub(crate) fn fire_beforeunload_event(main_thread: &mut MainThread<'_>, document: NodeRef) -> bool {
     // NB: The event stays on the stack while listeners run, which keeps it alive.
     let event = (hooks(main_thread).create_beforeunload_event)();
-    let window = relevant_window(main_thread, document.into()).expect("the document has a Window");
+    let window = document.relevant_window().expect("the document has a Window");
     dispatch_event_at(main_thread, event, window).not_canceled
         && (hooks(main_thread).beforeunload_return_value_is_empty)(event.cell())
 }
@@ -567,9 +556,9 @@ pub(crate) fn fire_focus_event(
         (hooks(main_thread).create_focus_event)(node.cell(), event_type, related_target.as_ref().map(NodeRef::cell));
     let target = match at {
         FocusEventAt::Node => EventTargetRef::from(node),
-        FocusEventAt::RelevantGlobalObject => {
-            relevant_window(main_thread, node.into()).expect("the relevant global object of a document is a Window")
-        }
+        FocusEventAt::RelevantGlobalObject => node
+            .relevant_window()
+            .expect("the relevant global object of a document is a Window"),
     };
     dispatch_event_at(main_thread, event, target);
 }
@@ -803,32 +792,19 @@ pub(super) fn add_event_handler_listener(
     (hooks(main_thread).add_event_handler_listener)(target.cell(), name, value, other_world)
 }
 
-/// The Window of `document` that `which` asks for, if any, which C++ keeps.
-///
-/// Runs no script, and leaves the tree as it is.
-pub(crate) fn window_of_document(
-    _main_thread: &mut MainThread<'_>,
-    document: NodeRef,
-    which: WindowOfDocument,
-) -> Option<EventTargetRef> {
-    // SAFETY: The callback is called on the main thread with a live document.
-    unsafe { web_dom_window_of_document(document, which) }.into()
-}
-
-/// The relevant global object of `target`, if `target` is a node or a Window and that is a Window, which C++ keeps.
-///
-/// Runs no script, and leaves the tree as it is.
-pub(crate) fn relevant_window(_main_thread: &mut MainThread<'_>, target: EventTargetRef) -> Option<EventTargetRef> {
-    // SAFETY: The function is called on the main thread with a live target.
-    unsafe { web_dom_relevant_window_of_event_target(target) }.into()
+/// The relevant global object of `target`, if `target` is a node or a Window and that is a Window.
+pub(crate) fn relevant_window(target: EventTargetRef) -> Option<EventTargetRef> {
+    match target.as_node() {
+        Some(node) => node.document().relevant_window(),
+        None => Some(target).filter(EventTargetRef::is_window),
+    }
 }
 
 /// The document whose base URL is the API base URL of the relevant settings object of `document`: the associated
 /// Document of its relevant global object.
 pub(crate) fn document_with_api_base_url(document: NodeRef) -> NodeRef {
-    // SAFETY: The document is live.
-    let window: Option<EventTargetRef> = unsafe { web_dom_relevant_window_of_event_target(document.into()) }.into();
-    window
+    document
+        .relevant_window()
         .and_then(|window| WindowCore::of_event_target(&window).associated_document())
         .expect("the relevant global object of a document is a Window")
 }
@@ -984,20 +960,57 @@ fn link_activation_target_above_button(
     None
 }
 
-/// The activation target of `event` once its listeners have run, for `activation_target`: a link that contains a
-/// button that neither submits nor resets a form as the activation target is, as other browsers have it.
+/// The first activation target above `node` in the path of `event`, if any.
+///
+/// Runs no script, and leaves the tree as it is.
+fn activation_target_above(
+    main_thread: &mut MainThread<'_>,
+    event: EventRef,
+    node: NodeRef,
+) -> Option<ActivationTarget> {
+    // SAFETY: The event's path keeps the targets of its items alive.
+    let targets: Vec<EventTargetRef> = event
+        .core()
+        .path()
+        .items()
+        .iter()
+        .map(|item| unsafe { item.invocation_target() })
+        .collect();
+    targets
+        .into_iter()
+        .skip_while(|target| target.as_node() != Some(node))
+        .skip(1)
+        .find_map(|target| as_activation_target(main_thread, target))
+}
+
+/// The activation target of `event` once its listeners have run, for `activation_target`: what contains a label without
+/// a labeled control, or a link that contains a button that neither submits nor resets a form as the activation target
+/// is, as other browsers have it.
 ///
 /// Runs no script, and leaves the tree as it is.
 fn activation_target_after_listeners(
     main_thread: &mut MainThread<'_>,
     event: EventRef,
-    activation_target: ActivationTarget,
+    mut activation_target: ActivationTarget,
 ) -> ActivationTarget {
-    let button = activation_target.node;
-    if !is_button(button) {
+    if !event.core().bubbles() {
         return activation_target;
     }
-    if !event.core().bubbles() {
+    // INTEROP: A label without a labeled control has nothing to activate. In other engines, a click on one activates
+    //          the button or the link that the label is in. A label around it does nothing, as the label in it is
+    //          interactive content.
+    if activation_target.node.class_id() == NodeClassId::HTMLLabelElement
+        && label::control(main_thread, activation_target.node).is_none()
+        && let Some(target_above) = activation_target_above(main_thread, event, activation_target.node)
+        && target_above.node.class_id() != NodeClassId::HTMLLabelElement
+        // NB: It is too late to run the legacy-pre-activation behavior of a target, such as a checkbox that a script
+        //     put the label in.
+        && element_steps::legacy_activation_behaviors(target_above.node.class_id()).is_none()
+    {
+        activation_target = target_above;
+    }
+    let button = activation_target.node;
+    if !is_button(button) {
         return activation_target;
     }
     let Some(link_activation_target) = link_activation_target_above_button(main_thread, event, button) else {
@@ -1031,14 +1044,9 @@ fn run_activation_behavior(
     main_thread: &mut MainThread<'_>,
     event: EventRef,
     activation_target: ActivationTarget,
-    is_interactive_label_descendant: bool,
+    event_target: ActivationEventTarget,
 ) {
-    (activation_target.activation_behavior)(
-        main_thread,
-        activation_target.node,
-        event,
-        is_interactive_label_descendant,
-    );
+    (activation_target.activation_behavior)(main_thread, activation_target.node, event, event_target);
 }
 
 /// Step 12.2 of dispatching an event: runs `activation_target`'s legacy-canceled-activation behavior, if it has one.
@@ -1269,7 +1277,8 @@ pub(crate) fn dispatch(
 
     // 3. Let activationTarget be null.
     let mut activation_target: Option<ActivationTarget> = None;
-    // NB: Labels need the click target relative to their tree, even after dispatch retargets or clears event.target.
+    let mut target_is_input_without_activation_behavior = false;
+    // NB: Activation behaviors need the click target relative to their tree, even after dispatch retargets or clears event.target.
     let mut activation_event_target = target;
     let mut is_interactive_label_descendant = false;
 
@@ -1350,9 +1359,13 @@ pub(crate) fn dispatch(
         // NB: C++ tells whether it is, see DISPATCH_IS_ACTIVATION_EVENT.
 
         // 5. If isActivationEvent is true and target has activation behavior, then set activationTarget to target.
-        if is_activation_event && let Some(target_as_activation_target) = as_activation_target(main_thread, target) {
-            activation_target = Some(target_as_activation_target);
-            activation_event_target = target;
+        if is_activation_event {
+            if let Some(target_as_activation_target) = as_activation_target(main_thread, target) {
+                activation_target = Some(target_as_activation_target);
+                activation_event_target = target;
+            } else {
+                target_is_input_without_activation_behavior = target.class_id() == NodeClassId::HTMLInputElement;
+            }
         }
 
         // 6. Let slottable be target, if target is a slottable and is assigned, and null otherwise.
@@ -1575,9 +1588,9 @@ pub(crate) fn dispatch(
         }
     }
 
-    // INTEROP: Buttons inside links that neither submit nor reset a form allow the link's default action. Check after
-    //          event listeners have run, since a click listener can give the button a submit, reset, command, or
-    //          popover action.
+    // INTEROP: Buttons inside links that neither submit nor reset a form allow the link's default action, and labels
+    //          without a labeled control that of what they are in. Check after event listeners have run, since a click
+    //          listener can give the button a submit, reset, command, or popover action, or the label a control.
     if let Some(current_activation_target) = activation_target {
         let new_activation_target = activation_target_after_listeners(main_thread, event, current_activation_target);
         // NB: An input that leaves its activation to the link runs neither its activation behavior nor its
@@ -1587,6 +1600,21 @@ pub(crate) fn dispatch(
             forget_legacy_pre_activation_state(node);
         }
         activation_target = Some(new_activation_target);
+    }
+
+    // INTEROP: An input button has no activation behavior, so that what it is in can have it, but a click listener can
+    //          make it a submit button, for example, which then has its own.
+    // NB: For anything but a button, such as a checkbox, it is too late to run the legacy-pre-activation behavior.
+    if target_is_input_without_activation_behavior
+        && let Some(target_as_activation_target) = as_activation_target(main_thread, target)
+        && is_button(target_as_activation_target.node)
+    {
+        activation_target = Some(activation_target_after_listeners(
+            main_thread,
+            event,
+            target_as_activation_target,
+        ));
+        activation_event_target = target;
     }
 
     // NB: The last target of the event, which finalizing event timing uses, is cleared by the next steps.
@@ -1630,7 +1658,11 @@ pub(crate) fn dispatch(
     if let Some(activation_target) = activation_target {
         // 1. If event's canceled flag is unset, then run activationTarget's activation behavior with event.
         if !event.core().canceled() {
-            run_activation_behavior(main_thread, event, activation_target, is_interactive_label_descendant);
+            let event_target = ActivationEventTarget {
+                node: activation_event_target.as_node(),
+                is_interactive_label_descendant,
+            };
+            run_activation_behavior(main_thread, event, activation_target, event_target);
         }
         // 2. Otherwise, if activationTarget has legacy-canceled-activation behavior, then run activationTarget's
         //    legacy-canceled-activation behavior.
@@ -2043,7 +2075,7 @@ pub(crate) fn dispatch_event(
     // target's relevant global object's has dispatched scroll event to true.
     if is_trusted
         && event_type == SCROLL
-        && let Some(window) = relevant_window(main_thread, target)
+        && let Some(window) = relevant_window(target)
     {
         WindowCore::of_event_target(&window).set_has_dispatched_scroll_event();
     }
@@ -2052,7 +2084,7 @@ pub(crate) fn dispatch_event(
     // NB: The timing entry and its Window stay on the stack while listeners run, which keeps them alive.
     let mut timing: Option<(EventTimingEntry, EventTargetRef)> = None;
     if is_considered_for_event_timing(event)
-        && let Some(timing_window) = relevant_window(main_thread, target)
+        && let Some(timing_window) = relevant_window(target)
     {
         // 1. Let interactionId be the result of computing interactionId given event.
         // 2. Let timingEntry be the result of initializing event timing given event, the current high resolution time,
@@ -2118,7 +2150,7 @@ pub(crate) fn dispatch_event(
         // 1. If timingEntry is null, then return.
         // 2. Let relevantGlobal be target's relevant global object.
         // 3. If relevantGlobal does not implement Window, return.
-        if let Some(relevant_global) = relevant_window(main_thread, last_target) {
+        if let Some(relevant_global) = relevant_window(last_target) {
             (hooks(main_thread).finalize_event_timing)(
                 timing_entry,
                 event.cell(),

@@ -13,14 +13,13 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibJS/Runtime/ExternalMemory.h>
-#include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentObserver.h>
-#include <LibWeb/DOM/XMLDocument.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/Window.h>
+#include <LibWeb/Layout/ForcedReadScope.h>
 #include <LibWeb/MediaClient/RemotePlaybackManager.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/PaintableTypes.h>
@@ -165,7 +164,7 @@ static bool start_decoding_svg_image(GC::Ref<Page> host_page, URL::URL const& ur
     auto page_client = shared_svg_page_client_for_page(host_page);
     auto& page = page_client->page();
 
-    auto document = DOM::Document::create<DOM::XMLDocument>(page, page_client->window(), url);
+    auto document = DOM::Document::create(DOM::NodeClassId::XMLDocument, page, page_client->window(), url);
     document->set_content_type("image/svg+xml"_utf16_fly_string);
     document->set_origin(URL::Origin::create_opaque());
 
@@ -178,7 +177,7 @@ static bool start_decoding_svg_image(GC::Ref<Page> host_page, URL::URL const& ur
     if (!rust_dom_parse_svg_image(document, data))
         return false;
 
-    auto* svg_root = document->first_child_of_type<SVG::SVGSVGElement>();
+    auto* svg_root = as_if<SVG::SVGSVGElement>(document->document_element());
     if (!svg_root) {
         dbgln("SVGDecodedImageData: Invalid SVG input (no SVGSVGElement found)");
         return false;
@@ -191,12 +190,7 @@ static bool start_decoding_svg_image(GC::Ref<Page> host_page, URL::URL const& ur
         auto pending_decode = captured_decode;
         pending_decode->observer->set_document_completely_loaded(nullptr);
         // NB: Whether the image holds foreign content decides how it is drawn, see web_svg_image_render().
-        bool holds_foreign_content = false;
-        document->template for_each_in_subtree_of_type<SVGForeignObjectElement>([&](auto&) {
-            holds_foreign_content = true;
-            return TraversalDecision::Break;
-        });
-        document->set_decoded_svg_holds_foreign_content(holds_foreign_content);
+        document->set_decoded_svg_holds_foreign_content(DOM::RustFFI::rust_svg_document_holds_foreign_content(document.ptr()));
         GC::Ref svg_image_data = *web_rust_decoded_image_data_create_vector(svg_root);
         page_client->register_svg_image_data(svg_image_data);
         pending_decode->on_decoded(svg_image_data.ptr());
@@ -227,7 +221,7 @@ static RefPtr<Gfx::Bitmap const> rasterize_icon(HTML::DecodedImageData const& im
         else
             frame_size.set_width(max(1, static_cast<int>(round(size.height() * ratio))));
     }
-    auto frame = image.vector_frame(frame_size, color_scheme);
+    auto frame = image.current_frame(frame_size, color_scheme);
     if (!frame.has_value())
         return {};
     auto bitmap = frame->bitmap_sharing_pixels();
@@ -263,31 +257,11 @@ static Compositor::CompositorHost* host_compositor_of(DOM::Document& document)
     return page->client().compositor_host();
 }
 
-static Painting::VectorImageKey vector_image_key(i32 css_width, i32 css_height, float raster_scale, u8 color_scheme)
-{
-    return { { CSSPixels::from_raw(css_width), CSSPixels::from_raw(css_height) }, raster_scale, static_cast<CSS::PreferredColorScheme>(color_scheme) };
-}
-
-static Layout::RustFFI::DocumentHost const* host_if_created(DOM::Document& document)
-{
-    return document.layout_node_arena_if_created() ? document.layout_node_arena().host() : nullptr;
-}
-
-static Gfx::IntSize raster_size_of(Painting::VectorImageKey const& key)
-{
-    return {
-        max(1, static_cast<int>(lroundf(key.css_size.width().to_float() * key.raster_scale))),
-        max(1, static_cast<int>(lroundf(key.css_size.height().to_float() * key.raster_scale))),
-    };
-}
-
 extern "C" {
-void web_svg_image_sizing(SVGSVGElement& root, DOM::RustFFI::VectorSizing* sizing);
-Layout::RustFFI::DocumentHost const* web_svg_image_kept_rendering(SVGSVGElement& root, i32 css_width, i32 css_height, float raster_scale, u8 color_scheme);
+void web_svg_image_update_style(SVGSVGElement& root);
 Layout::RustFFI::DocumentHost const* web_svg_image_render(SVGSVGElement& root, i32 css_width, i32 css_height, float raster_scale, u8 color_scheme, bool color_scheme_changed);
-Gfx::DecodedImageFrame* web_svg_image_rasterize(SVGSVGElement& root, Layout::RustFFI::DocumentHost const* host, i32 css_width, i32 css_height, u8 color_scheme, i32 width, i32 height);
+Compositor::CompositorConnection const* web_svg_image_compositor_connection(SVGSVGElement& root);
 void web_svg_image_continue_animations(SVGSVGElement& root);
-void web_svg_image_tear_down(SVGSVGElement& root);
 void web_svg_decode_image(DOM::Document& document, URL::FFI::RustUrl const& raw_url, ReadonlyBytes bytes, void* context, void (*on_decoded)(void*, HTML::DecodedImageData*), void (*destroy_context)(void*));
 }
 
@@ -302,42 +276,17 @@ void web_svg_decode_image(DOM::Document& document, URL::FFI::RustUrl const& raw_
     });
 }
 
-// https://svgwg.org/svg2-draft/coords.html#SizingSVGInCSS
-void web_svg_image_sizing(SVGSVGElement& root, DOM::RustFFI::VectorSizing* sizing)
+void web_svg_image_update_style(SVGSVGElement& root)
 {
     auto& document = root.document();
-    {
-        ScopedSVGImageDocument scoped_document { document, ScopedSVGImageDocument::FrameRequests::RouteToCurrentImage };
-        document.update_style();
-        auto const* sizing_values = root.style_group<CSS::ComputedValues::SizingValues>();
-        VERIFY(sizing_values);
-        auto absolute_length = [](auto const& size, bool& has_value, i32& value) {
-            double pixels = 0;
-            has_value = CSS::ComputedValuesFFI::rust_computed_size_absolute_length_px(&size, &pixels);
-            if (has_value)
-                value = CSSPixels::nearest_value_for(pixels).raw_value();
-        };
-        absolute_length(sizing_values->width, sizing->has_width, sizing->width);
-        absolute_length(sizing_values->height, sizing->has_height, sizing->height);
-    }
-}
-
-Layout::RustFFI::DocumentHost const* web_svg_image_kept_rendering(SVGSVGElement& root, i32 css_width, i32 css_height, float raster_scale, u8 color_scheme)
-{
-    // NB: The lookup only reads the layout host and its render state, so the image document does not become the active
-    //     one for it.
-    auto& document = root.document();
-    auto ffi_key = Painting::vector_image_key_to_ffi(vector_image_key(css_width, css_height, raster_scale, color_scheme));
-    if (auto const* host = host_if_created(document); host && Layout::RustFFI::render_state_has_vector_image(host, &ffi_key))
-        return host;
-    return nullptr;
+    ScopedSVGImageDocument scoped_document { document, ScopedSVGImageDocument::FrameRequests::RouteToCurrentImage };
+    document.update_style();
 }
 
 Layout::RustFFI::DocumentHost const* web_svg_image_render(SVGSVGElement& root, i32 css_width, i32 css_height, float raster_scale, u8 color_scheme, bool color_scheme_changed)
 {
     auto& document = root.document();
-    auto key = vector_image_key(css_width, css_height, raster_scale, color_scheme);
-    auto ffi_key = Painting::vector_image_key_to_ffi(key);
+    Layout::RustFFI::FfiVectorImageKey key { CSSPixels::from_raw(css_width), CSSPixels::from_raw(css_height), raster_scale, color_scheme };
     ScopedSVGImageDocument scoped_document { document, ScopedSVGImageDocument::FrameRequests::RouteToCurrentImage };
     auto& navigable = *document.navigable();
     auto& page_client = page_client_of(document);
@@ -349,18 +298,18 @@ Layout::RustFFI::DocumentHost const* web_svg_image_render(SVGSVGElement& root, i
     };
 
     auto previous_device_pixels_per_css_pixel = page_client.device_pixels_per_css_pixel();
-    page_client.set_device_pixels_per_css_pixel(key.raster_scale);
+    page_client.set_device_pixels_per_css_pixel(raster_scale);
     ScopeGuard restore_device_pixels_per_css_pixel = [&] {
         page_client.set_device_pixels_per_css_pixel(previous_device_pixels_per_css_pixel);
     };
 
     if (color_scheme_changed) {
-        document.set_svg_image_color_scheme(key.color_scheme);
+        document.set_svg_image_color_scheme(static_cast<CSS::PreferredColorScheme>(color_scheme));
         CSS::StyleEngineFFI::rust_css_invalidate_style_caches(&document);
         document.record_style_environment_change(DOM::StyleEnvironmentChange::ColorScheme | DOM::StyleEnvironmentChange::MediaFeatures);
     }
 
-    navigable.set_viewport_size(key.css_size);
+    navigable.set_viewport_size({ key.css_width, key.css_height });
     // NB: The rendering has a color scheme and a device pixel ratio of its own, beside its size.
     document.set_needs_media_query_evaluation();
     Layout::ForcedReadScope read { document };
@@ -374,11 +323,11 @@ Layout::RustFFI::DocumentHost const* web_svg_image_render(SVGSVGElement& root, i
         return nullptr;
 
     VERIFY(document.has_committed_viewport_box());
-    auto* host = document.layout_node_arena().host();
+    auto* host = document.render_host();
     if (!document.decoded_svg_holds_foreign_content()) {
         // NB: A document whose style follows the viewport, or that animates, needs more than a layout at another size.
         bool only_host_renders = CSS::StyleEngineFFI::rust_css_style_follows_viewport(&document, read) || document.has_associated_animations() || document.has_boxes_with_auto_content_visibility();
-        Layout::RustFFI::render_state_keep_last_recording_as_vector_image(&document, host, read, &ffi_key, only_host_renders);
+        Layout::RustFFI::render_state_keep_last_recording_as_vector_image(&document, host, read, &key, only_host_renders);
         return host;
     }
 
@@ -388,7 +337,8 @@ Layout::RustFFI::DocumentHost const* web_svg_image_render(SVGSVGElement& root, i
     auto* compositor_host = host_compositor_of(document);
     if (!compositor_host)
         return nullptr;
-    auto raster_size = raster_size_of(key);
+    auto raster_length = [&](CSSPixels length) { return max(1, static_cast<int>(lroundf(length.to_float() * raster_scale))); };
+    Gfx::IntSize raster_size { raster_length(key.css_width), raster_length(key.css_height) };
     auto bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, raster_size);
     if (bitmap.is_error())
         return nullptr;
@@ -397,38 +347,14 @@ Layout::RustFFI::DocumentHost const* web_svg_image_render(SVGSVGElement& root, i
     auto frame = Gfx::DecodedImageFrame::create(*bitmap.value());
     if (frame.is_error())
         return nullptr;
-    Layout::RustFFI::render_state_keep_image_frame_as_vector_image(host, &ffi_key, &frame.value(), raster_size);
+    Layout::RustFFI::render_state_keep_image_frame_as_vector_image(host, &key, &frame.value(), raster_size);
     return host;
 }
 
-Gfx::DecodedImageFrame* web_svg_image_rasterize(SVGSVGElement& root, Layout::RustFFI::DocumentHost const* host, i32 css_width, i32 css_height, u8 color_scheme, i32 width, i32 height)
+Compositor::CompositorConnection const* web_svg_image_compositor_connection(SVGSVGElement& root)
 {
-    auto& document = root.document();
-    auto* compositor_host = host_compositor_of(document);
-    if (!compositor_host)
-        return nullptr;
-
-    Gfx::IntSize size { width, height };
-    auto bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, size);
-    if (bitmap.is_error())
-        return nullptr;
-
-    auto key = vector_image_key(css_width, css_height, 1, color_scheme);
-    Painting::ImagePaint paint { Painting::ImagePaint::VectorImage { .host = host, .key = key, .list_size = size } };
-    Painting::ImagePaintRequest request {
-        .document = document,
-        .dest_rect = { {}, size.to_type<float>() },
-        .image_rendering = CSS::ImageRendering::Auto,
-        .color_scheme = key.color_scheme,
-        .gradient_stop_color_resolution_style = {},
-        .accumulated_scale = { 1, 1 },
-    };
-    if (!Painting::rasterize_image_paint(*compositor_host, paint, request, 1, bitmap.value()))
-        return nullptr;
-    auto frame = Gfx::DecodedImageFrame::create(*bitmap.value());
-    if (frame.is_error())
-        return nullptr;
-    return new Gfx::DecodedImageFrame { frame.release_value() };
+    auto* compositor_host = host_compositor_of(root.document());
+    return compositor_host ? compositor_host->compositor_connection() : nullptr;
 }
 
 void web_svg_image_continue_animations(SVGSVGElement& root)
@@ -436,11 +362,6 @@ void web_svg_image_continue_animations(SVGSVGElement& root)
     auto& document = root.document();
     if (document.has_associated_animations())
         page_client_of(document).request_frame_for(document);
-}
-
-void web_svg_image_tear_down(SVGSVGElement& root)
-{
-    root.document().tear_down_layout_tree_for_svg_image_document();
 }
 }
 

@@ -51,6 +51,7 @@ use crate::dom::character_data;
 use crate::dom::clone::{Cloning, clone_a_node};
 use crate::dom::dispatch::{PlatformInputEvent, create_beforeinput_event, fire_input_event, fire_user_input_event};
 use crate::dom::editability::is_editable_or_editing_host;
+use crate::dom::element::set_inline_style_property;
 use crate::dom::hooks::{self, HookException};
 use crate::dom::insert::insert;
 use crate::dom::node_class::NodeClassId;
@@ -1268,6 +1269,10 @@ pub(crate) fn insert_node_before(
                 old_next_sibling: HeldNode::new(old_next_sibling),
             });
         }
+        // AD-HOC: The removal can run script that inserts node elsewhere. Node then stays there.
+        if node.parent().is_some() {
+            return;
+        }
     }
 
     // AD-HOC: The editing specification does not say what happens to a node that cannot be inserted. Leave it out.
@@ -1518,7 +1523,7 @@ pub(crate) fn set_staging_inline_style_property(
 ) {
     let document = element.document();
     let _proxy_scope = ProxyMutationScope::new(&document);
-    hooks::set_inline_style_property(main_thread, element, property, Some(value));
+    set_inline_style_property(main_thread, element, property, Some(value));
 }
 
 /// A shallow clone of `node`, as detached staging content. Its construction is no unrecorded edit: the eventual
@@ -1768,13 +1773,6 @@ pub(crate) fn end_recording(main_thread: &mut MainThread<'_>, document: NodeRef)
     if let Some(history) = history_of(&document) {
         history.end_recording(main_thread);
     }
-}
-
-/// Tells the editing history of `document` that its selection changed, see EditingHistory::selection_changed().
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_editing_history_selection_changed(document: EntryNode<'_>) {
-    let (mut main_thread, document) = document.enter();
-    selection_changed(&mut main_thread, document);
 }
 
 /// Whether the editing history of `document` has a step to undo, or to redo.

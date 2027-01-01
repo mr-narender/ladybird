@@ -16,12 +16,16 @@ use crate::bindings_hooks::bindings_hooks;
 use crate::css::css_pixels::{CssPixelFraction, CssPixelRect, CssPixels};
 use crate::css::parser::value_parser::IntersectionObserverMargin;
 use crate::dom::cssom_view::{forced_read, host_of, layout_node, principal_box};
+use crate::dom::element::is_intersection_observation_target;
+use crate::dom::element_core::ELEMENT_STYLE_IS_INTERSECTION_OBSERVER_ROOT;
+use crate::dom::entry_node::EntryNode;
 use crate::dom::hooks::{self, IntersectionObservationFacts};
 use crate::dom::node::NodeCell;
 use crate::dom::node_core::NodePointer;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
 use crate::dom::rooted_nodes::RootedNodes;
+use crate::dom::tree::shadow_including_inclusive_descendants;
 use crate::fast_hash::{FastMap, FastSet};
 use crate::layout::is_in_skipped_contents;
 use crate::layout::node_data::{NodeKind, NodeSlotId};
@@ -30,7 +34,7 @@ use crate::painting::client_rects;
 use crate::painting::paint_read::{GeometryRead as _, PaintRead};
 use crate::painting::style_queries;
 use crate::painting::viewport_mapping::{
-    FfiViewportMapping, ResolvedViewportMapping, resolved_viewport_mapping_sampled_at,
+    LiveViewportMapping, ResolvedViewportMapping, resolved_viewport_mapping_sampled_at,
 };
 use crate::render_state::DocumentHost;
 use crate::stage::{MainThread, OnMainThread};
@@ -166,10 +170,7 @@ fn viewport_mapping(
 /// The row of the layout node of `node`: the viewport of a document, or the row an element is bound to.
 fn layout_node_of(main_thread: &MainThread<'_>, host: &DocumentHost, node: NodeRef) -> Option<NodeSlotId> {
     if node.is_document() {
-        let identities = host.row_identities(forced_read());
-        return identities
-            .bound_viewport_row()
-            .filter(|&row| identities.shell_facts(row).is_some());
+        return host.row_identities(forced_read()).bound_viewport_row();
     }
     layout_node(main_thread, host, node)
 }
@@ -270,13 +271,7 @@ fn root_intersection_rectangle(
 
         // A local root another process embeds is the top-level viewport only where its embedder shows it, and a
         // margin cannot bring back what it shows none of.
-        if root_facts.has_viewport_intersection {
-            let intersection = CssPixelRect::new(
-                CssPixels::from_raw(root_facts.viewport_intersection_x),
-                CssPixels::from_raw(root_facts.viewport_intersection_y),
-                CssPixels::from_raw(root_facts.viewport_intersection_width),
-                CssPixels::from_raw(root_facts.viewport_intersection_height),
-            );
+        if let Some(intersection) = root_facts.viewport_intersection() {
             if intersection.is_empty() {
                 return None;
             }
@@ -466,7 +461,7 @@ impl ObserverGeometry {
             root_contains_target = host.read_rows(forced_read(), false, |rows| {
                 let containing_block_of = |slot| {
                     rows.node_containing_block_if_live(slot)
-                        .filter(|&containing_block| identities.shell_facts(containing_block).is_some())
+                        .filter(|&containing_block| identities.row_facts(containing_block).is_some())
                 };
                 let mut containing_block = containing_block_of(slot);
                 while let Some(block) = containing_block {
@@ -696,7 +691,7 @@ impl<'l> CompositorObservations<'l> {
     /// `scroll_margin` where there is one.
     pub(crate) fn transform_subtree_is_clipped_outside(
         main_thread: &MainThread<'_>,
-        viewport_mapping: &FfiViewportMapping<'_>,
+        viewport_mapping: &LiveViewportMapping<'_>,
         animated_target: NodeRef,
         root_bounds: CssPixelRect,
         scroll_margin: Option<&[IntersectionObserverMargin; 4]>,
@@ -728,7 +723,7 @@ impl<'l> CompositorObservations<'l> {
     pub(crate) fn transform_affects_intersection_observation(
         &mut self,
         main_thread: &RefCell<MainThread<'_>>,
-        viewport_mapping: &FfiViewportMapping<'_>,
+        viewport_mapping: &LiveViewportMapping<'_>,
         animated_target: NodeRef,
         query: &impl TransformObservationQuery,
         requires_main_thread_sampling: &mut bool,
@@ -813,6 +808,9 @@ impl<'l> CompositorObservations<'l> {
     }
 }
 
+/// Whether `predicate` holds for any of some nodes that the intersection observers of `document` observe with.
+type AnyNodeObservedWith = fn(document: &NodeCell, predicate: &dyn Fn(&NodeCell) -> bool) -> bool;
+
 /// What the bindings do with the IntersectionObserver objects that a document creates for itself. Runs no script.
 pub struct IntersectionObserverHooks {
     /// Start intersection-observing a lazy loading element.
@@ -826,6 +824,13 @@ pub struct IntersectionObserverHooks {
     pub video_is_near_the_viewport: fn(document: &NodeCell, video: &NodeCell) -> Option<bool>,
     /// Whether an intersection observer observes the element.
     pub is_intersection_observation_target: fn(element: &NodeCell) -> bool,
+    /// Whether an intersection observer of the document has targets.
+    pub has_observation_targets: fn(document: &NodeCell) -> bool,
+    pub has_observers: fn(document: &NodeCell) -> bool,
+    /// Whether the predicate holds for a target of an intersection observer of the document.
+    pub any_target: AnyNodeObservedWith,
+    /// Whether the predicate holds for the root of an intersection observer of the document that has targets.
+    pub any_root_of_targets: AnyNodeObservedWith,
     /// Hands each observer of the document that has observation targets, and then each of its live targets, to the
     /// collector. Runs no script.
     pub collect_observers: fn(document: &NodeCell, collector: &mut IntersectionObserverCollector<'_, '_, '_>),
@@ -833,4 +838,45 @@ pub struct IntersectionObserverHooks {
 
 pub(crate) fn intersection_observer_hooks(_: &mut MainThread<'_>) -> &'static IntersectionObserverHooks {
     &bindings_hooks().intersection_observers
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_document_has_intersection_observation_targets(document: EntryNode<'_>) -> bool {
+    let (mut main_thread, document) = document.enter();
+    has_intersection_observation_targets(&mut main_thread, document)
+}
+
+pub(crate) fn has_intersection_observation_targets(main_thread: &mut MainThread<'_>, document: NodeRef) -> bool {
+    (intersection_observer_hooks(main_thread).has_observation_targets)(document.cell())
+}
+
+pub(crate) fn observes_intersections_in_other_documents(main_thread: &mut MainThread<'_>, document: NodeRef) -> bool {
+    (intersection_observer_hooks(main_thread).any_target)(document.cell(), &|target| {
+        NodeRef::from_cell(target, main_thread).document() != document
+    })
+}
+
+/// Whether a target or a root of an intersection observation of the document of `node` is in the subtree of `node`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_observes_intersections_within(node: EntryNode<'_>) -> bool {
+    let (mut main_thread, node) = node.enter();
+    if !(intersection_observer_hooks(&mut main_thread).has_observers)(node.document().cell()) {
+        return false;
+    }
+    // NB: Script may remove many nodes in a row, so this looks for targets and roots in what it removes, not through
+    //     all of them.
+    let mut has_root = false;
+    for descendant in shadow_including_inclusive_descendants(node) {
+        let Some(core) = descendant.element_core() else {
+            continue;
+        };
+        if is_intersection_observation_target(descendant) {
+            return true;
+        }
+        has_root |= core.style_flags() & ELEMENT_STYLE_IS_INTERSECTION_OBSERVER_ROOT != 0;
+    }
+    has_root
+        && (intersection_observer_hooks(&mut main_thread).any_root_of_targets)(node.document().cell(), &|root| {
+            is_shadow_including_inclusive_descendant_of(NodeRef::from_cell(root, &main_thread), node)
+        })
 }

@@ -8,9 +8,10 @@
 //! https://drafts.csswg.org/filter-effects-1/#feImageElement
 
 use crate::css::style::reaction_application::{DisplayListInvalidation, request_document_repaint};
-use crate::css::style::scope_sheets::layout_node_arena_host;
+use crate::css::style::sheet_input::host_if_made;
 use crate::dom::document::is_temporary_document_for_fragment_parsing;
 use crate::dom::element::as_element;
+use crate::dom::flown_layout::note_svg_paint_resources_changed;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
@@ -22,7 +23,6 @@ use crate::html::image_provider::{fetch_image, shared_resource_request_for_url};
 use crate::painting::paint_changes::render_state_visual_context_request_full_rebuild;
 use crate::painting::visual_context::dirty::VisualContextUpdateScope;
 use crate::stage::MainThread;
-use crate::svg::svg_element::note_paint_resources_changed;
 use crate::svg::use_element::{ensure_svg_fe_image_state, svg_fe_image_state};
 
 pub(crate) fn attribute_change_steps(
@@ -73,8 +73,8 @@ pub(crate) fn fetch_ended(main_thread: &mut MainThread<'_>, fe_image: NodeRef, f
         return;
     }
     let document = fe_image.document();
-    note_paint_resources_changed(document);
-    if let Some(host) = layout_node_arena_host(document, false) {
+    note_svg_paint_resources_changed(main_thread, document);
+    if let Some(host) = host_if_made(document) {
         render_state_visual_context_request_full_rebuild(host, VisualContextUpdateScope::EveryBox);
     }
     request_document_repaint(main_thread, document, DisplayListInvalidation::PaintCommands);

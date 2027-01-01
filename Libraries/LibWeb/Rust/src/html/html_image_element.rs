@@ -26,12 +26,11 @@ use crate::css::style::element_facts::record_element_facts;
 use crate::dom::bindings::main_thread_and_node;
 use crate::dom::cssom_view::{viewport_and_page_facts, viewport_rect};
 use crate::dom::document::is_fully_active;
-use crate::dom::element::Element;
 use crate::dom::element::as_element;
+use crate::dom::element::{Element, set_inline_style_property};
 use crate::dom::element_factory;
 use crate::dom::element_factory::CreatedElementName;
 use crate::dom::entry_node::EntryNode;
-use crate::dom::hooks;
 use crate::dom::hooks::IMAGE_REQUEST_STATE_BROKEN;
 use crate::dom::hooks::IMAGE_REQUEST_STATE_UNAVAILABLE;
 use crate::dom::hooks::IsSubtreeRoot;
@@ -292,13 +291,11 @@ pub(crate) fn needs_preparation_for_style_computation(main_thread: &MainThread<'
     alt_text_node(img).is_none() && shows_alternative_text(as_element(main_thread, img))
 }
 
-/// Makes the shadow tree that shows the alternative text of `img`, if it needs one and has none yet. C++ calls this as
-/// it prepares the element for style computation.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_image_create_alt_text_shadow_tree_if_needed(img: EntryNode<'_>) {
-    let (mut main_thread, img) = img.enter();
-    if needs_preparation_for_style_computation(&main_thread, img) {
-        create_alt_text_shadow_tree(&mut main_thread, img);
+/// Makes the shadow tree that shows the alternative text of `img`, if it needs one and has none yet, as the element is
+/// prepared for its style computation.
+pub(crate) fn create_alt_text_shadow_tree_if_needed(main_thread: &mut MainThread<'_>, img: NodeRef) {
+    if needs_preparation_for_style_computation(main_thread, img) {
+        create_alt_text_shadow_tree(main_thread, img);
     }
 }
 
@@ -390,7 +387,7 @@ fn update_image_document_zoom(main_thread: &mut MainThread<'_>, img: NodeRef) {
         (property_id::MAX_HEIGHT, &max_height),
     ] {
         let value = ak::Utf16String::from_ascii(value.as_bytes());
-        hooks::set_inline_style_property(main_thread, img, property, Some(&value));
+        set_inline_style_property(main_thread, img, property, Some(&value));
     }
 }
 
@@ -422,9 +419,14 @@ pub fn set_resource_from_navigation_response(
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_html_images_did_set_viewport_rect(document: EntryNode<'_>) {
     let (mut main_thread, document) = document.enter();
+    images_did_set_viewport_rect(&mut main_thread, document);
+}
+
+/// Has the images of `document` react to the size and the zoom of its viewport.
+pub(crate) fn images_did_set_viewport_rect(main_thread: &mut MainThread<'_>, document: NodeRef) {
     let document_zoom_level = viewport_and_page_facts(document).zoom_level;
     let size = FfiCssPixelSize::from(viewport_size(document));
-    for_each_image_element_of(&mut main_thread, document, |main_thread, img| {
+    for_each_image_element_of(main_thread, document, |main_thread, img| {
         let core = image_core(&img);
         let size_changed = size != core.last_seen_viewport_size.get();
         let zoom_level = core.image_document_zoom_level.get();

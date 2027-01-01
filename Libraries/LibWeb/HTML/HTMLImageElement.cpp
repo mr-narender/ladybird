@@ -10,10 +10,7 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/Layout/Node.h>
-#include <LibWeb/Layout/NodeArena.h>
-#include <LibWeb/Layout/RenderDocument.h>
-#include <LibWeb/Painting/BoxViews.h>
+#include <LibWeb/Layout/ForcedReadScope.h>
 #include <LibWebCommon/HTML/CORSSettingAttribute.h>
 
 namespace Web::HTML {
@@ -60,26 +57,6 @@ ResourceRequestSettings image_request_settings(HTMLImageElement const& image)
         .referrer_policy = referrer_policy_of(image),
         .uses_srcset_or_picture = DOM::RustFFI::rust_html_image_uses_srcset_or_picture(&image),
     };
-}
-
-void repaint_images_associated_with_area(HTMLElement const& area)
-{
-    // NB: A document with no layout node arena has no boxes to mark.
-    auto& document = area.document();
-    auto* arena = document.layout_node_arena_if_created();
-    if (!arena)
-        return;
-    switch (DOM::RustFFI::rust_html_mark_boxes_of_images_associated_with_area(&area, arena->host())) {
-    case DOM::RustFFI::AREA_IMAGES_NONE:
-        return;
-    case DOM::RustFFI::AREA_IMAGES_REPAINT_DOCUMENT:
-        Painting::request_document_repaint(document, InvalidateDisplayList::No);
-        return;
-    case DOM::RustFFI::AREA_IMAGES_RECORD_DISPLAY_LIST:
-        Painting::request_document_repaint(document, InvalidateDisplayList::PaintCommandsAndHitTestList);
-        return;
-    }
-    VERIFY_NOT_REACHED();
 }
 
 void web_html_image_element_queue_microtask(HTMLImageElement& image, GC::Cell* cell, void (*steps)(void*))

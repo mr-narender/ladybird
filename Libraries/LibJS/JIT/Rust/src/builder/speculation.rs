@@ -874,32 +874,9 @@ impl<'a> GraphBuilder<'a, '_> {
         });
         // A non-string is never strictly equal to a string. In particular, a switch on string
         // literals needs no generic comparison path for every case.
-        if !constant_compares_by_identity && (self.is_constant_string(lhs) || self.is_constant_string(rhs)) {
-            let (string, string_operand, other) = if self.is_constant_string(lhs) {
-                (lhs, lhs_operand, rhs)
-            } else {
-                (rhs, rhs_operand, lhs)
-            };
-            let executable = &self.function.executable;
-            let (interned, short_string) = match self.function.layout.slot_kind(string_operand) {
-                SlotKind::Constant(index) => (
-                    executable.string_constants_are_interned,
-                    self.snapshot[executable.short_string_constants]
-                        .get(index as usize)
-                        .copied()
-                        .unwrap_or(0),
-                ),
-                _ => (false, 0),
-            };
-            let result = self.emit(
-                Op::StringEqualsValue {
-                    equal,
-                    interned,
-                    short_string,
-                },
-                &[string, other],
-                Some(Repr::Bool),
-            );
+        if !constant_compares_by_identity
+            && let Some(result) = self.compare_constant_string(equal, (lhs, lhs_operand), (rhs, rhs_operand))
+        {
             return self.finish_comparison(result, outcome).map(Some);
         }
         let (lhs, rhs) = if constant_compares_by_identity {
@@ -923,6 +900,72 @@ impl<'a> GraphBuilder<'a, '_> {
         };
         let result = self.emit(Op::TaggedEquals { equal }, &[lhs, rhs], Some(Repr::Bool));
         self.finish_comparison(result, outcome).map(Some)
+    }
+
+    /// SameValue always holds for identical bits. The converse holds
+    /// for identity comparisons and for doubles without an int32 form,
+    /// including NaN and negative zero.
+    pub(super) fn same_value(&mut self, lhs: NodeId, rhs: NodeId, arguments: &[Operand]) -> NodeId {
+        let operands = [lhs, rhs];
+        if let (Some(a), Some(b)) = (self.int32_value_of(lhs), self.int32_value_of(rhs)) {
+            return self.emit(
+                Op::Int32Compare {
+                    comparison: Comparison::StrictlyEquals,
+                },
+                &[a, b],
+                Some(Repr::Bool),
+            );
+        }
+        if lhs == rhs
+            || operands.iter().any(|&id| {
+                self.graph.constant_value(id).is_some_and(|bits| {
+                    value::is_identity_comparable(bits)
+                        || (value::is_double(bits) && value::number(f64::from_bits(bits)) == bits)
+                })
+            })
+        {
+            return self.emit(Op::TaggedEquals { equal: true }, &operands, Some(Repr::Bool));
+        }
+        if let Some(result) = self.compare_constant_string(true, (lhs, arguments[0]), (rhs, arguments[1])) {
+            return result;
+        }
+        self.emit(Op::SameValue, &operands, Some(Repr::Bool))
+    }
+
+    /// Strict equality and SameValue both compare strings by contents.
+    fn compare_constant_string(
+        &mut self,
+        equal: bool,
+        (lhs, lhs_operand): (NodeId, Operand),
+        (rhs, rhs_operand): (NodeId, Operand),
+    ) -> Option<NodeId> {
+        let (string, string_operand, other) = if self.is_constant_string(lhs) {
+            (lhs, lhs_operand, rhs)
+        } else if self.is_constant_string(rhs) {
+            (rhs, rhs_operand, lhs)
+        } else {
+            return None;
+        };
+        let executable = &self.function.executable;
+        let (interned, short_string) = match self.function.layout.slot_kind(string_operand) {
+            SlotKind::Constant(index) => (
+                executable.string_constants_are_interned,
+                self.snapshot[executable.short_string_constants]
+                    .get(index as usize)
+                    .copied()
+                    .unwrap_or(0),
+            ),
+            _ => (false, 0),
+        };
+        Some(self.emit(
+            Op::StringEqualsValue {
+                equal,
+                interned,
+                short_string,
+            },
+            &[string, other],
+            Some(Repr::Bool),
+        ))
     }
 
     fn is_constant_string(&self, id: NodeId) -> bool {
@@ -1135,24 +1178,18 @@ impl<'a> GraphBuilder<'a, '_> {
         )
     }
 
-    /// ToInt32 of `value`, as a `Repr::Int32`, where it is an int32, a
-    /// boolean if `booleans`, or a double if `doubles`: tests send other
-    /// values on.
+    /// ToInt32 of `value`, taking the low bits for values that pass
+    /// `integer` and converting doubles if `doubles`. Other values go on.
     pub(super) fn int32_of_operand_on_path(
         &mut self,
         paths: &mut SlowPaths<'a>,
         value: NodeId,
         doubles: bool,
-        booleans: bool,
+        integer: BranchCondition,
     ) -> NodeId {
-        if (!doubles && !booleans) || self.int32_value_of(value).is_some() || self.int32_constant_of(value).is_some() {
+        if self.int32_value_of(value).is_some() || self.int32_constant_of(value).is_some() {
             return self.int32_on_path(paths, value);
         }
-        let integer = if booleans {
-            BranchCondition::Int32OrBoolean
-        } else {
-            BranchCondition::Int32Value
-        };
         if !doubles {
             let refined = self.branch_to_next_case(paths, integer, &[value], true);
             return self.emit(Op::UnboxInt32, &[refined], Some(Repr::Int32));
@@ -1221,11 +1258,11 @@ impl<'a> GraphBuilder<'a, '_> {
     ) -> Result<Option<SlowPaths<'a>>, CompileFailure> {
         let int32_results =
             self.may_speculate_int32_results(feedback) && op != BinaryOp::Div && self.may_be_int32(&[lhs, rhs]);
-        // Comparators often subtract two predicates. For booleans and int32s,
-        // ToNumber and ToInt32 agree, so we can share the bitwise operand checks.
-        // Keep the overflow check in case int32 operands arrive later.
+        // NB: Comparators subtract predicates, and counters add them to integers.
+        //     ToNumber and ToInt32 agree for booleans and int32s. Addition and
+        //     subtraction still need to check for overflow.
         let boolean_arithmetic = matches!(op, BinaryOp::Add | BinaryOp::Sub)
-            && feedback == arith_feedback::BOOLEAN
+            && feedback & !arith_feedback::INT32 == arith_feedback::BOOLEAN
             && self.may_speculate(ExitKind::Overflow);
         if op.is_bitwise() || boolean_arithmetic {
             // NB: ToInt32 of a boolean is 0 or 1, like `(a < b) & (c < d)`
@@ -1248,8 +1285,13 @@ impl<'a> GraphBuilder<'a, '_> {
                 op.is_bitwise() && (feedback & arith_feedback::DOUBLE != 0 || !self.may_be_int32(&[lhs, rhs]));
             let mut paths = self.start_slow_paths(Some(Repr::Tagged))?;
             self.exit_for_rare_numeric_operands(&mut paths, feedback);
-            let lhs = self.int32_of_operand_on_path(&mut paths, lhs, doubles, booleans);
-            let rhs = self.int32_of_operand_on_path(&mut paths, rhs, doubles, booleans);
+            let integer = if boolean_arithmetic {
+                BranchCondition::Int32OrBoolean
+            } else {
+                BranchCondition::Int32Payload
+            };
+            let lhs = self.int32_of_operand_on_path(&mut paths, lhs, doubles, integer);
+            let rhs = self.int32_of_operand_on_path(&mut paths, rhs, doubles, integer);
             let result = if op == BinaryOp::UnsignedRightShift && !int32_results {
                 let bits = self.emit(Op::Int32WrappingBinary { op }, &[lhs, rhs], Some(Repr::Int32));
                 let number = self.emit(Op::Uint32ToFloat64, &[bits], Some(Repr::Float64));
@@ -1489,7 +1531,7 @@ impl<'a> GraphBuilder<'a, '_> {
                 }
             }
             UnaryOp::BitwiseNot | UnaryOp::ToInt32 => {
-                let integer = self.int32_of_operand_on_path(&mut paths, value, doubles, booleans);
+                let integer = self.int32_of_operand_on_path(&mut paths, value, doubles, BranchCondition::Int32Payload);
                 let result = if op == UnaryOp::BitwiseNot {
                     let all_ones = self.int32_constant(-1);
                     self.int32_binary(BinaryOp::BitwiseXor, integer, all_ones)

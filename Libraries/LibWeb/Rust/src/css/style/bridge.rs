@@ -32,7 +32,7 @@ use std::ffi::c_void;
 use crate::abort_on_panic;
 use crate::css::custom_properties::CustomPropertyRegistry;
 use crate::css::host_shared::HostShared;
-use crate::css::selector::SelectorListRef;
+use crate::css::selector::{PseudoElementType, SelectorListRef};
 use crate::css::style_compute::FfiFontMetrics;
 use crate::css::style_value::RetainedStyleValueData;
 
@@ -225,8 +225,6 @@ pub struct FfiDocumentStyleComputationInputs {
     pub in_quirks_mode: bool,
     pub viewport_width: f64,
     pub viewport_height: f64,
-    pub initial_font_size_raw: i32,
-    pub default_font_size_raw: i32,
     pub device_pixels_per_css_pixel: f64,
     pub font_environment_generation: u64,
     /// The page's preferred color scheme and the document's supported schemes, as
@@ -315,8 +313,6 @@ impl Default for FfiDocumentStyleComputationInputs {
             in_quirks_mode: false,
             viewport_width: 0.0,
             viewport_height: 0.0,
-            initial_font_size_raw: 0,
-            default_font_size_raw: 0,
             device_pixels_per_css_pixel: 0.0,
             font_environment_generation: 0,
             preferred_color_scheme: 0,
@@ -491,69 +487,6 @@ impl ResolvedFont {
     }
 }
 
-/// A synchronous borrowed view of one final style record.
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct FfiStyleRecordView {
-    /// The record's groups, a `StyleGroups`, composed with its animation overlay where it carries
-    /// one, which the host reads through `CSS::style_record_group`.
-    pub groups: *const crate::css::computed_value_views::StyleRecordGroups,
-    /// The style record that makes a table for each reader asking for one, which holds the
-    /// payloads beneath the animation overlay where the view carries one.
-    pub longhand_table_record: *const super::pipeline::Record,
-    /// The record's animation overlay, which only the record of an element animating carries.
-    pub animated_overlay: *const c_void,
-    pub dependency_flags: u8,
-    pub present: bool,
-}
-
-// NB: Every styled element and pseudo-element holds one of these.
-const _: () = assert!(size_of::<FfiStyleRecordView>() == 32);
-
-impl FfiStyleRecordView {
-    /// The view of `record`, a record the host holds: an installed record, or the sample of the
-    /// animations over one, whose view reads the longhands of the base.
-    pub(super) fn of_record(record: &super::pipeline::Record) -> Self {
-        match record.sample_of_animations() {
-            Some(sample) => Self {
-                groups: crate::css::computed_value_views::StyleRecordGroups::of(&record.payloads),
-                longhand_table_record: std::sync::Arc::as_ptr(&sample.base),
-                animated_overlay: std::sync::Arc::as_ptr(&sample.animated_overlay).cast(),
-                dependency_flags: sample.dependency_flags,
-                present: true,
-            },
-            None => Self {
-                groups: crate::css::computed_value_views::StyleRecordGroups::of(&record.payloads),
-                longhand_table_record: std::ptr::from_ref(record),
-                animated_overlay: std::ptr::null(),
-                dependency_flags: record.view_dependency_flags(),
-                present: true,
-            },
-        }
-    }
-
-    /// The group payloads beneath the record's animation overlay, which are its own payloads where
-    /// it carries none, or null where the view is missing.
-    ///
-    /// # Safety
-    ///
-    /// The view must name a record that stays live for as long as the borrow.
-    pub(crate) unsafe fn base_groups(&self) -> Option<&crate::css::computed_values::StyleGroups> {
-        // SAFETY: Guaranteed by the caller.
-        match unsafe { self.longhand_table_record.as_ref() } {
-            Some(record) => Some(&record.payloads),
-            // SAFETY: Guaranteed by the caller.
-            None => unsafe { self.groups().as_ref() },
-        }
-    }
-
-    /// The record's groups, composed with its animation overlay where it carries one, or null
-    /// where the view is missing.
-    pub(crate) fn groups(&self) -> *const crate::css::computed_values::StyleGroups {
-        self.groups.cast()
-    }
-}
-
 /// The tree relations of one style node on one side of a mutation. Zero means "no such relation".
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -615,8 +548,10 @@ pub struct FfiElementArrival {
     pub construction_facts: u32,
 }
 
-pub const FIRST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND: u8 = 11;
-pub const LAST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND: u8 = 19;
+pub(crate) const FIRST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND: u8 = PseudoElementType::FIRST_ELEMENT_REFERENCE as u8;
+pub(crate) const LAST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND: u8 = PseudoElementType::LAST_ELEMENT_REFERENCE as u8;
+// NB: Sets of pseudo-elements are the bits of a u64.
+const _: () = assert!(PseudoElementType::UnknownWebKit as u8 <= 64);
 
 /// The element facts the style computation's box-type transformation and element style
 /// adjustments read. C++ `ElementStyleAdjustmentFact` mirrors those it publishes, and

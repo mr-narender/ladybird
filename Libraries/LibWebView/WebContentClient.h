@@ -16,6 +16,7 @@
 #include <AK/String.h>
 #include <AK/StringView.h>
 #include <AK/Time.h>
+#include <AK/Variant.h>
 #include <AK/WeakPtr.h>
 #include <LibAudio/Audibility.h>
 #include <LibAudio/PlaybackGroupId.h>
@@ -72,6 +73,7 @@
 #include <LibWebView/ChildIdentity.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/IndexedDBRegistry.h>
+#include <LibWebView/IsolationKey.h>
 #include <LibWebView/RequestServerSiteBindings.h>
 #include <LibWebView/StorageAreaRegistry.h>
 #include <LibWebView/WebContentPage.h>
@@ -86,6 +88,7 @@ class MediaServerEndpoint;
 class ScreenCaptureServerEndpoint;
 class WebRTCClientServerEndpoint;
 class WebWorkerClientEndpoint;
+class WebWorkerServerEndpoint;
 
 namespace WebView {
 
@@ -170,52 +173,41 @@ public:
     };
     HTTPCookieAccess http_cookie_access_for(URL::URL const&) const;
     static bool renderers_may_synthesize_input_for_testing();
-    bool may_read_local_files() const;
 
     // The site compatibility data a test gave the process, which the navigations the UI process fetches for its pages
     // read too.
     RefPtr<Web::SharedSiteCompatibilityData const> const& site_compatibility_data_for_testing() const { return m_site_compatibility_data_for_testing; }
     void set_site_compatibility_data_for_testing(NonnullRefPtr<Web::SharedSiteCompatibilityData const> data) { m_site_compatibility_data_for_testing = move(data); }
-    // Documents with no site, such as those of an opaque origin, come with whatever made them, so they do not count.
-    void did_host_document_of_site(Utf16String site);
+    void did_host_document(CanonicalDocument const&);
 
+    Optional<Utf16String> site_for_image_decoder() const;
     // Connects a client to the ImageDecoder of this process, for its main thread or for a worker on a thread of it.
     void connect_new_image_decoder_client(IPC::ChannelEnd<ImageDecoderServerEndpoint> client, Optional<u64>& client_generation);
 
-    // A process that has hosted local file content may read local files. Site isolation gives such content processes
-    // of its own, which host nothing else.
-    bool has_hosted_local_file_content() const { return m_has_hosted_local_file_content; }
-    void set_has_hosted_local_file_content() { m_has_hosted_local_file_content = true; }
-    // The WebUI whose documents the process has hosted, whose channel the process may have. Site isolation gives such
-    // documents processes of their own, which host nothing else.
-    Optional<String> const& hosted_web_ui() const { return m_hosted_web_ui; }
-    void set_hosted_web_ui(String host) { m_hosted_web_ui = move(host); }
+    Optional<IsolationKey> const& isolation_key() const { return m_isolation_key; }
+    enum class ProcessUse : bool {
+        New,
+        Reuse,
+    };
+    bool can_reuse_for(CanonicalDocument const& document) const { return can_host(document, ProcessUse::Reuse); }
+    [[nodiscard]] bool prepare_to_host(CanonicalDocument const&, ProcessUse);
+    void start_worker_thread(WebWorkerClient const&, IPC::ChannelEnd<WebWorkerServerEndpoint>);
+
+    bool may_read_local_files() const { return m_isolation_key.has_value() && m_isolation_key->may_read_local_files(); }
+    Optional<String> hosted_web_ui() const;
     // The UUID of the WebExtension whose pages the process has hosted. The process may load every file of that
     // extension. Site isolation gives such pages processes of their own, which host nothing else.
-    Optional<String> const& hosted_extension_uuid() const { return m_hosted_extension_uuid; }
-    void set_hosted_extension_uuid(String uuid);
-    // The extension whose pages the process has hosted, while it is loaded. The process acts for the extension as it
-    // was when the process got its first page, so it acts for none once the extension unloads, even if it loads again.
+    Optional<String> hosted_extension_uuid() const;
     RefPtr<Extension> hosted_extension() const;
-    // The extension whose pages' sandboxed documents the process has hosted, while it is loaded. Site isolation gives
-    // such documents a process of their own, which may load every file of the extension as it was then.
     RefPtr<Extension> extension_of_hosted_sandboxed_documents() const;
-    void set_extension_of_hosted_sandboxed_documents(Extension&);
-    // Whether the process has hosted such documents, of an extension that may have unloaded since.
-    bool has_hosted_sandboxed_documents_of_an_extension() const { return m_extension_of_hosted_sandboxed_documents; }
-    // The process of the browsing session that hosts the pages of the extension with the UUID, if there is one.
-    static RefPtr<WebContentClient> process_hosting_extension(StringView extension_uuid, IsPrivate);
-    // A process can take in a tab of an origin only if all it has ever hosted, and so may still hold, is tabs of that
-    // origin with their same-site and data: URL iframes. An origin-keyed tab keeps apart from the other origins of
-    // its site, so it only joins origin-keyed tabs of its origin, in a process that has not hosted iframes of those
-    // other origins. The user may let the tabs of all origins of a site share processes, which then go by site.
-    void note_hosted_document(CanonicalDocument const&);
-    bool has_hosted_only_tabs_like(CanonicalDocument const&) const;
-    // Whether it has hosted a document already, other than tabs like this one and about:blank documents.
-    bool has_hosted_documents_unlike(CanonicalDocument const&) const;
-    void register_embedded_page(Web::PageId page_id, CanonicalTraversable&);
+    // The process of the browsing session that hosts the extension pages with the key, if there is one.
+    static RefPtr<WebContentClient> process_hosting_extension(IsolationKey const&, IsPrivate);
+    // Returns nullptr if the document's tab can share none of the processes of the browsing session.
+    static RefPtr<WebContentClient> process_to_share_tabs_with(CanonicalDocument const&, BrowsingSession const&);
+    bool can_reuse_for_first_document_of_tab(CanonicalDocument const&) const;
+    NonnullRefPtr<WebContentPage> register_embedded_page(Web::PageId page_id, CanonicalTraversable&);
     void unregister_embedded_page(Web::PageId page_id);
-    Optional<Web::PageId> page_id_for_traversable(CanonicalTraversable const&) const;
+    RefPtr<WebContentPage> page_for_traversable(CanonicalTraversable const&) const;
     bool holds_part_of_a_tab_in_the_group_of(CanonicalTraversable const&);
     void release_unneeded_representing_pages();
     bool hosts_an_environment_with_storage_key(Web::StorageAPI::StorageKey const&);
@@ -298,6 +290,7 @@ public:
     Optional<Web::PageId> page_id_for_compositor_context_id(Web::CompositorContextId) const;
     bool owns_compositor_context(Web::CompositorContextId context_id) const { return m_compositor_contexts.contains(context_id); }
     bool has_requested_close() const { return m_requested_close; }
+    bool is_available_for_reuse() const { return is_open() && !has_requested_close(); }
     void close_server_if_unused();
     void render_svg_icon(Core::AnonymousBuffer const&, Gfx::IntSize, Web::CSS::PreferredColorScheme, IPC::ReplyCallback<Optional<Gfx::ShareableBitmap>>);
 
@@ -388,23 +381,24 @@ private:
     bool m_rejected_ipc { false };
     RefPtr<Web::SharedSiteCompatibilityData const> m_site_compatibility_data_for_testing;
     bool m_exceeded_memory_limit { false };
-    // The site of the documents this process hosts, if it has only hosted those of one.
-    Optional<Utf16String> m_site_of_hosted_documents;
     Optional<u64> m_image_decoder_client_generation;
-    bool m_has_hosted_documents_of_several_sites { false };
-    bool m_has_hosted_local_file_content { false };
-    Optional<String> m_hosted_web_ui;
-    Optional<String> m_hosted_extension_uuid;
-    RefPtr<Extension> m_hosted_extension;
-    RefPtr<Extension> m_extension_of_hosted_sandboxed_documents;
-    Optional<URL::Origin> m_origin_of_hosted_tabs;
-    bool m_hosted_tabs_are_origin_keyed { false };
-    bool m_has_hosted_more_than_tabs_of_one_origin { false };
-    // NB: Such a process takes in more tabs only while the tabs of a site share processes.
-    bool m_has_hosted_tabs_of_more_than_one_origin_of_a_site { false };
+
+    bool can_host(CanonicalDocument const&, ProcessUse) const;
+    void take_isolation_key(IsolationKey const&);
+    RefPtr<Extension> extension_of_hosted_pages() const;
+    bool can_share_tabs_with(CanonicalDocument const&) const;
+
+    Optional<IsolationKey> m_isolation_key;
+    // NB: Reloading an extension gives it a new instance with the same UUID.
+    RefPtr<Extension> m_extension;
     Vector<u64> m_crashed_view_ids;
 
-    bool has_hosted_only_tabs_of_the_site_of(CanonicalDocument const&) const;
+    // NB: Closing tabs or changing the sharing setting leaves the process history intact.
+    struct OnlyBlankDocuments { };
+    struct TabsOfSeveralOrigins { };
+    struct CannotShareTabs { };
+    Variant<OnlyBlankDocuments, URL::Origin, TabsOfSeveralOrigins, CannotShareTabs> m_tab_sharing { OnlyBlankDocuments {} };
+
     WebContentPage& open_page(Web::PageId, CanonicalTraversable&);
     WebContentPage* find_page(Web::PageId) const;
 
@@ -506,6 +500,8 @@ private:
     Vector<Function<void(bool exited)>> m_exit_waiters;
 
     bool all_tabs_are_hidden() const;
+    bool shows_a_tab() const;
+    void update_priority_of_frame_threads();
     void release_memory_of_hidden_tabs();
     RefPtr<Core::Timer> m_release_memory_of_hidden_tabs_timer;
 

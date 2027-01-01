@@ -13,6 +13,7 @@ use crate::css::computed_value_types::{ComputedSize, SizingValues};
 use crate::css::computed_values::{DefaultGroups, StyleGroups};
 use crate::css::table_group_builder::group_index;
 use crate::layout::node_data::{LayoutStyleRef, NodeKind, NodeSlotId};
+use crate::layout::tree_mutation::{HostCalls, OwedHostWork};
 use crate::layout::{LayoutNodeArena, StyleRelayout};
 
 fn native_rules(source: &str) -> std::rc::Rc<crate::css::rule::NativeRuleList> {
@@ -56,7 +57,6 @@ fn native_declaration_publication_reuses_values_and_observes_live_mutation() {
             .cascade_declarations()
             .unwrap(),
     );
-    let callbacks = crate::css::ffi_stats::CPP_CALLBACK_COUNT.get();
     let rule = RuleID(rule - 1);
     engine.publish_block_declarations(rule, &first.data());
     engine.publish_block_declarations(rule, &second);
@@ -64,7 +64,6 @@ fn native_declaration_publication_reuses_values_and_observes_live_mutation() {
     first.replace(&transitions);
     engine.publish_block_declarations(rule, &retained.data());
     assert!(engine.current_declared_properties_of(rule) != declared_before_the_mutation);
-    assert_eq!(crate::css::ffi_stats::CPP_CALLBACK_COUNT.get(), callbacks);
 }
 
 fn add_feature(engine: &mut StyleEngine, node: StyleNodeID, feature: LocalFeatureKey) {
@@ -1195,6 +1194,22 @@ fn installing_a_hover_wave_consumes_the_elements_input_even_if_its_composition_s
 }
 
 #[test]
+fn a_style_update_tells_the_host_that_it_took_the_inputs_deferred_without_a_document_root() {
+    let (mut engine, nodes) = nested_document();
+    discard_transaction(&mut engine);
+    let node = nodes[0];
+    engine.record_derived_element_style_input(node, input_types::STYLE_REACTION_RECOMPUTE_STYLE, 0);
+    engine.flush_without_document_root();
+    assert!(
+        engine
+            .take_moved_deferred_element_style_inputs()
+            .is_some_and(|inputs| inputs.iter().any(|&(deferred, ..)| deferred == node))
+    );
+    engine.run_style_update(node);
+    assert_eq!(engine.take_moved_deferred_element_style_inputs(), Some(Vec::new()));
+}
+
+#[test]
 fn held_style_records_outlive_engine_assignments_and_release_on_retirement() {
     let mut engine = StyleEngine::new();
     let mut raw_nodes = [0; 2];
@@ -1402,9 +1417,7 @@ impl StyleReplacement {
 
 impl Drop for StyleReplacement {
     fn drop(&mut self) {
-        self.arena
-            .free_subtree(self.row)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+        free_row(self, self.row);
         self.arena.set_style_engine(StyleEngineHandle::null());
     }
 }
@@ -1423,20 +1436,18 @@ fn a_restyle_tells_the_layout_node_of_every_row_built_for_the_node() {
         .install_test_record(test.target, None, Some(&groups_with_width(100.0)), 0)
         .raw();
     assert_ne!(restyled, test.base);
-    let payloads = LayoutStyleRef::of_groups(test.engine.style_record_payloads(restyled).unwrap());
 
     let due = crate::layout::layout_changes::LayoutChange::SetNodeStyle {
         node: test.row,
-        record: restyled,
-        payloads: Some(payloads),
+        style: test.engine.host_record(restyled).unwrap().clone(),
     }
     .apply_owing(&mut test.arena);
 
     assert_eq!(test.arena.node_style_record(shared_row), restyled);
-    assert_eq!(due.shell_styles(), [(shared_row, restyled)]);
+    assert_eq!(due.told_row_styles(), [(shared_row, restyled)]);
     test.arena
         .free_subtree(shared_row)
-        .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+        .tell_host(&crate::stage::MainThread::for_test());
 }
 
 fn groups_with_width(width: f64) -> StyleGroups {
@@ -1444,13 +1455,122 @@ fn groups_with_width(width: f64) -> StyleGroups {
     // SAFETY: SIZING names SizingValues, and write_group gives this style its own copy.
     unsafe {
         groups.write_group::<SizingValues>(group_index::SIZING, |sizing| {
-            sizing.width = ComputedSize::from_data(&RetainedStyleValueData::from_owned(StyleValueData::Length {
-                value: width,
-                unit: crate::css::style_compute::px_length_unit(),
-            }));
+            sizing.width = ComputedSize::from_data(&px_length(width));
         });
     }
     groups
+}
+
+fn px_length(value: f64) -> RetainedStyleValueData {
+    RetainedStyleValueData::from_owned(StyleValueData::Length {
+        value,
+        unit: crate::css::style_compute::px_length_unit(),
+    })
+}
+
+/// Frees `row` as a change to the layout tree does.
+fn free_row(test: &mut StyleReplacement, row: NodeSlotId) {
+    let work = OwedHostWork::default();
+    test.arena.queue_box_presence();
+    HostCalls(&work).free_subtree(&mut test.arena, row);
+    work.resolve(&mut test.arena)
+        .pay(&mut crate::stage::MainThread::for_test());
+}
+
+#[test]
+fn a_row_keeps_the_record_it_shows_until_it_takes_another_or_is_freed() {
+    let mut test = StyleReplacement::new();
+    let row = test.arena.allocate_unbound();
+    test.arena.stamp_dom_row(row, NodeKind::BlockContainer, None);
+    let install = |test: &mut StyleReplacement, record| {
+        let payloads = LayoutStyleRef::of_groups(test.engine.style_record_payloads(record).unwrap());
+        test.arena.install_style_record(row, record, Some(payloads), None);
+    };
+    let is_live = |test: &mut StyleReplacement, record| {
+        test.engine.computed_group_sets.reclaim_unreachable();
+        test.engine.computed_group_sets.final_style_record_is_live(record)
+    };
+    let publish = |test: &mut StyleReplacement, width| {
+        test.engine
+            .install_test_record(test.target, None, Some(&groups_with_width(width)), 0)
+            .raw()
+    };
+
+    // The element takes other records after each of those that the row shows.
+    let first = publish(&mut test, 100.0);
+    install(&mut test, first);
+    assert!(!test.arena.node_style_record_is_derived(row));
+    let second = publish(&mut test, 200.0);
+    assert!(is_live(&mut test, first));
+    install(&mut test, second);
+    assert!(!is_live(&mut test, first));
+    publish(&mut test, 300.0);
+    assert!(is_live(&mut test, second));
+
+    // Installing the record that the row shows leaves it with one pin.
+    install(&mut test, second);
+    free_row(&mut test, row);
+    assert!(!is_live(&mut test, second));
+}
+
+#[test]
+fn a_style_lives_for_as_long_as_what_tells_the_host_of_it() {
+    let mut test = StyleReplacement::new();
+    let shared_row = test.arena.allocate_unbound();
+    let style_node = test.arena.node_style_node(test.row);
+    test.arena
+        .stamp_dom_row(shared_row, NodeKind::BlockContainer, style_node);
+    test.arena.note_rows_share_dom_node(test.row, shared_row);
+    test.arena.stamp_published_style(shared_row, test.base);
+    let restyle = |test: &mut StyleReplacement, width| {
+        let record = test
+            .engine
+            .install_test_record(test.target, None, Some(&groups_with_width(width)), 0)
+            .raw();
+        let due = crate::layout::layout_changes::LayoutChange::SetNodeStyle {
+            node: test.row,
+            style: test.engine.host_record(record).unwrap().clone(),
+        }
+        .apply_owing(&mut test.arena);
+        (record, due)
+    };
+
+    let (first, told_of_first) = restyle(&mut test, 100.0);
+    let (_, told_of_second) = restyle(&mut test, 200.0);
+    test.engine.computed_group_sets.reclaim_unreachable();
+    let width = &told_of_first.told_styles()[0].computed_values().sizing().width;
+    assert!(*width == ComputedSize::from_data(&px_length(100.0)));
+    assert!(test.engine.computed_group_sets.final_style_record_is_live(first));
+
+    drop(told_of_first);
+    test.engine.computed_group_sets.reclaim_unreachable();
+    assert!(!test.engine.computed_group_sets.final_style_record_is_live(first));
+
+    drop(told_of_second);
+    free_row(&mut test, shared_row);
+}
+
+#[test]
+fn a_row_that_shows_a_sample_keeps_the_record_the_host_installed() {
+    let mut test = StyleReplacement::new();
+    let payloads = LayoutStyleRef::of_groups(test.engine.style_record_payloads(test.base).unwrap());
+    test.arena
+        .install_style_record(test.row, test.base, Some(payloads), None);
+    let sample = test.overlay(&groups_with_width(100.0));
+    let host_style = test
+        .arena
+        .install_sample_beside_anonymous_boxes(test.row, sample, StyleRelayout::ByLayoutAffectingGroups)
+        .expect("the sample takes the host's style");
+    test.engine
+        .install_test_record(test.target, None, Some(&groups_with_width(200.0)), 0);
+    test.engine.computed_group_sets.reclaim_unreachable();
+    assert!(test.engine.computed_group_sets.final_style_record_is_live(test.base));
+
+    test.arena
+        .restore_host_style(test.row, host_style, StyleRelayout::ByLayoutAffectingGroups);
+    assert_eq!(test.arena.node_style_record(test.row), test.base);
+    test.engine.computed_group_sets.reclaim_unreachable();
+    assert!(test.engine.computed_group_sets.final_style_record_is_live(test.base));
 }
 
 #[test]

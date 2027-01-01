@@ -17,9 +17,10 @@
 use crate::css::style::replaced_content::record_replaced_content_input;
 use crate::dom::dispatch::{ERROR, LOAD, fire_an_event};
 use crate::dom::entry_node::EntryNode;
-use crate::dom::layout_invalidation::mark_box;
+use crate::dom::layout_invalidation::{mark_box, set_needs_repaint_and_hit_test};
 use crate::layout::tree_update_marks::FfiBoxMarks;
 use crate::stage::OnMainThread;
+use ak::{Generation, GenerationCounter};
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use std::collections::VecDeque;
@@ -81,6 +82,7 @@ use crate::painting::paint_read::GeometryRead as _;
 use crate::painting::paintable_geometry;
 use crate::stage::MainThread;
 use core::ptr::NonNull;
+use libwebcommon_rust::referrer_policy::ReferrerPolicy;
 
 pub(super) struct ImageCore {
     /// The number of times "update the image data" started for the img element, which tells an instance of it whether
@@ -96,7 +98,7 @@ pub(super) struct ImageCore {
     /// https://html.spec.whatwg.org/multipage/images.html#pending-request
     pending_request: RefCell<Option<Rc<ImageRequest>>>,
     /// The serial of the image request the core made last.
-    last_request_serial: Cell<u32>,
+    request_serial: GenerationCounter,
     /// The state of the crossorigin attribute, as C++'s HTML::CORSSettingAttribute has it.
     cors_setting: Cell<u8>,
     /// The IMAGE_* flags of the img element.
@@ -180,7 +182,7 @@ impl RustPayload for ImageCore {
             last_selected_source: RefCell::new(None),
             current_request: RefCell::new(None),
             pending_request: RefCell::new(None),
-            last_request_serial: Cell::new(0),
+            request_serial: GenerationCounter::new(),
             cors_setting: Cell::new(CORS_SETTING_NO_CORS),
             flags: Cell::new(0),
             recorded_box_kind: Cell::new(ElementBoxKind::Image as u8),
@@ -222,7 +224,7 @@ pub const CORS_SETTING_ANONYMOUS: u8 = 1;
 /// https://html.spec.whatwg.org/multipage/images.html#image-request
 pub(super) struct ImageRequest {
     /// Tells the request apart from the other requests of its img element, for what waits for it to change.
-    serial: u32,
+    serial: Generation,
     /// https://html.spec.whatwg.org/multipage/images.html#img-req-state
     /// An image request's state is initially unavailable. An IMAGE_REQUEST_STATE_*.
     state: Cell<u8>,
@@ -246,7 +248,7 @@ pub(super) struct ImageRequest {
 }
 
 impl ImageRequest {
-    fn serial(&self) -> u32 {
+    fn serial(&self) -> Generation {
         self.serial
     }
 
@@ -352,10 +354,9 @@ impl ImageCore {
 
     /// A new image request, with the current URL and the current pixel density it has initially.
     fn new_request(&self) -> Rc<ImageRequest> {
-        let serial = self.last_request_serial.get().wrapping_add(1).max(1);
-        self.last_request_serial.set(serial);
+        self.request_serial.advance();
         Rc::new(ImageRequest {
-            serial,
+            serial: self.request_serial.current(),
             state: Cell::new(IMAGE_REQUEST_STATE_UNAVAILABLE),
             current_url: RefCell::new(ak::Utf16String::default()),
             image_data: Cell::new(None),
@@ -401,8 +402,8 @@ impl ImageCore {
     }
 
     /// The current or pending request with the serial, if one of them has it.
-    fn request_with_serial(&self, serial: u32) -> Option<Rc<ImageRequest>> {
-        if serial == 0 {
+    fn request_with_serial(&self, serial: Generation) -> Option<Rc<ImageRequest>> {
+        if serial == Generation::NEVER {
             return None;
         }
         let current = self.current_request();
@@ -713,9 +714,10 @@ fn update_the_image_data_once_fully_active(
 
     // INTEROP: When the element has no source, its image stops being available right away, rather than only when the
     //          microtask below breaks the current request. So, for example, a canvas does not draw the old image in
-    //          the meantime.
+    //          the meantime. Its current URL also becomes the empty string right away.
     if selected_source.is_none() && !uses_srcset_or_picture {
         let current_request = image.current_request();
+        current_request.current_url.replace(ak::Utf16String::default());
         if current_request.state() == IMAGE_REQUEST_STATE_COMPLETELY_AVAILABLE {
             current_request.set_state(IMAGE_REQUEST_STATE_UNAVAILABLE);
         }
@@ -848,9 +850,9 @@ fn rest_of_update_the_image_data(main_thread: &mut MainThread<'_>, image: Image<
         //         request is broken it renders its alt text instead.
         image.image_data_changed(main_thread);
 
-        if element_has_attribute(main_thread, image.img, ak::fly_string_raw!("src"))
-            || uses_srcset_or_picture(main_thread, image.img)
-        {
+        // INTEROP: Other engines fire no error event at an element without a src attribute, even if it uses srcset or
+        //          picture.
+        if element_has_attribute(main_thread, image.img, ak::fly_string_raw!("src")) {
             image
                 .core
                 .update_that_owes_error_event
@@ -1938,24 +1940,9 @@ pub fn cors_setting_attribute_from_keyword(value: Option<Utf16StringUnits<'_>>) 
 /// its keyword, where the empty string and invalid values are the empty string state.
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#referrer-policy-attribute
 pub fn referrer_policy_attribute_state(value: Option<Utf16StringUnits<'_>>) -> usize {
-    // https://w3c.github.io/webappsec-referrer-policy/#referrer-policies
-    const REFERRER_POLICIES: [&str; 8] = [
-        "no-referrer",
-        "no-referrer-when-downgrade",
-        "same-origin",
-        "origin",
-        "strict-origin",
-        "origin-when-cross-origin",
-        "strict-origin-when-cross-origin",
-        "unsafe-url",
-    ];
     value
-        .and_then(|value| {
-            REFERRER_POLICIES
-                .iter()
-                .position(|policy| value.eq_ignore_ascii_case(policy))
-        })
-        .map_or(0, |index| index + 1)
+        .and_then(ReferrerPolicy::from_keyword)
+        .unwrap_or(ReferrerPolicy::EmptyString) as usize
 }
 
 /// Runs "update the image data" for `image` as a relevant mutation of its img element, with the
@@ -2185,15 +2172,21 @@ pub struct ImageDecodeFacts {
     pub image_data: Option<DecodedImageDataRef>,
     pub node_document_is_fully_active: bool,
     pub has_lazy_load_resumption_steps: bool,
+    /// Whether a change of the URL makes a new request the current one at once, rather than from a microtask.
+    pub starts_requests_at_once: bool,
     /// An IMAGE_REQUEST_STATE_*.
     pub state: u8,
     /// Tells the current request apart from the requests the img element has after it.
-    pub serial: u32,
+    pub serial: Generation,
 }
 
+/// What decode() on `img`, an img element or an SVG image element, needs to know.
 /// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-decode
 pub fn image_decode_facts(cx: impl OnMainThread, img: &NodeCell) -> ImageDecodeFacts {
     let (_, img) = main_thread_and_node(cx, img);
+    if img.class_id() == NodeClassId::SVGImageElement {
+        return crate::svg::svg_image_element::decode_facts(img);
+    }
     let core = image_core(&img);
     let request = core.current_request_if_made();
     ImageDecodeFacts {
@@ -2201,8 +2194,9 @@ pub fn image_decode_facts(cx: impl OnMainThread, img: &NodeCell) -> ImageDecodeF
         image_data: request.as_ref().and_then(|request| request.image_data()),
         node_document_is_fully_active: is_fully_active(img.document()),
         has_lazy_load_resumption_steps: has_lazy_load_resumption_steps(img),
+        starts_requests_at_once: false,
         state: core.current_request_state(),
-        serial: request.map_or(0, |request| request.serial()),
+        serial: request.map_or(Generation::NEVER, |request| request.serial()),
     }
 }
 
@@ -2313,56 +2307,28 @@ fn map_of_area(area: NodeRef) -> Option<NodeRef> {
         .find(|node| node.class_id() == NodeClassId::HTMLMapElement)
 }
 
-/// The first img element after `after`, or from `root` where that is none, in tree order in the tree of `root`, that is
-/// associated with the map element `map`, or none.
-fn next_image_associated_with_map(
-    main_thread: &MainThread<'_>,
-    map: NodeRef,
-    root: NodeRef,
-    after: Option<NodeRef>,
-) -> Option<NodeRef> {
-    let mut node = match after {
-        Some(after) => after.next_in_subtree(root),
-        None => Some(root),
-    };
-    while let Some(current) = node {
-        if current.class_id() == NodeClassId::HTMLImageElement
-            && associated_map_element(main_thread, current) == Some(map)
-        {
-            return Some(current);
-        }
-        node = current.next_in_subtree(root);
-    }
-    None
-}
-
-/// The first img element in the tree of the map element that is an ancestor of the area element `area`, in tree order,
-/// that is associated with that map element and for which `predicate` holds, or none.
-pub(crate) fn first_image_associated_with_area(
+/// The first img element after `after`, or of all where that is none, in tree order in the tree of the map element that
+/// is an ancestor of the area element `area`, that is associated with that map element, or none.
+pub(crate) fn next_image_associated_with_area(
     main_thread: &MainThread<'_>,
     area: NodeRef,
-    mut predicate: impl FnMut(NodeRef) -> bool,
+    after: Option<NodeRef>,
 ) -> Option<NodeRef> {
     let map = map_of_area(area)?;
     let root = map.root();
-    let mut image = next_image_associated_with_map(main_thread, map, root, None);
-    while let Some(current) = image {
-        if predicate(current) {
-            return Some(current);
-        }
-        image = next_image_associated_with_map(main_thread, map, root, Some(current));
-    }
-    None
+    let first = match after {
+        Some(after) => after.next_in_subtree(root),
+        None => Some(root),
+    };
+    core::iter::successors(first, |node| node.next_in_subtree(root)).find(|&node| {
+        node.class_id() == NodeClassId::HTMLImageElement && associated_map_element(main_thread, node) == Some(map)
+    })
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
 pub(crate) fn area_has_rendered_associated_image(main_thread: &mut MainThread<'_>, area: NodeRef) -> bool {
-    let Some(map) = map_of_area(area) else {
-        return false;
-    };
-    let root = map.root();
-    let mut image = next_image_associated_with_map(main_thread, map, root, None);
-    while let Some(current) = image {
+    let mut image = None;
+    while let Some(current) = next_image_associated_with_area(main_thread, area, image) {
         // The shapes of area elements in an image map associated with an img element that is being rendered and is
         // not inert.
         // NB: Elements whose boxes are not visible cannot be focused, and neither can the shapes over them.
@@ -2372,52 +2338,16 @@ pub(crate) fn area_has_rendered_associated_image(main_thread: &mut MainThread<'_
         {
             return true;
         }
-        image = next_image_associated_with_map(main_thread, map, root, Some(current));
+        image = Some(current);
     }
     false
 }
 
-/// No img element is associated with the map of the area element, or the document has no layout node arena.
-pub const AREA_IMAGES_NONE: u8 = 0;
-/// The document repaints, and records its display list again for none of the img elements.
-pub const AREA_IMAGES_REPAINT_DOCUMENT: u8 = 1;
-/// The document repaints, and records its paint commands and hit test list again.
-pub const AREA_IMAGES_RECORD_DISPLAY_LIST: u8 = 2;
-
-/// Marks the box of each img element associated with the map element that is an ancestor of the area element `area`
-/// to paint and be hit-tested again, in the document whose layout node arena has the host `host`, and answers how the
-/// document repaints for them: an AREA_IMAGES_* value.
-///
-/// # Safety
-///
-/// The area element must be live, `host` must be the host of the layout node arena of its document, and the call must
-/// be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_mark_boxes_of_images_associated_with_area(
-    area: EntryNode<'_>,
-    host: &crate::render_state::DocumentHost,
-) -> u8 {
-    let (main_thread, area) = area.enter();
-    let marks = crate::layout::tree_update_marks::FfiBoxMarks {
-        repaint: true,
-        repaint_hit_testing: true,
-        ..Default::default()
-    };
-    let mut repaint = AREA_IMAGES_NONE;
-    first_image_associated_with_area(&main_thread, area, |img| {
-        // NB: An img element the style mirror has not named has no box to mark.
-        let core = img.read(&main_thread).core();
-        let Some(style_node) = core.style_node_id() else {
-            return false;
-        };
-        // The node is marked whether or not the host knows of a box for it: a frame in flight may have built one.
-        crate::layout::tree_update_marks::render_state_mark_node_box(host, style_node.raw(), marks);
-        repaint = repaint.max(if core.has_layout_box() {
-            AREA_IMAGES_RECORD_DISPLAY_LIST
-        } else {
-            AREA_IMAGES_REPAINT_DOCUMENT
-        });
-        false
-    });
-    repaint
+/// Has the images that use the image map of `area`, an area element, repaint the focus outline of the area.
+pub(crate) fn repaint_images_associated_with_area(main_thread: &mut MainThread<'_>, area: NodeRef) {
+    let mut image = None;
+    while let Some(current) = next_image_associated_with_area(main_thread, area, image) {
+        set_needs_repaint_and_hit_test(main_thread, current);
+        image = Some(current);
+    }
 }

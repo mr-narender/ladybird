@@ -11,22 +11,22 @@
 //! arithmetic saturates.
 
 use crate::css::css_enums::{direction, writing_mode};
-use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels, FfiCssPixelPoint};
+use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels};
+use crate::css::style::sheet_input::host_if_made;
 use crate::dom::bindings::OnMainThreadByContract;
 use crate::dom::cssom_view::{
-    ScrollBox, document_and_host, element_bounding_client_rect, forced_read, layout_node, navigable_container_of,
-    range_get_client_rects, viewport_and_page_facts, viewport_mapping_of, viewport_rect,
+    ScrollBox, element_bounding_client_rect, forced_read, layout_node, navigable_container_of, range_get_client_rects,
+    viewport_and_page_facts, viewport_mapping_of, viewport_rect,
 };
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::{flat_tree_parent, is_shadow_including_inclusive_descendant_of};
 use crate::dom::range::{RangeCell, start_node_and_common_ancestor};
 use crate::dom::scroll_hooks;
+use crate::layout::host_reads::layout_row_flags;
 use crate::layout::node_data::NodeFlag;
-use crate::layout::shell_reads::layout_row_flags;
 use crate::painting::ffi::{
-    FfiOptionalOverflowData, layout_row_scroll_snapport_rect, render_state_paintable_scrollable_overflow,
-    render_state_translations_snap_to_device_pixels,
+    layout_row_scroll_snapport_rect, render_state_translations_snap_to_device_pixels, scrollable_overflow,
 };
 use crate::painting::paint_read::PaintRead;
 use crate::painting::space::PageRect;
@@ -433,22 +433,13 @@ fn layout_box<'a>(
     document: &'a NodeCell,
     node: NodeRef,
 ) -> Option<ScrollBox<'a>> {
-    let host = document_and_host(main_thread, node.document())?;
+    let host = host_if_made(node.document())?;
     let slot = if node.is_document() {
         host.row_identities(forced_read()).bound_viewport_row()?
     } else {
         layout_node(main_thread, host, node)?
     };
     Some(ScrollBox { cx, document, slot })
-}
-
-/// What the box has scrolled to, or zero without a committed box.
-fn scroll_offset(scroll_box: ScrollBox<'_>) -> CssPixelPoint {
-    let mut offset = FfiCssPixelPoint::default();
-    if scroll_box.has_committed_box() {
-        crate::layout::render_state_row_scroll_offset(scroll_box.host(), scroll_box.slot, &mut offset);
-    }
-    offset.into()
 }
 
 /// The scroll offset `offset` of the box as it is presented: rounded to whole device pixels where the translations of
@@ -497,11 +488,8 @@ fn rect_to_viewport(
 
 /// Whether the box has a committed box with scrollable overflow.
 fn has_scrollable_overflow(scroll_box: ScrollBox<'_>) -> bool {
-    let mut overflow = FfiOptionalOverflowData::default();
-    if scroll_box.has_committed_box() {
-        render_state_paintable_scrollable_overflow(scroll_box.host(), scroll_box.slot, &mut overflow);
-    }
-    overflow.has_value && overflow.value.has_scrollable_overflow
+    scroll_box.has_committed_box()
+        && scrollable_overflow(scroll_box.host(), scroll_box.slot).is_some_and(|overflow| overflow.overflows)
 }
 
 /// https://drafts.csswg.org/cssom-view-1/#determine-the-scroll-into-view-position
@@ -543,7 +531,7 @@ fn determine_the_scroll_into_view_position(
         }
         (scrolling_box_rect, add(current_scroll_position, visual_viewport_offset))
     } else if let Some(layout_node) = scrolling_box_layout_node.filter(|layout_node| layout_node.has_committed_box()) {
-        let current_scroll_position = presented_scroll_offset(layout_node, scroll_offset(layout_node), document);
+        let current_scroll_position = presented_scroll_offset(layout_node, layout_node.scroll_offset(), document);
         let padding_box = layout_node.page_padding_box_rect();
         let scrolling_box_rect = rect_to_viewport(
             main_thread,
@@ -612,7 +600,7 @@ fn determine_the_scroll_into_view_position(
 }
 
 /// Where the viewport of the navigable of `document` is scrolled to.
-fn viewport_scroll_offset(document: NodeRef) -> CssPixelPoint {
+pub(crate) fn viewport_scroll_offset(document: NodeRef) -> CssPixelPoint {
     let viewport = viewport_rect(document);
     CssPixelPoint::new(viewport.x, viewport.y)
 }
@@ -709,7 +697,7 @@ impl ScrollATargetIntoView<'_, '_> {
             let snapped_position = layout_node
                 .select_snap_destination(position, &SnapSelectionStrategy::default())
                 .position;
-            let presented_scroll_offset = presented_scroll_offset(layout_node, scroll_offset(layout_node), document);
+            let presented_scroll_offset = presented_scroll_offset(layout_node, layout_node.scroll_offset(), document);
             let clamped_position = layout_node.clamp_scroll_offset(snapped_position);
             self.target_bounding_border_box = self.target_bounding_border_box.translated(
                 presented_scroll_offset.x - clamped_position.x,
@@ -734,7 +722,7 @@ impl ScrollATargetIntoView<'_, '_> {
                 self.steps.visual_viewport(document.cell()).0,
             )
         } else {
-            layout_node.map_or_else(CssPixelPoint::default, scroll_offset)
+            layout_node.map_or_else(CssPixelPoint::default, ScrollBox::scroll_offset)
         };
         if position != current_scroll_position {
             // -> If scrolling box is associated with an element

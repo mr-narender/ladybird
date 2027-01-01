@@ -7,7 +7,7 @@
 //! Probes of the keyed property lookup caches of instructions and of the
 //! VM, like the interpreter's `GetByValue` and `PutByValue` handlers do
 //! them for string and symbol keys, and the property tests of
-//! `hasOwnProperty` and `in` (`ProbeHasProperty`).
+//! `hasOwnProperty`, `propertyIsEnumerable` and `in` (`ProbeHasProperty`).
 
 use super::super::CodeAnnotation;
 use super::super::Codegen;
@@ -21,15 +21,16 @@ use crate::asm::Label;
 use crate::asm::PortableMacroAssembler;
 use crate::asm::Scale;
 use crate::ir::NodeId;
+use crate::ir::PropertyTest;
 use crate::ir::value;
 use crate::snapshot::CellId;
 use crate::snapshot::DirectGetter;
 use libjs_abi::keyed_property_cache;
 
-/// The runtime fallback of an `in` or `hasOwnProperty` probe.
+/// The runtime fallback of a property test.
 pub(in crate::codegen) struct DeferredPropertyTest {
     node: NodeId,
-    own: bool,
+    test: PropertyTest,
     entry: Label,
     hit: Label,
     miss: Label,
@@ -398,14 +399,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     }
 
     /// A `ProbeHasProperty` node: whether the object in input 0 has the
-    /// property the key in input 1 names, as its own (if `own`) or at all,
+    /// property the key in input 1 names under `test`,
     /// where the VM can tell without running code. Inline: own properties
     /// the VM's keyed lookup cache has for the shape and a named key,
     /// absent ones of plain objects (which have only the properties of
     /// their shape), and elements of packed or holey storage. The
     /// runtime's helper answers out of line otherwise.
-    pub(in crate::codegen) fn emit_probe_has_property(&mut self, node: NodeId, own: bool) {
-        let (key, output) = (self.input(node, 1), self.output(node));
+    pub(in crate::codegen) fn emit_probe_has_property(&mut self, node: NodeId, test: PropertyTest, short_name: u64) {
+        let output = self.output(node);
         let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
         let registers = self.cache_registers(node);
@@ -413,12 +414,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let probe = self.masm.new_label();
         self.deferred_property_tests.push(DeferredPropertyTest {
             node,
-            own,
+            test,
             entry: probe,
             hit: done,
             miss: failure.0,
         });
-        self.unbox_object_input_or_branch(registers.object, node, 0, failure.0);
+        // Own property tests can query a primitive's wrapper without allocating it.
+        let non_object = if test == PropertyTest::Any { failure.0 } else { probe };
+        self.unbox_object_input_or_branch(registers.object, node, 0, non_object);
         // An own property also answers `in`, even when the loop iterates over
         // a different object of the same shape.
         if self.graph.node(node).inputs.len() == 4 {
@@ -434,22 +437,39 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             );
             self.masm.bind(probe_cache);
         }
-        // NB: An element of the storage is an own property. A key that is
-        //     known to be no int32 names none.
-        let key_tag = self.graph.known_tag(self.graph.node(node).inputs[1]);
+        // A known int32 key cannot name a property in the keyed cache.
+        let key = self.graph.node(node).inputs[1];
+        let key_tag = self.graph.known_tag(key);
         if key_tag.is_none_or(|tag| tag == value::INT32_TAG) {
-            self.emit_has_element(node, key, &registers, probe, done);
+            self.emit_has_element(node, &registers, test != PropertyTest::Any, probe, done);
+            if key_tag.is_some() {
+                self.bind_probe_failure(output, value::EMPTY, failure, done);
+                return;
+            }
         }
+        // A constant short string is its own cache identity. Array length is
+        // always own and non-enumerable, and is absent from the shape.
+        if short_name == ak::short_ascii_literal_raw("length") as u64 {
+            let other = self.masm.new_label();
+            self.branch_on_object_flags(
+                Condition::Zero,
+                registers.object,
+                layout.object_flag_has_magical_length,
+                other,
+            );
+            self.emit_probe_answer(node, test != PropertyTest::Enumerable, done);
+            self.masm.bind(other);
+        }
+        let name = if short_name != 0 {
+            KeyName::Identity(short_name)
+        } else {
+            self.key_name(node, 1)
+        };
         self.emit_load_compressed_cell(
             registers.shape,
             &Address::new(registers.object, self.runtime.offsets.object_shape as i32),
         );
-        if self.emit_vm_keyed_cache_entry(
-            self.key_name(node, 1),
-            &registers,
-            layout.keyed_lookup_cache_entries,
-            probe,
-        ) {
+        if self.emit_vm_keyed_cache_entry(name, &registers, layout.keyed_lookup_cache_entries, probe) {
             let absent = self.masm.new_label();
             self.masm.branch32_memory_imm(
                 Condition::NotEqual,
@@ -457,18 +477,26 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 layout.property_lookup_cache_entry_type_get_own_property as i32,
                 absent,
             );
+            if test == PropertyTest::Enumerable {
+                let enumerable = self.masm.new_label();
+                self.masm.load8(
+                    scratch,
+                    &Address::new(registers.entry, layout.keyed_lookup_cache_enumerable as i32),
+                );
+                self.masm.branch32_imm(Condition::NotEqual, scratch, 0, enumerable);
+                self.emit_probe_answer(node, false, done);
+                self.masm.bind(enumerable);
+            }
             self.emit_probe_answer(node, true, done);
             self.masm.bind(absent);
             // NB: Plain objects have the own named properties of their
             //     shapes. Their prototypes may have it, which `in` leaves to
             //     the runtime.
             let object_class = layout.object_class;
-            if own && object_class != 0 {
+            if test != PropertyTest::Any && object_class != 0 {
                 let constant = self.graph.constant_value(self.graph.node(node).inputs[0]);
                 if !constant.is_some_and(|bits| self.graph.plain_object_constants.contains(&bits)) {
-                    self.emit_load_class(scratch, registers.object);
-                    self.masm
-                        .branch64_imm(Condition::NotEqual, scratch, object_class as i64, probe);
+                    self.branch_on_block_class(registers.object, object_class, Condition::NotEqual, probe);
                 }
                 self.emit_probe_answer(node, false, done);
             } else {
@@ -478,60 +506,110 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.bind_probe_failure(output, value::EMPTY, failure, done);
     }
 
-    /// For an int32 `key` that is not negative and the index of an element
-    /// that the packed or holey storage of the object in the object register
-    /// has (no hole), ends the probe `node` with true. Branches to
-    /// `probe` for other int32 keys, and continues for other keys. Clobbers
-    /// the shape register and the scratch register.
-    fn emit_has_element(&mut self, node: NodeId, key: Gpr, registers: &CacheRegisters, probe: Label, done: Label) {
+    /// Test a nonnegative int32 key against dense storage, where all present
+    /// entries are enumerable. Missing elements and holes answer an own
+    /// property test, but require a prototype lookup for `in`. Continue for
+    /// non-integer keys, clobbering the shape and scratch registers.
+    fn emit_has_element(&mut self, node: NodeId, registers: &CacheRegisters, own: bool, probe: Label, done: Label) {
         let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
         let (address, elements) = (registers.object, registers.shape);
+        let key = self.input(node, 1);
+        let index = self
+            .graph
+            .constant_value(self.graph.node(node).inputs[1])
+            .and_then(value::as_int32);
         let not_index = self.masm.new_label();
-        self.branch_on_tag(Condition::NotEqual, key, value::INT32_TAG, scratch, not_index);
-        self.masm.branch_test32(Condition::NonZero, key, 0x8000_0000, probe);
+        match index {
+            Some(i) if i < 0 => {
+                self.masm.jump(probe);
+                return;
+            }
+            Some(_) => {}
+            None => {
+                self.branch_on_tag(Condition::NotEqual, key, value::INT32_TAG, scratch, not_index);
+                self.masm.branch_test32(Condition::NonZero, key, 0x8000_0000, probe);
+            }
+        }
+        let exotic = self.masm.new_label();
         self.branch_on_object_flags(
             Condition::NonZero,
             address,
             layout.object_flag_is_typed_array | layout.object_flag_may_interfere,
-            probe,
+            exotic,
         );
         self.masm.load8(
             scratch,
             &Address::new(address, layout.object_indexed_storage_kind as i32),
         );
-        let checked_kind = self.masm.new_label();
+        let absent = if own { self.masm.new_label() } else { probe };
         self.masm.branch32_imm(
             Condition::Equal,
             scratch,
-            i32::from(layout.indexed_storage_kind_packed),
-            checked_kind,
-        );
-        self.masm.branch32_imm(
-            Condition::NotEqual,
-            scratch,
-            i32::from(layout.indexed_storage_kind_holey),
+            i32::from(layout.indexed_storage_kind_dictionary),
             probe,
         );
-        self.masm.bind(checked_kind);
-        self.masm.load32(
+        self.masm.branch32_imm(
+            Condition::Equal,
             scratch,
-            &Address::new(address, layout.object_indexed_array_like_size as i32),
+            i32::from(layout.indexed_storage_kind_none),
+            absent,
         );
-        self.masm.branch32(Condition::AboveOrEqual, key, scratch, probe);
+        self.masm.branch32_memory(
+            Condition::BelowOrEqual,
+            &Address::new(address, layout.object_indexed_array_like_size as i32),
+            key,
+            absent,
+        );
+        // A packed object has every index below the length. Only
+        // holey storage needs the capacity check and element load.
+        let present = self.masm.new_label();
+        self.masm.branch_test32(
+            Condition::Zero,
+            scratch,
+            u32::from(layout.indexed_storage_kind_holey),
+            present,
+        );
         self.masm
             .load64(elements, &Address::new(address, layout.object_indexed_elements as i32));
-        self.masm.branch_test64(Condition::Zero, elements, u64::MAX, probe);
-        self.masm
-            .load32(scratch, &Address::new(elements, layout.indexed_elements_capacity));
-        self.masm.branch32(Condition::AboveOrEqual, key, scratch, probe);
-        let element = self.masm.address_with_index32(elements, key, scratch, Scale::Eight, 0);
+        self.masm.branch_test64(Condition::Zero, elements, u64::MAX, absent);
+        self.masm.branch32_memory(
+            Condition::BelowOrEqual,
+            &Address::new(elements, layout.indexed_elements_capacity),
+            key,
+            absent,
+        );
+        let element = match index.and_then(|i| i.checked_mul(8)) {
+            Some(offset) => Address::new(elements, offset),
+            None => self.masm.address_with_index32(elements, key, scratch, Scale::Eight, 0),
+        };
         self.masm.load64(scratch, &element);
-        // NB: Holes of holey storage are empty values, which the runtime
-        //     looks up in the prototype chain.
         self.masm
-            .branch64_imm(Condition::Equal, scratch, value::EMPTY as i64, probe);
+            .branch64_imm(Condition::Equal, scratch, value::EMPTY as i64, absent);
+        self.masm.bind(present);
         self.emit_probe_answer(node, true, done);
+        // A typed array with cached data is attached and in bounds.
+        // Its indexable length is capped at 2^31, enough for any
+        // nonnegative int32 index.
+        self.masm.bind(exotic);
+        self.branch_on_object_flags(Condition::Zero, address, layout.object_flag_is_typed_array, probe);
+        self.masm.branch64_memory_imm(
+            Condition::Equal,
+            &Address::new(address, layout.typed_array_cached_data_offset as i32),
+            layout.typed_array_cached_data_offset_invalid as i64,
+            probe,
+        );
+        self.masm.branch32_memory(
+            Condition::Above,
+            &Address::new(address, layout.typed_array_indexable_length as i32),
+            key,
+            present,
+        );
+        // Typed arrays never inherit integer indices, even for "in".
+        if own {
+            self.masm.bind(absent);
+        }
+        self.emit_probe_answer(node, false, done);
         self.masm.bind(not_index);
     }
 
@@ -541,7 +619,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let scratch = self.pinned.scratch;
         for DeferredPropertyTest {
             node,
-            own,
+            test,
             entry,
             hit,
             miss,
@@ -550,11 +628,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             self.annotate(CodeAnnotation::Deferred(node));
             self.masm.bind(entry);
             let (base, key) = (self.input(node, 0), self.input(node, 1));
-            // NB: hasOwnProperty takes the object first, `in` the key.
-            let (address, first, second) = if own {
-                (helpers.has_own_property, base, key)
-            } else {
-                (helpers.has_property, key, base)
+            let (address, first, second) = match test {
+                PropertyTest::Own => (helpers.has_own_property, base, key),
+                PropertyTest::Enumerable => (helpers.property_is_enumerable, base, key),
+                PropertyTest::Any => (helpers.has_property, key, base),
             };
             if address == 0 {
                 self.masm.jump(miss);

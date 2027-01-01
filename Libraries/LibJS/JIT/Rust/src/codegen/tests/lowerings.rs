@@ -485,8 +485,13 @@ fn number(bits: u64) -> Option<f64> {
     }
 }
 
-/// ToInt32 of a number.
+/// ToInt32 for the operands handled inline.
 fn to_int32(bits: u64) -> Option<i32> {
+    match bits {
+        value::TRUE => return Some(1),
+        value::FALSE | value::UNDEFINED | value::NULL | value::EMPTY => return Some(0),
+        _ => {}
+    }
     let number = number(bits)?;
     if !number.is_finite() {
         return Some(0);
@@ -1287,8 +1292,10 @@ fn fake_object_layout() -> RuntimeLayout {
         object_indexed_array_like_size: 28,
         indexed_elements_capacity: -8,
         indexed_storage_kind_none: 0,
+        indexed_storage_kind_dictionary: 3,
         indexed_storage_kind_packed: PACKED,
         indexed_storage_kind_holey: HOLEY,
+        indexed_storage_kind_shared: 8,
         indexed_elements_max_cell_capacity: 1024,
         object_flag_is_extensible: FLAG_IS_EXTENSIBLE,
         object_flag_has_magical_length: FLAG_HAS_MAGICAL_LENGTH,
@@ -1309,9 +1316,12 @@ fn fake_object_layout() -> RuntimeLayout {
         host_class_parent: 0,
         object_flag_is_global_object: FLAG_IS_GLOBAL_OBJECT,
         object_flag_has_properties_beyond_shape: FLAG_HAS_PROPERTIES_BEYOND_SHAPE,
+        object_flags_preventing_direct_enumeration: 0,
         object_flag_requires_slow_add_own_property: FLAG_REQUIRES_SLOW_ADD_OWN_PROPERTY,
         named_properties_capacity: -8,
         shape_property_count: 80,
+        shape_flags: 0,
+        shape_flag_needs_property_filter: 0,
         typed_array_cached_data_offset: 32,
         typed_array_cached_data_offset_invalid: u64::MAX,
         typed_array_array_length: 40,
@@ -1334,8 +1344,12 @@ fn fake_object_layout() -> RuntimeLayout {
         primitive_string_storage: 24,
         primitive_string_is_interned: 9,
         primitive_string_interned_mask: 1,
-        primitive_string_deferred_kind_mask: 0b110,
-        primitive_string_deferred_kind_inline: 0b110,
+        primitive_string_deferred_kind_mask: 0b1110,
+        primitive_string_deferred_kind_substring: 0b0100,
+        substring_source: 24,
+        substring_start: 28,
+        primitive_string_deferred_kind_inline: 0b1000,
+        primitive_string_deferred_kind_inline_utf16: 0b1100,
         primitive_string_inline_storage: 32,
         utf16_short_string_flag: 1,
         utf16_short_string_length_shift: 2,
@@ -1344,7 +1358,7 @@ fn fake_object_layout() -> RuntimeLayout {
         utf16_string_data_flags: 16,
         utf16_string_data_has_utf16_storage: 1,
         utf16_string_data_storage: 24,
-        single_ascii_character_strings: 0,
+        single_latin1_character_strings: 0,
         function_object_builtin: 15,
         empty_string: 0,
         typeof_strings: crate::snapshot::TypeofStrings::default(),
@@ -1367,11 +1381,13 @@ fn fake_object_layout() -> RuntimeLayout {
         environment_outer: 16,
         native_function_realm: 16,
         realm_random_number_generator_state: 8,
+        string_iterator_class: 0,
+        string_iterator_string: 0,
+        string_iterator_position: 0,
         array_iterator_class: 0,
         array_iterator_array: 0,
         array_iterator_index: 0,
         array_iterator_kind: 0,
-        array_iterator_kind_value: 0,
         proxy_object_class: 0,
         proxy_target: 0,
         proxy_handler: 0,
@@ -1432,6 +1448,7 @@ fn fake_object_layout() -> RuntimeLayout {
         keyed_lookup_cache_entries: 0,
         keyed_store_cache_entries: 0,
         keyed_lookup_cache_name: 48,
+        keyed_lookup_cache_enumerable: 13,
         property_lookup_cache_polymorphic_tag: 1,
         property_lookup_cache_polymorphic_entry_count: 4,
         property_lookup_cache_entry_size: 64,
@@ -3306,6 +3323,7 @@ fn direct_indexed_getters_check_the_class_bounds_and_cache() {
         fixed: Some(FixedIndexedStorage { flags: 17, mask: 8 }),
         length: 20,
         items: 32,
+        items_length: -8,
         cached_item: 40,
         cached_index: 44,
     };
@@ -3326,13 +3344,14 @@ fn direct_indexed_getters_check_the_class_bounds_and_cache() {
         let result = [0u64; 2];
         let mut result_weak = [result.as_ptr() as u64];
         let target = low_cell(&[result_weak.as_ptr() as u64]);
-        let items = [0, compressed(target) as u32];
+        // The length of the items in a word before them, and the items
+        let items = [2, 0, 0, compressed(target) as u32];
         let mut implementation = [
             object.as_ptr() as u64,
             GENERATION,
             2 << 32,
             0,
-            items.as_ptr() as u64,
+            items[2..].as_ptr() as u64,
             0, // A single cached entry and its index
         ];
         object[1] = u64::from(FLAG_IS_PLATFORM_OBJECT);
@@ -3362,11 +3381,16 @@ fn direct_indexed_getters_check_the_class_bounds_and_cache() {
         result_weak[0] = 0;
         assert_eq!(read(&object, 1), fallback);
 
-        // A live list with no known length or no cached items needs the ordinary getter.
+        // Only the length of the items themselves bounds the reads of them, whatever length the implementation has.
         result_weak[0] = result.as_ptr() as u64;
         implementation[1] = GENERATION;
-        implementation[2] = u64::from(u32::MAX) << 32;
-        assert_eq!(read(&object, 1), fallback);
+        for length in [0, 1, 3, u32::MAX] {
+            implementation[2] = u64::from(length) << 32;
+            assert_eq!(read(&object, 1), object_value(&result));
+            assert_eq!(read(&object, 2), fallback);
+        }
+
+        // A list with no cached items needs the ordinary getter.
         implementation[2] = 2 << 32;
         implementation[4] = 0;
         assert_eq!(read(&object, 1), fallback);
@@ -3417,6 +3441,7 @@ fn cached_direct_getters_need_a_current_value_or_a_fixed_field() {
             fixed,
             length: 8,
             items: 0,
+            items_length: 0,
             cached_item: 0,
             cached_index: 0,
         };
@@ -3873,8 +3898,8 @@ fn fake_string_data(units: &[u16], wide: bool) -> u64 {
 
 #[test]
 fn get_by_value_of_string_characters() {
-    // Fake strings of the ASCII characters, at their cell addresses.
-    let characters: &'static [u64; 128] = Box::leak(Box::new(core::array::from_fn(|character| {
+    // Fake strings of the Latin-1 characters, at their cell addresses.
+    let characters: &'static [u64; 256] = Box::leak(Box::new(core::array::from_fn(|character| {
         0x10_0000 + 64 * character as u64
     })));
     let get = |base: u64, index: u64| {
@@ -3882,7 +3907,7 @@ fn get_by_value_of_string_characters() {
         let (result, _) = run_program_with_snapshot(
             &program,
             &[base, index],
-            |snapshot| snapshot.runtime.layout.single_ascii_character_strings = characters.as_ptr() as u64,
+            |snapshot| snapshot.runtime.layout.single_latin1_character_strings = characters.as_ptr() as u64,
             |_| {},
         );
         assert_eq!(result.status, RETURNED);
@@ -3899,6 +3924,16 @@ fn get_by_value_of_string_characters() {
     assert_eq!(get(short, value::int32(2)), character(b'c'));
     assert_eq!(get(short, value::int32(3)), MARKER);
     assert_eq!(get(short, value::int32(-1)), MARKER);
+    // Inline Latin-1 and UTF-16 both start at byte 32 in the test layout.
+    let inline = |kind: u64, contents: u64| {
+        let memory = Box::leak(Box::new([0, kind << 8, 2, 0, contents]));
+        u64::from(STRING_TAG) << 48 | memory.as_ptr() as u64
+    };
+    assert_eq!(get(inline(0b1000, 0x6241), value::int32(1)), character(b'b'));
+    assert_eq!(get(inline(0b1010, 0xe941), value::int32(1)), character(0xe9));
+    assert_eq!(get(inline(0b1100, 0x00ff_abcd), value::int32(1)), character(0xff));
+    assert_eq!(get(inline(0b1100, 0x00ff_abcd), value::int32(0)), MARKER);
+    assert_eq!(get(inline(0b1100, 0x00ff_abcd), value::int32(2)), MARKER);
     // Long strings with ASCII and UTF-16 storage.
     let units: Vec<u16> = "hello world".encode_utf16().collect();
     let ascii = with_length(
@@ -3915,8 +3950,14 @@ fn get_by_value_of_string_characters() {
     );
     assert_eq!(get(wide, value::int32(0)), character(b'x'));
     assert_eq!(get(wide, value::int32(2)), character(b'y'));
-    // Characters beyond ASCII take the slow path.
-    assert_eq!(get(wide, value::int32(1)), MARKER);
+    assert_eq!(get(wide, value::int32(1)), character(0xe9));
+    // Characters beyond Latin-1 take the slow path.
+    let boundary = with_length(
+        fake_string_with_storage(fake_string_data(&[0xff, 0x100], true), false),
+        2,
+    );
+    assert_eq!(get(boundary, value::int32(0)), character(0xff));
+    assert_eq!(get(boundary, value::int32(1)), MARKER);
     // Static strings have their data in the table of static strings, at the offset above their tag byte. Without the
     // table, they take the slow path.
     let units: Vec<u16> = "blockquote".encode_utf16().collect();
@@ -3928,7 +3969,7 @@ fn get_by_value_of_string_characters() {
             &program,
             &[static_string, index],
             |snapshot| {
-                snapshot.runtime.layout.single_ascii_character_strings = characters.as_ptr() as u64;
+                snapshot.runtime.layout.single_latin1_character_strings = characters.as_ptr() as u64;
                 snapshot.runtime.layout.utf16_static_string_data = table;
             },
             |_| {},
@@ -3990,18 +4031,170 @@ fn fake_function(builtin: Option<Builtin>) -> u64 {
 }
 
 #[test]
+fn string_ranges_use_local_substring_cells() {
+    use crate::snapshot::Intrinsic::{StringPrototypeSlice, StringPrototypeSubstr, StringPrototypeSubstring};
+
+    #[jit_abi]
+    extern "C" fn fallback(_vm: *mut u64, receiver: u64, start: i32, end: i32) -> u64 {
+        receiver ^ (u64::from(start as u32) << 32) ^ u64::from(end as u32)
+    }
+
+    let call = |method, start: i32, end: i32, expected_length: Option<u32>, threshold, available| {
+        let callee = fake_function(None);
+        let source = low_cell(&[0, 0, 100, 0]);
+        let receiver = u64::from(STRING_TAG) << 48 | source.as_ptr() as u64;
+        let mut heap = [100u64, threshold];
+        let block = FakeBlock::new(4, 0);
+        let address = block.cell().as_ptr() as u64;
+        let mut free_list = [address, address + available, 32];
+        let instruction = builtin_call(argument(1), vec![argument(2), c(1)]);
+        let program = assemble_returning_r5(instruction);
+        let (result, _) = run_program_with_snapshot(
+            &program,
+            &[callee, receiver, value::int32(start)],
+            |snapshot| {
+                let constants = snapshot.executables[0].constants;
+                snapshot[constants][1] = value::int32(end);
+                saw_intrinsic(snapshot, method, callee);
+                let feedback = snapshot.executables[0].feedback.call;
+                snapshot[feedback][0].native_call = Some(crate::snapshot::NativeCallTarget {
+                    function: crate::snapshot::CellId::from_address(callee & ((1 << 48) - 1)),
+                    realm: snapshot.runtime.realm,
+                    entry: None,
+                    direct_getter: None,
+                    host_member: None,
+                });
+                snapshot.runtime.helper_calls.0 = |intrinsic| match intrinsic {
+                    StringPrototypeSlice | StringPrototypeSubstr | StringPrototypeSubstring => {
+                        fallback as *const () as u64
+                    }
+                    _ => 0,
+                };
+                snapshot.runtime.substring_allocation = crate::snapshot::SubstringAllocationInfo {
+                    allocator: free_list.as_mut_ptr() as u64,
+                    cell_size: 32,
+                    template: snapshot.add(&[0x1234, 0x400, 0, 0]),
+                    template_slots: crate::snapshot::List::default(),
+                    inline_capacity: 32,
+                };
+                let allocation = &mut snapshot.runtime.object_allocation;
+                allocation.heap = heap.as_mut_ptr() as u64;
+                allocation.heap_allocated_bytes_offset = 0;
+                allocation.heap_threshold_offset = 8;
+                allocation.local_cursor_offset = 0;
+                allocation.local_end_offset = 8;
+                allocation.local_stride_offset = 16;
+            },
+            |_| {},
+        );
+        assert_eq!(result.status, RETURNED);
+        match expected_length {
+            Some(100) => assert_eq!(result.value, receiver),
+            Some(length) => {
+                assert_eq!(result.value, u64::from(STRING_TAG) << 48 | address);
+                assert_eq!(
+                    block.cell(),
+                    &[
+                        0x1234,
+                        0x400,
+                        u64::from(length),
+                        ((start as u64) << 32) | compressed(source)
+                    ]
+                );
+                assert_eq!(heap[0], 132);
+                assert_eq!(free_list[0], address + 32);
+                return;
+            }
+            None => assert_eq!(result.value, fallback(core::ptr::null_mut(), receiver, start, end)),
+        }
+        assert_eq!(free_list[0], address);
+        assert_eq!(heap[0], 100);
+    };
+    for method in [StringPrototypeSlice, StringPrototypeSubstring, StringPrototypeSubstr] {
+        call(
+            method,
+            5,
+            65,
+            Some(if method == StringPrototypeSubstr { 65 } else { 60 }),
+            132,
+            32,
+        );
+        call(method, 0, i32::MAX, Some(100), 0, 0);
+        call(method, 5, i32::MAX, Some(95), 132, 32);
+        call(method, 1, 60, None, 131, 32);
+        call(method, 1, 60, None, 132, 0);
+        call(method, -1, 70, None, 132, 32);
+        call(method, 0, i32::MIN, None, 132, 32);
+        call(method, 0, 32, None, 132, 32);
+        call(method, 80, 20, None, 132, 32);
+    }
+}
+
+#[test]
+fn string_character_reads_through_substrings() {
+    // Distinguish the fallback and check that it receives the original index.
+    #[jit_abi]
+    extern "C" fn fallback(_vm: *mut u64, _string: u64, index: i32) -> u64 {
+        0x20000 + index as u64
+    }
+
+    let read = |builtin: Builtin, source: &[u64], index: i32| {
+        let program = assemble_returning_r5(builtin_call(argument(1), vec![argument(2)]));
+        // A substring of length three starting at offset two.
+        let storage = (2u64 << 32) | compressed(source);
+        let substring = low_cell(&[0, 0b0100 << 8, 3, storage]);
+        let string = u64::from(STRING_TAG) << 48 | substring.as_ptr() as u64;
+        let (result, _) = run_program_with_snapshot(
+            &program,
+            &[fake_function(Some(builtin)), string, value::int32(index)],
+            |snapshot| {
+                snapshot.runtime.helper_calls.0 = |intrinsic| match intrinsic {
+                    crate::snapshot::Intrinsic::StringCodeUnitAt | crate::snapshot::Intrinsic::StringCodePointAt => {
+                        fallback as *const () as u64
+                    }
+                    _ => 0,
+                };
+                saw_builtin(snapshot, builtin);
+            },
+            |_| {},
+        );
+        assert_eq!(result.status, RETURNED);
+        result.value
+    };
+    let unit = Builtin::StringPrototypeCharCodeAt;
+    let point = Builtin::StringPrototypeCodePointAt;
+    let short = low_cell(&[0, 0, 6, short_string_word(b"abcdef")]);
+    let ascii = low_cell(&[0, 0, 8, fake_string_data(&[65, 66, 67, 68, 69, 70, 71, 72], false)]);
+    let wide = low_cell(&[0, 0, 6, fake_string_data(&[0, 1, 0x96ea, 0xd83d, 0xde03, 2], true)]);
+    let cut = low_cell(&[0, 0, 6, fake_string_data(&[0, 1, 2, 3, 0xd83d, 0xde03], true)]);
+    assert_eq!(read(point, cut, 2), value::int32(0xd83d));
+    let rope = low_cell(&[0, 0b10 << 8, 6, 0]);
+    assert_eq!(read(unit, ascii, 2), value::int32(69));
+    assert_eq!(read(unit, short, 2), value::int32(0x20002));
+    assert_eq!(read(point, wide, 0), value::int32(0x96ea));
+    assert_eq!(read(unit, wide, 1), value::int32(0xd83d));
+    assert_eq!(read(point, wide, 1), value::int32(0x1f603));
+    assert_eq!(read(point, wide, 2), value::int32(0xde03));
+    assert_eq!(read(unit, rope, 2), value::int32(0x20002));
+    assert_eq!(read(unit, ascii, 3), MARKER);
+}
+
+#[test]
 fn string_character_builtin_calls() {
-    let characters: &'static [u64; 128] = Box::leak(Box::new(core::array::from_fn(|character| {
+    let characters: &'static [u64; 256] = Box::leak(Box::new(core::array::from_fn(|character| {
         0x10_0000 + 64 * character as u64
     })));
-    let call = |code_unit: bool, callee: u64, this_value: u64, index: u64| {
+    let run = |code_unit: bool, callee: u64, this_value: u64, index: u64, exited: bool| {
         let instruction = builtin_call(argument(1), vec![argument(2)]);
         let program = assemble_returning_r5(instruction.clone());
         let (result, _) = run_program_with_snapshot(
             &program,
             &[callee, this_value, index],
             |snapshot| {
-                snapshot.runtime.layout.single_ascii_character_strings = characters.as_ptr() as u64;
+                if exited {
+                    snapshot.executables[0].exit_sites = snapshot.add(&[(program.offsets[1], ExitKind::BadType)]);
+                }
+                snapshot.runtime.layout.single_latin1_character_strings = characters.as_ptr() as u64;
                 saw_builtin(
                     snapshot,
                     if code_unit {
@@ -4013,9 +4206,13 @@ fn string_character_builtin_calls() {
             },
             |_| {},
         );
+        if result.status == crate::code::JitStatus::Resume as u64 {
+            return EXITED;
+        }
         assert_eq!(result.status, RETURNED);
         result.value
     };
+    let call = |code_unit, callee, this_value, index| run(code_unit, callee, this_value, index, false);
     let character = |character: u8| u64::from(STRING_TAG) << 48 | (0x10_0000 + 64 * u64::from(character));
     let (char_code_at, char_at) = (
         fake_function(Some(Builtin::StringPrototypeCharCodeAt)),
@@ -4036,14 +4233,17 @@ fn string_character_builtin_calls() {
     assert_eq!(call(false, char_at, wide, value::int32(2)), character(b'b'));
     assert_eq!(call(true, char_code_at, wide, value::int32(3)), MARKER);
     assert_eq!(call(false, char_at, string, value::int32(0)), character(b'a'));
-    // Code units beyond ASCII have no string of the VM's.
-    assert_eq!(call(false, char_at, string, value::int32(1)), MARKER);
-    // Indices out of bounds and of other types, other this values and
-    // callees take the slow path.
+    assert_eq!(call(false, char_at, string, value::int32(1)), character(0xe9));
+    assert_eq!(call(false, char_at, latin1, value::int32(1)), character(0xe9));
+    // The surrogate still needs the slow path.
+    assert_eq!(call(false, char_at, wide, value::int32(0)), MARKER);
+    // A non-string receiver exits once, then takes the slow path on recompilation.
+    assert_eq!(call(true, char_code_at, value::int32(5), value::int32(0)), EXITED);
+    assert_eq!(run(true, char_code_at, value::int32(5), value::int32(0), true), MARKER);
+    // Indices out of bounds and of other types, and other callees take the slow path.
     assert_eq!(call(true, char_code_at, string, value::int32(2)), MARKER);
     assert_eq!(call(true, char_code_at, string, value::int32(-1)), MARKER);
     assert_eq!(call(true, char_code_at, string, 0.0f64.to_bits()), MARKER);
-    assert_eq!(call(true, char_code_at, value::int32(5), value::int32(0)), MARKER);
     assert_eq!(call(true, char_at, string, value::int32(0)), MARKER);
     assert_eq!(call(false, char_code_at, string, value::int32(0)), MARKER);
     assert_eq!(call(true, fake_function(None), string, value::int32(0)), MARKER);

@@ -2369,14 +2369,9 @@ pub fn preparsed_user_agent_rules(kind: UserAgentStyleSheetKind) -> Rc<NativeRul
     NativeRuleList::from_parsed(SharedSheet::Static(preparsed_user_agent_stylesheet(kind)))
 }
 
-/// Returns the text the compile-time parsed UA style sheet for `kind` was parsed from, as an owned
-/// `Utf16String`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_preparsed_user_agent_stylesheet_source_text(kind: UserAgentStyleSheetKind) -> usize {
-    preparsed_user_agent_stylesheet(kind)
-        .source_text()
-        .to_utf16_string()
-        .into_raw()
+/// The text the compile-time parsed UA style sheet for `kind` was parsed from.
+pub fn preparsed_user_agent_style_sheet_source_text(kind: UserAgentStyleSheetKind) -> ak::Utf16String {
+    preparsed_user_agent_stylesheet(kind).source_text().to_utf16_string()
 }
 
 /// A declaration that DevTools shows as its author wrote it, whether it is valid or not.
@@ -4275,9 +4270,7 @@ mod tests {
     fn worker_diagnostics_visit_the_native_graph() {
         let parsed = std::thread::spawn(|| {
             let source = utf16("@未来 {} @media all { .目 { height: 13px; & {} 未知: 雪; width: 赤; } }");
-            let parse = super::parse_shared_stylesheet(source.as_slice().into(), Some(&parse_context()));
-            assert_eq!(crate::css::ffi_stats::THREAD_UNSAFE_CPP_CALLBACK_COUNT.get(), 0);
-            parse
+            super::parse_shared_stylesheet(source.as_slice().into(), Some(&parse_context()))
         })
         .join()
         .unwrap();

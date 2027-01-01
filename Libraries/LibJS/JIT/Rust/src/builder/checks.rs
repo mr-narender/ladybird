@@ -352,6 +352,13 @@ impl<'a> GraphBuilder<'a, '_> {
         self.refine(condition, continue_when, inputs)
     }
 
+    /// A missing element is absent only when the prototype chain supplies no indexed properties.
+    pub(super) fn branch_if_elements_may_be_inherited(&mut self, slow_paths: &mut SlowPaths<'a>, address: NodeId) {
+        self.embed(self.runtime.array_prototype);
+        self.embed(self.runtime.object_prototype);
+        self.branch_to_slow_path(slow_paths, BranchCondition::NoInheritedElements, &[address], true);
+    }
+
     /// `branch_to_slow_path()` unless `object` is an object with elements of
     /// `kind`.
     pub(super) fn branch_unless_elements_kind(

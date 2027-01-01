@@ -412,17 +412,12 @@ public:
     ErrorOr<Core::GeolocationProvider::WatchId, Core::GeolocationError> start_watching_geolocation_position(Core::GeolocationProvider::SuccessCallback on_success, Core::GeolocationProvider::ErrorCallback on_error);
     void stop_watching_geolocation_position(Core::GeolocationProvider::WatchId);
 
-    TabProcesses tab_processes() const;
     bool tabs_may_share_processes() const;
     ErrorOr<NonnullRefPtr<WebContentPage>> open_page_for_new_tab(IsPrivate);
+    ErrorOr<NonnullRefPtr<WebContentPage>> open_page_for_navigable_in_new_process(CanonicalNavigable&, Web::HTML::SessionHistoryEntryDescriptor current_entry, IsPrivate);
     Optional<CanonicalTraversable&> create_traversable_for_extension_popup(ViewImplementation const& owner_view, StringView extension_id);
-    struct ChildFrameWebContentProcess {
-        NonnullRefPtr<WebContentClient> client;
-        Web::PageId page_id { 0 };
-    };
     // For what may share a process with no page. It ends once nothing keeps it.
     ErrorOr<NonnullRefPtr<WebContentClient>> launch_web_content_process_without_page(BrowsingSession&);
-    ErrorOr<ChildFrameWebContentProcess> launch_child_frame_web_content_process(IsPrivate, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::VisibilityState system_visibility_state);
 
     MediaSessionCoordinator& media_session_coordinator() { return m_media_session_coordinator; }
     virtual OwnPtr<MediaSessionPlatformBackend> create_media_session_platform_backend();

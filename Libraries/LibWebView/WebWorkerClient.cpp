@@ -151,11 +151,15 @@ void WebWorkerClient::release_file_system_handles()
         session->file_system_store->release_handles_owned_by(bit_cast<FlatPtr>(this));
 }
 
-void WebWorkerClient::set_inside_settings(NonnullOwnPtr<CanonicalWorkerEnvironmentSettingsObject> inside_settings, bool may_read_local_files)
+void WebWorkerClient::set_inside_settings(NonnullOwnPtr<CanonicalWorkerEnvironmentSettingsObject> inside_settings)
 {
     m_top_level_origin = inside_settings->top_level_origin();
     m_inside_settings = move(inside_settings);
-    m_may_read_local_files = may_read_local_files;
+}
+
+bool WebWorkerClient::may_read_local_files() const
+{
+    return m_inside_settings && m_inside_settings->origin().is_file_origin() && m_host && m_host->may_read_local_files();
 }
 
 void WebWorkerClient::forget_inside_settings_of_closing_worker()
@@ -270,8 +274,7 @@ Messages::WebWorkerClient::DidAddBlobUrlEntryResponse WebWorkerClient::did_add_b
     if (!session || !session->blob_url_store || !environment.has_value())
         return { {}, 0 };
 
-    auto added_by_local_file_content = m_may_read_local_files ? AddedByLocalFileContent::Yes : AddedByLocalFileContent::No;
-    auto added_entry = session->blob_url_store->add_an_entry(move(entry), environment->origin(), WeakPtr<WebWorkerClient> { *this }, added_by_local_file_content);
+    auto added_entry = session->blob_url_store->add_an_entry(move(entry), { environment->origin(), environment->isolation_key() }, WeakPtr<WebWorkerClient> { *this });
     return { move(added_entry.url), added_entry.token };
 }
 
@@ -336,7 +339,7 @@ void WebWorkerClient::did_request_file(ByteString path, IPC::Reply<i32, Optional
         return;
 
     // NB: As a page, a worker reads a local file only through this broker, and only local file content may.
-    if (!m_may_read_local_files) {
+    if (!may_read_local_files()) {
         reply(EACCES, {});
         return;
     }
@@ -615,9 +618,9 @@ void WebWorkerClient::did_call_service_worker_skip_waiting(IPC::Reply<> reply)
 void WebWorkerClient::register_dedicated_worker(Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end)
 {
     auto outside_settings = hosted_environment(request.outside_settings.id);
-    if (!outside_settings.has_value())
+    if (!outside_settings.has_value() || !m_host)
         return;
-    WorkerAgentManager::the().register_dedicated_worker(*this, *outside_settings, move(request), move(end));
+    WorkerAgentManager::the().register_dedicated_worker(*m_host, m_request_server_site_bindings, *outside_settings, move(request), move(end));
 }
 
 Messages::WebWorkerClient::ConnectToIndexedDbResponse WebWorkerClient::connect_to_indexed_db(Web::HTML::EnvironmentId environment_id)

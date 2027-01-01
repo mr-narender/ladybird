@@ -318,12 +318,12 @@ impl LayoutNodeArena {
     fn bind_planned_rows_of_unbound_nodes(&mut self, rows: &[(StyleNodeID, NodeSlotId)]) -> usize {
         let mut elements = self.bound_rows.elements.writer();
         let mut texts = self.bound_rows.texts.writer();
-        // NB: The host hears of the boxes nodes gain where it mirrors them. A node bound to a row loses none.
-        let mut box_presence = self.box_presence_host.is_some().then(|| {
-            self.queued_box_presence
-                .as_mut()
-                .expect("boxes change only in a change that queues what the host hears of them")
-        });
+        // NB: The host hears of the boxes nodes gain. A node bound to a row loses none.
+        let mut box_presence = self.queued_box_presence.as_mut();
+        assert!(
+            box_presence.is_some() || cfg!(test),
+            "boxes change only in a change that queues what the host hears of them"
+        );
         for (bound, &(style_node, slot)) in rows.iter().enumerate() {
             let index = slot.slot_index() as usize;
             debug_assert_eq!(self.style_nodes[index], Some(style_node));
@@ -552,7 +552,7 @@ impl LayoutNodeArena {
             }
         }
         self.image_resources_owed.resize_with_default(end);
-        self.style_records_pinned_by_host.resize_with_default(end);
+        self.rows_keep_style.resize_with_default(end);
         self.next_rows_with_same_style_node.resize_with_default(end);
         self.next_rows_built_for_same_node.resize_with_default(end);
         self.shape_writes.note_identity();

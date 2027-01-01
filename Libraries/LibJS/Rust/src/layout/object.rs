@@ -18,7 +18,7 @@ pub mod object_flag {
     pub const HAS_MAGICAL_LENGTH_PROPERTY: u16 = 1 << 2;
     pub const IS_TYPED_ARRAY: u16 = 1 << 3;
     pub const MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS: u16 = 1 << 4;
-    pub const HAS_INTRINSIC_ACCESSORS: u16 = 1 << 5;
+    pub const HAS_STATIC_PLACEHOLDERS: u16 = 1 << 5;
     pub const IS_ECMASCRIPT_FUNCTION_OBJECT: u16 = 1 << 6;
     pub const IS_FUNCTION: u16 = 1 << 7;
     pub const REQUIRES_SLOW_ADD_OWN_PROPERTY: u16 = 1 << 8;
@@ -39,6 +39,16 @@ pub enum IndexedStorageKind {
     Packed,
     Holey,
     Dictionary,
+    /// Packed and holey data properties with uniform non-default attributes. All are
+    /// enumerable and non-configurable. Only the sealed kinds are writable. Keeping
+    /// these distinct excludes them from stores checking for Packed or Holey.
+    Sealed,
+    Frozen,
+    HoleySealed,
+    HoleyFrozen,
+    /// Packed elements with default attributes in immutable storage.
+    /// A write must first give the object its own copy.
+    Shared,
 }
 
 /// The bits of Object::class_bits of an array.

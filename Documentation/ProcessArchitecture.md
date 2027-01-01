@@ -70,7 +70,7 @@ This process hosts the main HTML/CSS engine (**LibWeb**) and runs JavaScript (**
 
 A process holds one page for each tab it has documents in.
 
-Web workers run in this process too, each on a thread of its own with its own JavaScript VM and heap. A dedicated worker runs in the process of its owner. A shared worker runs in the process of the document that starts it, and that process stays alive without pages for as long as it runs a shared worker, as the worker's other owners can be in other processes. A shared worker that may not share a process with its owner, as the owner is cross-origin isolated, gets a **WebContent** process without a page.
+Web workers run in this process too, each on a thread of its own with its own JavaScript VM and heap. A dedicated worker runs in the process of its owner. A shared worker runs in the process of the document that starts it, and that process stays alive without pages for as long as it runs a shared worker, as the worker's other owners can be in other processes. A shared worker that may not share a process with its owner, as the owner is cross-origin isolated, gets a **WebContent** process without a page. Each service worker also runs in a process of its own.
 
 ### Process: RequestServer
 
@@ -82,7 +82,9 @@ Each top-level site has a **RequestServer** of its own in each browsing session,
 
 This process decodes images (PNG, JPEG, BMP, ICO, PBM, etc.) into bitmaps. It is strongly sandboxed, and can do little more than receive encoded image data and return bitmaps to its clients. It decodes into shared memory, which it hands to its clients as it is.
 
-A decoder sees the images of every process it serves, so a malicious image that takes one over gets at those images. With site isolation, the processes of a site share an **ImageDecoder**, because they hold nothing of any other site's that they could not fetch for themselves. The site is that of the documents a process hosts, not their top-level site, so a frame never shares a decoder with the site embedding it, unless it has an opaque origin, which keeps it in the process of the document that made it. Private browsing is kept apart. Any other process, such as one with no site, gets a decoder of its own, and a process that comes to host a second site leaves the decoder of the first.
+A malicious image that takes over a decoder gains access to every image its clients send it. **Hub** shares a decoder only within a browsing session and a site. A renderer's isolation key keeps it from hosting another site's content for the lifetime of the process.
+
+**Hub** derives the site from the renderer's isolation key, so a renderer holding only a site's `data:` page or PDF viewer can share that site's decoder. Origin-keyed pages and workers share by site too. Local files share a decoder of their own. Sandboxed, opaque-origin, extension and WebUI keys each leave the renderer with a private decoder. A renderer without a key also gets its own decoder.
 
 **Hub** launches a decoder when a process first has an image to decode, and ends it once each process it serves is gone or has let go of it. A process lets go of its decoder once it has gone 30 seconds with nothing to decode and no animation playing. Like a process that loses its decoder to a crash, it asks for a new one when it next has an image to decode.
 
@@ -118,11 +120,19 @@ This process runs the WebRTC connections of a **WebContent** process, outside of
 
 ## Site isolation
 
-A renderer may be taken over by a page it hosts, so documents of different sites, cross-site frames included, are kept in different processes. The Memory section of `about:settings` chooses whether tabs of one origin or one site share a process. `--debug-process ladybird-render` turns isolation off, so that every document of a tab stays in the process a debugger is attached to.
+A renderer may be taken over by a page it hosts, so documents of different sites, cross-site frames included, are kept in different processes. The Memory section of `about:settings` chooses whether tabs of one origin or one site share a process.
 
-Documents that can script each other synchronously belong to one agent, and an agent runs in one process. A document with an opaque origin goes with the document that created it. Local file content and WebUI documents are kept in processes of their own, because those processes hold privileges that a website must not get.
+Documents that can script each other synchronously belong to one agent, and an agent runs in one process. When sandboxing gives a document an opaque origin, its content runs in a separate process from the site's unsandboxed content. Within a browsing context group, sandboxed documents with the same precursor origin can share a process.
 
-`CanonicalNavigable::process_to_host()` in **LibWebView** makes this decision.
+Local file content, WebUI documents and extension pages have separate processes because those processes hold privileges that a website must not get. A renderer can read local files if its key is for local files or for a sandboxed document with a file origin as its precursor.
+
+**Hub** determines a document's `IsolationKey` before choosing a renderer. A document with an opaque origin can inherit the owner from its creator's key. The document's agent determines whether the key is cross-origin isolated. A page of an extension that a cross-origin isolated page embeds runs apart from the extension's other pages. **Hub** records the initiator's key in the history entry's document state and the creator's key in each blob URL entry. For a network response, the PDF viewer and the error page take their site from the final URL.
+
+**Hub** uses the same creator's key to determine a `data:` document's key across history traversals and reloads, even after the creator's process has exited. Saved sessions omit the creator's key. After a restart, **Hub** derives a new key from the document's origin and its precursor, if any.
+
+A browsing context group keeps a weak reference to the renderer for each key. If a document's agent already has a renderer, that renderer must be able to host the document. Otherwise **Hub** looks for a renderer with the same key in the group before considering other tabs. An extension's pages share across groups within a browsing session.
+
+The first keyed document or worker in a renderer sets its key for life. An existing renderer without a key cannot take a privileged key. A worker starting in a fresh renderer supplies the owner recorded in its settings, or its origin if none was recorded. A worker running in a document's renderer leaves the key unchanged.
 
 ## How processes are spawned
 

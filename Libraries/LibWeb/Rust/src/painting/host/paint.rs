@@ -8,7 +8,6 @@ use crate::layout::svg_formatting_context::FfiSvgNumberPercentage;
 use crate::layout::used_values;
 use crate::painting::display_list::commands::OptionalColor;
 use libgfx_rust::{AffineTransform, Color, IntRect, InterpolationColorSpace};
-use std::ffi::c_void;
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -45,7 +44,6 @@ pub struct FfiRecordingInputs {
     pub document_supports_light_or_dark: bool,
     pub image_fallback_color_scheme: u8,
     pub records_without_visual_contexts: bool,
-    pub accessibility_focus_target: crate::layout::node_data::NodeSlotId,
     pub tooltip_color: Color,
     pub tooltip_text_color: Color,
     pub tooltip_border_color: Color,
@@ -133,8 +131,7 @@ impl FfiRecordingInputs {
             document_supports_light_or_dark: self.document_supports_light_or_dark,
             image_fallback_color_scheme: self.image_fallback_color_scheme,
             records_without_visual_contexts: self.records_without_visual_contexts,
-            accessibility_focus_target: (!self.accessibility_focus_target.is_invalid())
-                .then_some(self.accessibility_focus_target),
+            accessibility_focus_target: document_facts.accessibility_focus_target,
             tooltip_color: self.tooltip_color,
             tooltip_text_color: self.tooltip_text_color,
             tooltip_border_color: self.tooltip_border_color,
@@ -192,16 +189,6 @@ pub struct FfiNaturalSize {
     pub has_aspect_ratio: bool,
     pub aspect_ratio_numerator: crate::css::css_pixels::CssPixels,
     pub aspect_ratio_denominator: crate::css::css_pixels::CssPixels,
-}
-
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct FfiReplacedImagePaintFacts {
-    pub natural: FfiNaturalSize,
-    /// The `Gfx::DecodedImageFrame` the image is drawn with, or null.
-    pub frame: *const c_void,
-    pub preserve_aspect_ratio_align: u8,
-    pub preserve_aspect_ratio_meet_or_slice: u8,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -301,10 +288,9 @@ pub struct FfiCanvasPaintFacts {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(C)]
-pub struct FfiNavigableContainerPaintFacts {
-    pub has_composited_context: bool,
-    pub composited_context_id: u64,
+pub struct NavigableContainerPaintFacts {
+    /// The ID of the compositor context that the content navigable paints into, if that has something to show.
+    pub composited_context_id: Option<u64>,
     /// The natural size of the document the container shows, if it has one.
     pub natural_size: FfiNaturalSize,
 }

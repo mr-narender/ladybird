@@ -7,10 +7,10 @@
 
 //! Bringing the style of a document, or of one element of it, up to date.
 
-use super::arrival_walk::has_elements_awaiting_initial_style_work;
+use super::arrival_walk::{has_elements_awaiting_initial_style_work, prepare_elements_for_style_computation};
 use super::arrivals::{
     HiddenChildArrivals, note_waiting_arrivals_if_keys_moved, pending_arrivals_cannot_affect_chain,
-    subtree_arrivals_may_be_due, take_in_pending_style_arrivals,
+    subtree_arrivals_may_be_due, take_in_pending_style_arrivals, track_document_tree,
 };
 use super::computed_style_read::{has_inclusive_ancestor_hidden_by_display_none, is_in_display_none_subtree};
 use super::document_style::{
@@ -22,11 +22,15 @@ use super::engine_calls::{
     has_deferred_element_style_inputs, knows_engine_facts, record_deferred_validity_states,
     style_engine_has_recorded_input, unpublished_writes_may_affect_chain,
 };
+use super::font_computer::font_computer_hooks;
 use super::non_author_sheets::{non_author_sheets_are_recorded, record_non_author_sheets};
-use super::reaction_application::{self, FfiStyleUpdateMode, TargetedStyleAnswer, first_element_of_inheritance_chain};
-use super::scope_sheets::{layout_node_arena_host, settle_counter_style_scopes};
+use super::reaction_application::{
+    self, FfiStyleUpdateMode, TargetedStyleAnswer, first_element_of_inheritance_chain, set_needs_to_record_display_list,
+};
+use super::scope_sheets::settle_counter_style_scopes;
 use super::sheet_input::host_of;
 use super::style_computer::{style_engine_begin_style_record_view_epoch, style_engine_end_style_record_view_epoch};
+use super::style_invalidation::StyleInvalidation;
 use super::style_job;
 use super::transaction;
 use crate::animations::animated_style_updates::{
@@ -38,8 +42,9 @@ use crate::css::css_pixels::FfiCssPixelRect;
 use crate::css::custom_property_registration::{
     republish_custom_property_environments_if_needed, update_custom_property_registry,
 };
-use crate::css::ffi_stats::{begin_complete_style_update, end_complete_style_update};
+use crate::css::deferred_string_releases::{begin_complete_style_update, end_complete_style_update};
 use crate::css::style::environment_changes::evaluate_media_rules;
+use crate::css::style::sheet_input::host_if_made;
 use crate::dom::abstract_element::AbstractElement;
 use crate::dom::cssom_view::{document_element, viewport_rect};
 use crate::dom::document::{
@@ -50,8 +55,8 @@ use crate::dom::element::as_element;
 use crate::dom::element_style::style_depends_on_size_container_query;
 use crate::dom::entry_node::EntryNode;
 use crate::dom::highlight_styles::{needs_highlight_style_update, update_styles_of_moved_highlights};
-use crate::dom::node::NodeCell;
 use crate::dom::node_core::CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING;
+use crate::dom::node_core::PageDarkness;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::pseudo_element::referenced_element;
 use crate::dom::slots::{
@@ -60,16 +65,11 @@ use crate::dom::slots::{
 };
 use crate::html::navigable_container::node_navigable;
 use crate::layout::render_state_refresh_line_and_letter_styles;
-use crate::painting::ffi::FfiFlightBlocker;
+use crate::painting::recording_slot::FlightLicense;
 use crate::render_state::BegunRead;
 use crate::stage::MainThread;
 use smallvec::SmallVec;
 use std::time::Instant;
-
-unsafe extern "C" {
-    /// Has what `document` shows follow what a style update damaged of it, packed as FfiStyleInvalidationField names it.
-    fn web_css_apply_document_style_invalidation(document: &NodeCell, invalidation: u32);
-}
 
 /// These only attribute time and never choose style work, but for the pass guard hits.
 #[derive(Clone, Copy, Default)]
@@ -146,15 +146,24 @@ fn in_stabilization_epoch<R>(
     document: NodeRef,
     steps: impl FnOnce(&mut MainThread<'_>) -> R,
 ) -> R {
-    begin_style_stabilization_epoch(document);
+    begin_style_stabilization_epoch(main_thread, document);
     let result = steps(main_thread);
-    end_style_stabilization_epoch(document);
+    end_style_stabilization_epoch(main_thread, document);
     result
 }
 
-fn apply_document_style_invalidation(_: &mut MainThread<'_>, document: NodeRef, invalidation: u32) {
-    // SAFETY: The document is live, and the call is made on the main thread.
-    unsafe { web_css_apply_document_style_invalidation(document.cell(), invalidation) };
+/// Has what `document` shows follow what a style update damaged of it, packed as [`FfiStyleInvalidationField`] names
+/// it.
+fn apply_document_style_invalidation(main_thread: &mut MainThread<'_>, document: NodeRef, invalidation: u32) {
+    let invalidation = StyleInvalidation::unpack(invalidation);
+    let core = document.document_core();
+    if invalidation.cursor_changed {
+        core.cursor_may_be_stale.set(true);
+    }
+    if invalidation.background_visibility_changed {
+        core.page_darkness.set(PageDarkness::Unknown);
+    }
+    set_needs_to_record_display_list(main_thread, document, invalidation.display_list_invalidation());
 }
 
 fn current_viewport_rect(document: NodeRef) -> FfiCssPixelRect {
@@ -265,6 +274,7 @@ pub extern "C" fn rust_css_document_has_style_work(document: EntryNode<'_>, read
 /// answers whether there may be a transaction to take.
 fn begin_inputs(main_thread: &mut MainThread<'_>, document: NodeRef, read: &BegunRead) -> bool {
     let core = document.document_core();
+    let host = host_of(document);
     let submission_started_at = Instant::now();
     synchronize_dirty_style_attributes(main_thread, document);
 
@@ -273,11 +283,7 @@ fn begin_inputs(main_thread: &mut MainThread<'_>, document: NodeRef, read: &Begu
 
     // An element may have rendering-only descendants that must join the transaction which first styles it. Prepare
     // those descendants before selector inputs cross the transaction boundary.
-    layout_step(
-        main_thread,
-        document,
-        DocumentLayoutStep::PrepareElementsForStyleComputation,
-    );
+    prepare_elements_for_style_computation(main_thread, host);
 
     // Media rules are evaluated before the transaction boundary, because evaluating them is itself a source of inputs:
     // a rule that starts or stops applying publishes its activation. A transaction taken ahead of that would leave
@@ -290,7 +296,6 @@ fn begin_inputs(main_thread: &mut MainThread<'_>, document: NodeRef, read: &Begu
     // animation ticks do not themselves change selector or cascade inputs. Apply an animation-only update first, then
     // take a transaction only if the resulting inherited-style feedback requires one.
     record_non_author_sheets(document);
-    let host = host_of(document);
     if document.cpp_flags().has(CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING)
         && host.non_author_sheets().has_text_selectors.get()
     {
@@ -402,7 +407,7 @@ fn take_transactions(
         sample_effects_needing_style_update(main_thread, document);
     }
     // NB: No element holds the style of its ::first-line, so a change to just the rules for it has no reactions.
-    if let Some(host) = layout_node_arena_host(document, false) {
+    if let Some(host) = host_if_made(document) {
         render_state_refresh_line_and_letter_styles(host);
     }
 
@@ -554,24 +559,25 @@ pub extern "C" fn rust_css_drain_flown_style_update(document: EntryNode<'_>, rea
     drain_flown_style_update(&mut main_thread, document, read);
 }
 
-/// Records what a style update of `document` records before it runs, and lets the update fly beside the event loop where
-/// `blocker` is none. The next style update takes its reactions in, once it has landed. Answers whether the update flies.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_css_let_style_update_fly(document: EntryNode<'_>, blocker: FfiFlightBlocker) -> bool {
-    let (mut main_thread, document) = document.enter();
-    let main_thread = &mut main_thread;
+/// Records what a style update of `document` records before it runs, and lets the update fly beside the event loop. The
+/// next style update takes its reactions in, once it has landed. Answers whether the update flies.
+pub(crate) fn let_style_update_fly(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    license: &FlightLicense,
+) -> bool {
     let (_, read) = begin_layout_read(document);
     update_styles_of_moved_highlights(main_thread, document);
-    let flies = let_style_update_fly(main_thread, document, read, blocker);
+    let flies = try_to_let_style_update_fly(main_thread, document, read, license);
     document.document_core().set_has_flown_style_update(flies);
     flies
 }
 
-fn let_style_update_fly(
+fn try_to_let_style_update_fly(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
     read: &BegunRead,
-    blocker: FfiFlightBlocker,
+    license: &FlightLicense,
 ) -> bool {
     let core = document.document_core();
     if !core.has_browsing_context() || core.created_for_appropriate_template_contents() {
@@ -592,7 +598,7 @@ fn let_style_update_fly(
     lay_out_container(main_thread, document);
     let style_computer = &host.engine_memo().style_computer;
     style_computer.begin_style_update();
-    let flies = seal_and_let_fly(main_thread, document, read, root, blocker);
+    let flies = seal_and_let_fly(main_thread, document, read, root, license);
     style_computer.end_style_update();
     flies
 }
@@ -602,7 +608,7 @@ fn seal_and_let_fly(
     document: NodeRef,
     read: &BegunRead,
     root: NodeRef,
-    blocker: FfiFlightBlocker,
+    license: &FlightLicense,
 ) -> bool {
     if !begin_inputs(main_thread, document, read) {
         return false;
@@ -615,7 +621,7 @@ fn seal_and_let_fly(
     }
     prepare_for_transaction(main_thread, document, read);
     let root = root.style_node_id().expect("the document element has arrived");
-    if !transaction::let_fly(main_thread, document, root, blocker) {
+    if !transaction::let_fly(main_thread, document, root, license) {
         return false;
     }
     note_style_update_flew_past_assigned_slot_changes(document);
@@ -677,25 +683,30 @@ pub(crate) fn update_style_for_element(
         DocumentLayoutStep::NoteStyleReadBetweenRenderingUpdates,
     );
     let has_style = update_style_for_read(main_thread, document, read, target, mode);
-    if layout_step(
-        main_thread,
-        document,
-        DocumentLayoutStep::RequestFontFacesWantedByStyleRead,
-    ) {
+    // A face that the read wanted may be there by now.
+    if (font_computer_hooks(main_thread).request_wanted_pending_faces)() {
         return update_style_for_read(main_thread, document, read, target, mode);
     }
     has_style
 }
 
+/// As [`update_style_for_element`] for a read of the style of `element` that a style update may have left stale, as it
+/// does below display: none.
+pub(crate) fn update_style_even_if_hidden(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    let target = AbstractElement::of_element(element);
+    update_style_for_element(main_thread, target, FfiStyleUpdateMode::OnlyIfNeeded);
+    if target
+        .installed_style(main_thread)
+        .is_none_or(is_in_display_none_subtree)
+    {
+        update_style_for_element(main_thread, target, FfiStyleUpdateMode::Normal);
+    }
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_css_update_style_for_element(
-    element: EntryNode<'_>,
-    pseudo_element: u32,
-    mode: FfiStyleUpdateMode,
-) -> bool {
+pub extern "C" fn rust_css_update_style_even_if_hidden(element: EntryNode<'_>) {
     let (mut main_thread, element) = element.enter();
-    let target = AbstractElement::from_host(element, pseudo_element);
-    update_style_for_element(&mut main_thread, target, mode)
+    update_style_even_if_hidden(&mut main_thread, element);
 }
 
 fn has_style_after_read(main_thread: &MainThread<'_>, target: AbstractElement, answer: TargetedStyleAnswer) -> bool {
@@ -789,9 +800,7 @@ fn update_style_for_read(
     if !element.is_connected() {
         return false;
     }
-    if document.document_core().style_engine_host().is_none() {
-        layout_step(main_thread, document, DocumentLayoutStep::EnsureStyleEngineTracksTree);
-    }
+    track_document_tree(main_thread, document);
 
     if mode != FfiStyleUpdateMode::Normal
         && (target.pseudo_element.is_none() || target.is_synthetic_pseudo_element())
@@ -1023,12 +1032,4 @@ fn read_style(
         round += 1;
     }
     has_style_after_read(main_thread, target, answer)
-}
-
-#[cfg(test)]
-mod ffi_test_stubs {
-    use super::*;
-
-    #[unsafe(no_mangle)]
-    extern "C" fn web_css_apply_document_style_invalidation(_: &NodeCell, _: u32) {}
 }

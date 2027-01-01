@@ -17,8 +17,12 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::rc::Rc;
 
+use ak::time::Duration;
+use libcore_rust::core_event_loop::CoreEventLoop;
+use libcore_rust::event_loop_handle::Timer;
 use libgc_api::ForeignCellRoot;
 use libhttp_rust::cache::CacheMode;
+use libwebcommon_rust::html::cross_process_id::CrossProcessId;
 use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 
 use super::document_followers;
@@ -31,25 +35,28 @@ use super::navigable::RawNavigableRef;
 use super::navigable::ReceiveNavigable;
 use super::navigable::root_navigables;
 use super::navigable::rooted_navigable;
+use super::navigable_container::destroy_child_navigables_with_their_container_document;
 use super::navigable_container::node_navigable;
+use super::navigable_container::report_container_state_of_child_navigables;
 use super::parser::active_parser;
 use super::script;
 use super::the_end;
+use super::the_end::schedule_parser_end_check;
 use super::window::fire_a_page_transition_event;
 use super::window_hooks;
 use super::xml_parser;
 use crate::animations::animated_style_updates::flush_throttled_animation_style_update;
+use crate::animations::compositor_timers::stop_compositor_animation_timers;
 use crate::bindings_hooks::bindings_hooks;
 use crate::dom::dispatch::EVENT_INIT_BUBBLES;
 use crate::dom::dispatch::fire_an_event;
-use crate::dom::dispatch::relevant_window;
 use crate::dom::dispatch::{fire_an_event_at_the_window, fire_beforeunload_event};
 use crate::dom::document::descendant_navigables;
 use crate::dom::document::did_change_whether_it_delays_its_container;
 use crate::dom::document::document_tree_child_navigables;
 use crate::dom::document::invalidate_full_activity;
 use crate::dom::document::release_held_parser_start;
-use crate::dom::document::{is_active, is_fully_active};
+use crate::dom::document::{is_active, is_fully_active, request_rendering_update};
 use crate::dom::element::unblock_rendering;
 use crate::dom::entry_node::EntryNode;
 use crate::dom::node::NodeCell;
@@ -64,7 +71,9 @@ use crate::dom::node_core::ParserStartHold;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::node_ref::RawNodeRef;
 use crate::dom::node_ref::RawNullableNodeRef;
+use crate::dom::rendering_pending::tell_fonts_environment_changed;
 use crate::dom::visual_viewport::record_initial_viewport_sizes;
+use crate::layout::{tear_down_layout_tree, tear_down_layout_tree_and_release_frames};
 use crate::page;
 use crate::stage::MainThread;
 
@@ -82,27 +91,21 @@ pub enum DocumentLifecycleOperation {
 
     // Completely finishing loading.
     ForgetNavigationFetch,
-    ReportContainerStateOfChildNavigables,
     ReportHostedNavigableState,
     ReportCompletelyFinishedLoading,
     TellObserversDocumentCompletelyLoaded,
 
     // Unloading.
-    DidStopBeingActiveDocumentInNavigable,
+    TellExtensionsDocumentStoppedBeingActive,
 
     // Updating the visibility state.
     RenderingPendingDocumentChanged,
     RunPageVisibilityChangeSteps,
-    ResumeRendering,
-    TellFontsDocumentBecameHidden,
 
     // Destroying.
     TellBrowserDocumentIsGoingAway,
-    StopActivity,
     TellObserversDocumentBecameInactive,
-    TearDownRendering,
     RemoveTasks,
-    DestroyNavigablesOfContainers,
     LeaveNavigable,
     RemoveFromOwnerSetsOfWorkers,
     DidAbandonPage,
@@ -184,7 +187,7 @@ unsafe extern "C" {
         unload_event_end_time: f64,
     );
     /// `check_id` is an HTML::CrossProcessId.
-    fn web_html_confirm_unload(document: RawNodeRef, check_id: *const c_void) -> bool;
+    fn web_html_confirm_unload(document: RawNodeRef, check_id: &CrossProcessId) -> bool;
     /// Leaves out the child navigables that another process hosts.
     fn web_html_local_navigable_for_each_child_navigable(
         navigable: RawLocalNavigableRef,
@@ -193,8 +196,6 @@ unsafe extern "C" {
     );
     fn web_html_request_remote_document_abort(document: RawNodeRef, navigable: RawNavigableRef);
     pub(crate) fn web_html_run_function(function: NonNull<c_void>);
-    fn web_html_start_destruction_timeout() -> NonNull<c_void>;
-    fn web_html_stop_destruction_timeout(timer: NonNull<c_void>);
 }
 
 pub(super) fn run(_: &mut MainThread<'_>, document: NodeRef, operation: Operation) {
@@ -260,7 +261,7 @@ pub(crate) fn run_the_printing_steps(main_thread: &mut MainThread<'_>, document:
 }
 
 fn fire_a_print_event(main_thread: &mut MainThread<'_>, document: NodeRef, event_type: usize) {
-    if let Some(window) = relevant_window(main_thread, document.into()) {
+    if let Some(window) = document.relevant_window() {
         fire_an_event(main_thread, window, event_type, 0);
     }
 
@@ -268,7 +269,7 @@ fn fire_a_print_event(main_thread: &mut MainThread<'_>, document: NodeRef, event
     for child_navigable in document_tree_child_navigables(document) {
         let child_navigable = rooted_navigable(&child_navigable).as_local();
         if let Some(child_document) = child_navigable.and_then(LocalNavigableRef::active_document)
-            && let Some(window) = relevant_window(main_thread, child_document.into())
+            && let Some(window) = child_document.relevant_window()
         {
             fire_an_event(main_thread, window, event_type, 0);
         }
@@ -353,9 +354,9 @@ fn update_the_visibility_state(main_thread: &mut MainThread<'_>, document: NodeR
 
     if core.visibility_state() == DOCUMENT_VISIBILITY_STATE_VISIBLE {
         flush_throttled_animation_style_update(main_thread, document);
-        run(main_thread, document, Operation::ResumeRendering);
+        request_rendering_update(document);
     } else {
-        run(main_thread, document, Operation::TellFontsDocumentBecameHidden);
+        tell_fonts_environment_changed(document);
     }
 }
 
@@ -431,7 +432,9 @@ fn unload(
 
     // 2. Fire a page transition event named pagehide at oldDocument's relevant global object with oldDocument's
     //    salvageable state.
-    let window = relevant_window(main_thread, old_document.into()).expect("a document that is unloaded has a Window");
+    let window = old_document
+        .relevant_window()
+        .expect("a document that is unloaded has a Window");
     fire_a_page_transition_event(
         main_thread,
         window,
@@ -518,11 +521,14 @@ fn unload(
     }
 
     (hooks(main_thread).leave_media_session)(old_document.cell());
+    stop_compositor_animation_timers(old_document);
+    tear_down_layout_tree(main_thread, old_document);
     run(
         main_thread,
         old_document,
-        Operation::DidStopBeingActiveDocumentInNavigable,
+        Operation::TellExtensionsDocumentStoppedBeingActive,
     );
+    schedule_parser_end_check(old_document);
     tell_observers_document_became_inactive(main_thread, old_document);
 }
 
@@ -601,7 +607,7 @@ fn destroy(main_thread: &mut MainThread<'_>, document: NodeRef) {
     let core = document.document_core();
 
     // NB: A held parser start of a document that goes away is never released.
-    core.parser_start_hold_cap().stop_and_clear();
+    core.parser_start_hold_cap.clear();
     core.parser_start_hold().set(ParserStartHold::None);
 
     (hooks(main_thread).leave_media_session)(document.cell());
@@ -623,12 +629,11 @@ fn destroy(main_thread: &mut MainThread<'_>, document: NodeRef) {
     abort(main_thread, document);
 
     (hooks(main_thread).stop_activity)(document.cell());
-    run(main_thread, document, Operation::StopActivity);
-    core.active_refresh_timer().stop_and_clear();
+    stop_compositor_animation_timers(document);
+    core.active_refresh_timer.clear();
 
     // AD-HOC: Notify document observers that this document became inactive.
-    //         This handles iframe-removal destruction, which doesn't otherwise go through
-    //         did_stop_being_active_document_in_navigable().
+    //         This handles iframe-removal destruction, which doesn't otherwise go through unload().
     tell_observers_document_became_inactive(main_thread, document);
 
     // 4. Set document's salvageable state to false.
@@ -645,9 +650,10 @@ fn destroy(main_thread: &mut MainThread<'_>, document: NodeRef) {
     // 5. Run any unloading document cleanup steps for document that are defined by this specification and other applicable specifications.
     run_unloading_document_cleanup_steps(main_thread, document);
 
-    // AD-HOC: Destruction does not go through did_stop_being_active_document_in_navigable().
-    //         Tear the layout tree down now instead of holding it until finalization.
-    run(main_thread, document, Operation::TearDownRendering);
+    // AD-HOC: Destruction does not go through unload(). Tear the layout tree down now instead of holding it until
+    //         finalization. A destroyed document presents no frame again, so it lets go of the frames it presented and
+    //         published, which would otherwise keep its whole layout and paint state alive until it is collected.
+    tear_down_layout_tree_and_release_frames(main_thread, document);
 
     // 6. Remove any tasks whose document is document from any task queue (without running those tasks).
     // AD-HOC: Except for a task that's kept while unrunnable, since its element can still be adopted into a document
@@ -667,7 +673,7 @@ fn destroy(main_thread: &mut MainThread<'_>, document: NodeRef) {
     core.clear_browsing_context();
 
     // Not in the spec:
-    run(main_thread, document, Operation::DestroyNavigablesOfContainers);
+    destroy_child_navigables_with_their_container_document(main_thread, document);
 
     // 8. Set document's node navigable's active session history entry's document state's document to null.
     run(main_thread, document, Operation::LeaveNavigable);
@@ -693,12 +699,14 @@ pub extern "C" fn rust_html_destroy_a_document(document: EntryNode<'_>) {
 // NB: The garbage collector does not trace these, so they must root the cells they capture.
 type AfterAllDestruction = Box<dyn FnOnce(&mut MainThread<'_>)>;
 
+const DESTRUCTION_TIMEOUT_MS: i64 = 15000;
+
 struct Destruction {
     document: ForeignCellRoot,
     /// The size of childNavigables, less numberDestroyed.
     remaining_child_navigables: Cell<usize>,
     after_all_destruction: Cell<Option<AfterAllDestruction>>,
-    timeout: ForeignCellRoot,
+    timeout: Timer,
 }
 
 impl Destruction {
@@ -710,8 +718,7 @@ impl Destruction {
         if remaining > 0 {
             return;
         }
-        // SAFETY: The root keeps the timer alive.
-        unsafe { web_html_stop_destruction_timeout(self.timeout.cell()) };
+        self.timeout.stop();
 
         // 6. Queue a global task on the navigation and traversal task source given document's relevant global object to
         //    perform the following steps:
@@ -785,9 +792,13 @@ fn destroy_a_document_and_its_descendants(
         document: root_node(document),
         remaining_child_navigables: Cell::new(child_navigables.len()),
         after_all_destruction: Cell::new(after_all_destruction),
-        // SAFETY: C++ returns a live timer, which is dropped before the heap is destroyed.
-        timeout: unsafe { ForeignCellRoot::new(web_html_start_destruction_timeout()) },
+        timeout: Timer::create_single_shot(
+            CoreEventLoop::current(),
+            Duration::from_milliseconds(DESTRUCTION_TIMEOUT_MS),
+            || ak::dbgln!("FIXME: Document unload/destruction timed out"),
+        ),
     });
+    destruction.timeout.start();
 
     // 4. For each childNavigable of childNavigables, queue a global task on the navigation and traversal task source
     //    given childNavigable's active window to perform the following steps:
@@ -869,7 +880,7 @@ fn abort(main_thread: &mut MainThread<'_>, document: NodeRef) {
     if core.navigation_cache_mode().replace(CacheMode::Default) != CacheMode::Default
         && !core.has_lifecycle_flag(DocumentLifecycleFlag::IsCompletelyLoaded)
     {
-        run(main_thread, document, Operation::ReportContainerStateOfChildNavigables);
+        report_container_state_of_child_navigables(main_thread, document);
     }
     the_end::stop_sharing_responses(document.cell());
 
@@ -1009,10 +1020,9 @@ pub extern "C" fn rust_html_abort_a_document_and_its_descendants(document: Entry
     abort_a_document_and_its_descendants(&mut main_thread, document);
 }
 
-#[repr(C)]
-pub struct StepsToFireBeforeunloadResult {
-    pub unload_prompt_shown: bool,
-    pub unload_prompt_canceled: bool,
+pub(super) struct StepsToFireBeforeunloadResult {
+    pub(super) unload_prompt_shown: bool,
+    pub(super) unload_prompt_canceled: bool,
 }
 
 fn showing_an_unload_prompt_is_unlikely_to_be_annoying_deceptive_or_pointless(document: NodeRef) -> bool {
@@ -1034,7 +1044,7 @@ pub(super) fn steps_to_fire_beforeunload(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
     mut unload_prompt_shown: bool,
-    check_id: *const c_void,
+    check_id: &CrossProcessId,
 ) -> StepsToFireBeforeunloadResult {
     let core = document.document_core();
 
@@ -1080,7 +1090,7 @@ pub(super) fn steps_to_fire_beforeunload(
         // FIXME: 4. If userPromptHandler is "none":
         // 1. Ask the user to confirm that they wish to unload the document, and pause while waiting for the user's
         //    response.
-        // SAFETY: The document is live, and the caller keeps the ID for the call.
+        // SAFETY: The document is live.
         let confirmed = unsafe { web_html_confirm_unload(document, check_id) };
 
         // 2. If the user did not confirm the page navigation, then set unloadPromptCanceled to true.
@@ -1101,17 +1111,4 @@ pub(super) fn steps_to_fire_beforeunload(
         unload_prompt_shown,
         unload_prompt_canceled,
     }
-}
-
-/// # Safety
-///
-/// `check_id` must point at an HTML::CrossProcessId that outlives the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_steps_to_fire_beforeunload(
-    document: EntryNode<'_>,
-    unload_prompt_shown: bool,
-    check_id: *const c_void,
-) -> StepsToFireBeforeunloadResult {
-    let (mut main_thread, document) = document.enter();
-    steps_to_fire_beforeunload(&mut main_thread, document, unload_prompt_shown, check_id)
 }

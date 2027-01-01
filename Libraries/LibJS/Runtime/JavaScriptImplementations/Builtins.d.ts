@@ -5,6 +5,9 @@
  */
 declare function IsCallable(value: any): boolean;
 
+/** Whether the value is an Array, including through a proxy. */
+declare function IsArray(value: any): boolean;
+
 /**
  * Returns if the given value is a constructor
  * @param value {any} Value to check is a constructor
@@ -33,6 +36,12 @@ declare function ToBoolean(value: any): boolean;
  * @returns {@link value} Value converted to a length
  */
 declare function ToLength(value: any): number;
+
+/** Converts an object to a primitive using the string hint. */
+declare function ToPrimitiveWithStringHint(value: any): string | number | boolean | symbol | bigint | null | undefined;
+
+/** Throws a TypeError when the given value is null or undefined. */
+declare function RequireObjectCoercible(value: any): void;
 
 /**
  * Throws a {@link TypeError} with the given message.

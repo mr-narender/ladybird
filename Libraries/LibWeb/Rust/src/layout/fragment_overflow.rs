@@ -547,7 +547,13 @@ fn scrollable_overflow_of<'link>(
             continue;
         };
         // NB: The SVG boxes a box outside SVG content contains are those of an SVG resource it references.
-        if !node_facts::kind_is_box(child_row.kind()) || node_facts::kind_is_svg_box(child_row.kind()) {
+        // OPTIMIZATION: The content of an inline box without border and padding reaches as far as the box does.
+        let sides = &child.sides;
+        let is_inline_box_larger_than_its_content = child_row.kind() == NodeKind::InlineNode
+            && (sides.border != Default::default() || sides.padding != Default::default());
+        if (!node_facts::kind_is_box(child_row.kind()) && !is_inline_box_larger_than_its_content)
+            || node_facts::kind_is_svg_box(child_row.kind())
+        {
             continue;
         }
 
@@ -663,10 +669,15 @@ fn scrollable_overflow_of<'link>(
 
         // OPTIMIZATION: With normal-flow bounds accounted for, only the border box and scrollable overflow
         //               can extend the bounds. Clipping can only shrink them, but a transform can move them.
-        let untransformed_child_scrollable_overflow = child
-            .scrollable_overflow
-            .rect_relative_to_padding_box
-            .translated_by(contained.padding_box.location());
+        let child_scrollable_overflow = child.scrollable_overflow.rect_relative_to_padding_box;
+        let untransformed_child_scrollable_overflow = if child_is_fragmented_inline
+            && child_scrollable_overflow == BoxesRelativeToOwnPaddingBox::of(child).padding_box
+        {
+            // NB: The fragment holds the size of an inline box on one line, which can be wider than any of its pieces.
+            contained.padding_box
+        } else {
+            child_scrollable_overflow.translated_by(contained.padding_box.location())
+        };
         if !child_has_css_transform
             && scrollable_overflow_rect.contains_rect(untransformed_child_border_box)
             && scrollable_overflow_rect.contains_rect(untransformed_child_scrollable_overflow)
@@ -1119,15 +1130,11 @@ mod tests {
         );
 
         let main_thread = crate::stage::MainThread::for_test();
-        arena
-            .free_subtree(freed)
-            .destroy_shells_and_invoke_callbacks(&main_thread);
+        arena.free_subtree(freed).tell_host(&main_thread);
         assert!(arena.links_held_apart_from_their_containing_blocks.is_empty());
 
         for row in [cleared, container] {
-            arena
-                .free_subtree(row)
-                .destroy_shells_and_invoke_callbacks(&main_thread);
+            arena.free_subtree(row).tell_host(&main_thread);
         }
     }
 
@@ -1194,7 +1201,7 @@ mod tests {
             );
             arena
                 .free_subtree(root)
-                .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+                .tell_host(&crate::stage::MainThread::for_test());
         }
     }
 }

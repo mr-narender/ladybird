@@ -130,11 +130,10 @@ public:
     // The populated document that the navigable makes its active document next, if there is one: that of the history
     // job that runs, else that of the navigation being finalized, else that of the ongoing navigation.
     RefPtr<CanonicalDocument> document_to_commit() const;
-    void populate_document(NonnullRefPtr<CanonicalDocumentState>, NonnullRefPtr<CanonicalDocument>, Optional<URL::Origin const&> resource_origin = {});
+    void populate_document(NonnullRefPtr<CanonicalDocumentState>, NonnullRefPtr<CanonicalDocument>);
     // Populates nothing for a document that would hold access the active document lacks.
     void populate_document_for_javascript_url(CanonicalNavigation&, NonnullRefPtr<CanonicalSessionHistoryEntry>, NonnullRefPtr<CanonicalDocument>);
     void abandon_populated_document(NonnullRefPtr<CanonicalDocumentState>, CanonicalDocument const&);
-    void place_populated_document(CanonicalDocument&, WebContentPage&);
 
     // The document states holding a populated document: the history entries' of the navigations under way, and the one a
     // history job is to activate.
@@ -202,15 +201,6 @@ public:
 
     void hand_pending_webdriver_commands_to(WebContentPage& new_host);
 
-    // The process to host a document the navigable is to display, or none for a process of its own. The specification
-    // leaves the process running an agent to the user agent: a hosted agent's documents go where it is hosted, and
-    // the rest is Ladybird's choice for an agent nobody hosts yet. Local file content has processes of its own.
-    RefPtr<WebContentClient> process_to_host(CanonicalDocument const&, Optional<URL::Origin> const& initiator_origin) const;
-    // The page to host a document the navigable is to display, in the process to host it. For a child, the page holding
-    // the container, the page hosting the displayed document, the process's page for the tab, or a page created for it;
-    // for the traversable, see CanonicalTraversable::obtain_page_to_host_traversable.
-    ErrorOr<NonnullRefPtr<WebContentPage>> obtain_page_to_host(CanonicalDocument const&, Optional<URL::Origin> const& initiator_origin);
-
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document
     // The document populated for the document state, and the page to host it, which runs the task step 5 queues.
     struct PlacedDocument {
@@ -218,7 +208,7 @@ public:
         NonnullRefPtr<CanonicalDocument> document;
         Web::HTML::DocumentInitialization initialization;
     };
-    ErrorOr<PlacedDocument> place_document(CanonicalDocumentState&, NavigationLoader::DocumentToPlace const&, WebContentPage& population_page);
+    ErrorOr<PlacedDocument> place_document(CanonicalDocumentState&, NavigationLoader::DocumentToPlace const&);
 
     // A page hosting a document populated for the navigable when it is not the page hosting the displayed one. The
     // displayed document stays with its host until the next is activated, so that it is unloaded there before the
@@ -351,7 +341,10 @@ private:
     };
     Optional<Handoff> m_handoff;
 
-    RefPtr<WebContentClient> process_to_host_for_site_isolation(CanonicalDocument const&, Optional<URL::Origin> const& initiator_origin) const;
+    // Returns nullptr if the document needs a new process.
+    ErrorOr<RefPtr<WebContentClient>> process_to_host(CanonicalDocument const&) const;
+    ErrorOr<NonnullRefPtr<WebContentPage>> obtain_page_to_host(CanonicalDocument const&);
+    RefPtr<WebContentClient> preferred_process_for(CanonicalDocument const&) const;
     ErrorOr<NonnullRefPtr<WebContentPage>> obtain_page_to_host_in(RefPtr<WebContentClient> process);
 
     BlobURLStore* blob_url_store() const;

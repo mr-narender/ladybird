@@ -37,7 +37,6 @@ use crate::layout::cell::Gc;
 use crate::layout::function_object::FunctionObject;
 use crate::layout::shape::{Shape, WatchpointSet};
 use crate::layout::value::Value;
-use crate::runtime::array::Array;
 use crate::runtime::array_buffer::{ElementType, Order};
 use crate::runtime::canonical_index::{CanonicalIndex, CanonicalIndexType};
 use crate::runtime::common_property_names::NAMES;
@@ -378,18 +377,16 @@ fn keyed_property_lookup_cache_key(key: Value, property_key: &PropertyKey) -> u6
     0
 }
 
-/// The string of the code unit of the string `string` at `index`, if there is one there and it is an ASCII one.
-fn ascii_code_unit_string_at(vm: &Vm, string: Value, index: i32) -> Option<Value> {
+/// The string of the code unit of the string `string` at `index`, if there is one there and it is a Latin-1 one.
+fn latin1_code_unit_string_at(vm: &Vm, string: Value, index: i32) -> Option<Value> {
     let index = usize::try_from(index).ok()?;
     let string = string.as_string();
     let view = string.utf16_string_view();
     if index >= view.length_in_code_units() {
         return None;
     }
-    let code_unit = u8::try_from(view.code_unit_at(index))
-        .ok()
-        .filter(|code_unit| *code_unit < 0x80)?;
-    Some(Value::from_string(vm.single_ascii_character_string(code_unit)))
+    let code_unit = u8::try_from(view.code_unit_at(index)).ok()?;
+    Some(Value::from_string(vm.single_latin1_character_string(code_unit)))
 }
 
 pub fn get_by_value(
@@ -441,10 +438,10 @@ fn get_by_value_impl<A: AccessorCalls>(
     base_value: Value,
     property_key_value: Value,
 ) -> ThrowCompletionOr<A::Get> {
-    // OPTIMIZATION: An index of a string reads a string of one code unit, and the VM has those of ASCII code units.
+    // OPTIMIZATION: An index of a string reads a string of one code unit, and the VM has those of Latin-1 code units.
     if base_value.is_string()
         && property_key_value.is_int32()
-        && let Some(value) = ascii_code_unit_string_at(vm, base_value, property_key_value.as_i32())
+        && let Some(value) = latin1_code_unit_string_at(vm, base_value, property_key_value.as_i32())
     {
         return Ok(A::value(value));
     }
@@ -825,15 +822,8 @@ pub fn create_data_property_or_throw(
 
     // Defining an own data property ignores inherited setters. Recheck the result array
     // on every write, as a species constructor can expose it to the callback.
-    if values.property.is_non_negative_int32()
-        && let Some(array) = object.downcast::<Array>()
-        && !array.may_interfere_with_indexed_property_access()
-        && !array.is_proxy_target()
-        && array.extensible()
-        && array.length_is_writable()
-        && array.indexed_storage_kind() != IndexedStorageKind::Dictionary
-    {
-        array.indexed_put(values.property.as_i32() as u32, value, DEFAULT_ATTRIBUTES);
+    if values.property.is_non_negative_int32() && object.can_create_array_elements() {
+        object.indexed_put(values.property.as_i32() as u32, value, DEFAULT_ATTRIBUTES);
     } else {
         let property = asm_try!(vm, pc, values.property.to_property_key(vm));
         asm_try!(vm, pc, object.create_data_property_or_throw(vm, &property, value));

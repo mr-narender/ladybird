@@ -24,10 +24,11 @@ use std::sync::Arc;
 use super::RelationalArrivalKeys;
 use super::boundary::StyleChange;
 use super::document_style::is_in_style_stabilization_epoch;
-use super::engine_calls::with_engine;
+use super::engine_calls::{mint_style_nodes, style_engine_has_recorded_input, with_engine};
 use super::host_atoms;
 use super::input_types::StateFact;
 use super::pipeline::projection::StructuralFlags;
+use super::sheet_input::{flush_deferred_style_change_event, host_of};
 use super::style_computer::record_published_style_to_recompute;
 use super::{element_parts, language_inputs};
 use crate::css::selector::PseudoElementType;
@@ -38,21 +39,52 @@ use crate::dom::node_core::{
     CPP_NODE_CHILD_STYLE_ARRIVALS_WAIT, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING, CPP_NODE_STYLE_ARRIVAL_PENDING,
     DOCUMENT_STYLE_NOTES_ARRIVALS_WITHOUT_WAITING_CHILDREN,
 };
+use crate::dom::node_directory::unique_id;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::is_before;
 use crate::dom::rooted_nodes::{RootedNodes, with_rooted_nodes};
 use crate::dom::weak_node::WeakNode;
 use crate::html::directionality::has_auto_directionality;
+use crate::layout::tree_update_marks::render_state_clear_layout_tree_update_marks;
 use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
 use crate::stage::MainThread;
 
 unsafe extern "C" {
-    /// Asks for a frame where `document` records its first input since its last style update, having flushed the
-    /// transaction a geometry read deferred first where `flush_deferred_geometry_transaction`.
-    pub(crate) fn web_css_request_frame_for_first_recorded_input(
-        document: &NodeCell,
-        flush_deferred_geometry_transaction: bool,
-    );
+    /// Has the page of `document` render a frame that updates it.
+    fn web_css_request_frame(document: &NodeCell);
+}
+
+fn request_frame(document: NodeRef) {
+    // SAFETY: The document is live.
+    unsafe { web_css_request_frame(document.cell()) };
+}
+
+/// Asks for a frame where `document`, the document of `host`, records its first input since its last style update,
+/// having flushed the transaction a geometry read deferred first where `flush_deferred_geometry_transaction`.
+///
+/// Recording input gives the next rendering update style work to do, but touches no layout tree and no paintable, so
+/// nothing else asks the page for a frame. On a quiet document a change made from a timer would otherwise sit unflushed
+/// indefinitely, and a transition it should start would not run until something unrelated woke the rendering loop. Only
+/// the first input needs the poke: the frame it schedules flushes everything recorded before it runs.
+pub(crate) fn request_frame_for_first_recorded_input(
+    host: &DocumentHost,
+    document: NodeRef,
+    flush_deferred_geometry_transaction: bool,
+) {
+    if flush_deferred_geometry_transaction {
+        flush_deferred_style_change_event(document);
+    }
+    if !style_engine_has_recorded_input(host) {
+        request_frame(document);
+    }
+}
+
+/// As [`request_frame_for_first_recorded_input`], once `document` staged its first input since its last style update.
+/// An arrival that waits has asked for a frame already.
+pub(crate) fn request_frame_for_staged_first_input(document: NodeRef) {
+    if !host_of(document).engine_memo().arrivals.has_pending() {
+        request_frame(document);
+    }
 }
 
 /// How a take-in treats the children of an element that arrives in a display:none subtree. They have no boxes, and their
@@ -186,20 +218,11 @@ impl Arrivals {
         );
     }
 
-    pub(crate) fn request_frame_for_first_recorded_input(&self, host: &DocumentHost, document: NodeRef, flush: bool) {
-        let flush = flush && document.document_core().may_have_deferred_style_change_event();
-        if !flush && (self.pending.get() > 0 || host.engine_memo().has_unpublished_element_writes()) {
-            return;
-        }
-        // SAFETY: The document is live.
-        unsafe { web_css_request_frame_for_first_recorded_input(document.cell(), flush) };
-    }
-
     /// Nodes that connected without taking an identity yet count as recorded input: they arrive when the input is next
     /// submitted, where the transaction a geometry read deferred must not be waiting: it is flushed here, where the
     /// insertion would have recorded the arrival.
     fn note_pending(&self, host: &DocumentHost, document: NodeRef) {
-        self.request_frame_for_first_recorded_input(host, document, true);
+        request_frame_for_first_recorded_input(host, document, true);
         self.pending.set(self.pending.get() + 1);
         self.publish(document);
     }
@@ -207,7 +230,7 @@ impl Arrivals {
     /// Children that wait to arrive in a display:none subtree may have to arrive now. Nothing is recorded until the
     /// input is next submitted, so this can be noted while a style update applies its reactions.
     fn note_waiting_arrivals_may_arrive(&self, host: &DocumentHost, document: NodeRef) {
-        self.request_frame_for_first_recorded_input(host, document, false);
+        request_frame_for_first_recorded_input(host, document, false);
         self.pending.set(self.pending.get() + 1);
         self.publish(document);
     }
@@ -247,9 +270,7 @@ impl Arrivals {
 /// Queues `change`, an input that the DOM of `document` alone does not give again, for the style engine behind `host`, and
 /// asks for a frame that takes it in.
 pub(crate) fn queue_change_of_document(host: &DocumentHost, document: NodeRef, change: StyleChange) {
-    host.engine_memo()
-        .arrivals
-        .request_frame_for_first_recorded_input(host, document, true);
+    request_frame_for_first_recorded_input(host, document, true);
     host.queue_change(ArenaChange::Style(change));
 }
 
@@ -840,12 +861,6 @@ pub(super) fn note_waiting_arrivals_if_keys_moved(host: &DocumentHost, document:
     }
 }
 
-/// Whether arrivals were noted since the last take-in in the document of `host`.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_has_pending_arrivals(host: &DocumentHost) -> bool {
-    host.engine_memo().arrivals.has_pending()
-}
-
 /// Whether no pending arrival in the document of `host` can affect the style of an element in the chain, given by its
 /// elements' style nodes, nor an element waiting for its initial features or its preparation for style computation.
 pub(super) fn pending_arrivals_cannot_affect_chain(host: &DocumentHost, read: &BegunRead, chain: &[u32]) -> bool {
@@ -906,11 +921,45 @@ pub(crate) fn record_connected_node_waits_to_arrive(main_thread: &MainThread<'_>
     }
 }
 
-/// See [`record_subtree_connecting`], for C++.
+/// Has the style engine of `document` track its tree from now on, where it does not already.
+///
+/// A document without a browsing context never updates style, so its tree is not tracked until the style of an element
+/// in it is asked for.
+pub(super) fn track_document_tree(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    if document.document_core().style_engine_host().is_some() {
+        return;
+    }
+    let host = host_of(document);
+    document.document_core().set_style_engine_host(host);
+    // NB: No engine was told of a quirks mode that was set before.
+    if document.document_core().in_quirks_mode() {
+        host.queue_change(ArenaChange::Style(StyleChange::SetFoldIdAndClassNameCase {
+            fold: true,
+        }));
+    }
+    // The document is not an element and gets no style, but it is the parent the document element's place in the DOM
+    // child sequence names, and so the root the sequence can be walked from. It is deliberately kept out of the
+    // element-only relation columns: a selector that reaches for the document element's parent must still find nothing.
+    let node = mint_style_nodes(host, 1).only();
+    // The identity may have named a node that has since left, and the layout arena keys layout tree update marks by
+    // identity alone, so the document starts with none.
+    render_state_clear_layout_tree_update_marks(host, node);
+    document.set_style_node_id(Some(node));
+    host.queue_change(ArenaChange::Style(StyleChange::MarkRelationOnlyStyleNode { node }));
+    // The viewport's row answers by the document's name, which the document's identity carries.
+    host.queue_change(ArenaChange::Style(StyleChange::SetElementUniqueNodeId {
+        node,
+        unique_node_id: unique_id(main_thread, document),
+    }));
+    for child in document.children() {
+        record_subtree_connecting(child);
+    }
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_subtree_connecting(root: EntryNode<'_>) {
-    let (_, root) = root.enter();
-    record_subtree_connecting(root);
+pub extern "C" fn rust_css_track_document_tree(document: EntryNode<'_>) {
+    let (mut main_thread, document) = document.enter();
+    track_document_tree(&mut main_thread, document);
 }
 
 /// Notes that the subtree under `root`, which connects, waits to arrive.

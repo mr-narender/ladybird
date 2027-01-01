@@ -15,6 +15,7 @@
 #include <LibWebCommon/ContentSecurityPolicy/PolicyList.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/MIME.h>
 #include <LibWebCommon/Fetch/Infrastructure/URL.h>
+#include <LibWebCommon/HTML/BrowsingContext.h>
 #include <LibWebCommon/HTML/DocumentLoading.h>
 #include <LibWebCommon/HTML/EmbedderPolicy.h>
 #include <LibWebCommon/HTML/NavigationParamsDescriptor.h>
@@ -30,6 +31,7 @@
 #include <LibWebView/CanonicalSessionHistoryEntry.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
+#include <LibWebView/ExtensionContentScripts.h>
 #include <LibWebView/NavigationLoader.h>
 #include <LibWebView/NavigationParamsCreation.h>
 #include <LibWebView/RequestServerManager.h>
@@ -43,10 +45,10 @@
 namespace WebView {
 
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#read-ua-inline
-NavigationParams NavigationLoader::create_navigation_params_for_inline_content(URL::URL const& url, Web::HTML::SandboxingFlagSet sandboxing_flags) const
+NavigationParams NavigationLoader::create_navigation_params_for_inline_content(URL::URL const& url, Web::HTML::SandboxingFlagSet sandboxing_flags, Optional<URL::Origin> const& source_origin) const
 {
     // 1. Let origin be a new opaque origin.
-    auto origin = URL::Origin::create_opaque();
+    auto origin = URL::Origin::create_an_opaque_origin(source_origin);
 
     // 2. Let coop be a new opener policy.
     Web::HTML::OpenerPolicy coop;
@@ -94,37 +96,56 @@ NavigationParams NavigationLoader::create_navigation_params_for_inline_content(U
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#process-a-navigate-response
-NavigationLoader::DocumentToPlace NavigationLoader::choose_the_document(Web::HTML::NavigationDocumentContent content, IsNavigationFailure is_navigation_failure)
+NavigationLoader::DocumentToPlace NavigationLoader::choose_the_document(Web::HTML::NavigationDocumentContent content, IsNavigationFailure is_navigation_failure, Optional<DocumentCreator> const& initiator)
 {
     VERIFY(!m_document_content.has_value());
     if (is_navigation_failure == IsNavigationFailure::Yes)
         report_navigation_failed(content.get<Web::HTML::NavigationErrorPage>().failed_url);
-    auto const& initiator_origin = m_request.history_entry.document_state.initiator_origin;
 
     // 5.4.1. Set entry's document state's document to the result of creating a document for inline content that
     //        doesn't have a DOM, given navigable, null, navTimingType, and userInvolvement.
     //        The inline content should indicate to the user the sort of error that occurred.
-    if (content.has<Web::HTML::NavigationErrorPage>()) {
+    if (auto const* error_page = content.get_pointer<Web::HTML::NavigationErrorPage>()) {
+        // NB: The error page displays the failed URL, which a redirect may have hidden from the initiator.
+        auto const& failed_url = error_page->failed_url;
+        Optional<URL::Origin> source_origin;
+        Optional<DocumentCreator> creator;
+        if (failed_url.scheme() == "blob"sv)
+            creator = m_result->blob_url_creator;
+        else if (auto origin = failed_url.origin(); !origin.is_opaque())
+            source_origin = move(origin);
+        if (!source_origin.has_value() && !creator.has_value() && failed_url == m_requested_url)
+            creator = initiator;
+        if (creator.has_value())
+            source_origin = creator->origin;
+
         m_document_content = move(content);
-        m_inline_document_params = create_navigation_params_for_inline_content(URL::about_error(), {});
-        return { *m_inline_document_params, m_inline_document_params->origin, initiator_origin, true };
+        m_inline_document_params = create_navigation_params_for_inline_content(URL::about_error(), {}, source_origin);
+        return {
+            .navigation_params = *m_inline_document_params,
+            .creator = move(creator),
+        };
     }
 
-    auto const& fetched_navigation_params = m_result->navigation_params.get<NavigationParams>();
-    auto const& document_type = content.get<Web::HTML::NavigationResponseLoadsADocument>();
-    if (document_type.algorithm != Web::HTML::DocumentLoadingAlgorithm::PDF) {
+    auto const& params = m_result->navigation_params.get<NavigationParams>();
+    bool const is_pdf = content.get<Web::HTML::NavigationResponseLoadsADocument>().algorithm == Web::HTML::DocumentLoadingAlgorithm::PDF;
+    if (is_pdf) {
+        // NB: The viewer displays the PDF's final URL and keeps the target's sandboxing flags.
+        m_document_content = Web::HTML::NavigationPDFViewer {};
+        m_inline_document_params = create_navigation_params_for_inline_content(params.response->url().value(), m_request.target_snapshot_params.sandboxing_flags, params.origin);
+        m_inline_document_params->iframe_element_referrer_policy = params.iframe_element_referrer_policy;
+        m_inline_document_params->fetch_timing_info = params.fetch_timing_info;
+    } else {
         m_document_content = move(content);
-        return { fetched_navigation_params, fetched_navigation_params.origin, initiator_origin };
     }
 
-    // NB: The viewer displays the PDF's final URL and keeps the target's sandboxing flags.
-    m_document_content = Web::HTML::NavigationPDFViewer {};
-    m_inline_document_params = create_navigation_params_for_inline_content(fetched_navigation_params.response->url().value(), m_request.target_snapshot_params.sandboxing_flags);
-    // NB: The PDF viewer keeps the iframe element referrer policy and fetch timing of the navigation params.
-    m_inline_document_params->iframe_element_referrer_policy = fetched_navigation_params.iframe_element_referrer_policy;
-    m_inline_document_params->fetch_timing_info = fetched_navigation_params.fetch_timing_info;
-    // NB: A file-backed PDF is placed with local file content, even though its viewer has a new opaque origin.
-    return { *m_inline_document_params, fetched_navigation_params.origin, {} };
+    auto const& url = m_request.history_entry.url;
+    Optional<DocumentCreator> creator;
+    if (url.scheme() == "blob"sv)
+        creator = m_result->blob_url_creator;
+    else if (!is_pdf && (url.scheme() == "data"sv || Web::HTML::url_matches_about_blank(url) || Web::HTML::url_matches_about_srcdoc(url)))
+        creator = initiator;
+    return { .navigation_params = is_pdf ? *m_inline_document_params : params, .creator = move(creator) };
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#loading-a-document
@@ -261,16 +282,6 @@ bool NavigationLoader::attempt_to_populate_the_history_entrys_document(Canonical
         m_source_origin = source->client_context->origin;
     else if (m_request.source_snapshot_params.fetch_client.has_value())
         m_source_origin = m_request.history_entry.document_state.initiator_origin;
-    // NB: A traversal's source is the document that started the traversal, or the one it leaves, so only the source
-    //     that has the entry's initiator origin tells what stands for that origin when it is opaque.
-    m_creator_origin = m_request.history_entry.document_state.initiator_origin;
-    if (m_creator_origin.has_value() && m_creator_origin->is_opaque()) {
-        auto& precursor = entry.document_state->initiator_content_script_precursor;
-        if (source && source->client_context->origin.is_same_origin(*m_creator_origin))
-            precursor = CanonicalDocumentState::InitiatorContentScriptPrecursor { *m_creator_origin, source->content_script_precursor };
-        if (precursor.has_value() && precursor->initiator_origin.is_same_origin(*m_creator_origin))
-            m_creator_content_script_precursor = precursor->precursor;
-    }
     m_population_completion_steps = move(completion_steps);
     m_navigation_params_creation = population_page.start_creating_navigation_params(navigable, m_request, m_expected_ongoing_navigation, initiator, allow_POST, may_read_local_file, entry.document_state->held_extension_uuid, [weak_this = make_weak_ptr()](NavigationPopulationResult result) {
         if (weak_this)
@@ -605,13 +616,13 @@ static Vector<URL::URL> favicon_redirect_sources(URL::URL const& requested_url, 
 void NavigationLoader::populate_document(Web::HTML::NavigationDocumentContent content, IsNavigationFailure is_navigation_failure)
 {
     auto& navigable = *m_navigable;
-    auto& population_page = *m_population_page;
     if (is_navigation_failure == IsNavigationFailure::Yes && (!m_population_completion_steps || !m_navigable)) {
         report_navigation_failed(content.get<Web::HTML::NavigationErrorPage>().failed_url);
         return;
     }
     m_document_state = m_entry->document_state;
-    auto placed_or_error = navigable.place_document(*m_document_state, choose_the_document(move(content), is_navigation_failure), population_page);
+    auto document_to_place = choose_the_document(move(content), is_navigation_failure, m_document_state->initiator);
+    auto placed_or_error = navigable.place_document(*m_document_state, document_to_place);
     if (!placed_or_error.is_error()) {
         m_populated_document = placed_or_error.value().document;
         if (!m_document_content->has<Web::HTML::NavigationResponseLoadsADocument>())
@@ -1012,6 +1023,8 @@ Web::HTML::NavigationPopulation NavigationLoader::take_population()
             .about_base_url = move(params.about_base_url),
             .content = content.release_value(),
         };
+        if (m_populated_document)
+            ExtensionContentScripts::add_to_document(*m_populated_document, document->initialization, m_document_state->initiator);
         if (m_response_body_request)
             m_response_body_was_handed_off = true;
         if (!document->content.has<Web::HTML::NavigationErrorPage>())

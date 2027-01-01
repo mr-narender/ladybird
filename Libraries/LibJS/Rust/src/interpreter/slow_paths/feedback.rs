@@ -13,22 +13,26 @@
 use crate::bytecode::executable::Executable;
 use crate::bytecode::executable::PropertyLookupCache;
 use crate::bytecode::feedback::{
-    ExecutableFeedback, KeyedSite, are_closures_of_one_function, call_feedback_flags, keyed_feedback_bits,
+    CallSite, ExecutableFeedback, KeyedSite, are_closures_of_one_function, call_feedback_flags, keyed_feedback_bits,
 };
 use crate::bytecode::instruction::OpCode;
 use crate::bytecode::instruction_at;
 use crate::bytecode::op;
 use crate::embedding::host::host_object::host_class_of;
+use crate::gc::class::GcCell;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::CellHeader;
 use crate::layout::cell::Gc;
 use crate::layout::execution_context::ExecutionContext;
 use crate::layout::feedback::CallFeedbackForwarding;
 use crate::layout::object::{IndexedStorageKind, Object};
+use crate::layout::shape::Shape;
 use crate::layout::value::Value;
 use crate::runtime::array_iterator::ArrayIterator;
 use crate::runtime::byte_length::ByteLength;
 use crate::runtime::map_iterator::MapIterator;
+use crate::runtime::object::PropertyKind;
+use crate::runtime::property_key::PropertyKey;
 use crate::runtime::set_iterator::SetIterator;
 use crate::runtime::string_iterator::StringIterator;
 use crate::runtime::typed_array::TypedArrayBase;
@@ -116,9 +120,8 @@ pub fn record_keyed_bits(vm: &Vm, slot: u16, bits: u32) {
     });
 }
 
-/// Records what GetIterator got for `iterable` for the IteratorStep and IteratorNextUnpack instructions that step it, in
-/// their keyed feedback slot `slot`: the kind of `iterator`, or fast array mode where it is None, and whether it was
-/// the iterable itself.
+/// Record the kind of iterator and whether it is the iterable itself in the keyed feedback for IteratorStep
+/// and IteratorNextUnpack. In indexed mode the iterable determines the kind without an iterator object.
 #[inline(always)]
 pub fn record_iterator_kind(vm: &Vm, slot: u16, iterable: Value, iterator: Option<Gc<Object>>) {
     // OPTIMIZATION: Array destructuring gets an iterator for each array. Without feedback, it only tests that.
@@ -131,8 +134,16 @@ pub fn record_iterator_kind(vm: &Vm, slot: u16, iterable: Value, iterator: Optio
 fn record_iterator_kind_of(vm: &Vm, slot: u16, iterable: Value, iterator: Option<Gc<Object>>) {
     record_for_running_executable(vm, |feedback| {
         let kind = match iterator {
+            None if iterable.is_string() => keyed_feedback_bits::STRING_ITERATOR,
             None => keyed_feedback_bits::FAST_ARRAY_MODE,
-            Some(iterator) if iterator.downcast::<ArrayIterator>().is_some() => keyed_feedback_bits::ARRAY_ITERATOR,
+            Some(iterator) if let Some(array_iterator) = iterator.downcast::<ArrayIterator>() => {
+                keyed_feedback_bits::ARRAY_ITERATOR
+                    | match array_iterator.iteration_kind {
+                        PropertyKind::Key => keyed_feedback_bits::ARRAY_KEYS,
+                        PropertyKind::KeyAndValue => keyed_feedback_bits::ARRAY_ENTRIES,
+                        PropertyKind::Value => 0,
+                    }
+            }
             Some(iterator) if iterator.downcast::<MapIterator>().is_some() => keyed_feedback_bits::MAP_ITERATOR,
             Some(iterator) if iterator.downcast::<SetIterator>().is_some() => keyed_feedback_bits::SET_ITERATOR,
             Some(iterator) if iterator.downcast::<StringIterator>().is_some() => keyed_feedback_bits::STRING_ITERATOR,
@@ -214,6 +225,7 @@ fn keyed_bits(vm: &Vm, keyed: KeyedSite<'_>, base: Value, property: Value) -> u3
         } else {
             bits |= match object.indexed_storage_kind() {
                 IndexedStorageKind::Packed => keyed_feedback_bits::PACKED,
+                IndexedStorageKind::Shared => keyed_feedback_bits::PACKED | keyed_feedback_bits::SHARED_ELEMENTS,
                 IndexedStorageKind::Holey => keyed_feedback_bits::HOLEY,
                 _ => return bits | keyed_feedback_bits::OTHER_ELEMENTS | keyed_feedback_bits::OUT_OF_BOUNDS,
             };
@@ -256,6 +268,18 @@ pub fn record_forwarded_call(
     forwarding: CallFeedbackForwarding,
     argument_count: usize,
 ) {
+    with_call_site(vm, frame, pc, callee, |call| {
+        call.record_forwarded_call(target, forwarding, argument_count);
+    });
+}
+
+fn with_call_site(
+    vm: &Vm,
+    frame: &ExecutionContext,
+    pc: u32,
+    callee: Gc<CellHeader>,
+    record: impl FnOnce(CallSite<'_>),
+) {
     if !vm.jit.collects_feedback() {
         return;
     }
@@ -275,7 +299,7 @@ pub fn record_forwarded_call(
     if call_feedback.target() != Some(callee) {
         return;
     }
-    call_feedback.record_forwarded_call(target, forwarding, argument_count);
+    record(call_feedback);
 }
 
 /// record_forwarded_call() for the call that the running frame, the frame the interpreter's call fast path built for a
@@ -286,6 +310,61 @@ pub fn record_forwarded_call_from_native(
     forwarding: CallFeedbackForwarding,
     argument_count: usize,
 ) {
+    with_native_call_site(vm, |call| {
+        call.record_forwarded_call(target, forwarding, argument_count);
+    });
+}
+
+/// Record a shape determined by an argument, e.g. the empty shape
+/// obtained for Object.create's prototype argument.
+pub fn record_argument_shape(vm: &Vm, shape: Gc<Shape>) {
+    with_native_call_site(vm, |call| {
+        if call.flags.get() & call_feedback_flags::NO_SINGLE_ARGUMENT_SHAPE == 0 {
+            call.record_argument_shape(Some(shape));
+        }
+    });
+}
+
+/// Only constant string names on plain objects can use this feedback.
+/// In particular, keep the proxy slow path free of feedback lookups.
+#[inline]
+pub fn record_property_test_argument(vm: &Vm, object: Gc<Object>, key: &PropertyKey) {
+    if key.is_string() && core::ptr::eq(object.class(), Object::CLASS) && !object.shape().is_dictionary() {
+        record_argument_shape(vm, object.shape());
+    }
+}
+
+/// Record the shape when a builtin enumerates own properties of a plain
+/// object without indices. JIT code checks both facts at the call site.
+pub fn record_own_keys_argument(vm: &Vm, argument: Value) {
+    with_native_call_site(vm, |call| {
+        use call_feedback_flags::{NO_SINGLE_ARGUMENT_SHAPE, NON_DEFAULT_ARGUMENT_PROPERTIES};
+
+        let flags = call.flags.get();
+        let both = NO_SINGLE_ARGUMENT_SHAPE | NON_DEFAULT_ARGUMENT_PROPERTIES;
+        if flags & both == both {
+            return;
+        }
+        let Some(object) = argument.is_object().then(|| argument.as_object()).filter(|object| {
+            core::ptr::eq(object.class(), Object::CLASS)
+                && object.indexed_array_like_size() == 0
+                && !object.has_unimplemented_properties()
+                && !object.has_static_placeholders()
+        }) else {
+            call.flags.set(flags | both);
+            return;
+        };
+        let shape = object.shape();
+        if !shape.has_default_string_properties_in_order() {
+            call.flags.set(flags | NON_DEFAULT_ARGUMENT_PROPERTIES);
+        }
+        if flags & NO_SINGLE_ARGUMENT_SHAPE == 0 {
+            call.record_argument_shape((!shape.is_dictionary()).then_some(shape));
+        }
+    });
+}
+
+fn with_native_call_site(vm: &Vm, record: impl FnOnce(CallSite<'_>)) {
     if !vm.jit.collects_feedback() {
         return;
     }
@@ -302,13 +381,5 @@ pub fn record_forwarded_call_from_native(
     // SAFETY: A frame's caller outlives it.
     let caller = unsafe { &*caller };
     let function = function.upcast::<CellHeader>();
-    record_forwarded_call(
-        vm,
-        caller,
-        caller.program_counter.get(),
-        function,
-        target,
-        forwarding,
-        argument_count,
-    );
+    with_call_site(vm, caller, caller.program_counter.get(), function, record);
 }

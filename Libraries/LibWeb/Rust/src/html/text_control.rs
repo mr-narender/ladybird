@@ -13,7 +13,6 @@
 //! Both elements keep a TextControlCore right after the prefix of their HTMLElement.
 
 use crate::css::state_invalidation::invalidate_after_validity_change;
-use crate::dom::entry_node::EntryNode;
 use crate::dom::scroll_hooks;
 use core::cell::Cell;
 use core::ptr::NonNull;
@@ -26,7 +25,6 @@ use crate::dom::dispatch::retarget_node;
 use crate::dom::dispatch::{EVENT_INIT_BUBBLES, SELECT, fire_an_event};
 use crate::dom::element_objects::HTML_ELEMENT_PAYLOAD_OFFSET;
 use crate::dom::hooks;
-use crate::dom::hooks::TextControlStep;
 use crate::dom::layout_invalidation::set_needs_repaint;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::DOCUMENT_STYLE_EDITING_FOLLOWS_CARET;
@@ -36,6 +34,7 @@ use crate::dom::selectionchange_event_dispatching::schedule_a_selectionchange_ev
 use crate::dom::strings::StringField;
 use crate::dom::strings::units_equal;
 use crate::dom::strings::units_slice;
+use crate::dom::text_cursor::scroll_text_offset_into_view;
 use crate::editing::document_editing;
 use crate::editing::history;
 use crate::html::data_list_suggestions::{accepts_multiple_email_addresses, show_data_list_suggestions};
@@ -48,6 +47,7 @@ use crate::html::input_state::INPUT_FACT_HAS_SELECTABLE_TEXT;
 use crate::html::input_state::INPUT_FACT_SELECT_APPLIES;
 use crate::html::input_state::INPUT_FACT_SELECTION_APPLIES;
 use crate::html::input_state::INPUT_FACT_SELECTION_DIRECTION_APPLIES;
+use crate::html::key_input_hooks::pointers_hooks;
 use crate::page;
 use crate::stage::MainThread;
 
@@ -137,7 +137,7 @@ pub const SELECTION_DIRECTION_FORWARD: u8 = 0;
 pub const SELECTION_DIRECTION_BACKWARD: u8 = 1;
 pub const SELECTION_DIRECTION_NONE: u8 = 2;
 
-/// The affinity of a selection end that renders on the edge of the text that follows it, as C++'s TextAffinity has it.
+/// The affinity of a selection end that renders on the edge of the text that follows it.
 pub const TEXT_AFFINITY_DOWNSTREAM: u8 = 0;
 
 pub(crate) const TEXT_CONTROL_CORE_OFFSET: usize = HTML_ELEMENT_PAYLOAD_OFFSET;
@@ -179,12 +179,6 @@ pub(crate) fn text_control_core(element: &NodeRef) -> &TextControlCore {
             .cast::<TextControlCore>()
             .as_ref()
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_text_control_core(element: EntryNode<'_>) -> NonNull<TextControlCore> {
-    let (_, element) = element.enter();
-    NonNull::from(text_control_core(&element))
 }
 
 #[inline(always)]
@@ -396,7 +390,20 @@ fn is_focused(text_control: NodeRef) -> bool {
 /// Scrolls the cursor of `text_control` into view in the text control only.
 fn scroll_cursor_into_view(main_thread: &mut MainThread<'_>, text_control: NodeRef) {
     text_control_core(&text_control).set(TEXT_CONTROL_HAS_PENDING_CURSOR_REVEAL, false);
-    hooks::text_control_step(main_thread, text_control, TextControlStep::ScrollCursorIntoView);
+    let Some(text_node) = text_node(&text_control) else {
+        return;
+    };
+    let core = text_control_core(&text_control);
+    // https://drafts.csswg.org/css-ui-4/#input-rules
+    // * The content is clipped in the block direction to the padding edge
+    let scroll_block_axis = !text_control.class_id().is_a(NodeClassId::HTMLInputElement);
+    scroll_text_offset_into_view(
+        main_thread,
+        text_node,
+        core.selection_end.get(),
+        core.selection_end_affinity.get() == TEXT_AFFINITY_DOWNSTREAM,
+        scroll_block_axis,
+    );
 }
 
 // INTEROP: Other engines also bring the cursor into view in the scrolling boxes around the text control when the user
@@ -431,19 +438,12 @@ pub(crate) fn reveal_cursor_after_edit(main_thread: &mut MainThread<'_>, text_co
 // NB: Edits that script makes with execCommand() reveal the cursor in the next rendering update instead of right away,
 //     so that a run of them lays out the text control once instead of after each edit. A pending reveal is made right
 //     away if the control loses focus or script moves its selection before that rendering update.
-fn reveal_cursor_if_pending(main_thread: &mut MainThread<'_>, text_control: NodeRef) {
+pub(crate) fn reveal_cursor_if_pending(main_thread: &mut MainThread<'_>, text_control: NodeRef) {
     if !text_control_core(&text_control).has(TEXT_CONTROL_HAS_PENDING_CURSOR_REVEAL) {
         return;
     }
     scroll_cursor_into_view(main_thread, text_control);
     reveal_cursor_in_scrolling_boxes(main_thread, text_control);
-}
-
-/// See [`reveal_cursor_if_pending`], for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_text_control_reveal_cursor_if_pending(text_control: EntryNode<'_>) {
-    let (mut main_thread, text_control) = text_control.enter();
-    reveal_cursor_if_pending(&mut main_thread, text_control);
 }
 
 pub(crate) fn reveal_cursor_in_control_if_pending(main_thread: &mut MainThread<'_>, text_control: NodeRef) {
@@ -503,11 +503,9 @@ pub(crate) fn selection_was_changed(main_thread: &mut MainThread<'_>, text_contr
     //         changes (input.value, setSelectionRange) do not cause the cursor to scroll into view. This matches the
     //         behavior of other browsers.
     if source == SelectionSource::Ui
-        && hooks::text_control_step(
-            main_thread,
-            text_control,
-            TextControlStep::UserSelectionScrollsCursorIntoView,
-        )
+        && let Some(handler) = hooks::event_handler_of_document(main_thread, document).non_null()
+        // NB: The cursor doesn't scroll into view while the user selects with the mouse.
+        && !(pointers_hooks(main_thread).is_handling_mouse_selection)(handler)
     {
         scroll_cursor_into_view(main_thread, text_control);
     }
@@ -625,7 +623,7 @@ pub(crate) fn selection_direction_from_string(value: Option<&ak::Utf16String>) -
 
 /// Whether `text_control` is an input element that the facts in `fact` do not apply to.
 #[inline(always)]
-fn is_input_without(text_control: NodeRef, fact: u32) -> bool {
+pub(crate) fn is_input_without(text_control: NodeRef, fact: u32) -> bool {
     text_control.class_id() == NodeClassId::HTMLInputElement
         && input_state::facts(input_state::type_state(text_control)) & fact == 0
 }
@@ -1099,35 +1097,4 @@ fn selected_text_for_stringifier(main_thread: &mut MainThread<'_>, text_control:
         }
         ak::Utf16StringUnits::Utf16(units) => ak::Utf16String::from_utf16(&units[start..end]),
     })
-}
-
-/// The relevant value of `text_control`, an input or textarea element, which passes to the caller as a raw reference,
-/// for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_text_control_relevant_value(text_control: EntryNode<'_>) -> usize {
-    let (mut main_thread, text_control) = text_control.enter();
-    relevant_value(&mut main_thread, text_control).into_raw()
-}
-
-/// Sets the selection range of `text_control`, an input or textarea element, where `has_start` and `has_end` say
-/// whether `start` and `end` are given, for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_text_control_set_the_selection_range(
-    text_control: EntryNode<'_>,
-    has_start: bool,
-    start: u32,
-    has_end: bool,
-    end: u32,
-    direction: u8,
-    source: SelectionSource,
-) {
-    let (mut main_thread, text_control) = text_control.enter();
-    set_the_selection_range(
-        &mut main_thread,
-        text_control,
-        has_start.then_some(start),
-        has_end.then_some(end),
-        direction,
-        source,
-    );
 }

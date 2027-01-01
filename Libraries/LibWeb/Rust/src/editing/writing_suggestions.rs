@@ -12,20 +12,21 @@
 //! The suggestion that shows and the requests whose answers are still to come hold their text nodes as traced members.
 //! Nothing borrows the state across a call into C++.
 
-use crate::dom::entry_node::EntryNode;
 use crate::dom::node::NodeCell;
 use core::cell::RefCell;
 
 use ak::{Utf16String, Utf16StringUnits};
 use libgc_api::{Trace, Visitor};
 
+use crate::css::selector::PseudoElementType;
+use crate::dom::abstract_element::AbstractElement;
 use crate::dom::editability;
 use crate::dom::element::as_element;
 use crate::dom::element_core::{
     INPUT_TYPE_STATE_EMAIL, INPUT_TYPE_STATE_SEARCH, INPUT_TYPE_STATE_TELEPHONE, INPUT_TYPE_STATE_TEXT,
     INPUT_TYPE_STATE_URL,
 };
-use crate::dom::hooks;
+use crate::dom::layout_invalidation::{LayoutTreeUpdateReason, set_needs_layout_tree_update};
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rooted_nodes::with_rooted_nodes;
@@ -236,11 +237,11 @@ fn set_showing(main_thread: &mut MainThread<'_>, document: NodeRef, showing: Opt
             (new_text, offset, remainder)
         };
         if let Some(&old_text) = old.as_slice().first() {
-            hooks::writing_suggestion_changed(main_thread, old_text);
+            lay_out_again(main_thread, old_text);
         }
         publish_showing(main_thread, document, new_text, offset, &remainder);
         if let Some(new_text) = new_text {
-            hooks::writing_suggestion_changed(main_thread, new_text);
+            lay_out_again(main_thread, new_text);
         }
     });
 }
@@ -260,10 +261,6 @@ fn publish_showing(
     };
     // A text node without a style node identity has no box to show a suggestion in, so it publishes that none shows.
     let text = text.and_then(|text| text.read(main_thread).core().style_node_id());
-    // Nothing is published before a layout tree exists, so there's nothing to withdraw.
-    if text.is_none() && !host.host_tables().has_layout_arena() {
-        return;
-    }
     layout_changes::set_writing_suggestion(host, text, offset, &remainder.to_utf16());
 }
 
@@ -312,7 +309,31 @@ pub(crate) fn caret_is_at_showing_suggestion(main_thread: &mut MainThread<'_>, d
             return false;
         }
     }
-    is_eligible(main_thread, text) && hooks::can_draw_writing_suggestion_at(main_thread, text)
+    is_eligible(main_thread, text) && is_drawable_at(main_thread, text)
+}
+
+/// Has layout build the boxes around `text` again, which the suggestion that shows left or entered.
+fn lay_out_again(main_thread: &mut MainThread<'_>, text: NodeRef) {
+    if let Some(parent) = text.parent() {
+        set_needs_layout_tree_update(main_thread, parent, LayoutTreeUpdateReason::WritingSuggestionChange);
+    }
+}
+
+/// Whether layout draws a suggestion in `text`. Text that a ::first-letter may split gets none, so a suggestion there
+/// would be one the user can't see.
+fn is_drawable_at(main_thread: &MainThread<'_>, text: NodeRef) -> bool {
+    text.style_node_id().is_some()
+        && !core::iter::successors(text.parent_or_shadow_host(), |ancestor| {
+            ancestor.parent_or_shadow_host()
+        })
+        .filter(|ancestor| ancestor.is_element())
+        .any(|element| {
+            let first_letter = AbstractElement {
+                element,
+                pseudo_element: Some(PseudoElementType::FirstLetter as u8),
+            };
+            first_letter.installed_style(main_thread).is_some()
+        })
 }
 
 /// Drops the suggestion that's showing, and returns what it would add if the caret is still where it shows.
@@ -522,7 +543,7 @@ fn did_receive(main_thread: &mut MainThread<'_>, document: NodeRef, request_id: 
         ) {
             return;
         }
-        if !is_eligible(main_thread, text) || !hooks::can_draw_writing_suggestion_at(main_thread, text) {
+        if !is_eligible(main_thread, text) || !is_drawable_at(main_thread, text) {
             return;
         }
 
@@ -570,13 +591,6 @@ pub fn did_receive_writing_suggestion(
     let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
     did_receive(&mut main_thread, document, request_id, suggestion);
     update_follows_caret(document);
-}
-
-/// Drops the writing suggestion that shows in `document`, if any.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_editing_dismiss_writing_suggestion(document: EntryNode<'_>) {
-    let (mut main_thread, document) = document.enter();
-    dismiss_suggestion(&mut main_thread, document);
 }
 
 /// Drops the writing suggestion that shows in `document`, if any.

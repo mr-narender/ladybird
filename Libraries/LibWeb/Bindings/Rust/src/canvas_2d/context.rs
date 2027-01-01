@@ -17,12 +17,16 @@ use libcompositing_rust::display_list::canvas_2d_recorder::{AlphaType, ColorSpac
 use libcompositing_rust::display_list::commands::{Canvas2DShadow, CanvasId};
 use libgfx_rust::image_frame::ImageFrameHandle;
 use libgfx_rust::path::Path;
+use libgfx_rust::text_layout::ShapingLanguage;
 use libgfx_rust::{
-    AffineTransform, Color, CompositingAndBlendingOperator, FloatRect, IntRect, IntSize, ScalingMode, WindingRule,
+    AffineTransform, CapStyle, Color, CompositingAndBlendingOperator, FloatRect, IntRect, IntSize, JoinStyle,
+    ScalingMode, WindingRule,
 };
 use libjs_rust::api::{DeferGc, ForeignCellSlot, Gc, GcRefCell, GcRefMut, Realm, Trace, Visitor, Vm};
 
-use libweb_rust::canvas_values::{CanvasFontMetrics, CanvasParsedFont, CanvasStyleValue, parse_color};
+use libweb_rust::canvas_values::{
+    CanvasFontMetrics, CanvasParsedFont, CanvasStyleValue, color_is_computationally_independent, parse_color,
+};
 
 use super::canvas::{Canvas, FontSelection, ResolvedFont, font_metrics_of};
 use super::compositor_memory::CompositorMemory;
@@ -635,7 +639,10 @@ impl ContextState {
                     }
                 });
                 let color = if resolved_color.is_none() {
+                    // INTEROP: The specification does not say what a color that needs a style resolves against without a
+                    //          context element. It is invalid in other engines.
                     parse_color(value)
+                        .filter(|color| self.canvas.is_element() || color_is_computationally_independent(color))
                 } else {
                     None
                 };
@@ -676,7 +683,9 @@ impl ContextState {
     }
 
     /// Sets the font of the current drawing state, unless the value is not a CSS font.
-    pub(crate) fn assign_font(&self, vm: &Vm, font: &Utf16String) {
+    ///
+    /// Returns whether the value is a font.
+    pub(crate) fn assign_font(&self, vm: &Vm, font: &Utf16String) -> bool {
         let font_selection = FontSelection::of(&self.drawing_state());
 
         // OPTIMIZATION: Text renderers often assign the font before every glyph, and alternate between a few fonts.
@@ -710,7 +719,7 @@ impl ContextState {
             }
         };
         let Some(parsed_value) = parsed_value else {
-            return;
+            return false;
         };
 
         // NB: A font is only as good as the font environment that chose it, and the text drawing styles it was
@@ -724,12 +733,12 @@ impl ContextState {
                 }
             } else if resolved_font_selection == font_selection {
                 self.drawing_state_mut(vm).font = Some(resolved_font);
-                return;
+                return true;
             }
         }
 
         let Some(resolved_font) = self.canvas.resolve_font(&parsed_value, font_selection) else {
-            return;
+            return false;
         };
         if resolved_font.is_context_independent
             && let Some(entry) = self.font_cache.borrow_mut().last_mut()
@@ -738,6 +747,25 @@ impl ContextState {
             entry.resolved_font = Some((font_selection, resolved_font.clone()));
         }
         self.drawing_state_mut(vm).font = Some(resolved_font);
+        true
+    }
+
+    /// The language of text, as steps 4 to 6 of the text preparation algorithm determine it,
+    /// https://html.spec.whatwg.org/multipage/canvas.html#text-preparation-algorithm
+    pub(crate) fn text_language(&self) -> ShapingLanguage {
+        // 4. Let language be the target's language.
+        let state = self.drawing_state();
+        // 5. If language is "inherit":
+        if state.language == "inherit" {
+            // 1. Let sourceObject be target's font style source object.
+            // 2. If sourceObject is a canvas element, then set language to the sourceObject's language.
+            // 3. Otherwise:
+            //    1. Assert: sourceObject is an OffscreenCanvas object.
+            //    2. Set language to the sourceObject's inherited language.
+            return self.canvas.language();
+        }
+        // 6. If language is the empty string, then set language to explicitly unknown.
+        ShapingLanguage::from_tag(&state.language.to_utf16())
     }
 
     /// Whether the direction of text is 'rtl', as step 7 of the text preparation algorithm determines it,
@@ -944,6 +972,34 @@ impl ContextState {
                 recorder.stroke_path(path, &paint, &stroke, compositing);
             });
         }
+        self.did_draw();
+    }
+
+    /// Strokes the path the way the focus ring of an element looks. Nothing in the drawing state other than the clipping
+    /// region and the transform applies to the ring.
+    pub(crate) fn stroke_focus_ring(&self, path: &Path) {
+        if !self.recorder_is_ready() {
+            return;
+        }
+        let Some(color) = self.parse_a_css_color_value(&Utf16String::from_ascii(b"AccentColor")) else {
+            return;
+        };
+        let stroke = Stroke {
+            thickness: 2.0,
+            cap_style: CapStyle::Round,
+            join_style: JoinStyle::Round,
+            miter_limit: 4.0,
+            dash_array: &[],
+            dash_offset: 0.0,
+        };
+        self.record(|recorder| {
+            recorder.stroke_path(
+                path,
+                &Paint::Color(color.in_color_space),
+                &stroke,
+                &Compositing::default(),
+            );
+        });
         self.did_draw();
     }
 

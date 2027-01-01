@@ -15,49 +15,32 @@ set(SOURCES
     ContentSecurityPolicy/BlockingAlgorithms.cpp
     CookieStore/CookieStore.cpp
     Crypto/CryptoKey.cpp
-    CSS/ColorResolutionStyle.cpp
-    CSS/ComputedValues.cpp
     CSS/ProcessStyleData.cpp
-    CSS/CSSStyleProperties.cpp
-    CSS/CustomPropertyData.cpp
     CSS/MediaList.cpp
     CSS/Screen.cpp
-    CSS/StyleComputer.cpp
-    CSS/StyleEngineBridge.cpp
     CSS/StyleEngineInput.cpp
-    CSS/Zoom.cpp
     CSS/StyleSheetIdentifier.cpp
-    CSS/StyleValues/CursorStyleValue.cpp
     CSS/StyleValues/RustStyleValueHandle.cpp
     DOM/AbortController.cpp
-    DOM/AbstractElement.cpp
     DOM/AbstractRange.cpp
     DOM/AccessibilityTree.cpp
     DOM/ElementData.cpp
-    DOM/ClassNames.cpp
-    DOM/CommitMessages.cpp
     DOM/Document.cpp
     DOM/DocumentBindingsExports.cpp
     DOM/DocumentLoading.cpp
     DOM/DocumentObserver.cpp
     DOM/Element.cpp
-    DOM/ElementBindingsExports.cpp
     DOM/ElementFactory.cpp
-    DOM/ElementObjects.cpp
     DOM/Event.cpp
     DOM/EventTarget.cpp
-    DOM/NamedNodeMap.cpp
     DOM/Node.cpp
-    DOM/NodeIdentity.cpp
     DOM/NodeObjects.cpp
-    DOM/Position.cpp
     DOM/QualifiedName.cpp
     DOM/Range.cpp
     DOM/RootedNodeList.cpp
     DOM/Utils.cpp
     DOMURL/DOMURL.cpp
     Dump.cpp
-    Editing/EditingHistory.cpp
     EventTiming/EventTiming.cpp
     Fetch/Fetching/AgentFetching.cpp
     Fetch/Fetching/BodyStreamPullSource.cpp
@@ -91,7 +74,6 @@ set(SOURCES
     HTML/Canvas/Canvas2DContextBase.cpp
     HTML/Canvas/PredefinedColorSpace.cpp
     HTML/Canvas/SerializeBitmap.cpp
-    HTML/CheckUnloadingCanceledState.cpp
     HTML/CrossOrigin/AbstractOperations.cpp
     HTML/CustomElements/CustomElementRegistry.cpp
     HTML/DecodedImageData.cpp
@@ -103,7 +85,6 @@ set(SOURCES
     HTML/EventLoop/FrameCompletion.cpp
     HTML/EventLoop/Task.cpp
     HTML/EventLoop/TaskQueue.cpp
-    HTML/FormAssociatedTextControlElement.cpp
     HTML/FormControlInfrastructure.cpp
     HTML/GlobalScopeBindingsExports.cpp
     HTML/History.cpp
@@ -177,11 +158,6 @@ set(SOURCES
     Internals/Internals.cpp
     Internals/WebUI.cpp
     IntersectionObserver/IntersectionObserver.cpp
-    Layout/LayoutRustBridge.cpp
-    Layout/Node.cpp
-    Layout/NodeArena.cpp
-    Layout/RenderDocument.cpp
-    Layout/UpdateLayout.cpp
     Loader/FileRequest.cpp
     Loader/ResourceLoader.cpp
     Loader/SourceHighlighter.cpp
@@ -214,23 +190,15 @@ set(SOURCES
     Page/PageCursor.cpp
     Page/PointersExports.cpp
     Page/RenderingStats.cpp
-    Painting/BoxViews.cpp
-    Painting/PaintFacts.cpp
-    Painting/DocumentPaintState.cpp
     Painting/PaintingRustBridge.cpp
-    Painting/Scrolling.cpp
-    Painting/ScrollSnap.cpp
     PermissionsAPI/Permissions.cpp
-    PermissionsAPI/PermissionStore.cpp
     PointerLock/PointerLock.cpp
     Platform/EventLoopPlugin.cpp
     Platform/FontPlugin.cpp
     Platform/ImageDecoder.cpp
     Platform/Timer.cpp
-    RequestIdleCallback/IdleDeadline.cpp
     ResizeObserver/ResizeObserver.cpp
     ResourceTiming/PerformanceResourceTiming.cpp
-    Selection/Selection.cpp
     ServiceWorker/Cache.cpp
     ServiceWorker/HandleFetch.cpp
     ServiceWorker/RustIntegration.cpp
@@ -293,7 +261,6 @@ compile_ipc(../../Services/WebRTCClient/ReceivedAudioWriter.ipc ../../Services/W
 set(GENERATED_SOURCES
     ../../Services/WebRTCClient/ReceivedAudioReaderEndpoint.h
     ../../Services/WebRTCClient/ReceivedAudioWriterEndpoint.h
-    CSS/Enums.h
     CSS/GeneratedCSSNumericFactoryMethods.idl
     CSS/PropertyID.cpp
     CSS/PseudoElement.cpp
@@ -380,20 +347,16 @@ generate_rust_ffi_headers(
         WebAudio/RustFFI.h
         StyleValueRustFFI.h
         ValueParserRustFFI.h
-        ComputedValuesRustFFI.h
         StyleEngineRustFFI.h
         Layout/TreeBuilderRustFFI.h
         Layout/LayoutRustFFI.h
         Compositor/CompositorRustFFI.h
         Animations/RustFFI.h
         DOM/RustFFI.h
-        DOM/Attr.h
-        DOM/CDATASection.h
         DOM/CharacterData.h
         DOM/Comment.h
         DOM/DocumentFragment.h
         DOM/DocumentType.h
-        DOM/NodeClassHeadersGenerated.h
         DOM/NodeClassesGenerated.h
         DOM/ParentNode.h
         DOM/ProcessingInstruction.h
@@ -403,63 +366,34 @@ generate_rust_ffi_headers(
         HTML/FormAssociatedTextControlElement.h
         HTML/HTMLAnchorElement.h
         HTML/HTMLAreaElement.h
-        HTML/HTMLAudioElement.h
         HTML/HTMLBRElement.h
-        HTML/HTMLBaseElement.h
         HTML/HTMLBodyElement.h
         HTML/HTMLButtonElement.h
         HTML/HTMLCanvasElement.h
-        HTML/HTMLDListElement.h
-        HTML/HTMLDataElement.h
         HTML/HTMLDataListElement.h
-        HTML/HTMLDetailsElement.h
         HTML/HTMLDialogElement.h
-        HTML/HTMLDirectoryElement.h
         HTML/HTMLDivElement.h
         HTML/HTMLDocument.h
         HTML/HTMLEmbedElement.h
         HTML/HTMLElement.h
         HTML/HTMLFieldSetElement.h
-        HTML/HTMLFontElement.h
         HTML/HTMLFormElement.h
         HTML/HTMLFrameElement.h
-        HTML/HTMLFrameSetElement.h
-        HTML/HTMLHRElement.h
         HTML/HTMLHeadElement.h
-        HTML/HTMLHeadingElement.h
         HTML/HTMLHtmlElement.h
         HTML/HTMLIFrameElement.h
         HTML/HTMLImageElement.h
         HTML/HTMLInputElement.h
-        HTML/HTMLLIElement.h
         HTML/HTMLLabelElement.h
         HTML/HTMLLegendElement.h
-        HTML/HTMLLinkElement.h
-        HTML/HTMLMapElement.h
-        HTML/HTMLMarqueeElement.h
         HTML/HTMLMediaElement.h
-        HTML/HTMLMenuElement.h
         HTML/HTMLMetaElement.h
-        HTML/HTMLMeterElement.h
-        HTML/HTMLModElement.h
-        HTML/HTMLOListElement.h
         HTML/HTMLObjectElement.h
         HTML/HTMLOptGroupElement.h
         HTML/HTMLOptionElement.h
-        HTML/HTMLOutputElement.h
         HTML/HTMLParagraphElement.h
-        HTML/HTMLParamElement.h
-        HTML/HTMLPictureElement.h
-        HTML/HTMLPreElement.h
-        HTML/HTMLProgressElement.h
-        HTML/HTMLQuoteElement.h
-        HTML/HTMLScriptElement.h
         HTML/HTMLSelectElement.h
-        HTML/HTMLSelectedContentElement.h
         HTML/HTMLSlotElement.h
-        HTML/HTMLSourceElement.h
-        HTML/HTMLSpanElement.h
-        HTML/HTMLStyleElement.h
         HTML/HTMLSummaryElement.h
         HTML/HTMLTableCaptionElement.h
         HTML/HTMLTableCellElement.h
@@ -469,87 +403,21 @@ generate_rust_ffi_headers(
         HTML/HTMLTableSectionElement.h
         HTML/HTMLTemplateElement.h
         HTML/HTMLTextAreaElement.h
-        HTML/HTMLTimeElement.h
         HTML/HTMLTitleElement.h
-        HTML/HTMLTrackElement.h
-        HTML/HTMLUListElement.h
-        HTML/HTMLUnknownElement.h
         HTML/HTMLVideoElement.h
         HTML/NavigableContainer.h
         MathML/MathMLAnchorElement.h
         MathML/MathMLElement.h
-        MathML/MathMLMiElement.h
-        MathML/MathMLMspaceElement.h
         SVG/SVGAElement.h
-        SVG/SVGAnimateElement.h
-        SVG/SVGAnimateMotionElement.h
-        SVG/SVGAnimateTransformElement.h
-        SVG/SVGAnimationElement.h
-        SVG/SVGComponentTransferFunctionElement.h
-        SVG/SVGDefsElement.h
-        SVG/SVGCircleElement.h
-        SVG/SVGClipPathElement.h
-        SVG/SVGDescElement.h
         SVG/SVGElement.h
-        SVG/SVGEllipseElement.h
-        SVG/SVGFEBlendElement.h
-        SVG/SVGFEColorMatrixElement.h
-        SVG/SVGFEComponentTransferElement.h
-        SVG/SVGFECompositeElement.h
-        SVG/SVGFEConvolveMatrixElement.h
-        SVG/SVGFEDiffuseLightingElement.h
-        SVG/SVGFEDisplacementMapElement.h
-        SVG/SVGFEDistantLightElement.h
-        SVG/SVGFEDropShadowElement.h
-        SVG/SVGFEFloodElement.h
-        SVG/SVGFEFuncAElement.h
-        SVG/SVGFEFuncBElement.h
-        SVG/SVGFEFuncGElement.h
-        SVG/SVGFEFuncRElement.h
-        SVG/SVGFEGaussianBlurElement.h
-        SVG/SVGFEImageElement.h
-        SVG/SVGFEMergeElement.h
-        SVG/SVGFEMergeNodeElement.h
-        SVG/SVGFEMorphologyElement.h
-        SVG/SVGFEOffsetElement.h
-        SVG/SVGFEPointLightElement.h
-        SVG/SVGFESpecularLightingElement.h
-        SVG/SVGFESpotLightElement.h
-        SVG/SVGFETurbulenceElement.h
-        SVG/SVGFilterElement.h
         SVG/SVGForeignObjectElement.h
-        SVG/SVGGElement.h
-        SVG/SVGGeometryElement.h
-        SVG/SVGGradientElement.h
         SVG/SVGGraphicsElement.h
         SVG/SVGImageElement.h
-        SVG/SVGLinearGradientElement.h
-        SVG/SVGLineElement.h
-        SVG/SVGMarkerElement.h
         SVG/SVGMaskElement.h
-        SVG/SVGMetadataElement.h
-        SVG/SVGMPathElement.h
-        SVG/SVGPathElement.h
         SVG/SVGPatternElement.h
-        SVG/SVGPolygonElement.h
-        SVG/SVGPolylineElement.h
-        SVG/SVGRadialGradientElement.h
-        SVG/SVGRectElement.h
         SVG/SVGSVGElement.h
-        SVG/SVGScriptElement.h
-        SVG/SVGSetElement.h
-        SVG/SVGStopElement.h
-        SVG/SVGStyleElement.h
-        SVG/SVGSwitchElement.h
-        SVG/SVGSymbolElement.h
         SVG/SVGTextContentElement.h
         SVG/SVGTextPositioningElement.h
-        SVG/SVGTSpanElement.h
-        SVG/SVGTextElement.h
-        SVG/SVGTextPathElement.h
-        SVG/SVGTitleElement.h
-        SVG/SVGUseElement.h
-        SVG/SVGViewElement.h
 )
 add_dependencies(LibWeb libweb_rust_ffi_headers-ffi-headers)
 target_link_libraries(libweb_bindings_rust INTERFACE LibGfx LibGC LibUnicode)
@@ -582,8 +450,6 @@ if(NOT BUILD_SHARED_LIBS AND NOT MSVC)
     # stale Rust objects. Force the C++ FFI bridge files to depend on the
     # Rust archives: when they change, LibWeb re-archives, and POST_BUILD
     # re-merges the fresh Rust objects.
-    set_property(SOURCE Layout/LayoutRustBridge.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
-    set_property(SOURCE Layout/UpdateLayout.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
     set_property(SOURCE Painting/PaintingRustBridge.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
 endif()
 

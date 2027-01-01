@@ -24,7 +24,7 @@ use crate::css::serialize::{SerializationMode, TextSink, serialize_style_value};
 use crate::css::style::StyleRecordView;
 use crate::css::style::arrivals::has_associated_animations;
 use crate::css::style::reaction_application::FfiStyleUpdateMode;
-use crate::css::style::scope_sheets::layout_node_arena_host;
+use crate::css::style::sheet_input;
 use crate::css::style::style_computer::compute_style_for_animation_commit;
 use crate::css::style::style_update;
 pub use crate::css::style_compute::length_unit_is_container_relative;
@@ -69,6 +69,12 @@ impl LengthValue {
         }
     }
 
+    pub fn is_negative(self) -> bool {
+        match self {
+            Self::Number(value) | Self::Length { value, .. } | Self::Percentage(value) => value < 0.0,
+        }
+    }
+
     pub fn to_style_value(self) -> CssLengthValue {
         RetainedStyleValueData::from_owned(match self {
             Self::Number(value) => StyleValueData::Number { value },
@@ -110,8 +116,6 @@ pub fn parse_css_length_value(value: &[u16]) -> Option<CssLengthValue> {
     // FIXME: This is implemented by the parser for <length> but is incomplete as it only supports literal numbers and
     //        immediately converts them to the equivalent length value in pixels (we should support all <number> values,
     //        including math and tree-counting functions) so we implement this again here until that is fixed.
-
-    // FIXME: Respect attribute specific range restrictions (e.g. <circle>/r must be non-negative)
 
     parse_svg_presentation_attribute_as_css_type(&[VALUE_TYPE_NUMBER, VALUE_TYPE_LENGTH_PERCENTAGE], value)
         .map(RetainedStyleValueData::from_arc)
@@ -319,7 +323,7 @@ pub fn animated_length(cx: impl OnMainThread, element: &NodeCell, name: &Utf16Fl
         return Some(serialized(&animated_value.value));
     }
 
-    let host = layout_node_arena_host(document, true)?;
+    let host = sheet_input::host_of(document);
     let read = host.begun_read_of_script_call(forced_read());
     let sample = compute_style_for_animation_commit(&mut main_thread, host, read, target, &smil_effects);
     sample.animated_value(property).map(serialized)

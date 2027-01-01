@@ -899,3 +899,164 @@ describe("repeated copies between objects of the same shapes", () => {
         });
     });
 });
+
+test("bulk assignment of equal shapes handles aliasing and newly stored cells", () => {
+    const make = i => ({ a: i, b: null, c: null, d: null, e: null, f: null, g: null, h: null, i: null });
+    const target = make(0);
+    runAfterMovingCollection(() => {
+        for (let i = 0; i < 200; ++i) {
+            const source = make(i);
+            source.c = { i };
+            source.h = { i: i + 1 };
+            expect(Object.assign(target, source)).toBe(target);
+            expect(Object.assign(target, target)).toBe(target);
+        }
+        gc();
+        expect(target.a).toBe(199);
+        expect(target.c.i).toBe(199);
+        expect(target.h.i).toBe(200);
+    });
+});
+
+test("indexed assignment overwrites a prefix, grows only for present indices and keeps named slots", () => {
+    const target = { tag: "saved" };
+    const source = [{}, 2, 3];
+    expect(Object.assign(target, source)).toBe(target);
+    expect(target.tag).toBe("saved");
+    expect(target[0]).toBe(source[0]);
+    expect(Object.keys(target)).toEqual(["0", "1", "2", "tag"]);
+    expect(Object.assign([4, 5, 6, 7], source)).toEqual([...source, 7]);
+    expect(Object.assign([4], source)).toEqual(source);
+    expect(Object.assign(source, source)).toBe(source);
+    const holey = [, 1, , 2, ,];
+    expect(Object.assign([4, 5, 6], holey)).toEqual([4, 1, 6, 2]);
+    expect(Object.assign([], holey)).toHaveLength(4);
+    expect(Object.assign([], Array(100))).toHaveLength(0);
+});
+
+test("indexed assignment respects prototype setters, non-writable length and partial failure", () => {
+    let written;
+    const target = Object.create({
+        set 0(value) {
+            written = value;
+        },
+    });
+    Object.assign(target, [1, 2]);
+    expect(written).toBe(1);
+    expect(Object.hasOwn(target, 0)).toBeFalse();
+    expect(target[1]).toBe(2);
+
+    for (const array of [Object.preventExtensions([0]), Object.defineProperty([0], "length", { writable: false })]) {
+        expect(() => Object.assign(array, [1, 2])).toThrow(TypeError);
+        expect(array).toEqual([1]);
+    }
+
+    const dest = [];
+    let reads = 0;
+    Object.assign(dest, [1, 2], {
+        get 1() {
+            ++reads;
+            expect(dest[1]).toBe(2);
+            return 3;
+        },
+    });
+    expect(reads).toBe(1);
+    expect(dest).toEqual([1, 3]);
+});
+
+test("a new dictionary key can conflict with an inherited setter", () => {
+    const source = {};
+    for (let i = 0; i < 256; ++i) source["name" + i] = i;
+    let written;
+    const prototype = {
+        set late(value) {
+            written = value;
+        },
+    };
+    const copy = () => Object.assign(Object.create(prototype), source);
+    expect(copy().name200).toBe(200);
+    source.late = 42;
+    const target = copy();
+    expect(written).toBe(42);
+    expect(Object.hasOwn(target, "late")).toBeFalse();
+    delete source.late;
+    expect(copy().name200).toBe(200);
+    Object.defineProperty(prototype, "name200", { value: 0 });
+    expect(() => copy()).toThrow(TypeError);
+});
+
+test("dictionary copies are independent after adding, reconfiguring and deleting properties", () => {
+    const source = {};
+    for (let i = 0; i < 256; ++i) source["name" + i] = i;
+    const sym = Symbol("also copied");
+    source[sym] = { value: 42 };
+    delete source.name31;
+    const keys = Reflect.ownKeys(source);
+    const copy = Object.assign({}, source);
+    const spread = { ...copy };
+    const last = Object.assign({}, copy);
+    source.newKey = 1;
+    Object.defineProperty(copy, "name93", { enumerable: false });
+    delete spread.name115;
+    expect(Reflect.ownKeys(last)).toEqual(keys);
+    expect(last[sym]).toBe(source[sym]);
+    expect(Object.keys(last)).toContain("name93");
+    expect(Object.keys(copy)).not.toContain("name93");
+    expect(copy.name115).toBe(115);
+    expect(last.name115).toBe(115);
+    expect(spread.name115).toBeUndefined();
+    expect(copy.newKey).toBeUndefined();
+    expect(last.newKey).toBeUndefined();
+    expect(source.name93).toBe(93);
+    expect(source.name115).toBe(115);
+    expect(Object.keys(source)).toContain("name93");
+    Object.freeze(last);
+    expect(Object.isFrozen(last)).toBeTrue();
+    copy.name115 = 13;
+    expect(last.name115).toBe(115);
+});
+
+test("assigning primitive and typed array sources uses their current indices", () => {
+    const target = { x: 1 };
+    const string = "a😀\ud802";
+    Object.assign(target, string, null, 2n, Symbol(), false, undefined);
+    expect(Object.keys(target)).toEqual(["0", "1", "2", "3", "x"]);
+    for (let i = 0; i < string.length; ++i) expect(target[i]).toBe(string[i]);
+    const buffer = new ArrayBuffer(16, { maxByteLength: 32 });
+    const view = new Uint16Array(buffer, 2);
+    view.set([1, 2, 3, 4, 5, 6, 7]);
+    expect(Object.assign([], view)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    buffer.resize(10);
+    expect(Object.assign([], view)).toEqual([1, 2, 3, 4]);
+    view[0] = 4;
+    expect(Object.assign([0, 0, 0, 0, 1], view)).toEqual([4, 2, 3, 4, 1]);
+    expect(Object.assign([0, 0, 0, 0], view)).toEqual([4, 2, 3, 4]);
+    buffer.resize(0);
+    expect(Object.assign([], view)).toHaveLength(0);
+    view.a = 1;
+    expect(Object.assign({}, view)).toEqual({ a: 1 });
+    const big = new BigInt64Array([0n, -2n, 4261324n]);
+    expect(Object.assign([], big)).toEqual([...big]);
+});
+
+test("indexed assignment observes changes to the view in target setters", () => {
+    const view = new Uint8Array([1, 2, 3]);
+    const target = Object.create({
+        set 0(value) {
+            view[1] = value + 40;
+        },
+    });
+    Object.assign(target, view);
+    expect(target[1]).toBe(41);
+    expect(target[2]).toBe(3);
+    const proxy = new Proxy(
+        {},
+        {
+            set(obj, key, value) {
+                obj[key] = value + "!";
+                return true;
+            },
+        }
+    );
+    expect(Object.assign(proxy, "ab")).toEqual({ 0: "a!", 1: "b!" });
+});

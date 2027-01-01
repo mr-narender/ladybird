@@ -19,20 +19,15 @@
 #include <LibGfx/ImageFormats/PNGWriter.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
-#include <LibWeb/CSS/ComputedValues.h>
-#include <LibWeb/CSS/StyleComputer.h>
-#include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/HTML/BrowsingContext.h>
-#include <LibWeb/HTML/CheckUnloadingCanceledState.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
-#include <LibWeb/HTML/FormAssociatedTextControlElement.h>
 #include <LibWeb/HTML/HTMLCanvasElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
@@ -49,19 +44,16 @@
 #include <LibWeb/HTML/TagNames.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowProxy.h>
-#include <LibWeb/Layout/Node.h>
+#include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/MediaCapture/MediaDevices.h>
 #include <LibWeb/MediaClient/RemotePlaybackManager.h>
 #include <LibWeb/MediaSession/MediaSession.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/PageState.h>
 #include <LibWeb/Page/RenderingStats.h>
-#include <LibWeb/Painting/BoxViews.h>
-#include <LibWeb/Painting/PaintFacts.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
-#include <LibWeb/Selection/Selection.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerGlobalScope.h>
 #include <LibWeb/StyleEngineRustFFI.h>
 #include <LibWeb/WebDriver/JSON.h>
@@ -186,8 +178,6 @@ void Page::visit_edges(GC::Cell::Visitor& visitor)
     visitor.visit(m_state);
     visitor.visit(m_on_pending_dialog_closed);
     visitor.visit(m_offscreen_canvases_pending_placeholder_commit);
-
-    visitor.visit(m_unloading_canceled_checks);
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#user-attention
@@ -233,6 +223,57 @@ GC::Ptr<HTML::LocalNavigable> Page::hosted_focused_navigable() const
     return as_if<HTML::LocalNavigable>(focused_navigable().ptr());
 }
 
+DOM::Node* Page::node_for_accessibility(UniqueNodeID node_id) const
+{
+    auto* node = DOM::Node::from_unique_id(node_id);
+    return node && &node->document().page() == this ? node : nullptr;
+}
+
+GC::Ptr<DOM::Element> Page::element_for_accessibility_press(UniqueNodeID node_id)
+{
+    auto* node = node_for_accessibility(node_id);
+    return node ? as_if<DOM::Element>(DOM::RustFFI::rust_accessibility_element_to_press(node)) : nullptr;
+}
+
+bool Page::perform_accessibility_action(UniqueNodeID node_id, StringView action, WebView::AccessibilityActionValue const& value)
+{
+    using namespace DOM::RustFFI;
+    auto* node = node_for_accessibility(node_id);
+    if (!node)
+        return false;
+    if (action == "focus"sv)
+        return rust_accessibility_focus(node);
+    if (action == "scroll_into_view"sv)
+        return rust_accessibility_scroll_into_view(node);
+    if (auto const* number = value.get_pointer<double>(); number && action == "set_value"sv)
+        return rust_accessibility_set_value(node, *number);
+    if (auto const* range = value.get_pointer<WebView::AccessibilityTextRange>(); range && action == "set_text_selection"sv)
+        return rust_accessibility_select_text(node, range->start, range->end);
+    if (auto const* text = value.get_pointer<Utf16String>(); text && action.is_one_of("set_text"sv, "replace_selected_text"sv))
+        return rust_accessibility_replace_text(node, text->raw_identity(), action == "set_text"sv);
+    return false;
+}
+
+InputMethodState Page::input_method_state()
+{
+    auto navigable = hosted_focused_navigable();
+    auto document = navigable ? navigable->active_document() : nullptr;
+    if (!document)
+        return {};
+    auto caret_rect = document->current_caret_rect();
+    auto state = DOM::RustFFI::rust_editing_input_method_state(document.ptr());
+    return {
+        .caret_rect = caret_rect.map([&](auto const& rect) { return enclosing_device_rect(rect); }),
+        .is_enabled = state.is_enabled,
+        .is_sensitive = state.is_sensitive,
+        .input_mode = static_cast<HTML::InputMode>(state.input_mode),
+        .cursor = state.cursor,
+        .anchor = state.anchor,
+        .text_before_cursor = Utf16String::adopt_raw(state.text_before_cursor),
+        .text_after_cursor = Utf16String::adopt_raw(state.text_after_cursor),
+    };
+}
+
 void Page::update_primary_selection()
 {
     if (!enable_primary_paste())
@@ -246,10 +287,15 @@ void Page::update_primary_selection()
 
 void Page::system_focus_changed()
 {
+    // The focus ring, the text caret, and selection highlight colors all depend on the window focus state, so every
+    // document the page hosts records again, which records the output that read the focus state again.
     for (auto const& navigable : hosted_navigables()) {
+        if (!client().has_focus())
+            navigable->release_held_scroll_key();
         auto document = navigable->active_document();
         if (!document)
             continue;
+        Layout::RustFFI::rust_dom_document_window_focus_changed(document.ptr(), client().has_focus(), navigable->is_local_root());
         auto window = document->window();
         if (!window)
             continue;
@@ -303,7 +349,7 @@ void Page::update_focused_navigable(GC::Ptr<HTML::Navigable> navigable)
     for (auto navigable_whose_focus_changed : { previously_focused_navigable, navigable }) {
         auto* local_navigable = navigable_whose_focus_changed ? as_if<HTML::LocalNavigable>(*navigable_whose_focus_changed) : nullptr;
         if (auto document = local_navigable ? local_navigable->active_document() : nullptr)
-            Painting::request_document_repaint(*document, InvalidateDisplayList::PaintCommands);
+            document->set_needs_repaint(Badge<Page> {}, InvalidateDisplayList::PaintCommands);
     }
 }
 
@@ -328,14 +374,6 @@ void Page::queue_screenshot_task(Compositing::ScreenshotRequestId request_id, Op
 // The Browser hears from the compositor whether the screenshot was taken.
 static void ignore_screenshot_result(Compositor::ScreenshotResult) { }
 
-// NB: What is outside the viewport may have skipped its contents, which the screenshot shows.
-static void update_layout_for_screenshot_beyond_viewport(DOM::Document& document)
-{
-    document.update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
-    DOM::RustFFI::rust_dom_show_contents_of_auto_content_visibility(&document);
-    document.update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
-}
-
 void Page::process_screenshot_requests()
 {
     // Screenshots are of the tab as the view displays it.
@@ -354,35 +392,21 @@ void Page::process_screenshot_requests()
     while (!m_screenshot_tasks.is_empty()) {
         auto task = m_screenshot_tasks.dequeue();
         if (task.node_id.has_value()) {
-            auto const* layout_node = [&]() -> Layout::Node const* {
-                auto* dom_node = DOM::Node::from_unique_id(*task.node_id);
-                if (!dom_node)
-                    return nullptr;
-                // The screenshot reads the node's box as the page's own read of its document's render state.
-                Layout::ForcedReadScope read { dom_node->document() };
-                update_layout_for_screenshot_beyond_viewport(dom_node->document());
-                return dom_node->layout_node(read);
-            }();
-            if (!layout_node || !Painting::has_committed_box(*layout_node)) {
+            auto* node = DOM::Node::from_unique_id(*task.node_id);
+            CSSPixelRect border_box;
+            CSSPixelRect client_rect;
+            if (!node || !DOM::RustFFI::rust_dom_node_rects_for_screenshot(node, &border_box, &client_rect)) {
                 cancel_screenshot(task.request_id);
                 continue;
             }
-            CSSPixelRect border_box_rect_of_fragments;
-            Layout::RustFFI::layout_script_paintable_border_box_rect_of_fragments(layout_node->document_host(), Layout::Node::slot_id(layout_node), &border_box_rect_of_fragments);
-            auto rect = enclosing_device_rect(border_box_rect_of_fragments);
-            // The box's client rect is where it shows in the viewport, past every scroll that moves it (or none, for a
-            // fixed box).
-            auto client_rect = Painting::bounding_client_rect(*layout_node, Painting::viewport_mapping(layout_node->document()));
+            auto rect = enclosing_device_rect(border_box);
             auto origin = enclosing_device_rect(client_rect).location().to_type<int>();
             HTML::PaintConfig paint_config { .canvas_fill_rect = rect.to_type<int>() };
             navigable->render_screenshot(task.request_id, screenshot_size(rect), paint_config, ignore_screenshot_result, origin);
         } else {
-            Layout::ForcedReadScope read { *navigable->active_document() };
-            update_layout_for_screenshot_beyond_viewport(*navigable->active_document());
-            auto const* layout_node = navigable->active_document()->layout_node(read);
-            VERIFY(layout_node && Painting::has_committed_box(*layout_node));
-            auto scrollable_overflow_rect = Painting::scrollable_overflow_rect(*layout_node);
-            auto rect = enclosing_device_rect(scrollable_overflow_rect.value());
+            CSSPixelRect document_rect;
+            DOM::RustFFI::rust_dom_document_rect_for_screenshot(navigable->active_document().ptr(), &document_rect);
+            auto rect = enclosing_device_rect(document_rect);
             auto origin = task.origin == ScreenshotOrigin::Viewport ? Gfx::IntPoint {} : screenshot_origin(rect);
             HTML::PaintConfig paint_config { .paint_overlay = true, .canvas_fill_rect = rect.to_type<int>() };
             navigable->render_screenshot(task.request_id, screenshot_size(rect), paint_config, ignore_screenshot_result, origin);
@@ -680,31 +704,7 @@ EventResult Page::handle_mousecancel()
     return handle_mousecancel(local_traversable());
 }
 
-static WebView::DictionaryLookupTextStyle dictionary_lookup_text_style_from_layout_node(Layout::Node const& layout_node, double scale)
-{
-    auto font = layout_node.first_available_font();
-    return {
-        .font_family = MUST(font.family->view().to_utf8()),
-        .ui_point_size = font.pixel_size * static_cast<float>(scale),
-        .optical_size = isnan(font.optical_size) ? Optional<float> {} : font.optical_size,
-        .weight = font.weight,
-        .slope = font.slope,
-    };
-}
-
-static Layout::Node const* layout_node_for_dictionary_lookup(DOM::Node const& node)
-{
-    Layout::ForcedReadScope read { node.document() };
-    for (auto const* current = &node; current; current = current->parent_or_shadow_host_node()) {
-        auto const* layout_node = current->layout_node(read);
-        if (layout_node && layout_node->has_style_or_parent_with_style())
-            return layout_node;
-    }
-
-    return nullptr;
-}
-
-static Optional<Gfx::IntPoint> dictionary_lookup_baseline_origin(DOM::Range const& range, Gfx::DoubleRect const& rect, Page& page, Layout::Node const& layout_node)
+static Optional<Gfx::IntPoint> dictionary_lookup_baseline_origin(DOM::Range const& range, Gfx::DoubleRect const& rect, Page& page, float font_ascent)
 {
     auto navigable = range.start_container()->document().navigable();
     if (!navigable || rect.width() <= 0 || rect.height() <= 0)
@@ -712,7 +712,7 @@ static Optional<Gfx::IntPoint> dictionary_lookup_baseline_origin(DOM::Range cons
 
     CSSPixelPoint baseline_origin {
         CSSPixels::nearest_value_for(rect.x()),
-        CSSPixels::nearest_value_for(rect.y() + layout_node.first_available_font().ascent),
+        CSSPixels::nearest_value_for(rect.y() + font_ascent),
     };
     return page.css_to_device_point(navigable->to_page_position(baseline_origin)).to_type<int>();
 }
@@ -733,33 +733,41 @@ Optional<WebView::DictionaryLookup> Page::dictionary_lookup(Optional<DevicePixel
     } else {
         text = navigable->selected_text();
         if (auto document = navigable->active_document())
-            range = document->get_selection()->range();
+            range = static_cast<DOM::Range*>(DOM::RustFFI::rust_dom_document_selection_range(document.ptr()));
     }
     if (text.is_empty())
         return {};
 
-    // Computing the range's rect can update layout, which can replace the layout node found below.
+    // Computing the range's rect can update the style that the font is read from below.
     Optional<Gfx::DoubleRect> range_rect;
     if (range)
         range_rect = range->bounding_client_rect();
 
-    auto const* layout_node = range ? layout_node_for_dictionary_lookup(range->start_container()) : nullptr;
-    if (!layout_node) {
-        auto document = navigable->active_document();
-        if (auto* active_element = document ? DOM::RustFFI::rust_html_active_element(document.ptr()) : nullptr)
-            layout_node = layout_node_for_dictionary_lookup(*active_element);
+    DOM::Node const* shown_node = range ? range->start_container().ptr() : nullptr;
+    if (!shown_node) {
+        if (auto document = navigable->active_document())
+            shown_node = DOM::RustFFI::rust_html_active_element(document.ptr());
     }
 
     WebView::DictionaryLookup lookup;
     lookup.text = text.to_utf8();
-    if (layout_node) {
+    if (!shown_node)
+        return lookup;
+    auto font = CSS::StyleEngineFFI::rust_dom_node_shown_font(shown_node);
+    if (font.family) {
         // The word is drawn over the page as the user sees it, which the local root's visual viewport may magnify.
         auto scale = client().zoom_level();
         if (auto local_root_document = navigable->local_root()->active_document())
             scale *= local_root_document->visual_viewport_scale();
-        lookup.style = dictionary_lookup_text_style_from_layout_node(*layout_node, scale);
+        lookup.style = WebView::DictionaryLookupTextStyle {
+            .font_family = Utf16String::adopt_raw(font.family).to_utf8(),
+            .ui_point_size = font.pixel_size * static_cast<float>(scale),
+            .optical_size = isnan(font.optical_size) ? Optional<float> {} : font.optical_size,
+            .weight = font.weight,
+            .slope = font.slope,
+        };
         if (range)
-            lookup.baseline_origin = dictionary_lookup_baseline_origin(*range, *range_rect, *this, *layout_node);
+            lookup.baseline_origin = dictionary_lookup_baseline_origin(*range, *range_rect, *this, font.ascent);
     }
     return lookup;
 }
@@ -1175,8 +1183,9 @@ void Page::discard_provisional_navigable_of(HTML::RemoteNavigable& remote_naviga
         retire_page_compositor_context(navigable->take_compositor_context());
     }
     navigable->set_has_been_destroyed();
+    // NB: The document has no descendants, and a task that destroys it would never run, as it is not fully active now.
     if (auto document = navigable->active_document())
-        document->destroy_a_document_and_its_descendants();
+        document->destroy();
     navigable->remove_from_all_local_navigables();
 }
 
@@ -1525,11 +1534,9 @@ void Page::color_picker_update(u64 request_id, Optional<Color> picked_color, HTM
     web_page_color_picker_update(m_state, request_id, color.has_value() ? &color.value() : nullptr, state == HTML::ColorPickerUpdateState::Closed);
 }
 
-CSSPixelRect Page::request_select_dropdown(HTML::HTMLElement& target, Vector<HTML::SelectItem> items, u64 request_id)
+CSSPixelRect Page::request_select_dropdown(HTML::HTMLElement& target, Vector<HTML::SelectItem> items, CSSPixelRect target_rect, CSSPixels item_font_size, u64 request_id)
 {
     auto navigable = target.document().navigable();
-    CSSPixelRect rect;
-    DOM::RustFFI::rust_dom_element_bounding_client_rect(&target, &rect);
 
     GC::Ptr<GC::Function<void(Optional<u32>)>> on_close;
     if (request_id) {
@@ -1537,9 +1544,7 @@ CSSPixelRect Page::request_select_dropdown(HTML::HTMLElement& target, Vector<HTM
             web_page_select_dropdown_closed(page.m_state, id, item.has_value() ? &item.value() : nullptr);
         });
     }
-    auto style = target.computed_style();
-    auto item_font_size = style ? style->font_size() : CSS::InitialValues::font_size();
-    auto select_rect = navigable->to_page_rect(rect);
+    auto select_rect = navigable->to_page_rect(target_rect);
     DevicePixelRect device_rect;
     if (is<HTML::HTMLInputElement>(target)) {
         device_rect = Gfx::enclosing_int_rect(select_rect.to_type<float>() * client().device_pixels_per_css_pixel()).to_type<DevicePixels>();
@@ -1561,6 +1566,16 @@ void Page::accept_spelling_word(Utf16String const& word)
     web_page_accept_spelling_word(m_state, word.raw_identity());
 }
 
+void Page::set_spell_checking_available(bool available)
+{
+    web_page_set_editing_service_available(m_state, DOM::RustFFI::EDITING_SERVICE_SPELL_CHECKING, available);
+}
+
+void Page::set_writing_suggestions_available(bool available)
+{
+    web_page_set_editing_service_available(m_state, DOM::RustFFI::EDITING_SERVICE_WRITING_SUGGESTIONS, available);
+}
+
 void Page::forget_accepted_spelling_words()
 {
     web_page_forget_accepted_spelling_words(m_state);
@@ -1575,16 +1590,6 @@ void Page::request_display_capture(HTML::CrossProcessId requesting_document_id, 
 {
     VERIFY(options.offer_monitors || options.offer_windows);
     client().page_did_request_display_capture(requesting_document_id, options, show_cursor, callback);
-}
-
-void Page::add_unloading_canceled_check(Badge<HTML::CheckUnloadingCanceledState>, GC::Ref<HTML::CheckUnloadingCanceledState> check)
-{
-    m_unloading_canceled_checks.set(check);
-}
-
-void Page::remove_unloading_canceled_check(Badge<HTML::CheckUnloadingCanceledState>, GC::Ref<HTML::CheckUnloadingCanceledState> check)
-{
-    m_unloading_canceled_checks.remove(check);
 }
 
 void Page::receive_notification_report(u64 notification_id, NotificationReport report)
@@ -1834,10 +1839,7 @@ void Page::set_picture_in_picture_window_controls_in_use(bool in_use)
     if (!document)
         return;
 
-    document->for_each_in_inclusive_subtree_of_type<HTML::HTMLMediaElement>([&](auto& media_element) {
-        DOM::RustFFI::rust_html_media_set_picture_in_picture_window_controls_in_use(&media_element, in_use);
-        return TraversalDecision::Continue;
-    });
+    DOM::RustFFI::rust_html_set_picture_in_picture_window_controls_in_use(document.ptr(), in_use);
 }
 
 void Page::set_user_style(Utf16String source)
@@ -2160,6 +2162,7 @@ void web_page_client_request_fullscreen(PageClient&, FullscreenClientRequest, HT
 void web_page_client_page_did_exit_picture_in_picture(PageClient&);
 void web_page_client_page_did_change_picture_in_picture_video_size(PageClient&, Gfx::IntSize const&);
 void web_page_client_request_geolocation(PageClient&, GeolocationClientRequest, u64 id, DOM::Document&);
+void web_page_client_request_permission(PageClient&, DOM::Document&, Permissions::PermissionName, bool names_device, GC::Cell& request, void (*on_answer)(GC::Cell*, Permissions::EffectiveState));
 void web_page_client_request_spell_check(PageClient&, FlatPtr text, GC::Cell& request, void (*on_answer)(GC::Cell*, ReadonlySpan<SpellingError>));
 void web_page_client_request_writing_suggestion(PageClient&, FlatPtr text, u32 caret_offset, GC::Cell& request, void (*on_answer)(GC::Cell*, SuggestionABI const*));
 void web_page_client_request_text_replacement(PageClient&, FlatPtr text, GC::Cell& request, void (*on_answer)(GC::Cell*, SuggestionABI const*));
@@ -2423,6 +2426,13 @@ void web_page_client_request_geolocation(PageClient& page_client, GeolocationCli
     VERIFY_NOT_REACHED();
 }
 
+void web_page_client_request_permission(PageClient& page_client, DOM::Document& document, Permissions::PermissionName name, bool names_device, GC::Cell& request, void (*on_answer)(GC::Cell*, Permissions::EffectiveState))
+{
+    page_client.page_did_request_permission(document.id(), Utf16String::from_utf8(Permissions::to_string(name)), names_device, GC::create_function(page_client.heap(), GC::captures(GC::Ref { request }, on_answer), [](auto& request, auto& on_answer, Permissions::EffectiveState answer) {
+        on_answer(request.ptr(), answer);
+    }));
+}
+
 void web_page_client_request_spell_check(PageClient& page_client, FlatPtr text, GC::Cell& request, void (*on_answer)(GC::Cell*, ReadonlySpan<SpellingError>))
 {
     page_client.page_did_request_spell_check(Utf16String::from_raw(text), GC::create_function(page_client.heap(), GC::captures(GC::Ref { request }, on_answer), [](auto& request, auto& on_answer, Vector<SpellingError> errors) {
@@ -2580,13 +2590,6 @@ void DOM::RustFFI::web_page_invalidate_compositor_wheel_event_listener_state(DOM
 {
     auto& node_document = as<DOM::Document>(*document);
     node_document.page().invalidate_compositor_wheel_event_listener_state(node_document);
-}
-
-void DOM::RustFFI::web_page_request_rendering_update(DOM::Node* document)
-{
-    auto& node_document = as<DOM::Document>(*document);
-    set_rendering_pending(node_document, RenderingPendingReason::NeedsRenderingUpdate, 1);
-    node_document.page().client().request_frame();
 }
 
 void DOM::RustFFI::web_page_update_needs_beforeunload_check(DOM::Node* document)

@@ -49,6 +49,7 @@ use crate::ir::FrameField;
 use crate::ir::NodeId;
 use crate::ir::Op;
 use crate::ir::ShapeCheck;
+use crate::ir::TypeofKind;
 use crate::ir::value;
 use crate::snapshot::CellId;
 use crate::snapshot::DirectCallTarget;
@@ -130,6 +131,35 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         self.emit_checked(Op::CheckObject, &[value], None)
     }
 
+    /// Check a single non-dictionary shape.
+    pub(super) fn check_object_with_shape(&mut self, value: NodeId, shape: CellId) -> NodeId {
+        let object = self.check_object(value);
+        self.check_shapes(
+            object,
+            &[ShapeCheck {
+                shape,
+                dictionary_generation: None,
+            }],
+        )
+    }
+
+    /// Check that the shape accounts for all the object's own keys.
+    /// Other classes may have additional keys, and adding an index
+    /// does not cause a shape transition.
+    pub(super) fn check_plain_named_object(&mut self, object: NodeId) -> Result<(), CompileFailure> {
+        let address = self.cell_address(object);
+        let mut slow_paths = self.start_slow_paths(None)?;
+        self.exit_with_instead_of_slow_path(&mut slow_paths, ExitKind::BadShape);
+        self.branch_to_slow_path(
+            &mut slow_paths,
+            BranchCondition::PlainNamedObject(None),
+            &[address],
+            true,
+        );
+        self.join_slow_paths(slow_paths, None);
+        Ok(())
+    }
+
     /// `object`, refined: known to have one of `shapes`, or the code exits.
     pub(super) fn check_shapes(&mut self, object: NodeId, shapes: &[ShapeCheck]) -> NodeId {
         if let Some(bits) = self.graph.constant_value(object)
@@ -159,11 +189,11 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     /// valid: the code depends on it staying valid if it was when the
     /// snapshot was taken (`valid`), and checks it otherwise.
     pub(super) fn check_prototype_chain(&mut self, validity: CellId, valid: bool) {
-        self.embed(validity);
         if valid {
-            self.assume(Dependency::WatchpointSetValid(validity));
+            self.assume_watchpoint_set_valid(validity);
             return;
         }
+        self.embed(validity);
         self.emit_checked(Op::CheckPrototypeChainValid { validity }, &[], None);
     }
 
@@ -194,8 +224,12 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             .default_array_prototype_chain_watchpoint_set
             .expect("arrays inherited no elements when the snapshot was taken");
         self.embed(self.runtime.array_prototype);
-        self.embed(watchpoint_set);
-        self.assume(Dependency::WatchpointSetValid(watchpoint_set));
+        self.assume_watchpoint_set_valid(watchpoint_set);
+    }
+
+    pub(super) fn assume_watchpoint_set_valid(&mut self, set: CellId) {
+        self.embed(set);
+        self.assume(Dependency::WatchpointSetValid(set));
     }
 
     /// Makes the code depend on `dependency` (see `Op::AssumeValid`) from
@@ -280,9 +314,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 // NB: While the watchpoint set is valid, the prototype holds
                 //     the object in the property, which needs no load.
                 if let Some(watchpoint) = entry.prototype_property_watchpoint {
-                    self.embed(watchpoint);
                     self.embed(expected);
-                    self.assume(Dependency::WatchpointSetValid(watchpoint));
+                    self.assume_watchpoint_set_valid(watchpoint);
                     return self.constant(bits);
                 }
                 self.load_constant_named(holder, offset, expected)
@@ -309,55 +342,52 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         constant
     }
 
-    /// Builds `dst = base.property` as the method `%String.prototype%` or `%Number.prototype%` holds, for a cache that
-    /// only ever looked the property up for strings or for numbers: other values exit. Returns false, having built
-    /// nothing, if it cannot speculate.
-    ///
-    /// OPTIMIZATION: The method is a constant while its watchpoint set is valid, so a call of it needs no lookup, and
-    ///               no check of what it calls.
-    pub(super) fn try_build_primitive_method(
+    /// Read a property of a primitive as a constant under watchpoints, exiting for a different kind
+    /// of receiver. Returns false, having built nothing, where the code cannot speculate.
+    pub(super) fn try_build_primitive_property(
         &mut self,
         dst: Operand,
         base: Operand,
         cache: u32,
     ) -> Result<bool, CompileFailure> {
-        let method = self.snapshot[self.function.executable.property_caches]
+        let property = self.snapshot[self.function.executable.property_caches]
             .get(cache as usize)
-            .and_then(|cache| cache.primitive_method);
-        let Some(method) = method else {
+            .and_then(|cache| cache.primitive_property);
+        let Some(property) = property else {
             return Ok(false);
         };
         if !self.may_speculate(ExitKind::BadType) || !self.may_speculate(ExitKind::UnexpectedValue) {
             return Ok(false);
         }
         let value = self.read(base)?;
-        if method.receiver == PrimitiveReceiver::Number {
+        if property.receiver == PrimitiveReceiver::Number {
             self.number(value);
-            self.embed(method.watchpoint);
-            self.embed(method.method);
-            self.assume(Dependency::WatchpointSetValid(method.watchpoint));
-            let bits = self.boxed_object(method.method);
-            if let Some(intrinsic) = method.intrinsic {
-                self.intrinsics.insert(bits, intrinsic);
-            }
-            let constant = self.constant(bits);
-            self.write(dst, constant)?;
-            return Ok(true);
+        } else if property.receiver == PrimitiveReceiver::String {
+            self.emit_checked(Op::CheckString, &[value], None);
+        } else {
+            let kind = match property.receiver {
+                PrimitiveReceiver::Boolean => TypeofKind::Boolean,
+                PrimitiveReceiver::Symbol => TypeofKind::Symbol,
+                PrimitiveReceiver::BigInt => TypeofKind::Bigint,
+                _ => unreachable!("checked strings and numbers above"),
+            };
+            let matches = self.emit(Op::TypeofIs { kind, equal: true }, &[value], Some(Repr::Bool));
+            let mut slow_paths = self.start_slow_paths(None)?;
+            self.exit_with_instead_of_slow_path(&mut slow_paths, ExitKind::BadType);
+            self.branch_to_slow_path(&mut slow_paths, BranchCondition::Bool, &[matches], true);
+            self.join_slow_paths(slow_paths, None);
         }
-        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
-        self.exit_with_instead_of_slow_path(&mut slow_paths, ExitKind::BadType);
-        self.branch_to_slow_path(&mut slow_paths, BranchCondition::String, &[value], true);
-        self.embed(method.watchpoint);
-        self.embed(method.method);
-        self.assume(Dependency::WatchpointSetValid(method.watchpoint));
-        let bits = self.boxed_object(method.method);
-        if let Some(intrinsic) = method.intrinsic {
+        self.assume_watchpoint_set_valid(property.watchpoint);
+        if let Some(chain) = property.prototype_chain {
+            self.assume_watchpoint_set_valid(chain);
+        }
+        self.embed(property.result);
+        let bits = self.boxed_object(property.result);
+        if let Some(intrinsic) = property.intrinsic {
             self.intrinsics.insert(bits, intrinsic);
         }
         let constant = self.constant(bits);
-        self.end_hot_path(&mut slow_paths, &[constant]);
-        let result = self.join_hot_paths(slow_paths).expect("GetById has a value");
-        self.write(dst, result)?;
+        self.write(dst, constant)?;
         Ok(true)
     }
 
@@ -376,6 +406,31 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             return Ok(false);
         };
         self.build_get(dst, base, entries, None)
+    }
+
+    /// At a site that has only seen primitive strings, guard the tag and
+    /// read the length directly. A different receiver resumes at GetLength.
+    pub(super) fn try_build_string_length(
+        &mut self,
+        instruction: &Instruction,
+        dst: Operand,
+        base: Operand,
+    ) -> Result<bool, CompileFailure> {
+        if self.keyed_feedback_bits(instruction) != Some(keyed_feedback_bits::STRING_LENGTH)
+            || !self.may_speculate(ExitKind::BadType)
+        {
+            return Ok(false);
+        }
+
+        let string = self.read(base)?;
+        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        self.exit_with_instead_of_slow_path(&mut slow_paths, ExitKind::BadType);
+        let string = self.emit_checked(Op::CheckString, &[string], None);
+        let address = self.emit(Op::StringAddress, &[string], Some(Repr::Pointer));
+        let length = self.int32_string_length(&mut slow_paths, address);
+        let boxed = self.emit(Op::BoxInt32, &[length], Some(Repr::Tagged));
+        self.finish(slow_paths, boxed, dst)?;
+        Ok(true)
     }
 
     /// Arrays whose magical length property was the only receiver kind seen
@@ -823,7 +878,13 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         }
         let (object, getter) = self.check_accessor_call(base, entries, AccessorPart::Getter)?;
         debug_assert!(getter.is_none(), "all entries have the same checked getter");
-        let value = self.emit(Op::CallIntrinsic { intrinsic }, &[object], Some(Repr::Tagged));
+        let op = if intrinsic == Intrinsic::ObjectPrototypeProtoGetter {
+            // check_accessor_call has checked that the receiver is an object.
+            Op::GetPrototypeOf { executable: None }
+        } else {
+            Op::CallIntrinsic { intrinsic }
+        };
+        let value = self.emit(op, &[object], Some(Repr::Tagged));
         let value = self.branch_if_empty(&mut slow_paths, value);
         let value = self.join_slow_paths(slow_paths, Some(value));
         self.write(dst, value.expect("GetById has a value"))?;
@@ -866,6 +927,15 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let value = self.read(src)?;
         let (object, setter) = self.check_accessor_call(base, entries, AccessorPart::Setter)?;
         debug_assert!(setter.is_none(), "all entries have the same checked setter");
+        if target.realm == self.calling_realm()
+            && self.may_speculate(ExitKind::SlowPath)
+            && let Some(intrinsic @ Intrinsic::ObjectPrototypeProtoSetter) =
+                entries[0].accessor_function.and_then(|accessor| accessor.intrinsic)
+        {
+            let result = self.emit(Op::CallIntrinsic { intrinsic }, &[object, value], Some(Repr::Tagged));
+            self.exit_if_empty(result, ExitKind::SlowPath);
+            return Ok(true);
+        }
         self.emit_native_accessor_call(
             AccessorPart::Setter,
             target,
@@ -944,8 +1014,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             // NB: While the watchpoint set is valid, the accessor of the
             //     prototype keeps the function, which needs no check.
             if let Some(watchpoint) = first.prototype_property_watchpoint {
-                self.embed(watchpoint);
-                self.assume(Dependency::WatchpointSetValid(watchpoint));
+                self.assume_watchpoint_set_valid(watchpoint);
                 return None;
             }
             let address = self.cell_address(holder);

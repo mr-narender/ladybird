@@ -11,7 +11,6 @@ import sys
 from io import StringIO
 from pathlib import Path
 from typing import List
-from typing import Set
 from typing import TextIO
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
@@ -19,6 +18,7 @@ sys.path.append(str(Path(__file__).resolve().parent.parent))
 from Generators.libweb_bindings import rust_bindings
 from Generators.libweb_bindings import rust_types
 from Generators.libweb_bindings.context import GenerationContext
+from Generators.libweb_bindings.css_properties import css_property_attributes
 from Generators.libweb_bindings.intrinsics import collect_interface_sets
 from Generators.libweb_bindings.intrinsics import write_intrinsic_definitions_header
 from Generators.libweb_bindings.property_keys import names_that_are_no_constants
@@ -51,6 +51,12 @@ def parse_arguments() -> argparse.Namespace:
         type=Path,
         help="Path to write dependency file to",
     )
+    argument_parser.add_argument(
+        "--css-properties",
+        required=True,
+        type=Path,
+        help="Path to CSS/Properties.json, whose properties have accessors on CSSStyleProperties",
+    )
     argument_parser.add_argument("paths", nargs="+", type=Path, help="Paths of every IDL file that could be Exposed")
     return argument_parser.parse_args()
 
@@ -61,12 +67,6 @@ def read_input_paths(paths: List[Path]) -> List[Path]:
         return [Path(path) for path in response_file_path.read_text().splitlines() if path]
 
     return paths
-
-
-def cpp_namespace_for_module_path(path: Path) -> str:
-    """A path of Libraries/LibWeb/<namespace>/... should have a namespace of Web::<namespace>."""
-    parts = path.parts
-    return parts[parts.index("LibWeb") + 1]
 
 
 # NB: A module's enumerations are defined in LibWebCommon rather than alongside the rest of its bindings, so that
@@ -87,43 +87,6 @@ def write_rust_bindings(out: TextIO, context: GenerationContext, usage: Definiti
     values = rust_bindings.interface_name_values(interface_sets.intrinsics)
     write_rust_interface_objects(out, context, interface_sets, values)
     write_rust_wrapper_classes(out, context, interface_sets, values)
-
-
-def write_forward_header(out: TextIO, modules: List[Module], usage: DefinitionUsage) -> None:
-    out.write(
-        """#pragma once
-
-"""
-    )
-
-    interface_names_by_namespace: dict[str, Set[str]] = {}
-
-    for module in modules:
-        interface = module.interface
-        if interface is None or interface.is_namespace:
-            continue
-        # NB: An interface implemented in Rust has a C++ class only if the C++ bindings convert objects of it.
-        if rust_bindings.is_implemented_in_rust(interface) and interface.name not in usage.rust_interfaces_named_by_cpp:
-            continue
-
-        namespace_name = cpp_namespace_for_module_path(interface.path)
-        if not namespace_name:
-            continue
-
-        interface_names_by_namespace.setdefault(namespace_name, set()).add(interface.implemented_name)
-
-    for namespace_name in sorted(interface_names_by_namespace):
-        out.write(f"namespace Web::{namespace_name} {{\n\n")
-
-        for class_name in sorted(interface_names_by_namespace[namespace_name]):
-            out.write(f"class {class_name};\n")
-
-        out.write(
-            """
-}
-
-"""
-        )
 
 
 def write_generated_file(path: Path, writer, *args) -> None:
@@ -167,6 +130,8 @@ def main() -> int:
 
     context = GenerationContext(modules)
     modules = context.modules
+    context.css_property_attributes = css_property_attributes(arguments.css_properties)
+    dependency_paths.append(arguments.css_properties)
     # NB: The list says which definitions the Rust bindings pass script values without the brand of a wrapper world.
     dependency_paths.append(rust_types.RAW_SCRIPT_VALUE_DEFINITIONS_PATH)
 
@@ -190,10 +155,6 @@ def main() -> int:
 
     write_generated_file(intrinsic_definitions_header_path, write_intrinsic_definitions_header, interface_sets)
     output_files.append(intrinsic_definitions_header_path)
-
-    forward_header_path = output_directory / "Forward.h"
-    write_generated_file(forward_header_path, write_forward_header, modules, usage)
-    output_files.append(forward_header_path)
 
     rust_bindings_path = output_directory / "RustBindings.rs"
     write_generated_file(rust_bindings_path, write_rust_bindings, context, usage, interface_sets)

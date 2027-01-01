@@ -29,7 +29,6 @@ use super::dispatch::EVENT_INIT_BUBBLES;
 use super::dispatch::EVENT_INIT_COMPOSED;
 use super::element_core::ELEMENT_EXTRA_FULLSCREEN;
 use super::element_core::ELEMENT_EXTRA_FULLSCREEN_WEBKIT_REQUEST;
-use super::hooks;
 use super::node::NodeCell;
 use super::node_ref::NodeRef;
 use super::node_ref::RawNullableNodeRef;
@@ -42,7 +41,7 @@ use super::top_layer;
 use super::tree::for_each_shadow_including_inclusive_descendant;
 use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::css::style::input_types::StateFact;
-use crate::dom::document::is_fully_active;
+use crate::dom::document::{is_fully_active, request_rendering_update};
 use crate::dom::node_class::NodeClassId;
 use crate::html::dialog;
 use crate::html::iframe;
@@ -291,11 +290,11 @@ fn append_pending_fullscreen_event(
     events.elements.push(element);
     // SAFETY: Nothing borrows the kinds across a call out of this module.
     unsafe { &mut *events.kinds.get() }.push((event_type, request_type));
-    hooks::request_rendering_update(main_thread, document);
+    request_rendering_update(document);
 }
 
 /// https://fullscreen.spec.whatwg.org/#run-the-fullscreen-steps
-fn run_the_fullscreen_steps(main_thread: &mut MainThread<'_>, document: NodeRef) {
+pub(crate) fn run_the_fullscreen_steps(main_thread: &mut MainThread<'_>, document: NodeRef) {
     let Some(events) = pending_fullscreen_events(document) else {
         return;
     };
@@ -719,14 +718,6 @@ pub extern "C" fn rust_dom_unfullscreen_a_descendant_document(document: EntryNod
 pub extern "C" fn rust_dom_fullscreen_element(document: EntryNode<'_>) -> RawNullableNodeRef {
     let (_, document) = document.enter();
     fullscreen_element(document).into()
-}
-
-/// Runs the fullscreen steps for `document`.
-/// https://fullscreen.spec.whatwg.org/#run-the-fullscreen-steps
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_run_the_fullscreen_steps(document: EntryNode<'_>) {
-    let (mut main_thread, document) = document.enter();
-    run_the_fullscreen_steps(&mut main_thread, document);
 }
 
 /// Fully exits fullscreen `document`.

@@ -59,6 +59,7 @@ use crate::html::microsyntaxes::code_units;
 use crate::html::microsyntaxes::is_valid_floating_point_number;
 use crate::html::microsyntaxes::parse_non_negative_integer;
 use crate::html::microsyntaxes::parse_numeric_input_attribute;
+use crate::html::microsyntaxes::parse_typed_number;
 use crate::html::microsyntaxes::parse_valid_floating_point_number;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::has_attribute;
@@ -908,7 +909,12 @@ fn is_number_overflowing(main_thread: &MainThread<'_>, input: NodeRef, number: f
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#the-step-attribute%3Asuffering-from-a-step-mismatch
-fn is_number_mismatching_step(main_thread: &MainThread<'_>, input: NodeRef, text: &[u16], number: f64) -> bool {
+pub(crate) fn is_number_mismatching_step(
+    main_thread: &MainThread<'_>,
+    input: NodeRef,
+    text: &[u16],
+    number: f64,
+) -> bool {
     // When the element has an allowed value step,
     let Some(allowed_value_step) = allowed_value_step(main_thread, input) else {
         return false;
@@ -1335,7 +1341,7 @@ pub(crate) fn suffering_from_bad_input(main_thread: &mut MainThread<'_>, input: 
         // number, the control is suffering from bad input.
         INPUT_TYPE_STATE_NUMBER | INPUT_TYPE_STATE_RANGE => {
             let relevant_value = text_control::relevant_value(main_thread, input);
-            !relevant_value.is_empty() && !is_valid_floating_point_number(&relevant_value.to_utf16())
+            !relevant_value.is_empty() && parse_typed_number(&relevant_value.to_utf16()).is_none()
         }
 
         // https://html.spec.whatwg.org/multipage/input.html#color-state-(type%3Dcolor)%3Asuffering-from-bad-input
@@ -1605,8 +1611,7 @@ pub(crate) fn set_value_as_number(
     let type_state = type_state(input);
 
     // On setting, if the new value is infinite, then throw a TypeError exception.
-    // NB: This throws for NaN as well.
-    if !value.is_finite() {
+    if value.is_infinite() {
         return Err(InputException::TypeError("valueAsNumber: Value is infinite"));
     }
 
@@ -1617,9 +1622,13 @@ pub(crate) fn set_value_as_number(
     }
 
     // Otherwise, if the new value is a Not-a-Number (NaN) value, then set the value of the element to the empty string.
+    if value.is_nan() {
+        return input_state::set_value_binding(main_thread, input, string(""));
+    }
+
     // Otherwise, run the algorithm to convert a number to a string, as defined for that state, on the new value, and
     // set the value of the element to the resulting string.
-    set_value(main_thread, input, &convert_number_to_string(type_state, value))
+    input_state::set_value_binding(main_thread, input, string(&convert_number_to_string(type_state, value)))
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasdate

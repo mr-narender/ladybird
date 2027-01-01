@@ -24,6 +24,7 @@
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/IsolationKey.h>
 #include <LibWebView/PageCoverHold.h>
 
 namespace WebView {
@@ -155,15 +156,17 @@ public:
     // document may not. Other opener policies only keep cross-origin windows away.
     bool may_share_a_process_with_tabs_of_its_origin() const;
 
-    // Whether this is local file content, whose process may read local files: a document created from a file: URL, or
-    // from a blob: URL whose entry local file content added.
-    bool is_local_file_content() const { return m_is_local_file_content; }
-    void determine_whether_it_is_local_file_content(BlobURLStore const*, URL::Origin const& resource_origin);
+    Optional<IsolationKey> const& isolation_key() const { return m_isolation_key; }
+    void determine_isolation_key(Optional<DocumentCreator> const& creator) { m_isolation_key = IsolationKey::for_document(*this, creator); }
+    DocumentCreator as_creator() const { return { m_origin, m_isolation_key }; }
 
     // The host of the WebUI the document displays, if it was created from the about: URL of a page with a channel to
     // the UI process.
     Optional<String> const& web_ui_host() const { return m_web_ui_host; }
 
+    // Whether the document has content, and an opaque origin because it is sandboxed. An about:blank document has no
+    // content, and only its initiator can script it.
+    bool is_sandboxed_with_content() const;
     // Whether the browser made the document's content, as it does for an error page or the PDF viewer.
     bool is_the_browsers_own() const { return m_is_the_browsers_own; }
     void set_is_the_browsers_own() { m_is_the_browsers_own = true; }
@@ -175,8 +178,6 @@ public:
     // The serial of the last extension that had loaded as the document got its content scripts, or as it was created if
     // it got none from the browser, so that no extension that loaded later counts its scripts as its own.
     u64 extension_load_serial() const { return m_extension_load_serial; }
-    String const& content_script_precursor() const { return m_content_script_precursor; }
-    void set_content_script_precursor(String origin) { m_content_script_precursor = move(origin); }
     // The load serials of the extensions whose content scripts the document got from the browser, if it got any.
     Optional<HashTable<u64>> const& extensions_with_content_scripts() const { return m_extensions_with_content_scripts; }
     void did_get_content_scripts(HashTable<u64> extensions_with_content_scripts);
@@ -206,11 +207,10 @@ private:
     bool m_extensions_were_told_of_completion { false };
     Vector<URLUpdateBeforeCompletion> m_url_updates_before_completion;
     u32 m_unload_counter { 0 };
-    bool m_is_local_file_content { false };
+    Optional<IsolationKey> m_isolation_key;
     bool m_is_the_browsers_own { false };
     Optional<String> m_web_ui_host;
     Optional<String> m_extension_uuid;
-    String m_content_script_precursor;
     u64 m_extension_load_serial { 0 };
     Optional<HashTable<u64>> m_extensions_with_content_scripts;
     RefPtr<WebContentPage> m_host;

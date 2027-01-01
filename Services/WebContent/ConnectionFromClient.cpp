@@ -36,15 +36,11 @@
 #include <LibUnicode/TimeZone.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
-#include <LibWeb/CSS/CustomPropertyData.h>
 #include <LibWeb/CSS/ProcessStyleData.h>
-#include <LibWeb/CSS/SerializationMode.h>
-#include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/Compositor/CompositorConnection.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/Compositor/RenderClock.h>
 #include <LibWeb/CookieStore/CookieStore.h>
-#include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/CharacterData.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
@@ -54,14 +50,12 @@
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Dump.h>
-#include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/Gamepad/GamepadRegistry.h>
 #include <LibWeb/HTML/BroadcastChannel.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/FormAssociatedTextControlElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLOptionElement.h>
@@ -77,19 +71,16 @@
 #include <LibWeb/HTML/Storage.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WorkerAgentParent.h>
-#include <LibWeb/Layout/Node.h>
+#include <LibWeb/Layout/ForcedReadScope.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Loader/SourceHighlighter.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/RenderingStats.h>
-#include <LibWeb/Painting/BoxViews.h>
-#include <LibWeb/Painting/DocumentPaintState.h>
 #include <LibWeb/Painting/PaintingRustBridge.h>
-#include <LibWeb/PermissionsAPI/PermissionStore.h>
+#include <LibWeb/PermissionsAPI/Permissions.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/FontPlugin.h>
-#include <LibWeb/Platform/ImageDecoder.h>
 #include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
@@ -636,12 +627,6 @@ void ConnectionFromClient::connect_to_web_ui(Web::PageId page_id, IPC::ChannelEn
     }
 }
 
-void ConnectionFromClient::disconnect_from_image_decoder()
-{
-    Web::Platform::disconnect_image_decoder();
-    WebWorker::post_to_worker_threads(Web::Platform::disconnect_image_decoder);
-}
-
 void ConnectionFromClient::connect_to_compositor_process(IPC::ChannelEnd<CompositorWebContentClientEndpoint> end, IPC::ChannelEnd<RenderClockClientEndpoint> render_clock_end, u64 last_keyboard_dispatch_id)
 {
     m_compositor_connection_replaced_another = !m_compositor_connection.is_null();
@@ -745,7 +730,7 @@ void ConnectionFromClient::set_site_compatibility_data(JsonValue data)
 
 void ConnectionFromClient::set_permission_snapshot(Web::Permissions::PermissionSnapshot snapshot)
 {
-    Web::PermissionsAPI::PermissionStore::the().apply_snapshot(move(snapshot));
+    Web::PermissionsAPI::apply_snapshot(snapshot);
 }
 
 void ConnectionFromClient::update_screen_rects(Web::PageId page_id, Vector<Web::DevicePixelRect> rects, Vector<Web::DevicePixelRect> available_rects, u32 main_screen)
@@ -1484,9 +1469,8 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
     if (request == "dump-layout-tree") {
         if (auto doc = page->page().local_top_level_document()) {
             page->page().local_traversable()->update_layout_of_hosted_inclusive_descendant_documents(Web::DOM::UpdateLayoutReason::Debugging);
-            Web::Layout::ForcedReadScope read { *doc };
-            if (auto* viewport = doc->layout_node(read))
-                Web::dump_tree(*viewport);
+            if (auto dump = Web::dump_layout_tree(*doc, true); dump.has_value())
+                dbgln("{}", *dump);
         }
         return;
     }
@@ -1494,10 +1478,8 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
     if (request == "dump-stacking-context-tree") {
         if (auto doc = page->page().local_top_level_document()) {
             Web::Layout::ForcedReadScope read { *doc };
-            if (doc->layout_node(read)) {
-                VERIFY(doc->has_committed_viewport_box());
+            if (doc->has_committed_viewport_box())
                 dbgln("{}", Web::Painting::dump_stacking_context_tree(read, *doc));
-            }
         }
         return;
     }
@@ -1509,42 +1491,8 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
     }
 
     if (request == "dump-all-resolved-styles") {
-        auto dump_style = [](String const& title, Web::CSS::ComputedValues const& style, RefPtr<Web::CSS::CustomPropertyData const> custom_property_data) {
-            dbgln("+ {}", title);
-            for (size_t i = to_underlying(Web::CSS::first_longhand_property_id); i <= to_underlying(Web::CSS::last_longhand_property_id); ++i) {
-                auto property_id = static_cast<Web::CSS::PropertyID>(i);
-                dbgln("|  {} = {}", Web::CSS::string_from_property_id(property_id), style.computed_style_value(property_id).to_utf16_string(Web::CSS::SerializationMode::Normal));
-            }
-            if (custom_property_data) {
-                custom_property_data->for_each_property([](Utf16FlyString const& name, Web::CSS::StyleProperty const& property) {
-                    dbgln("|  {} = {}", name, property.value.to_utf16_string(Web::CSS::SerializationMode::Normal));
-                });
-            }
-            dbgln("---");
-        };
-
-        if (auto doc = page->page().local_top_level_document()) {
-            GC::RootVector<Web::DOM::Node*> nodes_to_visit;
-            nodes_to_visit.append(doc->document_element());
-            for (size_t i = 0; i < nodes_to_visit.size(); ++i) {
-                auto node = nodes_to_visit[i];
-                for (auto& child : node->children_as_vector())
-                    nodes_to_visit.append(child.ptr());
-                if (auto* element = as_if<Web::DOM::Element>(node)) {
-                    doc->update_style_for_element(Web::DOM::AbstractElement { *element });
-                    if (auto styles = element->computed_style())
-                        dump_style(MUST(String::formatted("Element {}", node->debug_description())), *styles, element->custom_property_data({}));
-
-                    element->for_each_synthetic_pseudo_element([&](Web::CSS::PseudoElement pseudo_element_type) {
-                        auto computed_values = element->computed_style(pseudo_element_type);
-                        if (!computed_values)
-                            return;
-
-                        dump_style(MUST(String::formatted("PseudoElement {}::{}", node->debug_description(), Web::CSS::pseudo_element_name(pseudo_element_type))), *computed_values, element->custom_property_data(pseudo_element_type));
-                    });
-                }
-            }
-        }
+        if (auto doc = page->page().local_top_level_document())
+            Web::dump_computed_styles(*doc);
         return;
     }
 
@@ -1679,7 +1627,7 @@ void ConnectionFromClient::inspect_dom_tree(Web::PageId page_id, IPC::Reply<Stri
 {
     if (auto page = this->page(page_id); page.has_value()) {
         if (auto doc = page->page().local_top_level_document())
-            reply(doc->dump_dom_tree_as_json().to_utf8());
+            reply(Web::inspect_dom_tree(*doc).to_utf8());
     }
 }
 
@@ -1825,191 +1773,11 @@ void ConnectionFromClient::inspect_dom_node(Web::PageId page_id, WebView::DOMNod
     auto& element = as<Web::DOM::Element>(*node);
     node->document().set_inspected_node(node);
 
-    Web::DOM::AbstractElement abstract_element { element, pseudo_element };
-    node->document().update_style_for_element(abstract_element);
-
-    auto computed_values = element.computed_style(pseudo_element);
-
-    if (!computed_values) {
-        reply({});
-        return;
-    }
-
-    Web::Layout::ForcedReadScope read { node->document() };
-    node->document().update_layout(Web::DOM::UpdateLayoutReason::Debugging);
-
-    // Nodes without layout (aka non-visible nodes) do not have box metrics, but DevTools can still ask for their style
-    // rules and computed properties.
-    if (property_type == WebView::DOMNodeProperties::Type::Layout && !node->layout_node(read)) {
-        reply({});
-        return;
-    }
-
-    auto serialize_computed_style = [&]() {
-        JsonObject serialized;
-
-        for (auto i = to_underlying(Web::CSS::first_longhand_property_id); i <= to_underlying(Web::CSS::last_longhand_property_id); ++i) {
-            auto property_id = static_cast<Web::CSS::PropertyID>(i);
-            auto value = computed_values->computed_style_value(property_id);
-            serialized.set(
-                Web::CSS::string_from_property_id(property_id).to_utf16_string().to_utf8_but_should_be_ported_to_utf16(),
-                value.to_utf16_string(Web::CSS::SerializationMode::Normal).to_utf8());
-        }
-
-        // FIXME: Custom properties are not included in ComputedValues, so add them manually.
-        if (auto custom_property_data = element.custom_property_data(pseudo_element)) {
-            custom_property_data->for_each_property([&](Utf16FlyString const& name, Web::CSS::StyleProperty const& value) {
-                serialized.set(name.to_utf16_string().to_utf8_but_should_be_ported_to_utf16(), value.value.to_utf16_string(Web::CSS::SerializationMode::Normal).to_utf8());
-            });
-        }
-
-        return serialized;
-    };
-
-    auto serialize_layout = [&](Web::Layout::Node const* layout_node) {
-        if (!layout_node || !layout_node->is_box() || !Web::Painting::has_committed_box(*layout_node)) {
-            return JsonObject {};
-        }
-
-        auto const box_model = Web::Painting::box_model(*layout_node);
-
-        JsonObject serialized;
-
-        serialized.set("width"sv, Web::Painting::content_width(*layout_node).to_double());
-        serialized.set("height"sv, Web::Painting::content_height(*layout_node).to_double());
-
-        serialized.set("padding-top"sv, box_model.padding.top.to_double());
-        serialized.set("padding-right"sv, box_model.padding.right.to_double());
-        serialized.set("padding-bottom"sv, box_model.padding.bottom.to_double());
-        serialized.set("padding-left"sv, box_model.padding.left.to_double());
-
-        serialized.set("margin-top"sv, box_model.margin.top.to_double());
-        serialized.set("margin-right"sv, box_model.margin.right.to_double());
-        serialized.set("margin-bottom"sv, box_model.margin.bottom.to_double());
-        serialized.set("margin-left"sv, box_model.margin.left.to_double());
-
-        serialized.set("border-top-width"sv, box_model.border.top.to_double());
-        serialized.set("border-right-width"sv, box_model.border.right.to_double());
-        serialized.set("border-bottom-width"sv, box_model.border.bottom.to_double());
-        serialized.set("border-left-width"sv, box_model.border.left.to_double());
-
-        auto serialize_property = [&](Web::CSS::PropertyID property_id) {
-            return computed_values->computed_style_value(property_id).to_utf16_string(Web::CSS::SerializationMode::Normal).to_utf8();
-        };
-        serialized.set("box-sizing"sv, serialize_property(Web::CSS::PropertyID::BoxSizing));
-        serialized.set("display"sv, serialize_property(Web::CSS::PropertyID::Display));
-        serialized.set("float"sv, serialize_property(Web::CSS::PropertyID::Float));
-        serialized.set("line-height"sv, serialize_property(Web::CSS::PropertyID::LineHeight));
-        serialized.set("position"sv, serialize_property(Web::CSS::PropertyID::Position));
-        serialized.set("z-index"sv, serialize_property(Web::CSS::PropertyID::ZIndex));
-
-        return serialized;
-    };
-
-    auto serialize_used_fonts = [&]() {
-        JsonArray serialized;
-
-        computed_values->for_each_font([&](auto const& font) {
-            JsonObject font_object;
-            font_object.set("name"sv, MUST(font.family->view().to_utf8()));
-            font_object.set("size"sv, font.point_size);
-            font_object.set("weight"sv, font.weight);
-            serialized.must_append(move(font_object));
-        });
-
-        return serialized;
-    };
-
-    auto serialize_applied_style_rules = [&]() {
-        JsonObject const empty_options;
-        auto const& options = options_value.is_object() ? options_value.as_object() : empty_options;
-        auto include_inherited = options.get_bool("inherited"sv).value_or(false);
-        auto include_user_agent_styles = options.get_string("filter"sv).map([](auto const& filter) { return filter == "ua"sv; }).value_or(false);
-        return node->document().style_computer().collect_devtools_applied_style_rules(read, abstract_element, include_inherited, include_user_agent_styles);
-    };
-
-    JsonValue serialized;
-
-    switch (property_type) {
-    case WebView::DOMNodeProperties::Type::AppliedStyleRules:
-        serialized = serialize_applied_style_rules();
-        break;
-    case WebView::DOMNodeProperties::Type::ComputedStyle:
-        serialized = serialize_computed_style();
-        break;
-    case WebView::DOMNodeProperties::Type::Layout:
-        serialized = serialize_layout(element.layout_node(read));
-        break;
-    case WebView::DOMNodeProperties::Type::UsedFonts:
-        serialized = serialize_used_fonts();
-        break;
-    }
-
-    reply(serialized);
-}
-
-static Optional<JsonObject> flex_layout_for_node(Web::DOM::Node const& node)
-{
-    Web::Layout::ForcedReadScope read { node.document() };
-    auto const* layout_node = node.layout_node(read);
-    if (!layout_node || !Web::Painting::has_committed_box(*layout_node))
-        return {};
-
-    auto serialized_layout = Web::Painting::flex_layout_json(*layout_node, node.unique_id());
-    if (!serialized_layout.has_value())
-        return {};
-
-    auto layout = MUST(JsonValue::from_string(*serialized_layout));
-    VERIFY(layout.is_object());
-    return move(layout.as_object());
-}
-
-static Optional<JsonObject> grid_layout_for_node(Web::DOM::Node const& node)
-{
-    Web::Layout::ForcedReadScope read { node.document() };
-    auto const* layout_node = node.layout_node(read);
-    if (!layout_node || !Web::Painting::has_committed_box(*layout_node))
-        return {};
-
-    auto serialized_layout = Web::Painting::grid_layout_json(*layout_node, node.unique_id());
-    if (!serialized_layout.has_value())
-        return {};
-
-    auto layout = MUST(JsonValue::from_string(*serialized_layout));
-    VERIFY(layout.is_object());
-    return move(layout.as_object());
-}
-
-static void append_grid_layouts_for_node_and_frame_descendants(Web::DOM::Node& root_node, JsonArray& grid_layouts)
-{
-    root_node.for_each_in_inclusive_subtree([&](Web::DOM::Node& node) {
-        if (auto grid_layout = grid_layout_for_node(node); grid_layout.has_value())
-            grid_layouts.must_append(grid_layout.release_value());
-
-        auto* navigable_container = as_if<Web::HTML::NavigableContainer>(node);
-        if (!navigable_container)
-            return Web::TraversalDecision::Continue;
-
-        auto content_navigable = Web::HTML::content_navigable(*navigable_container);
-        if (!content_navigable)
-            return Web::TraversalDecision::Continue;
-
-        // A cross-site frame's document lives in another process, so its grids can't be inspected from here.
-        auto* local_content_navigable = as_if<Web::HTML::LocalNavigable>(*content_navigable);
-        if (!local_content_navigable)
-            return Web::TraversalDecision::Continue;
-
-        auto content_document = local_content_navigable->active_document();
-        if (!content_document)
-            return Web::TraversalDecision::Continue;
-
-        if (!content_document->origin().is_same_origin_domain(navigable_container->document().origin()))
-            return Web::TraversalDecision::Continue;
-
-        content_document->update_layout(Web::DOM::UpdateLayoutReason::Debugging);
-        append_grid_layouts_for_node_and_frame_descendants(*content_document, grid_layouts);
-        return Web::TraversalDecision::Continue;
-    });
+    JsonObject const empty_options;
+    auto const& options = options_value.is_object() ? options_value.as_object() : empty_options;
+    auto include_inherited_rules = options.get_bool("inherited"sv).value_or(false);
+    auto include_user_agent_rules = options.get_string("filter"sv).map([](auto const& filter) { return filter == "ua"sv; }).value_or(false);
+    reply(Web::inspect_element(element, pseudo_element, property_type, include_inherited_rules, include_user_agent_rules));
 }
 
 void ConnectionFromClient::inspect_grid_layouts(Web::PageId page_id, Web::UniqueNodeID root_node_id, IPC::Reply<JsonValue> reply)
@@ -2024,12 +1792,7 @@ void ConnectionFromClient::inspect_grid_layouts(Web::PageId page_id, Web::Unique
         return;
     }
 
-    root_node->document().update_layout(Web::DOM::UpdateLayoutReason::Debugging);
-
-    JsonArray grid_layouts;
-    append_grid_layouts_for_node_and_frame_descendants(*root_node, grid_layouts);
-
-    reply(move(grid_layouts));
+    reply(Web::inspect_grid_layouts(*root_node));
 }
 
 void ConnectionFromClient::inspect_current_grid(Web::PageId page_id, Web::UniqueNodeID node_id, IPC::Reply<JsonValue> reply)
@@ -2044,16 +1807,7 @@ void ConnectionFromClient::inspect_current_grid(Web::PageId page_id, Web::Unique
         return;
     }
 
-    node->document().update_layout(Web::DOM::UpdateLayoutReason::Debugging);
-
-    for (auto const* current = node; current; current = current->parent_or_shadow_host_node()) {
-        if (auto grid_layout = grid_layout_for_node(*current); grid_layout.has_value()) {
-            reply(grid_layout.release_value());
-            return;
-        }
-    }
-
-    reply({});
+    reply(Web::inspect_current_grid(*node));
 }
 
 void ConnectionFromClient::inspect_current_flexbox(Web::PageId page_id, Web::UniqueNodeID node_id, bool only_look_at_parents, IPC::Reply<JsonValue> reply)
@@ -2068,16 +1822,7 @@ void ConnectionFromClient::inspect_current_flexbox(Web::PageId page_id, Web::Uni
         return;
     }
 
-    node->document().update_layout(Web::DOM::UpdateLayoutReason::Debugging);
-
-    for (auto const* current = only_look_at_parents ? node->parent_or_shadow_host_node() : node; current; current = current->parent_or_shadow_host_node()) {
-        if (auto flex_layout = flex_layout_for_node(*current); flex_layout.has_value()) {
-            reply(flex_layout.release_value());
-            return;
-        }
-    }
-
-    reply({});
+    reply(Web::inspect_current_flexbox(*node, only_look_at_parents));
 }
 
 void ConnectionFromClient::inspect_indexed_databases(Web::PageId page_id, Web::IndexedDB::InspectionRequest request, String host, JsonValue names, JsonValue options, IPC::Reply<JsonValue> reply)
@@ -2131,9 +1876,8 @@ void ConnectionFromClient::highlight_dom_node(Web::PageId page_id, Web::UniqueNo
     if (!navigable || navigable->active_document() != GC::Ref { document })
         return;
 
-    Web::Layout::ForcedReadScope read { document };
     document.update_layout(Web::DOM::UpdateLayoutReason::Debugging);
-    if (!node->layout_node(read))
+    if (!node->has_layout_box())
         return;
 
     Web::DOM::Document::highlight_node(*node, pseudo_element);
@@ -2171,9 +1915,8 @@ void ConnectionFromClient::highlight_flexbox(Web::PageId page_id, Web::UniqueNod
         return;
 
     auto& document = node->document();
-    Web::Layout::ForcedReadScope read { document };
     document.update_layout(Web::DOM::UpdateLayoutReason::Debugging);
-    if (!node->layout_node(read))
+    if (!node->has_layout_box())
         return;
 
     Web::DOM::Document::put_flexbox_overlay(*node, inspector_overlay_color(options.is_object() ? options.as_object() : JsonObject {}, { 148, 0, 255 }));
@@ -2202,9 +1945,8 @@ void ConnectionFromClient::highlight_grid(Web::PageId page_id, Web::UniqueNodeID
         return;
 
     auto& document = node->document();
-    Web::Layout::ForcedReadScope read { document };
     document.update_layout(Web::DOM::UpdateLayoutReason::Debugging);
-    if (!node->layout_node(read))
+    if (!node->has_layout_box())
         return;
 
     Web::DOM::Document::put_grid_overlay(*node, grid_overlay_options_from_json(options.is_object() ? options.as_object() : JsonObject {}));
@@ -2233,8 +1975,8 @@ void ConnectionFromClient::inspect_accessibility_tree(Web::PageId page_id, IPC::
 void ConnectionFromClient::request_accessibility_tree(Web::PageId page_id)
 {
     // Only an assistive technology asks for the tree (the UIs ask on its behalf once one uses the platform
-    // accessibility API), so from here on, focus changes and DOM changes reach it as well: see Document::
-    // report_accessibility_focus() and the mutation_side_effects hook of LibWeb/DOM/Node.cpp. Users without an
+    // accessibility API), so from here on, focus changes and DOM changes reach it as well: see
+    // report_accessibility_focus() in Rust and the mutation_side_effects hook of LibWeb/DOM/Node.cpp. Users without an
     // assistive technology never reach this path, so they pay for neither.
     if (auto page = this->page(page_id); page.has_value()) {
         page->page().set_accessibility_interested(true);
@@ -2248,23 +1990,11 @@ void ConnectionFromClient::perform_accessibility_press(Web::PageId page_id, Web:
     if (!page.has_value())
         return;
 
-    auto* node = Web::DOM::Node::from_unique_id(node_id);
-    if (!node)
-        return;
-    auto* element = as_if<Web::DOM::Element>(node);
-    if (!element)
-        element = node->parent_element().ptr();
+    auto element = page->page().element_for_accessibility_press(node_id);
     if (!element)
         return;
 
     auto& document = element->document();
-    if (&document.page() != &page->page() || !document.is_fully_active() || !element->is_connected())
-        return;
-    if (!document.accessibility_tree_includes_element(*element))
-        return;
-    if (element->is_inert() || element->is_actually_disabled())
-        return;
-
     Web::HTML::Window::run_activation_notification_steps(document, Web::HTML::Window::NotifyPageClient::No);
     reply(document.id());
     Web::UIEvents::fire_a_click_event(*element);
@@ -2273,100 +2003,11 @@ void ConnectionFromClient::perform_accessibility_press(Web::PageId page_id, Web:
 
 void ConnectionFromClient::perform_accessibility_action(Web::PageId page_id, i64 node_id, String action, WebView::AccessibilityActionValue value)
 {
-    if (auto page = this->page(page_id); page.has_value()) {
-        auto* node = Web::DOM::Node::from_unique_id(Web::UniqueNodeID(node_id));
-        if (!node)
-            return;
-
-        // We need an (ancestor) element — not a text node or any other kind of non-element node.
-        bool walked_up_from_text = false;
-        if (!node->is_element()) {
-            node = node->parent_element().ptr();
-            if (!node)
-                return;
-            walked_up_from_text = true;
-        }
-
-        auto& element = static_cast<Web::DOM::Element&>(*node);
-
-        // Browse-mode navigation shows a focus ring on an element without moving DOM focus. Scroll it into view, and
-        // mark it as the page's AT focus target — which is painted as a browser overlay (see outline_data_for_paint).
-        // Keyboard activation and form state stay wherever the user last explicitly focused.
-        auto show_accessibility_focus_ring = [&element]() {
-            Web::DOM::scroll_element_into_view(element, Web::Bindings::ScrollBehavior::Auto, Web::Bindings::ScrollLogicalPosition::Nearest, Web::Bindings::ScrollLogicalPosition::Nearest);
-            element.document().set_accessibility_focus_target(&element);
-        };
-
-        if (action == "set_value"sv) {
-            auto* input = as_if<Web::HTML::HTMLInputElement>(element);
-            auto* number = value.get_pointer<double>();
-            if (!input || walked_up_from_text || !number || &input->document().page() != &page->page() || !input->document().is_fully_active())
-                return;
-            Web::HTML::input_set_slider_value_from_user(*input, *number);
-        } else if (action == "set_text_selection"sv || action == "set_text"sv || action == "replace_selected_text"sv) {
-            auto* control = as_if<Web::HTML::FormAssociatedTextControlElement>(element);
-            if (walked_up_from_text || !control)
-                return;
-            auto* range = value.get_pointer<WebView::AccessibilityTextRange>();
-            auto* text = value.get_pointer<Utf16String>();
-            if (action == "set_text_selection"sv ? !range : !text)
-                return;
-
-            auto can_perform_action = [&] {
-                return range ? Web::HTML::can_select_accessible_text(*control, page->page()) : Web::HTML::can_edit_accessible_text(*control, page->page());
-            };
-            if (!can_perform_action())
-                return;
-
-            element.document().set_accessibility_focus_target(nullptr);
-            element.document().run_focusing_steps(element, Web::HTML::FocusTrigger::Key);
-            if (!element.is_focused() || !can_perform_action())
-                return;
-
-            if (range) {
-                if (range->start > range->end || range->end > Web::HTML::text_control_relevant_value(*control).length_in_code_units())
-                    return;
-                Web::HTML::text_control_set_the_selection_range(*control, range->start, range->end, Web::HTML::SelectionDirection::None, Web::DOM::RustFFI::SelectionSource::Ui);
-            } else if (auto* navigable = as_if<Web::HTML::LocalNavigable>(element.document().navigable().ptr())) {
-                if (action == "set_text"sv) {
-                    auto original_selection = Web::HTML::text_control_selection(*control);
-                    auto original_value = Web::HTML::text_control_relevant_value(*control);
-                    auto length = static_cast<Web::WebIDL::UnsignedLong>(original_value.length_in_code_units());
-                    Web::HTML::text_control_set_the_selection_range(*control, 0, length);
-                    (void)navigable->event_handler().insert_replacement_text(*text);
-                    if (Web::HTML::text_control_relevant_value(*control) == original_value
-                        && Web::HTML::text_control_selection(*control) == Web::HTML::TextControlSelection { 0, length })
-                        Web::HTML::text_control_set_the_selection_range(*control, original_selection.start, original_selection.end, original_selection.direction);
-                } else {
-                    (void)navigable->event_handler().insert_replacement_text(*text);
-                }
-            }
-            update_input_method_state(page_id);
-        } else if (action == "focus"sv) {
-            // This early return on walked_up_from_text prevents VoiceOver from incorrectly identifying elements with
-            // focused text nodes as "selectable groups", and then unexpectedly interrupting its reading to announce
-            // them as such, and then stopping while it waits for user action.
-            if (walked_up_from_text)
-                return;
-            if (element.is_focusable()) {
-                // A focusable element takes real DOM focus (FocusTrigger::Key so :focus-visible matches and the ring
-                // is drawn, same as tabbing). Drop any browse-mode accessibility focus ring so it does not linger.
-                element.document().set_accessibility_focus_target(nullptr);
-                element.document().run_focusing_steps(element, Web::HTML::FocusTrigger::Key);
-            } else {
-                // A non-focusable element (heading, paragraph, etc.) cannot take DOM focus. Show the accessibility
-                // focus ring instead of forcing focusability by writing a tabindex attribute, which was a permanent,
-                // web-observable mutation of the page.
-                show_accessibility_focus_ring();
-            }
-        } else if (action == "scroll_into_view"sv) {
-            show_accessibility_focus_ring();
-        }
-
-        // Push a fresh tree after the action — what it moved (the focus, a scroll position) isn't a DOM mutation, so no
-        // other path would push it.
+    auto page = this->page(page_id);
+    // Push a fresh tree after the action — what it moved (the focus, a scroll position) isn't a DOM mutation, so no
+    // other path would push it.
+    if (page.has_value() && page->page().perform_accessibility_action(node_id, action, value))
         page->schedule_accessibility_tree_update(PageClient::AccessibilityUpdateDelay::Minimum);
-    }
 }
 
 void ConnectionFromClient::get_node_id_at_position(Web::PageId page_id, Web::DevicePixelPoint position, IPC::Reply<Web::UniqueNodeID> reply)
@@ -2961,14 +2602,10 @@ static void append_layout_tree(Web::Page& page, StringBuilder& builder)
 
     page.local_traversable()->update_layout_of_hosted_inclusive_descendant_documents(Web::DOM::UpdateLayoutReason::Debugging);
 
-    Web::Layout::ForcedReadScope read { *document };
-    auto* layout_root = document->layout_node(read);
-    if (!layout_root) {
+    if (auto dump = Web::dump_layout_tree(*document); dump.has_value())
+        builder.append(*dump);
+    else
         builder.append("(no layout tree)"sv);
-        return;
-    }
-
-    Web::dump_tree(builder, *layout_root);
 }
 
 static void append_stacking_context_tree(Web::Page& page, StringBuilder& builder)
@@ -2982,8 +2619,7 @@ static void append_stacking_context_tree(Web::Page& page, StringBuilder& builder
     Web::Layout::ForcedReadScope read { *document };
     document->update_layout(Web::DOM::UpdateLayoutReason::Debugging);
 
-    auto* layout_root = document->layout_node(read);
-    if (!layout_root) {
+    if (!document->has_layout_box()) {
         builder.append("(no layout tree)"sv);
         return;
     }
@@ -3271,45 +2907,54 @@ void ConnectionFromClient::get_dictionary_lookup(Web::PageId page_id, Optional<W
     reply(page.has_value() ? page->page().dictionary_lookup(position) : Optional<WebView::DictionaryLookup> {});
 }
 
-void ConnectionFromClient::copy_selection(Web::PageId page_id)
+static GC::Ptr<Web::HTML::LocalNavigable> focused_navigable_showing(Web::Page& page, Optional<Web::HTML::CrossProcessId> const& only_document)
+{
+    auto navigable = page.hosted_focused_navigable();
+    if (!navigable || !only_document.has_value())
+        return navigable;
+    auto document = navigable->active_document();
+    return document && document->optional_id() == only_document ? navigable : nullptr;
+}
+
+void ConnectionFromClient::copy_selection(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> only_document)
 {
     if (auto page = this->page(page_id); page.has_value()) {
-        if (auto navigable = page->page().hosted_focused_navigable())
+        if (auto navigable = focused_navigable_showing(page->page(), only_document))
             navigable->copy_selection();
     }
     async_did_run_clipboard_command(page_id);
 }
 
-void ConnectionFromClient::cut_selection(Web::PageId page_id)
+void ConnectionFromClient::cut_selection(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> only_document)
 {
     if (auto page = this->page(page_id); page.has_value()) {
-        if (auto navigable = page->page().hosted_focused_navigable())
+        if (auto navigable = focused_navigable_showing(page->page(), only_document))
             navigable->cut_selection();
     }
     async_did_run_clipboard_command(page_id);
 }
 
-void ConnectionFromClient::select_all(Web::PageId page_id)
+void ConnectionFromClient::select_all(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> only_document)
 {
     if (auto page = this->page(page_id); page.has_value()) {
-        if (auto navigable = page->page().hosted_focused_navigable())
+        if (auto navigable = focused_navigable_showing(page->page(), only_document))
             navigable->select_all();
     }
 }
 
-void ConnectionFromClient::undo(Web::PageId page_id)
+void ConnectionFromClient::undo(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> only_document)
 {
     if (auto page = this->page(page_id); page.has_value()) {
-        if (auto navigable = page->page().hosted_focused_navigable())
+        if (auto navigable = focused_navigable_showing(page->page(), only_document))
             navigable->undo();
     }
     update_input_method_state(page_id);
 }
 
-void ConnectionFromClient::redo(Web::PageId page_id)
+void ConnectionFromClient::redo(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> only_document)
 {
     if (auto page = this->page(page_id); page.has_value()) {
-        if (auto navigable = page->page().hosted_focused_navigable())
+        if (auto navigable = focused_navigable_showing(page->page(), only_document))
             navigable->redo();
     }
     update_input_method_state(page_id);
@@ -3362,10 +3007,10 @@ void ConnectionFromClient::paste(Web::PageId page_id, Utf16String text)
     }
 }
 
-void ConnectionFromClient::paste_from_clipboard(Web::PageId page_id, Vector<Web::Clipboard::SystemClipboardItem> system_clipboard_data)
+void ConnectionFromClient::paste_from_clipboard(Web::PageId page_id, Vector<Web::Clipboard::SystemClipboardItem> system_clipboard_data, Optional<Web::HTML::CrossProcessId> only_document)
 {
     if (auto page = this->page(page_id); page.has_value()) {
-        if (auto navigable = page->page().hosted_focused_navigable())
+        if (auto navigable = focused_navigable_showing(page->page(), only_document))
             navigable->paste_from_clipboard(move(system_clipboard_data));
     }
 }
@@ -3397,53 +3042,6 @@ void ConnectionFromClient::unmark_text_from_input_method(Web::PageId page_id)
     update_input_method_state(page_id);
 }
 
-// https://html.spec.whatwg.org/multipage/interaction.html#input-modalities:-the-inputmode-attribute
-static Web::HTML::InputMode input_mode_of(Web::DOM::Node const& node)
-{
-    auto const* element = as_if<Web::HTML::HTMLElement>(node);
-    if (!element)
-        return Web::HTML::InputMode::Text;
-
-    if (auto input_mode = element->get_attribute(Web::HTML::AttributeNames::inputmode); input_mode.has_value()) {
-        if (input_mode->equals_ignoring_ascii_case("none"sv))
-            return Web::HTML::InputMode::None;
-        if (input_mode->equals_ignoring_ascii_case("text"sv))
-            return Web::HTML::InputMode::Text;
-        if (input_mode->equals_ignoring_ascii_case("tel"sv))
-            return Web::HTML::InputMode::Telephone;
-        if (input_mode->equals_ignoring_ascii_case("url"sv))
-            return Web::HTML::InputMode::URL;
-        if (input_mode->equals_ignoring_ascii_case("email"sv))
-            return Web::HTML::InputMode::Email;
-        if (input_mode->equals_ignoring_ascii_case("numeric"sv))
-            return Web::HTML::InputMode::Numeric;
-        if (input_mode->equals_ignoring_ascii_case("decimal"sv))
-            return Web::HTML::InputMode::Decimal;
-        if (input_mode->equals_ignoring_ascii_case("search"sv))
-            return Web::HTML::InputMode::Search;
-    }
-
-    // NB: An element without a valid inputmode gets the virtual keyboard its type suggests.
-    if (auto const* input_element = as_if<Web::HTML::HTMLInputElement>(*element)) {
-        using enum Web::HTML::InputTypeState;
-        switch (Web::HTML::input_type_state(*input_element)) {
-        case Telephone:
-            return Web::HTML::InputMode::Telephone;
-        case URL:
-            return Web::HTML::InputMode::URL;
-        case Email:
-            return Web::HTML::InputMode::Email;
-        case Number:
-            return Web::HTML::InputMode::Decimal;
-        case Search:
-            return Web::HTML::InputMode::Search;
-        default:
-            break;
-        }
-    }
-    return Web::HTML::InputMode::Text;
-}
-
 void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
 {
     auto page = this->page(page_id);
@@ -3453,45 +3051,8 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
     // Push the updated input state to the UI, so platform input methods can place their overlays. We deliberately
     // push this asynchronously instead of answering a synchronous request from inside a UI-side text-input callback.
     // Blocking there re-enters the run loop and can deadlock input-method server <-> UI <-> WebContent message flow.
-    Optional<Web::DevicePixelRect> caret_rect;
-    bool is_enabled = false;
-    bool is_sensitive = false;
-    auto input_mode = Web::HTML::InputMode::Text;
-    Web::Editing::InputMethodSurroundingText surrounding;
-
-    auto navigable = page->page().hosted_focused_navigable();
-    if (auto document = navigable ? navigable->active_document() : nullptr) {
-        if (auto rect = document->current_caret_rect(); rect.has_value())
-            caret_rect = page->page().enclosing_device_rect(*rect);
-
-        if (auto const* text_control = as_if<Web::HTML::FormAssociatedTextControlElement>(document->focused_area().ptr())) {
-            auto const& html_element = *text_control;
-            auto const* input_element = as_if<Web::HTML::HTMLInputElement>(html_element);
-            // NB: Of the input elements, only those that hold text to edit take text input. That includes the email
-            //     and number fields, which have no selection API: They take text input with no surrounding text.
-            is_enabled = Web::HTML::is_mutable(*text_control);
-            if (input_element && !Web::HTML::input_has_type_fact(*input_element, Web::DOM::RustFFI::INPUT_FACT_HAS_SELECTABLE_TEXT))
-                is_enabled = false;
-            input_mode = input_mode_of(html_element);
-
-            if (input_element && Web::HTML::input_type_state(*input_element) == Web::HTML::InputTypeState::Password) {
-                // NB: Password fields report no surrounding text and are marked as sensitive. Composition still
-                //     works without surrounding text.
-                is_sensitive = true;
-            } else if (Web::HTML::text_control_selection_applies(*text_control)) {
-                surrounding = Web::Editing::input_method_surrounding_text(*document);
-            }
-        } else if (auto focused_area = document->focused_area(); focused_area && focused_area->is_editable_or_editing_host()) {
-            // The focused area is contenteditable, or a document with designMode enabled. Qt answers Qt::ImEnabled from
-            // this. While it's false, no composition begins: A dead key would be dropped before the engine ever saw it.
-            is_enabled = true;
-            input_mode = input_mode_of(*focused_area);
-
-            surrounding = Web::Editing::input_method_surrounding_text(*document);
-        }
-    }
-
-    async_did_update_input_method_state(page_id, caret_rect, is_enabled, is_sensitive, surrounding.cursor, surrounding.anchor, move(surrounding.before), move(surrounding.after), input_mode);
+    auto state = page->page().input_method_state();
+    async_did_update_input_method_state(page_id, state.caret_rect, state.is_enabled, state.is_sensitive, state.cursor, state.anchor, move(state.text_before_cursor), move(state.text_after_cursor), state.input_mode);
 }
 
 void ConnectionFromClient::set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites)

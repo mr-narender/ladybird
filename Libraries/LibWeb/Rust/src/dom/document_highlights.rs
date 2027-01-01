@@ -220,6 +220,11 @@ fn invalidate(main_thread: &mut MainThread<'_>, document: NodeRef, stale_flags: 
     hooks::request_frame_for_pending_repaint(main_thread, document);
 }
 
+/// Notes that the selection of `document` changed.
+pub(crate) fn selection_changed(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    invalidate(main_thread, document, DOCUMENT_HIGHLIGHT_SELECTION_STATES_ARE_STALE);
+}
+
 /// Notes that nodes of `document` became inert or stopped being so, which the selection excludes.
 pub(crate) fn inertness_changed(main_thread: &mut MainThread<'_>, document: NodeRef) {
     if selection_range_of(document).is_some() {
@@ -602,7 +607,10 @@ fn update_custom_highlight_states(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_update_highlight_states_if_needed(document: EntryNode<'_>, read: &BegunRead) {
     let (mut main_thread, document) = document.enter();
-    let main_thread = &mut main_thread;
+    update_highlight_states_if_needed(&mut main_thread, document, read);
+}
+
+pub(crate) fn update_highlight_states_if_needed(main_thread: &mut MainThread<'_>, document: NodeRef, read: &BegunRead) {
     if !document.core().cpp_flags().is_rendered() {
         // NB: A document without its viewport's box paints nothing, and gets its highlights as it commits a layout.
         //     Only its custom highlights wait for it.
@@ -654,21 +662,14 @@ pub unsafe extern "C" fn rust_dom_update_highlight_states_if_needed(document: En
 }
 
 /// Finds the boxes that the selection, the find-in-page matches and the spelling errors of `document` paint through
-/// again, as it committed a layout. Answers whether that dropped the last of its highlighted find-in-page matches, whose
-/// text changed.
-///
-/// # Safety
-///
-/// The document must be live, `read` a read of its render state, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_update_highlights_after_layout_commit(
-    document: EntryNode<'_>,
+/// again, as it committed a layout.
+pub(crate) fn update_highlights_after_layout_commit(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
     read: &BegunRead,
-) -> bool {
-    let (mut main_thread, document) = document.enter();
-    let main_thread = &mut main_thread;
+) {
     let Some(host) = document.document_core().style_engine_host() else {
-        return false;
+        return;
     };
     // A tree update can replace layout nodes referenced by selection state.
     if let Some(points) = composed_selection_points_of(main_thread, document) {
@@ -678,7 +679,9 @@ pub unsafe extern "C" fn rust_dom_update_highlights_after_layout_commit(
     let dropped_all_matches = remove_highlighted_matches_whose_text_changed(main_thread, document);
     update_search_text_states(main_thread, host, document, read);
     update_spelling_error_states(main_thread, host, document, read);
-    dropped_all_matches
+    if dropped_all_matches {
+        crate::page::did_drop_highlighted_find_in_page_matches(document);
+    }
 }
 
 /// The range of the active find-in-page match of `document`, for the page. A match whose text changed is collapsed first.

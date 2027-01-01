@@ -18,19 +18,14 @@
 #include <LibGC/CellAllocator.h>
 #include <LibGC/Ptr.h>
 #include <LibGC/Weak.h>
+#include <LibGC/WeakHashSet.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/HTML/EventLoop/TaskQueue.h>
 #include <LibWebCommon/HighResolutionTime/DOMHighResTimeStamp.h>
 
-namespace Web::Layout::RustFFI {
+namespace Web::DOM::RustFFI {
 
-enum class FfiFlightBlocker : uint8_t;
-
-}
-
-namespace Web::DOM {
-
-enum class StyleLeftNothingToLayOut : u8;
+enum class TakenLayout : uint8_t;
 
 }
 
@@ -70,7 +65,7 @@ struct MicrotaskCheckpointState {
     // NB: Style and layout run no script. A temporary execution context they use ends with an empty stack, which would
     //     otherwise perform a checkpoint in the middle of them, for microtasks queued outside any script.
     u32 microtask_checkpoint_deferrals { 0 };
-    // How many HTML::ForbidScript scopes are open. Checkpoints wait, and a script or callback that starts asserts.
+    // How many scopes that forbid script are open. Checkpoints wait, and a script or callback that starts asserts.
     u32 script_forbidden_depth { 0 };
     // How many microtasks have run so far, which tells one microtask from the next.
     u64 microtasks_run { 0 };
@@ -86,7 +81,12 @@ struct MicrotaskCheckpointState {
     bool has_currently_running_task { false };
 };
 
-class ForbidScript;
+// Whether the style update that flew has just left nothing to lay out: no layout round flew then, and a build of the
+// layout tree that script asked for beside that style is the next layout update's.
+enum class StyleLeftNothingToLayOut : u8 {
+    No,
+    Yes,
+};
 
 class WEB_API EventLoop : public GC::Cell {
     GC_CELL(EventLoop, GC::Cell);
@@ -105,9 +105,9 @@ class WEB_API EventLoop : public GC::Cell {
     };
 
 public:
-    // Whether the style update of a document in a rendering update may fly beside the event loop, or what keeps it
-    // in step.
-    Layout::RustFFI::FfiFlightBlocker style_flight_blocker(DOM::Document&) const;
+    // Whether a rendering update of the document runs inside a nested event loop, and so finishes before the task that
+    // spins it goes on, or has its rendering captured in step by a view transition.
+    bool rendering_update_stays_in_step(DOM::Document const&) const;
 
     struct RenderingSchedulerCounters {
         u64 update_requests { 0 };
@@ -190,38 +190,22 @@ public:
         --m_microtask_checkpoint_state.microtask_checkpoint_deferrals;
     }
 
-    void forbid_script(Badge<ForbidScript>) { ++m_microtask_checkpoint_state.script_forbidden_depth; }
-    void allow_script(Badge<ForbidScript>)
-    {
-        VERIFY(m_microtask_checkpoint_state.script_forbidden_depth > 0);
-        --m_microtask_checkpoint_state.script_forbidden_depth;
-    }
-
-    void register_document(Badge<DOM::Document>, DOM::Document&);
     void unregister_document(Badge<DOM::Document>, DOM::Document&);
-    void document_navigable_did_change(Badge<DOM::Document>);
 
     // An SVG image document with animations asked for a frame, so the next rendering update updates its animations.
     void decoded_svg_document_with_animations_did_request_frame(DOM::Document&);
 
     [[nodiscard]] Vector<GC::Root<DOM::Document>> documents_in_this_event_loop_matching(Function<bool(DOM::Document&)> callback) const;
-    // Lets go of what the hidden documents were laid out and painted with, see Document::release_rendering_while_hidden().
+    // Lets go of what the hidden documents were laid out and painted with.
     void release_rendering_of_hidden_documents();
 
     void add_stats(JsonObject&) const;
-
-    Vector<GC::Root<HTML::Window>> same_loop_windows() const;
 
     void register_environment_settings_object(Badge<EnvironmentSettingsObject>, EnvironmentSettingsObject&);
     void unregister_environment_settings_object(Badge<EnvironmentSettingsObject>, EnvironmentSettingsObject&);
     GC::Ptr<EnvironmentSettingsObject> environment_settings_object_at(EnvironmentSettingsObjectAddress) const;
     GC::Ptr<EnvironmentSettingsObject> environment_settings_object_with_id(EnvironmentId const&) const;
     void for_each_related_environment_settings_object(Function<void(EnvironmentSettingsObject&)> const&) const;
-
-    double compute_deadline() const;
-
-    void did_run_idle_callback() { m_task_generation_of_last_idle_callback = m_task_generation; }
-    void did_request_idle_callback();
 
     enum class UpdateTheRendering {
         No,
@@ -249,6 +233,10 @@ public:
     // Notes that the hover of `navigable` may be stale, which the event loop updates between two tasks, or as the next
     // rendering update begins.
     void note_hover_may_be_stale(LocalNavigable&);
+
+    void update_animations_of_decoded_svg_documents(double frame_timestamp);
+    // Step 22 of updating the rendering, for one doc of docs.
+    void paint_in_rendering_update(DOM::Document&, bool lays_out_first);
     // Whether a rendering update has let its frame fly and has not run its steps from its style and layout on yet.
     bool has_rendering_update_in_flight() const { return m_rendering_update_in_flight; }
     bool has_rendering_update_in_flight_of(DOM::Document const&) const;
@@ -307,26 +295,19 @@ private:
     void process_input_events() const;
     Vector<GC::Root<DOM::Document>> take_clock_lanes_and_input_events_in(Optional<u64> update_serial);
     void update_the_rendering();
-    // How the steps after style and layout take the layout of the docs: up to date, or as the update's layout that flew
-    // left it, whatever was written since.
-    enum class TakenLayout : u8 {
-        UpToDate,
-        AsItFlew,
-    };
     struct RenderingUpdateInFlight;
     // `update_in_flight` is the rendering update whose steps go on, if it flew.
-    void update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM::Document>> const& docs, double frame_timestamp, u64 update_serial, TakenLayout = TakenLayout::UpToDate, RenderingUpdateInFlight const* update_in_flight = nullptr);
-    void update_whether_font_face_sets_are_pending_on_the_environment(Vector<GC::Root<DOM::Document>> const& docs, TakenLayout);
+    void update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM::Document>> const& docs, double frame_timestamp, u64 update_serial, DOM::RustFFI::TakenLayout, RenderingUpdateInFlight const* update_in_flight = nullptr);
     void finish_rendering_update(double update_start_time);
     void resume_rendering_update_in_flight();
     void finish_ended_rendering_update_in_flight();
-    bool finish_ended_rendering_update_as_its_layout_flew(DOM::StyleLeftNothingToLayOut);
+    bool finish_ended_rendering_update_as_its_layout_flew(StyleLeftNothingToLayOut);
     void run_reactions_that_waited_for_rendering_update();
     void process_input_events_that_waited_for_rendering_update();
     void note_script_ran_beside_rendering_update_in_flight();
     void take_in_style_written_beside_rendering_update(RenderingUpdateInFlight&);
     bool end_rendering_update_after_first_style_update();
-    bool finish_rendering_update_before_writes_beside_it(DOM::StyleLeftNothingToLayOut);
+    bool finish_rendering_update_before_writes_beside_it(StyleLeftNothingToLayOut);
     // Goes on with the rendering update in flight where it has landed, and presents the recordings that have landed.
     void take_finished_frames_in();
     void update_hovers_that_may_be_stale(HoverUpdatePoint);
@@ -353,22 +334,11 @@ private:
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#last-render-opportunity-time
     double m_last_render_opportunity_time { 0 };
-    // https://html.spec.whatwg.org/multipage/webappapis.html#last-idle-period-start-time
-    double m_last_idle_period_start_time { 0 };
-
-    GC::Ptr<Platform::Timer> m_system_event_loop_timer;
-    GC::Ptr<Platform::Timer> m_idle_period_timer;
-    u64 m_task_generation_of_last_idle_callback { 0 };
-    bool m_idle_callback_requested_outside_idle_period { false };
-    bool m_may_have_idle_callbacks { false };
+    RefPtr<Core::Timer> m_system_event_loop_timer;
+    RefPtr<Core::Timer> m_idle_period_timer;
     bool m_turn_requested_without_a_task { false };
 
-    mutable Vector<GC::Weak<DOM::Document>> m_documents;
-    mutable bool m_documents_sort_dirty { false };
-    void ensure_documents_sorted() const;
-
-    // NB: A document removes itself from this through unregister_document() when it is finalized.
-    OrderedHashTable<RawPtr<DOM::Document>> m_decoded_svg_documents_that_requested_frames;
+    GC::OrderedWeakHashSet<DOM::Document> m_decoded_svg_documents_that_requested_frames;
 
     // Used to implement step 4 of "perform a microtask checkpoint".
     // NOTE: These are weak references! ESO registers and unregisters itself from the event loop manually.
@@ -417,27 +387,6 @@ private:
 
     bool m_destruction_requested { false };
     Function<void()> m_on_destroyed;
-};
-
-class [[nodiscard]] ForbidScript {
-    AK_MAKE_NONCOPYABLE(ForbidScript);
-    AK_MAKE_NONMOVABLE(ForbidScript);
-
-public:
-    explicit ForbidScript(EventLoop& event_loop)
-        : m_event_loop(event_loop)
-    {
-        m_event_loop->forbid_script({});
-    }
-
-    ~ForbidScript() { m_event_loop->allow_script({}); }
-
-    // Forbids script from one call until a later one, for a caller that cannot hold a ForbidScript across the two.
-    static void begin(EventLoop& event_loop) { event_loop.forbid_script({}); }
-    static void end(EventLoop& event_loop) { event_loop.allow_script({}); }
-
-private:
-    GC::Ref<EventLoop> m_event_loop;
 };
 
 // The event loop of the window agent, from that agent's thread only. Code that a worker can reach has to use

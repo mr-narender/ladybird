@@ -14,6 +14,7 @@
 
 use crate::css::style::replaced_content::record_replaced_content_input;
 use crate::dom::entry_node::EntryNode;
+use crate::dom::tree::for_each_shadow_including_descendant;
 use core::cell::{Cell, OnceCell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -33,7 +34,7 @@ use super::navigable::{
 };
 use super::navigation_hooks;
 use super::presentational_hints::{attribute, attribute_in_no_namespace};
-use super::script::web_dom_document_schedule_html_parser_end_check;
+use super::the_end::schedule_parser_end_check;
 use super::{embed, iframe, object};
 use crate::bindings_hooks::bindings_hooks;
 use crate::crypto::crypto::generate_random_uuid;
@@ -49,14 +50,26 @@ use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::DocumentLifecycleFlag;
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
 use crate::dom::rare_extras::{ensure_rare_extras, rare_extras};
+use crate::dom::rooted_nodes::with_rooted_nodes;
+use crate::layout::used_values::FfiCssPixelSize;
 use crate::painting::host::FfiNaturalSize;
 use crate::stage::{MainThread, OnMainThread};
 
 unsafe extern "C" {
     /// Lays the content document of `container` out again, and reports the state of `container` to the UI process.
     fn web_html_navigable_container_viewport_scrolling_changed(container: RawNodeRef);
+    /// Gives the content navigable of `container` a viewport of `size`, if it has one in this process.
+    fn web_html_set_viewport_size_of_content_navigable(container: RawNodeRef, size: &FfiCssPixelSize);
     /// Reports the state of `container`, which has a content navigable, to the UI process.
     fn web_html_navigable_container_report_state(container: RawNodeRef);
+    /// Notes in the stats log whether the page shows the content navigable of `container`, and reports it to the UI
+    /// process if that `changed`. Does nothing without a stats log.
+    fn web_html_navigable_container_report_rendering_displayed(container: RawNodeRef, displayed: bool, changed: bool);
+    /// Reports `viewport` of the content navigable of `container` to the UI process.
+    fn web_html_navigable_container_report_viewport(container: RawNodeRef, viewport: &ReportedContentNavigableViewport);
+    /// Writes the ID of the compositor context that the content navigable of `container` paints into to `context_id`,
+    /// and returns whether it has one with something to show.
+    fn web_html_composited_context_of_content_navigable(container: RawNodeRef, context_id: &mut u64) -> bool;
     /// Returns a new navigable, initialized given a new document state and `parent`. `target_name` is the raw
     /// word of the navigable target name, or 0 for null.
     fn web_html_create_and_initialize_a_child_navigable(
@@ -72,6 +85,8 @@ unsafe extern "C" {
     fn web_html_unload_the_child_navigable(navigable: RawNavigableRef);
     /// Runs steps 6 to 9 of destroy a child navigable.
     fn web_html_finish_destroying_the_child_navigable(navigable: RawNavigableRef);
+    /// Destroys `navigable`, whose container's document is being destroyed. Runs no script.
+    fn web_html_destroy_navigable_with_its_container_document(navigable: RawNavigableRef);
     fn web_html_invoke_webdriver_bidi_navigable_destroyed(container: RawNodeRef, navigable: RawNavigableRef);
 }
 
@@ -202,23 +217,45 @@ pub(crate) fn for_each_navigable_container(on_container: impl FnMut(NodeRef)) {
     NAVIGABLE_CONTAINERS.with_borrow(|containers| containers.iter().copied().for_each(on_container));
 }
 
-/// Calls `on_container` with `context` and each navigable container, which must neither make nor collect one.
-///
-/// # Safety
-///
-/// The call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_for_each_navigable_container(
-    context: *mut c_void,
-    on_container: unsafe extern "C" fn(context: *mut c_void, container: RawNodeRef),
+/// Calls `steps` with each navigable container in `document`.
+pub(super) fn for_each_navigable_container_in(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    mut steps: impl FnMut(&mut MainThread<'_>, NodeRef),
 ) {
-    // SAFETY: The container is live, and the caller passes the context that the callback takes.
-    for_each_navigable_container(|container| unsafe { on_container(context, container) });
+    with_rooted_nodes(main_thread, |main_thread, containers| {
+        for_each_navigable_container(|container| {
+            if container.document() == document {
+                containers.push(container);
+            }
+        });
+        for &container in containers.as_slice() {
+            steps(main_thread, container);
+        }
+    });
 }
 
 /// https://html.spec.whatwg.org/multipage/document-sequences.html#content-navigable
 pub(crate) fn content_navigable(container: NodeRef) -> Option<NavigableRef> {
     state(container)?.content_navigable.get()
+}
+
+/// The compositor context that the content navigable of `container` paints into, if that has something to show.
+pub(super) fn composited_context_of_content_navigable(_: &MainThread<'_>, container: NodeRef) -> Option<u64> {
+    let mut context_id = 0;
+    // SAFETY: The container is live.
+    unsafe { web_html_composited_context_of_content_navigable(container, &mut context_id) }.then_some(context_id)
+}
+
+/// Gives the content navigable of `container` a viewport of `size`. A navigable another process hosts learns its
+/// viewport from the UI process, which the container tells of the viewport's rect when its document is painted.
+pub(crate) fn set_viewport_size_of_content_navigable(
+    _: &mut MainThread<'_>,
+    container: NodeRef,
+    size: FfiCssPixelSize,
+) {
+    // SAFETY: The container is live.
+    unsafe { web_html_set_viewport_size_of_content_navigable(container, &size) };
 }
 
 /// Updates what `container` paints, for a change of its content navigable or of what stands for its document.
@@ -354,8 +391,7 @@ pub(super) fn destroy_the_child_navigable(main_thread: &mut MainThread<'_>, cont
     }
     forget_reports(container);
     navigable.set_container(None);
-    // SAFETY: The document is live.
-    unsafe { web_dom_document_schedule_html_parser_end_check(container.document().cell().into()) };
+    schedule_parser_end_check(container.document());
     content_navigable_changed(main_thread, container);
 
     let local_navigable = navigable.as_local();
@@ -405,6 +441,18 @@ pub(super) fn destroy_the_child_navigable(main_thread: &mut MainThread<'_>, cont
     //     destroyed. It reports navigable's destruction as the tree is now.
     // SAFETY: The container and the navigable are live.
     unsafe { web_html_invoke_webdriver_bidi_navigable_destroyed(container, navigable) };
+}
+
+pub(super) fn destroy_child_navigables_with_their_container_document(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+) {
+    for_each_navigable_container_in(main_thread, document, |_, container| {
+        if let Some(navigable) = content_navigable(container) {
+            // SAFETY: The navigable is live.
+            unsafe { web_html_destroy_navigable_with_its_container_document(navigable) };
+        }
+    });
 }
 
 /// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#shared-attribute-processing-steps-for-iframe-and-frame-elements
@@ -548,6 +596,17 @@ pub(super) fn report_container_state(_: &mut MainThread<'_>, container: NodeRef)
     unsafe { web_html_navigable_container_report_state(container) };
 }
 
+/// Reports the state of the containers of `document` that processes hosting their content navigables read, which
+/// includes the policy container of `document`.
+pub(super) fn report_container_state_of_child_navigables(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    // NB: Navigable containers in shadow trees have child navigables too.
+    for_each_shadow_including_descendant(document, &mut |node| {
+        if node.class_id().is_a(NodeClassId::NavigableContainer) && content_navigable(node).is_some() {
+            report_container_state(main_thread, node);
+        }
+    });
+}
+
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#completely-finish-loading
 pub(super) fn content_navigable_completely_finished_loading(main_thread: &mut MainThread<'_>, container: NodeRef) {
     // 4. If container is an iframe element, then queue an element task on the DOM manipulation task source given
@@ -575,8 +634,7 @@ pub(super) fn content_navigable_completely_finished_loading(main_thread: &mut Ma
 
     // AD-HOC: Finishing a child document can unblock its parent's load-event-delay phase, so wake the parent parser end
     //         state after queueing the container's load event.
-    // SAFETY: The document is live.
-    unsafe { web_dom_document_schedule_html_parser_end_check(container.document().cell().into()) };
+    schedule_parser_end_check(container.document());
 }
 
 #[unsafe(no_mangle)]
@@ -587,6 +645,14 @@ pub extern "C" fn rust_html_navigable_container_content_navigable_completely_fin
     content_navigable_completely_finished_loading(&mut main_thread, container);
 }
 
+/// Has the document of `container` see whether its parser can go on, as its content navigable may not delay the load
+/// event of the document anymore.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_navigable_container_schedule_parser_end_check(container: EntryNode<'_>) {
+    let (_, container) = container.enter();
+    schedule_parser_end_check(container.document());
+}
+
 /// The natural size of the document that `container` shows in its content navigable, if it is an embed or object element
 /// that shows one.
 pub(crate) fn natural_size_of_shown_content_document(container: NodeRef) -> Option<FfiNaturalSize> {
@@ -595,21 +661,6 @@ pub(crate) fn natural_size_of_shown_content_document(container: NodeRef) -> Opti
         NodeClassId::HTMLObjectElement => object::natural_size_of_shown_content_document(container),
         _ => None,
     }
-}
-
-/// Writes the natural size of the document that `container` shows in its content navigable to `natural_size`, and
-/// returns whether it is an embed or object element that shows one.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_navigable_container_natural_size_of_shown_content_document(
-    container: EntryNode<'_>,
-    natural_size: &mut FfiNaturalSize,
-) -> bool {
-    let (_, container) = container.enter();
-    let shown = natural_size_of_shown_content_document(container);
-    if let Some(shown) = shown {
-        *natural_size = shown;
-    }
-    shown.is_some()
 }
 
 /// Hands `container` the natural size of the <svg> document element of the document its content navigable shows, which
@@ -624,13 +675,21 @@ pub unsafe extern "C" fn rust_html_navigable_container_set_natural_size_of_conte
     natural_size: &FfiNaturalSize,
 ) {
     let (mut main_thread, container) = container.enter();
+    set_natural_size_of_content_document(&mut main_thread, container, natural_size);
+}
+
+pub(crate) fn set_natural_size_of_content_document(
+    main_thread: &mut MainThread<'_>,
+    container: NodeRef,
+    natural_size: &FfiNaturalSize,
+) {
     match container.class_id() {
         NodeClassId::HTMLEmbedElement => embed::set_natural_size_of_content_document(container, *natural_size),
         NodeClassId::HTMLObjectElement => object::set_natural_size_of_content_document(container, *natural_size),
         _ => return,
     }
-    record_replaced_content_input(&mut main_thread, container);
-    set_needs_layout_update(&mut main_thread, container, LayoutUpdateReason::EmbeddedDocumentResized);
+    record_replaced_content_input(main_thread, container);
+    set_needs_layout_update(main_thread, container, LayoutUpdateReason::EmbeddedDocumentResized);
 }
 
 pub(super) fn can_load_document_with_type(type_: &MimeType) -> bool {
@@ -692,12 +751,12 @@ pub(crate) fn url_matches_about_srcdoc<Serialization: AsRef<str>, BlobUrlEntrySl
 }
 
 /// The active document of the content navigable of `container`, where it has one and this process hosts it.
-pub(super) fn active_document_of_content_navigable(container: NodeRef) -> Option<NodeRef> {
+pub(crate) fn active_document_of_content_navigable(container: NodeRef) -> Option<NodeRef> {
     content_navigable(container)?.as_local()?.active_document()
 }
 
 /// https://html.spec.whatwg.org/multipage/browsers.html#concept-bcc-content-document
-fn content_document_of(container: NodeRef) -> Option<NodeRef> {
+pub(crate) fn content_document_of(container: NodeRef) -> Option<NodeRef> {
     // 1. If container's content navigable is null, then return null.
     content_navigable(container)?;
 
@@ -834,8 +893,7 @@ pub(super) fn set_potentially_delays_the_load_event(main_thread: &mut MainThread
         .potentially_delays_the_load_event
         .set(value);
     if !value {
-        // SAFETY: The document is live.
-        unsafe { web_dom_document_schedule_html_parser_end_check(container.document().cell().into()) };
+        schedule_parser_end_check(container.document());
     }
 }
 
@@ -870,15 +928,13 @@ pub extern "C" fn rust_html_navigable_container_used_color_scheme_is_dark(contai
     state(container).is_some_and(|state| state.used_color_scheme_is_dark.get())
 }
 
-/// Returns whether this changed the used color scheme of `container`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_navigable_container_set_used_color_scheme_is_dark(
-    container: EntryNode<'_>,
-    is_dark: bool,
-) -> bool {
-    let (mut main_thread, container) = container.enter();
-    let state = ensure_state(&mut main_thread, container);
-    state.used_color_scheme_is_dark.replace(is_dark) != is_dark
+/// Reports the used color scheme of `container`, which has a content navigable, where that changed. A content navigable
+/// whose document another process hosts decides by it whether its canvas is opaque.
+pub(super) fn report_used_color_scheme(main_thread: &mut MainThread<'_>, container: NodeRef, is_dark: bool) {
+    let state = ensure_state(main_thread, container);
+    if state.used_color_scheme_is_dark.replace(is_dark) != is_dark {
+        report_container_state(main_thread, container);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -887,24 +943,23 @@ pub extern "C" fn rust_html_navigable_container_stats_displayed(container: Entry
     state(container).is_some_and(|state| state.reported_stats_displayed.get() == Some(true))
 }
 
-/// Returns whether `displayed` differs from what `container` reported last.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_navigable_container_set_reported_stats_displayed(
-    container: EntryNode<'_>,
-    displayed: bool,
-) -> bool {
-    let (mut main_thread, container) = container.enter();
-    let state = ensure_state(&mut main_thread, container);
-    state.reported_stats_displayed.replace(Some(displayed)) != Some(displayed)
+/// Reports whether the page shows any of what `container`, which has a content navigable, embeds, for the stats log.
+pub(super) fn report_rendering_displayed(main_thread: &mut MainThread<'_>, container: NodeRef, displayed: bool) {
+    let state = ensure_state(main_thread, container);
+    let changed = state.reported_stats_displayed.replace(Some(displayed)) != Some(displayed);
+    // SAFETY: The container is live, and has a content navigable.
+    unsafe { web_html_navigable_container_report_rendering_displayed(container, displayed, changed) };
 }
 
-/// Returns whether `viewport` differs from what `container` reported last.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_navigable_container_set_reported_viewport(
-    container: EntryNode<'_>,
+/// Reports `viewport` of the content navigable that `container` has, where it changed.
+pub(super) fn report_viewport(
+    main_thread: &mut MainThread<'_>,
+    container: NodeRef,
     viewport: ReportedContentNavigableViewport,
-) -> bool {
-    let (mut main_thread, container) = container.enter();
-    let state = ensure_state(&mut main_thread, container);
-    state.reported_viewport.replace(Some(viewport)) != Some(viewport)
+) {
+    let state = ensure_state(main_thread, container);
+    if state.reported_viewport.replace(Some(viewport)) != Some(viewport) {
+        // SAFETY: The container is live, and has a content navigable.
+        unsafe { web_html_navigable_container_report_viewport(container, &viewport) };
+    }
 }

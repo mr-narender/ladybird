@@ -38,8 +38,8 @@ use super::element_core::ELEMENT_STYLE_IS_INTERSECTION_OBSERVER_ROOT;
 use super::element_core::ElementCore;
 use super::element_core::ElementRareCore;
 use super::element_style::{
-    clear_styles, host_with_layout_arena, invalidate_style_after_children_changed,
-    play_or_cancel_animations_after_display_property_change, record_partial_relayout_escape,
+    clear_styles, invalidate_style_after_children_changed, play_or_cancel_animations_after_display_property_change,
+    record_partial_relayout_escape,
 };
 use super::fullscreen;
 use super::hooks;
@@ -90,7 +90,7 @@ use crate::css::style::arrivals::record_element_input_changed;
 use crate::css::style::arrivals::record_waiting_element_classes_changed;
 use crate::css::style::arrivals::record_waiting_element_id_changed;
 use crate::css::style::boundary::StyleChange;
-use crate::css::style::bridge::style_engine_record_identity;
+use crate::css::style::bridge::host_record_identity;
 use crate::css::style::document_style::mark_style_attribute_dirty;
 use crate::css::style::dom_inputs::record_element_attribute_changed;
 use crate::css::style::engine_calls::park_element_random_base_values;
@@ -99,12 +99,12 @@ use crate::css::style::index::StyleAtomID;
 use crate::css::style::non_author_sheets::require_namespace_sheet;
 use crate::css::style::pipeline::Record;
 use crate::css::style::random_bases::ParkedBaseValues;
-use crate::css::style::scope_sheets::layout_node_arena_host;
 use crate::css::style::scope_sheets::note_counter_style_scope_to_settle;
+use crate::css::style::sheet_input;
 use crate::css::style::sheet_input::flush_deferred_style_change_event;
 use crate::css::style::style_computer::record_published_style_to_recompute;
 use crate::css::style::tree::StyleNodeID;
-use crate::dom::entry_node::EntryNode;
+use crate::dom::cssom_view::host_of;
 use crate::dom::hooks::InlineType;
 use crate::dom::weak_node::WeakNode;
 use crate::editing::spelling;
@@ -195,6 +195,11 @@ impl<'a> Element<'a> {
 
     /// The element's style inherits from the slot the element is assigned to, or else from its parent or the host of
     /// the shadow root it is a child of.
+    ///
+    /// The slot case is specified in https://drafts.csswg.org/css-shadow-1/#slots-in-shadow-tree:
+    /// NOTE: A non-obvious result of assigning elements to slots is that they inherit from the slot they're assigned
+    ///       to. Their original light tree parent, and any deeper slots that their slot gets assigned to, don't affect
+    ///       inheritance.
     pub(crate) fn element_to_inherit_style_from(self) -> Option<Element<'a>> {
         if let Some(slot) = self.node.follow(self.core().assigned_slot()) {
             return slot.as_element();
@@ -474,7 +479,7 @@ pub(super) fn run_attribute_change_steps(
     .contains(&local_name)
     {
         table::publish_spans(main_thread, element);
-        if let Some(host) = host_with_layout_arena(main_thread, element)
+        if let Some(host) = host_of(main_thread, element)
             && let Some(node) = cssom_view::layout_node(main_thread, host, element)
         {
             layout_changes::render_state_restamp_table_spans(host, node);
@@ -758,6 +763,26 @@ pub(crate) fn style(element: NodeRef) -> InterfaceObjectRef {
     style
 }
 
+/// Sets the property numbered `property` of the inline style of `element` to `value`, as setProperty() does, or
+/// removes it, as removeProperty() does, where `value` is none and `element` has an inline style.
+///
+/// Allocates. Runs no script.
+pub(crate) fn set_inline_style_property(
+    _: &mut MainThread<'_>,
+    element: NodeRef,
+    property: u16,
+    value: Option<&ak::Utf16String>,
+) {
+    let style = match value {
+        Some(_) => Some(style(element)),
+        None => inline_style(element),
+    };
+    if let Some(style) = style {
+        let value = value.cloned().unwrap_or_default();
+        (node_object_hooks::hooks().set_css_style_property)(style, property, &value);
+    }
+}
+
 /// https://drafts.css-houdini.org/css-typed-om-1/#dom-elementcssinlinestyle-attributestylemap
 pub(super) fn attribute_style_map(main_thread: &mut MainThread<'_>, element: NodeRef) -> InterfaceObjectRef {
     if let Some(map) = rare_core(&element).and_then(|core| core.attribute_style_map.get()) {
@@ -813,12 +838,6 @@ pub(crate) fn is_intersection_observation_target(element: NodeRef) -> bool {
         && (bindings_hooks()
             .intersection_observers
             .is_intersection_observation_target)(element.cell())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_is_intersection_observation_target(element: EntryNode<'_>) -> bool {
-    let (_, element) = element.enter();
-    is_intersection_observation_target(element)
 }
 
 pub fn set_registered_intersection_observers(cx: impl OnMainThread, element: &NodeCell, observers: NonNull<c_void>) {
@@ -925,9 +944,7 @@ fn publish_implicit_anchor_element(element: NodeRef) {
     let anchor = implicit_anchor_element(element)
         .filter(|anchor| anchor.document() == element.document())
         .and_then(NodeRef::style_node_id);
-    if let Some(host) = layout_node_arena_host(element.document(), true) {
-        layout_changes::set_implicit_anchor_element(host, style_node, anchor);
-    }
+    layout_changes::set_implicit_anchor_element(sheet_input::host_of(element.document()), style_node, anchor);
 }
 
 /// Has what is keyed by the style node of `element` follow it from `old_style_node` to the one it has.
@@ -979,7 +996,7 @@ pub(crate) fn style_node_changed(
     if !element_scroll_offset(element).is_zero() {
         publish_element_scroll_offset(main_thread, element);
     }
-    pseudo_element::publish_scroll_offsets(main_thread, element);
+    pseudo_element::publish_scroll_offsets(element);
     let highlight_flags = document.document_core().highlight_flags();
     if highlight_flags.get() & DOCUMENT_HIGHLIGHT_HAS_CUSTOM_HIGHLIGHTS != 0 {
         highlight_flags.set(highlight_flags.get() | DOCUMENT_HIGHLIGHT_CUSTOM_STYLE_NEEDS_UPDATE);
@@ -1005,12 +1022,6 @@ pub(crate) fn animation_style_generation(main_thread: &mut MainThread<'_>, eleme
         generation.set(next_animation_style_generation());
     }
     generation.get()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_animation_style_generation(element: EntryNode<'_>) -> u64 {
-    let (mut main_thread, element) = element.enter();
-    animation_style_generation(&mut main_thread, element)
 }
 
 /// A stamp of the style of `element` and its flat tree descendants, which moves on as any of theirs does.
@@ -1039,9 +1050,7 @@ pub(super) fn set_subtree_style_generation(element: NodeRef, generation: u64) {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_has_custom_highlight_styles(element: EntryNode<'_>) -> bool {
-    let (_, element) = element.enter();
+pub(super) fn has_custom_highlight_styles(element: NodeRef) -> bool {
     style_extras(element).is_some_and(|style| !style.custom_highlight_styles.borrow().is_empty())
 }
 
@@ -1096,7 +1105,7 @@ pub(super) fn sync_custom_highlight_styles(element: NodeRef) {
             .custom_highlight_styles
             .borrow()
             .iter()
-            .map(|(&name, record)| (name, style_engine_record_identity(record)))
+            .map(|(&name, record)| (name, host_record_identity(record)))
             .collect()
     });
     paint_changes::queue(
@@ -1141,18 +1150,6 @@ pub(crate) fn set_class(main_thread: &mut MainThread<'_>, element: NodeRef, clas
         None,
         None,
     );
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_inline_style(element: EntryNode<'_>) -> *mut c_void {
-    let (_, element) = element.enter();
-    inline_style(element).map_or(core::ptr::null_mut(), |style| style.cell().as_ptr())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_style(element: EntryNode<'_>) -> NonNull<c_void> {
-    let (_, element) = element.enter();
-    style(element).cell()
 }
 
 #[cfg(test)]

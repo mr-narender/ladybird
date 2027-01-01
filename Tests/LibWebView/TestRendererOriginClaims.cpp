@@ -358,8 +358,7 @@ TEST_CASE(renderer_iframe_referrer_policy_claims)
     auto other_view = Test::create_view();
     auto& other_client = other_view->page().client();
     auto other_page_id = app->allocate_page_id();
-    other_client.register_embedded_page(other_page_id, traversable);
-    NonnullRefPtr other_page = *other_client.page(other_page_id);
+    auto other_page = other_client.register_embedded_page(other_page_id, traversable);
     frame->active_document().set_host(other_page);
     EXPECT(policy_of_navigation_claiming(*other_page, Web::ReferrerPolicy::ReferrerPolicy::EmptyString) == Web::ReferrerPolicy::ReferrerPolicy::NoReferrer);
 
@@ -403,7 +402,7 @@ TEST_CASE(renderer_javascript_url_initiator_origin_claims)
     auto const& document_state = *navigation->history_entry->document_state;
     VERIFY(document_state.populated_document);
     VERIFY(document_state.populated_document->id() == document_id);
-    for (auto const& origin : { document_state.populated_document->origin(), *document_state.origin, *document_state.initiator_origin }) {
+    for (auto const& origin : { document_state.populated_document->origin(), *document_state.origin, document_state.initiator->origin }) {
         VERIFY(!origin.is_file_origin());
         VERIFY(!origin.precursor_origin().has_value());
         VERIFY(origin.is_same_origin(active_origin));
@@ -677,7 +676,7 @@ TEST_CASE(renderer_blob_url_entries_of_other_origins)
     auto own_origin = traversable.active_document().origin();
     auto other_origin = URL::Parser::basic_parse("https://victim.example/"sv)->origin();
     auto add_entry = [&](URL::Origin const& origin) {
-        return store.add_an_entry(html_blob_entry(origin), origin, WeakPtr<WebView::WebContentClient> {});
+        return store.add_an_entry(html_blob_entry(origin), { origin }, WeakPtr<WebView::WebContentClient> {});
     };
 
     auto own_entry = add_entry(own_origin);

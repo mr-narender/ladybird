@@ -449,9 +449,11 @@ fn generate_descriptor_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(
     Ok(())
 }
 
-fn ordered_pseudo_element_names(
+/// The names of the synthetic, the element-reference and the functional pseudo-elements, in this order the numbers of
+/// the pseudo-elements follow.
+fn pseudo_element_names_by_kind(
     pseudo_elements: &serde_json::Map<String, serde_json::Value>,
-) -> Result<Vec<String>, Box<dyn Error>> {
+) -> Result<[Vec<String>; 3], Box<dyn Error>> {
     let mut synthetic = Vec::new();
     let mut element_reference = Vec::new();
     let mut functional = Vec::new();
@@ -470,9 +472,7 @@ fn ordered_pseudo_element_names(
             other => return Err(format!("invalid or missing implementation type for ::{name}: {other:?}").into()),
         }
     }
-    synthetic.extend(element_reference);
-    synthetic.extend(functional);
-    Ok(synthetic)
+    Ok([synthetic, element_reference, functional])
 }
 
 fn load_property_groups(path: &Path) -> Result<std::collections::HashMap<String, Vec<String>>, Box<dyn Error>> {
@@ -554,8 +554,10 @@ pub fn generate_selector_pseudo_types(manifest_dir: &Path, out_dir: &Path) -> Re
         .collect::<Vec<_>>();
 
     let pseudo_elements = parse_object(&pseudo_elements_path)?;
-    let mut pseudo_element_names = ordered_pseudo_element_names(&pseudo_elements)?
+    let pseudo_element_names_by_kind = pseudo_element_names_by_kind(&pseudo_elements)?;
+    let mut pseudo_element_names = pseudo_element_names_by_kind
         .iter()
+        .flatten()
         .map(|name| title_casify(name))
         .collect::<Vec<_>>();
     // NB: The C++ generator emits UnknownWebKit after KnownPseudoElementCount, so its FFI value is
@@ -641,6 +643,15 @@ pub fn generate_selector_pseudo_types(manifest_dir: &Path, out_dir: &Path) -> Re
 
     writeln!(output, "#[allow(dead_code)]")?;
     writeln!(output, "impl PseudoElementType {{")?;
+    let [synthetic, element_reference, _] = &pseudo_element_names_by_kind;
+    for (constant, name) in [
+        ("LAST_SYNTHETIC", synthetic.last()),
+        ("FIRST_ELEMENT_REFERENCE", element_reference.first()),
+        ("LAST_ELEMENT_REFERENCE", element_reference.last()),
+    ] {
+        let name = title_casify(name.expect("there are pseudo-elements of each kind"));
+        writeln!(output, "    pub const {constant}: Self = Self::{name};")?;
+    }
     writeln!(
         output,
         "    pub fn from_name(name: &[u16]) -> Option<(Self, Option<&'static str>)> {{"
@@ -877,7 +888,7 @@ fn generate_property_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(),
     )?;
     let mut pseudo_property_whitelist_rows = Vec::new();
     let mut pseudo_accepts_animations_rows = Vec::new();
-    for name in ordered_pseudo_element_names(&pseudo_elements)? {
+    for name in pseudo_element_names_by_kind(&pseudo_elements)?.into_iter().flatten() {
         let object = pseudo_elements[&name].as_object().unwrap();
         pseudo_accepts_animations_rows.push(
             object
@@ -2066,7 +2077,7 @@ fn generate_keywords(manifest_dir: &Path, out_dir: &Path) -> Result<(), Box<dyn 
 }
 
 // Generates enum value codes for the Rust style computation core from Enums.json.
-// Values follow the array order skipping aliases, matching the C++ enum generator.
+// Values follow the array order skipping aliases.
 fn generate_css_enums(manifest_dir: &Path, out_dir: &Path) -> Result<(), Box<dyn Error>> {
     let enums_path = manifest_dir.join("../../Enums.json");
     println!("cargo:rerun-if-changed={}", enums_path.display());
@@ -2090,8 +2101,7 @@ fn generate_css_enums(manifest_dir: &Path, out_dir: &Path) -> Result<(), Box<dyn
             output.push_str(&format!("    pub const {constant}: u8 = {code};\n"));
             code = code.checked_add(1).ok_or("enum has too many values for u8")?;
         }
-        // Member names indexed by value code, for serialization; mirrors the C++
-        // string_from_<enum> generator (aliases are not members and have no name slot).
+        // Member names indexed by value code, for serialization (aliases are not members and have no name slot).
         output.push_str(&format!("    pub static NAMES: [&str; {code}] = [\n"));
         for value in values {
             let value = value.as_str().ok_or("enum value is not a string")?;
@@ -2114,8 +2124,7 @@ fn generate_css_enums(manifest_dir: &Path, out_dir: &Path) -> Result<(), Box<dyn
         output.push_str("    ];\n");
         output.push_str("}\n\n");
 
-        // The keyword-to-enum-value mapping, mirroring the C++ keyword_to_<enum> generator,
-        // including its alias handling ("keyword=member" maps the keyword to member's value).
+        // The keyword-to-enum-value mapping ("keyword=member" maps the keyword of an alias to member's value).
         let mut member_codes = std::collections::HashMap::new();
         let mut member_code: u8 = 0;
         for value in values {

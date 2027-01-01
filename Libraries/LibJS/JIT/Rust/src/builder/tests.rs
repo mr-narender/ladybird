@@ -1043,7 +1043,7 @@ pub(crate) mod property_access {
                 kind: cache.kind,
                 megamorphic_for_primitives: false,
                 entries: snapshot.add(&cache.entries),
-                primitive_method: None,
+                primitive_property: None,
                 proxy_get: List::empty(),
             })
             .collect::<Vec<_>>();
@@ -1495,7 +1495,7 @@ pub(crate) mod property_access {
         snapshot.executables[0].feedback.keyed = snapshot.add(&[crate::snapshot::KeyedFeedbackSnapshot {
             bits: OTHER_KEY | OTHER_ELEMENTS,
         }]);
-        snapshot.runtime.layout.single_ascii_character_strings = 0x1000;
+        snapshot.runtime.layout.single_latin1_character_strings = 0x1000;
         let text = dump(&optimized_graph(&snapshot), &test_layout());
         assert!(
             text.contains("LoadStringCodeUnit") && text.contains("SingleCharacterString"),
@@ -1527,7 +1527,7 @@ pub(crate) mod property_access {
         // unexpected receivers until an exit shows the slow path is needed.
         for kind in [1 << 5, 1 << 6] {
             let text = dump_element_loads(1 | kind | (1 << 8), Vec::new());
-            assert!(text.contains("BranchPlainArrayPrototypeChain"), "{text}");
+            assert!(text.contains("BranchNoInheritedElements"), "{text}");
             assert!(text.contains("Exit SlowPath"), "{text}");
             assert!(!text.contains("CallSlowPath GetByValue"), "{text}");
         }
@@ -3031,27 +3031,27 @@ fn subtract_boolean_operands_as_integers() {
 }
 
 #[test]
-fn bitwise_operands_that_were_booleans_are_read_as_int32s() {
+fn bitwise_operands_use_their_int32_payload() {
     use crate::snapshot::arith_feedback::{BOOLEAN, INT32, OTHER, STRING};
     let text = dump_bitwise_or(INT32 | BOOLEAN);
-    assert_eq!(text.matches("BranchInt32OrBoolean").count(), 2, "{text}");
+    assert_eq!(text.matches("BranchInt32Payload").count(), 2, "{text}");
     assert!(text.contains("Int32BitwiseOr"), "{text}");
     // Operands of other kinds never came, so they exit rather than run the slow path.
     assert!(
         text.contains("Exit SlowPath") && !text.contains("CallSlowPath"),
         "{text}"
     );
-    // Other kinds that came, like undefined or strings, take the slow path.
+    // Keep a slow path for other operands, like objects and strings.
     for other in [OTHER, STRING] {
         let text = dump_bitwise_or(INT32 | BOOLEAN | other);
         assert_eq!(text.matches("CallSlowPath BitwiseOr").count(), 1, "{text}");
     }
-    // Other operands, like undefined, are no booleans.
+    // Undefined has a zero payload even at a site that has seen no booleans.
     let text = dump_bitwise_or(INT32 | OTHER);
-    assert!(!text.contains("BranchInt32OrBoolean"), "{text}");
-    // Without booleans, int32 speculation checks the operands instead.
+    assert_eq!(text.matches("BranchInt32Payload").count(), 2, "{text}");
+    // With only int32s, int32 speculation checks the operands instead.
     let text = dump_bitwise_or(INT32);
-    assert!(!text.contains("BranchInt32OrBoolean"), "{text}");
+    assert!(!text.contains("BranchInt32Payload"), "{text}");
     assert_eq!(text.matches("CheckInt32").count(), 2, "{text}");
 }
 

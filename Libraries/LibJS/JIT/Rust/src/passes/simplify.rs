@@ -245,11 +245,24 @@ fn dissolvable_checks<'w>(graph: &Graph, work: &'w Zone) -> ZoneBitSet<'w> {
     checks
 }
 
-/// Whether `condition` holds of the constants `input` (and `other`,
-/// for comparisons), if they are constants.
+/// Whether `condition` holds of `input` (and `other` for comparisons),
+/// when known at compile time.
 fn constant_condition(graph: &Graph, condition: BranchCondition, input: NodeId, other: Option<NodeId>) -> Option<bool> {
     if let BranchCondition::Int32(comparison) = condition {
-        return Some(comparison.compare_int32(graph.int32_constant(input)?, graph.int32_constant(other?)?));
+        let other = other?;
+        if graph.unrefined(input) == graph.unrefined(other) {
+            return Some(comparison.compare_int32(0, 0));
+        }
+        return Some(comparison.compare_int32(graph.int32_constant(input)?, graph.int32_constant(other)?));
+    }
+    // When appending at array.length, the index is the length itself
+    // after a nonnegative check. It cannot be below that same length.
+    if matches!(
+        condition,
+        BranchCondition::IndexInBounds | BranchCondition::IndexInBothBounds
+    ) && graph.unrefined(input) == graph.unrefined(other?)
+    {
+        return Some(false);
     }
     if graph.node(input).repr != Some(Repr::Tagged) {
         return None;
@@ -257,7 +270,11 @@ fn constant_condition(graph: &Graph, condition: BranchCondition, input: NodeId, 
     if condition == BranchCondition::Int32Value && graph.node(input).op == Op::BoxInt32 {
         return Some(true);
     }
-    if condition == BranchCondition::Int32OrBoolean && matches!(graph.node(input).op, Op::BoxInt32 | Op::BoxBool) {
+    if matches!(
+        condition,
+        BranchCondition::Int32OrBoolean | BranchCondition::Int32Payload
+    ) && matches!(graph.node(input).op, Op::BoxInt32 | Op::BoxBool)
+    {
         return Some(true);
     }
     if condition == BranchCondition::IdentityComparable {
@@ -283,6 +300,7 @@ fn constant_condition(graph: &Graph, condition: BranchCondition, input: NodeId, 
         BranchCondition::Object => Some(tag == value::OBJECT_TAG),
         BranchCondition::NonNegativeInt32 => Some(value::as_int32(bits).is_some_and(|integer| integer >= 0)),
         BranchCondition::Int32Value => Some(tag == value::INT32_TAG),
+        BranchCondition::Int32Payload => Some((bits as i64) > value::CANONICAL_NAN as i64),
         BranchCondition::Int32OrBoolean => Some(tag == value::INT32_TAG || tag == value::BOOLEAN_TAG),
         BranchCondition::Double => Some(value::is_double(bits)),
         BranchCondition::String => Some(tag == value::STRING_TAG),
@@ -293,24 +311,24 @@ fn constant_condition(graph: &Graph, condition: BranchCondition, input: NodeId, 
         BranchCondition::Bool
         | BranchCondition::Int32Test { .. }
         | BranchCondition::Float64(_)
-        | BranchCondition::ResolvedString
         | BranchCondition::Builtin(_)
         | BranchCondition::Accessor { .. }
         | BranchCondition::PropertyIteratorCacheValid
         | BranchCondition::ElementsKind(_)
         | BranchCondition::IndexInBounds
         | BranchCondition::IndexInBothBounds
+        | BranchCondition::PlainNamedObject(_)
         | BranchCondition::MagicalLength
         | BranchCondition::Extensible
         | BranchCondition::OrdinaryIsExtensible
         | BranchCondition::HtmlDdaObject
         | BranchCondition::HoleFillableArray
-        | BranchCondition::ArrayIterator
+        | BranchCondition::ArrayIterator(_)
         | BranchCondition::ProxyObject
         | BranchCondition::Date
         | BranchCondition::DataView
         | BranchCondition::TypedArray
-        | BranchCondition::PlainArrayPrototypeChain
+        | BranchCondition::NoInheritedElements
         | BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties
         | BranchCondition::HoldsValidWatchpointSet
         | BranchCondition::Shape(_) => None,

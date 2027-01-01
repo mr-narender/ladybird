@@ -106,25 +106,6 @@ pub extern "C" fn web_navigable_scrolling_did_store_viewport_scroll_offset(
     }
 }
 
-/// See [`Scrolling::box_may_leave_its_offset`].
-#[unsafe(no_mangle)]
-pub extern "C" fn web_navigable_scrolling_box_may_leave_its_offset(scrolling: &Scrolling, id: StableId) -> bool {
-    scrolling.box_may_leave_its_offset(id)
-}
-
-/// Answers whether the re-snap waits for a scroll or a gesture of the box to settle.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_navigable_scrolling_re_snap(
-    scrolling: &Scrolling,
-    document: &NodeCell,
-    slot: u32,
-    focused_node: Option<&NodeCell>,
-    targeted_element: Option<&NodeCell>,
-) -> bool {
-    let _call_in = scrolling.call_in();
-    scrolling.re_snap(layout_box(document, slot), focused_node, targeted_element)
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn web_navigable_scrolling_extend_user_scroll_gesture_of(scrolling: &Scrolling, id: StableId) {
     let _call_in = scrolling.call_in();
@@ -168,10 +149,8 @@ pub extern "C" fn web_navigable_scrolling_run_scrolls_for_rendering_update(
     }
 }
 
-/// Only a navigable with gestures that await layout needs this called, see ScrollingWork.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_navigable_scrolling_snap_user_scroll_gestures_that_awaited_layout(scrolling: &Scrolling) {
-    let _call_in = scrolling.call_in();
+/// Selects the snap positions that the user's scroll gestures end at, of those that ended while layout was out of date.
+pub(super) fn snap_user_scroll_gestures_that_awaited_layout(scrolling: &Scrolling) {
     let mut any_gesture_awaited_layout = false;
     let mut sequences = scrolling.sequences.borrow_mut(scrolling.vm());
     let gestures = sequences
@@ -184,6 +163,7 @@ pub extern "C" fn web_navigable_scrolling_snap_user_scroll_gestures_that_awaited
     }
     drop(sequences);
     if any_gesture_awaited_layout {
+        let _call_in = scrolling.call_in();
         scrolling.end_completed_scroll_sequences();
     }
 }

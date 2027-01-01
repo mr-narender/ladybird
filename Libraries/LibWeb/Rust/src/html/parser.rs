@@ -35,9 +35,10 @@ use core::ptr::NonNull;
 
 use ak::Utf16StringUnits;
 use ak::Utf16View;
-#[cfg(not(test))]
 use encoding_rs::Encoding;
+use libcore_rust::core_event_loop::CoreEventLoop;
 use libgc_api::CellPointer;
+use libgc_api::ForeignCellRoot;
 use libgc_api::Trace;
 use libgc_api::Visitor;
 use libgc_api::capi::CellTypeInfo;
@@ -52,10 +53,10 @@ use libweb_html_tokenizer::parser::DeclarativeShadowRootInit;
 use libweb_html_tokenizer::parser::ElementForToken;
 use libweb_html_tokenizer::parser::FragmentToParse;
 use libweb_html_tokenizer::parser::HostParser;
+use libweb_html_tokenizer::parser::QuirksMode;
 use libweb_html_tokenizer::parser::RunResult;
 use libweb_html_tokenizer::parser::RustFfiHtmlAttributeNamespace;
 use libweb_html_tokenizer::parser::RustFfiHtmlNamespace;
-use libweb_html_tokenizer::parser::RustFfiHtmlQuirksMode;
 use libweb_html_tokenizer::parser::RustFfiHtmlShadowRootMode;
 use libweb_html_tokenizer::parser::RustFfiHtmlSlotAssignmentMode;
 use libweb_html_tokenizer::parser::SanitizerAction as TreeSanitizerAction;
@@ -69,16 +70,16 @@ use libweb_html_tokenizer::tokenizer::HtmlTokenizer;
 use libweb_html_tokenizer::tokenizer::State;
 use smallvec::SmallVec;
 
+use crate::css::style::environment_changes::document_mode_changed;
 use crate::dom::adopt::adopt;
 use crate::dom::attributes::ParserAttribute;
 use crate::dom::attributes::append_an_attribute_with_interned_name;
-use crate::dom::attributes::append_initial_attributes;
 use crate::dom::attributes::can_batch_parser_attributes;
 use crate::dom::attributes::release_qualified_name;
 use crate::dom::attributes::reserve_attributes;
 use crate::dom::attributes::synchronize_attribute;
+use crate::dom::attributes::{append_initial_attributes, drop_shared_element_data, shared_element_data};
 use crate::dom::character_data::replace_data;
-use crate::dom::clone::copy_document_mode;
 use crate::dom::element_core::ELEMENT_STATE_OPEN_IN_PARSER;
 use crate::dom::element_factory::ElementRegistry;
 use crate::dom::element_factory::create_an_element;
@@ -109,11 +110,10 @@ use crate::dom::strings::FlyStringField;
 use crate::dom::strings::units_contain_ascii;
 use crate::dom::strings::units_equal_ascii;
 use crate::dom::trace::WrappableMember;
+use crate::dom::tree_version::bump_dom_tree_version;
 use crate::encoding_detection::extract_character_encoding_from_meta_element;
 use crate::encoding_detection::standardized_encoding;
-#[cfg(not(test))]
-use crate::encoding_sniffing::EncodingConfidence as SniffedEncodingConfidence;
-#[cfg(not(test))]
+use crate::encoding_sniffing::EncodingConfidence;
 use crate::encoding_sniffing::sniff_encoding_of_document;
 use crate::html::custom_element_reactions::pop_element_queue_and_invoke_reactions;
 use crate::html::custom_element_reactions::push_element_queue;
@@ -151,7 +151,6 @@ use crate::html::style_element;
 use crate::html::template::set_template_contents;
 use crate::html::template::template_contents;
 use crate::html::the_end;
-#[cfg(not(test))]
 use crate::incremental_document_parser::IncrementalDocumentParser;
 use crate::main_thread_cell::CellHeader;
 use crate::main_thread_cell::MainThreadAllocator;
@@ -172,19 +171,7 @@ pub enum ParserScriptingMode {
     Fragment,
 }
 
-/// https://html.spec.whatwg.org/multipage/parsing.html#concept-encoding-confidence
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EncodingConfidence {
-    Tentative,
-    Certain,
-    Irrelevant,
-}
-
 unsafe extern "C" {
-    /// Runs rust_html_parser_run_resume_check() for the parser from a deferred invocation.
-    #[expect(improper_ctypes, reason = "C++ holds the parser opaque, by pointer")]
-    fn web_html_parser_defer_resume_check(parser: &HtmlParser);
-    fn web_dom_document_set_mode(document: &NodeCell, mode: RustFfiHtmlQuirksMode);
     /// Records `source`, the raw word of a live string, as the source of `document`.
     fn web_html_parser_set_document_source(document: &NodeCell, source: usize);
 }
@@ -394,8 +381,7 @@ fn create_an_element_for_the_token(host: &mut HostParser<'_>, token: ElementForT
     // NB: Script that runs at the microtask checkpoint of step 15 may change which registry intendedParent looks up, for
     //     example by adopting it into another document, and then nothing else may keep this registry alive.
     // SAFETY: The registry is a live cell of the heap of the main thread, and the root is dropped before this returns.
-    let _registry_root =
-        definition_registry.map(|registry| unsafe { libgc_api::ForeignCellRoot::new(registry.cell()) });
+    let _registry_root = definition_registry.map(|registry| unsafe { ForeignCellRoot::new(registry.cell()) });
 
     // 13. Let willExecuteScript be true if definition is non-null and the parser's fragment context element is null;
     //     otherwise false.
@@ -543,10 +529,15 @@ fn create_an_element_for_the_token(host: &mut HostParser<'_>, token: ElementForT
 
     if !attributes.is_empty() {
         // SAFETY: The element is new, detached and unobserved. Its steps cannot run
-        // script here. We hold the names across them. Only this call borrows the cache.
+        // script here. We hold the names across them.
         unsafe {
-            let shared_lists = crate::dom::document::shared_element_data_cache(document);
-            append_initial_attributes(main_thread, element, &attributes, shared_lists, None);
+            append_initial_attributes(
+                main_thread,
+                element,
+                &attributes,
+                &shared_element_data(document).lists,
+                None,
+            );
         }
         for attribute in attributes {
             release_qualified_name(main_thread, attribute.name);
@@ -830,10 +821,15 @@ fn move_all_children(host: &mut HostParser<'_>, from: TreeNode, to: TreeNode) {
     // NB: The children of `from` as the call starts, each of which is its first child as its turn comes.
     let child_count = from.children().count();
     for _ in 0..child_count {
-        let child = from.first_child().expect("the children of from stay until they move");
+        // AD-HOC: Removing a child can run script that changes the tree. So, fewer children than that can be left. And
+        //         a child stays out of `to` where that script inserted it again, or where it can't go there any longer.
+        let Some(child) = from.first_child() else {
+            return;
+        };
         remove(main_thread, child, false);
-        let validity = pre_insert(main_thread, child, to, None, &[child]);
-        assert!(validity == PreInsertValidity::Valid, "a moved child is a valid child");
+        if child.parent().is_none() {
+            pre_insert(main_thread, child, to, None, &[child]);
+        }
     }
 }
 
@@ -959,7 +955,7 @@ fn document_html_element(host: &HostParser<'_>) -> Option<TreeNode> {
     the_html_element(ParserRun::of(host).parser.document()).map(tree_node)
 }
 
-fn set_document_quirks_mode(host: &mut HostParser<'_>, mode: RustFfiHtmlQuirksMode) {
+fn set_document_quirks_mode(host: &mut HostParser<'_>, mode: QuirksMode) {
     let (parser, main_thread) = ParserRun::of_mut(host);
     let document = parser.document();
     if !document
@@ -1169,7 +1165,6 @@ pub enum HtmlParserKind {
     /// A parser of the document whose input stream holds the input.
     WithInput,
     /// A parser of the document whose input stream is open, and empty.
-    #[cfg_attr(test, expect(dead_code, reason = "the tests leave out what creates it"))]
     WithOpenInputStream,
     /// As WithOpenInputStream, for a script-created parser.
     ScriptCreated,
@@ -1229,10 +1224,8 @@ pub struct HtmlParser {
     /// Whether "the end" runs for the parser once it stops parsing.
     run_the_end_when_parsing_stops: Cell<bool>,
     /// The incremental document parser that feeds the parser the response body of its document, if one does.
-    #[cfg(not(test))]
     owner: Cell<Option<NonNull<IncrementalDocumentParser>>>,
     /// Whether the owner has heard that the parser has finished with its input.
-    #[cfg(not(test))]
     notified_owner_of_parsing_complete: Cell<bool>,
 }
 
@@ -1271,7 +1264,6 @@ unsafe impl Trace for HtmlParser {
             tree_construction.visit_nodes(|node| visitor.visit(node_of(node)));
         });
 
-        #[cfg(not(test))]
         if let Some(owner) = self.owner.get() {
             // SAFETY: The owner is a live cell, which this keeps alive.
             unsafe { visitor.visit_foreign_cell(owner.cast()) };
@@ -1357,9 +1349,7 @@ impl HtmlParser {
             encoding_confidence: Cell::new(encoding_confidence),
             has_inserted_input: Cell::new(false),
             run_the_end_when_parsing_stops: Cell::new(false),
-            #[cfg(not(test))]
             owner: Cell::new(None),
-            #[cfg(not(test))]
             notified_owner_of_parsing_complete: Cell::new(false),
         };
         let parser = PARSER_ALLOCATOR.allocate(main_thread, document, parser);
@@ -1509,7 +1499,6 @@ impl HtmlParser {
     /// script still blocks this parser.
     /// NB: In the spec, the speculative HTML parser runs in parallel for as long as the parser is blocked, so it sees such
     ///     input as it arrives.
-    #[cfg(not(test))]
     pub(crate) fn continue_the_speculative_html_parser(&self) {
         // NB: While a script runs, whatever ran it starts the speculative HTML parser if the parser stays blocked.
         if !self.parser_pause_flag.get()
@@ -1559,18 +1548,15 @@ impl HtmlParser {
         self.encoding_confidence.get() == EncodingConfidence::Tentative && !self.has_inserted_input.get()
     }
 
-    #[cfg(not(test))]
     pub(crate) fn encoding_confidence(&self) -> EncodingConfidence {
         self.encoding_confidence.get()
     }
 
-    #[cfg(not(test))]
     pub(crate) fn set_encoding_confidence(&self, confidence: EncodingConfidence) {
         self.encoding_confidence.set(confidence);
     }
 
     /// Records that the owner of the parser has appended all of the response body to its input stream.
-    #[cfg(not(test))]
     pub(crate) fn did_exhaust_streaming_body(&self) {
         self.streaming_body_is_exhausted.set(true);
     }
@@ -1579,7 +1565,6 @@ impl HtmlParser {
         self.with_tokenizer(|tokenizer| tokenizer.is_input_stream_closed())
     }
 
-    #[cfg(not(test))]
     pub(crate) fn append_to_input_stream(&self, input: Utf16View<'_>) {
         if input.is_empty() {
             return;
@@ -1587,18 +1572,15 @@ impl HtmlParser {
         self.with_tokenizer(|tokenizer| tokenizer.append_input(input));
     }
 
-    #[cfg(not(test))]
     pub(crate) fn close_input_stream(&self) {
         self.with_tokenizer(|tokenizer| tokenizer.set_input_stream_closed(true));
     }
 
     /// Has `owner` feed the parser, which keeps `owner` alive from now on.
-    #[cfg(not(test))]
     pub(crate) fn set_owner(&self, owner: &IncrementalDocumentParser) {
         self.owner.set(Some(NonNull::from(owner)));
     }
 
-    #[cfg(not(test))]
     fn owner(&self) -> Option<&IncrementalDocumentParser> {
         // SAFETY: The parser keeps its owner alive.
         self.owner.get().map(|owner| unsafe { owner.as_ref() })
@@ -1606,15 +1588,9 @@ impl HtmlParser {
 
     /// Changes the encoding of the input on the fly to `new_encoding`, if the parser's owner can, and returns whether
     /// it did.
-    #[cfg(not(test))]
     fn change_the_encoding_on_the_fly(&self, new_encoding: &str) -> bool {
         self.owner()
             .is_some_and(|owner| owner.change_the_encoding_on_the_fly(new_encoding))
-    }
-
-    #[cfg(test)]
-    fn change_the_encoding_on_the_fly(&self, _new_encoding: &str) -> bool {
-        false
     }
 
     /// # Safety
@@ -1732,7 +1708,6 @@ impl HtmlParser {
         // AD-HOC: A resume from a parser-blocking script also lands here, with the input byte stream still open when
         //         more bytes are on the way. The input retained for a late encoding declaration is only safe to drop
         //         once it closes.
-        #[cfg(not(test))]
         if self.is_input_stream_closed()
             && !self.notified_owner_of_parsing_complete.replace(true)
             && let Some(owner) = self.owner()
@@ -1846,7 +1821,8 @@ impl HtmlParser {
         self.increment_script_nesting_level();
 
         // Set the parser pause flag to true.
-        self.parser_pause_flag.set(true);
+        // INTEROP: Other engines run an SVG script like an HTML script, which leaves the flag alone, so that what it
+        //          writes with document.write() is parsed right away.
 
         // https://w3c.github.io/trusted-types/dist/spec/#setting-slot-values-from-parser
         // Set script's script text value to its child text content.
@@ -1884,13 +1860,19 @@ impl HtmlParser {
         self.parser_pause_flag.get()
     }
 
-    fn schedule_resume_check(&self) {
+    /// Checks whether the parser can resume after a parser-blocking script once the script is ready, if the parser is
+    /// paused for one.
+    pub(super) fn schedule_resume_check(&self) {
         if self.resume_check_pending.get() || !self.parser_pause_flag.get() {
             return;
         }
         self.resume_check_pending.set(true);
-        // SAFETY: The parser is a live cell.
-        unsafe { web_html_parser_defer_resume_check(self) };
+        // SAFETY: The parser is a live cell, and no task outlives the heap.
+        let parser = unsafe { ForeignCellRoot::new(NonNull::from(self).cast()) };
+        CoreEventLoop::current().deferred_invoke_local(move || {
+            // SAFETY: The root was made from the parser, and keeps it alive.
+            unsafe { parser.cell().cast::<Self>().as_ref() }.run_resume_check();
+        });
     }
 
     fn run_resume_check(&self) {
@@ -2018,7 +2000,6 @@ impl HtmlParser {
         //         anything unconsumed. IncrementalDocumentParser pushes decoded characters instead and withholds bytes
         //         whose encoding is still in question while the tokenizer is stopped; this hands them over, and can
         //         pause us again.
-        #[cfg(not(test))]
         if !self.parser_pause_flag.get()
             && let Some(owner) = self.owner()
         {
@@ -2206,9 +2187,20 @@ pub(crate) fn set_document_encoding(document: NodeRef, encoding: &str) {
 }
 
 /// https://dom.spec.whatwg.org/#concept-document-mode
-pub(crate) fn set_document_mode(_: &mut MainThread<'_>, document: NodeRef, mode: RustFfiHtmlQuirksMode) {
-    // SAFETY: The document is live.
-    unsafe { web_dom_document_set_mode(document.cell(), mode) };
+pub(crate) fn set_document_mode(main_thread: &mut MainThread<'_>, document: NodeRef, mode: QuirksMode) {
+    let core = document.document_core();
+    if core.mode() == mode {
+        return;
+    }
+    core.set_mode(mode);
+
+    // Quirks mode changes how id and class selectors match, so cached query results must not survive it.
+    bump_dom_tree_version(main_thread, document);
+
+    // The data that new elements can adopt holds declarations of style attributes parsed in the old mode.
+    drop_shared_element_data(main_thread, document);
+
+    document_mode_changed(document);
 }
 
 pub(crate) fn set_document_source(document: NodeRef, source: &ak::Utf16String) {
@@ -2224,7 +2216,6 @@ fn scripting_mode_for(main_thread: &mut MainThread<'_>, document: NodeRef) -> Pa
 }
 
 /// Creates a parser of `document` whose input stream is open, and empty, and associates it with the document.
-#[cfg(not(test))]
 pub(crate) fn create_parser_with_open_input_stream(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
@@ -2243,7 +2234,6 @@ pub(crate) fn create_parser_with_open_input_stream(
 }
 
 /// Creates a parser of `document` whose input is `input`, the bytes of a resource, and associates it with the document.
-#[cfg(not(test))]
 pub(crate) fn create_parser_with_uncertain_encoding(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
@@ -2260,11 +2250,7 @@ pub(crate) fn create_parser_with_uncertain_encoding(
             transport_layer_charset.map(str::as_bytes),
             None,
         );
-        let confidence = match sniffed.confidence {
-            SniffedEncodingConfidence::Certain => EncodingConfidence::Certain,
-            SniffedEncodingConfidence::Tentative => EncodingConfidence::Tentative,
-        };
-        (sniffed.encoding, confidence)
+        (sniffed.encoding, sniffed.confidence)
     };
 
     let decoder = Encoding::for_label(encoding.as_bytes()).expect("the encoding is one of the Encoding Standard");
@@ -2286,7 +2272,6 @@ pub(crate) fn create_parser_with_uncertain_encoding(
 
 /// Creates a parser as create_parser_with_uncertain_encoding() does, for a resource whose transport layer specifies no
 /// character encoding.
-#[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_html_parser_create_with_uncertain_encoding(
     document: EntryNode<'_>,
@@ -2348,7 +2333,7 @@ fn begin_fragment(
     root: NodeRef,
     root_insertion_target: NodeRef,
     context: NodeRef,
-    document_quirks_mode: RustFfiHtmlQuirksMode,
+    document_quirks_mode: QuirksMode,
 ) {
     // 19. Set the HTML parser's form element pointer to the nearest node to context that is a form element (going
     //     straight up the ancestor chain, and including the element itself, if it is a form element), if any. (If
@@ -2474,6 +2459,41 @@ pub(crate) fn parse_html_fragment(
     target: NodeRef,
     input: Utf16View<'_>,
     allow_declarative_shadow_roots: bool,
+    scripting_mode: ParserScriptingMode,
+    allow_fast_path: bool,
+    configuration: Option<Box<SanitizerConfiguration>>,
+) -> NodeRef {
+    let has_configuration = configuration.is_some();
+    let document = target.document();
+
+    // NB: Steps 1 to 21 are in parse_html_fragment_without_adopting().
+    let fragment = parse_html_fragment_without_adopting(
+        main_thread,
+        target,
+        input,
+        allow_declarative_shadow_roots,
+        scripting_mode,
+        allow_fast_path,
+        configuration,
+    );
+
+    // 22. Adopt fragment into target's node document.
+    // NB: Without a sanitizer configuration, the fragment is already in the target's node document.
+    if has_configuration {
+        adopt(main_thread, fragment, document);
+    }
+
+    // 23. Return fragment.
+    fragment
+}
+
+/// Steps 1 to 21 of parsing HTML fragments. With a sanitizer configuration, the fragment is in a temporary document until
+/// the caller adopts it.
+pub(crate) fn parse_html_fragment_without_adopting(
+    main_thread: &mut MainThread<'_>,
+    target: NodeRef,
+    input: Utf16View<'_>,
+    allow_declarative_shadow_roots: bool,
     mut scripting_mode: ParserScriptingMode,
     allow_fast_path: bool,
     configuration: Option<Box<SanitizerConfiguration>>,
@@ -2517,16 +2537,12 @@ pub(crate) fn parse_html_fragment(
         true => {
             let document = create_document_for_fragment_parsing(main_thread, context_document);
             document.document_core().add_flags(DOCUMENT_IS_HTML_DOCUMENT);
-            copy_document_mode(main_thread, document, context_document);
+            set_document_mode(main_thread, document, context_document.document_core().mode());
             document
         }
     };
 
-    // NB: Tree construction treats limited-quirks mode as it does no-quirks mode.
-    let context_document_mode = match context_document.document_core().in_quirks_mode() {
-        true => RustFfiHtmlQuirksMode::Yes,
-        false => RustFfiHtmlQuirksMode::No,
-    };
+    let context_document_mode = context_document.document_core().mode();
 
     // 8. If contextDocument's scripting is disabled, then set scriptingMode to Disabled.
     if hooks::scripting_is_disabled(main_thread, context_document) {
@@ -2553,7 +2569,7 @@ pub(crate) fn parse_html_fragment(
     );
     // NB: Nothing else keeps the parser alive while the algorithm runs.
     // SAFETY: The parser is a live cell of the heap of the main thread, and the root is dropped before this returns.
-    let _parser_root = unsafe { libgc_api::ForeignCellRoot::new(parser.cast()) };
+    let _parser_root = unsafe { ForeignCellRoot::new(parser.cast()) };
     // SAFETY: The root keeps the parser alive.
     let parser = unsafe { parser.as_ref() };
     parser
@@ -2617,13 +2633,6 @@ pub(crate) fn parse_html_fragment(
     //     stream.
     parser.run_until_completion(false);
 
-    // 22. Adopt fragment into target's node document.
-    // NB: Without a sanitizer configuration, the fragment is already in the target's node document.
-    if has_configuration {
-        adopt(main_thread, fragment, target.document());
-    }
-
-    // 23. Return fragment.
     fragment
 }
 
@@ -2694,19 +2703,6 @@ pub extern "C" fn rust_html_parser_run(parser: &HtmlParser) {
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_html_parser_run_and_record_source(parser: &HtmlParser) {
     parser.run_and_record_source();
-}
-
-/// Checks whether the parser can resume after a parser-blocking script once the script is ready, if the parser is
-/// paused for one.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_parser_schedule_resume_check(parser: &HtmlParser) {
-    parser.schedule_resume_check();
-}
-
-/// The deferred invocation that web_html_parser_defer_resume_check() asks for.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_parser_run_resume_check(parser: &HtmlParser) {
-    parser.run_resume_check();
 }
 
 /// https://html.spec.whatwg.org/multipage/parsing.html#abort-a-parser

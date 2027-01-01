@@ -62,7 +62,7 @@ impl CppDocument {
     }
 
     /// https://drafts.csswg.org/css-view-transitions-1/#document-active-view-transition
-    pub(super) fn active_view_transition(&self) -> Option<Ref<ViewTransition>> {
+    pub(crate) fn active_view_transition(&self) -> Option<Ref<ViewTransition>> {
         self.view_transitions()
             .and_then(|view_transitions| view_transitions.active_view_transition.get())
     }
@@ -113,7 +113,7 @@ impl CppDocument {
     }
 
     // https://drafts.csswg.org/css-view-transitions-1/#perform-pending-transition-operations
-    fn perform_pending_transition_operations(&self, vm: &Vm) {
+    pub(crate) fn perform_pending_transition_operations(&self, vm: &Vm) {
         // To perform pending transition operations given a Document document, perform the following steps:
 
         // 1. If document’s active view transition is not null, then:
@@ -132,7 +132,7 @@ impl CppDocument {
             // NB: The pseudo-elements of an animating transition change from frame to frame, whatever else asks for a
             //     rendering update, and the next one handles the next frame of the transition.
             if active_view_transition.phase() == Phase::Animating {
-                self.request_rendering_update();
+                self.request_rendering_update(vm);
             }
         }
     }
@@ -254,11 +254,6 @@ pub(crate) fn active_view_transition(
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_document_has_active_view_transition(document: &LentCppCell<cpp_class::Document>) -> bool {
     CppDocument::from_lent(document).active_view_transition().is_some()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_document_perform_pending_transition_operations(document: &LentCppCell<cpp_class::Document>) {
-    CppDocument::from_lent(document).perform_pending_transition_operations(Vm::of_this_thread());
 }
 
 /// Skips the active view transition of the document, if it has one, as its document element is about to be removed.

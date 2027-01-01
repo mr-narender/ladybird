@@ -224,6 +224,7 @@ if (NOT WIN32)
         TestImageDecoderIsolation.cpp
         TestInputMethodState.cpp
         TestInspectDOMTree.cpp
+        TestKeyEventDocuments.cpp
         TestLinkHoverStatus.cpp
         TestLocalFileNavigation.cpp
         TestMessagesToUnloadedPage.cpp
@@ -236,6 +237,8 @@ if (NOT WIN32)
         TestPictureInPictureUserActivation.cpp
         TestPictureInPictureWindowControls.cpp
         TestPictureInPictureWindowLifetime.cpp
+        TestPlacementPolicy.cpp
+        TestProcessPlacement.cpp
         TestRendererAllocatedIds.cpp
         TestRendererAttentionClaims.cpp
         TestRendererClipboardFormats.cpp

@@ -24,7 +24,7 @@ use crate::css::property_metadata::property_id;
 use crate::dom::bindings::{OnMainThread, main_thread_and_node};
 use crate::dom::cssom_view::bounding_client_rect_of;
 use crate::dom::dispatch::{ListenerSteps, hooks as event_hooks, listen_for_events};
-use crate::dom::element::set_class;
+use crate::dom::element::{set_class, set_inline_style_property};
 use crate::dom::element_factory::{CreatedElementName, create_html_element};
 use crate::dom::entry_node::EntryNode;
 use crate::dom::event::EventRef;
@@ -378,7 +378,7 @@ fn progress_along_element(main_thread: &mut MainThread<'_>, element: NodeRef, vi
 
 fn set_length_percentage(main_thread: &mut MainThread<'_>, element: NodeRef, property: u16, fraction: f64) {
     let value = Utf16String::from_utf8(&format!("{}%", format_f64(fraction * 100.0)));
-    hooks::set_inline_style_property(main_thread, element, property, Some(&value));
+    set_inline_style_property(main_thread, element, property, Some(&value));
 }
 
 /// A new div element with the class `class`, as the last child of `parent`.
@@ -728,7 +728,7 @@ impl Controls {
             let element = previous.next_sibling().unwrap_or_else(|| {
                 let element = append_div(main_thread, track, "timeline-buffered");
                 let block = Utf16String::from_ascii(b"block");
-                hooks::set_inline_style_property(main_thread, element, property_id::DISPLAY, Some(&block));
+                set_inline_style_property(main_thread, element, property_id::DISPLAY, Some(&block));
                 element
             });
             if shown_ranges.get(index) != Some(&(left, width)) {
@@ -875,7 +875,7 @@ impl Controls {
                 b"none"
             };
             let display = Utf16String::from_ascii(display);
-            hooks::set_inline_style_property(main_thread, placeholder, property_id::DISPLAY, Some(&display));
+            set_inline_style_property(main_thread, placeholder, property_id::DISPLAY, Some(&display));
         }
     }
 
@@ -1106,11 +1106,17 @@ pub(crate) fn set_showing_statistics(main_thread: &mut MainThread<'_>, host: Nod
     }
 }
 
-/// Notes whether the user uses the browser's controls over the Picture-in-Picture window whose player `player` is.
+/// Notes whether the user uses the browser's controls over the Picture-in-Picture window that shows `document`.
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_html_media_set_picture_in_picture_window_controls_in_use(player: EntryNode<'_>, in_use: bool) {
-    let (mut main_thread, player) = player.enter();
-    if let Some(controls) = controls_of(player).filter(Controls::is_picture_in_picture_player) {
+pub extern "C" fn rust_html_set_picture_in_picture_window_controls_in_use(document: EntryNode<'_>, in_use: bool) {
+    let (mut main_thread, document) = document.enter();
+    // NB: The document of the window holds one player.
+    let player_controls = document
+        .descendants()
+        .filter(|node| node.class_id().is_a(NodeClassId::HTMLMediaElement))
+        .filter_map(controls_of)
+        .find(Controls::is_picture_in_picture_player);
+    if let Some(controls) = player_controls {
         controls.state.picture_in_picture_window_controls_in_use.set(in_use);
         controls.show(&mut main_thread);
     }

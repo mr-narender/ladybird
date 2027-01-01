@@ -56,7 +56,6 @@ public:
     void did_make_link_to_highlight(Optional<URL::URL>);
 
     void set_state(Hub::ViewState);
-    void set_initial_state(Hub::ViewState state) { set_state(move(state)); }
 
     void did_update_zoom() { update_zoom(); }
 
@@ -168,6 +167,7 @@ public:
     void update_system_theme(Core::AnonymousBuffer const& theme) { HubConnection::the().async_view_set_system_theme(view_id(), theme); }
 
     NonnullRefPtr<Core::Promise<ByteString>> selected_text();
+    void run_command_for_document(Web::HTML::CrossProcessId document_id, WebView::DocumentCommand);
     void copy_selection() const { HubConnection::the().async_view_copy_selection(view_id()); }
     void cut_selection() const { HubConnection::the().async_view_cut_selection(view_id()); }
     void paste(Web::Clipboard::PasteMode mode) const { HubConnection::the().async_view_paste(view_id(), mode); }

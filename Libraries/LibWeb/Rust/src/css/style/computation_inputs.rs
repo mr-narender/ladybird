@@ -9,6 +9,8 @@
 use super::bridge::{
     FfiCustomFunctionEntry, FfiDocumentStyleComputationInputs, FfiHostHandle, FfiStyleSheetResourceContextEntry,
 };
+use super::document_style::supported_color_scheme_codes;
+use super::font_computer::font_computer_hooks;
 use super::non_author_sheets::{NonAuthorOrigin, non_author_sheets};
 use super::rule_cache::add_custom_functions_of_scope;
 use super::scope_sheets::{
@@ -16,20 +18,15 @@ use super::scope_sheets::{
     with_rule_cache,
 };
 use super::sheet_input::{host_of, style_resource_base_url};
-use super::style_computer::media_features_for_style_update;
+use super::style_computer::{media_features_for_style_update, preferred_color_scheme};
 use crate::css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag};
 use crate::dom::dispatch::document_with_api_base_url;
+use crate::dom::document::device_pixels_per_css_pixel_for_style;
 use crate::dom::document_shadow_roots::shadow_roots;
-use crate::dom::entry_node::EntryNode;
-use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::fast_hash::FastSet;
+use crate::stage::MainThread;
 use std::sync::Arc;
-
-unsafe extern "C" {
-    /// Fills in the inputs that C++ keeps of `document`, which `inputs` borrows from until the document changes.
-    fn web_css_fill_document_computation_inputs(document: &NodeCell, inputs: &mut FfiDocumentStyleComputationInputs);
-}
 
 /// The resource contexts of the document's style sheets as the last transaction was lent them, and what they were
 /// collected against. A document can have a shadow root, and a sheet, per element, so they are collected again only once
@@ -105,7 +102,7 @@ impl StyleSheetResourceContexts {
 /// Whether a style scope of `document` holds a `@starting-style` rule, without which every element's starting style is
 /// its after-change style.
 // OPTIMIZATION: Only a change to the document's style sheets or shadow roots moves the answer.
-fn has_starting_style_rules(document: NodeRef) -> bool {
+pub(crate) fn has_starting_style_rules(document: NodeRef) -> bool {
     let memo = host_of(document).engine_memo();
     let generation = Some(document.document_core().style_sheet_set_generation());
     if memo.starting_style_rules_checked_generation.replace(generation) != generation {
@@ -128,15 +125,7 @@ fn has_starting_style_rules(document: NodeRef) -> bool {
     memo.document_has_starting_style_rules.get()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_document_has_starting_style_rules(document: EntryNode<'_>) -> bool {
-    let (_, document) = document.enter();
-    has_starting_style_rules(document)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_document_has_size_dependent_starting_style(document: EntryNode<'_>) -> bool {
-    let (_, document) = document.enter();
+pub(crate) fn has_size_dependent_starting_style(document: NodeRef) -> bool {
     has_starting_style_rules(document)
         && host_of(document)
             .engine_memo()
@@ -169,7 +158,7 @@ pub(super) struct LentComputationInputs {
 
 /// Gathers the computation inputs of `document` for the call that takes them, which must come before anything changes
 /// the document.
-pub(super) fn gather_computation_inputs(document: NodeRef) -> LentComputationInputs {
+pub(super) fn gather_computation_inputs(main_thread: &mut MainThread<'_>, document: NodeRef) -> LentComputationInputs {
     let host = host_of(document);
     let memo = host.engine_memo();
     publish_rule_caches_of_document(document);
@@ -221,11 +210,26 @@ pub(super) fn gather_computation_inputs(document: NodeRef) -> LentComputationInp
     memo.last_style_update_has_starting_style_rules
         .set(has_starting_style_rules);
 
-    let mut inputs = FfiDocumentStyleComputationInputs {
+    let supported_schemes = supported_color_scheme_codes(document);
+    let supported_schemes_of_list = supported_schemes.as_deref().unwrap_or_default();
+    let mut document_supported_scheme_codes = [0; 4];
+    document_supported_scheme_codes[..supported_schemes_of_list.len()].copy_from_slice(supported_schemes_of_list);
+    let base_url = document.document_object().borrow_base_url();
+    let base_url = base_url.as_str();
+
+    let inputs = FfiDocumentStyleComputationInputs {
         content_blocker_sheet: host.non_author_sheets().content_blocker_sheet(),
         in_quirks_mode: document.document_core().in_quirks_mode(),
         viewport_width: viewport_size.width,
         viewport_height: viewport_size.height,
+        device_pixels_per_css_pixel: device_pixels_per_css_pixel_for_style(document),
+        font_environment_generation: (font_computer_hooks(main_thread).environment_generation)(document.cell()),
+        preferred_color_scheme: preferred_color_scheme(document),
+        has_document_supported_schemes: supported_schemes.is_some(),
+        document_supported_scheme_count: supported_schemes_of_list.len() as u8,
+        document_supported_scheme_codes,
+        document_base_url: FfiHostHandle::from_pointer(base_url.as_ptr().cast()),
+        document_base_url_length: base_url.len(),
         style_sheet_resource_contexts: FfiHostHandle::from_pointer(contexts.entries.as_ptr().cast()),
         style_sheet_resource_context_count: contexts.entries.len(),
         style_sheet_resource_contexts_version: contexts.version,
@@ -237,10 +241,7 @@ pub(super) fn gather_computation_inputs(document: NodeRef) -> LentComputationInp
         custom_functions: FfiHostHandle::from_pointer(custom_functions.as_ptr().cast()),
         custom_function_count: custom_functions.len(),
         has_starting_style_rules,
-        ..Default::default()
     };
-    // SAFETY: The document is live.
-    unsafe { web_css_fill_document_computation_inputs(document.cell(), &mut inputs) };
     LentComputationInputs {
         inputs,
         _custom_functions: custom_functions,

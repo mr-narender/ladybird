@@ -9,7 +9,7 @@ use crate::dom::layout_invalidation::{LayoutUpdateReason, set_needs_layout_updat
 use std::sync::Arc;
 
 use libgfx_rust::WindingRule;
-use libgfx_rust::path::{Path, PathVertex, StrokeStyle};
+use libgfx_rust::path::{Path, StrokeStyle};
 
 use crate::css::css_enums::fill_rule;
 use crate::css::css_pixels::{CssPixels, FfiCssPixelSize};
@@ -17,7 +17,7 @@ use crate::css::style::bridge::{ElementRecordDemand, declared_only_record};
 use crate::css::style::engine_calls::answer_element_record_demand;
 use crate::css::style::pipeline::Record;
 use crate::css::style::reaction_application::FfiStyleUpdateMode;
-use crate::css::style::scope_sheets::layout_node_arena_host;
+use crate::css::style::sheet_input::host_of;
 use crate::css::style::style_update::{update_style, update_style_for_element};
 use crate::dom::abstract_element::AbstractElement;
 use crate::dom::bindings::main_thread_and_node;
@@ -25,13 +25,15 @@ use crate::dom::cssom_view::forced_read;
 use crate::dom::dispatch::document_with_api_base_url;
 use crate::dom::document::UpdateLayoutReason;
 use crate::dom::node::NodeCell;
+use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
 use crate::dom::svg_graphics_element::{outermost_svg_element, transform_to_outermost_svg};
 use crate::layout::StyleValues;
-use crate::layout::svg_formatting_context::{SvgAttributeFacts, measure_shape};
+use crate::layout::svg_formatting_context::{SvgAttributeFacts, measure_shape, path_commands};
 use crate::stage::{MainThread, OnMainThread};
+use crate::svg::ParsedPath;
 use crate::svg::referrers::followed_shape_changed;
 use crate::svg::stroke_style::{StrokeSpace, percentage_basis, svg_stroke_style_for_percentage_basis};
 use crate::svg::svg_length_value::{update_layout_for_viewport_size, viewport_size};
@@ -54,7 +56,7 @@ fn style_of(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Arc<Re
     if let Some(node) = element.style_node_id()
         && !document.document_core().created_for_appropriate_template_contents()
     {
-        let host = layout_node_arena_host(document, true)?;
+        let host = host_of(document);
         let read = host.begun_read_of_script_call(forced_read());
         return answer_element_record_demand(host, read, node, ElementRecordDemand::ElementRead);
     }
@@ -62,7 +64,7 @@ fn style_of(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Arc<Re
     // NB: The engine of the window's document owns that document from its first style update, which may not have run.
     let style_document = document_with_api_base_url(document);
     update_style(main_thread, style_document);
-    let host = layout_node_arena_host(style_document, true)?;
+    let host = host_of(style_document);
     let read = host.begun_read_of_script_call(forced_read());
     declared_only_record(main_thread, host, read, style_document.style_node_id()?, element)
 }
@@ -91,9 +93,19 @@ fn measure_geometry<R>(
     ))
 }
 
+/// Reads the equivalent path of the shape `element`, and the commands that give it if it is a path element.
 /// https://svgwg.org/svg2-draft/paths.html#TermEquivalentPath
-pub(crate) fn equivalent_path_vertices(main_thread: &mut MainThread<'_>, element: NodeRef) -> Vec<PathVertex> {
-    measure_geometry(main_thread, element, |_, path, _, _| path.vertices()).unwrap_or_default()
+pub(crate) fn equivalent_path<R>(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    read: impl FnOnce(&Path, Option<&ParsedPath>) -> R,
+) -> Option<R> {
+    measure_geometry(main_thread, element, |_, path, style, _| {
+        let commands = (element.class_id() == NodeClassId::SVGPathElement)
+            .then(|| path_commands(style))
+            .flatten();
+        read(path, commands)
+    })
 }
 
 pub fn svg_geometry_element_fill_contains(cx: impl OnMainThread, element: &NodeCell, x: f32, y: f32) -> Option<bool> {

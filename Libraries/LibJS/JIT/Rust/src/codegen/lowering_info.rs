@@ -329,7 +329,9 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         | Op::SetLexicalEnvironment
         | Op::SetLexicalAndVariableEnvironment
         | Op::LeavePrivateEnvironment
-        | Op::IsCallable => plain,
+        | Op::IsCallable
+        | Op::LoadDefaultPropertyCount
+        | Op::GetPrototypeOf { .. } => plain,
         // The function, besides the scratch register.
         Op::KeepOwnEnvironments => plain.with_temps(1),
         Op::ToBoolean => LoweringInfo {
@@ -529,7 +531,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         },
         Op::CheckNoAlias => plain,
         Op::CheckIdentityComparable => plain,
-        Op::CheckObject | Op::CheckObjectOrNull => plain,
+        Op::CheckString | Op::CheckObject | Op::CheckObjectOrNull => plain,
         // The function object.
         Op::CheckClosure { .. } => plain.with_temps(1),
         Op::LoadFunctionEnvironment { .. } | Op::CheckValue { .. } => plain,
@@ -623,8 +625,11 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         Op::CallFloat64Function { .. } | Op::Float64Compare { .. } => plain,
         Op::Float64ToInt32 | Op::Float64ToUint8Clamped | Op::CheckFloat64Int32 => plain,
         Op::Uint32ToFloat64 | Op::StringAddress | Op::StringLength | Op::LoadStringCodeUnit => plain,
+        // A wide string can need the first unit and its address at once.
+        Op::LoadStringCodePoint => plain.with_temps(1),
         Op::SingleCharacterString => plain,
-        Op::SameValue | Op::StrictlyEquals { .. } | Op::StringOrder => plain.saving_registers(),
+        Op::SameValue => plain.with_temps(1).saving_registers(),
+        Op::StrictlyEquals { .. } | Op::StringOrder => plain.saving_registers(),
         // Both string addresses, then their storage words.
         Op::StringEqualsValue { short_string, .. } if *short_string != 0 => plain.with_temps(1).saving_registers(),
         Op::StringsEqual { .. } | Op::StringEqualsValue { .. } => plain.with_temps(2).saving_registers(),
@@ -636,7 +641,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         // The object's elements.
         Op::LoadElementsCapacity | Op::PopElement => plain.with_temps(1),
         Op::AppendElement => plain.with_immediate(2).with_temps(1),
-        Op::CallArrayPush | Op::CallStoreHoleyElement | Op::OpenArrayIteration => plain.saving_registers(),
+        Op::CallArrayPush | Op::CallStoreIndexedElement | Op::OpenArrayIteration => plain.saving_registers(),
         // The receiver, its shape or an object of its prototype chain, and the keys.
         Op::OpenPropertyIteration => plain.with_temps(3).saving_registers(),
         Op::LoadArrayIteratorArray | Op::LoadArrayIteratorIndex => plain,
@@ -683,6 +688,7 @@ pub(super) fn zero_extends_int32_output(op: &Op) -> bool {
             | Op::LoadElementsCapacity
             | Op::LoadElementsLength
             | Op::LoadStringCodeUnit
+            | Op::LoadStringCodePoint
             | Op::LoadTypedArrayLength
             | Op::StringLength
             | Op::Uint32Min
@@ -703,10 +709,11 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         | BranchCondition::ElementsKind(_)
         | BranchCondition::IndexInBounds
         | BranchCondition::IndexInBothBounds
+        | BranchCondition::PlainNamedObject(_)
         | BranchCondition::MagicalLength
         | BranchCondition::Extensible
         | BranchCondition::OrdinaryIsExtensible
-        | BranchCondition::ArrayIterator
+        | BranchCondition::ArrayIterator(_)
         | BranchCondition::ProxyObject
         | BranchCondition::DataView
         | BranchCondition::TypedArray
@@ -714,11 +721,11 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         | BranchCondition::Shape(_)
         | BranchCondition::Float64(_)
         | BranchCondition::Int32Value
+        | BranchCondition::Int32Payload
         | BranchCondition::Int32OrBoolean
         | BranchCondition::Double
         | BranchCondition::String
-        | BranchCondition::HtmlDdaObject
-        | BranchCondition::ResolvedString => plain,
+        | BranchCondition::HtmlDdaObject => plain,
         // NB: Comparisons take a constant right-hand side as an immediate.
         BranchCondition::Int32(_) | BranchCondition::Int32Test { .. } | BranchCondition::TaggedEquals { .. } => {
             plain.with_immediate(1)
@@ -727,7 +734,7 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         BranchCondition::Date => plain.with_temps(1),
         BranchCondition::HoleFillableArray => plain,
         // The object's prototypes.
-        BranchCondition::PlainArrayPrototypeChain => plain.with_temps(1),
+        BranchCondition::NoInheritedElements => plain.with_temps(1),
         // The object's shape.
         BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties => plain.with_temps(1),
         // The function object.

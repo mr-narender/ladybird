@@ -16,23 +16,22 @@ use core::ptr::NonNull;
 
 use libgc_api::Trace;
 
-use super::cssom_view::scroll_offset_host;
 use super::element_core::ELEMENT_MAY_HAVE_SYNTHETIC_PSEUDO_ELEMENTS;
 use super::element_core::InstalledStyleField;
 use super::entry_node::EntryNode;
 use super::layout_invalidation::publish_dom_paint_facts;
 use super::node_core::ElementMember;
 use super::node_ref::NodeRef;
-use super::node_ref::RawNullableNodeRef;
 use super::rare_extras::ensure_rare_extras;
 use super::rare_extras::rare_extras;
-use crate::css::css_pixels::{CssPixelPoint, FfiCssPixelPoint};
+use crate::css::css_pixels::CssPixelPoint;
 use crate::css::selector::PseudoElementType;
 use crate::css::style::bridge::FIRST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND;
 use crate::css::style::bridge::LAST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND;
 use crate::css::style::element_facts::ELEMENT_FACTS_ALL;
 use crate::css::style::element_facts::record_element_facts;
 use crate::css::style::pipeline::Record;
+use crate::css::style::sheet_input::host_of;
 use crate::layout::layout_changes;
 use crate::layout::node_data::GENERATED_FOR_LAST_SYNTHETIC;
 use crate::stage::MainThread;
@@ -56,8 +55,8 @@ impl Drop for SyntheticPseudoElement {
 #[derive(Default)]
 pub(crate) struct PseudoElements {
     // NB: An element has few synthetic pseudo-elements, usually ::before or ::after, so they are kept in a short list
-    //     searched in order. They are boxed because C++ points at the style of one while others are made, and none is
-    //     removed.
+    //     searched in order. They are boxed because a style update points at the style of one while others are made, and
+    //     none is removed.
     synthetic: RefCell<Vec<(u8, Box<SyntheticPseudoElement>)>>,
     /// The elements that the element-reference pseudo-elements stand for, by their numbers.
     referenced_elements: OnceCell<Box<[ElementMember; ELEMENT_REFERENCE_COUNT]>>,
@@ -197,23 +196,22 @@ pub(crate) fn clear_element_reference_pseudo_elements(element: NodeRef) {
 }
 
 /// Publishes `offset` to the layout, which holds it for the box a build binds to the pseudo-element.
-fn publish_scroll_offset(main_thread: &MainThread<'_>, element: NodeRef, pseudo_element: u8, offset: CssPixelPoint) {
+fn publish_scroll_offset(element: NodeRef, pseudo_element: u8, offset: CssPixelPoint) {
     let Some(style_node) = element.style_node_id() else {
         return;
     };
-    if let Some(host) = scroll_offset_host(main_thread, element, offset) {
-        layout_changes::set_pseudo_element_scroll_offset(host, style_node, pseudo_element + 1, offset);
-    }
+    let host = host_of(element.document());
+    layout_changes::set_pseudo_element_scroll_offset(host, style_node, pseudo_element + 1, offset);
 }
 
-pub(super) fn publish_scroll_offsets(main_thread: &MainThread<'_>, element: NodeRef) {
+pub(super) fn publish_scroll_offsets(element: NodeRef) {
     let Some(elements) = pseudo_elements(element) else {
         return;
     };
     for (pseudo_element, synthetic) in elements.synthetic.borrow().iter() {
         let offset = synthetic.scroll_offset.get();
         if !offset.is_zero() {
-            publish_scroll_offset(main_thread, element, *pseudo_element, offset);
+            publish_scroll_offset(element, *pseudo_element, offset);
         }
     }
 }
@@ -238,12 +236,6 @@ pub(crate) fn synthetic_pseudo_elements(element: NodeRef) -> impl Iterator<Item 
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_synthetic_pseudo_elements(element: EntryNode<'_>) -> u32 {
-    let (_, element) = element.enter();
-    synthetic_pseudo_element_bits(element)
-}
-
 /// The style of the synthetic pseudo-element `pseudo_element` of `element`, which it is given if it has none yet.
 pub(super) fn ensure_synthetic_pseudo_element<'a>(
     main_thread: &mut MainThread<'_>,
@@ -263,59 +255,27 @@ pub(super) fn ensure_synthetic_pseudo_element<'a>(
     &synthetic.installed_style
 }
 
-/// The style of the pseudo-element `pseudo_element` of `element`, or null if it has no such pseudo-element.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_pseudo_element_style(
-    element: EntryNode<'_>,
-    pseudo_element: u8,
-) -> Option<NonNull<InstalledStyleField>> {
-    let (_, element) = element.enter();
-    installed_style(element, pseudo_element).map(NonNull::from)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_referenced_element(
-    element: EntryNode<'_>,
-    pseudo_element: u8,
-) -> RawNullableNodeRef {
-    let (_, element) = element.enter();
-    referenced_element(element, pseudo_element).into()
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_dom_element_associated_shadow_host_pseudo_element_plus_one(element: EntryNode<'_>) -> u8 {
     let (_, element) = element.enter();
     associated_shadow_host_pseudo_element_plus_one(element)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_pseudo_element_scroll_offset(
-    element: EntryNode<'_>,
-    pseudo_element: u8,
-    offset: &mut FfiCssPixelPoint,
-) {
-    let (_, element) = element.enter();
-    *offset = synthetic_pseudo_element(element, pseudo_element)
+/// What the synthetic pseudo-element `pseudo_element` of `element` has scrolled to.
+pub(super) fn scroll_offset(element: NodeRef, pseudo_element: u8) -> CssPixelPoint {
+    synthetic_pseudo_element(element, pseudo_element)
         .map_or_else(CssPixelPoint::default, |synthetic| synthetic.scroll_offset.get())
-        .into();
 }
 
 /// Stores what the synthetic pseudo-element `pseudo_element` of `element` has scrolled to. Returns whether that changed
 /// it.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_store_pseudo_element_scroll_offset(
-    element: EntryNode<'_>,
-    pseudo_element: u8,
-    offset: FfiCssPixelPoint,
-) -> bool {
-    let (main_thread, element) = element.enter();
-    let offset = offset.into();
+pub(super) fn store_scroll_offset(element: NodeRef, pseudo_element: u8, offset: CssPixelPoint) -> bool {
     let Some(synthetic) = synthetic_pseudo_element(element, pseudo_element) else {
         return false;
     };
     if synthetic.scroll_offset.replace(offset) == offset {
         return false;
     }
-    publish_scroll_offset(&main_thread, element, pseudo_element, offset);
+    publish_scroll_offset(element, pseudo_element, offset);
     true
 }

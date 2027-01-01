@@ -36,9 +36,7 @@ use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{
     Ref, allocate, cell_from_abi, interface_cell, realm_of_node_document, settings_object_of_node_document,
 };
-use crate::bindings::services::{
-    web_bindings_a_require_trusted_types_for_directive_was_made, web_bindings_element_attribute_map,
-};
+use crate::bindings::services::web_bindings_a_require_trusted_types_for_directive_was_made;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::css::css::{
@@ -47,7 +45,7 @@ use crate::css::css::{
 };
 use crate::css::style_property_map_read_only::StylePropertyMapReadOnly;
 use crate::dom::dom_token_list::{DOMTokenList, reflected_token_list};
-use crate::dom::named_node_map::NamedNodeMap;
+use crate::dom::named_node_map::{NamedNodeMap, make_attribute_map};
 use crate::dom::shadow_root::{ShadowRootMode, SlotAssignmentMode};
 use crate::geometry::dom_rect::DOMRect;
 use crate::geometry::dom_rect_list::DOMRectList;
@@ -508,18 +506,10 @@ pub(crate) fn set_attribute_ns(
     }
 }
 
-/// The start of the cell of the element's NamedNodeMap, which LibWeb makes first where the element has none.
+/// The start of the cell of the element's NamedNodeMap, which is made first where the element has none.
 #[inline(always)]
 fn attribute_map(this: &DomNode, cx: &BrandedCallContext<'_>) -> NonNull<c_void> {
-    dom_bindings::attribute_map(cx, this.cell()).unwrap_or_else(|| create_attribute_map(this))
-}
-
-#[cold]
-#[inline(never)]
-fn create_attribute_map(this: &DomNode) -> NonNull<c_void> {
-    // SAFETY: The node is a live element.
-    let map = unsafe { web_bindings_element_attribute_map(core::ptr::from_ref(this.cell()).cast_mut().cast()) };
-    NonNull::new(map).expect("LibWeb makes the NamedNodeMap of the element")
+    dom_bindings::attribute_map(cx, this.cell()).unwrap_or_else(|| make_attribute_map(this.cell()))
 }
 
 /// https://dom.spec.whatwg.org/#dom-element-attributes
@@ -608,28 +598,8 @@ pub(crate) fn shadow_root(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdl
     Ok(dom_bindings::open_shadow_root(cx, this.cell()).map(node_of))
 }
 
-/// The metrics of an element that web_dom_element_metric() reads, which C++ finds from the style.
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum ElementMetric {
-    ClientTop = 0,
-    ClientLeft = 1,
-    CurrentCSSZoom = 2,
-}
-
 use crate::page::fullscreen::{self, FullscreenRequester};
 use libweb_rust::dom::fullscreen::FullscreenRequestType;
-
-unsafe extern "C" {
-    fn web_dom_element_metric(element: *mut c_void, metric: ElementMetric) -> f64;
-}
-
-/// The metric of the element.
-#[inline(always)]
-fn element_metric(this: &DomNode, metric: ElementMetric) -> f64 {
-    // SAFETY: The node is a live element, and the bindings run on the main thread.
-    unsafe { web_dom_element_metric(NonNull::from(this.cell()).cast().as_ptr(), metric) }
-}
 
 /// The metric of the element that its boxes give, which is an HTML element for the metrics of HTMLElement.
 #[inline(always)]
@@ -689,15 +659,13 @@ pub(crate) fn scroll_height(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebI
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-clienttop
-pub(crate) fn client_top(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
-    // NB: C++ answers an int, which a double holds exactly.
-    Ok(element_metric(this, ElementMetric::ClientTop) as i32)
+pub(crate) fn client_top(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
+    long_layout_metric(this, cx, LayoutMetric::ClientTop)
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-clientleft
-pub(crate) fn client_left(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
-    // NB: C++ answers an int, which a double holds exactly.
-    Ok(element_metric(this, ElementMetric::ClientLeft) as i32)
+pub(crate) fn client_left(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
+    long_layout_metric(this, cx, LayoutMetric::ClientLeft)
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-clientwidth
@@ -711,8 +679,8 @@ pub(crate) fn client_height(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebI
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-currentcsszoom
-pub(crate) fn current_css_zoom(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
-    Ok(element_metric(this, ElementMetric::CurrentCSSZoom))
+pub(crate) fn current_css_zoom(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
+    Ok(libweb_rust::dom::cssom_view::element_current_css_zoom(cx, this.cell()))
 }
 
 /// https://dom.spec.whatwg.org/#dictdef-shadowrootinit

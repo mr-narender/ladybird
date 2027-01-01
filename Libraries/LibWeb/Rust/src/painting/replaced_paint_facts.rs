@@ -5,9 +5,7 @@
  */
 
 use crate::layout::replaced_sizing::SizeWithAspectRatio;
-use crate::painting::host::{
-    FfiCanvasPaintFacts, FfiFormControlPaintFacts, FfiNavigableContainerPaintFacts, FfiReplacedImagePaintFacts,
-};
+use crate::painting::host::{FfiCanvasPaintFacts, FfiFormControlPaintFacts, NavigableContainerPaintFacts};
 use crate::painting::image_content::ImageContent;
 use crate::painting::record::change_ticks::RowPaintChange;
 
@@ -52,20 +50,6 @@ impl Default for ImagePaintFacts {
     }
 }
 
-impl ImagePaintFacts {
-    /// # Safety
-    ///
-    /// `facts.frame` must be null or point to a live `Gfx::DecodedImageFrame`.
-    pub(crate) unsafe fn from_ffi(facts: &FfiReplacedImagePaintFacts) -> Self {
-        Self {
-            natural: SizeWithAspectRatio::from_ffi(&facts.natural),
-            content: unsafe { ImageContent::of_frame(facts.frame) },
-            preserve_aspect_ratio_align: facts.preserve_aspect_ratio_align,
-            preserve_aspect_ratio_meet_or_slice: facts.preserve_aspect_ratio_meet_or_slice,
-        }
-    }
-}
-
 /// Each replaced row's paint facts. A publication shares the table, so a write copies it only while
 /// a publication still holds it.
 pub(crate) type ReplacedPaintFactsTable =
@@ -75,7 +59,7 @@ pub(crate) type ReplacedPaintFactsTable =
 pub(crate) enum ReplacedPaintFacts {
     FormControl(FfiFormControlPaintFacts),
     Canvas(FfiCanvasPaintFacts),
-    NavigableContainer(FfiNavigableContainerPaintFacts),
+    NavigableContainer(NavigableContainerPaintFacts),
     Image(ImagePaintFacts),
     Video(VideoPaintFacts),
     FrameSet(std::sync::Arc<crate::css::style::tree::FrameSetLayout>),
@@ -124,7 +108,7 @@ impl ReplacedPaintFacts {
         }
     }
 
-    pub(crate) fn navigable_container(self) -> Option<FfiNavigableContainerPaintFacts> {
+    pub(crate) fn navigable_container(self) -> Option<NavigableContainerPaintFacts> {
         match self {
             Self::NavigableContainer(facts) => Some(facts),
             _ => None,

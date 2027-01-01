@@ -536,6 +536,7 @@ impl Op<'_> {
                 .never_empty(),
             Op::CheckNoAlias => OpInfo::pure(I::TAGGED_2).exiting(ExitKind::Hoisted),
             Op::CheckIdentityComparable => OpInfo::check(ExitKind::BadType, I::TAGGED_2),
+            Op::CheckString => OpInfo::check(ExitKind::BadType, I::TAGGED).never_empty(),
             Op::CheckObject => OpInfo::check(ExitKind::NotObject, I::TAGGED).never_empty(),
             Op::CheckObjectOrNull => OpInfo::check(ExitKind::BadType, I::TAGGED).never_empty(),
             Op::CheckClosure { .. } => OpInfo::check(ExitKind::BadClosure, I::TAGGED),
@@ -546,7 +547,11 @@ impl Op<'_> {
             Op::CheckShape { .. } => {
                 OpInfo::check(ExitKind::BadShape, I::OBJECT).with_properties(P::reading(Locations::SHAPES))
             }
+            Op::LoadDefaultPropertyCount => OpInfo::pure(I::POINTER)
+                .with_properties(P::reading(Locations::SHAPES))
+                .exiting(ExitKind::BadShape),
             Op::CheckPrototypeChainValid { .. } => OpInfo::guard(ExitKind::BadShape, Locations::SHAPES),
+            Op::GetPrototypeOf { .. } => OpInfo::pure(I::TAGGED).with_properties(P::reading(Locations::SHAPES)),
             Op::HasInPrototypeChain => OpInfo::pure(I::TAGGED_2)
                 .with_properties(P::reading(Locations::SHAPES))
                 .exiting(ExitKind::BadType),
@@ -691,6 +696,7 @@ impl Op<'_> {
             //     checks they rely on as inputs.
             Op::StringLength => OpInfo::pure(I::POINTER),
             Op::LoadStringCodeUnit => OpInfo::pure(I::POINTER_INT32),
+            Op::LoadStringCodePoint => OpInfo::pure(I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32])),
             Op::SingleCharacterString => OpInfo::pure(I::INT32),
             Op::StringOrder => OpInfo::pure(I::POINTER_2),
             Op::StringsEqual { .. } | Op::StringEqualsValue { .. } => OpInfo::pure(I::TAGGED_2),
@@ -726,7 +732,7 @@ impl Op<'_> {
                 allocates: true,
                 ..P::PURE
             }),
-            Op::CallStoreHoleyElement => OpInfo::pure(I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Tagged]))
+            Op::CallStoreIndexedElement => OpInfo::pure(I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Tagged]))
                 .with_properties(P {
                     reads: Locations::ELEMENTS_AND_COUNTS,
                     writes: Locations::ELEMENTS_AND_COUNTS,
@@ -884,6 +890,7 @@ impl BranchCondition {
             | BranchCondition::Object
             | BranchCondition::NonNegativeInt32
             | BranchCondition::Int32Value
+            | BranchCondition::Int32Payload
             | BranchCondition::Int32OrBoolean
             | BranchCondition::Double
             | BranchCondition::String
@@ -894,19 +901,19 @@ impl BranchCondition {
                 &[Repr::Int32, Repr::Int32]
             }
             BranchCondition::IndexInBothBounds => &[Repr::Int32, Repr::Int32, Repr::Int32],
-            BranchCondition::MagicalLength
+            BranchCondition::PlainNamedObject(_)
+            | BranchCondition::MagicalLength
             | BranchCondition::Extensible
             | BranchCondition::OrdinaryIsExtensible
             | BranchCondition::HtmlDdaObject
             | BranchCondition::HoleFillableArray
-            | BranchCondition::ArrayIterator
+            | BranchCondition::ArrayIterator(_)
             | BranchCondition::ProxyObject
             | BranchCondition::DataView
             | BranchCondition::TypedArray
-            | BranchCondition::PlainArrayPrototypeChain
+            | BranchCondition::NoInheritedElements
             | BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties
-            | BranchCondition::HoldsValidWatchpointSet
-            | BranchCondition::ResolvedString => &[Repr::Pointer],
+            | BranchCondition::HoldsValidWatchpointSet => &[Repr::Pointer],
             BranchCondition::PropertyIteratorCacheValid => &[Repr::Pointer, Repr::Pointer],
             BranchCondition::ElementsKind(_) | BranchCondition::Shape(_) => &[Repr::Tagged, Repr::Pointer],
             BranchCondition::Float64(_) => &[Repr::Float64, Repr::Float64],

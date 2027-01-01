@@ -13,14 +13,15 @@ use core::cell::Cell;
 
 use libjs_rust::api::{
     ArrayBuffer, ArrayBufferShared, DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType,
-    FunctionObject, Gc, GcRefCell, MarkedVec, Must, RecordedCell, Throw, Trace, TypedArrayBase, Value, Vm,
+    FunctionObject, Gc, GcRefCell, MarkedVec, Must, Realm, RecordedCell, Throw, Trace, TypedArrayBase, Value, Vm,
     clone_array_buffer, construct,
 };
 
 use crate::bindings::conversions::{ArrayBufferView, BufferSource};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::promise::exception_value;
-use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
+use crate::bindings::realm_data::is_of_another_world;
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise, with_call_context};
 use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::streams::abstract_operations::{
     can_copy_data_block_bytes_buffer, can_transfer_array_buffer, transfer_array_buffer,
@@ -216,7 +217,14 @@ impl ReadableByteStreamController {
         }
 
         // 3. Perform ? ReadableByteStreamControllerClose(this).
-        readable_byte_stream_controller_close(cx, *this)
+        readable_byte_stream_controller_close(cx, *this);
+
+        // AD-HOC: The spec has ReadableByteStreamControllerClose throw this error.
+        //         See: https://github.com/whatwg/streams/pull/1388
+        if stream.state() == ReadableStreamState::Errored {
+            return Err(Exception::Thrown(Throw::new(stream.stored_error())));
+        }
+        Ok(())
     }
 
     // https://streams.spec.whatwg.org/#rbs-controller-error
@@ -467,13 +475,13 @@ pub(crate) fn readable_byte_stream_controller_clear_pending_pull_intos(
 pub(crate) fn readable_byte_stream_controller_close(
     cx: &BrandedCallContext<'_>,
     controller: Ref<ReadableByteStreamController>,
-) -> WebIdlResult<()> {
+) {
     // 1. Let stream be controller.[[stream]].
     let stream = controller.stream();
 
     // 2. If controller.[[closeRequested]] is true or stream.[[state]] is not "readable", return.
     if controller.close_requested() || stream.state() != ReadableStreamState::Readable {
-        return Ok(());
+        return;
     }
 
     complete_rendering_pending_stream(stream);
@@ -484,7 +492,7 @@ pub(crate) fn readable_byte_stream_controller_close(
         controller.close_requested.set(true);
 
         // 2. Return.
-        return Ok(());
+        return;
     }
 
     // 4. If controller.[[pendingPullIntos]] is not empty,
@@ -505,7 +513,9 @@ pub(crate) fn readable_byte_stream_controller_close(
             readable_byte_stream_controller_error(cx, controller, error);
 
             // 3. Throw e.
-            return Err(Exception::Thrown(Throw::new(error)));
+            // AD-HOC: Only controller.close() throws e, since every other caller relies on these steps never throwing.
+            //         See: https://github.com/whatwg/streams/pull/1388
+            return;
         }
     }
 
@@ -514,7 +524,6 @@ pub(crate) fn readable_byte_stream_controller_close(
 
     // 6. Perform ! ReadableStreamClose(stream).
     readable_stream_close(cx.vm(), stream);
-    Ok(())
 }
 
 // https://streams.spec.whatwg.org/#readable-byte-stream-controller-commit-pull-into-descriptor
@@ -565,6 +574,15 @@ pub(crate) fn readable_byte_stream_controller_commit_pull_into_descriptor(
     }
 }
 
+/// The buffer for a view that is created in the realm: the buffer itself, or if it is of another world, a buffer of the
+/// realm that its bytes are transferred to, since a view and its buffer are of the same world.
+fn buffer_for_view_of(vm: &Vm, realm: Gc<Realm>, buffer: Gc<ArrayBuffer>) -> Gc<ArrayBuffer> {
+    if !is_of_another_world(vm, realm, buffer.shape().realm()) {
+        return buffer;
+    }
+    with_call_context(vm, realm, |cx| transfer_array_buffer(cx, buffer)).must()
+}
+
 // https://streams.spec.whatwg.org/#readable-byte-stream-controller-convert-pull-into-descriptor
 pub(crate) fn readable_byte_stream_controller_convert_pull_into_descriptor(
     cx: &BrandedCallContext<'_>,
@@ -586,6 +604,7 @@ pub(crate) fn readable_byte_stream_controller_convert_pull_into_descriptor(
 
     // 5. Let buffer be ! TransferArrayBuffer(pullIntoDescriptor’s buffer).
     let buffer = transfer_array_buffer(cx, pull_into_descriptor.buffer.get()).must();
+    let buffer = buffer_for_view_of(vm, pull_into_descriptor.view_constructor.shape().realm(), buffer);
 
     // 6. Return ! Construct(pullIntoDescriptor’s view constructor, « buffer, pullIntoDescriptor’s byte offset,
     //    bytesFilled ÷ elementSize »).
@@ -1105,7 +1124,7 @@ pub(crate) fn readable_byte_stream_controller_fill_read_request_from_queue(
         vm,
         cx.realm().intrinsics().uint8_array_constructor(vm),
         &[
-            Value::from_object(entry.buffer),
+            Value::from_object(buffer_for_view_of(vm, cx.realm(), entry.buffer)),
             Value::from_f64(entry.byte_offset as f64),
             Value::from_f64(entry.byte_length as f64),
         ],
@@ -1132,6 +1151,9 @@ pub(crate) fn readable_byte_stream_controller_get_byob_request(
 
         // 2. Let view be ! Construct(%Uint8Array%, « firstDescriptor’s buffer, firstDescriptor’s byte offset +
         //    firstDescriptor’s bytes filled, firstDescriptor’s byte length − firstDescriptor’s bytes filled »).
+        first_descriptor
+            .buffer
+            .set(buffer_for_view_of(vm, cx.realm(), first_descriptor.buffer.get()));
         let view_object = construct(
             vm,
             cx.realm().intrinsics().uint8_array_constructor(vm),

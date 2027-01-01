@@ -169,12 +169,9 @@ WorkerAgentManager::StartedWorkerAgent WorkerAgentManager::start_worker_agent(We
     Optional<IPC::ChannelEnd<WebWorkerServerEndpoint>> worker_end;
     auto client_or_error = [&]() -> ErrorOr<NonnullRefPtr<WebWorkerClient>> {
         auto channel = TRY((IPC::create_channel<WebWorkerClientEndpoint, WebWorkerServerEndpoint>()));
-        if (host_has_only_this_worker) {
+        if (host_has_only_this_worker)
             host = TRY(Application::the().launch_web_content_process_without_page(owner_client.session()));
-            host->async_start_worker_thread(move(channel.second), request.agent_type);
-        } else {
-            worker_end = move(channel.second);
-        }
+        worker_end = move(channel.second);
         return create_worker_client(channel.first, agent_id, request.agent_type, *host, [&](RequestServerSiteBindings& bindings) {
             bindings.bind_sites_of(owner_client.request_server_site_bindings());
         });
@@ -207,7 +204,9 @@ WorkerAgentManager::StartedWorkerAgent WorkerAgentManager::start_worker_agent(We
     m_shared_workers.set(agent.shared_worker_key, agent_id);
     m_agents.set(agent_id, move(agent));
 
-    set_up_worker(*client, request, outside_settings, owner_client.may_read_local_files());
+    set_up_worker(*client, request, outside_settings);
+    if (host_has_only_this_worker)
+        host->start_worker_thread(*client, worker_end.release_value());
     auto serialized_outside_settings = outside_settings.serialize(request.outside_settings);
     run_a_shared_worker(owner_client.session(), m_agents.find(agent_id)->value, move(request), move(serialized_outside_settings), host_has_only_this_worker);
 
@@ -221,53 +220,25 @@ WorkerAgentManager::StartedWorkerAgent WorkerAgentManager::start_worker_agent(We
     return { agent_id, move(worker_end), !host_has_only_this_worker };
 }
 
-// NB: The owner names outside settings, an environment it hosts.
-void WorkerAgentManager::register_dedicated_worker(WebContentClient& owner_client, CanonicalEnvironmentSettingsObject const& outside_settings, Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end)
-{
-    DedicatedWorkerOwner owner {
-        .is_private = owner_client.is_private(),
-        .process = owner_client,
-        .request_server_site_bindings = owner_client.request_server_site_bindings(),
-        .may_read_local_files = owner_client.may_read_local_files(),
-    };
-    register_dedicated_worker(owner, outside_settings, move(request), move(end));
-}
-
-void WorkerAgentManager::register_dedicated_worker(WebWorkerClient& owner_client, CanonicalWorkerEnvironmentSettingsObject const& outside_settings, Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end)
-{
-    auto host = owner_client.host();
-    if (!host)
-        return;
-    DedicatedWorkerOwner owner {
-        .is_private = owner_client.is_private(),
-        .process = *host,
-        .request_server_site_bindings = owner_client.request_server_site_bindings(),
-        .may_read_local_files = owner_client.may_read_local_files(),
-    };
-    register_dedicated_worker(owner, outside_settings, move(request), move(end));
-}
-
 // NB: A worker that is not taken up here loses its connection before it starts, and its owner fires an error at it.
-void WorkerAgentManager::register_dedicated_worker(DedicatedWorkerOwner const& owner, CanonicalEnvironmentSettingsObject const& outside_settings, Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end)
+void WorkerAgentManager::register_dedicated_worker(WebContentClient& host, RequestServerSiteBindings const& owner_bindings, CanonicalEnvironmentSettingsObject const& outside_settings, Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end)
 {
     if (request.agent_type != Web::HTML::AgentType::DedicatedWorker)
         return;
 
-    if (has_reached_worker_limit(owner.is_private, outside_settings))
+    if (has_reached_worker_limit(host.is_private(), outside_settings))
         return;
 
-    auto client_or_error = [&]() -> ErrorOr<NonnullRefPtr<WebWorkerClient>> {
-        return create_worker_client(end, 0, Web::HTML::AgentType::DedicatedWorker, owner.process, [&](RequestServerSiteBindings& bindings) {
-            bindings.bind_sites_of(owner.request_server_site_bindings);
-        });
-    }();
+    auto client_or_error = create_worker_client(end, 0, Web::HTML::AgentType::DedicatedWorker, host, [&](RequestServerSiteBindings& bindings) {
+        bindings.bind_sites_of(owner_bindings);
+    });
     if (client_or_error.is_error()) {
         dbgln("Unable to start a dedicated worker: {}", client_or_error.error());
         return;
     }
 
     auto client = client_or_error.release_value();
-    set_up_worker(*client, request, outside_settings, owner.may_read_local_files);
+    set_up_worker(*client, request, outside_settings);
     auto serialized_outside_settings = outside_settings.serialize(request.outside_settings);
     start_worker(*client, move(request), serialized_outside_settings, false, Web::HighResolutionTime::unsafe_shared_current_time(), {});
 }
@@ -404,6 +375,8 @@ NonnullOwnPtr<CanonicalWorkerEnvironmentSettingsObject> WorkerAgentManager::set_
         .prohibits_mixed_security_contexts = prohibits_mixed_security_contexts,
         .site_for_cookies = move(site_for_cookies),
     };
+    if (records.origin.is_same_origin(outside_settings.origin()))
+        records.isolation_key = outside_settings.isolation_key();
 
     // 5. Set settings object's id to a new unique opaque string, creation URL to worker global scope's url, top-level
     //    creation URL to null, target browsing context to null, and active service worker to null.
@@ -423,7 +396,7 @@ NonnullOwnPtr<CanonicalWorkerEnvironmentSettingsObject> WorkerAgentManager::set_
     return make<CanonicalWorkerEnvironmentSettingsObject>(move(records), move(id));
 }
 
-void WorkerAgentManager::set_up_worker(WebWorkerClient& client, Web::HTML::WorkerAgentStartRequest& request, CanonicalEnvironmentSettingsObject const& outside_settings, bool owner_may_read_local_files)
+void WorkerAgentManager::set_up_worker(WebWorkerClient& client, Web::HTML::WorkerAgentStartRequest& request, CanonicalEnvironmentSettingsObject const& outside_settings)
 {
     auto session = client.session();
     // NB: Only a worker of the entry's own origin can fetch the script, so no other keeps the entry or learns its token.
@@ -440,10 +413,7 @@ void WorkerAgentManager::set_up_worker(WebWorkerClient& client, Web::HTML::Worke
     auto environment_id = inside_settings->id();
     auto inside_origin = inside_settings->origin();
 
-    // NB: A worker reads local files as its owner does. A worker of a file origin that local file content starts is
-    //     local file content too.
-    auto may_read_local_files = inside_origin.is_file_origin() && owner_may_read_local_files;
-    client.set_inside_settings(move(inside_settings), may_read_local_files);
+    client.set_inside_settings(move(inside_settings));
 
     // NB: The worker's URL was parsed with its blob URL entry, so revoking the URL must not stop the worker from
     //     fetching its script.
@@ -640,7 +610,6 @@ ErrorOr<WorkerAgentManager::ServiceWorkerAgent> WorkerAgentManager::start_servic
     auto agent_id = ++m_next_agent_id;
     auto channel = TRY((IPC::create_channel<WebWorkerClientEndpoint, WebWorkerServerEndpoint>()));
     auto host = TRY(Application::the().launch_web_content_process_without_page(session));
-    host->async_start_worker_thread(move(channel.second), Web::HTML::AgentType::ServiceWorker);
 
     auto client_or_error = create_worker_client(channel.first, agent_id, Web::HTML::AgentType::ServiceWorker, *host, [&](RequestServerSiteBindings& bindings) {
         bindings.bind_sites_of_service_worker(origin, *top_level_origin, has_cross_site_ancestor);
@@ -667,7 +636,8 @@ ErrorOr<WorkerAgentManager::ServiceWorkerAgent> WorkerAgentManager::start_servic
         },
         Web::HTML::EnvironmentId::generate());
     auto environment_id = inside_settings->id();
-    client->set_inside_settings(move(inside_settings), false);
+    client->set_inside_settings(move(inside_settings));
+    host->start_worker_thread(*client, move(channel.second));
 
     // The task manager lists a process with the site of its pages, and this one has none.
     if (auto process = Application::process_manager().find_child(client->child_id()); process.has_value()) {

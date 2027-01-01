@@ -18,10 +18,12 @@ use crate::bytecode::Operand;
 use crate::code::Dependency;
 use crate::code::ExitKind;
 use crate::code::Repr;
+use crate::ir::BranchCondition;
 use crate::ir::ElementsKind;
 use crate::ir::NodeId;
 use crate::ir::Op;
 use crate::ir::TypedArrayElement;
+use crate::ir::value;
 use crate::snapshot::TypedArraySnapshot;
 use crate::snapshot::keyed_feedback_bits::DIRECT_INDEXED_GETTER;
 use crate::snapshot::keyed_feedback_bits::HOLEY;
@@ -50,6 +52,19 @@ impl GraphBuilder<'_, '_> {
         TypedArrayElement::ALL.into_iter().filter(move |element| {
             bits & (1 << (TYPED_ARRAY_SHIFT + u32::from(self.typed_array_kind_value(*element)))) != 0
         })
+    }
+
+    /// Loads can take shared storage. Keep the same check as for a store
+    /// at sites that have only seen writable elements.
+    pub(super) fn load_kind(&self, instruction: &Instruction, kind: ElementsKind) -> ElementsKind {
+        if self
+            .keyed_feedback_bits(instruction)
+            .is_some_and(|bits| bits & crate::snapshot::keyed_feedback_bits::SHARED_ELEMENTS != 0)
+        {
+            kind.including_shared()
+        } else {
+            kind
+        }
     }
 
     /// The elements kind the keyed feedback of `instruction` saw, if it saw
@@ -108,7 +123,7 @@ impl GraphBuilder<'_, '_> {
     pub(super) fn element_storage_and_bound(&mut self, kind: ElementsKind, address: NodeId) -> (NodeId, NodeId) {
         let count = |builder: &mut Self, op| builder.emit(op, &[address], Some(Repr::Int32));
         match kind {
-            ElementsKind::Packed | ElementsKind::Holey => {
+            ElementsKind::Packed | ElementsKind::Holey | ElementsKind::PackedOrShared | ElementsKind::HoleyOrShared => {
                 let length = count(self, Op::LoadElementsLength);
                 let capacity = count(self, Op::LoadElementsCapacity);
                 let bound = self.emit(Op::Uint32Min, &[length, capacity], Some(Repr::Int32));
@@ -259,9 +274,9 @@ impl GraphBuilder<'_, '_> {
         Ok((storage, index))
     }
 
-    /// For `if (index in object) ... object[index]`, use the load's feedback to speculate that
-    /// the element is present. The same kind and bounds checks guard both operations, and a
-    /// failed check resumes at `in`, before looking up the property or converting the key.
+    /// For `if (index in object) ... object[index]`, use the load's feedback to guard
+    /// both operations. A failed check resumes at `in`, before looking up the property
+    /// or converting the key.
     pub(super) fn try_build_element_presence(
         &mut self,
         dst: Operand,
@@ -275,12 +290,31 @@ impl GraphBuilder<'_, '_> {
             if condition == dst)
             || !matches!(load.instruction, Instruction::GetByValue { base, property, .. }
                 if base == object && property == index)
-            || self.speculated_elements_kind(&load.instruction) != Some(ElementsKind::Packed)
         {
             return Ok(false);
         }
-        self.element_access(ElementsKind::Packed, object, index)?;
-        let present = self.constant(crate::ir::value::TRUE);
+        let Some(kind @ (ElementsKind::Packed | ElementsKind::Holey)) =
+            self.speculated_elements_kind(&load.instruction)
+        else {
+            return Ok(false);
+        };
+        let (address, index) = self.element_access(self.load_kind(&load.instruction, kind), object, index)?;
+        let mut present = self.constant(value::TRUE);
+        if kind == ElementsKind::Holey {
+            // A hole is absent only if the prototype chain supplies no element.
+            let element = self.load_element(kind, address, index);
+            let empty = self.constant(value::EMPTY);
+            let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+            self.exit_instead_of_slow_path(&mut slow_paths);
+            let (found, hole) =
+                self.branch_with_cold_side(BranchCondition::TaggedEquals { equal: true }, &[element, empty], false);
+            self.block = hole;
+            self.branch_if_elements_may_be_inherited(&mut slow_paths, address);
+            let absent = self.constant(value::FALSE);
+            self.end_hot_path(&mut slow_paths, &[absent]);
+            self.block = found;
+            present = self.join_slow_paths(slow_paths, Some(present)).expect("In has a value");
+        }
         self.write(dst, present)?;
         Ok(true)
     }
@@ -314,7 +348,7 @@ impl GraphBuilder<'_, '_> {
         let Some(kind) = self.speculated_elements_kind(instruction) else {
             return Ok(false);
         };
-        let (storage, index) = self.element_access(kind, base, property)?;
+        let (storage, index) = self.element_access(self.load_kind(instruction, kind), base, property)?;
         let mut value = self.load_element(kind, storage, index);
         if kind == ElementsKind::Holey {
             value = self.emit_checked(Op::CheckNotHole, &[value], Some(Repr::Tagged));
@@ -336,6 +370,16 @@ impl GraphBuilder<'_, '_> {
         let Some(kind) = self.speculated_elements_kind(instruction) else {
             return Ok(false);
         };
+        // The general store can copy shared buffers without exiting.
+        // An inlined literal may already have its own storage even
+        // though the interpreter saw a shared buffer.
+        if self.load_kind(instruction, kind) != kind
+            && !self
+                .peek(base)
+                .is_some_and(|base| matches!(self.graph.node(base.node).op, Op::AllocateArray { shared: None, .. }))
+        {
+            return Ok(false);
+        }
         let value = self.read_value(src)?;
         let value = match (kind.stored_repr(), self.graph.node(value).repr) {
             (Repr::Int32, Some(Repr::Int32)) => value,

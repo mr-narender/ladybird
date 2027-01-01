@@ -464,22 +464,18 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
 
     /// The row that the layout of the document bound `node` to, if any.
     fn bound_row(&self, node: NodeRef) -> Option<NodeSlotId> {
-        let style_node = node.read(self.main_thread).core().style_node_id()?;
-        let identities = self.host()?.row_identities(forced_read());
-        identities
-            .bound_row(style_node)
-            .filter(|&row| identities.shell_facts(row).is_some())
+        let style_node = node.style_node_id()?;
+        self.host()?.row_identities(forced_read()).bound_row(style_node)
     }
 
     /// The row that the layout of the document bound the node of the identity to, if any.
     fn row_of_identity(&self, node: FfiNodeIdentity) -> Option<NodeSlotId> {
         let identities = self.host()?.row_identities(forced_read());
-        let row = if node.is_document {
+        if node.is_document {
             identities.bound_viewport_row()
         } else {
             identities.bound_row(StyleNodeID::from_raw(node.style_node)?)
-        };
-        row.filter(|&row| identities.shell_facts(row).is_some())
+        }
     }
 
     /// The row that the layout of the document bound the node of the boundary of `caret` to, if any.
@@ -558,7 +554,7 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
         let row = self.boundary_row(caret)?;
         let identities = self.host()?.row_identities(forced_read());
         identities
-            .shell_facts(row)
+            .row_facts(row)
             .is_some_and(|facts| kind_is_text(facts.kind))
             .then_some(row)
     }
@@ -1819,6 +1815,10 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
 
     /// The point (`x`, `y`), unless either is negative or it is beyond the size of the viewport.
     fn point_in_viewport(&self, x: f64, y: f64) -> Option<CssPixelPoint> {
+        // NB: Only a document in a browsing context has a viewport.
+        if !self.document.document_core().has_browsing_context() {
+            return None;
+        }
         let position = CssPixelPoint {
             x: CssPixels::nearest_value_for(x),
             y: CssPixels::nearest_value_for(y),
@@ -2007,7 +2007,7 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
     }
 }
 
-/// The identity of `node`, as DOM::NodeIdentity::of() gives it.
+/// The identity of `node`, which the document has without a StyleNodeID.
 fn node_identity_of(main_thread: &MainThread<'_>, node: NodeRef) -> FfiNodeIdentity {
     if node.class_id().is_a(NodeClassId::Document) {
         return FfiNodeIdentity {
@@ -2264,8 +2264,9 @@ pub fn elements_from_point(
     // https://dom.spec.whatwg.org/#retarget
     selector.for_each_hit_element(position, HitWalk::All, |element| {
         let element = retarget_node(element, context);
-        // NB: Avoid duplicates when multiple boxes resolve or retarget to the same element.
-        if !sequence.contains(&element) {
+        // INTEROP: Other engines leave out an element that directly follows itself, as where several of its boxes are
+        //          below each other. One that has another element in between, as with a pseudo-element, comes twice.
+        if sequence.last() != Some(&element) {
             sequence.push(element);
         }
         ControlFlow::Continue(())

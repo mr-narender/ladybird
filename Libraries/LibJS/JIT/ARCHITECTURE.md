@@ -117,7 +117,7 @@ can resume inside the callee. Speculation gates identify the executable as well 
 ### 3.2 Refinements
 
 A node that relies on a check takes the check's value as its input, never the checked value
-itself. Checks that exit (`CheckObject`, `CheckObjectOrNull`, `CheckShape`, `CheckValue`, `CheckClosure`,
+itself. Checks that exit (`CheckString`, `CheckObject`, `CheckObjectOrNull`, `CheckShape`, `CheckValue`, `CheckClosure`,
 `CheckAccessorFunction`, `CheckElements`, `CheckTypedArray`, `CheckArray`, `CheckDate`,
 `CheckNonNegativeInt32`, `CheckIdentityComparable`, `CheckAppendableArray`, `CheckBounds`,
 `CheckTypedArrayStorage`, `CheckNotHole`, `CheckInitialized`) have their input 0 as their value,
@@ -194,6 +194,7 @@ names every op.
 | CallArraySplice | `Array.prototype.splice` of a plain packed array with int32 start and delete count and up to three inserted values, through the runtime without a native frame. The inserted values are passed on the native stack, where GC can see them. The helper checks the receiver, prototype chain and default species before allocating the removed-elements array and moving the suffix in bulk; it returns the empty value without observable effects for other cases, which take the call's slow path. |
 | ArrayCreate | `new Array(length)` as the running realm's `Array` constructor makes it, through the runtime. |
 | **Checks** | |
+| CheckString | Exit unless input 0 is a primitive string. The value is input 0, refined (section 3.2). |
 | CheckObject, CheckObjectOrNull, CheckValue, CheckClosure, CheckIdentityComparable | Exit unless input 0 is an object, an object or null, a given value, a closure of a given function, or identity comparable. The value is input 0, refined (section 3.2). |
 | CheckShape | Exits unless the object has one of the shapes. The value is the object, refined. |
 | CheckPrototypeChainValid | Exits unless a prototype chain validity cell is still valid. |
@@ -220,11 +221,13 @@ names every op.
 | **Object memory** | |
 | LoadNamed | A named property at an offset; exits for accessors, unless the shape check of its object input ensures that it `holds_data` (the own property is writable in the checked shape, and accessor properties never are). Loads from prototypes always check: no check guards their constant object as an input, so they could move above their guards. |
 | StoreNamed | Stores an existing named property; exits for accessors, unless it `holds_data` like a `LoadNamed`. |
-| AddNamed | Adds a property to a fresh object and gives it the new shape. |
+| AddNamed | Adds a property to a fresh object and gives it the new shape. A call to `Object.defineProperty` or `Reflect.defineProperty` with a constant name and a literal data descriptor can use this for an addition or `StoreNamed` for a write that preserves existing attributes. The snapshot supplies the transition or slot and the watchpoint guarding the absence of inherited descriptor fields. |
 | LoadAccessorFunction | The getter or setter of an accessor property. |
 | LoadDirectGetter | Reads a field after checking the getter and receiver class. Exits where the getter needs to run. After an exit at the access, `CallNativeAccessor` tries the same load with a native call as its fallback. |
 | LoadProxyHandler | The handler of a proxy as an object value. Exits if the proxy is revoked, which any code may do to it. |
 | LoadProxyTarget | The target of a proxy as an object value, which never changes. |
+| LoadDefaultPropertyCount | Read the property count from a shape, exiting unless it has only default string properties. |
+| GetPrototypeOf | The prototype of input 0 or its primitive wrapper, or empty for an unsupported value or an exotic `[[GetPrototypeOf]]`. |
 | HasInPrototypeChain | Whether input 1 is on input 0's prototype chain (the loop of OrdinaryHasInstance and of `Object.prototype.isPrototypeOf`). |
 | LoadElementAt, StoreElementAt | An element of a known elements kind at an index in bounds, without checks; holes load as the empty value. Typed arrays load int32 or float64 and store int32 (integer kinds) or float64; their accesses take the `TypedArrayDataAddress` of the typed array in place of the object, and address their element at it plus the zero-extended index, scaled. They also take the address of the typed array as their last input, which no code reads: it keeps the typed array alive up to the access (see 3.5). |
 | LoadDataViewValue | A value of a known type in the bytes of a DataView, from a byte index in bounds back to its first byte, without checks, in the byte order of a flag input (big-endian where it is zero): its bytes are swapped where the order is not that of the target, behind a branch where the flag is not constant. Integers load as the int32 of their bits, floats as float64. It takes the `TypedArrayDataAddress` and the address of the DataView, like typed array element accesses. |
@@ -244,14 +247,14 @@ names every op.
 | ProbeKeyedCache | The data property (own or of an unchanged prototype chain), or `undefined` for a missing one, that the keyed cache or the VM's keyed cache has for the object and key; the empty value if none. For an accessor whose getter is a native getter the cache saw, reads the field of a direct getter, or returns the accessor, whose getter the graph calls. |
 | ProbePropertyStore, ProbeKeyedStore, ProbeFieldDefinition | Stores (or adds) the property through such an entry, like `PutById`, `PutByValue` and `DefineField` (of a field whose name differs between evaluations of the class), as a bool telling whether it did. The named one also probes through the runtime, outside inlined callees. |
 | ProbeGlobalCache, ProbeGlobalStore | The global variable a global variable cache is for (a data property of the global object of the cached shape, or an initialized binding of the global declarative environment), like `GetGlobal` and `SetGlobal`; the empty value, or false, where the cache does not apply. Inputs: the realm and the executable (and for stores, the value first). |
-| ProbeHasProperty | Whether the object has the property the key names, as its own (`hasOwnProperty`, `Object.hasOwn`) or at all (`in`, `Reflect.has`), where the VM can tell without running code: from the VM's keyed cache and the elements inline, and from the runtime's lookup out of line; the empty value otherwise. |
+| ProbeHasProperty | Tests whether a property is own (`hasOwnProperty`, `Object.hasOwn`), own and enumerable (`propertyIsEnumerable`), or present anywhere in the prototype chain (`in`, `Reflect.has`). Probes the elements and the VM's keyed cache inline. The cache keeps the enumerable bit for own properties. Falls back to a runtime lookup and gives the empty value where that would run code. |
 | AppendElement | Appends an element below the capacity. |
 | PopElement | Takes the last packed element, below the capacity, leaving the empty value in its place. |
 | CallArrayPush | Appends an element, growing the elements, preserving every register. Pushes of several values that do not fit call it for each, and so do stores at the length that do not fit. |
-| CallStoreHoleyElement | Stores an element below the length of the holey elements of an array that `BranchCondition::HoleFillableArray` established runs no code, growing the elements where they have no room for it (or making them a dictionary, where the store is sparse), and making them packed where it filled their last hole, preserving every register. |
+| CallStoreIndexedElement | Stores a writable element below the length, detaching shared storage or growing holey storage as needed. For a hole, `BranchCondition::HoleFillableArray` has established that the store runs no code. Preserves every register. |
 | **Strings and for-in** | |
-| StringLength, LoadStringCodeUnit | The length of a string, and a code unit of a readable string at an index in bounds, which the refinements of their branches establish. Strings never change. |
-| SingleCharacterString | The VM's string of an ASCII code unit (refined below 128). |
+| StringLength, LoadStringCodeUnit, LoadStringCodePoint | The length of a string, or a code unit or code point at an index in bounds. Reads return -1 if the storage requires a helper. Code points respect the logical length of a substring. Strings never change. |
+| SingleCharacterString | The VM's cached string for a Latin-1 code unit (refined below 256). |
 | StringOrder | Code unit order of two strings given their cell pointers. Returns -1, 0 or 1. |
 | StringsEqual | Equality or inequality of two strings. May compare their contents out of line through the runtime. |
 | StringEqualsValue | StringsEqual for a string and a value, which need not be a string. |
@@ -265,7 +268,7 @@ names every op.
 | LoadGlobalBinding | A binding of the global declarative environment; exits while uninitialized. |
 | StoreGlobalBinding | Stores a mutable global binding; exits while uninitialized. |
 | **Allocation** | |
-| AllocateObject, AllocateArray | A new plain object or packed array; nothing can see it before it is stored. |
+| AllocateObject, AllocateArray | A new plain object or packed array. An array with a shared storage cell requires a private copy before writing. Nothing can see the result before it is stored. |
 | AllocateFunction, AllocateEnvironment | A new closure or lexical environment from its template. |
 | InitializeNamed, InitializeElement | Initializing stores into an object or array nothing else has seen. Those that directly follow the allocation need no write barrier, as their values were live while it ran. |
 | VirtualObject | An object escape analysis removed, as frame states need it; in no block, no code. Names the `AllocateObject` it stands for, which is the same object at every site of the code. |
@@ -679,6 +682,19 @@ among the first callee the site saw (its call feedback's) and the last one (its 
 have a runtime helper or return their `this` value, where they are of the realm of the code: it
 branches on whether the callee is each of them, and makes the call generically for any other
 callee, without exits. The call cache holds the last callee anyway, so this costs no memory.
+
+**Enumerating own properties.** When the call site has only seen plain objects without indices
+and with one non-dictionary shape, the builder can guard these facts and allocate an array of
+the known keys directly. For short lists of values or entries, load each enumerable string slot
+before allocating any arrays. Writable properties hold data. A non-writable data property can
+become an accessor on the same shape, so check such slots and exit at the call if necessary,
+even when only the count is needed.
+
+When only the length of the result of `Object.keys`, `values`,
+`entries`, `getOwnPropertyNames`, `getOwnPropertySymbols` or `Reflect.ownKeys` is used, the builder
+can call a counting helper in place of the call and length load. For values and entries the
+helper checks the property values as well, since those calls must perform any observable gets.
+A negative count exits at the call, before any property reads that could run code.
 
 **Fresh closures.** When a call targets a closure allocated in the graph, inlining can also remove
 the allocation. If any of the instruction budget remains, the builder can inline such a call even

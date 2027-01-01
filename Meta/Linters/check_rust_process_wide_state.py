@@ -41,7 +41,6 @@ ALLOWED = {
     "Libraries/LibGfx/Rust/src/system_fonts/matcher_direct_write.rs:DIRECT_WRITE": "the system fonts of DirectWrite, in a module that only LibGfx's copy of the crate has, under its `direct-write` feature",
     "Libraries/LibGfx/Rust/src/system_fonts/matcher.rs:MATCH_CACHES": "memo of which installed font files load, for the matcher of the font database and the font service, which both come from LibGfx's copy of the crate; a second copy costs memory, never an answer",
     "Libraries/LibGfx/Rust/src/system_fonts/test_support.rs:NEXT_ID": "test stub for LibGfx's C++ counters, in the cargo test binary that has no C++ side",
-    "Libraries/LibGfx/Rust/src/system_fonts/test_support.rs:FLY_STRINGS": "test stub for AK's table of fly strings, in the cargo test binary that has no C++ side",
     "Libraries/LibGfx/Rust/src/system_fonts/test_support.rs:FACES": "test stub for LibGfx's registry of pending faces, in the cargo test binary that has no C++ side",
     "Libraries/LibGfx/Rust/src/system_fonts/test_support.rs:DATABASE": "test stub for LibGfx's font database, in the cargo test binary that has no C++ side",
     "Libraries/LibGfx/Rust/src/font.rs:LAST_FONT_FILL": "numbers the fills of cascades, which only LibWeb's copy of the crate applies and compares: libweb_rust publishes and paints the frames, and the archive of libweb_bindings_rust, which has the style engine fill cascades, holds that copy",
@@ -64,6 +63,7 @@ ALLOWED = {
     "Libraries/LibMedia/Rust/src/readonly_bytes_cursor.rs:NO_CONTROL": "the control that every cursor over bytes in memory shares, which has no state and never aborts or blocks; a second copy is one more such control",
     "Libraries/LibMediaCodecs/Rust/src/video_toolbox/video_toolbox_video_decoder.rs:CAPABILITIES_BY_FORMAT": "memo of what VideoToolbox answers for a format, which is the same in every copy; a second copy costs a probe, never an answer. LibWeb's copy, which libmediaclient_rust builds without the platform-decoders feature, leaves the module out",
     "Libraries/LibMediaCodecs/Rust/src/video_toolbox/video_toolbox_video_decoder.rs:RUNNING_IN_VIRTUAL_MACHINE": "immutable cache of whether the process runs in a virtual machine; each copy reads the same answer. LibWeb's copy, which libmediaclient_rust builds without the platform-decoders feature, leaves the module out",
+    "Libraries/LibMediaCodecs/Rust/src/windows_media_foundation/mod.rs:LOADED": "each copy keeps mfplat.dll loaded for the life of the process, so a second copy only adds another reference",
     "Libraries/LibMediaCodecs/Rust/src/windows_media_foundation/mod.rs:STARTED": "calls CoIncrementMTAUsage() and MFStartup() once for this copy of the crate; COM counts the users of the multithreaded apartment and Media Foundation counts its startups, so a second copy only counts one more. LibWeb's copy, which libmediaclient_rust builds without the platform-decoders feature, leaves the module out",
     "Libraries/LibMediaCodecs/Rust/src/windows_media_foundation/windows_media_foundation_audio_decoder.rs:TRANSFORM_IS_AVAILABLE": "memo of whether Media Foundation activates an AAC decoder, which is the same in every copy; a second copy costs a probe, never an answer. LibWeb's copy, which libmediaclient_rust builds without the platform-decoders feature, leaves the module out",
     "Libraries/LibMediaCodecs/Rust/src/windows_media_foundation/windows_media_foundation_video_decoder.rs:SUPPORT_BY_CODEC": "memo of whether Media Foundation activates a decoder for each codec, which is the same in every copy; a second copy costs a probe, never an answer. LibWeb's copy, which libmediaclient_rust builds without the platform-decoders feature, leaves the module out",
@@ -116,9 +116,9 @@ IN_ONE_LIBRARY = {
         "a dependency of libweb_bindings_rust alone, whose archive LibWeb's library links",
     ),
     "libweb_css_syntax": (
-        {"libweb_bindings_rust", "libweb_css_parser", "libweb_rust", "ua_stylesheet_compiler"},
+        {"libweb_bindings_rust", "libweb_css_parser"},
         "a dependency of libweb_bindings_rust and of the CSS parser, which is one library with it, whose archive LibWeb's "
-        "library links, of the LibWeb unit tests, and of the standalone user agent style sheet compiler",
+        "library links",
     ),
     "libweb_css_parser": (
         {"libweb_rust", "ua_stylesheet_compiler"},
@@ -175,7 +175,6 @@ def render_state_entries(reason, entries, crate=RENDER_STATE_CRATE):
 
 RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/css/cascaded_properties.rs:STORE_POOL": SCRATCH,
-    f"{CSS_SYNTAX_CRATE}/src/standalone.rs:FLY_STRINGS": "the standalone compiler and test binaries intern their own fly strings",
     **render_state_entries(
         SCRATCH,
         [
@@ -186,9 +185,7 @@ RENDER_STATE_ALLOWED = {
     **render_state_entries(
         DIAGNOSTIC,
         [
-            "css/ffi_stats.rs:COMPLETE_STYLE_UPDATE_STATE",
-            "css/ffi_stats.rs:CPP_CALLBACK_COUNT",
-            "css/ffi_stats.rs:THREAD_UNSAFE_CPP_CALLBACK_COUNT",
+            "css/deferred_string_releases.rs:COMPLETE_STYLE_UPDATE_STATE",
             "css/parser/syntax_parser/error_reporter.rs:REPORTED_ERRORS",
         ],
         CSS_PARSER_CRATE,
@@ -250,6 +247,7 @@ RENDER_STATE_ALLOWED = {
     f"{CSS_PARSER_CRATE}/src/css/parser/value_parser.rs:INITIAL_VALUES": "per-thread cache of the initial values of longhands, parsed outside any document; every thread parses the same values",
     f"{RENDER_STATE_CRATE}/src/bindings_hooks.rs:HOOKS": "the table of what the Rust bindings do for this crate, which the first agent registers as it starts and which never changes after; only the main thread, which owns the DOM, calls through it",
     f"{RENDER_STATE_CRATE}/src/html/custom_element_reactions.rs:CUSTOM_ELEMENT_REACTIONS_STACK": "the custom element reactions stack, which only the main thread, which owns the DOM, reads and writes, as its token proves",
+    f"{RENDER_STATE_CRATE}/src/css/style/computed_style_read.rs:LONGHANDS_IN_ORDER": "the immutable list of the longhands sorted by name, made once from generated tables; every thread would make the same list",
     f"{RENDER_STATE_CRATE}/src/css/style/non_author_sheets.rs:USER_AGENT_SHEETS": "the user agent style sheets, which the documents of the main thread share and which never change once made; only the main thread reaches them, as it does every sheet of a document",
     f"{RENDER_STATE_CRATE}/src/css/style/sheet_input.rs:SHEET_FONTS_CHANGE_HANDLER": "the handler of the Rust bindings for a change of the fonts of a sheet, which the font computer of the first document installs and which never changes after; only the main thread, which owns the sheets of documents, calls through it",
     f"{RENDER_STATE_CRATE}/src/dom/document.rs:FULL_ACTIVITY_EPOCH": "counts the changes to which documents are fully active; only the main thread, which owns the navigables, changes or reads it",
@@ -262,9 +260,6 @@ RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/dom/node_objects.rs:DOCUMENT_TYPE_TYPE_INFO": "the immutable type info LibGC allocates and dispatches every DocumentType node with",
     f"{RENDER_STATE_CRATE}/src/dom/node_objects.rs:DOCUMENT_FRAGMENT_TYPE_INFO": "the immutable type info LibGC allocates and dispatches every DocumentFragment that is no shadow root with",
     f"{RENDER_STATE_CRATE}/src/dom/node_objects.rs:SHADOW_ROOT_TYPE_INFO": "the immutable type info LibGC allocates and dispatches every shadow root with",
-    f"{RENDER_STATE_CRATE}/src/dom/node_objects.rs:PAYLOAD_TYPE_INFOS": "the type infos LibGC allocates and dispatches the nodes of the classes whose objects Rust lays out as a prefix and a C++ payload with, one for each class, which C++ registers before any node exists and which never change after",
-    f"{RENDER_STATE_CRATE}/src/dom/element_objects.rs:ELEMENT_TYPE_INFOS": "the type infos LibGC allocates and dispatches the elements whose objects Rust defines with, one for each class, which C++ registers before any node exists and which never change after",
-    f"{RENDER_STATE_CRATE}/src/dom/element_objects.rs:ELEMENT_OBJECTS": "the C++ callbacks and vtable pointers of the elements whose objects Rust defines, and their allocators, which C++ registers before any node exists and never changes after; only the main thread, which makes, finalizes and destroys every element, and traces those whose C++ members hold cells, reads them",
     f"{RENDER_STATE_CRATE}/src/dom/node_objects.rs:NODE_OBJECTS": "the C++ callbacks and vtable pointers of the nodes whose objects Rust defines, and their allocators, which C++ registers before any node exists and never changes after; only the main thread, which makes, traces and destroys every node, reads them",
     f"{RENDER_STATE_CRATE}/src/dom/element_core.rs:CLASS_VALUE_LISTS": "the shared class lists of the class attribute values that live elements have, which only the main thread, which owns the DOM, makes, reads and frees, as its token proves; the unit tests keep a table per thread",
     f"{RENDER_STATE_CRATE}/src/dom/qualified_name.rs:NAMES": "the interned qualified names, which only the main thread, which owns the DOM, makes, reads and frees, as its token proves; the unit tests keep a table per thread",
@@ -272,6 +267,7 @@ RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/html/key_input.rs:HANDLES_KEY_PRESS_OR_PASTE_OF_USER": "whether a key press or a paste of the user is being handled, which only the main thread, which handles all input and runs every script of a document, reads and writes",
     f"{RENDER_STATE_CRATE}/src/html/bitmap_image.rs:IMAGES": "the raster images whose frames the main thread keeps, which only the main thread, whose cells own them and whose timer and draws reach them, reads and writes",
     f"{RENDER_STATE_CRATE}/src/image_decoder.rs:IMAGE_DECODER": "the connection of the agent on the thread to its image decoder, which only the threads that run script have: they alone ask for decodes, and hear of them on their own event loops",
+    f"{RENDER_STATE_CRATE}/src/html/event_loop/documents.rs:DOCUMENTS": "the documents, which only the main thread, which makes and finalizes every document, reads and writes",
     f"{RENDER_STATE_CRATE}/src/html/navigable_container.rs:NAVIGABLE_CONTAINERS": "the navigable containers, which only the main thread, which makes and finalizes every element, reads and writes",
     f"{RENDER_STATE_CRATE}/src/html/parser.rs:PARSER_ALLOCATOR": "the allocator of HTML parsers, which only the main thread, which makes every parser, makes and reads, as its token proves",
     f"{RENDER_STATE_CRATE}/src/html/parser.rs:PARSER_TYPE_INFO": "the immutable type info LibGC allocates and dispatches every HTML parser with",
@@ -280,8 +276,10 @@ RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/html/document_lifecycle.rs:TERMINATION_NESTING_LEVEL": "the termination nesting level of the event loop, which only the main thread, which unloads every document, reads and writes",
     f"{RENDER_STATE_CRATE}/src/html/title.rs:TITLE_TEXT_REPLACEMENT": "the title element whose text the text attribute's setter is replacing, which only the main thread, which owns the DOM, reads and writes, as its token proves",
     f"{RENDER_STATE_CRATE}/src/dom/node_directory.rs:DIRECTORY": "the node directory, which only the main thread, which owns the DOM, reads and writes, as its token proves",
+    f"{RENDER_STATE_CRATE}/src/dom/pending_removing_steps.rs:INNERMOST": "the innermost removal whose removing steps wait to run, which only the main thread, which owns the DOM and alone removes nodes, reads and writes; the unit tests keep one per thread",
     f"{RENDER_STATE_CRATE}/src/dom/tree_version.rs:LAST_STAMP": "the last stamp of the DOM's tree versions, which only the main thread, which owns the DOM, reads and writes, as its token proves; the unit tests keep one per thread",
     f"{RENDER_STATE_CRATE}/src/dom/tree_version.rs:LAST_GARBAGE_COLLECTION_STAMP": "the stamp of the last garbage collection of the main thread's heap, which only the main thread, which owns the DOM, reads and writes, as its token proves; the unit tests keep one per thread",
+    f"{RENDER_STATE_CRATE}/src/dom/tree_version.rs:WATCHED": "the parent whose list of children is being watched for changes, which only the main thread, which owns the DOM, reads and writes; the unit tests keep one per thread",
     f"{RENDER_STATE_CRATE}/src/dom/node_interface.rs:CONSTANT_NODE_NAMES": "the strings nodeName answers for the nodes of the types that have one name each, which only the main thread, which owns the DOM, makes and hands out, as its token proves",
     f"{RENDER_STATE_CRATE}/src/dom/rooted_nodes.rs:RUST_ROOTED_NODE_LISTS": "the stack of the lists of nodes that Rust code makes in frames of its own, which only the main thread, which owns the DOM, pushes and pops, and whose heap alone reads it",
     f"{RENDER_STATE_CRATE}/src/dom/node.rs:HEAP_REGION_BASE": "the copy of the heap region base that LibGC fills in before any cell exists and never changes after; every thread reads the same value",

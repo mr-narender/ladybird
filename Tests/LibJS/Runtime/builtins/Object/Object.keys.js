@@ -144,3 +144,176 @@ test("keys stay right as objects of the same shape change", () => {
     dictionary.z = 1;
     expect(Object.keys(dictionary)).toEqual(["k198", "k199", "z"]);
 });
+
+test("enumerating a dictionary after removing all named keys", () => {
+    const object = {};
+    for (let i = 0; i < 200; ++i) object["k" + i] = i;
+    object[1] = "one";
+    const symbol = Symbol();
+    object[symbol] = 42;
+    expect(Reflect.ownKeys(object)).toHaveLength(202);
+    delete object[symbol];
+    for (let i = 0; i < 200; ++i) delete object["k" + i];
+    expect(Reflect.ownKeys(object)).toEqual(["1"]);
+    expect(Object.getOwnPropertySymbols(object)).toEqual([]);
+    object.z = 0;
+    object[symbol] = 42;
+    expect(Reflect.ownKeys(object)).toEqual(["1", "z", symbol]);
+});
+
+test("index strings, length, names and symbols occupy consecutive parts of the result", () => {
+    const symbol = Symbol();
+    const array = Array.from({ length: 1025 }, (_, i) => i);
+    array[symbol] = 3;
+    array.name = 1;
+    const indices = array.map(String);
+    expect(Object.keys(array)).toEqual([...indices, "name"]);
+    expect(Reflect.ownKeys(array)).toEqual([...indices, "length", "name", symbol]);
+    delete array[2];
+    Object.defineProperty(array, 3, { enumerable: false });
+    indices.splice(2, 1);
+    expect(Object.getOwnPropertyNames(array)).toEqual([...indices, "length", "name"]);
+    indices.splice(2, 1);
+    expect(Object.keys(array)).toEqual([...indices, "name"]);
+    expect(Object.getOwnPropertySymbols(array)).toEqual([symbol]);
+});
+
+test("consecutive index strings survive collections and do not share array storage", () => {
+    const array = Array.from({ length: 137 }, (_, i) => i);
+    const keys = Object.keys(array);
+    keys[3] = "changed";
+    delete keys[49];
+    keys.length = 99;
+    gc();
+
+    const fresh = Object.keys(array);
+    for (let i = 0; i < array.length; ++i) expect(fresh[i]).toBe(String(i));
+    expect(keys[3]).toBe("changed");
+    expect(keys[49]).toBeUndefined();
+    expect(keys).toHaveLength(99);
+});
+
+test("typed array key lists follow the current view and keep named properties", () => {
+    const buffer = new ArrayBuffer(8, { maxByteLength: 20 });
+    const tracking = new Uint16Array(buffer, 2);
+    const fixed = new Uint16Array(buffer, 2, 2);
+    const symbol = Symbol();
+    for (const view of [tracking, fixed]) {
+        view[symbol] = 5;
+        view.a = "a";
+        Object.defineProperty(view, "hidden", { value: 1 });
+        Object.defineProperty(view, "length", {
+            get() {
+                throw new Error("length getter");
+            },
+        });
+    }
+    function check(view, n) {
+        const indices = Array.from({ length: n }, (_, i) => String(i));
+        expect(Object.keys(view)).toEqual([...indices, "a"]);
+        expect(Object.getOwnPropertyNames(view)).toEqual([...indices, "a", "hidden", "length"]);
+        expect(Object.getOwnPropertySymbols(view)).toEqual([symbol]);
+        expect(Reflect.ownKeys(view)).toEqual([...indices, "a", "hidden", "length", symbol]);
+        expect(Object.keys(view).length).toBe(n + 1);
+        expect(Reflect.ownKeys(view).length).toBe(n + 4);
+    }
+    check(tracking, 3);
+    check(fixed, 2);
+    buffer.resize(5);
+    check(tracking, 1);
+    check(fixed, 0);
+    buffer.resize(12);
+    check(tracking, 5);
+    check(fixed, 2);
+    buffer.transfer();
+    check(tracking, 0);
+    check(fixed, 0);
+});
+
+test("enumerating gapped indices across the small integer string cache", () => {
+    const array = [];
+    const expected = [];
+    for (let i = 0; i < 1031; ++i) {
+        array.push(i);
+        if (i % 5) expected.push(String(i));
+        else delete array[i];
+    }
+    for (let i = 0; i < 3; ++i) {
+        expect(Object.keys(array)).toEqual(expected);
+        expect(Object.getOwnPropertyNames(array)).toEqual([...expected, "length"]);
+        expect(Reflect.ownKeys(array)).toEqual([...expected, "length"]);
+    }
+});
+
+test("key arrays detach independently on writes, deletes and changes of length", () => {
+    const source = {};
+    for (let i = 0; i < 80; ++i) source["name" + i] = i;
+    const names = Object.getOwnPropertyNames(source);
+    const keys = Object.keys(source);
+    const all = Reflect.ownKeys(source);
+
+    keys.length = 5;
+    keys.length = 80;
+    expect(5 in keys).toBeFalse();
+    expect(79 in keys).toBeFalse();
+    expect(keys[4]).toBe("name4");
+    delete keys[1];
+    keys[0] = "changed";
+    names.reverse();
+    names.splice(2, 1, "other");
+    expect(names[0]).toBe("name79");
+    expect(names[2]).toBe("other");
+    expect(keys[2]).toBe("name2");
+    expect(all.length).toBe(80);
+    expect(all[0]).toBe("name0");
+    expect(all[1]).toBe("name1");
+    expect(all[79]).toBe("name79");
+    expect(Object.keys(source)).toEqual(all);
+});
+
+test("bulk array writes leave other key lists unchanged", () => {
+    const source = { a: 1, b: 2, c: 3, d: 4 };
+    const original = Object.keys(source);
+    const copied = Object.keys(source);
+    const spliced = Object.keys(source);
+    const filled = Object.keys(source);
+
+    copied.copyWithin(1, 0, 3);
+    expect(copied).toEqual(["a", "a", "b", "c"]);
+    expect(spliced.splice(1, 2, "x")).toEqual(["b", "c"]);
+    expect(spliced).toEqual(["a", "x", "d"]);
+    filled.fill("z", 1, 3);
+    expect(filled).toEqual(["a", "z", "z", "d"]);
+    expect(original).toEqual(["a", "b", "c", "d"]);
+    expect(Object.keys(source)).toEqual(original);
+});
+
+test("cached keys outlive changes to the source and moving collection", () => {
+    const source = {};
+    // Use enough keys that the storage takes a large cell.
+    for (let i = 0; i < 1100; ++i) source["long key " + i] = i;
+    const a = Symbol("a");
+    const b = Symbol("b");
+    source[a] = 1;
+    source[b] = 2;
+    const old = Object.keys(source);
+    const symbols = Object.getOwnPropertySymbols(source);
+    delete source[a];
+    delete source["long key 0"];
+    const keys = Object.keys(source);
+    const names = Object.getOwnPropertyNames(source);
+    runAfterMovingCollection(() => {
+        expect(old[0]).toBe("long key 0");
+        expect(old.pop()).toBe("long key 1099");
+        expect(symbols).toEqual([a, b]);
+        Object.seal(keys);
+        keys[0] = "changed";
+        Object.freeze(names);
+        gc();
+        expect(names[0]).toBe("long key 1");
+        expect(names.at(-1)).toBe("long key 1099");
+        expect(keys[0]).toBe("changed");
+        expect(Object.keys(source)).toEqual(names);
+        expect(Object.getOwnPropertySymbols(source)).toEqual([b]);
+    });
+});

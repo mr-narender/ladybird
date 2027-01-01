@@ -5,6 +5,7 @@
  */
 
 use super::*;
+use crate::css::css_enums::visibility;
 use crate::css::style::bridge::element_adjustment_fact;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -1161,20 +1162,20 @@ impl TableTree for TableFormattingContext<'_> {
     }
 
     fn row_is_collapsed(&self, row: Node, row_group: Option<Node>) -> bool {
-        // CSS::Visibility::Collapse is pinned to zero in
-        // LayoutRustBridge.cpp.
-        self.style(row).visibility() == 0 || row_group.is_some_and(|group| self.style(group).visibility() == 0)
+        self.style(row).visibility() == visibility::COLLAPSE
+            || row_group.is_some_and(|group| self.style(group).visibility() == visibility::COLLAPSE)
     }
 }
 
 impl TableFormattingContext<'_> {
     fn column_is_collapsed(&self, column: Node) -> bool {
-        // CSS::Visibility::Collapse is pinned to zero in LayoutRustBridge.cpp.
-        if self.style(column).visibility() == 0 {
+        if self.style(column).visibility() == visibility::COLLAPSE {
             return true;
         }
         let parent = self.parent(column);
-        !parent.is_invalid() && self.node_facts(parent).is_table_column_group() && self.style(parent).visibility() == 0
+        !parent.is_invalid()
+            && self.node_facts(parent).is_table_column_group()
+            && self.style(parent).visibility() == visibility::COLLAPSE
     }
 
     /// The number of columns a cell spans that are not collapsed; the border spacing inside the cell's span is the
@@ -1511,6 +1512,17 @@ impl<'pass> TableFormattingContext<'pass> {
             None,
         );
         participant_box.content_offset.set(content_offset);
+    }
+
+    fn total_border_spacing_inline(&self) -> CssPixels {
+        // The total inline-axis border spacing is defined for each table:
+        // - For tables laid out in separated-borders mode containing at least one column, the inline-axis component of the computed value of the border-spacing property times one plus the number of columns in the table
+        // - Otherwise, 0
+        if self.columns.is_empty() {
+            CssPixels::default()
+        } else {
+            (self.columns.len() + 1) * self.border_spacing_inline()
+        }
     }
 
     fn border_spacing_inline(&self) -> CssPixels {
@@ -1858,6 +1870,7 @@ impl<'pass> TableFormattingContext<'pass> {
     fn table_block_size_is_auto(&self) -> bool {
         let height = self.style(self.run.box_).height();
         height.is_auto()
+            || (height.is_stretch() && self.table_constraints.percentage_basis_block_size.is_none())
             || (height.contains_percentage()
                 && self.table_constraints.percentage_basis_block_size.is_none()
                 && !(self.node_facts(self.run.box_).document_in_quirks_mode()
@@ -2687,13 +2700,25 @@ impl<'pass> TableFormattingContext<'pass> {
         keyword_size: CssPixels,
         basis: CssPixels,
     ) -> CssPixels {
+        let used = &self.table_box_cells;
+        let collapsed = used.uses_collapsing_borders_model();
+        let edges = used.border_box_left(collapsed) + used.border_box_right(collapsed);
+        self.resolve_calc_size_of_keyword_with_edges(size, keyword_size, basis, edges)
+    }
+
+    /// As above, for the axis in which the borders and the padding of the table add up to `edges`.
+    fn resolve_calc_size_of_keyword_with_edges(
+        &self,
+        size: &ComputedSize,
+        keyword_size: CssPixels,
+        basis: CssPixels,
+        edges: CssPixels,
+    ) -> CssPixels {
         let Some(calc_size) = size.calc_size() else {
             return keyword_size;
         };
         let edges = if self.style(self.run.box_).box_sizing() == box_sizing::BORDER_BOX {
-            let used = &self.table_box_cells;
-            let collapsed = used.uses_collapsing_borders_model();
-            used.border_box_left(collapsed) + used.border_box_right(collapsed)
+            edges
         } else {
             CssPixels::default()
         };
@@ -2753,7 +2778,7 @@ impl<'pass> TableFormattingContext<'pass> {
 
     fn table_inline_size_measures(&mut self) -> TableInlineSizeMeasures {
         // Compute undistributable space due to border spacing: https://www.w3.org/TR/css-tables-3/#computing-undistributable-space.
-        let spacing = (self.columns.len() + 1) * self.border_spacing_inline();
+        let spacing = self.total_border_spacing_inline();
         // The row/column-grid inline-size minimum (GRIDMIN) is the sum of the min-content inline size
         // of all the columns plus cell spacing or borders.
         let grid_min = self
@@ -3283,6 +3308,25 @@ impl<'pass> TableFormattingContext<'pass> {
         );
     }
 
+    /// The content block size with which the table's margin box fills its containing block, if that has a definite block
+    /// size.
+    /// https://drafts.csswg.org/css-sizing-3/#stretch-fit-sizing
+    fn stretch_fit_table_block_size(&self) -> Option<CssPixels> {
+        let basis = self.table_constraints.percentage_basis_block_size?;
+        // NB: The table wrapper box carries the margins.
+        let (margin_top, margin_bottom) = sizing_context::stretch_fit_block_margins(
+            &self.run.pass,
+            self.parent(self.run.box_),
+            self.table_constraints.inline_basis(),
+        );
+        let used = &self.table_box_cells;
+        let collapsed = used.uses_collapsing_borders_model();
+        let edges = used.border_box_top(collapsed) + used.border_box_bottom(collapsed);
+        let stretch_fit_size = (basis - margin_top - margin_bottom - edges).max(CssPixels::default());
+        let height = self.style(self.run.box_).height();
+        Some(self.resolve_calc_size_of_keyword_with_edges(height, stretch_fit_size, basis, edges))
+    }
+
     fn compute_table_block_size(&mut self, run: &FormattingContextRun<'pass>) {
         // First pass of row block-size calculation:
         for row_index in 0..self.rows.len() {
@@ -3464,8 +3508,11 @@ impl<'pass> TableFormattingContext<'pass> {
         // If the table has a `height` property other than auto, it is treated as a minimum block size for the
         // table grid, and will eventually be distributed to the rows if their collective minimum block size is smaller.
         // The table's `max-height` lowers that size, and its `min-height` raises it, as for the block size of any box.
-        let mut specified =
-            (!table_style.height().is_auto()).then(|| table_style.height().to_px(block_basis) - border_box_offsets);
+        let mut specified = if table_style.height().is_stretch() {
+            self.stretch_fit_table_block_size()
+        } else {
+            (!table_style.height().is_auto()).then(|| table_style.height().to_px(block_basis) - border_box_offsets)
+        };
         // https://drafts.csswg.org/css-sizing-4/#aspect-ratio
         // NB: An auto block size follows from the inline size through the preferred aspect ratio. Like a specified
         //     block size, it only gives the table grid a minimum block size.
@@ -3825,7 +3872,12 @@ impl<'pass> TableFormattingContext<'pass> {
     }
 
     fn position_row_boxes(&mut self) {
-        let block_spacing = self.border_spacing_block();
+        // NB: Only a table with visible rows has border spacing in the block axis, see compute_table_block_size().
+        let block_spacing = if self.rows.iter().all(|row| row.is_collapsed) {
+            CssPixels::default()
+        } else {
+            self.border_spacing_block()
+        };
         let inline_spacing = self.border_spacing_inline();
         let table_used = &self.table_box_cells;
         let inline_offset = table_used.border_box_left(table_used.uses_collapsing_borders_model()) + inline_spacing;
@@ -4288,16 +4340,8 @@ impl<'pass> TableFormattingContext<'pass> {
             return;
         }
 
-        // The total inline-axis border spacing is defined for each table:
-        // - For tables laid out in separated-borders mode containing at least one column, the inline-axis component of the computed value of the border-spacing property times one plus the number of columns in the table
-        // - Otherwise, 0
-        let total_spacing = if self.columns.is_empty() {
-            CssPixels::default()
-        } else {
-            (self.columns.len() + 1) * self.border_spacing_inline()
-        };
         // The assignable table inline size is its used inline size minus the inline-axis border spacing.
-        let assignable = self.table_box_cells.content_inline_size() - total_spacing;
+        let assignable = self.table_box_cells.content_inline_size() - self.total_border_spacing_inline();
         // Distribute the inline size of the table among columns.
         distribute_inline_size(&mut self.columns, assignable, self.fixed_layout);
         self.remove_collapsed_columns();

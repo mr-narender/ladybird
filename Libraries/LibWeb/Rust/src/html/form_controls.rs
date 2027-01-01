@@ -11,11 +11,10 @@
 use crate::css::element_states::is_being_activated;
 use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::css::state_invalidation::record_disabled_state;
-use crate::css::style::scope_sheets::layout_node_arena_host;
-use crate::dom::entry_node::EntryNode;
 use crate::dom::layout_invalidation::set_needs_repaint_and_hit_test;
 use ak::Utf16StringUnits;
 
+use crate::css::style::sheet_input::host_if_made;
 use crate::dom::element::Element;
 use crate::dom::element::as_element;
 use crate::dom::element_core::BUTTON_TYPE_STATE_AUTO;
@@ -113,13 +112,6 @@ pub(crate) fn reset_resettable_elements(main_thread: &mut MainThread<'_>, form: 
     }
 }
 
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-mutable
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_is_mutable(element: EntryNode<'_>) -> bool {
-    let (main_thread, element) = element.enter();
-    element_steps::is_mutable(element.class_id()).is_none_or(|is_mutable| is_mutable(&main_thread, element))
-}
-
 /// Invokes the reset algorithm of `element`, a resettable element that the fragment parser just made and has not
 /// inserted yet, for the parser, which only takes the Text and Checkbox states of an input element.
 ///
@@ -179,11 +171,13 @@ pub(crate) fn is_submit_button(main_thread: &MainThread<'_>, element: NodeRef) -
             match core.class_state() {
                 // - the type attribute is in the Auto state, both the command and commandfor content attributes are not
                 //   present, and the parent node is not a select element; or
-                // FIXME: Check that the parent node is not a select element.
                 BUTTON_TYPE_STATE_AUTO => {
                     let button = as_element(main_thread, element);
                     !has_attribute(button, ak::fly_string_raw!("command"))
                         && !has_attribute(button, ak::fly_string_raw!("commandfor"))
+                        && element
+                            .parent()
+                            .is_none_or(|parent| !parent.class_id().is_a(NodeClassId::HTMLSelectElement))
                 }
                 // - the type attribute is in the Submit Button state.
                 BUTTON_TYPE_STATE_SUBMIT => true,
@@ -297,13 +291,6 @@ pub(crate) fn is_actually_disabled(main_thread: &MainThread<'_>, element: NodeRe
     is_form_associated_custom_element(element) && is_disabled_form_control(main_thread, element)
 }
 
-/// Whether `element` is actually disabled, for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_is_actually_disabled(element: EntryNode<'_>) -> bool {
-    let (main_thread, element) = element.enter();
-    is_actually_disabled(&main_thread, element)
-}
-
 /// Enqueues the formDisabledCallback of `element`, where it is a form-associated custom element whose disabled state
 /// changed since its callback was last enqueued.
 // AD-HOC: The specification states that when the disabled state of a form-associated custom element is changed, its
@@ -347,12 +334,12 @@ pub(crate) fn refresh_disabled_state_of_descendant_form_controls(main_thread: &m
 
 /// Has the checkbox or radio button `input` paint as it is now: whether it is enabled, checked, indeterminate and being
 /// activated. The render state finds the box bound to it as it applies this.
-fn queue_form_control_paint_facts(main_thread: &MainThread<'_>, input: NodeRef) {
+pub(crate) fn queue_form_control_paint_facts(main_thread: &MainThread<'_>, input: NodeRef) {
     // NB: A node the style mirror has not named, or one of a document with no boxes, has no box.
     let Some(style_node) = input.style_node_id() else {
         return;
     };
-    let Some(host) = layout_node_arena_host(input.document(), false) else {
+    let Some(host) = host_if_made(input.document()) else {
         return;
     };
     let facts = FfiFormControlPaintFacts {
@@ -361,14 +348,7 @@ fn queue_form_control_paint_facts(main_thread: &MainThread<'_>, input: NodeRef) 
         indeterminate: radio_button_group::is_indeterminate(input),
         being_activated: is_being_activated(input),
     };
-    set_form_control_paint_facts(host, style_node.raw(), facts);
-}
-
-/// See [`queue_form_control_paint_facts`], for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_queue_form_control_paint_facts(input: EntryNode<'_>) {
-    let (main_thread, input) = input.enter();
-    queue_form_control_paint_facts(&main_thread, input);
+    set_form_control_paint_facts(host, style_node, facts);
 }
 
 /// Has the box of `element` paint as the element is now, where it is a checkbox or a radio button with a box.

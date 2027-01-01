@@ -58,19 +58,15 @@ public:
 
     ~NavigationLoader();
 
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#process-a-navigate-response
-    // The document the response creates: the params to create it from, and the origins its placement depends on.
     struct DocumentToPlace {
         NavigationParams const& navigation_params;
-        URL::Origin const& resource_origin;
-        Optional<URL::Origin> initiator_origin;
-        bool is_navigation_error { false };
+        Optional<DocumentCreator> creator;
     };
     enum class IsNavigationFailure : bool {
         No,
         Yes,
     };
-    DocumentToPlace choose_the_document(Web::HTML::NavigationDocumentContent, IsNavigationFailure);
+    DocumentToPlace choose_the_document(Web::HTML::NavigationDocumentContent, IsNavigationFailure, Optional<DocumentCreator> const& initiator);
     void did_place_document(CanonicalDocument const&, Web::HTML::DocumentInitialization);
 
     using PopulationCompletionSteps = Function<void(RefPtr<WebContentPage>)>;
@@ -83,17 +79,11 @@ public:
     Optional<URL::URL const&> url_awaited_from_server() const;
     RefPtr<WebContentPage> const& page_to_populate() const { return m_page_to_populate; }
     RefPtr<CanonicalDocument> take_populated_document();
-    CanonicalDocument const* populated_document() const { return m_populated_document; }
-    CanonicalDocument* populated_document() { return m_populated_document; }
     // Whether the completed population left historyEntry's document null.
     bool creates_no_document() const { return !m_document_content.has_value(); }
     void cancel();
     // The origin of the document that started the navigation, if any.
     Optional<URL::Origin> const& source_origin() const { return m_source_origin; }
-    // The origin of the document that created the history entry, which stays the same however often the entry is
-    // populated, and the origin that content scripts match in place of an opaque one.
-    Optional<URL::Origin> const& creator_origin() const { return m_creator_origin; }
-    String const& creator_content_script_precursor() const { return m_creator_content_script_precursor; }
 
     // Building the response's descriptor left the end of its WebDriver BiDi events, in the context given, to the
     // process that takes the result. The loader reports that end as a fetch error if it lets go of the response first.
@@ -149,7 +139,7 @@ private:
     void populate_document(Web::HTML::NavigationDocumentContent, IsNavigationFailure);
     void end_population_before_deciding_response_handling();
     void did_decide_response_handling(Web::HTML::NavigationResponseHandling, Requests::RequestTimingInfo const* = nullptr);
-    NavigationParams create_navigation_params_for_inline_content(URL::URL const&, Web::HTML::SandboxingFlagSet) const;
+    NavigationParams create_navigation_params_for_inline_content(URL::URL const&, Web::HTML::SandboxingFlagSet, Optional<URL::Origin> const& source_origin) const;
     void did_acquire(bool succeeded);
     void set_response_body_callbacks(Requests::Request&);
     void did_designate_response_body_adopter(bool designated);
@@ -198,8 +188,6 @@ private:
     bool m_source_snapshot_has_transient_activation { false };
     Optional<Web::PageId> m_source_page_id;
     Optional<URL::Origin> m_source_origin;
-    Optional<URL::Origin> m_creator_origin;
-    String m_creator_content_script_precursor;
     RefPtr<CanonicalDocumentState> m_document_state;
     RefPtr<CanonicalDocument> m_populated_document;
     RefPtr<WebContentPage> m_page_to_populate;

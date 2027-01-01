@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/JsonValue.h>
 #include <AK/StringBuilder.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/DOM/Document.h>
@@ -23,11 +24,14 @@
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Painting/PaintingRustBridge.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
+#include <LibWeb/WebDriver/JSON.h>
 
 namespace Web {
 
 // NB: Implemented in Libraries/LibWeb/Bindings/Rust/src/css/exports.rs.
 extern "C" void web_css_dump_style_sheets(DOM::Document const&);
+extern "C" void web_css_dump_computed_styles(DOM::Document const&);
+extern "C" void web_css_inspect_element(DOM::Node const&, u32 pseudo_element, u32 asked, bool include_inherited_rules, bool include_user_agent_rules, WebDriver::JSONBuilder&);
 
 static void dump_session_history_entry(StringBuilder& builder, HTML::SessionHistoryEntry const& session_history_entry)
 {
@@ -110,23 +114,17 @@ void dump_tree(StringBuilder& builder, DOM::Node const& node)
         dump_tree(builder, HTML::template_contents(*template_element));
         builder.append("(template normal subtree)\n"sv);
     }
-    node.for_each_child([&](auto const& child) {
-        dump_tree(builder, child);
-        return IterationDecision::Continue;
-    });
+    for (auto const* child = node.first_child(); child; child = child->next_sibling())
+        dump_tree(builder, *child);
     --indent;
 }
 
-void dump_tree(Layout::Node const& layout_node)
+Optional<Utf16String> dump_layout_tree(DOM::Node const& node, bool interactive)
 {
-    StringBuilder builder;
-    dump_tree(builder, layout_node, true);
-    dbgln("{}", builder.string_view());
-}
-
-void dump_tree(StringBuilder& builder, Layout::Node const& layout_node, bool interactive)
-{
-    Painting::dump_layout_tree(builder, layout_node, interactive);
+    auto dump = Layout::RustFFI::rust_dom_node_dump_layout_tree(&node, interactive);
+    if (!dump)
+        return {};
+    return Utf16String::adopt_raw(dump);
 }
 
 void dump_style_sheets(DOM::Document const& document)
@@ -137,6 +135,54 @@ void dump_style_sheets(DOM::Document const& document)
 void dump_css_errors()
 {
     CSS::Parser::ValueParserFFI::rust_css_dump_parse_errors();
+}
+
+void dump_computed_styles(DOM::Document const& document)
+{
+    web_css_dump_computed_styles(document);
+}
+
+JsonValue inspect_element(DOM::Element const& element, Optional<CSS::PseudoElement> pseudo_element, WebView::DOMNodeProperties::Type asked, bool include_inherited_rules, bool include_user_agent_rules)
+{
+    return WebDriver::build_json_value([&](WebDriver::JSONBuilder& builder) {
+        web_css_inspect_element(element, pseudo_element.has_value() ? to_underlying(*pseudo_element) : NumericLimits<u8>::max(),
+            to_underlying(asked), include_inherited_rules, include_user_agent_rules, builder);
+    });
+}
+
+Utf16String serialize_dom_tree(DOM::Node const& node)
+{
+    return Utf16String::adopt_raw(DOM::RustFFI::rust_devtools_serialize_dom_tree(&node));
+}
+
+bool dom_tree_layout_is_up_to_date(DOM::Node const& node)
+{
+    return DOM::RustFFI::rust_devtools_dom_tree_layout_is_up_to_date(&node);
+}
+
+Utf16String inspect_dom_tree(DOM::Document const& document)
+{
+    return Utf16String::adopt_raw(DOM::RustFFI::rust_devtools_inspect_dom_tree(&document));
+}
+
+static JsonValue parse_raw_json(size_t raw)
+{
+    return MUST(JsonValue::from_string(Utf16String::adopt_raw(raw).to_utf8()));
+}
+
+JsonValue inspect_grid_layouts(DOM::Node const& root)
+{
+    return parse_raw_json(DOM::RustFFI::rust_devtools_inspect_grid_layouts(&root));
+}
+
+JsonValue inspect_current_grid(DOM::Node const& node)
+{
+    return parse_raw_json(DOM::RustFFI::rust_devtools_inspect_current_grid(&node));
+}
+
+JsonValue inspect_current_flexbox(DOM::Node const& node, bool only_look_at_parents)
+{
+    return parse_raw_json(DOM::RustFFI::rust_devtools_inspect_current_flexbox(&node, only_look_at_parents));
 }
 
 }

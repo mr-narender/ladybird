@@ -1,6 +1,7 @@
 ladybird_test_suite(LibCore)
 
 set(TEST_SOURCES
+    TestLibCoreAddressSpace.cpp
     TestLibCoreAnonymousBuffer.cpp
     TestLibCoreArgsParser.cpp
     TestLibCoreDeferredInvoke.cpp
@@ -39,6 +40,7 @@ if (WIN32)
         TestLibCoreCrashHandlerWindows.cpp
         TestLibCoreNotifierWindows.cpp
         TestLibCoreProcessWindows.cpp
+        TestLibCoreStandardPathsWindows.cpp
     )
 
     # What the process tests spawn, to see from the other side what a spawn hands its child.

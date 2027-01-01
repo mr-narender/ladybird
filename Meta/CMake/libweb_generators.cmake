@@ -1,14 +1,6 @@
 function (generate_css_implementation)
     set(LIBWEB_INPUT_FOLDER "${CMAKE_CURRENT_SOURCE_DIR}")
 
-    invoke_py_header_generator(
-        "Enums.h"
-        "generate_libweb_css_enums.py"
-        "${LIBWEB_INPUT_FOLDER}/CSS/Enums.json"
-        "CSS/Enums.h"
-        arguments -j "${LIBWEB_INPUT_FOLDER}/CSS/Enums.json"
-    )
-
     invoke_py_generator(
         "PropertyID.cpp"
         "generate_libweb_css_property_id.py"
@@ -40,7 +32,6 @@ function (generate_css_implementation)
     )
 
     set(CSS_GENERATED_HEADERS
-       "CSS/Enums.h"
        "CSS/PropertyID.h"
        "CSS/PseudoElement.h"
     )
@@ -105,6 +96,7 @@ function (generate_js_bindings target)
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/constants.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/context.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/cpp_types.py"
+        "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/css_properties.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/intrinsics.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/json_conversions.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/named_and_indexed_properties.py"
@@ -118,6 +110,7 @@ function (generate_js_bindings target)
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_names.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_overloads.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_reflection.py"
+        "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_static_properties.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_structured_serialize.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_to_idl_value.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_to_js_value.py"
@@ -130,21 +123,14 @@ function (generate_js_bindings target)
         "${LADYBIRD_SOURCE_DIR}/Meta/Utils/utils.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Utils/webidl_parser.py")
 
-    set(exposed_interface_sources
-        Forward.h
-        IntrinsicDefinitions.h)
-    list(TRANSFORM exposed_interface_sources PREPEND "Bindings/")
-    target_sources(${target} PRIVATE ${exposed_interface_sources})
-
-    set(exposed_interface_headers ${exposed_interface_sources})
-    list(FILTER exposed_interface_headers INCLUDE REGEX "\.h$")
-    list(TRANSFORM exposed_interface_headers PREPEND "${CMAKE_CURRENT_BINARY_DIR}/")
+    set(intrinsic_definitions_header "${CMAKE_CURRENT_BINARY_DIR}/Bindings/IntrinsicDefinitions.h")
+    target_sources(${target} PRIVATE "${intrinsic_definitions_header}")
 
     if (ENABLE_INSTALL_HEADERS)
-        install(FILES ${exposed_interface_headers} DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/LibWeb/Bindings")
+        install(FILES "${intrinsic_definitions_header}" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/LibWeb/Bindings")
     endif()
 
-    list(APPEND LIBWEB_ALL_GENERATED_HEADERS ${exposed_interface_headers})
+    list(APPEND LIBWEB_ALL_GENERATED_HEADERS "${intrinsic_definitions_header}")
     set(LIBWEB_ALL_GENERATED_HEADERS ${LIBWEB_ALL_GENERATED_HEADERS} PARENT_SCOPE)
 
     include("idl_files.cmake")
@@ -167,16 +153,17 @@ function (generate_js_bindings target)
     set(rust_bindings_source "${CMAKE_CURRENT_BINARY_DIR}/Bindings/RustBindings.rs")
 
     add_custom_command(
-        OUTPUT ${LIBWEB_ALL_COMMON_BINDINGS_HEADERS} ${exposed_interface_sources} ${rust_bindings_source}
+        OUTPUT ${LIBWEB_ALL_COMMON_BINDINGS_HEADERS} "${intrinsic_definitions_header}" ${rust_bindings_source}
         COMMAND "${CMAKE_COMMAND}" -E make_directory "Bindings"
         COMMAND "${Python3_EXECUTABLE}" "${bindings_generator}" -o "Bindings"
                 --common-output-path "${LIBWEB_COMMON_BINDINGS_DIRECTORY}"
                 --depfile "${LIBWEB_BINDINGS_DEPFILE}"
+                --css-properties "${LIBWEB_INPUT_FOLDER}/CSS/Properties.json"
                 ${LIBWEB_ALL_PARSED_IDL_FILES_ARGUMENT}
         VERBATIM
         COMMENT "Generating LibWeb bindings"
         DEPFILE "${LIBWEB_BINDINGS_DEPFILE}"
-        DEPENDS ${bindings_generator_dependencies} ${LIBWEB_ALL_IDL_FILES} ${LIBWEB_ALL_PARSED_IDL_FILES}
+        DEPENDS ${bindings_generator_dependencies} "${LIBWEB_INPUT_FOLDER}/CSS/Properties.json" ${LIBWEB_ALL_IDL_FILES} ${LIBWEB_ALL_PARSED_IDL_FILES}
     )
 
     add_custom_target(generate_bindings DEPENDS ${LIBWEB_ALL_COMMON_BINDINGS_HEADERS} ${rust_bindings_source})
@@ -184,7 +171,7 @@ function (generate_js_bindings target)
     add_dependencies(${target} generate_bindings)
     add_dependencies(generate_bindings ${generated_idl_targets})
 
-    add_custom_target(generate_exposed_interfaces DEPENDS ${exposed_interface_sources})
+    add_custom_target(generate_exposed_interfaces DEPENDS "${intrinsic_definitions_header}")
     add_dependencies(ladybird_codegen_accumulator generate_exposed_interfaces)
     add_dependencies(${target} generate_exposed_interfaces)
     add_dependencies(generate_exposed_interfaces ${generated_idl_targets})

@@ -11,14 +11,13 @@
 
 use super::LayoutNodeArena;
 use super::RowsVersion;
-use super::host_tables::ShellFacts;
+use super::host_tables::RowFacts;
 use super::layout_node_arena::PublishedBoundRows;
-use super::node_data::{
-    CompositorAnimationFrameKind, FfiNodeLink, LayoutStyleRef, NodeFlag, NodeKind, NodeSlotId, PaintNode,
-};
+use super::node_data::{CompositorAnimationFrameKind, LayoutStyleRef, NodeFlag, NodeKind, NodeSlotId, PaintNode};
 use super::node_facts;
 use crate::cow_map::CowSet;
 use crate::css::style::tree::StyleNodeID;
+use crate::dom::node_ref::NodeRef;
 use crate::painting::image_map_areas::ImageMaps;
 use crate::painting::published_frame::PublishedRows;
 use crate::painting::visual_context::VisualContextTree;
@@ -104,24 +103,18 @@ impl RowSnapshot {
         self.paintable.node(id)
     }
 
-    /// The row in slot `id`, which a layout node asks about only while the row lives.
+    /// The row in slot `id`, which is asked about only while the row lives.
     fn live_node(&self, id: NodeSlotId) -> &PaintNode {
-        self.node(id).expect("a layout node reads a live row")
+        self.node(id).expect("a live row was asked about")
     }
 
     pub(crate) fn flags(&self, id: NodeSlotId) -> u32 {
         self.live_node(id).flags
     }
 
-    pub(crate) fn link(&self, id: NodeSlotId, link: FfiNodeLink) -> NodeSlotId {
-        let node = self.live_node(id);
-        match link {
-            FfiNodeLink::Parent => node.parent,
-            FfiNodeLink::FirstChild => node.first_child,
-            FfiNodeLink::LastChild => node.last_child,
-            FfiNodeLink::PreviousSibling => node.previous_sibling,
-            FfiNodeLink::NextSibling => node.next_sibling,
-        }
+    /// The parent of the row in slot `id`, or `INVALID`.
+    pub(crate) fn parent_slot(&self, id: NodeSlotId) -> NodeSlotId {
+        self.live_node(id).parent
     }
 
     /// https://drafts.csswg.org/css-contain-2/#skips-its-contents
@@ -173,6 +166,15 @@ impl RowSnapshot {
         self.live(self.bound.row(style_node))
     }
 
+    /// The live row `node` is bound to, which is the viewport's for a document.
+    pub(crate) fn row_of(&self, node: NodeRef) -> Option<NodeSlotId> {
+        if node.is_document() {
+            self.bound_viewport_row()
+        } else {
+            self.bound_row(node.style_node_id()?)
+        }
+    }
+
     /// The live row the pseudo-element of kind `generated_for` on `generator` is bound to.
     pub(crate) fn bound_pseudo_element_row(&self, generator: StyleNodeID, generated_for: u8) -> Option<NodeSlotId> {
         self.live(self.bound.pseudo_element_row(generator, generated_for))
@@ -218,15 +220,14 @@ impl RowSnapshot {
             .is_none_or(|rendered| rendered.text.iter().any(|&unit| !is_ascii_whitespace(unit)))
     }
 
-    /// What the shell factory needs to make the layout node of the row in slot `id`, or none for a row that is gone or
-    /// has no layout node.
-    pub(crate) fn shell_facts(&self, id: NodeSlotId) -> Option<ShellFacts> {
+    /// The row in slot `id` and the kind of its box, or none for a row that is gone.
+    pub(crate) fn row_facts(&self, id: NodeSlotId) -> Option<RowFacts> {
         let kind = self.node(id)?.kind;
-        (kind != NodeKind::Unset).then_some(ShellFacts { id, kind })
+        (kind != NodeKind::Unset).then_some(RowFacts { id, kind })
     }
 }
 
-/// The style record each row of a document's layout has, and the payloads it keeps, read from published rows, which
+/// The payloads of the style each row of a document's layout has, read from published rows, which
 /// the host reads from rows published before the writes it made since that give no row a style record (see
 /// [`crate::render_state::DocumentHost::row_styles_of`]), and nothing else of those rows.
 pub(crate) struct RowStyles(Rc<RowSnapshot>);
@@ -234,10 +235,6 @@ pub(crate) struct RowStyles(Rc<RowSnapshot>);
 impl RowStyles {
     pub(crate) fn of(rows: Rc<RowSnapshot>) -> Self {
         Self(rows)
-    }
-
-    pub(crate) fn style_record(&self, id: NodeSlotId) -> u64 {
-        self.0.style_record(id)
     }
 
     pub(crate) fn style(&self, id: NodeSlotId) -> Option<LayoutStyleRef> {
@@ -272,12 +269,16 @@ impl RowIdentities {
         self.0.generated_for(id)
     }
 
-    pub(crate) fn shell_facts(&self, id: NodeSlotId) -> Option<ShellFacts> {
-        self.0.shell_facts(id)
+    pub(crate) fn row_facts(&self, id: NodeSlotId) -> Option<RowFacts> {
+        self.0.row_facts(id)
     }
 
     pub(crate) fn bound_row(&self, style_node: StyleNodeID) -> Option<NodeSlotId> {
         self.0.bound_row(style_node)
+    }
+
+    pub(crate) fn row_of(&self, node: NodeRef) -> Option<NodeSlotId> {
+        self.0.row_of(node)
     }
 
     pub(crate) fn bound_pseudo_element_row(&self, generator: StyleNodeID, generated_for: u8) -> Option<NodeSlotId> {
@@ -289,7 +290,7 @@ impl RowIdentities {
     }
 
     pub(crate) fn parent(&self, id: NodeSlotId) -> Option<NodeSlotId> {
-        self.0.live(self.0.link(id, FfiNodeLink::Parent))
+        self.0.live(self.0.parent_slot(id))
     }
 
     pub(crate) fn is_anonymous(&self, id: NodeSlotId) -> bool {
@@ -349,41 +350,8 @@ mod tests {
         let after = arena.publish_row_snapshot(MeasuredOverflow::None);
         assert_eq!(before.node(row).map(|node| node.kind), Some(NodeKind::BlockContainer));
         assert_eq!(after.node(row).map(|node| node.kind), Some(NodeKind::InlineNode));
-        arena
-            .free_subtree(row)
-            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+        arena.free_subtree(row).tell_host(&crate::stage::MainThread::for_test());
         assert!(arena.publish_row_snapshot(MeasuredOverflow::None).node(row).is_none());
         assert!(after.node(row).is_some());
-    }
-
-    #[test]
-    fn a_snapshot_reads_the_links_a_layout_node_asks_about() {
-        let mut arena = LayoutNodeArena::new();
-        let parent = arena.allocate_for_test().slot;
-        let first = arena.allocate_for_test().slot;
-        let last = arena.allocate_for_test().slot;
-        arena.insert_child(parent, first, NodeSlotId::INVALID);
-        arena.insert_child(parent, last, NodeSlotId::INVALID);
-        let rows = arena.publish_row_snapshot(MeasuredOverflow::None);
-        assert_eq!(rows.link(parent, FfiNodeLink::FirstChild), first);
-        assert_eq!(rows.link(parent, FfiNodeLink::LastChild), last);
-        assert_eq!(rows.link(last, FfiNodeLink::PreviousSibling), first);
-        assert_eq!(rows.link(first, FfiNodeLink::NextSibling), last);
-        assert_eq!(rows.link(last, FfiNodeLink::Parent), parent);
-        arena.detach_child(parent, first);
-        assert!(!rows.reads_as(arena.rows_version()));
-        assert_eq!(
-            arena
-                .publish_row_snapshot(MeasuredOverflow::None)
-                .link(last, FfiNodeLink::PreviousSibling),
-            NodeSlotId::INVALID
-        );
-        let main_thread = crate::stage::MainThread::for_test();
-        arena
-            .free_subtree(first)
-            .destroy_shells_and_invoke_callbacks(&main_thread);
-        arena
-            .free_subtree(parent)
-            .destroy_shells_and_invoke_callbacks(&main_thread);
     }
 }

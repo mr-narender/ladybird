@@ -43,3 +43,99 @@ jit.compile(choose);
 // CHECK: [[RESULT:v[0-9]+]] = ProbeHasOwnProperty
 // CHECK-NEXT: BranchTaggedEquals ([[RESULT]], #empty)
 // CHECK: BranchTaggedEquals ([[RESULT]], #true)
+
+function readPresent(array, index) {
+    if (index in array) return array[index];
+    return 42;
+}
+jit.prepare(readPresent);
+for (let i = 0; i < 10; ++i) readPresent([1, , 3], i % 3);
+jit.compile(readPresent);
+
+// CHECK-FUNCTION: readPresent
+// CHECK-PASS: graph building
+// CHECK: CheckElements Holey
+// CHECK: LoadElementAt Holey
+// CHECK: BranchNoInheritedElements
+
+function enumerable(o, k) {
+    return o.propertyIsEnumerable(k);
+}
+jit.prepare(enumerable);
+for (let i = 0; i < 20; ++i) enumerable({ a: 1 }, i % 2 ? "a" : "b");
+jit.compile(enumerable);
+const hidden = { a: 1 };
+Object.defineProperty(hidden, "a", { enumerable: false });
+if (enumerable(hidden, "a") || !enumerable({ a: 2 }, "a")) throw new Error("attributes");
+
+// CHECK-FUNCTION: enumerable
+// CHECK-PASS: frame initialization
+// CHECK: [[HAS:v[0-9]+]] = ProbePropertyIsEnumerable
+// CHECK-NEXT: BranchTaggedEquals ([[HAS]], #empty)
+// CHECK-COUNT-0: CallNative
+
+function callEnumerable(o, k) {
+    return Object.prototype.propertyIsEnumerable.call(o, k) ? 42 : 17;
+}
+jit.prepare(callEnumerable);
+for (let i = 0; i < 15; ++i) callEnumerable([0, 1], i % 3);
+jit.compile(callEnumerable);
+if (callEnumerable([1, , 2], 1) !== 17 || callEnumerable([1, , 2], 2) !== 42) throw new Error("indices");
+
+// CHECK-FUNCTION: callEnumerable
+// CHECK-PASS: frame initialization
+// CHECK: ProbePropertyIsEnumerable
+// CHECK-COUNT-0: CallNative
+
+// A present named property is determined by the shape, even if it is
+// an accessor. A miss needs to rule out properties outside the shape.
+function hasField(o) {
+    return Object.hasOwn(o, "x");
+}
+
+function hasLength(o) {
+    return o.hasOwnProperty("length");
+}
+
+function enumerableField(o) {
+    return o.propertyIsEnumerable("x");
+}
+
+const withHiddenField = Object.defineProperty({}, "x", { get() {} });
+for (const test of [hasField, hasLength, enumerableField]) {
+    jit.prepare(test);
+    for (let i = 0; i < 10; ++i) test(withHiddenField);
+    jit.compile(test);
+}
+
+// CHECK-FUNCTION: hasField
+// CHECK-PASS: frame initialization
+// CHECK: CheckShape
+// CHECK: Return (#true)
+// CHECK-COUNT-0: ProbeHasOwnProperty
+
+// CHECK-FUNCTION: hasLength
+// CHECK-PASS: frame initialization
+// CHECK: CheckShape
+// CHECK: BranchPlainNamedObject
+// CHECK: Return (#false)
+// CHECK-COUNT-0: ProbeHasOwnProperty
+
+// CHECK-FUNCTION: enumerableField
+// CHECK-PASS: frame initialization
+// CHECK: CheckShape
+// CHECK: Return (#false)
+// CHECK-COUNT-0: ProbePropertyIsEnumerable
+
+function hasSeventh(o) {
+    return Object.hasOwn(o, "7");
+}
+jit.prepare(hasSeventh);
+for (let i = 0; i < 10; ++i) hasSeventh([0, 1, 2]);
+jit.compile(hasSeventh);
+
+// CHECK-FUNCTION: hasSeventh
+// CHECK-PASS: frame initialization
+// CHECK: ProbeHasOwnProperty ({{v[0-9]+}}, #7)
+
+if (!hasSeventh({ 7: true }) || hasSeventh({ "07": true })) throw new Error("index key");

@@ -15,25 +15,29 @@ use crate::css::parser::value_parser::parse_attribute_as_css_value;
 use crate::css::property_metadata::property_id;
 use crate::css::style::document_style::presentation_attribute_style_changed;
 use crate::css::style::pipeline::Record;
+use crate::css::style::reaction_application::{DisplayListInvalidation, request_document_repaint};
 use crate::css::style_value_arc::StyleValueArc;
+use crate::dom::abstract_element::AbstractElement;
 use crate::dom::attributes::changed_attribute_value;
 use crate::dom::element::{Element, as_element};
 use crate::dom::element_steps::{ChildrenChangeKind, PresentationalHints};
-use crate::dom::entry_node::{EntryNode, LentNode};
+use crate::dom::entry_node::EntryNode;
 use crate::dom::event_handlers::global_event_handler_attribute_change_steps;
+use crate::dom::flown_layout::note_svg_paint_resources_changed;
 use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::language::parent_or_shadow_host_element;
 use crate::dom::layout_invalidation::{LayoutTreeUpdateReason, set_needs_layout_tree_update};
 use crate::dom::layout_invalidation::{LayoutUpdateReason, set_needs_layout_update};
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::DOCUMENT_OPEN_HAS_HAD_SVG_PAINT_RESOURCE;
-use crate::dom::node_ref::{NodeRef, RawNodeRef};
+use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::weak_node::WeakNode;
 use crate::fast_hash::FastMap;
 use crate::html::html_or_svg_element;
 use crate::html::microsyntaxes::code_units;
 use crate::html::presentational_hints::in_quirks_mode;
+use crate::layout::node_style::schedule_accumulated_visual_context_update;
 use crate::render_state::BegunRead;
 use crate::stage::MainThread;
 use crate::svg::animation::matrix_value;
@@ -44,17 +48,6 @@ use crate::svg::use_element;
 use ak::Utf16StringUnits;
 use core::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
-
-unsafe extern "C" {
-    /// Has the changed presentation attribute style of the connected `element` published.
-    /// Notes that what the paint servers and the filters of `document` describe may have changed.
-    fn web_svg_note_paint_resources_changed(document: RawNodeRef);
-    /// Has `document` painted again without a resource element that left it.
-    fn web_svg_resource_element_removed(document: RawNodeRef);
-    /// Has the clip that `element` takes from a clip path worked out again.
-    #[expect(improper_ctypes, reason = "C++ holds the read opaque, by pointer")]
-    fn web_svg_schedule_clip_update(read: &BegunRead, element: RawNodeRef);
-}
 
 /// What an SVG element keeps after the prefix of DOM::Element.
 #[derive(Default)]
@@ -383,7 +376,7 @@ pub(crate) fn attribute_change_steps(
     if value_changed {
         use_element::svg_element_changed(main_thread, element);
         if element.is_connected() {
-            note_paint_resource_description_may_have_changed(element);
+            note_paint_resource_description_may_have_changed(main_thread, element);
         }
         if layout_reads_attribute(element.class_id(), local_name) {
             republish_attribute_facts(main_thread, element);
@@ -470,7 +463,7 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, element: NodeRef
             .document_core()
             .set_open_flag(DOCUMENT_OPEN_HAS_HAD_SVG_PAINT_RESOURCE, true);
     }
-    note_paint_resource_description_may_have_changed(element);
+    note_paint_resource_description_may_have_changed(main_thread, element);
 }
 
 pub(crate) fn removing_steps(
@@ -480,7 +473,7 @@ pub(crate) fn removing_steps(
     _old_ancestor: NodeRef,
     old_root: NodeRef,
 ) {
-    note_paint_resource_description_may_have_changed(element);
+    note_paint_resource_description_may_have_changed(main_thread, element);
 
     if !use_element::svg_element_removed_from_tree(main_thread, element, old_root) {
         return;
@@ -499,19 +492,18 @@ pub(crate) fn removing_steps(
 
     // NB: A reference to a gradient or a filter builds no resource box, and resolves as the display list is recorded.
     if element.element_core().and_then(|core| core.id()).is_some() {
-        // SAFETY: The document is live.
-        unsafe { web_svg_resource_element_removed(element.document()) };
+        request_document_repaint(main_thread, element.document(), DisplayListInvalidation::PaintCommands);
     }
 }
 
 pub(crate) fn moving_steps(
-    _main_thread: &mut MainThread<'_>,
+    main_thread: &mut MainThread<'_>,
     element: NodeRef,
     _is_subtree_root: IsSubtreeRoot,
     old_ancestor: NodeRef,
 ) {
     if describes_paint_resource(element) || describes_paint_resource(old_ancestor) {
-        note_paint_resources_changed(element.document());
+        note_svg_paint_resources_changed(main_thread, element.document());
     }
 }
 
@@ -523,7 +515,7 @@ pub(crate) fn children_changed_steps(
     _: Option<NodeRef>,
 ) {
     use_element::svg_element_changed(main_thread, element);
-    note_paint_resource_description_may_have_changed(element);
+    note_paint_resource_description_may_have_changed(main_thread, element);
 }
 
 pub(crate) fn adopting_steps(_main_thread: &mut MainThread<'_>, element: NodeRef, _old_document: NodeRef) {
@@ -564,14 +556,9 @@ fn describes_paint_resource(node: NodeRef) -> bool {
         && inclusive_svg_ancestors(node).any(is_paint_resource_element)
 }
 
-pub(crate) fn note_paint_resources_changed(document: NodeRef) {
-    // SAFETY: The document is live.
-    unsafe { web_svg_note_paint_resources_changed(document) };
-}
-
-pub(crate) fn note_paint_resource_description_may_have_changed(element: NodeRef) {
+pub(crate) fn note_paint_resource_description_may_have_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
     if describes_paint_resource(element) {
-        note_paint_resources_changed(element.document());
+        note_svg_paint_resources_changed(main_thread, element.document());
     }
 }
 
@@ -598,13 +585,7 @@ pub(crate) fn is_referenceable_in_display_none_subtree(element: NodeRef) -> bool
 }
 
 /// Notes that the layout subtree of `referencing_element` holds a resource box built from `element`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_svg_element_register_resource_box_referencing_element(
-    element: EntryNode<'_>,
-    referencing_element: &LentNode,
-) {
-    let (main_thread, element) = element.enter();
-    let referencing_element = referencing_element.hold(&main_thread);
+pub(crate) fn register_resource_box_referencing_element(element: NodeRef, referencing_element: NodeRef) {
     let mut elements = state(&element)
         .resource_box_referencing_elements
         .get_or_init(Box::default)
@@ -630,7 +611,7 @@ pub(crate) fn rebuild_resource_boxes(main_thread: &mut MainThread<'_>, element: 
 /// Updates the boxes that a clip path with `element` in it clips, after the style of the element changed from `old` to
 /// `new`.
 pub(crate) fn update_boxes_clipped_by_enclosing_clip_path(
-    _: &mut MainThread<'_>,
+    main_thread: &mut MainThread<'_>,
     element: NodeRef,
     read: &BegunRead,
     old: Option<&Record>,
@@ -650,8 +631,17 @@ pub(crate) fn update_boxes_clipped_by_enclosing_clip_path(
         inclusive_svg_ancestors(element).filter(|element| element.class_id() == NodeClassId::SVGClipPathElement)
     {
         for referencing_element in resource_box_referencing_elements(clip_path) {
-            // SAFETY: The element is live, and C++ holds the read.
-            unsafe { web_svg_schedule_clip_update(read, referencing_element) };
+            let target = AbstractElement::of_element(referencing_element);
+            schedule_accumulated_visual_context_update(main_thread, read, target, true);
         }
     }
+}
+
+/// Whether `document`, that of an SVG image, holds foreign content, which decides how the image is drawn.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_svg_document_holds_foreign_content(document: EntryNode<'_>) -> bool {
+    let (_, document) = document.enter();
+    document
+        .descendants()
+        .any(|node| node.class_id() == NodeClassId::SVGForeignObjectElement)
 }

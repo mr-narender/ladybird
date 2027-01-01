@@ -101,6 +101,27 @@ pub(crate) const HOOKS: ScrollHooks = ScrollHooks {
         scroll_into_view::scroll_into_view(target, ScrollBehavior::Auto, block, inline, scroll_mode);
     },
     scroll_caret_into_view: scroll_into_view::scroll_caret_into_view,
+    jump_to_scroll_offset: |document, id, offset| {
+        if let Some(scrolling) = scrolling_of_document(document)
+            && let Some(scrolling_box) = ScrollBox::of(on_main_thread(), document, id, ScrollBoxLookup::Layout)
+        {
+            let _call_in = scrolling.call_in();
+            scrolling.set_scroll_offset(scrolling_box, offset, CompositorScrollRequest::ProgrammaticJump);
+        }
+    },
+    re_snap_scroll_containers: |document| {
+        if let Some(scrolling) = scrolling_of_document(document) {
+            scrolling.re_snap_scroll_containers_after_layout_change();
+        }
+    },
+    snap_user_scroll_gestures_that_awaited_layout: |document| {
+        if let Some(scrolling) = scrolling_of_document(document) {
+            exports::snap_user_scroll_gestures_that_awaited_layout(&scrolling);
+        }
+    },
+    box_may_leave_its_offset: |document, id| {
+        scrolling_of_document(document).is_some_and(|scrolling| scrolling.box_may_leave_its_offset(id))
+    },
     perform_a_scroll: perform_a_scroll_of_element,
     scroll_window: |window, x, y, behavior, relative_displacement, promise| {
         window_scroll::scroll(
@@ -165,15 +186,14 @@ pub(crate) struct ScrollingWork {
 impl ScrollingWork {
     const RUNS_SCROLLS_FOR_RENDERING_UPDATE: u16 = 1 << 0;
     const ADOPTS_EVERY_UPDATE: u16 = 1 << 1;
-    const SNAPS_GESTURES_AFTER_LAYOUT: u16 = 1 << 2;
-    const HAS_UNSENT_SCROLL_REQUESTS: u16 = 1 << 3;
-    const HAS_USER_SCROLL_GESTURE: u16 = 1 << 4;
-    const HAS_USER_SCROLL_IN_FLIGHT: u16 = 1 << 5;
-    const HAS_WHEEL_USER_SCROLL_GESTURE_HOLD: u16 = 1 << 6;
-    const HAS_HELD_SCROLL_KEY: u16 = 1 << 7;
-    const HAS_AUTO_SCROLL: u16 = 1 << 8;
-    const HAS_MIDDLE_BUTTON_SCROLL: u16 = 1 << 9;
-    const MIDDLE_BUTTON_SCROLL_LEFT_DEAD_ZONE: u16 = 1 << 10;
+    const HAS_UNSENT_SCROLL_REQUESTS: u16 = 1 << 2;
+    const HAS_USER_SCROLL_GESTURE: u16 = 1 << 3;
+    const HAS_USER_SCROLL_IN_FLIGHT: u16 = 1 << 4;
+    const HAS_WHEEL_USER_SCROLL_GESTURE_HOLD: u16 = 1 << 5;
+    const HAS_HELD_SCROLL_KEY: u16 = 1 << 6;
+    const HAS_AUTO_SCROLL: u16 = 1 << 7;
+    const HAS_MIDDLE_BUTTON_SCROLL: u16 = 1 << 8;
+    const MIDDLE_BUTTON_SCROLL_LEFT_DEAD_ZONE: u16 = 1 << 9;
 }
 
 /// The user input being handled.
@@ -204,14 +224,6 @@ unsafe extern "C" {
     /// document has no navigable.
     fn web_navigable_scrolling_of_document(document: *mut c_void) -> *mut c_void;
     fn web_navigable_scrolling_update_hover(navigable: *mut c_void);
-    /// Reads what the synthetic pseudo-element scroll node `id` has scrolled to into `offset`, or with `store`, stores
-    /// `offset` as that and answers whether that moved it. False if the pseudo-element does not exist.
-    fn web_navigable_scrolling_pseudo_element_scroll_offset(
-        document: *mut c_void,
-        id: StableId,
-        offset: &mut FfiCssPixelPoint,
-        store: bool,
-    ) -> bool;
 }
 
 /// The cell of the scrolls of the navigable of `document`, if it has a navigable.
@@ -530,6 +542,8 @@ pub(crate) struct NavigableScrolling {
     work: core::cell::Cell<ScrollingWork>,
     #[gc(untraced = "it holds no GC cells")]
     input: core::cell::Cell<UserScrollInput>,
+    #[gc(untraced = "it holds no GC cells")]
+    is_re_snapping_scroll_containers: core::cell::Cell<bool>,
     #[gc(untraced = "the bookkeeping holds no GC cells")]
     state: RefCell<State>,
 }
@@ -591,6 +605,7 @@ fn create(vm: &Vm, navigable: CppCell, active_document: Option<Document>) -> Scr
         active_document: GcRefCell::new(active_document),
         auto_scroll: GcRefCell::new(None),
         middle_button_scroll: GcRefCell::new(None),
+        is_re_snapping_scroll_containers: core::cell::Cell::new(false),
         work: core::cell::Cell::new(ScrollingWork {
             flags: 0,
             held_scroll_key: 0,
@@ -958,14 +973,6 @@ impl NavigableScrolling {
             ScrollingWork::ADOPTS_EVERY_UPDATE,
         );
         note(
-            sequences.iter().any(|sequence| {
-                sequence
-                    .user_gesture
-                    .is_some_and(|gesture| gesture.awaits_layout_for_snapping)
-            }),
-            ScrollingWork::SNAPS_GESTURES_AFTER_LAYOUT,
-        );
-        note(
             state
                 .scroll_request_states
                 .values()
@@ -1025,10 +1032,7 @@ impl NavigableScrolling {
             NodeKind::VisualViewport => (id.node_id == document.id()).then(|| document.visual_viewport().offset()),
             NodeKind::Element => cssom_view::element_scroll_offset_of(on_main_thread(), document.node(), id.node_id),
             NodeKind::PseudoElement => {
-                let mut offset = FfiCssPixelPoint::default();
-                // SAFETY: The document is live.
-                unsafe { web_navigable_scrolling_pseudo_element_scroll_offset(document.ptr(), id, &mut offset, false) }
-                    .then(|| offset.into())
+                cssom_view::pseudo_element_scroll_offset_of(on_main_thread(), document.node(), id)
             }
         }
     }
@@ -1076,15 +1080,7 @@ impl NavigableScrolling {
                 cssom_view::store_element_scroll_offset_of(on_main_thread(), document.node(), id.node_id, offset)
             }
             NodeKind::PseudoElement => {
-                let mut offset = FfiCssPixelPoint::from(offset);
-                // SAFETY: The document is live.
-                let stored = unsafe {
-                    web_navigable_scrolling_pseudo_element_scroll_offset(document.ptr(), id, &mut offset, true)
-                };
-                if stored {
-                    cssom_view::note_pseudo_element_scrolled(on_main_thread(), document.node(), id.node_id);
-                }
-                stored
+                cssom_view::store_pseudo_element_scroll_offset_of(on_main_thread(), document.node(), id, offset)
             }
         };
         if !stored {
@@ -1118,22 +1114,16 @@ impl NavigableScrolling {
             .is_some_and(|scrolling_box| self.set_scroll_offset(scrolling_box, offset, request))
     }
 
-    /// Scrolls the box to `offset`, clamped to its scroll range, as Painting::set_scroll_offset() does.
+    /// Scrolls the box to `offset`, clamped to its scroll range.
     fn set_scroll_offset(
         &self,
         scrolling_box: ScrollBox<'_>,
         offset: CssPixelPoint,
         request: CompositorScrollRequest,
     ) -> bool {
-        if !scrolling_box.has_scrollable_overflow() {
-            return false;
-        }
-        let facts = scrolling_box.facts();
-        let offset = scrolling_box.clamp_scroll_offset(offset);
-        let Some(id) = facts.stable_id else {
-            return false;
-        };
-        offset != facts.scroll_offset && self.store_scroll_offset(id, offset, request)
+        scrolling_box
+            .move_to(offset)
+            .is_some_and(|(id, offset)| self.store_scroll_offset(id, offset, request))
     }
 
     fn did_store_scroll_offset(&self, id: StableId, request: CompositorScrollRequest) {

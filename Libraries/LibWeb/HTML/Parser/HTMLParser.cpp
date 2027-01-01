@@ -23,7 +23,6 @@
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTMLTokenizerRustFFI.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/WebDriver/BiDi/BiDi.h>
 #include <LibWeb/WebExtensions/ContentScripts.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
@@ -40,8 +39,6 @@ HTMLParser* rust_html_parser_create_with_uncertain_encoding(DOM::Document&, Read
 DOM::DocumentFragment* rust_html_parse_html_fragment(DOM::Node& target, RustFfiHtmlUtf16View input, bool allow_declarative_shadow_roots, ParserScriptingMode, bool allow_fast_path);
 void rust_html_parser_run(HTMLParser const*);
 void rust_html_parser_run_and_record_source(HTMLParser const*);
-void rust_html_parser_schedule_resume_check(HTMLParser const*);
-void rust_html_parser_run_resume_check(HTMLParser const*);
 void rust_html_parser_abort(HTMLParser const*, bool update_readiness);
 // NB: Matches HtmlParserFlag in Rust/src/html/parser.rs.
 enum class HtmlParserFlag : u8 {
@@ -73,11 +70,6 @@ bool HTMLParser::stopped() const
     return Parser::rust_html_parser_flag(this, Parser::HtmlParserFlag::Stopped);
 }
 
-void HTMLParser::schedule_resume_check()
-{
-    Parser::rust_html_parser_schedule_resume_check(this);
-}
-
 // https://html.spec.whatwg.org/multipage/parsing.html#abort-a-parser
 void HTMLParser::abort(UpdateReadiness update_readiness)
 {
@@ -86,7 +78,6 @@ void HTMLParser::abort(UpdateReadiness update_readiness)
 
 // The Document operations of "the end", which Rust/src/html/the_end.rs runs in the order the spec gives.
 enum class TheEndOperation : u8 {
-    UpdateRenderingForReadiness,
     ReportFinishedLoading,
     NotifyOfReadiness,
     LogDOMContentLoadedStatsEvent,
@@ -152,9 +143,6 @@ static void invoke_webdriver_bidi_navigation_event(DOM::Document& document, Stri
 void web_html_the_end_run(DOM::Document& document, TheEndOperation operation)
 {
     switch (operation) {
-    case TheEndOperation::UpdateRenderingForReadiness:
-        document.update_rendering_for_readiness();
-        return;
     case TheEndOperation::ReportFinishedLoading:
         document.report_finished_loading();
         return;
@@ -203,7 +191,6 @@ GC::Ref<HTMLParser> HTMLParser::create_with_uncertain_encoding(DOM::Document& do
 // Called by Rust/src/html/parser.rs.
 extern "C" {
 void web_html_parser_set_document_source(DOM::Document&, FlatPtr source);
-void web_html_parser_defer_resume_check(HTMLParser&);
 }
 
 // Called by Rust/src/html/xml_parser.rs.
@@ -213,13 +200,6 @@ void web_xml_parser_spin_the_event_loop_until_script_is_ready(DOM::Document& doc
     main_thread_event_loop().spin_until(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { document }, script), [](GC::Ref<DOM::Document>& document, DOM::Element& script) {
         return document->active_parser_was_aborted()
             || (!DOM::RustFFI::rust_html_has_a_style_sheet_that_is_blocking_scripts(document.ptr()) && DOM::RustFFI::rust_html_script_element_is_ready_to_be_parser_executed(&script));
-    }));
-}
-
-extern "C" void web_html_parser_defer_resume_check(HTMLParser& parser)
-{
-    Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(parser), [](HTMLParser& self) {
-        Parser::rust_html_parser_run_resume_check(&self);
     }));
 }
 

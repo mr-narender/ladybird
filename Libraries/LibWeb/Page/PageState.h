@@ -41,13 +41,11 @@ extern "C" {
 GC::ForeignCell* web_page_state_create(Page&, PageClient&);
 
 // Defined in Bindings/Rust/src/page/text_services.rs.
-void web_page_did_change_selection(DOM::Document&);
-void web_page_did_focus(DOM::Document&, DOM::Node* focused, u8 services);
+void web_page_set_editing_service_available(GC::ForeignCell&, u8 service, bool is_available);
 void web_page_replace_context_menu_misspelling(GC::ForeignCell&, FlatPtr replacement);
 void web_page_accept_spelling_word(GC::ForeignCell&, FlatPtr word);
 void web_page_forget_accepted_spelling_words(GC::ForeignCell&);
 void web_page_did_complete_spelling_menu_action_for_testing(GC::ForeignCell&, FlatPtr menu);
-DOM::RustFFI::EventResult web_page_insert_replacement_text(DOM::Document&, FlatPtr text);
 
 // Defined in Bindings/Rust/src/page/fullscreen.rs.
 void web_page_request_fullscreen_for_webdriver(DOM::Node& element, WebIDL::Promise&);
@@ -75,9 +73,6 @@ void web_page_picture_in_picture_window_did_close(GC::ForeignCell&, bool pause_v
 
 // Defined in Bindings/Rust/src/page/media_elements.rs.
 bool web_html_document_is_playing_audio(DOM::Document&);
-void web_html_document_run_the_video_frame_request_callbacks(DOM::Document&, double now);
-void web_html_document_release_video_frames_held_for_callbacks(DOM::Document&);
-void web_page_sync_video_sink_ticking(GC::ForeignCell&, ReadonlySpan<GC::Ref<DOM::Document>> laid_out_documents);
 void web_page_register_video_sinks(GC::ForeignCell&);
 void web_page_unregister_video_sinks(GC::ForeignCell&);
 

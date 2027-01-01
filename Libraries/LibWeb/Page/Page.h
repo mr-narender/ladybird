@@ -81,6 +81,7 @@
 #include <LibWebCommon/HTML/FocusTrigger.h>
 #include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
+#include <LibWebCommon/HTML/InputMode.h>
 #include <LibWebCommon/HTML/POSTResource.h>
 #include <LibWebCommon/HTML/PostedMessageDescriptor.h>
 #include <LibWebCommon/HTML/ReplicatedNavigableState.h>
@@ -118,6 +119,7 @@
 #include <LibWebCommon/UIEvents/KeyCode.h>
 #include <LibWebCommon/WebAuthentication/AuthenticatorMessages.h>
 #include <LibWebCommon/WebExtensions/ExtensionViewType.h>
+#include <LibWebCommon/WebView/AccessibilityNodeData.h>
 #include <LibWebCommon/WebView/DictionaryLookup.h>
 #include <LibWebCommon/WebView/Mutation.h>
 #include <LibWebCommon/WebView/StorageSetResult.h>
@@ -156,6 +158,18 @@ enum class ScreenshotOrigin : u8 {
 enum class HubWillReply : u8 {
     No,
     Yes,
+};
+
+// What the input method of the platform needs to know of the page.
+struct InputMethodState {
+    Optional<DevicePixelRect> caret_rect {};
+    bool is_enabled { false };
+    bool is_sensitive { false };
+    HTML::InputMode input_mode { HTML::InputMode::Text };
+    i32 cursor { 0 };
+    i32 anchor { 0 };
+    Utf16String text_before_cursor {};
+    Utf16String text_after_cursor {};
 };
 
 class WEB_API Page final : public GC::Cell {
@@ -231,6 +245,13 @@ public:
     GC::Ptr<HTML::LocalNavigable> hosted_focused_navigable() const;
     void set_focused_navigable(HTML::Navigable&);
     void system_focus_changed();
+    // The element that an assistive technology clicks as it presses the node of the accessibility tree.
+    GC::Ptr<DOM::Element> element_for_accessibility_press(UniqueNodeID);
+    // Returns whether the action went ahead.
+    bool perform_accessibility_action(UniqueNodeID, StringView action, WebView::AccessibilityActionValue const&);
+
+    // Brings the layout of the document with the focus up to date.
+    InputMethodState input_method_state();
     void focused_navigable_changed_in_another_page(HTML::CrossProcessId);
     void navigable_document_destroyed(Badge<DOM::Document>, HTML::LocalNavigable&);
 
@@ -393,25 +414,20 @@ public:
     void dismiss_dialog(GC::Ref<GC::Function<void()>> on_dialog_closed);
     void accept_dialog(GC::Ref<GC::Function<void()>> on_dialog_closed);
 
-    void add_unloading_canceled_check(Badge<HTML::CheckUnloadingCanceledState>, GC::Ref<HTML::CheckUnloadingCanceledState>);
-    void remove_unloading_canceled_check(Badge<HTML::CheckUnloadingCanceledState>, GC::Ref<HTML::CheckUnloadingCanceledState>);
-
     void color_picker_update(u64 request_id, Optional<Color> picked_color, HTML::ColorPickerUpdateState state);
 
     // Has the client show the items below the element, in the drop-down box that already shows if the ID is 0.
-    CSSPixelRect request_select_dropdown(HTML::HTMLElement& target, Vector<HTML::SelectItem> items, u64 request_id);
+    CSSPixelRect request_select_dropdown(HTML::HTMLElement& target, Vector<HTML::SelectItem> items, CSSPixelRect target_rect, CSSPixels item_font_size, u64 request_id);
 
     using SpellCheckRequest = GC::Ref<GC::Function<void(Vector<SpellingError>)>>;
-    bool spell_checking_available() const { return m_spell_checking_available; }
-    void set_spell_checking_available(bool available) { m_spell_checking_available = available; }
+    void set_spell_checking_available(bool available);
     // NB: The bindings translate the documents of the page, see Bindings/Rust/src/page/translation.rs.
     using TranslationCallback = GC::Ref<GC::Function<void(Optional<Vector<TranslationRun>>)>>;
     TranslationLanguageSample translation_language_sample();
     void start_translation(String const& source_language, String const& target_language);
     void stop_translation();
     using WritingSuggestionRequest = GC::Ref<GC::Function<void(Optional<WritingSuggestion>)>>;
-    bool writing_suggestions_available() const { return m_writing_suggestions_available; }
-    void set_writing_suggestions_available(bool available) { m_writing_suggestions_available = available; }
+    void set_writing_suggestions_available(bool available);
     using TextReplacementRequest = GC::Ref<GC::Function<void(Optional<TextReplacement>)>>;
     void receive_geolocation_position(u64 request_id, Geolocation::GeolocationPositionResult const&);
 
@@ -569,6 +585,8 @@ public:
     void did_deny_fullscreen_window();
 
 private:
+    DOM::Node* node_for_accessibility(UniqueNodeID) const;
+
     explicit Page(GC::Ref<PageClient>);
     virtual void visit_edges(Visitor&) override;
     virtual void finalize() override;
@@ -674,12 +692,6 @@ private:
     Optional<Utf16String> m_prompt_response;
     GC::Ptr<GC::Function<void()>> m_on_pending_dialog_closed;
 
-    // The checks if unloading is canceled that are still running. They wait on tasks and dialogs that may never come
-    // back, so this page keeps them alive until they finish, if need be by timing out.
-    HashTable<GC::Ref<HTML::CheckUnloadingCanceledState>> m_unloading_canceled_checks;
-
-    bool m_spell_checking_available { false };
-    bool m_writing_suggestions_available { false };
     Vector<UniqueNodeID> m_canvas_elements;
     Vector<GC::Ref<HTML::OffscreenCanvas>> m_offscreen_canvases_pending_placeholder_commit;
     Optional<UniqueNodeID> m_image_context_menu_element_id;

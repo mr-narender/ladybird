@@ -28,23 +28,12 @@
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
-#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/RenderingStats.h>
-#include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/WebDriver/BiDi/BiDi.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
 
 namespace Web::HTML {
-
-GC::RootVector<GC::Ref<NavigableContainer>> all_navigable_containers()
-{
-    GC::RootVector<GC::Ref<NavigableContainer>> containers;
-    DOM::RustFFI::rust_html_for_each_navigable_container(&containers, [](void* context, DOM::Node* container) {
-        static_cast<GC::RootVector<GC::Ref<NavigableContainer>>*>(context)->append(as<NavigableContainer>(*container));
-    });
-    return containers;
-}
 
 GC::Ptr<Navigable> content_navigable(NavigableContainer const& container)
 {
@@ -56,7 +45,7 @@ static void set_content_navigable(NavigableContainer& container, Navigable& navi
     DOM::RustFFI::rust_html_navigable_container_set_content_navigable(&container, &navigable);
 }
 
-DOM::Document const* content_document_without_origin_check(NavigableContainer const& container)
+static DOM::Document const* content_document_without_origin_check(NavigableContainer const& container)
 {
     auto content_navigable = HTML::content_navigable(container);
     if (!content_navigable)
@@ -67,6 +56,16 @@ DOM::Document const* content_document_without_origin_check(NavigableContainer co
     if (!local_navigable)
         return nullptr;
     return local_navigable->active_document().ptr();
+}
+
+static void remove_from_the_navigables_of_this_process(Navigable& navigable)
+{
+    if (auto* local_navigable = as_if<LocalNavigable>(navigable)) {
+        local_navigable->remove_from_all_local_navigables();
+    } else {
+        navigable.page().discard_provisional_navigable(navigable.id());
+        as<RemoteNavigable>(navigable).remove_from_all_remote_navigables();
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable
@@ -83,12 +82,7 @@ static void finish_destroying_the_child_navigable(Navigable& navigable)
 
     // NB: The Hub process runs steps 7 to 9 while removing the child from the canonical tree.
     navigable.page().client().page_did_destroy_child_frame(navigable.id(), parent_document_state_id);
-    if (auto* local_navigable = as_if<LocalNavigable>(navigable)) {
-        local_navigable->remove_from_all_local_navigables();
-    } else {
-        navigable.page().discard_provisional_navigable(navigable.id());
-        as<RemoteNavigable>(navigable).remove_from_all_remote_navigables();
-    }
+    remove_from_the_navigables_of_this_process(navigable);
 }
 
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#unload-a-document-and-its-descendants
@@ -221,7 +215,7 @@ ReplicatedContainerState replicated_container_state(NavigableContainer& containe
 {
     ReplicatedContainerState state;
     state.element.suppresses_viewport_scrolling = DOM::RustFFI::rust_html_navigable_container_suppresses_viewport_scrolling(&container);
-    state.element.is_in_document_tree = container.document().is_ancestor_of(container);
+    state.element.is_in_document_tree = &container.root() == &container.document();
     if (auto const* iframe = as_if<HTMLIFrameElement>(container))
         state.element.iframe_sandboxing_flag_set = HTML::iframe_sandboxing_flag_set(*iframe);
     state.document.active_sandboxing_flag_set = container.document().active_sandboxing_flag_set();
@@ -236,128 +230,6 @@ ReplicatedContainerState replicated_container_state(NavigableContainer& containe
     return state;
 }
 
-// Clips rect to the document's viewport and to every clipping containing block above layout_node.
-static CSSPixelRect visible_part_in_document_viewport(Layout::Node const& layout_node, CSSPixelRect rect)
-{
-    auto visible = rect.intersected(CSSPixelRect { {}, layout_node.document().viewport_rect().size() });
-    return Painting::visible_rect_in_containing_blocks(layout_node, visible, Layout::RustFFI::ViewportSpace::VisualViewport);
-}
-
-// The bounding box, in the coordinates of the content box's document, of a rect in that document's viewport.
-static CSSPixelRect transform_rect_to_local(Layout::Node const& layout_node, CSSPixelRect const& rect)
-{
-    auto top_left = Painting::point_to_page(layout_node, rect.top_left(), Layout::RustFFI::ViewportSpace::VisualViewport);
-    auto bottom_right = top_left;
-    for (auto corner : { rect.top_right(), rect.bottom_left(), rect.bottom_right() }) {
-        auto local = Painting::point_to_page(layout_node, corner, Layout::RustFFI::ViewportSpace::VisualViewport);
-        top_left = { min(top_left.x(), local.x()), min(top_left.y(), local.y()) };
-        bottom_right = { max(bottom_right.x(), local.x()), max(bottom_right.y(), local.y()) };
-    }
-    return { top_left, { bottom_right.x() - top_left.x(), bottom_right.y() - top_left.y() } };
-}
-
-// A content navigable whose document another process hosts decides whether its canvas is opaque by the container's
-// used color scheme, which it reads through its replicated state.
-static void report_used_color_scheme(NavigableContainer& container, CSS::PreferredColorScheme color_scheme)
-{
-    if (!DOM::RustFFI::rust_html_navigable_container_set_used_color_scheme_is_dark(&container, color_scheme == CSS::PreferredColorScheme::Dark))
-        return;
-    container.document().page().client().page_did_change_navigable_container_state(content_navigable(container)->id(), replicated_container_state(container));
-}
-
-static void report_stats_displayed(NavigableContainer& container, bool displayed)
-{
-    auto content_navigable = HTML::content_navigable(container);
-    set_rendering_pending_displayed(*content_navigable, displayed);
-    if (!DOM::RustFFI::rust_html_navigable_container_set_reported_stats_displayed(&container, displayed))
-        return;
-    container.document().page().client().page_did_update_frame_stats_displayed(content_navigable->id(), displayed);
-}
-
-void report_content_navigable_viewport_rect(NavigableContainer& container, Layout::BegunRead const& read)
-{
-    auto content_navigable = HTML::content_navigable(container);
-    if (!content_navigable)
-        return;
-    // A hit test records the display list of its own document only, so another document under the same local root
-    // may still be waiting for layout. Its containers report on the next rendering update, which lays out every
-    // document before it records.
-    if (!container.document().layout_is_up_to_date())
-        return;
-    auto const* layout_node = container.layout_node(read);
-    if (layout_node)
-        report_used_color_scheme(container, layout_node->color_scheme());
-    if (!layout_node || !Painting::is_navigable_container_viewport_paintable(*layout_node)) {
-        if (Core::StatsLog::the())
-            report_stats_displayed(container, false);
-        return;
-    }
-
-    // The content navigable's viewport is the container's content box, or a rect that object-fit places in relation to
-    // that, which keeps its size under the transforms above the container. Those place its origin in the viewport of
-    // the local root through the viewports of the documents between them, each of which shows only part of it.
-    auto content_box = Painting::absolute_rect(*layout_node);
-    auto viewport_rect = content_navigable_viewport_rect(container, *layout_node);
-    auto origin = Painting::rect_to_viewport(*layout_node, { viewport_rect.location(), {} }, Layout::RustFFI::ViewportSpace::VisualViewport).location();
-    auto visible = visible_part_in_document_viewport(*layout_node, Painting::rect_to_viewport(*layout_node, content_box, Layout::RustFFI::ViewportSpace::VisualViewport));
-    struct ContainerBox {
-        Layout::Node const* layout_node;
-        CSSPixelPoint content_origin;
-    };
-    Vector<ContainerBox> containers { { layout_node, viewport_rect.location() } };
-    auto navigable = container.document().navigable();
-    for (; navigable && !navigable->is_local_root();) {
-        auto ancestor_container = navigable->container();
-        if (!ancestor_container || !ancestor_container->document().layout_is_up_to_date())
-            return;
-        // Each container's box is a read of the render state of its own document.
-        Layout::ForcedReadScope container_read { ancestor_container->document() };
-        auto const* container_layout_node = ancestor_container->layout_node(container_read);
-        if (!container_layout_node || !Painting::is_navigable_container_viewport_paintable(*container_layout_node)) {
-            if (Core::StatsLog::the())
-                report_stats_displayed(container, false);
-            return;
-        }
-        // The transforms above the container apply to the child's viewport as they do to the container.
-        auto container_position = content_navigable_viewport_rect(*ancestor_container, *container_layout_node).location();
-        origin = Painting::rect_to_viewport(*container_layout_node, { origin.translated(container_position), {} }, Layout::RustFFI::ViewportSpace::VisualViewport).location();
-        visible = Painting::rect_to_viewport(*container_layout_node, visible.translated(container_position), Layout::RustFFI::ViewportSpace::VisualViewport);
-        auto container_rect = Painting::rect_to_viewport(*container_layout_node, Painting::absolute_rect(*container_layout_node), Layout::RustFFI::ViewportSpace::VisualViewport);
-        visible.intersect(visible_part_in_document_viewport(*container_layout_node, container_rect));
-        containers.append({ container_layout_node, container_position });
-        navigable = ancestor_container->document().navigable();
-    }
-    if (!navigable)
-        return;
-
-    // The local root itself shows only what the top-level viewport shows of it.
-    if (auto intersection = navigable->viewport_intersection(); intersection.has_value())
-        visible.intersect(*intersection);
-
-    // The visible part is the content's to intersect with, so it goes back through the transforms into its viewport.
-    for (auto const& container_box : containers.in_reverse())
-        visible = transform_rect_to_local(*container_box.layout_node, visible).translated(-container_box.content_origin);
-    visible.intersect({ {}, viewport_rect.size() });
-    if (Core::StatsLog::the()) {
-        bool displayed = !visible.is_empty() && !container.document().navigable()->has_inclusive_ancestor_with_visibility_hidden();
-        if (auto const* values = container.style_inherited_set_values())
-            displayed &= CSS::visibility_from_inherited_bits(values->bits) != CSS::Visibility::Hidden;
-        report_stats_displayed(container, displayed);
-    }
-
-    // The report is in the device pixels the content is laid out in, so a change of zoom level reports again.
-    auto& page = container.document().page();
-    auto rect = page.css_to_device_rect({ origin, viewport_rect.size() });
-    auto intersection = page.css_to_device_rect(visible);
-    DOM::RustFFI::ReportedContentNavigableViewport reported {
-        .rect = { rect.x().value(), rect.y().value(), rect.width().value(), rect.height().value() },
-        .intersection = { intersection.x().value(), intersection.y().value(), intersection.width().value(), intersection.height().value() },
-    };
-    if (!DOM::RustFFI::rust_html_navigable_container_set_reported_viewport(&container, reported))
-        return;
-    page.client().page_did_update_child_frame_viewport(content_navigable->id(), rect, intersection);
-}
-
 PermissionsPolicy::PermissionsPolicy create_a_permissions_policy(GC::Ptr<NavigableContainer const> container, URL::Origin const& origin)
 {
     if (!container)
@@ -365,15 +237,6 @@ PermissionsPolicy::PermissionsPolicy create_a_permissions_policy(GC::Ptr<Navigab
     auto container_policy = process_permissions_policy_attributes(*container);
     auto const& node_document = container->document();
     return PermissionsPolicy::create_a_permissions_policy_for_a_navigable(PermissionsPolicy::NavigableContainerPolicyInputs { node_document.permissions_policy(), node_document.origin(), container_policy }, origin);
-}
-
-CSSPixelRect content_navigable_viewport_rect(NavigableContainer const& container, Layout::Node const& layout_node)
-{
-    Layout::RustFFI::FfiNaturalSize natural_size {};
-    DOM::RustFFI::rust_html_navigable_container_natural_size_of_shown_content_document(&container, &natural_size);
-    CSSPixelRect rect;
-    Layout::RustFFI::layout_script_content_navigable_rect(layout_node.document_host(), Layout::Node::slot_id(&layout_node), &natural_size, &rect);
-    return rect;
 }
 
 void set_natural_size_of_content_document(NavigableContainer& container, CSS::SizeWithAspectRatio const& size)
@@ -402,10 +265,59 @@ void web_html_navigable_container_viewport_scrolling_changed(Node* node)
     container.document().page().client().page_did_change_navigable_container_state(content_navigable->id(), HTML::replicated_container_state(container));
 }
 
+void web_html_set_viewport_size_of_content_navigable(Node* container, CSSPixelSize const* size)
+{
+    auto* navigable = as_if<HTML::LocalNavigable>(HTML::content_navigable(as<HTML::NavigableContainer>(*container)).ptr());
+    if (navigable && navigable->viewport_size() != *size)
+        navigable->set_viewport_size(*size);
+}
+
 void web_html_navigable_container_report_state(Node* node)
 {
     auto& container = as<HTML::NavigableContainer>(*node);
     container.document().page().client().page_did_change_navigable_container_state(HTML::content_navigable(container)->id(), HTML::replicated_container_state(container));
+}
+
+void web_html_navigable_container_report_rendering_displayed(Node* node, bool displayed, bool changed)
+{
+    if (!Core::StatsLog::the())
+        return;
+    auto& container = as<HTML::NavigableContainer>(*node);
+    auto content_navigable = HTML::content_navigable(container);
+    set_rendering_pending_displayed(*content_navigable, displayed);
+    if (changed)
+        container.document().page().client().page_did_update_frame_stats_displayed(content_navigable->id(), displayed);
+}
+
+void web_html_navigable_container_report_viewport(Node* node, ReportedContentNavigableViewport const* viewport)
+{
+    auto& container = as<HTML::NavigableContainer>(*node);
+    auto to_rect = [](int const(&rect)[4]) { return DevicePixelRect { rect[0], rect[1], rect[2], rect[3] }; };
+    container.document().page().client().page_did_update_child_frame_viewport(HTML::content_navigable(container)->id(), to_rect(viewport->rect), to_rect(viewport->intersection));
+}
+
+bool web_html_composited_context_of_content_navigable(Node* node, u64* id)
+{
+    auto& container = as<HTML::NavigableContainer>(*node);
+    auto content_navigable = HTML::content_navigable(container);
+    if (!content_navigable || content_navigable->has_been_destroyed())
+        return false;
+    Optional<Web::CompositorContextId> context_id;
+    if (auto const* remote_navigable = as_if<HTML::RemoteNavigable>(*content_navigable)) {
+        // The content is composited by the process hosting it.
+        context_id = remote_navigable->compositor_context_id();
+    } else {
+        auto const& local_navigable = as<HTML::LocalNavigable>(*content_navigable);
+        if (local_navigable.has_compositor_context()) {
+            auto const* hosted_document = HTML::content_document_without_origin_check(container);
+            if (!hosted_document || !hosted_document->is_render_blocked())
+                context_id = local_navigable.compositor_context().id();
+        }
+    }
+    if (!context_id.has_value())
+        return false;
+    *id = context_id->value();
+    return true;
 }
 
 HTML::LocalNavigable* web_html_create_and_initialize_a_child_navigable(Node* node, size_t target_name, HTML::LocalNavigable* parent)
@@ -458,7 +370,7 @@ void web_html_append_the_steps_for_creating_a_child_navigable(Node* node, HTML::
                 return;
             if (!rust_html_navigable_container_take_content_navigable_may_be_restored(&container))
                 return;
-            container.document().schedule_html_parser_end_check();
+            rust_html_navigable_container_schedule_parser_end_check(&container);
         }),
     });
     page.client().page_did_create_child_frame(navigable.parent()->id(), container_document, navigable.id(), HTML::replicated_container_state(container), navigable.hosted_state(), HTML::create_pending_session_history_entry_descriptor(*history_entry), document.id(), operation_id);
@@ -473,6 +385,14 @@ void web_html_unload_the_child_navigable(HTML::Navigable* navigable)
 void web_html_finish_destroying_the_child_navigable(HTML::Navigable* navigable)
 {
     HTML::finish_destroying_the_child_navigable(*navigable);
+}
+
+void web_html_destroy_navigable_with_its_container_document(HTML::Navigable* navigable)
+{
+    // The document's nested histories are kept for a later traversal back to it.
+    navigable->page().client().page_did_destroy_child_frame(navigable->id(), {});
+    navigable->set_has_been_destroyed();
+    HTML::remove_from_the_navigables_of_this_process(*navigable);
 }
 
 void web_html_invoke_webdriver_bidi_navigable_destroyed(Node* container, HTML::Navigable* navigable)

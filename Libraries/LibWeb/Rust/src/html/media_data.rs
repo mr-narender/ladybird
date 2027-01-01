@@ -20,7 +20,9 @@ use crate::dom::entry_node::EntryNode;
 use crate::html::media::pause_element;
 use crate::html::media::{fire_media_event, is_allowed_to_play, node_document_allows_autoplay};
 use crate::html::media_controls;
+use crate::html::media_fragment;
 use crate::html::media_presentation::{register_video_sink, unregister_video_sink};
+use ak::Generation;
 use core::cell::Cell;
 use core::cell::RefCell;
 use core::ffi::c_void;
@@ -103,6 +105,7 @@ use crate::html::media::set_network_state;
 use crate::html::media::set_official_playback_position;
 use crate::html::media::set_ready_state;
 use crate::html::media::set_show_poster;
+use crate::html::media::start_played_range;
 use crate::html::media::step;
 use crate::html::media::take_pending_play_promises;
 use crate::html::presentational_hints::attribute;
@@ -143,7 +146,7 @@ pub(crate) enum FailureSteps {
     MediaProvider,
     Attribute,
     /// For the run of the algorithm in its children mode that the number names.
-    Elements(u32),
+    Elements(Generation),
 }
 
 /// The fetch of the media resource of a media element, whatever ranges of it are requested.
@@ -221,7 +224,7 @@ pub struct MediaElementOps {
     pub create_track_lists: fn(element: &NodeCell) -> MediaTrackLists,
     /// Fetches the media resource of the element from a byte offset on, for the fetch that a generation names, and
     /// returns the fetch controller.
-    pub fetch_media_resource: fn(element: &NodeCell, first_byte: u64, fetch_generation: u32) -> NonNull<c_void>,
+    pub fetch_media_resource: fn(element: &NodeCell, first_byte: u64, fetch_generation: Generation) -> NonNull<c_void>,
     pub media_source_ready_state_is_closed: fn(media_source: InterfaceObjectRef) -> bool,
     pub media_source_set_has_ever_been_attached: fn(media_source: InterfaceObjectRef),
     pub media_source_set_assigned_to_media_element: fn(media_source: InterfaceObjectRef, element: &NodeCell),
@@ -364,16 +367,15 @@ fn is_current_remote_fetch(element: &NodeRef, fetch_data: &Weak<RemoteFetchData>
     remote_fetch_data(element).is_some_and(|current| core::ptr::eq(Rc::as_ptr(&current), fetch_data.as_ptr()))
 }
 
-pub(crate) fn is_current_fetch_generation(element: &NodeRef, fetch_generation: u32) -> bool {
-    media_core(element).state.ensure().current_fetch_generation.get() == fetch_generation
+pub(crate) fn is_current_fetch_generation(element: &NodeRef, fetch_generation: Generation) -> bool {
+    media_core(element).state.ensure().current_fetch_generation.current() == fetch_generation
 }
 
 /// Names the next fetch of the media resource of `element`, so that what the one before it queued does nothing more.
-fn next_fetch_generation(element: &NodeRef) -> u32 {
+fn next_fetch_generation(element: &NodeRef) -> Generation {
     let current_fetch_generation = &media_core(element).state.ensure().current_fetch_generation;
-    let fetch_generation = current_fetch_generation.get().wrapping_add(1);
-    current_fetch_generation.set(fetch_generation);
-    fetch_generation
+    current_fetch_generation.advance();
+    current_fetch_generation.current()
 }
 
 pub(crate) fn download_is_suspended(element: &NodeRef) -> bool {
@@ -480,7 +482,7 @@ fn should_wait_for_an_implementation_defined_event_before_fetching_the_resource(
 fn wait_for_an_implementation_defined_event_before_fetching_the_resource(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
-    fetch_generation: u32,
+    fetch_generation: Generation,
 ) {
     media_core(&element).set(MEDIA_WAITING_FOR_AN_IMPLEMENTATION_DEFINED_EVENT, true);
 
@@ -522,7 +524,7 @@ fn wait_for_an_implementation_defined_event_before_fetching_the_resource(
 
 /// Whether the resource fetch algorithm of `element` still waits for an implementation-defined event in the fetch
 /// that `fetch_generation` names.
-fn still_waits_for_an_implementation_defined_event(element: &NodeRef, fetch_generation: u32) -> bool {
+fn still_waits_for_an_implementation_defined_event(element: &NodeRef, fetch_generation: Generation) -> bool {
     is_current_fetch_generation(element, fetch_generation)
         && media_core(element).has(MEDIA_WAITING_FOR_AN_IMPLEMENTATION_DEFINED_EVENT)
 }
@@ -667,7 +669,7 @@ fn run_remote_mode_resource_fetch_steps(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     first_byte: u64,
-    fetch_generation: u32,
+    fetch_generation: Generation,
 ) {
     if !media_core(&element).playback_manager.is_set() {
         set_up_playback_manager_for_remote(main_thread, element);
@@ -1525,6 +1527,7 @@ pub(crate) fn metadata_parsed(main_thread: &mut MainThread<'_>, element: NodeRef
         .earliest_possible_position()
         .to_seconds_f64();
     set_official_playback_position(main_thread, element, earliest_possible_position);
+    start_played_range(element, earliest_possible_position);
 
     // 4. Update the duration attribute with the time of the last frame of the resource, if known, on the media
     //    timeline established above. If it is not known (e.g. a stream that is in principle infinite), update the
@@ -1554,7 +1557,7 @@ pub(crate) fn metadata_parsed(main_thread: &mut MainThread<'_>, element: NodeRef
     // 8. If the media element's default playback start position is greater than zero, then seek to that time, and let
     //    jumped be true.
     let default_playback_start_position = media_core(&element).default_playback_start_position.get();
-    let _jumped = if default_playback_start_position > 0.0 {
+    let jumped = if default_playback_start_position > 0.0 {
         seek_element_accurately(main_thread, element, default_playback_start_position);
         true
     } else {
@@ -1564,10 +1567,18 @@ pub(crate) fn metadata_parsed(main_thread: &mut MainThread<'_>, element: NodeRef
     // 9. Set the media element's default playback start position to zero.
     media_core(&element).default_playback_start_position.set(0.0);
 
-    // FIXME: 10. Let the initial playback position be 0.
-    // FIXME: 11. If either the media resource or the URL of the current media resource indicate a particular start
-    //            time, then set the initial playback position to that time and, if jumped is still false, seek to that
-    //            time.
+    // 10. Let the initial playback position be 0.
+    // 11. If either the media resource or the URL of the current media resource indicate a particular start time, then
+    //     set the initial playback position to that time and, if jumped is still false, seek to that time.
+    // FIXME: Support media resources that indicate a start time themselves.
+    let current_src = String::from_utf16_lossy(&media_core(&element).current_src.to_utf16_string().to_utf16());
+    let initial_playback_position = current_src
+        .split_once('#')
+        .and_then(|(_, fragment)| media_fragment::start_time(fragment))
+        .unwrap_or(0.0);
+    if !jumped && initial_playback_position > 0.0 {
+        seek_element_accurately(main_thread, element, initial_playback_position);
+    }
 
     // 12. If there is no enabled audio track, then enable an audio track. This will cause a change event to be fired.
     (ops().enable_an_audio_track_if_none_is_enabled)(element.cell());

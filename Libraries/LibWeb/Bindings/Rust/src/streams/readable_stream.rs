@@ -25,6 +25,7 @@ use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
 use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::dom::abort_signal::AbortSignal;
+use crate::html::environments::run_in_realm_if_isolated;
 use crate::streams::algorithms::{CancelAlgorithm, PullAlgorithm, SizeAlgorithm, StartAlgorithm};
 use crate::streams::cross_realm_transform::{
     create_entangled_ports, deserialize_message_port, serialize_message_port, set_up_cross_realm_transform_readable,
@@ -672,11 +673,7 @@ impl ReadableStream {
                 // 1. If stream.[[controller]] implements ReadableByteStreamController,
                 ReadableStreamController::ReadableByteStreamController(controller) => {
                     // 1. Perform ! ReadableByteStreamControllerClose(stream.[[controller]]).
-                    // AD-HOC: This throws, having errored the stream, when a pending pull-into holds part of an element.
-                    //         See: https://github.com/whatwg/streams/issues/1387
-                    if readable_byte_stream_controller_close(cx, controller).is_err() {
-                        return;
-                    }
+                    readable_byte_stream_controller_close(cx, controller);
 
                     // 2. If stream.[[controller]].[[pendingPullIntos]] is not empty, perform
                     //    ! ReadableByteStreamControllerRespond(stream.[[controller]], 0).
@@ -1103,7 +1100,7 @@ pub(crate) fn readable_stream_from_iterable_pull_algorithm(
     let vm = cx.vm();
 
     // 1. Let nextResult be IteratorNext(iteratorRecord).
-    let next_result = iterator_next(vm, &iterator_record, None);
+    let next_result = run_in_realm_if_isolated(vm, cx.realm(), || iterator_next(vm, &iterator_record, None));
 
     // 2. If nextResult is an abrupt completion, return a promise rejected with nextResult.[[Value]].
     let next_result = match next_result {
@@ -1163,7 +1160,9 @@ pub(crate) fn readable_stream_from_iterable_cancel_algorithm(
     let iterator = iterator_record.iterator();
 
     // 2. Let returnMethod be GetMethod(iterator, "return").
-    let return_method = Value::from_object(iterator).get_method(vm, &NAMES.return_);
+    let return_method = run_in_realm_if_isolated(vm, cx.realm(), || {
+        Value::from_object(iterator).get_method(vm, &NAMES.return_)
+    });
 
     // 3. If returnMethod is an abrupt completion, return a promise rejected with returnMethod.[[Value]].
     let return_method = match return_method {
@@ -1177,12 +1176,14 @@ pub(crate) fn readable_stream_from_iterable_cancel_algorithm(
     };
 
     // 5. Let returnResult be Call(returnMethod.[[Value]], iterator, « reason »).
-    let return_result = call(
-        vm,
-        Value::from_object(return_method),
-        Value::from_object(iterator),
-        &[reason],
-    );
+    let return_result = run_in_realm_if_isolated(vm, cx.realm(), || {
+        call(
+            vm,
+            Value::from_object(return_method),
+            Value::from_object(iterator),
+            &[reason],
+        )
+    });
 
     // 6. If returnResult is an abrupt completion, return a promise rejected with returnResult.[[Value]].
     let return_result = match return_result {
@@ -1484,5 +1485,10 @@ pub(crate) fn readable_stream_has_default_reader(stream: Ref<ReadableStream>) ->
 
 /// The composite reason of the cancel algorithms of a tee, ! CreateArrayFromList(« reason1, reason2 »).
 pub(crate) fn create_array_from_list(cx: &BrandedCallContext<'_>, values: &[Value]) -> Value {
-    Value::from_object(Array::create_from(cx.vm(), cx.realm(), values).upcast::<Object>())
+    // NB: Script of different worlds can have given the values, and an array only holds values of its own world.
+    let values_of_world = MarkedVec::with_capacity(cx.vm(), values.len());
+    for &value in values {
+        values_of_world.push(StoredValue::from(value).load_mirroring_a_promise(cx).raw());
+    }
+    Value::from_object(Array::create_from(cx.vm(), cx.realm(), &values_of_world.values()).upcast::<Object>())
 }

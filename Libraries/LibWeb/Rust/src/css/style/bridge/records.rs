@@ -5,21 +5,13 @@
  */
 
 use super::*;
-use crate::css::ffi_support::{ArcRef, OwnedArc};
+use crate::css::selector::pseudo_element_from_ffi;
 use crate::css::style::element_facts::box_type_adjustment_facts;
 use crate::css::style::pipeline::Record;
 use crate::css::style::presentational_hints::declared_hints;
 use crate::dom::element::inline_style_declarations;
 use crate::dom::node_ref::NodeRef;
 use crate::stage::MainThread;
-
-/// Whether a box with these groups loads or observes images, when the caller has no record flags.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_groups_hold_image_values(
-    groups: Option<&crate::css::computed_value_views::StyleRecordGroups>,
-) -> bool {
-    groups.is_some_and(|groups| groups.0.holds_image_values())
-}
 
 /// The record `engine` holds for the host for `style_record`, or null.
 pub(in crate::css::style) fn host_record(engine: &StyleEngine, style_record: u64) -> *const Record {
@@ -29,36 +21,8 @@ pub(in crate::css::style) fn host_record(engine: &StyleEngine, style_record: u64
         .map_or(std::ptr::null(), std::sync::Arc::as_ptr)
 }
 
-/// The groups beneath the animation overlay of the record `view` views, which are its own groups
-/// where it carries none, or null where the view is missing.
-///
-/// # Safety
-/// `view` must be a view of a record the host holds live.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_view_base_groups(
-    view: &FfiStyleRecordView,
-) -> *const crate::css::computed_value_views::StyleRecordGroups {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { view.base_groups() }.map_or(std::ptr::null(), |groups| {
-        crate::css::computed_value_views::StyleRecordGroups::of(groups)
-    })
-}
-
-/// The view of `record`, a record the host holds, which reads nothing but the record.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_view(record: &Record) -> FfiStyleRecordView {
-    FfiStyleRecordView::of_record(record)
-}
-
 /// The identity the engine names `record`, a record the host holds, by: that of the slot holding
 /// it, or of the sample it is, or zero for a record no slot holds any longer.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_identity(record: &Record) -> u64 {
-    host_record_identity(record)
-}
-
-/// The identity the engine names `record`, a record the host holds, by, as
-/// [`style_engine_record_identity`] answers it.
 pub(crate) fn host_record_identity(record: &Record) -> u64 {
     match record.sample_of_animations() {
         Some(sample) => sample.identity.raw(),
@@ -77,12 +41,6 @@ pub(crate) fn host_record_custom_property_environment(record: &Record) -> u64 {
         .custom_property_environment()
 }
 
-/// Takes one more reference to `record`, a style record a view named.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_retain(record: ArcRef<'_, Record>) {
-    let _ = std::sync::Arc::into_raw(record.to_arc());
-}
-
 /// A reference of the engine's own to `record`, a record the host holds, or none for null.
 ///
 /// # Safety
@@ -96,12 +54,6 @@ pub(crate) unsafe fn retain_host_record(
         std::sync::Arc::increment_strong_count(record);
         std::sync::Arc::from_raw(record)
     })
-}
-
-/// Lets go of a reference taken with `style_engine_record_retain`.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_release(record: OwnedArc<Record>) {
-    drop(record);
 }
 
 /// What a read of one element's style the host makes before the next style update asks of the
@@ -135,72 +87,14 @@ pub enum PseudoElementRecordDemand {
     StartingStyle,
 }
 
-/// A pseudo-element a record demand may read: a synthetic one, which the engine settles beside its
-/// element, or, for a read-only read, one an element in the shadow tree backs or a named view
-/// transition one, which it computes from the element's rules for it. Each is numbered as its kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum FfiDemandedPseudoElement {
-    After = 0,
-    Backdrop = 1,
-    Before = 2,
-    FirstLetter = 3,
-    FirstLine = 4,
-    Marker = 5,
-    SearchText = 6,
-    SearchTextCurrent = 7,
-    Selection = 8,
-    SpellingError = 9,
-    ViewTransition = 10,
-    WebkitColorSwatchWrapper = 11,
-    WebkitSearchCancelButton = 12,
-    ColorSwatch = 13,
-    DetailsContent = 14,
-    FileSelectorButton = 15,
-    Placeholder = 16,
-    SliderFill = 17,
-    SliderThumb = 18,
-    SliderTrack = 19,
-    Highlight = 20,
-    ViewTransitionGroup = 23,
-    ViewTransitionImagePair = 24,
-    ViewTransitionNew = 25,
-    ViewTransitionOld = 26,
-}
-
-impl FfiDemandedPseudoElement {
-    const ALL: [Self; 25] = [
-        Self::After,
-        Self::Backdrop,
-        Self::Before,
-        Self::FirstLetter,
-        Self::FirstLine,
-        Self::Marker,
-        Self::SearchText,
-        Self::SearchTextCurrent,
-        Self::Selection,
-        Self::SpellingError,
-        Self::ViewTransition,
-        Self::WebkitColorSwatchWrapper,
-        Self::WebkitSearchCancelButton,
-        Self::ColorSwatch,
-        Self::DetailsContent,
-        Self::FileSelectorButton,
-        Self::Placeholder,
-        Self::SliderFill,
-        Self::SliderThumb,
-        Self::SliderTrack,
-        Self::Highlight,
-        Self::ViewTransitionGroup,
-        Self::ViewTransitionImagePair,
-        Self::ViewTransitionNew,
-        Self::ViewTransitionOld,
-    ];
-
-    /// The pseudo-element numbered `raw`, as the host passes it.
-    pub(crate) fn from_raw(raw: u32) -> Option<Self> {
-        Self::ALL.into_iter().find(|&value| value as u32 == raw)
-    }
+/// The pseudo-element numbered `raw`, if a record demand may read it: a synthetic one, which the engine settles beside
+/// its element, or, for a read-only read, one an element in the shadow tree backs, a highlight or a named view
+/// transition one, which it computes from the element's rules for it.
+pub(crate) fn demanded_pseudo_element(raw: u8) -> Option<PseudoElementType> {
+    let is_known = raw < PseudoElementType::UnknownWebKit as u8;
+    is_known
+        .then(|| pseudo_element_from_ffi(raw))
+        .filter(|pseudo_element| !matches!(pseudo_element, PseudoElementType::Part | PseudoElementType::Slotted))
 }
 
 /// The answer to a record demand: the record, or that the pseudo-element read generates no box

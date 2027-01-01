@@ -465,8 +465,7 @@ private:
     int sidebar_first_footer_button_x() const;
     void place_toolbar_sidebar_buttons();
     void float_sidebar_buttons_while_toggling();
-    bool slides_page_with_toggling_sidebar() const;
-    void slide_page_with_toggling_sidebar();
+    void keep_toolbar_clear_of_floating_buttons();
     bool is_in_sidebar(QWidget const&) const;
     void slide_sidebar(SidebarReveal::Animate);
     void place_sliding_sidebar();
@@ -503,7 +502,7 @@ private:
     void update_chrome_style();
     void update_vertical_tabs_overlay_geometry();
     void update_vertical_tabs_content_overlay();
-    void set_vertical_tabs_hover_expanded(bool);
+    void set_vertical_tabs_hover_expanded(bool, SidebarReveal::Animate);
     void defer_update_vertical_tabs_hover_expanded();
     void update_vertical_tabs_hover_expanded();
     void toggle_window_maximized();
@@ -577,15 +576,20 @@ private:
     bool m_vertical_tabs_expanded { true };
     bool m_vertical_tabs_expand_on_hover { false };
     WebView::VerticalTabsPosition m_vertical_tabs_position { WebView::VerticalTabsPosition::Left };
+    // Whether the collapsed sidebar has its open layout over the page, which it keeps while it narrows again.
     bool m_vertical_tabs_hover_expanded { false };
+    bool m_vertical_tabs_hover_collapse_pending { false };
     qreal m_vertical_tabs_hover_expand_progress { 0.0 };
-    // Opening or closing the sidebar animates its width, from the width it had to the one it will have. The page keeps
-    // the room it had until the end.
+    // Opening or closing the sidebar animates its width, from the width it had to the one it will have. The page
+    // resizes along with it. If it kept its width until the end, whatever it centers would go too far, and jump back.
     QVariantAnimation* m_vertical_tabs_toggle_animation { nullptr };
     qreal m_vertical_tabs_toggle_progress { 1.0 };
     int m_vertical_tabs_toggle_from_width { 0 };
     int m_vertical_tabs_toggle_to_width { 0 };
-    int m_vertical_tabs_toggle_layout_width { 0 };
+    // The page starts out under a sidebar that was expanded on hover, rather than beside it.
+    int m_vertical_tabs_toggle_from_layout_width { 0 };
+    // How far from open the sidebar was.
+    qreal m_vertical_tabs_toggle_from_collapsedness { 0 };
     bool m_vertical_tabs_toggling { false };
     bool m_vertical_tabs_collapse_pending { false };
     // Hiding the sidebar, or showing it again, slides it past the window's edge, and the page takes the room it leaves.

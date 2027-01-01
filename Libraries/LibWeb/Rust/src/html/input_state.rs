@@ -8,7 +8,7 @@
 //! attribute states, https://html.spec.whatwg.org/multipage/input.html
 //!
 //! An input element keeps its value and its flags in the TextControlCore of html/text_control.rs, and what applies to
-//! it in each type attribute state is ladybird_input_type_facts, which C++ reads too.
+//! it in each type attribute state is INPUT_TYPE_FACTS.
 
 use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::css::style::dom_inputs::record_element_state_changed;
@@ -52,7 +52,7 @@ use crate::html::input_attributes::TYPE_KEYWORDS;
 use crate::html::input_interaction;
 use crate::html::input_interaction::UserInputValue;
 use crate::html::input_shadow_tree;
-use crate::html::microsyntaxes::parse_floating_point_number;
+use crate::html::microsyntaxes::parse_typed_number;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::presentational_hints::has_attribute;
@@ -64,6 +64,7 @@ use crate::html::text_control::INPUT_PICKER_IS_OPEN;
 use crate::html::text_control::TEXT_CONTROL_DIRTY_VALUE;
 use crate::html::text_control::TEXT_CONTROL_USER_VALIDITY;
 use crate::html::text_control::TEXT_CONTROL_VALUE_WAS_LAST_CHANGED_BY_USER_EDIT;
+use crate::html::text_control::relevant_value;
 use crate::html::text_control::relevant_value_was_changed;
 use crate::html::text_control::set_text_node_data;
 use crate::html::text_control::set_value_was_last_changed_by_user_edit;
@@ -74,7 +75,7 @@ use crate::stage::MainThread;
 /// The number of type attribute states of an input element, see INPUT_TYPE_STATE_*.
 pub const INPUT_TYPE_STATE_COUNT: usize = 22;
 
-// What applies to an input element in a type attribute state, as the bits of ladybird_input_type_facts.
+// What applies to an input element in a type attribute state, as the bits of INPUT_TYPE_FACTS.
 
 /// The value IDL attribute is in mode value.
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-value-value
@@ -136,9 +137,8 @@ pub const INPUT_FACT_SUPPORTS_A_PICKER: u32 = 1 << 20;
 pub const INPUT_FACT_IS_SUBMIT_BUTTON: u32 = 1 << 21;
 pub const INPUT_FACT_DATA_LIST_SUGGESTIONS: u32 = 1 << 22;
 
-/// What applies to the states that edit text on one line: the Text, Search, Telephone and Password states.
-/// NB: For web compatibility, the Email and Number states are one line plain text edit controls as well, which the URL
-///     state is not.
+/// What applies to the states that edit text on one line: the Text, Search, Telephone, URL and Password states.
+/// NB: For web compatibility, the Email and Number states are one line plain text edit controls as well.
 const TEXT_EDIT: u32 = INPUT_FACT_VALUE_MODE_VALUE
     | INPUT_FACT_SELECT_APPLIES
     | INPUT_FACT_SELECTION_APPLIES
@@ -171,8 +171,7 @@ const CHECKABLE: u32 = INPUT_FACT_VALUE_MODE_DEFAULT_ON
 
 /// What applies to an input element in each type attribute state, as INPUT_FACT_* bits, by INPUT_TYPE_STATE_*.
 /// https://html.spec.whatwg.org/multipage/input.html#do-not-apply
-#[unsafe(no_mangle)]
-pub static ladybird_input_type_facts: [u32; INPUT_TYPE_STATE_COUNT] = [
+static INPUT_TYPE_FACTS: [u32; INPUT_TYPE_STATE_COUNT] = [
     // Hidden
     INPUT_FACT_VALUE_MODE_DEFAULT,
     // Text
@@ -182,7 +181,7 @@ pub static ladybird_input_type_facts: [u32; INPUT_TYPE_STATE_COUNT] = [
     // Telephone
     TEXT_EDIT | INPUT_FACT_DATA_LIST_SUGGESTIONS,
     // URL
-    (TEXT_EDIT & !INPUT_FACT_IS_SINGLE_LINE) | INPUT_FACT_DATA_LIST_SUGGESTIONS,
+    TEXT_EDIT | INPUT_FACT_DATA_LIST_SUGGESTIONS,
     // Email
     (TEXT_EDIT & !(INPUT_FACT_SELECTION_APPLIES | INPUT_FACT_SELECTION_DIRECTION_APPLIES))
         | INPUT_FACT_MULTIPLE_APPLIES
@@ -256,7 +255,7 @@ pub(crate) fn type_state(input: NodeRef) -> u8 {
 /// What applies to an input element in the type attribute state `type_state`, as INPUT_FACT_* bits.
 #[inline(always)]
 pub(crate) fn facts(type_state: u8) -> u32 {
-    ladybird_input_type_facts[usize::from(type_state)]
+    INPUT_TYPE_FACTS[usize::from(type_state)]
 }
 
 pub(crate) fn supports_a_picker(main_thread: &MainThread<'_>, input: NodeRef) -> bool {
@@ -424,12 +423,9 @@ pub(crate) fn set_relevant_value(main_thread: &mut MainThread<'_>, input: NodeRe
     let old_value = core.replace_value(ak::Utf16String::default());
     let type_state = type_state(input);
     let new_value = if type_state == INPUT_TYPE_STATE_NUMBER {
-        match parse_floating_point_number(&value.to_utf16()) {
-            Some(parsed) if parsed.is_finite() => {
-                ak::Utf16String::from_ascii(input::convert_number_to_string(type_state, parsed).as_bytes())
-            }
-            _ => ak::Utf16String::default(),
-        }
+        parse_typed_number(&value.to_utf16()).map_or_else(ak::Utf16String::default, |number| {
+            ak::Utf16String::from_ascii(input::convert_number_to_string(type_state, number).as_bytes())
+        })
     } else {
         sanitize_value(main_thread, input, value)
     };
@@ -490,7 +486,8 @@ fn set_value_impl(
         let changed = core.value != old_value;
         drop(old_value);
         // INTEROP: Browsers forget the undo history of a text control when a script changes its value.
-        if changed && matches!(setter, ValueSetter::Binding) {
+        // NB: The history has offsets into what the user typed, which the value replaces even if it stays the same.
+        if matches!(setter, ValueSetter::Binding) && (changed || relevant_value(main_thread, input) != core.value()) {
             forget_steps_for(main_thread, input);
         }
         if !changed && date_time_fields::has_fields(input) {

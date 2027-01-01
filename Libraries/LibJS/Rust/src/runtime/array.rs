@@ -5,6 +5,7 @@
  */
 
 use libgc_api::Trace;
+use wide::u64x8;
 
 use crate::gc::class::{Class, GcCell, cast_ref, define_cell};
 use crate::gc::defer_gc::DeferGc;
@@ -29,6 +30,7 @@ use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::realm_watchpoints;
 use crate::runtime::shape::Shape;
+use crate::runtime::value::same_value_zero;
 
 /// The Array exotic object. Its "length" is not a stored property: it is the size of the indexed storage, which the
 /// interpreter reads through the object's magical length flag.
@@ -69,7 +71,74 @@ const _: () = assert!(!core::mem::needs_drop::<Array>());
 
 impl Object {
     pub fn is_array_exotic_object(&self) -> bool {
-        self.is::<Array>()
+        // Only Array exotic objects have a magical length, as in the interpreter and JIT.
+        self.has_magical_length_property()
+    }
+
+    pub(crate) fn has_writable_array_length(&self) -> bool {
+        self.is_array_exotic_object() && self.class_bits.get() & array_flags::LENGTH_NOT_WRITABLE == 0
+    }
+
+    /// Defining an own element does not consult the prototype chain.
+    pub(crate) fn can_create_array_elements(&self) -> bool {
+        self.has_writable_array_length()
+            && !self.is_array_proxy_target()
+            && !self.may_interfere_with_indexed_property_access()
+            && self.extensible()
+            && self.indexed_storage_kind() != IndexedStorageKind::Dictionary
+    }
+
+    pub fn is_simple_packed_array(&self) -> bool {
+        self.indexed_storage_kind().is_packed() && self.is_simple_dense_array()
+    }
+
+    pub(crate) fn is_array_proxy_target(&self) -> bool {
+        debug_assert!(self.has_magical_length_property());
+        self.class_bits.get() & array_flags::IS_PROXY_TARGET != 0
+    }
+
+    #[inline(never)]
+    pub(crate) fn default_array_prototype_chain_intact(&self) -> bool {
+        let realm = self.shape().realm();
+        // OPTIMIZATION: The realm watches whether the rest of the chain has indexed properties.
+        self.shape().prototype() == Some(realm.array_prototype())
+            && realm_watchpoints::default_array_prototype_chain_has_no_indexed_properties(realm)
+    }
+
+    /// Recheck the length after coercing arguments, which can run JavaScript.
+    pub(crate) fn is_simple_dense_array_of_length(&self, length: u64) -> bool {
+        u64::from(self.indexed_array_like_size()) == length && self.is_simple_dense_array()
+    }
+
+    /// Only holey arrays can have more indices than allocated slots.
+    pub(crate) fn has_unallocated_holes(&self) -> bool {
+        self.indexed_storage_kind() == IndexedStorageKind::Holey
+            && self.indexed_packed_element_count() < self.indexed_array_like_size()
+    }
+
+    /// Reading the storage must not skip inherited properties or invoke getters.
+    #[inline]
+    fn can_read_array_elements_directly(&self) -> bool {
+        self.is_array_exotic_object()
+            && !self.is_array_proxy_target()
+            && !self.may_interfere_with_indexed_property_access()
+            && match self.indexed_storage_kind() {
+                IndexedStorageKind::None | IndexedStorageKind::Packed | IndexedStorageKind::Shared => true,
+                IndexedStorageKind::Holey => self.default_array_prototype_chain_intact(),
+                IndexedStorageKind::Dictionary => {
+                    self.default_array_prototype_chain_intact()
+                        && self.indexed_dictionary().all_have_default_attributes()
+                }
+                IndexedStorageKind::Sealed
+                | IndexedStorageKind::Frozen
+                | IndexedStorageKind::HoleySealed
+                | IndexedStorageKind::HoleyFrozen => false,
+            }
+    }
+
+    #[inline]
+    pub(crate) fn is_simple_dense_array(&self) -> bool {
+        self.indexed_storage_kind() != IndexedStorageKind::Dictionary && self.can_read_array_elements_directly()
     }
 }
 
@@ -159,7 +228,7 @@ impl Array {
         realm: Gc<Realm>,
         make_elements: impl FnOnce(&DeferGc<'_>) -> NewElements,
     ) -> Gc<Array> {
-        allocate_object(vm, |defer_gc| {
+        let array = vm.heap().allocate(|defer_gc| {
             let array = match realm.intrinsics().new_array_shape_if_created() {
                 Some(shape) => Self::from_base(Object::new_with_shape(
                     Self::CLASS,
@@ -170,7 +239,14 @@ impl Array {
             };
             array.base.set_elements_before_allocation(make_elements(defer_gc));
             array
-        })
+        });
+        // NB: The new array shape has no named properties. Its inline storage suffices.
+        debug_assert_eq!(array.base.shape().property_count(), 0);
+        array
+            .base
+            .named_properties
+            .set(array.base.inline_named_storage_pointer());
+        array
     }
 
     /// ArrayCreate(0) for an array that gets the named properties of `shape`, a shape of %Array.prototype% objects,
@@ -211,23 +287,35 @@ impl Array {
         })
     }
 
+    /// CreateArrayFromList for the dense two-element arrays returned by the entries builtins.
+    pub(crate) fn create_pair(vm: &Vm, realm: Gc<Realm>, key: Value, value: Value) -> Gc<Array> {
+        Self::create_with_elements(vm, realm, |defer_gc| {
+            NewElements::packed(vm, defer_gc, &[&[key, value]])
+        })
+    }
+
     /// CreateArrayFromList for a list that is kept alive while the array is allocated.
     pub fn create_from_list(vm: &Vm, realm: Gc<Realm>, elements: &MarkedVec<'_, Value>) -> Gc<Array> {
         Self::create_from(vm, realm, &elements.values())
     }
 
-    /// CreateArrayFromList for the `count` elements from index `start` of `source`, which is packed or has none.
-    pub(crate) fn create_from_packed_range(
+    /// Copy the `count` dense elements from index `start` of `source`, preserving holes.
+    pub(crate) fn create_from_dense_range(
         vm: &Vm,
         realm: Gc<Realm>,
         source: &Object,
         start: u32,
         count: u32,
     ) -> Gc<Array> {
+        if source.indexed_storage_kind() == IndexedStorageKind::Holey {
+            let array = Self::create(vm, realm, 0, None).must();
+            array.set_dense_slice(source, start, count);
+            return array;
+        }
         Self::create_with_elements(vm, realm, |defer_gc| {
             // SAFETY: Only the elements of the new array are written.
             unsafe {
-                source.with_packed_or_no_elements(|elements| {
+                source.with_dense_elements(|elements| {
                     let range = start as usize..(start + count) as usize;
                     NewElements::packed(vm, defer_gc, &[&elements[range]])
                 })
@@ -235,12 +323,9 @@ impl Array {
         })
     }
 
-    pub fn length_is_writable(&self) -> bool {
-        self.class_bits.get() & array_flags::LENGTH_NOT_WRITABLE == 0
-    }
-
-    pub fn is_proxy_target(&self) -> bool {
-        self.class_bits.get() & array_flags::IS_PROXY_TARGET != 0
+    pub(super) fn make_length_read_only(&self) {
+        self.class_bits
+            .set(self.class_bits.get() | array_flags::LENGTH_NOT_WRITABLE);
     }
 
     pub fn set_is_proxy_target(&self, is_proxy_target: bool) {
@@ -250,14 +335,6 @@ impl Array {
         } else {
             flags & !array_flags::IS_PROXY_TARGET
         });
-    }
-
-    // Packed arrays have no holes, so the prototype chain is irrelevant:
-    // every index [0, size) is an own data property.
-    pub fn is_simple_packed_array(&self) -> bool {
-        !self.is_proxy_target()
-            && !self.may_interfere_with_indexed_property_access()
-            && self.indexed_storage_kind() == IndexedStorageKind::Packed
     }
 
     // 10.4.2.4 ArraySetLength ( A, Desc ), https://tc39.es/ecma262/#sec-arraysetlength
@@ -318,7 +395,7 @@ impl Array {
         }
         // NOTE: Step d. doesn't apply here.
         // e. Else if current.[[Writable]] is false, then
-        if !self.length_is_writable() {
+        if !self.has_writable_array_length() {
             // i. If Desc has a [[Writable]] field and Desc.[[Writable]] is true, return false.
             if property_descriptor.writable == Some(true) {
                 return Ok(false);
@@ -343,8 +420,7 @@ impl Array {
         // a. Set succeeded to ! OrdinaryDefineOwnProperty(A, "length", PropertyDescriptor { [[Writable]]: false }).
         // b. Assert: succeeded is true.
         if !new_writable {
-            self.class_bits
-                .set(self.class_bits.get() | array_flags::LENGTH_NOT_WRITABLE);
+            self.make_length_read_only();
         }
 
         // NOTE: Continuation of step #17
@@ -357,16 +433,8 @@ impl Array {
         Ok(true)
     }
 
-    /// The realm whose intrinsics default_prototype_chain_intact() compares the prototype chain with.
     pub fn realm(&self) -> Gc<Realm> {
         self.shape().realm()
-    }
-
-    pub fn default_prototype_chain_intact(&self) -> bool {
-        let realm = self.realm();
-        // OPTIMIZATION: The realm watches whether the rest of the chain has indexed properties.
-        self.shape().prototype() == Some(realm.array_prototype())
-            && realm_watchpoints::default_array_prototype_chain_has_no_indexed_properties(realm)
     }
 
     // NON-STANDARD: Used to return the value of the ephemeral length property
@@ -384,9 +452,9 @@ impl Array {
             };
             return Ok(Some(PropertyDescriptor {
                 value: Some(result.value),
-                writable: Some(true),
+                writable: Some(result.attributes.is_writable()),
                 enumerable: Some(true),
-                configurable: Some(true),
+                configurable: Some(result.attributes.is_configurable()),
                 ..Default::default()
             }));
         }
@@ -394,7 +462,7 @@ impl Array {
         if property_key.is_string() && property_key.as_string() == NAMES.length.as_string() {
             return Ok(Some(PropertyDescriptor {
                 value: Some(Value::from_f64(f64::from(array.indexed_array_like_size()))),
-                writable: Some(array.length_is_writable()),
+                writable: Some(array.has_writable_array_length()),
                 enumerable: Some(false),
                 configurable: Some(false),
                 ..Default::default()
@@ -413,25 +481,26 @@ impl Array {
         cacheable_metadata: Option<&mut CacheableSetPropertyMetadata>,
         phase: PropertyLookupPhase,
     ) -> ThrowCompletionOr<SetResult> {
-        let array = as_array(object);
-
-        if *property_key == NAMES.length
-            && receiver.is_object()
-            && receiver.as_object() == array.as_gc()
-            && !array.is_proxy_target()
-            && array.default_prototype_chain_intact()
-        {
-            let mut property_descriptor = array
-                .internal_get_own_property(vm, property_key)?
-                .expect("an array has a length");
-            if property_descriptor.writable == Some(false) {
+        // OPTIMIZATION: An array always has its own "length" data property. When it is also the receiver,
+        //               we can check writability directly and skip both descriptor lookups.
+        // https://tc39.es/ecma262/#sec-ordinarysetwithowndescriptor
+        if *property_key == NAMES.length && receiver.is_object() && receiver.as_object() == object.as_gc() {
+            if !object.has_writable_array_length() {
                 return Ok(SetResult::RefusedForReadOnlyProperty);
             }
-            property_descriptor.value = Some(value);
-            return array.set_length(vm, &property_descriptor).map(SetResult::from);
+
+            // g. Let valueDesc be the PropertyDescriptor { [[Value]]: value }.
+            let mut value_descriptor = PropertyDescriptor {
+                value: Some(value),
+                ..Default::default()
+            };
+            // h. Return ? receiver.[[DefineOwnProperty]](propertyKey, valueDesc).
+            return object
+                .internal_define_own_property(vm, property_key, &mut value_descriptor, None)
+                .map(SetResult::from);
         }
 
-        array.ordinary_set(vm, property_key, value, receiver, cacheable_metadata, phase)
+        object.ordinary_set(vm, property_key, value, receiver, cacheable_metadata, phase)
     }
 
     // 10.4.2.1 [[DefineOwnProperty]] ( P, Desc ), https://tc39.es/ecma262/#sec-array-exotic-objects-defineownproperty-p-desc
@@ -460,18 +529,17 @@ impl Array {
             // f. Let index be ! ToUint32(P).
 
             // g. If index ≥ oldLen and oldLenDesc.[[Writable]] is false, return false.
-            if property_key.as_number() >= array.indexed_array_like_size() && !array.length_is_writable() {
+            if property_key.as_number() >= array.indexed_array_like_size() && !array.has_writable_array_length() {
                 return Ok(false);
             }
 
             // h. Let succeeded be ! OrdinaryDefineOwnProperty(A, P, Desc).
             let mut succeeded = true;
             let attributes = property_descriptor.attributes();
-            // OPTIMIZATION: Fast path for arrays with non-Dictionary indexed storage, given a value with default
-            //               attributes.
+            // OPTIMIZATION: Both existing and incoming indices have default attributes.
             if let Some(value) = property_descriptor.value
                 && attributes == DEFAULT_ATTRIBUTES
-                && array.indexed_storage_kind() != IndexedStorageKind::Dictionary
+                && array.indexed_storage_kind().has_default_attributes()
             {
                 if !array.extensible() {
                     let existing_descriptor = array.internal_get_own_property(vm, property_key)?;
@@ -515,6 +583,148 @@ impl Array {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArraySearch {
+    IndexOf,
+    LastIndexOf,
+    Includes,
+}
+
+impl ArraySearch {
+    #[inline]
+    fn position<T>(self, values: &[T], predicate: impl FnMut(&T) -> bool) -> Option<usize> {
+        match self {
+            Self::LastIndexOf => values.iter().rposition(predicate),
+            _ => values.iter().position(predicate),
+        }
+    }
+
+    /// Search an array whose length is unchanged after converting fromIndex.
+    /// Return None if the caller needs to perform ordinary property lookups.
+    #[inline]
+    pub(crate) fn try_search(self, array: &Object, length: u64, needle: Value, from: u64) -> Option<Value> {
+        if u64::from(array.indexed_array_like_size()) != length || !array.can_read_array_elements_directly() {
+            return None;
+        }
+        // NB: IsStrictlyEqual differs from SameValueZero only for NaN.
+        if from == length || (self != Self::Includes && needle.is_nan()) {
+            return Some(self.result(None));
+        }
+        if array.indexed_storage_kind() == IndexedStorageKind::Dictionary {
+            return self.search_dictionary(array, needle, from as u32);
+        }
+
+        // SAFETY: Comparing values for equality cannot change the indexed storage.
+        let result = unsafe {
+            array.with_dense_elements(|elements| {
+                if self == Self::Includes && needle.is_undefined() && elements.len() < length as usize {
+                    return Value::TRUE;
+                }
+                let from = from as usize;
+                let index = if self == Self::LastIndexOf {
+                    self.find(&elements[..(from + 1).min(elements.len())], needle)
+                } else {
+                    self.find(&elements[from.min(elements.len())..], needle)
+                        .map(|offset| from + offset)
+                };
+                self.result(index)
+            })
+        };
+        Some(result)
+    }
+
+    fn result(self, index: Option<usize>) -> Value {
+        if self == Self::Includes {
+            Value::from_bool(index.is_some())
+        } else {
+            index.map_or(Value::from_i32(-1), |index| Value::from_f64(index as f64))
+        }
+    }
+
+    fn search_dictionary(self, array: &Object, needle: Value, from: u32) -> Option<Value> {
+        let range = match self {
+            Self::LastIndexOf => 0..from + 1,
+            _ => from..array.indexed_array_like_size(),
+        };
+        let dictionary = array.indexed_dictionary();
+        // NB: Scan the smaller set in table order if there are no getters. There must be a hole.
+        if dictionary.size() >= range.len() {
+            return None;
+        }
+        if self == Self::Includes && needle.is_undefined() {
+            return Some(Value::TRUE);
+        }
+        let choose = if self == Self::LastIndexOf { u32::max } else { u32::min };
+        let mut found = None;
+        dictionary.for_each(|index, entry| {
+            if range.contains(&index) && same_value_zero(needle, entry.value) {
+                found = Some(choose(index, found.unwrap_or(index)));
+            }
+        });
+        Some(self.result(found.map(|index| index as usize)))
+    }
+
+    fn find(self, elements: &[Value], value: Value) -> Option<usize> {
+        if value.is_string() {
+            let string = value.as_string();
+            return self.position(elements, |element| {
+                element.is_string() && *element.as_string() == *string
+            });
+        }
+        if value.is_bigint() {
+            let integer = value.as_bigint();
+            return self.position(elements, |element| {
+                element.is_bigint() && element.as_bigint().big_integer() == integer.big_integer()
+            });
+        }
+
+        // NB: Only signed zero and, for includes, undefined need a second bit pattern.
+        //     Numbers otherwise have a canonical representation, including NaN.
+        let alternative = if value == Value::from_i32(0) {
+            Value::from_f64(-0.0)
+        } else if value.is_negative_zero() {
+            Value::from_i32(0)
+        } else if value.is_undefined() && self == Self::Includes {
+            Value::EMPTY
+        } else {
+            value
+        };
+        let (chunks, rest) = elements.as_chunks::<8>();
+        let scalar = || {
+            self.position(rest, |element| *element == value || *element == alternative)
+                .map(|offset| chunks.len() * 8 + offset)
+        };
+        let vectors = || {
+            let first = u64x8::splat(value.to_raw());
+            if value == alternative {
+                self.find_in_chunks(chunks, |bits| bits.simd_eq(first))
+            } else {
+                let second = u64x8::splat(alternative.to_raw());
+                self.find_in_chunks(chunks, |bits| bits.simd_eq(first) | bits.simd_eq(second))
+            }
+        };
+        match self {
+            Self::LastIndexOf => scalar().or_else(vectors),
+            _ => vectors().or_else(scalar),
+        }
+    }
+
+    #[inline]
+    fn find_in_chunks(self, chunks: &[[Value; 8]], compare: impl Fn(u64x8) -> u64x8) -> Option<usize> {
+        let mut matches = 0;
+        let index = self.position(chunks, |chunk| {
+            matches = compare(u64x8::from_array(chunk.map(Value::to_raw))).to_bitmask();
+            matches != 0
+        })?;
+        let lane = if self == Self::LastIndexOf {
+            matches.ilog2()
+        } else {
+            matches.trailing_zeros()
+        };
+        Some(index * 8 + lane as usize)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Holes {
     SkipHoles,
@@ -531,17 +741,21 @@ pub fn sort_indexed_properties<'vm>(
     holes: Holes,
 ) -> ThrowCompletionOr<MarkedVec<'vm, Value>> {
     // 1. Let items be a new empty List.
-    // A packed array has an own data property for every index, so neither HasProperty
-    // nor Get can invoke user code. Keep a rooted snapshot across comparator calls.
-    if object.is_array_exotic_object()
-        && as_array(object).is_simple_packed_array()
-        && u64::from(object.indexed_packed_elements_span_size()) == length
-    {
-        let items = object.indexed_packed_elements(vm);
-        return sort_array_elements(vm, items, comparator);
-    }
-
     let items = MarkedVec::new(vm);
+    // OPTIMIZATION: Take a rooted snapshot before calling the comparator. Holes can only
+    //               be skipped if they cannot expose an inherited element. For toSorted,
+    //               every missing index contributes an undefined after the sorted values.
+    if object.is_simple_dense_array_of_length(length)
+        && (holes == Holes::SkipHoles || length <= u64::from(crate::runtime::value_storage::MAX_CAPACITY))
+    {
+        // SAFETY: Copying the allocated elements runs no code and collects no garbage.
+        unsafe { object.with_dense_elements(|values| items.extend_from_slice(values)) };
+        let sorted = sort_array_elements(vm, items, comparator)?;
+        if holes == Holes::ReadThroughHoles {
+            sorted.resize(length as usize, Value::UNDEFINED);
+        }
+        return Ok(sorted);
+    }
 
     // 2. Let k be 0.
     // 3. Repeat, while k < len,
@@ -590,13 +804,16 @@ fn sort_array_elements<'vm>(
     // 1. If x and y are both undefined, return +0𝔽.
     // 2. If x is undefined, return 1𝔽.
     // 3. If y is undefined, return -1𝔽.
-    // NB: So undefined goes last, and the comparator never sees it.
-    let length = items.len();
+    // NB: Undefined goes last and the comparator never sees it. Discard holes
+    //     in the same pass that sets undefined values aside.
+    let mut length = items.len();
     let defined_count = {
         let mut values = items.values_mut();
         let mut defined_count = 0;
-        for index in 0..length {
-            if !values[index].is_undefined() {
+        for index in 0..values.len() {
+            if values[index].is_empty() {
+                length -= 1;
+            } else if !values[index].is_undefined() {
                 values[defined_count] = values[index];
                 defined_count += 1;
             }
@@ -650,7 +867,7 @@ pub(crate) fn sort_items_with_comparator<'vm>(
 pub(crate) fn copy_packed_array_abstract_operation(vm: &Vm) -> ThrowCompletionOr<Value> {
     let realm = vm.current_realm().expect("a builtin runs in a realm");
     let array = vm.argument(0).as_object();
-    Ok(Value::from_object(Array::create_from_packed_range(
+    Ok(Value::from_object(Array::create_from_dense_range(
         vm,
         realm,
         &array,

@@ -41,7 +41,6 @@ u64 web_bindings_queue_a_global_task(HTML::EnvironmentSettingsObject& global_set
 void web_bindings_queue_a_timer_task(HTML::EnvironmentSettingsObject& global_settings_object, u32 timer_nesting_level, void* cell, void (*steps)(void*));
 void web_bindings_remove_tasks(HTML::EnvironmentSettingsObject*, ReadonlySpan<u64> task_ids);
 u64 web_bindings_currently_running_task(HTML::EnvironmentSettingsObject*);
-void web_bindings_spin_until(GC::Cell* cell, bool (*condition)(GC::Cell*));
 u8 web_navigator_compatibility_mode();
 bool web_bindings_settings_object_exposes_experimental_member(HTML::EnvironmentSettingsObject*, ReadonlyBytes name);
 void web_bindings_mime_type_for_upload(u8 const* name, size_t name_length, void* ctx, void (*on_mime_type)(void*, u8 const*, size_t));
@@ -81,7 +80,6 @@ struct FfiFileSystemRequest {
 void web_bindings_file_system_request(HTML::EnvironmentSettingsObject*, FfiFileSystemRequest const*, FfiFileSystemResponse*, void* ctx, void (*on_child_name)(void*, u8 const*, size_t));
 Page* web_bindings_document_page(DOM::Document*);
 void web_bindings_document_set_print_when_loaded(DOM::Document*);
-HTML::Window* web_bindings_document_window(DOM::Document*);
 bool web_bindings_document_is_allowed_to_use_feature(DOM::Document*, u8 feature);
 bool web_bindings_document_is_fully_active_descendant_of_a_top_level_traversable_with_user_attention(DOM::Document*);
 bool web_bindings_document_has_been_destroyed(DOM::Document*);
@@ -90,18 +88,12 @@ HTML::PolicyContainer* web_bindings_policy_container_clone(HTML::PolicyContainer
 void web_bindings_policy_container_unref(void*);
 bool web_bindings_is_a_registrable_domain_suffix_of_or_is_equal_to(FlatPtr host_suffix_string, URL::FFI::FfiUrlHost const* original_host);
 bool web_bindings_a_require_trusted_types_for_directive_was_made();
-void* web_bindings_element_attribute_map(void* element);
 void* web_bindings_relevant_settings_object_of_node_document(void* node);
 u8 web_bindings_take_hook_exception(DOM::RustFFI::HookException* exception, u8* simple_exception_type, FlatPtr* message, WebIDL::DOMException** dom_exception);
 
 bool web_bindings_a_require_trusted_types_for_directive_was_made()
 {
     return ContentSecurityPolicy::Directives::Directive::a_require_trusted_types_for_directive_was_made();
-}
-
-void* web_bindings_element_attribute_map(void* element)
-{
-    return static_cast<DOM::Element*>(static_cast<GC::Cell*>(element))->attributes().ptr();
 }
 
 void* web_bindings_relevant_settings_object_of_node_document(void* node)
@@ -183,11 +175,6 @@ void web_bindings_document_set_print_when_loaded(DOM::Document* document)
     document->set_print_when_loaded();
 }
 
-HTML::Window* web_bindings_document_window(DOM::Document* document)
-{
-    return document->window().ptr();
-}
-
 static_assert(to_underlying(DOM::PolicyControlledFeature::EncryptedMedia) == 4);
 static_assert(to_underlying(DOM::PolicyControlledFeature::Gamepad) == 7);
 static_assert(to_underlying(DOM::PolicyControlledFeature::Geolocation) == 8);
@@ -245,14 +232,6 @@ void web_bindings_deferred_invoke(void* cell, void (*steps)(void*))
 {
     Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *static_cast<GC::Cell*>(cell) }, steps), [](auto& cell, auto& steps) {
         steps(cell.ptr());
-    }));
-}
-
-void web_bindings_spin_until(GC::Cell* cell, bool (*condition)(GC::Cell*))
-{
-    // NB: The function's captures, which the collector traces, keep the cell alive while the event loop spins.
-    HTML::main_thread_event_loop().spin_until(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *cell }, condition), [](auto& cell, auto& condition) {
-        return condition(cell.ptr());
     }));
 }
 

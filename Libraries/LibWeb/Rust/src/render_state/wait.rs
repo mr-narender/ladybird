@@ -255,11 +255,11 @@ macro_rules! held_node_entry {
 }
 
 // The modules whose host entries read or write the row of a layout node the host holds.
-held_node_entry!(crate::layout::shell_reads::HeldNode);
+held_node_entry!(crate::layout::node_style::HeldNode);
+held_node_entry!(crate::layout::host_reads::HeldNode);
 held_node_entry!(crate::layout::ArenaHeldNode);
 held_node_entry!(crate::layout::text_queries::HeldNode);
 held_node_entry!(crate::painting::ffi::HeldNode);
-held_node_entry!(crate::painting::layout_tree_dump::HeldNode);
 
 // The host entries the event loop calls between two tasks.
 impl private::EventLoopEntry for crate::painting::ffi::TakesFinishedRecordingIn {}

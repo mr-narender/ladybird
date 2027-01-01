@@ -4,8 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Lowering of the array ops that `Array.prototype.push` of one value is
-//! built from, the way its own fast path for packed arrays appends.
+//! Lowering of array operations including `Array.prototype.push` and `Array.prototype.pop`.
 
 use super::slow_path_calls::slow_path_saved_registers_of;
 use super::{Codegen, Register, register_of};
@@ -17,6 +16,7 @@ use crate::asm::PortableMacroAssembler;
 use crate::asm::Scale;
 use crate::asm::StoreAddress;
 use crate::code::Repr;
+use crate::ir::ElementsKind;
 use crate::ir::NodeId;
 use crate::ir::value;
 use crate::regalloc::Location;
@@ -108,17 +108,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
 
         self.branch_unless_input_has_tag(node, 0, value::OBJECT_TAG, exit);
         self.branch_unless_plain_array(array, layout.array_flag_length_not_writable, exit);
-        // Packed indexed storage, or none yet.
-        let storage = Address::new(array, layout.object_indexed_storage_kind as i32);
-        let (none, packed) = (layout.indexed_storage_kind_none, layout.indexed_storage_kind_packed);
-        if (none, packed) == (0, 1) {
-            self.masm.branch8_memory_imm(Condition::Above, &storage, packed, exit);
+        let none = layout.indexed_storage_kind_none;
+        let packed = layout.indexed_storage_kind_packed;
+        let holey = layout.indexed_storage_kind_holey;
+        if (none, packed, holey) == (0, 1, 2) {
+            let storage = Address::new(array, layout.object_indexed_storage_kind as i32);
+            self.masm.branch8_memory_imm(Condition::Above, &storage, holey, exit);
         } else {
-            let known_kind = self.masm.new_label();
-            self.masm
-                .branch8_memory_imm(Condition::Equal, &storage, packed, known_kind);
-            self.masm.branch8_memory_imm(Condition::NotEqual, &storage, none, exit);
-            self.masm.bind(known_kind);
+            self.branch_unless_elements_kind(array, ElementsKind::Holey, exit);
         }
     }
 
@@ -148,11 +145,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.branch_unless_prototype(array, self.runtime.array_prototype, fail);
     }
 
-    /// A branch on `BranchCondition::PlainArrayPrototypeChain`: to `target`
-    /// where the object at `object` is an array whose prototype chain is the
-    /// realm's default one, without indexed properties, or where it is not,
-    /// with `invert`.
-    pub(in crate::codegen) fn emit_branch_on_plain_array_prototype_chain(
+    /// Branch to `target` if an ordinary indexed lookup that missed
+    /// cannot find the element on a prototype, or if it can with `invert`.
+    pub(in crate::codegen) fn emit_branch_on_no_inherited_elements(
         &mut self,
         node: NodeId,
         object: Gpr,
@@ -162,15 +157,35 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let prototype = self.temp(node, 0);
         let other = self.masm.new_label();
         let fail = if invert { target } else { other };
+        let success = if invert { other } else { target };
+        let plain = self.masm.new_label();
+        let check_object_prototype = self.masm.new_label();
         self.branch_on_object_flags(
             Condition::Zero,
             object,
             self.runtime.layout.object_flag_has_magical_length,
-            fail,
+            plain,
         );
+        self.branch_unless_plain_prototype(object, self.runtime.array_prototype, prototype, fail);
+        self.masm.jump(check_object_prototype);
+
+        self.masm.bind(plain);
+        // NB: Indexed storage alone does not rule out exotic methods.
+        self.branch_on_block_class(object, self.runtime.layout.object_class, Condition::NotEqual, fail);
+        self.emit_load_compressed_cell(
+            prototype,
+            &Address::new(object, self.runtime.offsets.object_shape as i32),
+        );
+        self.masm.branch32_memory_imm(
+            Condition::Equal,
+            &Address::new(prototype, self.runtime.layout.shape_prototype as i32),
+            0,
+            success,
+        );
+        self.masm.move64(prototype, object);
+        self.masm.bind(check_object_prototype);
         // NB: %Object.prototype% is an immutable prototype exotic object,
         //     so the chain ends there.
-        self.branch_unless_plain_prototype(object, self.runtime.array_prototype, prototype, fail);
         self.branch_unless_plain_prototype(prototype, self.runtime.object_prototype, prototype, fail);
         if !invert {
             self.masm.jump(target);
@@ -344,9 +359,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.emit_restore_after_call(node, &saved);
     }
 
-    /// `CallStoreHoleyElement`: calls `RuntimeInfo::store_holey_element`,
+    /// `CallStoreIndexedElement`: calls `RuntimeInfo::store_indexed_element`,
     /// saving the registers the call clobbers.
-    pub(in crate::codegen) fn emit_call_store_holey_element(&mut self, node: NodeId) {
+    pub(in crate::codegen) fn emit_call_store_indexed_element(&mut self, node: NodeId) {
         let saved = slow_path_saved_registers_of::<M>(self.allocation.node(node));
         self.emit_save_across_call(node, &saved);
         // NB: The inputs may be in each other's argument registers, which the saves area holds the values of.
@@ -360,7 +375,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 None => self.masm.move64(*argument, value),
             }
         }
-        self.masm.call_absolute(self.runtime.store_holey_element);
+        self.masm.call_absolute(self.runtime.store_indexed_element);
         self.emit_restore_registers(&saved, Some(self.allocation.node(node).live_gprs));
         self.emit_restore_floats(node, None);
     }

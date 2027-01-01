@@ -371,6 +371,7 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.constant("KEYED_FEEDBACK_HOLEY", keyed_feedback_bits::HOLEY);
     w.constant("KEYED_FEEDBACK_OTHER_ELEMENTS", keyed_feedback_bits::OTHER_ELEMENTS);
     w.constant("KEYED_FEEDBACK_MAGICAL_LENGTH", keyed_feedback_bits::MAGICAL_LENGTH);
+    w.constant("KEYED_FEEDBACK_STRING_LENGTH", keyed_feedback_bits::STRING_LENGTH);
     w.constant("KEYED_FEEDBACK_INT32_INDEX_PACKED", keyed_feedback_bits::INT32_INDEX | keyed_feedback_bits::PACKED);
     w.constant("KEYED_FEEDBACK_INT32_INDEX_HOLEY", keyed_feedback_bits::INT32_INDEX | keyed_feedback_bits::HOLEY);
     w.constant(
@@ -607,8 +608,10 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.line("field PrimitiveString.utf16_data Utf16StringData PRIMITIVE_STRING_UTF16_STRING nullable scalar");
     w.constant("PRIMITIVE_STRING_DEFERRED_KIND_NONE", DeferredKind::None as u8);
     w.constant("PRIMITIVE_STRING_DEFERRED_KIND_INLINE", DeferredKind::Inline as u8);
+    w.constant("PRIMITIVE_STRING_DEFERRED_KIND_INLINE_UTF16", DeferredKind::InlineUtf16 as u8);
     offset!(w, "PRIMITIVE_STRING_INLINE_STRING_STORAGE", InlineString, characters);
     w.line("field PrimitiveString.inline_string_storage Sequence<u8> PRIMITIVE_STRING_INLINE_STRING_STORAGE embedded scalar");
+    w.line("field PrimitiveString.inline_utf16_storage Sequence<u16> PRIMITIVE_STRING_INLINE_STRING_STORAGE embedded scalar");
     w.constant("PRIMITIVE_STRING_DEFERRED_KIND_MASK", DEFERRED_KIND_MASK);
     w.constant("PRIMITIVE_STRING_INTERNED_FLAG", INTERNED_FLAG);
 

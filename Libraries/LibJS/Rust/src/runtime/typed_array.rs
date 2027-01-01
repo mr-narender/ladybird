@@ -10,6 +10,7 @@ use ak::Utf16FlyString;
 use libgc_api::Trace;
 
 use crate::gc::class::{Class, GcCell, cast_ref, define_cell};
+use crate::gc::defer_gc::DeferGc;
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
@@ -34,16 +35,16 @@ use crate::runtime::error_types::{AkDouble, ErrorType};
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::intrinsics::Intrinsics;
 use crate::runtime::iterator::{get_iterator_from_method_impl, iterator_to_list};
-use crate::runtime::native_function::{NativeFunction, define_native_function_class};
+use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
 use crate::runtime::object::{
     CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, MayInterfereWithIndexedPropertyAccess,
     ORDINARY_OBJECT_METHODS, ObjectMethods, PropertyLookupPhase, SetResult, define_object_class,
 };
 use crate::runtime::primitive_string::PrimitiveString;
-use crate::runtime::property_attributes::PropertyAttributes;
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
+use crate::runtime::static_properties::{intrinsic, length, method, number, prototype, static_property_table, string};
 use crate::runtime::uint8_array::{Uint8ArrayConstructorHelpers, Uint8ArrayPrototypeHelpers};
 use crate::runtime::value::same_value;
 use crate::runtime::value_conversions;
@@ -97,7 +98,7 @@ impl Kind {
     }
 
     /// The Element Type of Table 71 for the typed array.
-    pub fn element_type(self) -> ElementType {
+    pub const fn element_type(self) -> ElementType {
         match self {
             Self::Uint8Array => ElementType::Uint8,
             Self::Uint8ClampedArray => ElementType::Uint8Clamped,
@@ -649,6 +650,27 @@ impl TypedArrayBase {
         object.ordinary_delete(vm, property_key)
     }
 
+    /// The integer indices contributed by [[OwnPropertyKeys]] are exactly 0..length.
+    pub(crate) fn enumeration_length(&self) -> usize {
+        // As in IsValidIntegerIndex, a cached offset implies a fixed, attached and in-bounds view.
+        if self.cached_data_offset() != TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID {
+            return self.array_length().length();
+        }
+        let record = make_typed_array_with_buffer_witness_record(self, Order::SeqCst);
+        if is_typed_array_out_of_bounds(&record) {
+            0
+        } else {
+            typed_array_length(&record)
+        }
+    }
+
+    /// Read all the current elements of a view into new storage. Nothing can resize the buffer between
+    /// checking its bounds in enumeration_length() and finishing these reads.
+    pub(crate) fn copy_elements_to_values(&self, vm: &Vm, defer_gc: &DeferGc<'_>, values: &mut [Value]) {
+        self.viewed_array_buffer()
+            .read_elements(vm, defer_gc, self.byte_offset(), self.kind().element_type(), values);
+    }
+
     // 10.4.5.8 [[OwnPropertyKeys]] ( ), https://tc39.es/ecma262/#sec-integer-indexed-exotic-objects-ownpropertykeys
     #[allow(
         clippy::unnecessary_wraps,
@@ -658,23 +680,19 @@ impl TypedArrayBase {
         let typed_array = as_typed_array(object);
 
         // 1. Let taRecord be MakeTypedArrayWithBufferWitnessRecord(O, seq-cst).
-        let typed_array_record = make_typed_array_with_buffer_witness_record(typed_array, Order::SeqCst);
+        let length = typed_array.enumeration_length();
 
         // 2. Let keys be a new empty List.
-        let keys = MarkedVec::new(vm);
+        let keys = MarkedVec::with_capacity(vm, length);
 
         // 3. If IsTypedArrayOutOfBounds(taRecord) is false, then
-        if !is_typed_array_out_of_bounds(&typed_array_record) {
-            // a. Let length be TypedArrayLength(taRecord).
-            let length = typed_array_length(&typed_array_record);
-
-            // b. For each integer i such that 0 ≤ i < length, in ascending order, do
-            for i in 0..length {
-                // i. Append ! ToString(𝔽(i)) to keys.
-                keys.push(Value::from_string(PrimitiveString::create_from_unsigned_integer(
-                    vm, i as u64,
-                )));
-            }
+        // a. Let length be TypedArrayLength(taRecord).
+        // b. For each integer i such that 0 ≤ i < length, in ascending order, do
+        for i in 0..length {
+            // i. Append ! ToString(𝔽(i)) to keys.
+            keys.push(Value::from_string(PrimitiveString::create_from_unsigned_integer(
+                vm, i as u64,
+            )));
         }
 
         // 4. For each own property key P of O such that P is a String and P is not an integer index, in ascending chronological order of property creation, do
@@ -1529,6 +1547,16 @@ pub fn canonical_index_from_double(
     Ok(CanonicalIndex::new(index_type, index as u32))
 }
 
+/// static_property_table!() for an object of the typed array class, with some properties that only that of Uint8Array has.
+macro_rules! static_property_table_of_kind {
+    (Uint8Array, [$($before:expr),* $(,)?], uint8_array: [$($property:expr),* $(,)?], [$($after:expr),* $(,)?]) => {
+        static_property_table!([$($before,)* $($property,)* $($after),*])
+    };
+    ($class:ident, [$($before:expr),* $(,)?], uint8_array: [$($property:expr),* $(,)?], [$($after:expr),* $(,)?]) => {
+        static_property_table!([$($before,)* $($after),*])
+    };
+}
+
 /// Generates the class of each kind of typed array, of its prototype and of its constructor, and the functions that
 /// differ between them.
 macro_rules! define_typed_arrays {
@@ -1615,17 +1643,27 @@ macro_rules! define_typed_arrays {
                     )
                 }
 
-                fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-                    object.define_direct_property(
+                fn initialize(object: &Object, vm: &Vm, _realm: Gc<Realm>) {
+                    const ELEMENT_SIZE: f64 = Kind::$class.element_type().size() as f64;
+                    object.define_static_properties(
                         vm,
-                        &NAMES.BYTES_PER_ELEMENT,
-                        Value::from_i32(Kind::$class.element_type().size() as i32),
-                        PropertyAttributes::new(0),
+                        static_property_table_of_kind!($class, [
+                                number("BYTES_PER_ELEMENT", ELEMENT_SIZE),
+                            ], uint8_array: [
+                                method(
+                                    "setFromBase64",
+                                    raw_native!(Uint8ArrayPrototypeHelpers::set_from_base64),
+                                    1,
+                                ),
+                                method("setFromHex", raw_native!(Uint8ArrayPrototypeHelpers::set_from_hex), 1),
+                                method("toBase64", raw_native!(Uint8ArrayPrototypeHelpers::to_base64), 0),
+                                method("toHex", raw_native!(Uint8ArrayPrototypeHelpers::to_hex), 0),
+                            ], [
+                                intrinsic("constructor", |vm, realm| {
+                                    Value::from_object(realm.intrinsics().$constructor_accessor(vm))
+                                }),
+                            ]),
                     );
-
-                    if Kind::$class == Kind::Uint8Array {
-                        Uint8ArrayPrototypeHelpers::initialize(vm, realm, object);
-                    }
                 }
             }
 
@@ -1652,23 +1690,25 @@ macro_rules! define_typed_arrays {
                     )
                 }
 
-                fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-                    // 23.2.6.2 TypedArray.prototype, https://tc39.es/ecma262/#sec-typedarray.prototype
-                    object.define_constructor_prototype(vm, realm.intrinsics().$prototype_accessor(vm));
-
-                    // 23.2.6.1 TypedArray.BYTES_PER_ELEMENT, https://tc39.es/ecma262/#sec-typedarray.bytes_per_element
-                    object.define_direct_property(
+                fn initialize(object: &Object, vm: &Vm, _realm: Gc<Realm>) {
+                    const ELEMENT_SIZE: f64 = Kind::$class.element_type().size() as f64;
+                    object.define_static_properties(
                         vm,
-                        &NAMES.BYTES_PER_ELEMENT,
-                        Value::from_i32(Kind::$class.element_type().size() as i32),
-                        PropertyAttributes::new(0),
+                        static_property_table_of_kind!($class, [
+                                // 23.2.6.2 TypedArray.prototype, https://tc39.es/ecma262/#sec-typedarray.prototype
+                                prototype(|vm, realm| {
+                                    Value::from_object(realm.intrinsics().$prototype_accessor(vm))
+                                }),
+                                // 23.2.6.1 TypedArray.BYTES_PER_ELEMENT, https://tc39.es/ecma262/#sec-typedarray.bytes_per_element
+                                number("BYTES_PER_ELEMENT", ELEMENT_SIZE),
+                                length(3),
+                            ], uint8_array: [
+                                method("fromBase64", raw_native!(Uint8ArrayConstructorHelpers::from_base64), 1),
+                                method("fromHex", raw_native!(Uint8ArrayConstructorHelpers::from_hex), 1),
+                            ], [
+                                string("name", stringify!($class)),
+                            ]),
                     );
-
-                    object.define_function_length(vm, 3);
-
-                    if Kind::$class == Kind::Uint8Array {
-                        Uint8ArrayConstructorHelpers::initialize(vm, realm, object);
-                    }
                 }
 
                 // 23.2.5.1 TypedArray ( ...args ), https://tc39.es/ecma262/#sec-typedarray

@@ -13,6 +13,7 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::member::ValueStorageSlot;
 use crate::layout::value::Value;
+use crate::runtime::object::IntegrityLevel;
 use crate::runtime::property_attributes::{DEFAULT_ATTRIBUTES, PropertyAttributes};
 use crate::runtime::value_storage;
 
@@ -245,15 +246,78 @@ impl IndexedDictionary {
         self.count.set(self.count.get() - 1);
     }
 
-    /// Calls `callback` with the index and the value and attributes of every element, in no particular order.
-    pub fn for_each(&self, mut callback: impl FnMut(u32, ValueAndAttributes)) {
-        for entry in 0..self.capacity.get() {
+    /// Table positions and keys of the live entries, in no particular order.
+    fn entries(&self) -> impl Iterator<Item = (u32, u32, PropertyAttributes)> {
+        (0..self.capacity.get()).filter_map(|entry| {
             let word = self.index_word(entry);
-            if is_element(word) {
-                let (index, attributes) = decode_index(word);
-                callback(index, ValueAndAttributes::new(self.value_word(entry), attributes));
+            if !is_element(word) {
+                return None;
+            }
+            let (index, attributes) = decode_index(word);
+            Some((entry, index, attributes))
+        })
+    }
+
+    pub fn for_each(&self, mut callback: impl FnMut(u32, ValueAndAttributes)) {
+        self.entries().for_each(|(entry, index, attributes)| {
+            callback(index, ValueAndAttributes::new(self.value_word(entry), attributes));
+        });
+    }
+
+    /// Sort the table positions with the indices so visiting an element does not
+    /// probe the table again. The caller must not modify the dictionary.
+    pub(super) fn entries_in_order(&self, enumerable_only: bool) -> impl Iterator<Item = (u32, ValueAndAttributes)> {
+        let mut positions = Vec::with_capacity(self.size());
+        for (entry, index, attributes) in self.entries() {
+            if !enumerable_only || attributes.is_enumerable() {
+                positions.push(u64::from(index) << 32 | u64::from(entry));
             }
         }
+        positions.sort_unstable();
+        positions.into_iter().map(move |position| {
+            let entry = position as u32;
+            let (_, attributes) = decode_index(self.index_word(entry));
+            (
+                (position >> 32) as u32,
+                ValueAndAttributes::new(self.value_word(entry), attributes),
+            )
+        })
+    }
+
+    /// Change all index words in place, without sorting the keys or looking up the entries again.
+    pub(super) fn set_integrity_level(&self, level: IntegrityLevel) {
+        for (entry, index, mut attributes) in self.entries() {
+            level.apply_to(&mut attributes);
+            // SAFETY: The entry is within the table and an index word holds no cell.
+            unsafe {
+                self.table
+                    .get()
+                    .add(entry as usize * VALUES_PER_ENTRY)
+                    .write(encode_index(index, attributes));
+            }
+        }
+        self.non_default_count.set(self.count.get());
+    }
+
+    pub(super) fn has_integrity_level(&self, level: IntegrityLevel) -> bool {
+        if self.all_have_default_attributes() {
+            return self.size() == 0;
+        }
+        self.entries().all(|(_, _, attributes)| level.allows(attributes))
+    }
+
+    #[inline(never)]
+    pub(super) fn enumerable_count<const READ_VALUES: bool>(&self) -> Option<usize> {
+        if self.all_have_default_attributes() {
+            return Some(self.size());
+        }
+        self.entries().try_fold(0, |count, (entry, _, attributes)| {
+            let enumerable = attributes.is_enumerable();
+            if READ_VALUES && enumerable && self.value_word(entry).is_accessor() {
+                return None;
+            }
+            Some(count + usize::from(enumerable))
+        })
     }
 
     /// Whether every element has the default attributes.
@@ -265,6 +329,7 @@ impl IndexedDictionary {
         self.find(index).is_some()
     }
 
+    #[inline]
     pub fn get(&self, index: u32) -> Option<ValueAndAttributes> {
         let entry = self.find(index)?;
         let (_, attributes) = decode_index(self.index_word(entry));
@@ -305,7 +370,25 @@ impl IndexedDictionary {
 
     /// Removing indices in descending order stops at the highest non-configurable element.
     /// Return the length that leaves, which can be greater than the requested length.
-    pub fn truncate(&self, mut length: u32) -> u32 {
+    pub fn truncate(&self, old_length: u32, mut length: u32) -> u32 {
+        if self.count.get() == 0 {
+            return length;
+        }
+        // OPTIMIZATION: Visit the smaller of the removed range and the dictionary.
+        //               A pop normally only has to check one index, already deleted.
+        if old_length - length <= self.count.get() {
+            for index in (length..old_length).rev() {
+                if let Some(entry) = self.find(index) {
+                    let (_, attributes) = decode_index(self.index_word(entry));
+                    if !attributes.is_configurable() {
+                        return index + 1;
+                    }
+                    self.remove_entry(entry);
+                }
+            }
+            return length;
+        }
+
         if !self.all_have_default_attributes() {
             self.for_each(|index, element| {
                 if index >= length && !element.attributes.is_configurable() {

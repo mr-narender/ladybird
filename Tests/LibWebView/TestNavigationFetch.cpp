@@ -509,7 +509,7 @@ TEST_CASE(the_window_of_a_fetched_document_takes_the_navigations_reserved_enviro
 
     auto loader = WebView::NavigationLoader::create(population_request(traversable, "http://a.test/"sv));
     loader->did_finish_navigation_params_creation(move(results[0]), {});
-    auto const& navigation_params = loader->choose_the_document(Web::HTML::NavigationResponseLoadsADocument { Web::HTML::DocumentLoadingAlgorithm::HTML, "text/html"_string }, WebView::NavigationLoader::IsNavigationFailure::No).navigation_params;
+    auto const& navigation_params = loader->choose_the_document(Web::HTML::NavigationResponseLoadsADocument { Web::HTML::DocumentLoadingAlgorithm::HTML, "text/html"_string }, WebView::NavigationLoader::IsNavigationFailure::No, {}).navigation_params;
     auto [document, initialization] = traversable.create_and_initialize_a_document(navigation_params, { 1, 2 });
     loader->did_place_document(*document, move(initialization));
 
@@ -551,7 +551,7 @@ TEST_CASE(the_pdf_viewer_uses_its_own_document_params_and_keeps_the_pdf_response
 
     auto loader = WebView::NavigationLoader::create(request);
     loader->did_finish_navigation_params_creation(move(results[0]), {});
-    auto const& navigation_params = loader->choose_the_document(Web::HTML::NavigationResponseLoadsADocument { Web::HTML::DocumentLoadingAlgorithm::PDF, "application/pdf"_string }, WebView::NavigationLoader::IsNavigationFailure::No).navigation_params;
+    auto const& navigation_params = loader->choose_the_document(Web::HTML::NavigationResponseLoadsADocument { Web::HTML::DocumentLoadingAlgorithm::PDF, "application/pdf"_string }, WebView::NavigationLoader::IsNavigationFailure::No, {}).navigation_params;
     auto [document, initialization] = traversable.create_and_initialize_a_document(navigation_params, { 1, 2 });
     loader->did_place_document(*document, move(initialization));
 
@@ -788,7 +788,7 @@ TEST_CASE(a_blob_url_is_fetched_from_the_sessions_store)
         .origin = origin,
         .environment_policy_container = {},
     };
-    auto url_string = session.blob_url_store->add_an_entry(move(entry), origin, WeakPtr<WebView::WebContentClient> {}).url.to_utf8();
+    auto url_string = session.blob_url_store->add_an_entry(move(entry), { origin }, WeakPtr<WebView::WebContentClient> {}).url.to_utf8();
     auto url = url_string.bytes_as_string_view();
 
     Clients clients;
@@ -841,7 +841,7 @@ TEST_CASE(the_hub_bounds_shared_worker_files_and_leaves_blobs_in_their_entries)
             .origin = origin,
             .environment_policy_container = {},
         };
-        auto url = session.blob_url_store->add_an_entry(move(entry), origin, WeakPtr<WebView::WebContentClient> {}).url.to_utf8();
+        auto url = session.blob_url_store->add_an_entry(move(entry), { origin }, WeakPtr<WebView::WebContentClient> {}).url.to_utf8();
         auto blob_response = fetch_script(url.bytes_as_string_view());
         EXPECT(!blob_response->is_network_error());
         EXPECT(!blob_response->body().has_value());
@@ -925,7 +925,7 @@ TEST_CASE(a_srcdoc_documents_window_id_is_given_without_a_reserved_environment)
 
     auto loader = WebView::NavigationLoader::create(request);
     loader->did_finish_navigation_params_creation(move(results[0]), {});
-    auto const& navigation_params = loader->choose_the_document(Web::HTML::NavigationResponseLoadsADocument { Web::HTML::DocumentLoadingAlgorithm::HTML, "text/html"_string }, WebView::NavigationLoader::IsNavigationFailure::No).navigation_params;
+    auto const& navigation_params = loader->choose_the_document(Web::HTML::NavigationResponseLoadsADocument { Web::HTML::DocumentLoadingAlgorithm::HTML, "text/html"_string }, WebView::NavigationLoader::IsNavigationFailure::No, {}).navigation_params;
     auto [document, initialization] = frame.create_and_initialize_a_document(navigation_params, { 1, 2 });
     loader->did_place_document(*document, move(initialization));
 
@@ -1700,7 +1700,7 @@ TEST_CASE(an_iframe_navigation_that_passes_the_timing_allow_check_clears_its_con
     EXPECT_EQ(clears_after({}), 0u);
 }
 
-TEST_CASE(a_blob_responses_policy_container_is_its_entrys_after_the_entry_is_revoked)
+TEST_CASE(a_blob_response_keeps_its_policy_container_and_creator_after_revocation)
 {
     Test::HeadlessTestEnvironment environment { "TestNavigationParamsBlobPolicy"sv };
     auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
@@ -1718,7 +1718,9 @@ TEST_CASE(a_blob_responses_policy_container_is_its_entrys_after_the_entry_is_rev
         .origin = origin_of("http://a.test/"sv),
         .environment_policy_container = move(environment_policy_container),
     };
-    auto url_string = session.blob_url_store->add_an_entry(move(entry), origin_of("http://a.test/"sv), WeakPtr<WebView::WebContentClient> {}).url.to_utf8();
+    auto creator_origin = origin_of("http://a.test/"sv);
+    WebView::IsolationKey creator_key { creator_origin };
+    auto url_string = session.blob_url_store->add_an_entry(move(entry), { creator_origin, creator_key }, WeakPtr<WebView::WebContentClient> {}).url.to_utf8();
     auto url = url_string.bytes_as_string_view();
 
     WebView::CanonicalTraversable traversable { { 1, 1 }, initial_history_entry() };
@@ -1736,4 +1738,9 @@ TEST_CASE(a_blob_responses_policy_container_is_its_entrys_after_the_entry_is_rev
     auto const* params = results[0].navigation_params.get_pointer<WebView::NavigationParams>();
     VERIFY(params);
     EXPECT(has_flag(params->final_sandboxing_flag_set, Web::HTML::SandboxingFlagSet::SandboxedScripts));
+
+    auto const& creator = results[0].blob_url_creator;
+    VERIFY(creator.has_value());
+    EXPECT(creator->origin.is_same_origin(creator_origin));
+    EXPECT(creator->isolation_key == creator_key);
 }

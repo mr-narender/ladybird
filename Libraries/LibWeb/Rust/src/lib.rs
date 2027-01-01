@@ -18,7 +18,6 @@ pub(crate) mod cow_column;
 pub(crate) mod cow_map;
 pub mod encoding_declaration_prescan;
 pub mod encoding_detection;
-#[cfg(not(test))]
 pub mod encoding_sniffing;
 pub(crate) mod fork;
 pub(crate) mod fork_vec;
@@ -30,9 +29,11 @@ pub(crate) use libweb_css_parser::heap_size;
 #[cfg(test)]
 #[path = "../../../../Tests/LibWeb/css_test_stubs.rs"]
 mod css_test_stubs;
-#[cfg(not(test))]
 pub mod incremental_document_parser;
 pub(crate) mod main_thread_cell;
+#[cfg(test)]
+#[path = "../../../../AK/Rust/strings_without_ak.rs"]
+mod strings_without_ak;
 // The unit tests link the C++ libraries through it that the library's users do.
 #[cfg(test)]
 use ladybird_test_links as _;
@@ -94,7 +95,7 @@ pub use css::style::sheet_input::media_queries_match_document;
 /// The state and the steps of font faces and font computers that are not objects.
 pub mod fonts {
     pub use crate::css::media_features::FfiViewportSize;
-    pub use crate::css::style::font_computer::{AddFontFaces, FontComputerState};
+    pub use crate::css::style::font_computer::{AddFontFaces, FontComputerHooks, FontComputerState};
     pub use crate::css::style::font_face_descriptors::{FontDisplay, FontFaceDescriptor, FontFaceKey, FontFaceValues};
     pub use crate::css::style::font_face_snapshot::{FontFaceGroup, FontFaceTable, PublishedFontFace};
     pub use crate::css::style::font_face_sources::{FontLoadKey, LoadableFontSource, loadable_font_sources};
@@ -109,11 +110,13 @@ pub mod fonts {
 pub use css::style::applied_rules;
 pub use css::style::computed_style_read;
 pub use css::style::environment_changes;
+pub use css::style::inspected_style;
 pub use css::style::scope_sheets;
 pub use css::style::sheet_imports::StyleSheetImport;
 pub use css::style::sheet_input;
 pub use css::style::sheet_parsing::FetchedStyleSheet;
 pub use css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag, StyleSheetSource};
+pub use html::event_loop::task::run_in_decoded_svg_document;
 
 pub use layout::bidi::BidiLine;
 pub use layout::paint_timing;
@@ -125,13 +128,11 @@ pub mod typed_om {
     pub use crate::css::typed_om::*;
 }
 
-/// The names of the CSS properties and of their legacy aliases, which have an accessor on CSSStyleProperties, each with
-/// the ID of its property, as a Web::CSS::PropertyID.
-pub fn css_property_names() -> impl Iterator<Item = (&'static str, u16)> {
-    css::property_metadata::PROPERTY_NAME_LOOKUP.iter().copied()
-}
 pub use css::canvas_values;
 pub use css::image_resource_key;
+/// The names of the CSS properties and of their legacy aliases, which have an accessor on CSSStyleProperties, each with
+/// the ID of its property, as a Web::CSS::PropertyID.
+pub use css::property_metadata::PROPERTY_NAME_LOOKUP as CSS_PROPERTY_NAMES;
 pub use css::serialize::TextSink;
 pub use html::media::media_element_playback_manager;
 pub use painting::svg_filter::build_canvas_filter;

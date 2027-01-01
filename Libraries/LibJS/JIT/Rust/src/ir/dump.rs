@@ -11,6 +11,7 @@ use super::BranchCondition;
 use super::Graph;
 use super::NodeId;
 use super::Op;
+use super::PropertyTest;
 use super::ShapeCheck;
 use super::SuspendKind;
 use super::VirtualObjectKind;
@@ -118,16 +119,22 @@ impl fmt::Display for ConditionText {
             BranchCondition::IndexInBounds => "IndexInBounds",
             BranchCondition::IndexInBothBounds => "IndexInBothBounds",
             BranchCondition::MagicalLength => "MagicalLength",
+            BranchCondition::PlainNamedObject(Some(shape)) => return write!(f, "PlainNamedObject {shape:#x}"),
+            BranchCondition::PlainNamedObject(None) => "PlainNamedObject",
             BranchCondition::Extensible => "Extensible",
             BranchCondition::OrdinaryIsExtensible => "OrdinaryIsExtensible",
             BranchCondition::HtmlDdaObject => "HtmlDdaObject",
             BranchCondition::HoleFillableArray => "HoleFillableArray",
-            BranchCondition::ArrayIterator => "ArrayIterator",
+            BranchCondition::ArrayIterator(kind) => match kind {
+                libjs_abi::PropertyKind::Value => "ArrayIterator",
+                libjs_abi::PropertyKind::Key => "ArrayKeyIterator",
+                libjs_abi::PropertyKind::KeyAndValue => "ArrayEntryIterator",
+            },
             BranchCondition::ProxyObject => "ProxyObject",
             BranchCondition::Date => "Date",
             BranchCondition::DataView => "DataView",
             BranchCondition::TypedArray => "TypedArray",
-            BranchCondition::PlainArrayPrototypeChain => "PlainArrayPrototypeChain",
+            BranchCondition::NoInheritedElements => "NoInheritedElements",
             BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties => {
                 "ArrayWithRealmArrayPrototypeAndNoNamedProperties"
             }
@@ -145,10 +152,10 @@ impl fmt::Display for ConditionText {
             BranchCondition::TaggedEquals { equal: false } => "TaggedNotEquals",
             BranchCondition::Int32Value => "Int32Value",
             BranchCondition::Int32OrBoolean => "Int32OrBoolean",
+            BranchCondition::Int32Payload => "Int32Payload",
             BranchCondition::Double => "Double",
             BranchCondition::String => "String",
             BranchCondition::IdentityComparable => "IdentityComparable",
-            BranchCondition::ResolvedString => "ResolvedString",
             BranchCondition::Builtin(builtin) => return write!(f, "Builtin {builtin:?}"),
             BranchCondition::Accessor { getter: None } => "Accessor",
             BranchCondition::Accessor { getter: Some(getter) } => return write!(f, "Accessor {getter:?}"),
@@ -345,7 +352,11 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
             )
         }
         Op::InitializeNamed { offset } => inputs.after(f, format_args!("InitializeNamed +{offset}")),
-        Op::AllocateArray { count } => write!(f, "AllocateArray with {count} elements"),
+        Op::AllocateArray { count, shared: None } => write!(f, "AllocateArray with {count} elements"),
+        Op::AllocateArray {
+            count,
+            shared: Some(storage),
+        } => write!(f, "AllocateArray with {count} shared elements at {storage:#x}"),
         Op::VirtualObject {
             kind: VirtualObjectKind::Object { shape },
             ..
@@ -447,8 +458,18 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
         Op::AtomicsAccess { op, element } => inputs.after(f, format_args!("Atomics{op:?} {element:?}")),
         Op::ConcatenateStrings { key: false } => inputs.after(f, format_args!("ConcatenateStrings")),
         Op::ConcatenateStrings { key: true } => inputs.after(f, format_args!("ConcatenateKeyStrings")),
-        Op::ProbeHasProperty { own: true } => inputs.after(f, format_args!("ProbeHasOwnProperty")),
-        Op::ProbeHasProperty { own: false } => inputs.after(f, format_args!("ProbeHasProperty")),
+        Op::ProbeHasProperty {
+            test: PropertyTest::Own,
+            ..
+        } => inputs.after(f, format_args!("ProbeHasOwnProperty")),
+        Op::ProbeHasProperty {
+            test: PropertyTest::Enumerable,
+            ..
+        } => inputs.after(f, format_args!("ProbePropertyIsEnumerable")),
+        Op::ProbeHasProperty {
+            test: PropertyTest::Any,
+            ..
+        } => inputs.after(f, format_args!("ProbeHasProperty")),
         Op::ProbeGlobalCache { cache } | Op::ProbeGlobalStore { cache } => {
             inputs.after(f, format_args!("{name} cache {cache}"))
         }

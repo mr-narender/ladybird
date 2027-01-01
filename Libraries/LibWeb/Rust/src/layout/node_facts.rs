@@ -6,7 +6,10 @@
 
 use super::formatting_context::{PixelFraction, ReplacedIntrinsicSize};
 use super::*;
+use crate::css::style::sheet_input::host_if_made;
 use crate::css::style::{NaturalSize, ReplacedContentInput};
+use crate::dom::cssom_view::{document_element, forced_read, layout_node};
+use crate::dom::entry_node::EntryNode;
 use crate::painting::paint_read::{GeometryRead as _, PaintRead, PaintRow as _};
 
 #[inline]
@@ -1019,8 +1022,8 @@ pub(crate) fn kind_is_non_devolvable_widget(kind: NodeKind) -> bool {
 /// Whether the paint facts of a box of `kind` also follow its element's own state, such as a form control's or a media
 /// element's, beside its style.
 pub(crate) fn kind_takes_paint_facts_from_element(kind: NodeKind) -> bool {
-    // NB: These are the kinds whose paint facts push_paint_facts_after_style_attach() in Painting/PaintFacts.cpp takes
-    //     from their element, and the two must stay in sync.
+    // NB: These are the kinds whose paint facts queue_paint_facts_of_node() takes from their element, and the two must
+    //     stay in sync.
     matches!(
         kind,
         NodeKind::CheckBox
@@ -1698,9 +1701,13 @@ impl<'pass> NodeFacts<'pass> {
     }
 
     /// A text entry input that lays out its text control content as an ordinary box: one without its native
-    /// appearance, or one sized to its content with `field-sizing: content`.
+    /// appearance, one sized to its content with `field-sizing: content`, or a date or time input.
     pub(crate) fn lays_out_text_input_content_as_ordinary_box(&self) -> bool {
-        self.is_html_input_element() && self.replaced_content().text_entry_content_is_ordinary_box
+        if !self.is_html_input_element() {
+            return false;
+        }
+        let content = self.replaced_content();
+        content.text_entry_content_is_ordinary_box || content.is_sized_by_its_fields
     }
 
     /// A text entry input, with or without its native appearance.
@@ -2350,27 +2357,27 @@ fn is_in_viewport_fixed_box(rows: &impl PaintRead, id: NodeSlotId, root: NodeSlo
     false
 }
 
-/// Writes the size that the document's content asks for to `size` and returns true, or returns false if no layout
-/// measured it or the document element, whose style node is `document_element`, has no committed box. The width is the
-/// inline size the last full layout measured.
+/// Writes the size that the content of `document` asks for to `size` and returns true, for a page that is as big as its
+/// content, as the popup of an extension is. Returns false if no layout measured it or the document element has no
+/// committed box. The content is as wide as its max-content width at the last full layout, or as its positioned boxes
+/// reach at that width, and as tall as it is at the width the page has. The layout of the document has to be up to date.
 #[unsafe(no_mangle)]
-pub extern "C" fn render_state_size_of_content(
-    host: &crate::render_state::DocumentHost,
-    read: &crate::render_state::BegunRead,
-    document_element: u32,
+pub extern "C" fn rust_dom_document_size_of_content(
+    document: EntryNode<'_>,
     size: &mut crate::layout::FfiCssPixelSize,
 ) -> bool {
-    let Some(width) = super::shell_reads::read_arena(host, read, (), |arena, ()| arena.content_inline_size()) else {
+    let (main_thread, document) = document.enter();
+    let (Some(host), Some(document_element)) = (host_if_made(document), document_element(document)) else {
         return false;
     };
-    let identities = host.row_identities(read);
-    let Some(root) = crate::css::style::tree::StyleNodeID::from_raw(document_element)
-        .and_then(|style_node| identities.bound_row(style_node))
-        .filter(|&row| identities.shell_facts(row).is_some())
+    let Some(width) = super::host_reads::read_arena(host, forced_read(), (), |arena, ()| arena.content_inline_size())
     else {
         return false;
     };
-    let height = host.read_rows(read, true, |rows| {
+    let Some(root) = layout_node(&main_thread, host, document_element) else {
+        return false;
+    };
+    let height = host.read_rows(forced_read(), true, |rows| {
         if !rows.paintable_row_is_populated(root) {
             return None;
         }
@@ -2410,21 +2417,14 @@ pub extern "C" fn render_state_size_of_content(
     true
 }
 
-/// Writes the natural size of the document's `<svg>` document element as its last layout
-/// negotiated it to `natural_size` and returns true, unless it is what the last call handed over.
-/// The size is all absent if the document element is no `<svg>` with a box.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_take_changed_document_svg_root_natural_size(
+/// The natural size of the document's `<svg>` document element as its last layout negotiated it, unless it is what the
+/// last call answered. The size is all absent if the document element is no `<svg>` with a box.
+pub(crate) fn take_changed_document_svg_root_natural_size(
     host: &crate::render_state::DocumentHost,
     read: &crate::render_state::BegunRead,
-    natural_size: &mut crate::painting::host::FfiNaturalSize,
-) -> bool {
-    let changed = super::shell_reads::read_arena(host, read, (), |arena, ()| {
+) -> Option<crate::painting::host::FfiNaturalSize> {
+    super::host_reads::read_arena(host, read, (), |arena, ()| {
         arena.take_changed_document_svg_root_natural_size()
-    });
-    let Some(changed) = changed else {
-        return false;
-    };
-    *natural_size = changed.into();
-    true
+    })
+    .map(Into::into)
 }

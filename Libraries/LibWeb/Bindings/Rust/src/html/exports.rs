@@ -24,6 +24,7 @@ use super::image_bitmap::ImageBitmap;
 use super::message_port::MessagePort;
 use super::navigable;
 use super::navigable_scrolling;
+use super::rendering_update;
 use super::storage::Storage;
 use super::storage_event::{StorageEvent, StorageEventInit};
 use super::window::{PostedMessage, queue_posted_message};
@@ -94,17 +95,6 @@ pub extern "C" fn web_image_bitmap_is_detached(image_bitmap: &InterfaceCell) -> 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_image_bitmap_close(image_bitmap: &InterfaceCell) {
     image_bitmap.object::<ImageBitmap>().close_bitmap();
-}
-
-/// https://html.spec.whatwg.org/multipage/canvas.html#concept-canvas-origin-clean
-#[unsafe(no_mangle)]
-pub extern "C" fn web_image_bitmap_origin_clean(image_bitmap: &InterfaceCell) -> bool {
-    image_bitmap.object::<ImageBitmap>().origin_clean()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_image_bitmap_set_origin_clean(image_bitmap: &InterfaceCell, origin_clean: bool) {
-    image_bitmap.object::<ImageBitmap>().set_origin_clean(origin_clean);
 }
 
 /// The Gfx::DecodedImageFrame of the bitmap data of the ImageBitmap, or null if it has none. The frame is valid until
@@ -236,10 +226,12 @@ pub extern "C" fn web_rust_create_agent_vm() {
         events: event_hooks::HOOKS,
         fetch_a_style_sheet_import: crate::css::style_sheet_import::fetch_an_import,
         file_lists: file_input::HOOKS,
+        font_computers: crate::css::font_computer::HOOKS,
         form_submission: form_submission::HOOKS,
         highlight_registries: highlight_registry::HOOKS,
         images: html_image_element::HOOKS,
         intersection_observers: crate::intersection_observer::observers_of_documents::HOOKS,
+        make_attribute_map: crate::dom::named_node_map::make_attribute_map,
         media_elements: html_media_element::HOOKS,
         microtasks: microtask_queue::HOOKS,
         mutation_observers: mutation_observer::HOOKS,
@@ -249,6 +241,7 @@ pub extern "C" fn web_rust_create_agent_vm() {
         pointers: pointers::key_input::HOOKS,
         promises: webidl::promise::HOOKS,
         run_linked_resource_steps: html_link_element::run_linked_resource_steps,
+        rendering_update: rendering_update::HOOKS,
         resource_documents: resource_document::HOOKS,
         scripts: html_script_element::HOOKS,
         scrolling: navigable_scrolling::HOOKS,

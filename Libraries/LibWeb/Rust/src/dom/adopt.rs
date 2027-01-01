@@ -23,7 +23,6 @@ use super::element::is_custom;
 use super::element_core::ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY;
 use super::element_factory::ElementRegistry;
 use super::element_steps::run_adopting_steps;
-use super::hooks;
 use super::mutation_observers::note_observed_types_of_registered_observers;
 use super::node::NodeCell;
 use super::node_class::NODE_CLASS_HAS_ADOPTING_STEPS;
@@ -32,6 +31,7 @@ use super::node_core::DOCUMENT_STYLE_HAS_SPELLING_MARKERS;
 use super::node_core::NodeType;
 use super::node_object_hooks;
 use super::node_ref::NodeRef;
+use super::pending_removing_steps::finish_pending_removing_steps;
 use super::range::move_live_ranges;
 use super::remove::remove;
 use super::rooted_nodes::with_rooted_nodes;
@@ -51,6 +51,7 @@ use crate::html::custom_element_registry::is_a_global_custom_element_registry;
 use crate::html::custom_element_registry::keep_custom_element_registry_null;
 use crate::html::custom_element_registry::look_up_a_custom_element_registry;
 use crate::html::custom_element_registry::set_custom_element_registry;
+use crate::html::template::appropriate_template_contents_owner_document;
 use crate::stage::MainThread;
 
 unsafe extern "C" {
@@ -61,15 +62,28 @@ unsafe extern "C" {
 /// https://dom.spec.whatwg.org/#concept-node-adopt
 #[inline]
 pub(crate) fn adopt(main_thread: &mut MainThread<'_>, node: NodeRef, document: NodeRef) {
-    // To adopt a node node into a document document:
+    // AD-HOC: The spec also adopts a shadow root on its own: one that replaces a child, and one that is the contents of a
+    //         template. But a shadow root stays in the document of its host — so it only moves along with its host.
+    if node.is_shadow_root() {
+        return;
+    }
 
-    // 1. Let oldDocument be node’s node document.
-    let old_document = node.document();
+    // To adopt a node node into a document document:
+    finish_pending_removing_steps(main_thread, node);
 
     // 2. If node’s parent is non-null, then remove node.
     if node.parent().is_some() {
         remove(main_thread, node, false);
+
+        // AD-HOC: The removal can run script that inserts node again. Node then stays where that script put it.
+        if node.parent().is_some() {
+            return;
+        }
     }
+
+    // 1. Let oldDocument be node’s node document.
+    // AD-HOC: This comes after step 2, since the script that step 2 can run can also adopt node.
+    let old_document = node.document();
 
     // 3. If document is not oldDocument, then:
     if document != old_document {
@@ -301,7 +315,7 @@ fn is_template_contents_document_of(
         .document_core()
         .created_for_appropriate_template_contents()
         && !document.document_core().created_for_appropriate_template_contents()
-        && hooks::appropriate_template_contents_owner_document(main_thread, document) == template_contents_document
+        && appropriate_template_contents_owner_document(main_thread, document) == template_contents_document
 }
 
 /// Sets the node document of `node`, which is not a document, to `document`. The wrapper of the node is preserved

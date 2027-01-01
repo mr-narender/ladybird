@@ -39,6 +39,12 @@ pub(crate) const HOOKS: PageHooks = PageHooks {
     run_remaining_exit_fullscreen_steps: fullscreen::run_remaining_exit_fullscreen_steps,
     exit_picture_in_picture: picture_in_picture_controller::exit_picture_in_picture_without_promise,
     video_size_did_change: picture_in_picture_controller::video_size_did_change,
+    did_drop_highlighted_find_in_page_matches: |document| {
+        find_in_page::did_drop_highlighted_matches(&document_of(Vm::of_this_thread(), document));
+    },
+    clear_active_find_in_page_match: |document| {
+        find_in_page::clear_active_match(&document_of(Vm::of_this_thread(), document));
+    },
     queue_editing_tasks: |document, tasks| {
         let vm = Vm::of_this_thread();
         text_services::queue_editing_tasks(vm, &document_of(vm, document), tasks);
@@ -48,4 +54,5 @@ pub(crate) const HOOKS: PageHooks = PageHooks {
     request_writing_suggestion: text_services::request_writing_suggestion,
     replace_word_after_typing: text_services::replace_word_after_typing,
     schedule_translation_rescan: translation::schedule_translation_rescan,
+    editing_services: |document| text_services::editing_services(&document_of(Vm::of_this_thread(), document)),
 };

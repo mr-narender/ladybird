@@ -7,12 +7,14 @@
 #include "HeadlessTest.h"
 #include "PageServer.h"
 #include <LibCore/AnonymousBuffer.h>
+#include <LibCore/File.h>
 #include <LibIPC/ChannelEnd.h>
 #include <LibIPC/Transport.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebView/CanonicalBrowsingContext.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/CanonicalTraversable.h>
@@ -47,14 +49,14 @@ Test::PageResponse respond_with_page(StringView path)
     return { .body = "<!DOCTYPE html><title>loaded</title>"sv };
 }
 
-Optional<bool> worker_has_cross_site_ancestor(StringView scheme)
+Optional<WebView::CanonicalWorkerEnvironmentSettingsObject const&> worker_settings_for_scheme(StringView scheme)
 {
-    Optional<bool> has_cross_site_ancestor;
+    Optional<WebView::CanonicalWorkerEnvironmentSettingsObject const&> result;
     WebView::WorkerAgentManager::the().for_each_agent_environment([&](auto&, WebView::CanonicalWorkerEnvironmentSettingsObject const& settings, auto const*, auto) {
-        if (settings.creation_url().has_value() && settings.creation_url()->scheme() == scheme)
-            has_cross_site_ancestor = settings.has_cross_site_ancestor();
+        if (auto url = settings.creation_url(); url.has_value() && url->scheme() == scheme)
+            result = settings;
     });
-    return has_cross_site_ancestor;
+    return result;
 }
 
 // What a compromised renderer can say of a window it hosts: that its document has the URL of another site, and that it
@@ -143,6 +145,91 @@ void expect_hub_records(Web::HTML::SerializedEnvironmentSettingsObject const& se
 
 }
 
+TEST_CASE(a_service_worker_gets_a_process_keyed_by_its_origin)
+{
+    Test::HeadlessTestEnvironment environment { "TestWorkerSettings"sv };
+    auto app = TRY_OR_FAIL(environment.create_application());
+    auto& manager = WebView::WorkerAgentManager::the();
+    Test::PageServer server { [](StringView) -> Test::PageResponse {
+        return { .headers = "Origin-Agent-Cluster: ?1\r\n"sv, .body = "<!DOCTYPE html>"sv };
+    } };
+    auto url = server.url("localhost"sv, "/sw.js"sv);
+    auto agent = TRY_OR_FAIL(manager.start_service_worker_agent(WebView::Application::default_session(), url.origin(), url, url.origin(), false));
+
+    auto& host = *agent.client->host();
+    EXPECT(host.isolation_key() == WebView::IsolationKey { url.origin() });
+    EXPECT(host.is_available_for_reuse());
+
+    auto view = Test::create_view();
+    view->load_from_browser_ui(server.url("localhost"sv, "/"sv));
+    VERIFY(Test::spin_until([&] { return !view->is_loading() && view->traversable().active_document().origin() == url.origin(); }));
+    auto const& document = view->traversable().active_document();
+    VERIFY(host.site_for_image_decoder().has_value());
+    EXPECT(host.site_for_image_decoder() == view->page().client().site_for_image_decoder());
+    EXPECT(host.can_reuse_for(document));
+    EXPECT(host.prepare_to_host(document, WebView::WebContentClient::ProcessUse::Reuse));
+    EXPECT(host.isolation_key() == document.isolation_key());
+    EXPECT_NE(view->web_content_pid(), host.pid());
+    manager.close_service_worker_agent(agent.id);
+}
+
+TEST_CASE(a_data_url_shared_worker_in_its_own_process_uses_its_opaque_origin)
+{
+    Test::HeadlessTestEnvironment environment { "TestWorkerSettings"sv };
+    auto app = TRY_OR_FAIL(environment.create_application());
+    Test::PageServer server { [](StringView) -> Test::PageResponse {
+        return {
+            .headers = "Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n"sv,
+            .body = R"html(<!DOCTYPE html><script>
+                const worker = new SharedWorker("data:text/javascript,onconnect = event => event.ports[0].postMessage('running');");
+                worker.port.onmessage = event => document.title = event.data;
+            </script>)html"sv,
+        };
+    } };
+    auto view = Test::create_view();
+    view->load_from_browser_ui(server.url("localhost"sv, "/"sv));
+    VERIFY(Test::spin_until([&] { return view->title() == "running"sv; }));
+
+    auto& manager = WebView::WorkerAgentManager::the();
+    VERIFY(manager.client_count() == 1);
+    manager.for_each_agent_environment([&](WebView::WebWorkerClient& worker, auto const& settings, auto const*, auto) {
+        EXPECT(worker.host() != &view->page().client());
+        EXPECT(settings.origin().is_opaque());
+        EXPECT(worker.host()->isolation_key() == WebView::IsolationKey { settings.origin() });
+        EXPECT(!worker.host()->site_for_image_decoder().has_value());
+    });
+}
+
+TEST_CASE(only_workers_of_a_file_origin_in_a_file_process_may_read_files)
+{
+    Test::HeadlessTestEnvironment environment { "TestWorkerSettings"sv };
+    auto app = TRY_OR_FAIL(environment.create_application());
+    auto path = ByteString::formatted("{}/page.html", environment.directory());
+    auto file = TRY_OR_FAIL(Core::File::open(path, Core::File::OpenMode::Write));
+    TRY_OR_FAIL(file->write_until_depleted(R"html(<!DOCTYPE html><script>
+        const script = new Blob(["postMessage('running')"], { type: "text/javascript" });
+        const fromFile = new Worker(URL.createObjectURL(script));
+        const fromData = new Worker("data:text/javascript,postMessage('running')");
+        let running = 0;
+        fromFile.onmessage = fromData.onmessage = () => {
+            if (++running === 2)
+                document.title = "running";
+        };
+    </script>)html"sv));
+    auto view = Test::create_view();
+    view->load_from_browser_ui(URL::create_with_file_scheme(path).release_value());
+    VERIFY(Test::spin_until([&] { return view->title() == "running"sv; }));
+    VERIFY(view->page().client().may_read_local_files());
+
+    size_t workers = 0;
+    WebView::WorkerAgentManager::the().for_each_agent_environment([&](WebView::WebWorkerClient& worker, auto const& settings, auto const*, auto) {
+        ++workers;
+        EXPECT(worker.host() == &view->page().client());
+        EXPECT_EQ(worker.may_read_local_files(), settings.creation_url()->scheme() == "blob"sv);
+    });
+    EXPECT_EQ(workers, 2u);
+}
+
 TEST_CASE(data_url_worker_has_a_cross_site_ancestor)
 {
     Test::HeadlessTestEnvironment environment { "TestWorkerSettings"sv };
@@ -167,8 +254,19 @@ TEST_CASE(data_url_worker_has_a_cross_site_ancestor)
     EXPECT(Test::spin_until([&] { return title == "running"sv; }));
     view->on_title_change = nullptr;
 
-    EXPECT_EQ(worker_has_cross_site_ancestor("http"sv), false);
-    EXPECT_EQ(worker_has_cross_site_ancestor("data"sv), true);
+    auto const& document = view->traversable().active_document();
+    VERIFY(document.isolation_key().has_value());
+    auto http_worker = worker_settings_for_scheme("http"sv);
+    VERIFY(http_worker.has_value());
+    EXPECT(!http_worker->has_cross_site_ancestor());
+    EXPECT(http_worker->origin() == document.origin());
+    EXPECT(http_worker->isolation_key() == document.isolation_key());
+
+    auto data_worker = worker_settings_for_scheme("data"sv);
+    VERIFY(data_worker.has_value());
+    EXPECT(data_worker->has_cross_site_ancestor());
+    EXPECT(data_worker->origin().is_opaque());
+    EXPECT(!data_worker->isolation_key().has_value());
 }
 
 TEST_CASE(worker_does_not_keep_a_blob_url_entry_of_another_origin)
@@ -201,7 +299,7 @@ TEST_CASE(worker_does_not_keep_a_blob_url_entry_of_another_origin)
             .origin = origin,
             .environment_policy_container = {},
         };
-        auto entry = store.add_an_entry(move(blob_entry), origin, WeakPtr<WebView::WebContentClient> {});
+        auto entry = store.add_an_entry(move(blob_entry), { origin }, WeakPtr<WebView::WebContentClient> {});
         auto worker_url = URL::Parser::basic_parse(entry.url.to_utf8()).release_value();
         worker_url.set_blob_url_entry(URL::BlobURLEntry { .object = URL::BlobURLEntry::Blob { .token = entry.token, .object = nullptr }, .environment = { .origin = document.origin() } });
 

@@ -30,15 +30,15 @@ if (Object.getPrototypeOf(createWithUndefined(1)) !== prototype) throw new Error
 // CHECK: CallIntrinsic ObjectCreate
 // CHECK-NOT: CallNative
 
-// Making an object may change the shape of its prototype. The second
-// load must check that the stable shape dependency still holds.
+// This prototype was already used to create an object. The allocation
+// can go away and the first load also supplies the second read.
 const q = { m: 1 };
 function createAndRead() {
     const before = q.m;
     Object.create(q);
     return before + q.m;
 }
-// Calls with more arguments than the helper takes, or without a prototype, call the builtin.
+// Object.create ignores arguments after the optional property descriptors.
 function createWithExtraArgument() {
     return Object.create(prototype, undefined, 3);
 }
@@ -63,19 +63,67 @@ jit.compile(createWithoutPrototype);
 if (createAndRead() !== 2 || createWithoutPrototype() !== null) throw new Error("wrong result");
 
 // CHECK-FUNCTION: createAndRead
-// CHECK-PASS: dead code elimination
+// CHECK-PASS: frame initialization
 // CHECK-NOT: CheckShape
 // CHECK: LoadNamed +0 ([[Q:#0x[0-9a-f]+]],
-// CHECK: CallIntrinsic ObjectCreate ({{[^,]+}}, [[Q]], #empty)
-// CHECK: AssumeValid
-// CHECK-NEXT: LoadNamed +0 ([[Q]],
+// CHECK-COUNT-0: CallIntrinsic ObjectCreate
+// CHECK-COUNT-0: AllocateObject
+// CHECK-NOT: LoadNamed +0 ([[Q]],
+// CHECK: Return
 
 // CHECK-FUNCTION: createWithExtraArgument
 // CHECK-PASS: frame initialization
-// CHECK-NOT: CallIntrinsic ObjectCreate
-// CHECK: CallNative
+// CHECK: AllocateObject
+// CHECK-COUNT-0: CallIntrinsic ObjectCreate
+// CHECK-COUNT-0: CallNative
 
 // CHECK-FUNCTION: createWithoutPrototype
 // CHECK-PASS: frame initialization
 // CHECK-NOT: CallIntrinsic ObjectCreate
 // CHECK: CallNative
+
+// A constant null prototype needs no transition.
+function withNullPrototype() {
+    return Object.create(null);
+}
+function withUndefinedProperties() {
+    return Object.create(null, undefined);
+}
+jit.prepare(withNullPrototype);
+jit.prepare(withUndefinedProperties);
+for (let i = 0; i < 10; ++i) {
+    withNullPrototype();
+    withUndefinedProperties();
+}
+jit.compile(withNullPrototype);
+jit.compile(withUndefinedProperties);
+const first = withNullPrototype();
+first.extra = 1;
+if (first === withNullPrototype() || Object.getPrototypeOf(first) !== null || "extra" in withNullPrototype())
+    throw new Error("expected a fresh object with a null prototype");
+if (Object.getPrototypeOf(withUndefinedProperties()) !== null) throw new Error("wrong prototype");
+
+// CHECK-FUNCTION: withNullPrototype
+// CHECK-PASS: frame initialization
+// CHECK: AllocateObject
+// CHECK-NOT: CallIntrinsic ObjectCreate
+
+// CHECK-FUNCTION: withUndefinedProperties
+// CHECK-PASS: frame initialization
+// CHECK: AllocateObject
+// CHECK-NOT: CallIntrinsic ObjectCreate
+
+function withKnownPrototype(p) {
+    return Object.create(p);
+}
+jit.prepare(withKnownPrototype);
+for (let i = 0; i < 10; ++i) withKnownPrototype(prototype);
+jit.compile(withKnownPrototype);
+if (Object.getPrototypeOf(withKnownPrototype(prototype)) !== prototype) throw new Error("wrong prototype");
+if (Object.getPrototypeOf(withKnownPrototype(q)) !== q) throw new Error("stale prototype");
+
+// CHECK-FUNCTION: withKnownPrototype
+// CHECK-PASS: dead code elimination
+// CHECK: CheckValue
+// CHECK: AllocateObject
+// CHECK-COUNT-0: CallIntrinsic ObjectCreate

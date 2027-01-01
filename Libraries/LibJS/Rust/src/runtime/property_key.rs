@@ -101,22 +101,35 @@ impl PropertyKey {
 
     /// Mirrors the PropertyKey constructor from an integer: indices below u32::MAX are numbers, and larger ones are
     /// strings, since they cannot be array indices.
+    #[inline]
     pub fn from_number(index: u64) -> Self {
-        if index >= u64::from(u32::MAX) {
-            return Self::from_fly_string_without_number_check(Utf16FlyString::from_utf8(
-                DecimalDigits::new(index).as_str(),
-            ));
+        if index < u64::from(u32::MAX) {
+            Self::from_array_index(index as u32)
+        } else {
+            Self::from_large_index(index)
         }
-        Self::from_array_index(index as u32)
+    }
+
+    fn from_large_index(index: u64) -> Self {
+        Self::from_fly_string_without_number_check(Utf16FlyString::from_utf8(DecimalDigits::new(index).as_str()))
+    }
+
+    #[inline]
+    fn is_short_name(raw: usize) -> bool {
+        ak::has_short_ascii_storage(raw) && !ak::first_byte_of_short_ascii_storage(raw).is_ascii_digit()
+    }
+
+    /// The word of a short ASCII name is already a property key. A leading digit
+    /// might instead mean an array index, which needs the ordinary conversion.
+    #[inline]
+    pub(crate) fn from_short_name(string: &Utf16String) -> Option<Self> {
+        let raw = string.raw_identity();
+        Self::is_short_name(raw).then(|| Self(NonZeroUsize::new(raw).expect("a short string has a tag")))
     }
 
     pub fn from_fly_string(string: Utf16FlyString, string_may_be_number: StringMayBeNumber) -> Self {
-        // OPTIMIZATION: Most short names start with no digit, which their word shows without a view of the string.
-        let raw = string.raw_identity();
-        let is_short_name =
-            ak::has_short_ascii_storage(raw) && !ak::first_byte_of_short_ascii_storage(raw).is_ascii_digit();
         if string_may_be_number == StringMayBeNumber::Yes
-            && !is_short_name
+            && !Self::is_short_name(string.raw_identity())
             && let Some(property_index) = Utf16View::of_fly_string(&string).as_array_index()
         {
             return Self::from_array_index(property_index);

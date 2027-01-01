@@ -10,9 +10,9 @@
 //! https://w3c.github.io/paint-timing/#paintable
 //! https://w3c.github.io/paint-timing/#contentful
 
+use super::host_reads::read_arena;
 use super::node_data::{NodeKind, NodeSlotId};
 use super::node_facts::kind_is_text;
-use super::shell_reads::read_arena;
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_enums::{line_style, visibility};
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels};
@@ -87,7 +87,6 @@ fn text_is_invisible(
     };
     let Some(style) = snapshot
         .bound_row(style_node)
-        .filter(|&row| snapshot.shell_facts(row).is_some())
         .and_then(|row| rows.node_style_if_live(row))
     else {
         return true;
@@ -608,7 +607,7 @@ fn element_which_determines_the_containing_block_of(
         {
             return Some(generator);
         }
-        box_ = Some(rows.link(row, super::node_data::FfiNodeLink::Parent));
+        box_ = Some(rows.parent_slot(row));
     }
     None
 }
@@ -667,7 +666,7 @@ pub fn paint_timing_frame(
     host.read_rows_with_snapshot(read, |snapshot, paint| {
         text_rows.retain(|&row| {
             // NB: A text node whose layout node is gone has its new layout node noted once it gets one.
-            if snapshot.shell_facts(row).is_none() {
+            if snapshot.row_facts(row).is_none() {
                 return false;
             }
             // NB: Generated text has no DOM node. It belongs to the element whose box contains it, like any other text.

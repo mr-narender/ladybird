@@ -23,10 +23,9 @@ use crate::css::resolved_value::{has_committed_box, node_style};
 use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::css::style::input_types::StateFact;
 use crate::css::style::reaction_application::{DisplayListInvalidation, request_document_repaint};
-use crate::css::style::scope_sheets::layout_node_arena_host;
+use crate::css::style::sheet_input::host_if_made;
 use crate::dom::cssom_view::{host_of, layout_node};
 use crate::dom::document::layout_is_up_to_date;
-use crate::dom::entry_node::EntryNode;
 use crate::dom::hooks::MediaStep;
 use crate::dom::intersection_observation::intersection_observer_hooks;
 use crate::dom::node_class::NodeClassId;
@@ -47,13 +46,19 @@ use crate::painting::replaced_paint_facts::{VideoFrameFacts, VideoPaintFacts};
 use crate::stage::MainThread;
 
 unsafe extern "C" {
-    /// The connection of the page of the element to the compositor, or null where there is none or the navigable of the
-    /// element's document is not composited.
+    /// The connection of the page of the node to the compositor, or null where there is none or the navigable of the
+    /// node's document is not composited.
     #[expect(improper_ctypes, reason = "C++ holds the connection opaque, by pointer")]
-    fn web_html_media_element_compositor_connection(element: RawNodeRef) -> *const CompositorConnection;
+    pub(super) fn web_dom_node_compositor_connection(node: RawNodeRef) -> *const CompositorConnection;
     fn web_html_window_in_test_mode() -> bool;
     /// Counts one more or one fewer screen wake lock that the page of the document holds.
     fn web_dom_document_hold_screen_wake_lock(document: RawNodeRef, holds: bool);
+}
+
+/// Whether the windows of this process are those of tests.
+pub(crate) fn window_is_in_test_mode() -> bool {
+    // SAFETY: The function reads a flag of the process.
+    unsafe { web_html_window_in_test_mode() }
 }
 
 /// What a media element keeps of the video sink that it shows, and of those it showed before.
@@ -125,7 +130,7 @@ pub(crate) fn register_video_sink(_: &mut MainThread<'_>, element: NodeRef) {
     };
     // NB: Without a compositor to hear of it, the sink is registered when one connects.
     // SAFETY: The element is live, and its page keeps the connection while this runs on the main thread.
-    if let Some(connection) = unsafe { web_html_media_element_compositor_connection(element).as_ref() } {
+    if let Some(connection) = unsafe { web_dom_node_compositor_connection(element).as_ref() } {
         sink.register_with(connection.shared());
     }
 }
@@ -261,9 +266,7 @@ fn sink_to_capture(main_thread: &mut MainThread<'_>, video: NodeRef) -> Option<R
     //     bound, so that a sink that never catches up times the test out rather than depending on load.
     if media_core(&video).ready_state.get() >= HAVE_CURRENT_DATA && !sink.frame_is_up_to_date() {
         sync_video_sink_ticking(main_thread, video, true);
-        // SAFETY: The function reads a flag of the process.
-        let in_test_mode = unsafe { web_html_window_in_test_mode() };
-        sink.bring_frame_up_to_date((!in_test_mode).then(|| MonotonicTime::now() + CAPTURE_CATCH_UP_LIMIT));
+        sink.bring_frame_up_to_date((!window_is_in_test_mode()).then(|| MonotonicTime::now() + CAPTURE_CATCH_UP_LIMIT));
     }
     Some(sink)
 }
@@ -380,7 +383,8 @@ pub(crate) fn push_video_paint_facts(main_thread: &mut MainThread<'_>, element: 
     request_document_repaint(main_thread, element.document(), DisplayListInvalidation::PaintCommands);
 }
 
-fn queue_video_paint_facts(main_thread: &mut MainThread<'_>, video: NodeRef) {
+/// Has the box of `video` paint what the element shows.
+pub(crate) fn queue_video_paint_facts(main_thread: &mut MainThread<'_>, video: NodeRef) {
     // NB: A node the style mirror has not named, or one of a document with no boxes, has no box.
     let Some(style_node) = video.style_node_id() else {
         return;
@@ -413,7 +417,7 @@ fn queue_video_paint_facts(main_thread: &mut MainThread<'_>, video: NodeRef) {
             VideoRepresentation::PosterFrame => VideoPaintFacts::PosterFrame(poster_frame_paint_facts(source)),
             VideoRepresentation::TransparentBlack => VideoPaintFacts::TransparentBlack,
         };
-    if let Some(host) = layout_node_arena_host(video.document(), false) {
+    if let Some(host) = host_if_made(video.document()) {
         set_video_paint_facts(host, style_node, facts);
     }
 }
@@ -504,11 +508,4 @@ pub(crate) fn set_picture_in_picture_element(
     for changed_element in [old_element, element].into_iter().flatten() {
         picture_in_picture_element_changed(main_thread, changed_element);
     }
-}
-
-/// Has the new box of `video` paint what the element shows.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_video_element_queue_paint_facts(video: EntryNode<'_>) {
-    let (mut main_thread, video) = video.enter();
-    queue_video_paint_facts(&mut main_thread, video);
 }

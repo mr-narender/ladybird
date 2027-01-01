@@ -14,19 +14,18 @@
 use crate::css::selector::PseudoElementType;
 use crate::css::style::boundary::StyleChange;
 use crate::css::style::reaction_application::{DisplayListInvalidation, request_document_repaint};
-use crate::css::style::scope_sheets::layout_node_arena_host;
+use crate::css::style::sheet_input;
 use crate::css::style::tree::StyleNodeID;
 use crate::dom::blocking_wheel_handlers::is_inside_blocking_wheel_event_handler;
+use crate::dom::cssom_view::host_of;
 use crate::dom::editability::is_editable_or_editing_host;
 use crate::dom::element::Element;
 use crate::dom::element_core::{ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER, ELEMENT_STATE_CAPTURED_IN_A_VIEW_TRANSITION};
-use crate::dom::element_style::host_with_layout_arena;
 use crate::dom::entry_node::EntryNode;
 use crate::dom::language::parent_or_shadow_host_element;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeType;
 use crate::dom::node_ref::NodeRef;
-use crate::dom::node_ref::RawNodeRef;
 use crate::dom::pseudo_element::associated_shadow_host_pseudo_element;
 use crate::dom::queries::flat_tree_parent;
 use crate::html::focus::is_inert;
@@ -66,7 +65,6 @@ pub enum LayoutUpdateReason {
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
 pub enum LayoutTreeUpdateReason {
     CharacterDataReplaceData,
     DetailsElementOpenedOrClosed,
@@ -129,10 +127,6 @@ pub(super) enum RepaintBackdrop {
     Yes,
 }
 
-unsafe extern "C" {
-    fn web_dom_document_set_needs_to_record_display_list_and_hit_test(document: RawNodeRef);
-}
-
 /// Whether `node` has a layout box, or may turn out to have one once the frame in flight lands.
 pub(crate) fn may_have_layout_box(node: NodeRef) -> bool {
     if node.core().has_layout_box() {
@@ -146,7 +140,7 @@ pub(crate) fn may_have_layout_box(node: NodeRef) -> bool {
     }
     node.document_core()
         .style_engine_host()
-        .is_some_and(|host| host.host_tables().has_layout_arena() && host.layout_waits_for_no_frame().is_none())
+        .is_some_and(|host| host.layout_waits_for_no_frame().is_none())
 }
 
 pub(super) fn contributes_to_layout_tree(main_thread: &MainThread<'_>, node: NodeRef) -> bool {
@@ -176,7 +170,7 @@ pub(crate) fn mark_box(main_thread: &mut MainThread<'_>, node: NodeRef, marks: F
     let Some(box_owner) = box_owner(node) else {
         return;
     };
-    let Some(host) = host_with_layout_arena(main_thread, node) else {
+    let Some(host) = host_of(main_thread, node) else {
         return;
     };
     // The node is marked whether or not the host knows of a box for it: a frame in flight may have built one.
@@ -191,9 +185,9 @@ pub(crate) fn mark_box(main_thread: &mut MainThread<'_>, node: NodeRef, marks: F
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_mark_box(node: EntryNode<'_>, marks: FfiBoxMarks) {
+pub extern "C" fn rust_dom_set_needs_repaint(node: EntryNode<'_>) {
     let (mut main_thread, node) = node.enter();
-    mark_box(&mut main_thread, node, marks);
+    set_needs_repaint(&mut main_thread, node);
 }
 
 pub(crate) fn set_needs_layout_update(main_thread: &mut MainThread<'_>, node: NodeRef, reason: LayoutUpdateReason) {
@@ -227,7 +221,7 @@ pub(crate) fn set_needs_layout_tree_update(
     };
 
     let document = node.document();
-    let host = layout_node_arena_host(document, true).expect("the document makes its layout node arena");
+    let host = sheet_input::host_of(document);
     let reuse_reason = reason.reuse_reason();
     // NB: Every pending reason must permit reuse. Once a full rebuild is requested, later
     //     incremental changes cannot narrow it again. The arena folds both, and answers whether
@@ -288,12 +282,6 @@ pub(crate) fn set_needs_layout_tree_update(
     // NB: A dirty node with no layout node has no box to classify: the list a box of it goes in is planned again
     //     from the mark of the element whose box lays it out, which apply_layout_tree_update_mark() made, or the
     //     DOM made with this one.
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_set_needs_layout_tree_update(node: EntryNode<'_>, reason: LayoutTreeUpdateReason) {
-    let (mut main_thread, node) = node.enter();
-    set_needs_layout_tree_update(&mut main_thread, node, reason);
 }
 
 fn log_layout_tree_update(node: NodeRef, reason: LayoutTreeUpdateReason) {
@@ -436,11 +424,6 @@ pub(crate) fn set_needs_repaint_and_hit_test(main_thread: &mut MainThread<'_>, n
         ..Default::default()
     };
     mark_box(main_thread, node, marks);
-}
-
-pub(super) fn set_needs_to_record_display_list_and_hit_test(_: &mut MainThread<'_>, document: NodeRef) {
-    // SAFETY: The document is live.
-    unsafe { web_dom_document_set_needs_to_record_display_list_and_hit_test(document) };
 }
 
 /// Has the box of `node` and all those below it paint again and answer hit tests anew.

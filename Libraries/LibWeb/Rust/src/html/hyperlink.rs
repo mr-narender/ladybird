@@ -38,14 +38,15 @@ use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
 use crate::dom::attributes::changed_attribute_value;
 use crate::dom::attributes::set_an_attribute_value;
 use crate::dom::dispatch::mouse_event_facts;
+use crate::dom::dispatch::retarget_node;
 use crate::dom::document::is_fully_active;
 use crate::dom::editability::is_editable_or_editing_host;
 use crate::dom::element::Element;
 use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
+use crate::dom::element_steps::ActivationEventTarget;
 use crate::dom::event::EventRef;
-use crate::dom::hooks;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_interface::string_replace_all;
 use crate::dom::node_object_hooks;
@@ -62,7 +63,7 @@ use crate::dom::tree::for_each_shadow_including_descendant;
 use crate::html::environments::EnvironmentSettingsObjectCore;
 use crate::html::form::user_navigation_involvement;
 use crate::html::hover_link::update_hover_link;
-use crate::html::image::referrer_policy_attribute_state;
+use crate::html::image::{referrer_policy_attribute_state, repaint_images_associated_with_area};
 use crate::html::microsyntaxes::code_units;
 use crate::html::microsyntaxes::parse_list_of_floating_point_numbers;
 use crate::html::navigable::{
@@ -75,7 +76,6 @@ use crate::html::reflected_token_lists::TokenListAttribute;
 use crate::html::web_view_hints::WebViewHints;
 use crate::html::window::WindowCore;
 use crate::layout::node_data::NodeSlotId;
-use crate::layout::row_reads::RowIdentities;
 use crate::painting::image_map_areas::{AreaCoverage, AreaShape, PublishedImageMapArea};
 use crate::painting::paint_changes::publish_image_map_areas;
 use crate::render_state::BegunRead;
@@ -844,7 +844,7 @@ pub(crate) fn attribute_change_steps(
         && (local_name == ak::fly_string_raw!("coords") || local_name == ak::fly_string_raw!("shape"))
     {
         if element.document_core().focused_area() == Some(element) {
-            hooks::repaint_images_associated_with_area(main_thread, element);
+            repaint_images_associated_with_area(main_thread, element);
         }
         element
             .read(main_thread)
@@ -889,12 +889,15 @@ pub(super) fn get_an_elements_target(
         // 1. If element has a target attribute, then set target to that attribute's value.
         // 2. Otherwise, if element's node document contains a base element with a target attribute, set target to the
         //    value of the target attribute of the first such base element.
-        target = target_attribute(element).or_else(|| {
-            element
-                .document_core()
-                .first_base_element_with_target()
-                .and_then(target_attribute)
-        });
+        // INTEROP: Other engines treat an empty target attribute of the element like a missing one.
+        target = target_attribute(element)
+            .filter(|target| !target.is_empty())
+            .or_else(|| {
+                element
+                    .document_core()
+                    .first_base_element_with_target()
+                    .and_then(target_attribute)
+            });
     }
 
     // 2. If target is not null, and contains an ASCII tab or newline and a U+003C (<), then set target to "_blank".
@@ -1192,7 +1195,12 @@ pub(crate) fn has_activation_behavior(main_thread: &MainThread<'_>, element: Nod
 }
 
 /// The activation behavior of an a, area, SVG a or MathML a element.
-pub(crate) fn activation_behavior(main_thread: &mut MainThread<'_>, element: NodeRef, event: EventRef, _: bool) {
+pub(crate) fn activation_behavior(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    event: EventRef,
+    event_target: ActivationEventTarget,
+) {
     // INTEROP: Browsers do not follow a hyperlink that the user activates while it is being edited.
     if matches!(
         element.class_id(),
@@ -1203,11 +1211,16 @@ pub(crate) fn activation_behavior(main_thread: &mut MainThread<'_>, element: Nod
         return;
     }
 
-    activate_the_hyperlink(main_thread, element, event);
+    activate_the_hyperlink(main_thread, element, event, event_target.node);
 }
 
 /// https://html.spec.whatwg.org/multipage/links.html#links-created-by-a-and-area-elements
-fn activate_the_hyperlink(main_thread: &mut MainThread<'_>, element: NodeRef, event: EventRef) {
+fn activate_the_hyperlink(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    event: EventRef,
+    event_target: Option<NodeRef>,
+) {
     // The activation behavior of an a or area element element given an event event is:
 
     // 1. If element has no href attribute, then return.
@@ -1246,8 +1259,8 @@ fn activate_the_hyperlink(main_thread: &mut MainThread<'_>, element: NodeRef, ev
 
     // 3. If element is an a element, and event's target is an img with an ismap attribute specified:
     if element.class_id() == NodeClassId::HTMLAnchorElement
-        && event
-            .target_node()
+        && event_target
+            .map(|target| retarget_node(target, element))
             .filter(|target| target.class_id() == NodeClassId::HTMLImageElement)
             .is_some_and(|target| attribute(as_element(main_thread, target), ak::fly_string_raw!("ismap")).is_some())
     {
@@ -1370,29 +1383,15 @@ fn publish_image_map_areas_of_map(
 
 /// Publishes the areas of the image map the img element `img` is associated with onto `node`, the row of its box,
 /// where it is associated with one. A row starts out with no areas.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_publish_associated_image_map_areas(
+pub(crate) fn publish_associated_image_map_areas(
+    main_thread: &MainThread<'_>,
     host: &DocumentHost,
     node: NodeSlotId,
-    img: EntryNode<'_>,
+    img: NodeRef,
 ) {
-    let (main_thread, img) = img.enter();
-    if let Some(map) = crate::html::image::associated_map_element(&main_thread, img) {
-        publish_image_map_areas_of_map(&main_thread, host, node, Some(map));
+    if let Some(map) = crate::html::image::associated_map_element(main_thread, img) {
+        publish_image_map_areas_of_map(main_thread, host, node, Some(map));
     }
-}
-
-/// The row of the box of `node`, as of every write `host` made, spending `read`, or none where it has none. It makes no
-/// layout node.
-pub(crate) fn row_of_box(
-    main_thread: &MainThread<'_>,
-    identities: &RowIdentities,
-    node: NodeRef,
-) -> Option<NodeSlotId> {
-    let style_node = node.read(main_thread).core().style_node_id()?;
-    identities
-        .bound_row(style_node)
-        .filter(|&row| identities.shell_facts(row).is_some())
 }
 
 // Which map an image is associated with is a hash-name reference resolved against the image's root, so any map or area
@@ -1436,7 +1435,7 @@ pub(crate) fn publish_image_map_areas_if_needed(
             return;
         }
         // NB: Any box an image has answers for its map, including the one it takes when it renders as its alt text.
-        if let Some(row) = row_of_box(main_thread, &identities, node) {
+        if let Some(row) = identities.row_of(node) {
             let map = crate::html::image::associated_map_element(main_thread, node);
             publish_image_map_areas_of_map(main_thread, host, row, map);
         }

@@ -11,7 +11,7 @@
 //! what the installation did, from which the engine derives the reactions of the element's children.
 
 use super::StyleNodeID;
-use super::bridge::{AnimationOverlayPublication, FfiAnimationInvalidation, MainEffects, host_record_identity};
+use super::bridge::{AnimationOverlayPublication, MainEffects, host_record_identity};
 use super::computed_style_read::{
     display_is_none_ignoring_animations, has_inclusive_ancestor_hidden_by_display_none, is_in_display_none_subtree,
 };
@@ -45,16 +45,16 @@ use crate::dom::element_style::{
     COMPUTED_PSEUDO_ELEMENTS, ComposedPseudoElements, DisplayNoneState, apply_display_none_change,
     apply_style_main_effects, cancel_animations_of_hidden_flat_tree_descendants,
     clear_computed_style_below_display_none, compose_style_pseudo_element_records, display_none_state,
-    note_subtree_style_moved, refresh_computed_style, schedule_scroll_container_resnap, set_needs_layout_tree_rebuild,
-    swap_in_style_record,
+    note_subtree_style_moved, refresh_computed_style, set_needs_layout_tree_rebuild, swap_in_style_record,
 };
+use crate::dom::hooks::request_frame_for_pending_repaint;
 use crate::dom::layout_invalidation::{LayoutTreeUpdateReason, UPDATE_LAYOUT_DEBUG, may_have_layout_box};
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING;
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
 use crate::dom::slots::is_slot;
 use crate::layout::layout_changes::render_state_relayout_element_after_style_change;
-use crate::layout::shell_reads::layout_row_bound_shell;
+use crate::layout::node_style::{apply_animated_style_to_box, box_of, schedule_accumulated_visual_context_update};
 use crate::render_state::{BegunRead, DocumentHost, RenderWait};
 use crate::stage::MainThread;
 use crate::svg::svg_element;
@@ -123,28 +123,7 @@ pub(super) struct StyleReactionCounts {
 }
 
 unsafe extern "C" {
-    #[expect(improper_ctypes, reason = "C++ holds the read opaque, by pointer")]
-    fn web_css_apply_animated_style_to_layout_node(
-        element: RawNodeRef,
-        pseudo_element: u8,
-        read: &BegunRead,
-        invalidation: &FfiAnimationInvalidation,
-    );
-    #[expect(improper_ctypes, reason = "C++ holds the read opaque, by pointer")]
-    fn web_css_repaint_layout_node_after_animated_style_change(
-        element: RawNodeRef,
-        pseudo_element: u8,
-        read: &BegunRead,
-        invalidation: u32,
-    );
-    #[expect(improper_ctypes, reason = "C++ holds the read opaque, by pointer")]
-    fn web_css_schedule_accumulated_visual_context_update(
-        element: RawNodeRef,
-        pseudo_element: u8,
-        read: &BegunRead,
-        structure: bool,
-    );
-    fn web_css_request_document_repaint(document: RawNodeRef, invalidate: DisplayListInvalidation);
+    fn web_css_set_needs_to_record_display_list(document: RawNodeRef, invalidate: DisplayListInvalidation);
 }
 
 /// Matches the host's `InvalidateDisplayList`.
@@ -156,90 +135,25 @@ pub enum DisplayListInvalidation {
     PaintCommandsAndHitTestList,
 }
 
-/// What C++ does after a change of a style.
-#[repr(C)]
-pub struct FfiStyleChangeRepaint {
-    /// The display lists that go stale.
-    pub display_lists: DisplayListInvalidation,
-    /// Whether the background shows or no longer does, which may leave the display lists as they are.
-    pub background_visibility_changed: bool,
-    /// Whether descendant boxes, which paint the text decorations this box propagates, have stale paint commands.
-    pub propagated_text_decorations: bool,
-    pub rebuilds_stacking_contexts: bool,
-    pub cursor_changed: bool,
-}
-
-/// What C++ does after a change of a style with `damage`, an `FfiStyleInvalidationField` word.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_repaint_after_style_change(damage: u32) -> FfiStyleChangeRepaint {
-    let damage = StyleInvalidation::unpack(damage);
-    FfiStyleChangeRepaint {
-        display_lists: match damage.needs_repaint() {
-            false => DisplayListInvalidation::No,
-            true if damage.invalidates_hit_test_display_list() => DisplayListInvalidation::PaintCommandsAndHitTestList,
-            true => DisplayListInvalidation::PaintCommands,
-        },
-        background_visibility_changed: damage.background_visibility_changed,
-        propagated_text_decorations: damage.repaint_text_decorations,
-        rebuilds_stacking_contexts: damage.needs_stacking_context_tree_rebuild(),
-        cursor_changed: damage.cursor_changed,
-    }
-}
-
-pub(crate) fn request_document_repaint(_: &mut MainThread<'_>, document: NodeRef, invalidate: DisplayListInvalidation) {
+/// Has the display lists of `document` that `invalidate` names recorded for the next frame, without asking for one.
+pub(crate) fn set_needs_to_record_display_list(
+    _: &mut MainThread<'_>,
+    document: NodeRef,
+    invalidate: DisplayListInvalidation,
+) {
     // SAFETY: The document is live.
-    unsafe { web_css_request_document_repaint(document, invalidate) };
+    unsafe { web_css_set_needs_to_record_display_list(document, invalidate) };
 }
 
-pub(crate) fn apply_animated_style_to_layout_node(
-    _: &mut MainThread<'_>,
-    read: &BegunRead,
-    target: AbstractElement,
-    invalidation: &FfiAnimationInvalidation,
+/// Has a frame show `document` painted again from the display lists it has once those that `invalidate` names are
+/// recorded, without stamping any row, for a change that stamps the rows it changes itself.
+pub(crate) fn request_document_repaint(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    invalidate: DisplayListInvalidation,
 ) {
-    // SAFETY: The element is live.
-    unsafe {
-        web_css_apply_animated_style_to_layout_node(
-            target.element,
-            target.pseudo_element_for_host(),
-            read,
-            invalidation,
-        );
-    }
-}
-
-pub(crate) fn repaint_layout_node_after_animated_style_change(
-    _: &mut MainThread<'_>,
-    read: &BegunRead,
-    target: AbstractElement,
-    invalidation: u32,
-) {
-    // SAFETY: The element is live.
-    unsafe {
-        web_css_repaint_layout_node_after_animated_style_change(
-            target.element,
-            target.pseudo_element_for_host(),
-            read,
-            invalidation,
-        );
-    }
-}
-
-pub(crate) fn schedule_accumulated_visual_context_update(
-    _: &mut MainThread<'_>,
-    read: &BegunRead,
-    target: AbstractElement,
-    structure: bool,
-) {
-    // SAFETY: The element is live.
-    unsafe {
-        web_css_schedule_accumulated_visual_context_update(
-            target.element,
-            target.pseudo_element_for_host(),
-            read,
-            structure,
-        );
-    }
+    set_needs_to_record_display_list(main_thread, document, invalidate);
+    request_frame_for_pending_repaint(main_thread, document);
 }
 
 fn apply_element_style_invalidation_after_style_change(
@@ -255,7 +169,7 @@ fn apply_element_style_invalidation_after_style_change(
     }
 
     if invalidation.resnap_scroll_container {
-        schedule_scroll_container_resnap(document);
+        document.document_core().needs_scroll_container_resnap.set(true);
     }
 
     let host = style_engine_host(&document);
@@ -269,7 +183,6 @@ fn apply_element_style_invalidation_after_style_change(
             .map_or(0, host_record_identity);
         host.render_state_installed(style_node, style_record)
     });
-    let has_layout_arena = host.host_tables().has_layout_arena();
     // NB: A read of the style of an element below one that is not displayed installs it with no box to move, and leaves
     //     layout as it was for what reads it next.
     if !installed_by_render_state
@@ -277,12 +190,11 @@ fn apply_element_style_invalidation_after_style_change(
             .element_to_inherit_style_from(main_thread)
             .and_then(|parent| parent.installed_style(main_thread))
             .is_some_and(is_in_display_none_subtree)
-        && !(has_layout_arena
-            && style_node.is_some_and(|style_node| !layout_row_bound_shell(host, read, style_node.raw()).is_null()))
+        && box_of(host, read, abstract_element).is_none()
     {
         return;
     }
-    if has_layout_arena && invalidation.needs_relayout() && !installed_by_render_state {
+    if invalidation.needs_relayout() && !installed_by_render_state {
         if UPDATE_LAYOUT_DEBUG {
             ak::dbgln!("NEED LAYOUT StyleChange");
         }
@@ -439,11 +351,11 @@ impl Application<'_> {
             .record
             .expect("the engine holds the record a transition step was sampled over");
         refresh_computed_style(main_thread, self.read, target, style);
-        apply_animated_style_to_layout_node(main_thread, self.read, target, &publication.invalidation);
+        apply_animated_style_to_box(main_thread, self.read, target, &publication.invalidation);
         let invalidation = StyleInvalidation::unpack(publication.invalidation.invalidation);
         if target.pseudo_element.is_none() {
             if element.class_id().is_a(NodeClassId::SVGElement) {
-                svg_element::note_paint_resource_description_may_have_changed(element);
+                svg_element::note_paint_resource_description_may_have_changed(main_thread, element);
             }
             apply_element_style_invalidation_after_style_change(main_thread, self.read, element, invalidation);
         }
@@ -582,9 +494,7 @@ impl Application<'_> {
         // The render side noted the boxes whose visual contexts the moves change, which the document updates ahead of
         // its next paint.
         let document_damage = StyleInvalidation::unpack(installation.document_damage);
-        if self.host.host_tables().has_layout_arena()
-            && (document_damage.updates_visual_contexts() || document_damage.needs_stacking_context_tree_rebuild())
-        {
+        if document_damage.updates_visual_contexts() || document_damage.needs_stacking_context_tree_rebuild() {
             self.host.paint_preparation().visual_contexts_need_update.set(true);
         }
     }
@@ -854,11 +764,7 @@ impl Application<'_> {
             request_document_repaint(main_thread, document, DisplayListInvalidation::No);
         }
         if document_invalidation.needs_repaint() {
-            let invalidate = match document_invalidation.invalidates_hit_test_display_list() {
-                true => DisplayListInvalidation::PaintCommandsAndHitTestList,
-                false => DisplayListInvalidation::PaintCommands,
-            };
-            request_document_repaint(main_thread, document, invalidate);
+            request_document_repaint(main_thread, document, document_invalidation.display_list_invalidation());
         }
         invalidation.merge(document_invalidation);
     }

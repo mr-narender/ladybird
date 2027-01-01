@@ -9,7 +9,14 @@
 //! a token nor call an entry that does.
 
 use super::*;
-use crate::layout::layout_changes::LayoutWrite;
+use crate::animations::compositor_timers::stop_compositor_animation_timers;
+use crate::css::style::sheet_input::host_if_made;
+use crate::dom::cssom_view::forced_read;
+use crate::dom::document::is_fully_active;
+use crate::dom::entry_node::EntryNode;
+use crate::dom::node_ref::NodeRef;
+use crate::html::event_loop::documents::unregister_document;
+use crate::layout::layout_changes::{LayoutWrite, set_needs_full_layout_tree_update};
 use crate::painting::paint_read::GeometryRead;
 use crate::render_state::DocumentHost;
 
@@ -17,14 +24,14 @@ crate::stage::main_thread_ffi_entries!();
 
 #[cfg(test)]
 mod tests {
-    use super::render_state_node_shell_if_live;
+    use super::render_state_node_is_live;
     use crate::css::style::tree::StyleNodeID;
     use crate::layout::layout_changes::queue_detach_for_removal;
     use crate::layout::node_data::{GENERATED_FOR_BEFORE, NodeKind, NodeSlotId};
     use crate::render_state::{ScriptForcedRead, TestHost};
 
     #[test]
-    fn queued_detach_for_removal_is_applied_before_resolving_a_layout_node() {
+    fn queued_detach_for_removal_is_applied_before_asking_whether_a_row_is_live() {
         let test_host = TestHost::new();
         let host = test_host.host();
         let (child_node, parent, before) = host.run(ScriptForcedRead::for_test(), true, |state| {
@@ -47,93 +54,45 @@ mod tests {
             arena.insert_child(child, before, NodeSlotId::INVALID);
             (child_node, parent, before)
         });
-        // The test's shell destruction stub never dereferences this stand-in for a C++ layout node.
-        let shell = std::ptr::without_provenance_mut(8);
-        host.host_tables().attach_shell(before, shell);
         let read = host.read_for_test();
-        assert_eq!(render_state_node_shell_if_live(host, read, before), shell);
+        assert!(render_state_node_is_live(host, read, before));
 
-        // The removed element's pseudo-element boxes go with the queued detach, while the host still holds the layout
-        // node of its ::before box.
+        // The removed element's pseudo-element boxes go with the queued detach.
         queue_detach_for_removal(host, Box::new([child_node.raw()]));
-        // A recording can still name the ::before box. Resolving it must apply the detach before answering.
-        let resolved = render_state_node_shell_if_live(host, read, before);
-        let shell_was_destroyed = !host.host_tables().shells.borrow().contains_key(&before);
+        // A recording can still name the ::before box. Asking for it must apply the detach before answering.
+        assert!(!render_state_node_is_live(host, read, before));
         host.run(ScriptForcedRead::for_test(), true, |state| {
             state.arena_mut().free_subtree(parent)
         })
-        .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test_with_host(host));
-        assert!(resolved.is_null());
-        assert!(shell_was_destroyed);
+        .tell_host(&crate::stage::MainThread::for_test_with_host(host));
     }
 }
 
-/// A live row, as its layout node where the host holds one, or as what the shell factory makes one from.
-enum LiveRow {
-    Shell(*mut c_void),
-    Facts(super::super::host_tables::ShellFacts),
-}
-
-/// The row, if it is live.
-fn live_row(host: &DocumentHost, read: &crate::render_state::BegunRead, id: NodeSlotId) -> Option<LiveRow> {
-    if let Some(shell) = host.held_shell(id) {
-        return Some(LiveRow::Shell(shell));
-    }
-    if let Some(identities) = host.known_row_identities() {
-        return identities.shell_facts(id).map(LiveRow::Facts);
-    }
-    read_arena(host, read, id, |arena, id| {
-        let kind = arena.node_kind_if_live(id)?;
-        (kind != NodeKind::Unset).then_some(LiveRow::Facts(super::super::host_tables::ShellFacts { id, kind }))
-    })
-}
-
-/// The row's layout node, which the host's shell factory makes the first time it is asked for, or null for a row that
-/// is not live.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_node_shell_if_live(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    id: NodeSlotId,
-) -> *mut c_void {
-    match live_row(host, read, id) {
-        Some(LiveRow::Shell(shell)) => shell,
-        Some(LiveRow::Facts(facts)) => host.host_tables().shell_of(facts),
-        None => std::ptr::null_mut(),
-    }
-}
-
-/// Whether the row is live, as [`render_state_node_shell_if_live`] finds it. It makes no layout node.
+/// Whether the row is live.
 pub(crate) fn render_state_node_is_live(
     host: &DocumentHost,
     read: &crate::render_state::BegunRead,
     id: NodeSlotId,
 ) -> bool {
-    live_row(host, read, id).is_some()
+    if let Some(identities) = host.known_row_identities() {
+        return identities.row_facts(id).is_some();
+    }
+    read_arena(host, read, id, |arena, id| {
+        arena.node_kind_if_live(id).is_some_and(|kind| kind != NodeKind::Unset)
+    })
 }
 
-/// The style record the render side installed in the box `node` ahead of the host with the style update the host
-/// took last, which the box's layout node adopts without publishing it again, or 0 where it installed none.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_installed_style_record(host: &DocumentHost, node: NodeSlotId) -> u64 {
-    host.render_state_installed_box_record(node).unwrap_or(0)
-}
-
-/// The anonymous rows below the row inherit its style again, which their layout nodes hear of once the host has its next
+/// The anonymous rows below the row inherit its style again, which the host hears of once the host has its next
 /// job back. A table box, which `is_table_box` says the row's style makes it, may itself take a record the arena derives
-/// as its wrapper inherits its style again, which its layout node hears of before it reads its style again.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_reinherit_anonymous_descendants(
+/// as its wrapper inherits its style again, which the host hears of before it goes on.
+pub(crate) fn render_state_reinherit_anonymous_descendants(
+    _: &mut MainThread<'_>,
     host: &DocumentHost,
     node: NodeSlotId,
     is_table_box: bool,
 ) {
     if is_table_box {
-        // SAFETY: Guaranteed by the caller.
+        // SAFETY: The caller shows that it is on the main thread.
         unsafe { write_and_pay(host, node_read(), LayoutWrite::ReinheritAnonymousDescendants { node }) };
         return;
     }
@@ -141,7 +100,7 @@ pub unsafe extern "C" fn render_state_reinherit_anonymous_descendants(
 }
 
 /// The anonymous boxes that give the text of the `display: contents` element `element` its style take it again, which
-/// their layout nodes hear of once the host has its next job back.
+/// the host hears of once the host has its next job back.
 pub(crate) fn render_state_reinherit_display_contents_text(host: &DocumentHost, element: u32) {
     let Some(element) = StyleNodeID::from_raw(element) else {
         return;
@@ -150,7 +109,7 @@ pub(crate) fn render_state_reinherit_display_contents_text(host: &DocumentHost, 
 }
 
 /// Each `::first-letter` box whose element containing the letter took another style, and the content of each line that
-/// rules for `::first-line` apply to, takes its style again, which the layout nodes hear of once the host has its next
+/// rules for `::first-line` apply to, takes its style again, which the host hears of once the host has its next
 /// job back.
 pub(crate) fn render_state_refresh_line_and_letter_styles(host: &DocumentHost) {
     if host.line_and_letter_styles_may_be_derived() {
@@ -159,14 +118,9 @@ pub(crate) fn render_state_refresh_line_and_letter_styles(host: &DocumentHost) {
 }
 
 /// The viewport and the boxes of the root element and its body take the styles viewport propagation gives them, which
-/// their layout nodes hear of before the host goes on.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_propagate_root_styles_to_viewport(host: &DocumentHost) {
-    // SAFETY: Guaranteed by the caller.
+/// the host hears of before it goes on.
+pub(crate) fn render_state_propagate_root_styles_to_viewport(_: &mut MainThread<'_>, host: &DocumentHost) {
+    // SAFETY: The caller shows that it is on the main thread.
     unsafe { write_and_pay(host, node_read(), LayoutWrite::PropagateRootStylesToViewport) };
 }
 
@@ -179,37 +133,71 @@ pub unsafe extern "C" fn render_state_propagate_root_styles_to_viewport(host: &D
 unsafe fn write_and_pay(host: &DocumentHost, wait: impl crate::render_state::RenderWait, write: LayoutWrite) -> bool {
     let written = crate::layout::layout_changes::write(wait, host, write);
     // SAFETY: Guaranteed by the entry point's contract.
-    let main_thread = unsafe { main_thread(host) };
-    written.host_work.pay(&main_thread);
+    let mut main_thread = unsafe { main_thread(host) };
+    written.host_work.pay(&mut main_thread);
     written.was_attached
 }
 
-/// Tears down the layout tree of `host`'s document. A frame in flight lands first, and the host is paid the layout
-/// round it ran, whose build may have replaced boxes the host still holds. Then every row of the subtree the layout
-/// root heads is prepared for leaving the layout tree, and the subtree is freed.
-///
-/// # Safety
-///
-/// `host` must be a live document host with registered layout and layout update hosts, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_tear_down_layout_tree(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-) {
-    crate::abort_on_panic(|| {
+/// Tears down the layout tree of `document`, if it has one. A frame in flight lands first, and the host is paid the
+/// layout round it ran, whose build may have replaced boxes the host still holds. Then every row of the subtree the
+/// layout root heads is prepared for leaving the layout tree, and the subtree is freed.
+pub(crate) fn tear_down_layout_tree(_: &mut MainThread<'_>, document: NodeRef) {
+    // NB: A document that needed no render state yet never built a layout tree.
+    let Some(host) = host_if_made(document) else {
+        return;
+    };
+    let read = host.begun_read_of_script_call(forced_read());
+    if host.has_made_state() {
         host.take_frame_in_with(read);
         if let Some(round) = host.take_flown_round() {
-            // SAFETY: Guaranteed by the caller.
-            round.pay(&unsafe { main_thread(host) }, host, read);
+            // SAFETY: The caller shows that it is on the main thread.
+            round.pay(&mut unsafe { main_thread(host) }, host, read);
         }
         let root = read_arena(host, read, (), |arena, ()| arena.layout_root());
         if render_state_node_is_live(host, read, root) {
-            // SAFETY: Guaranteed by the caller.
+            // SAFETY: The caller shows that it is on the main thread.
             unsafe {
                 write_and_pay(host, read, LayoutWrite::PrepareSubtreeForDetach { root });
                 write_and_pay(host, read, LayoutWrite::DropSubtree { root });
             }
         }
         host.ask(read, |state| state.arena_handle_mut().drop_layout_memos());
-    });
+    }
+    host.host_tables().adopted_hit_test_items.set(None);
+    document.document_core().has_paint_state.set(false);
+    set_needs_full_layout_tree_update(host);
+}
+
+/// Has the event loop forget `document`, which is being finalized, lets go of its layout tree, and has its host forget
+/// it.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_document_finalize(document: EntryNode<'_>) {
+    let (mut main_thread, document) = document.enter();
+    unregister_document(document);
+    let Some(host) = host_if_made(document) else {
+        return;
+    };
+    host.host_tables().note_document_is_finalizing();
+    tear_down_layout_tree(&mut main_thread, document);
+    host.host_tables().forget_document();
+    assert!(!host.has_made_state() || crate::render_state::devtools::live_slot_count(host) == 0);
+}
+
+/// Lets go of the layout tree of a hidden document, and of what it was painted with, until something needs them again.
+pub(crate) fn release_rendering_while_hidden(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    // NB: Nothing renders a hidden document, and the next layout makes everything again. Its style stays, as scripts ask
+    //     for that without a layout.
+    if !document.document_core().is_hidden() || !is_fully_active(document) || !document.cpp_flags().has_layout_box() {
+        return;
+    }
+    stop_compositor_animation_timers(document);
+    tear_down_layout_tree_and_release_frames(main_thread, document);
+}
+
+/// Tears down the layout tree of `document`, and lets go of the frames it presented and published.
+pub(crate) fn tear_down_layout_tree_and_release_frames(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    tear_down_layout_tree(main_thread, document);
+    if let Some(host) = host_if_made(document) {
+        host.release_frames();
+    }
 }

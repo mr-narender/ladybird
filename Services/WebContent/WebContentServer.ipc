@@ -108,7 +108,6 @@ endpoint WebContentServer routed by Web::PageId page_id
     connect_to_web_ui(Web::PageId page_id, IPC::ChannelEnd<WebUIServerEndpoint> end) =|
     connect_to_request_server(IPC::ChannelEnd<RequestClientEndpoint> end, int client_id, Optional<Utf16String> top_level_site) =|
     connect_to_test_endpoint(IPC::ChannelEnd<WebContentTestServerEndpoint> end) =|
-    disconnect_from_image_decoder() =|
     connect_to_compositor_process(IPC::ChannelEnd<CompositorWebContentClientEndpoint> end, IPC::ChannelEnd<RenderClockClientEndpoint> render_clock_end, u64 last_keyboard_dispatch_id) =|
     compositor_process_reconnected() =|
     set_site_compatibility_data(JsonValue data) =|
@@ -263,13 +262,13 @@ endpoint WebContentServer routed by Web::PageId page_id
     get_selected_text(Web::PageId page_id) => async (ByteString selection)
     generate_text_fragment_url(Web::PageId page_id, u64 generation_id) => async (Optional<URL::URL> url)
     get_dictionary_lookup(Web::PageId page_id, Optional<Web::DevicePixelPoint> position) => async (Optional<WebView::DictionaryLookup> lookup)
-    copy_selection(Web::PageId page_id) =|
-    cut_selection(Web::PageId page_id) =|
-    select_all(Web::PageId page_id) =|
-    undo(Web::PageId page_id) =|
-    redo(Web::PageId page_id) =|
+    copy_selection(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> only_document) =|
+    cut_selection(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> only_document) =|
+    select_all(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> only_document) =|
+    undo(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> only_document) =|
+    redo(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> only_document) =|
     paste(Web::PageId page_id, Utf16String text) =|
-    paste_from_clipboard(Web::PageId page_id, Vector<Web::Clipboard::SystemClipboardItem> system_clipboard_data) =|
+    paste_from_clipboard(Web::PageId page_id, Vector<Web::Clipboard::SystemClipboardItem> system_clipboard_data, Optional<Web::HTML::CrossProcessId> only_document) =|
     set_marked_text_from_input_method(Web::PageId page_id, Utf16String text) =|
     commit_text_from_input_method(Web::PageId page_id, Utf16String text, i32 replacement_start, i32 replacement_length) =|
     unmark_text_from_input_method(Web::PageId page_id) =|

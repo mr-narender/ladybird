@@ -12,6 +12,7 @@
 #include <AK/Vector.h>
 #include <LibGfx/Point.h>
 #include <LibWebCommon/Export.h>
+#include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/Page/AsyncScrollNodeStableID.h>
 #include <LibWebCommon/Page/TextEditingCommand.h>
 #include <LibWebCommon/PixelUnits.h>
@@ -55,6 +56,10 @@ struct WEBCOMMON_API KeyEvent {
     Web::UIEvents::KeyCode physical_key { Web::UIEvents::KeyCode::Key_Invalid };
     // The key for the character the key types with no modifiers held, or Key_Invalid where the UI can't tell.
     Web::UIEvents::KeyCode unmodified_key { Web::UIEvents::KeyCode::Key_Invalid };
+
+    // The document that the tab showed as the key was pressed. The Hub leaves it out for a page that only hosts frames
+    // of the tab.
+    Optional<HTML::CrossProcessId> document_id {};
 };
 
 inline bool is_keyboard_scroll_key(Web::UIEvents::KeyCode key, u32 modifiers)
@@ -206,6 +211,9 @@ struct WEBCOMMON_API MouseEvent {
     // release of a button, which the page still hears of.
     Optional<Gfx::FloatPoint> locked_pointer_movement {};
     bool ends_middle_button_scroll { false };
+    // This end of a scroll gesture is not a lift of the fingers: The UI took the gesture over for something else, so its
+    // speed so far starts no momentum.
+    bool ui_took_over_scroll_gesture { false };
 };
 
 struct WEBCOMMON_API PinchEvent {

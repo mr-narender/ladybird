@@ -16,9 +16,7 @@
 #include <LibGC/Cell.h>
 #include <LibGC/Ptr.h>
 #include <LibGC/Weak.h>
-#include <LibWeb/CSS/Enums.h>
 #include <LibWeb/CSS/PseudoElement.h>
-#include <LibWeb/DOM/NodeIdentity.h>
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
@@ -81,7 +79,6 @@ public:
     GC::Ptr<GC::ForeignCell> pointers_if_created() const { return m_pointers; }
     bool should_ignore_device_input_event() const;
 
-    EventResult insert_replacement_text(Utf16String const&);
     GC::Ptr<DOM::Range> dictionary_lookup_range_at(CSSPixelPoint visual_viewport_position);
     void update_hover_at_last_known_mouse_position();
     void update_hover_from_embedder(Optional<CSSPixelPoint> position, CSSPixelPoint screen_position, unsigned buttons, unsigned modifiers);
@@ -133,8 +130,6 @@ public:
     void handle_gamepad_disconnected(Gamepad::GamepadHandle);
 
     void process_auto_scroll(double frame_timestamp);
-
-    bool is_handling_mouse_selection() const { return mouse_state().is_selecting; }
 
     void read_selection_drag_for_lanes(Layout::RustFFI::SelectionDragForLanes&) const;
 

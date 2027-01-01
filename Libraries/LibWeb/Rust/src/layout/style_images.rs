@@ -11,16 +11,19 @@
 //! css::image_resources, list by list in the order of [`StyleImageList`], with an entry for each item of a list whether
 //! or not it names an image resource.
 
-use crate::dom::entry_node::EntryHost;
+use crate::dom::document::device_pixels_per_css_pixel_for_style;
+use crate::dom::node_ref::NodeRef;
+use crate::stage::MainThread;
 use core::cell::{OnceCell, RefCell};
-use core::ffi::c_void;
 use core::ptr::NonNull;
 
+use libgfx_rust::{IntPoint, IntSize};
 use smallvec::{SmallVec, smallvec};
 
-use super::node_data::NodeSlotId;
+use super::node_data::{NodeKind, NodeSlotId};
+use super::update_layout::document_of;
 use crate::css::absolutize::number_from_value;
-use crate::css::computed_value_views::{ComputedValuesView, StyleRecordGroups};
+use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_pixels::{CssPixelSize, CssPixels};
 use crate::css::style::reaction_application::{self, DisplayListInvalidation};
 use crate::css::style_value::{StyleValueData, image_set_select_option};
@@ -34,10 +37,9 @@ use crate::layout::tree_update_marks::{FfiBoxMarks, render_state_mark_row_box};
 use crate::painting::host::{FfiLayerImageList, FfiNaturalSize};
 use crate::painting::image_content::ImageContent;
 use crate::painting::layer_image_paint_facts::{LayerImagePaintFacts, LayerImagePaintFactsEntry};
-use crate::painting::paint_changes::set_layer_image_paint_facts;
+use crate::painting::paint_changes::{queue_paint_facts_of_node, set_layer_image_paint_facts};
 use crate::painting::style_queries::{comma_items, handle_value, is_abstract_image};
 use crate::render_state::DocumentHost;
-use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!();
 
@@ -190,8 +192,8 @@ impl StyleImages {
 
 /// A client set of the CSS image resources of a document.
 pub(super) struct ImageClientSet {
-    /// The document whose resources hold the set. They only go when the document is collected, which collects the
-    /// client sets that are left along with them.
+    /// The document whose resources hold the set. They only go when the document is collected, and drop the client sets
+    /// that are left as they are finalized.
     document: WeakNode,
     id: u64,
 }
@@ -321,31 +323,42 @@ impl ImageClient for StyleImages {
     }
 }
 
-/// Gives the box `slot` the images its style `style` asks for, or none where it is null, as the style holds no image:
-/// the CSS image resources of the document `document` that they name, of the option of an image-set() that a device
-/// with `device_pixels_per_css_pixel` device pixels per CSS pixel shows. Paint timing hears of the background images
-/// once they are available, as the associated background image requests of `background_image_element`, if any.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, `document` its live document, and `style` null
-/// or the live style of the box.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_attach_style_images(
-    host: EntryHost<'_>,
+/// Attaches the image resources that `style`, the style of the box `slot` of `kind`, asks for, and has the box paint
+/// what `node`, the node it stands for, if any, shows. `generator` is the element that generated the box, if one did.
+pub(crate) fn attach_style_resources(
+    main_thread: &mut MainThread<'_>,
+    host: &DocumentHost,
     slot: NodeSlotId,
-    style: Option<&StyleRecordGroups>,
-    document: &NodeCell,
-    device_pixels_per_css_pixel: f64,
-    background_image_element: Option<&NodeCell>,
+    kind: NodeKind,
+    style: Option<ComputedValuesView<'_>>,
+    node: Option<NodeRef>,
+    generator: Option<NodeRef>,
 ) {
-    let (mut main_thread, host) = host.enter();
+    let style = style.filter(|style| style.holds_image_values());
+    let background_image_element = node.filter(|node| node.is_element()).or(generator);
+    attach_style_images(main_thread, host, slot, style, background_image_element);
+    queue_paint_facts_of_node(main_thread, host, slot, kind, node);
+}
+
+/// Gives the box `slot` the images its style `style` asks for, or none where there is no style, as the style holds no
+/// image: the CSS image resources that they name, of the option of an image-set() that the page of the document shows.
+/// Paint timing hears of the background images once they are available, as the associated background image requests of
+/// `background_image_element`, if any.
+fn attach_style_images(
+    main_thread: &mut MainThread<'_>,
+    host: &DocumentHost,
+    slot: NodeSlotId,
+    style: Option<ComputedValuesView<'_>>,
+    background_image_element: Option<NodeRef>,
+) {
     let host_tables = host.host_tables();
-    let Some(style) = style.map(ComputedValuesView::of_record_groups) else {
+    let Some(style) = style else {
         host_tables.drop_style_images(slot);
         set_layer_image_paint_facts(host, slot, Vec::new());
         return;
     };
+    let document = document_of(host);
+    let device_pixels_per_css_pixel = device_pixels_per_css_pixel_for_style(document);
 
     // Keep only actual images in the client set. An image after a 'none'
     // layer still has its original index in the computed list.
@@ -394,13 +407,13 @@ pub unsafe extern "C" fn layout_attach_style_images(
     }
     // TODO: Observe other <image> accepting properties once we support them.
 
-    let background_image_element = background_image_element.map(WeakNode::of_cell);
+    let background_image_element = background_image_element.map(WeakNode::new);
     // OPTIMIZATION: A style whose images name no image resources, as gradients do not, needs no client set.
     let names_resources = urls.iter().any(Option::is_some);
     let style_images = Box::new(StyleImages {
         host: NonNull::from(host),
         slot,
-        document: WeakNode::of_cell(document),
+        document: WeakNode::new(document),
         images,
         background_image_element,
         client_set: OnceCell::new(),
@@ -419,12 +432,11 @@ pub unsafe extern "C" fn layout_attach_style_images(
         let previous = host_tables.style_images.borrow();
         // NB: A background image the old images told paint timing of is not told of again.
         let previous = previous.get(&slot).and_then(|previous| previous.client_set.get());
-        // SAFETY: Guaranteed by the caller. The images drop the client set as they go, and the host tables keep them
-        //         where they are.
+        // SAFETY: The images drop the client set as they go, and the host tables keep them where they are.
         let client_set = unsafe {
             ImageClientSet::new(
-                &mut main_thread,
-                document,
+                main_thread,
+                document.cell(),
                 &*style_images,
                 previous,
                 &urls,
@@ -445,36 +457,29 @@ pub unsafe extern "C" fn layout_attach_style_images(
 }
 
 /// What a cursor image of a box's style paints.
-#[repr(C)]
-pub struct FfiStyleCursorImage {
-    /// The C++ HTML::DecodedImageData of the image, or null.
-    pub image_data: *mut c_void,
-    pub is_paintable: bool,
+pub(crate) struct StyleCursorImage<'a> {
+    pub(crate) content: StyleCursorImageContent<'a>,
     /// The size of the cursor in device pixels.
-    pub width: i32,
-    pub height: i32,
-    /// The gradient the image paints, a StyleValueData that the cursor value holds, or null.
-    pub gradient: *const c_void,
+    pub(crate) size: IntSize,
     /// The hotspot in pixels of the image.
-    pub hotspot_x: i32,
-    pub hotspot_y: i32,
+    pub(crate) hotspot: IntPoint,
 }
 
-/// What the image of the cursor value `cursor`, a StyleValueData, paints, the item `index` of the cursor list of the
-/// style of the box `slot`, or of no box where it is the invalid slot.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, and `cursor` a live cursor value.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_style_cursor_image(
+#[derive(Clone, Copy)]
+pub(crate) enum StyleCursorImageContent<'a> {
+    ImageData(DecodedImageDataRef),
+    Gradient(&'a StyleValueData),
+}
+
+/// What the image of the cursor value `cursor` paints, the item `index` of the cursor list of the style of the box
+/// `slot`, or of no box where it is the invalid slot. None where it paints nothing.
+pub(crate) fn style_cursor_image<'a>(
     host: &DocumentHost,
     slot: NodeSlotId,
     index: u32,
-    cursor: *const c_void,
-) -> FfiStyleCursorImage {
-    // SAFETY: Guaranteed by the caller.
-    let StyleValueData::Cursor(payload) = (unsafe { &*cursor.cast::<StyleValueData>() }) else {
+    cursor: &'a StyleValueData,
+) -> Option<StyleCursorImage<'a>> {
+    let StyleValueData::Cursor(payload) = cursor else {
         unreachable!("the value is a cursor value");
     };
     let image = payload.image.data();
@@ -496,14 +501,13 @@ pub unsafe extern "C" fn layout_style_cursor_image(
             _ => false,
         });
     let image_data = entry.and_then(StyleImage::image_data);
-    let (is_paintable, gradient) = match (entry.map(|entry| entry.kind), image) {
-        (None, _) => (is_gradient, is_gradient.then_some(image)),
-        (Some(StyleImageKind::Gradient), _) => (true, Some(image)),
-        (Some(StyleImageKind::ImageSet(Some((option, _, true)))), StyleValueData::ImageSet(payload)) => (
-            true,
-            Some(payload.options.as_slice()[option as usize].values()[0].data()),
-        ),
-        _ => (entry.is_some_and(|image| image.is_paintable(image_data)), None),
+    let content = match (entry.map(|entry| entry.kind), image) {
+        (None, _) if is_gradient => StyleCursorImageContent::Gradient(image),
+        (Some(StyleImageKind::Gradient), _) => StyleCursorImageContent::Gradient(image),
+        (Some(StyleImageKind::ImageSet(Some((option, _, true)))), StyleValueData::ImageSet(payload)) => {
+            StyleCursorImageContent::Gradient(payload.options.as_slice()[option as usize].values()[0].data())
+        }
+        _ => StyleCursorImageContent::ImageData(image_data?),
     };
     // https://drafts.csswg.org/css-ui-3/#cursor
     // The default object size for cursor images is a UA-defined size that should be based on the size of a typical
@@ -529,13 +533,15 @@ pub unsafe extern "C" fn layout_style_cursor_image(
             number_from_value(value, 0.0).expect("a hotspot coordinate is a number") as i32
         })
     });
-    FfiStyleCursorImage {
-        image_data: image_data.map_or(core::ptr::null_mut(), |image_data| image_data.cell().as_ptr()),
-        is_paintable,
-        width: size.width.to_double().round() as i32,
-        height: size.height.to_double().round() as i32,
-        gradient: gradient.map_or(core::ptr::null(), |gradient| core::ptr::from_ref(gradient).cast()),
-        hotspot_x,
-        hotspot_y,
-    }
+    Some(StyleCursorImage {
+        content,
+        size: IntSize {
+            width: size.width.to_double().round() as i32,
+            height: size.height.to_double().round() as i32,
+        },
+        hotspot: IntPoint {
+            x: hotspot_x,
+            y: hotspot_y,
+        },
+    })
 }

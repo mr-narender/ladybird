@@ -366,6 +366,12 @@ fn get_after_property_cache_miss(
         }
     }
     if shared {
+        if entry.entry_type == PropertyLookupCacheEntryType::GetOwnProperty {
+            entry.enumerable = shape.has_default_string_properties_in_order()
+                || shape
+                    .attributes_at_offset(entry.property_offset)
+                    .is_some_and(|attributes| attributes.is_enumerable());
+        }
         vm.keyed_property_lookup_cache().set_entry(entry, property_key);
     }
     Ok(value)
@@ -373,6 +379,7 @@ fn get_after_property_cache_miss(
 
 // Non-standard
 pub fn get_own_property_without_side_effects(
+    vm: &Vm,
     object: &Object,
     property_key: &PropertyKey,
     cache: &PropertyLookupCache,
@@ -403,10 +410,10 @@ pub fn get_own_property_without_side_effects(
         ..Default::default()
     });
 
-    let Some(metadata) = metadata else {
-        return Value::EMPTY;
-    };
-    object.get_direct(metadata.offset)
+    // NB: storage_get() makes the function of a method that nothing has looked up yet.
+    object
+        .storage_get(vm, property_key)
+        .map_or(Value::EMPTY, |property| property.value)
 }
 
 pub fn base_object_for_get_impl(vm: &Vm, base_value: Value) -> Option<Gc<Object>> {
@@ -456,6 +463,7 @@ pub fn base_object_for_get(
     throw_null_or_undefined_property_access(vm, base_value, get_base_identifier(), property_name)
 }
 
+#[inline]
 pub fn get_by_id<A: AccessorCalls>(
     vm: &Vm,
     mode: GetByIdMode,
@@ -715,13 +723,24 @@ pub(crate) fn put_on_cache_miss(
                 .prototype
                 .and_then(|prototype| prototype.shape().prototype_chain_validity());
         }
-        // NB: A setter may have added the property to the object itself, or changed the storage of a dictionary shape.
-        _ if ShapeKey::of(object.shape()) != from_shape => return Ok(None),
         CacheableSetPropertyMetadataType::ChangeOwnProperty => {
+            if ShapeKey::of(object.shape()) != from_shape {
+                return Ok(None);
+            }
             entry.entry_type = PropertyLookupCacheEntryType::ChangeOwnProperty;
             entry.writes_data_property = metadata.writes_data_property;
         }
         CacheableSetPropertyMetadataType::ChangePropertyInPrototypeChain => {
+            // NB: A setter like __proto__ may itself change the receiver's shape. The lookup still
+            //     applies to other receivers of the original shared shape while its prototype chain
+            //     stays valid. Dictionary and prototype shapes belong to one object and change in place.
+            if ShapeKey::of(object.shape()) != from_shape
+                && (shape.is_dictionary()
+                    || shape.is_prototype_shape()
+                    || !prototype_chain_validity.is_some_and(|validity| validity.is_valid()))
+            {
+                return Ok(None);
+            }
             entry.entry_type = PropertyLookupCacheEntryType::ChangePropertyInPrototypeChain;
             entry.prototype = Some(
                 metadata

@@ -18,11 +18,11 @@ use std::rc::Rc;
 
 use ak::Utf16FlyString;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Visitor, Vm};
-use libweb_rust::dom::bindings::OnMainThreadByContract;
+use libweb_rust::dom::bindings::{self as dom_bindings, OnMainThreadByContract};
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::fonts::{
-    FontComputerState, FontFaceKey, FontFaceRuleId, FontFaceTable, FontLoadKey, FontRule, LoadableFontSource,
-    PublishedFontFaces, effective_font_face_rules, font_rules, font_rules_of_rule,
+    FontComputerHooks, FontComputerState, FontFaceKey, FontFaceRuleId, FontFaceTable, FontLoadKey, FontRule,
+    LoadableFontSource, PublishedFontFaces, effective_font_face_rules, font_rules, font_rules_of_rule,
 };
 use libweb_rust::sheet_input::{FfiSheetFontsChange, install_sheet_fonts_change_handler};
 use libweb_rust::{NativeRule, NativeStyleSheet};
@@ -31,12 +31,12 @@ use libwebcommon_rust::referrer_policy::ReferrerPolicy;
 use super::font_face::{CssConnectionRef, FontFace};
 use super::font_face_set::FontFaceSet;
 use super::font_loader::{FontLoader, FontLoaderRef};
-use crate::bindings::cpp_cell::{LentCppCell, cpp_class, vm_of_cell};
+use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::global_object::{window_from_global_object, worker_global_scope_from_global_object};
 use crate::bindings::interface::Ref;
 use crate::bindings::world::on_main_thread;
-use crate::dom::document::CppDocument;
+use crate::dom::document::{CppDocument, document_from};
 use crate::html::window_or_worker_global_scope::global_scope_objects;
 
 // https://drafts.csswg.org/css-font-loading/#font-source
@@ -359,7 +359,12 @@ impl FontComputer {
             .forget_font_feature_values_of(on_main_thread(vm), document, families);
     }
 
-    fn should_defer_initial_paint(&self) -> bool {
+    /// https://drafts.csswg.org/css-font-loading/#fontfaceset-pending-on-the-environment
+    pub(crate) fn set_fonts_are_pending_on_the_environment(&self, vm: &Vm, is_pending: bool) {
+        self.fonts.set_is_pending_on_the_environment(vm, is_pending);
+    }
+
+    pub(crate) fn should_defer_initial_paint(&self) -> bool {
         if self.has_completed_initial_paint.get() {
             return false;
         }
@@ -499,50 +504,42 @@ pub extern "C" fn web_css_font_computer_create(
         .cast()
 }
 
-/// Publishes the faces to the style engine of the document, unless it has those of the current font environment
-/// generation.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_css_font_computer_publish(font_computer: &EmbedderCell<FontComputer>) {
-    let document = font_computer
-        .document_cell()
-        .expect("only documents have a style engine");
-    font_computer
-        .state
-        .publish_to_style_engine(main_thread(), document, &|table| {
-            font_computer.add_font_faces(table);
-        });
+/// The font computer of `document`, a node that is one.
+fn font_computer_of(document: &NodeCell) -> FontComputerRef {
+    document_from(dom_bindings::node_document(main_thread(), document)).font_computer()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_css_font_computer_environment_generation(font_computer: &EmbedderCell<FontComputer>) -> u64 {
-    font_computer.environment_generation()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_css_font_computer_take_in_resolutions_against_older_tables(
-    font_computer: &EmbedderCell<FontComputer>,
-) {
-    let document = font_computer
-        .document_cell()
-        .expect("only documents have a style engine");
-    font_computer
-        .state
-        .take_in_resolutions_if_engine_is_behind(main_thread(), document, &|table| {
-            font_computer.add_font_faces(table);
-        });
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_css_font_computer_did_end_flown_style_drain(font_computer: &EmbedderCell<FontComputer>) {
-    let document = font_computer
-        .document_cell()
-        .expect("only documents have a style engine");
-    font_computer
-        .state
-        .did_end_flown_style_drain(main_thread(), document, &|table| {
-            font_computer.add_font_faces(table);
-        });
-}
+pub(crate) const HOOKS: FontComputerHooks = FontComputerHooks {
+    publish: |document| {
+        let font_computer = font_computer_of(document);
+        font_computer
+            .state
+            .publish_to_style_engine(main_thread(), document, &|table| font_computer.add_font_faces(table));
+    },
+    take_in_resolutions_against_older_tables: |document| {
+        let font_computer = font_computer_of(document);
+        font_computer
+            .state
+            .take_in_resolutions_if_engine_is_behind(main_thread(), document, &|table| {
+                font_computer.add_font_faces(table);
+            });
+    },
+    did_end_flown_style_drain: |document| {
+        let font_computer = font_computer_of(document);
+        font_computer
+            .state
+            .did_end_flown_style_drain(main_thread(), document, &|table| font_computer.add_font_faces(table));
+    },
+    did_change_environment: |document| {
+        font_computer_of(document)
+            .fonts
+            .did_change_environment(Vm::of_this_thread());
+    },
+    environment_generation: |document| font_computer_of(document).environment_generation(),
+    request_wanted_pending_faces: || {
+        libgfx_rust::font::request_wanted_pending_faces(super::font_face::resolve_pending_face) != 0
+    },
+};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_css_font_computer_should_defer_initial_paint(font_computer: &EmbedderCell<FontComputer>) -> bool {
@@ -553,23 +550,6 @@ pub extern "C" fn web_css_font_computer_should_defer_initial_paint(font_computer
 #[unsafe(no_mangle)]
 pub extern "C" fn web_css_font_computer_font_face_count(font_computer: &EmbedderCell<FontComputer>) -> usize {
     font_computer.fonts.size()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_css_font_computer_set_fonts_are_pending_on_the_environment(
-    font_computer: &EmbedderCell<FontComputer>,
-    is_pending: bool,
-) {
-    // SAFETY: The cell is live.
-    let vm = unsafe { vm_of_cell(core::ptr::from_ref(font_computer).cast()) };
-    font_computer.fonts.set_is_pending_on_the_environment(vm, is_pending);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_css_font_computer_did_change_environment(font_computer: &EmbedderCell<FontComputer>) {
-    // SAFETY: The cell is live.
-    let vm = unsafe { vm_of_cell(core::ptr::from_ref(font_computer).cast()) };
-    font_computer.fonts.did_change_environment(vm);
 }
 
 fn main_thread() -> OnMainThreadByContract {

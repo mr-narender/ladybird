@@ -41,6 +41,7 @@ use crate::editing::commands::{
 };
 use crate::editing::deletion::active_range_points;
 use crate::editing::document_editing;
+use crate::editing::document_editing::did_make_user_edit;
 use crate::editing::history::{self, HistoryAction, UndoStepCategory};
 use crate::editing::insertion::{InsertedHtml, insert_html};
 use crate::html::focus::focused_area;
@@ -345,7 +346,7 @@ pub fn exec_command<E>(
     //     button's click handler, makes the user's edit.
     // NB: A command can succeed without changing anything, such as a deletion at the start of the editing host.
     if result == Ok(true) && content_versions(document) != content_versions_before {
-        hooks::did_make_user_edit(main_thread, document);
+        did_make_user_edit(main_thread, document);
     }
     result.map_err(|NotAnHtmlDocument| ExecCommandError::NotAnHtmlDocument)
 }
@@ -387,7 +388,7 @@ pub(crate) fn insert_text_for_the_user(
 
 /// Runs `command` with `value` as the user's edit of `user_input_type`, if any, deleting `deletion_range` or inserting
 /// `pasted_fragment`, if given, as execCommand() does from the check whether the document is an HTML document on.
-/// `services` says what C++ knows of the services that the spellchecker and the writing suggestions use, see
+/// `services` says what the page knows of the services that the spellchecker and the writing suggestions use, see
 /// EDITING_SERVICE_*.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_user_edit(
@@ -416,13 +417,8 @@ pub(crate) fn run_user_edit(
             ak::dbgln!("Editing resulted in exception: execCommand is only supported on HTML documents");
         }
         // NB: A command can succeed without changing anything, such as a deletion at the start of the editing host.
-        // OPTIMIZATION: Only the first edit of a document that a script does not make on its own notes anything.
-        Ok(true)
-            if content_versions(document) != content_versions_before
-                && !document.document_core().had_user_edits()
-                && !has_editing_flag(document, DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN) =>
-        {
-            hooks::did_make_user_edit(main_thread, document);
+        Ok(true) if content_versions(document) != content_versions_before => {
+            did_make_user_edit(main_thread, document);
         }
         Ok(_) => {}
     }

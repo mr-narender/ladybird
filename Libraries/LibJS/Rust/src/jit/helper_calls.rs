@@ -21,6 +21,7 @@ use libjs_runtime_macros::{jit_abi, jit_function_address, jit_function_signature
 use crate::bytecode::property_access::keyed_cache_property_value;
 use crate::gc::class::{Extends, GcCell};
 use crate::interpreter::vm::Vm;
+use crate::layout::accessor::AccessorPart;
 use crate::layout::cell::Gc;
 use crate::layout::function_object::NativeFunction;
 use crate::layout::object::{Object, TypedArrayBase};
@@ -28,7 +29,7 @@ use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{
     can_be_held_weakly, clamp_relative_index, preserve_identity_of_value_held_weakly,
 };
-use crate::runtime::array::Array;
+use crate::runtime::array::{Array, ArraySearch};
 use crate::runtime::array_buffer::Order;
 use crate::runtime::array_buffer::{ArrayBuffer, ElementType, Shared, construct_array_buffer_of_length};
 use crate::runtime::array_buffer_constructor::{ArrayBufferConstructor, is_view};
@@ -40,7 +41,7 @@ use crate::runtime::big_int_algorithms;
 use crate::runtime::big_int_constructor::BigIntConstructor;
 use crate::runtime::boolean_constructor::BooleanConstructor;
 use crate::runtime::common_property_names::NAMES;
-use crate::runtime::completion::Must;
+use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::data_view::DataView;
 use crate::runtime::data_view_prototype::{
     data_view_byte_length_value, data_view_byte_offset_value, get_view_value_at, set_view_value_at,
@@ -60,14 +61,15 @@ use crate::runtime::map_constructor::MapConstructor;
 use crate::runtime::map_iterator::MapIterator;
 use crate::runtime::number_constructor::NumberConstructor;
 use crate::runtime::number_prototype::{self, NumberPrototype};
-use crate::runtime::object::CopyPropertiesWith;
 use crate::runtime::object::IntegrityLevel;
 use crate::runtime::object::PropertyKind;
 use crate::runtime::object_constructor::ObjectConstructor;
-use crate::runtime::object_constructor::{OwnPropertyKeyTypes, try_own_property_keys_without_running_code};
+use crate::runtime::object_constructor::{OwnPropertyList, try_assign_source};
 use crate::runtime::object_prototype::ObjectPrototype;
+use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::promise::{FastPathCaller, as_promise, try_promise_resolve};
 use crate::runtime::promise_prototype::{try_catch, try_finally, try_then};
+use crate::runtime::property_key::PropertyKey;
 use crate::runtime::proxy_constructor::{ProxyConstructor, proxy_create};
 use crate::runtime::realm::Realm;
 use crate::runtime::realm_watchpoints;
@@ -84,7 +86,8 @@ use crate::runtime::shared_array_buffer_prototype::shared_array_buffer_byte_leng
 use crate::runtime::string_constructor::StringConstructor;
 use crate::runtime::string_iterator::StringIterator;
 use crate::runtime::string_prototype::{
-    PadPlacement, StringPrototype, TargetCase, pad_string, transform_case_string, trim_primitive_string,
+    PadPlacement, StringPrototype, TargetCase, is_string_well_formed_unicode, pad_string,
+    primitive_string_code_point_at, transform_case_string, trim_primitive_string,
 };
 use crate::runtime::symbol_constructor::SymbolConstructor;
 use crate::runtime::symbol_prototype::SymbolPrototype;
@@ -214,6 +217,12 @@ impl ValueResult {
     const DECLINED: Self = Self(Value::EMPTY.0);
 }
 
+impl From<ThrowCompletionOr<Value>> for ValueResult {
+    fn from(result: ThrowCompletionOr<Value>) -> Self {
+        Self(result.unwrap_or(Value::EMPTY).0)
+    }
+}
+
 impl LookupResult {
     const DECLINED: Self = Self(Value::EMPTY.0);
 }
@@ -335,23 +344,39 @@ jit_intrinsics! {
         ObjectIs: native(object_constructor::IS_FUNCTION) helper(object_is);
         ObjectKeys: native(object_constructor::KEYS_FUNCTION) helper(object_keys);
         ObjectKeysLength: helper(object_keys_length);
+        ObjectGetOwnPropertyNamesLength: helper(object_get_own_property_names_length);
+        ObjectGetOwnPropertySymbolsLength: helper(object_get_own_property_symbols_length);
+        ReflectOwnKeysLength: helper(reflect_own_keys_length);
+        ObjectValuesLength: helper(object_values_length);
         ObjectValues: native(object_constructor::VALUES_FUNCTION) helper(object_values);
         ObjectEntries: native(object_constructor::ENTRIES_FUNCTION) helper(object_entries);
-        GetPrototypeOf: native(object_constructor::GET_PROTOTYPE_OF_FUNCTION)
-            native(reflect_object::GET_PROTOTYPE_OF_FUNCTION) helper(get_prototype_of);
+        ObjectFromEntries: native(object_constructor::FROM_ENTRIES_FUNCTION) helper(object_from_entries);
+        GetPrototypeOf: native(object_constructor::GET_PROTOTYPE_OF_FUNCTION) helper(get_prototype_of);
+        ReflectGetPrototypeOf: native(reflect_object::GET_PROTOTYPE_OF_FUNCTION) helper(get_prototype_of);
         ObjectCreate: native(object_constructor::CREATE_FUNCTION) helper(object_create);
         ObjectAssign: native(object_constructor::ASSIGN_FUNCTION) helper(object_assign);
         ObjectGetOwnPropertyNames: native(object_constructor::GET_OWN_PROPERTY_NAMES_FUNCTION)
             helper(object_get_own_property_names);
         ObjectGetOwnPropertySymbols: native(object_constructor::GET_OWN_PROPERTY_SYMBOLS_FUNCTION)
             helper(object_get_own_property_symbols);
+        ObjectGetOwnPropertyDescriptors: native(object_constructor::GET_OWN_PROPERTY_DESCRIPTORS_FUNCTION)
+            helper(object_get_own_property_descriptors);
         ObjectGetOwnPropertyDescriptor: native(object_constructor::GET_OWN_PROPERTY_DESCRIPTOR_FUNCTION)
             helper(object_get_own_property_descriptor);
+        ObjectDefineProperties: native(object_constructor::DEFINE_PROPERTIES_FUNCTION) helper(object_define_properties);
         ObjectDefineProperty: native(object_constructor::DEFINE_PROPERTY_FUNCTION) helper(object_define_property);
         ReflectDefineProperty: native(reflect_object::DEFINE_PROPERTY_FUNCTION) helper(reflect_define_property);
+        ObjectPrototypePropertyIsEnumerable: native(object_prototype::PROPERTY_IS_ENUMERABLE_FUNCTION);
         ObjectPrototypeHasOwnProperty: native(object_prototype::HAS_OWN_PROPERTY_FUNCTION);
         ObjectPrototypeIsPrototypeOf: native(object_prototype::IS_PROTOTYPE_OF_FUNCTION);
+        ObjectPrototypeDefineGetter: native(object_prototype::DEFINE_GETTER_FUNCTION) helper(define_getter);
+        ObjectPrototypeDefineSetter: native(object_prototype::DEFINE_SETTER_FUNCTION) helper(define_setter);
+        ObjectPrototypeLookupGetter: native(object_prototype::LOOKUP_GETTER_FUNCTION) helper(lookup_getter);
+        ObjectPrototypeLookupSetter: native(object_prototype::LOOKUP_SETTER_FUNCTION) helper(lookup_setter);
         ObjectPrototypeProtoGetter: native(object_prototype::PROTO_GETTER) helper(proto_getter);
+        ObjectPrototypeProtoSetter: native(object_prototype::PROTO_SETTER) helper(proto_setter);
+        ObjectSetPrototypeOf: native(object_constructor::SET_PROTOTYPE_OF_FUNCTION) helper(object_set_prototype_of);
+        ObjectPrototypeToLocaleString: native(object_prototype::TO_LOCALE_STRING_FUNCTION) helper(object_prototype_to_locale_string);
         ObjectPrototypeToString: native(object_prototype::TO_STRING_FUNCTION) helper(object_prototype_to_string);
         ObjectHasOwn: native(object_constructor::HAS_OWN_FUNCTION);
         ReflectHas: native(reflect_object::HAS_FUNCTION);
@@ -360,6 +385,9 @@ jit_intrinsics! {
         ErrorIsError: native(error_constructor::IS_ERROR_FUNCTION) helper(error_is_error);
         ObjectIsExtensible: native(object_constructor::IS_EXTENSIBLE_FUNCTION);
         ReflectIsExtensible: native(reflect_object::IS_EXTENSIBLE_FUNCTION);
+        ObjectFreeze: native(object_constructor::FREEZE_FUNCTION) helper(object_freeze);
+        ObjectSeal: native(object_constructor::SEAL_FUNCTION) helper(object_seal);
+        ObjectPreventExtensions: native(object_constructor::PREVENT_EXTENSIONS_FUNCTION) helper(object_prevent_extensions);
         ObjectIsFrozen: native(object_constructor::IS_FROZEN_FUNCTION) helper(object_is_frozen);
         ObjectIsSealed: native(object_constructor::IS_SEALED_FUNCTION) helper(object_is_sealed);
         StringFromCharCode: builtin(StringFromCharCode);
@@ -400,6 +428,9 @@ jit_intrinsics! {
         MathMax: native(math_object::MAX_FUNCTION);
         MathMin: native(math_object::MIN_FUNCTION);
         MathImul: native(math_object::IMUL_FUNCTION);
+        StringCodeUnitAt: helper(string_code_unit_at);
+        StringCodePointAt: helper(string_code_point_at);
+        StringFromWideCodeUnit: helper(string_from_wide_code_unit);
         StringPrototypeIndexOf: native(string_prototype::INDEX_OF_FUNCTION) helper(string_index_of);
         StringPrototypeToLowerCase: native(string_prototype::TO_LOWERCASE_FUNCTION) helper(string_to_lowercase);
         StringPrototypeToUpperCase: native(string_prototype::TO_UPPERCASE_FUNCTION) helper(string_to_uppercase);
@@ -416,6 +447,10 @@ jit_intrinsics! {
         StringPrototypeValueOf: native(string_prototype::VALUE_OF_FUNCTION)
             native(string_prototype::TO_STRING_FUNCTION);
         StringPrototypeConcat: native(string_prototype::CONCAT_FUNCTION);
+        StringPrototypeIsWellFormed: native(string_prototype::IS_WELL_FORMED_FUNCTION) helper(string_is_well_formed);
+        StringPrototypeToWellFormed: native(string_prototype::TO_WELL_FORMED_FUNCTION) helper(string_to_well_formed);
+        StringPrototypeNormalize: native(string_prototype::NORMALIZE_FUNCTION) helper(string_normalize);
+        StringPrototypeRepeat: native(string_prototype::REPEAT_FUNCTION) helper(string_repeat);
         StringPrototypePadStart: native(string_prototype::PAD_START_FUNCTION) helper(string_pad_start);
         StringPrototypePadEnd: native(string_prototype::PAD_END_FUNCTION) helper(string_pad_end);
         StringPrototypeLocaleCompare: native(string_prototype::LOCALE_COMPARE_FUNCTION) helper(string_locale_compare);
@@ -495,7 +530,8 @@ jit_intrinsics! {
         MapIteratorStep: helper(map_iterator_step);
         SetIteratorStep: helper(set_iterator_step);
         StringIteratorStep: helper(string_iterator_step);
-        GetStringIterator: helper(get_string_iterator);
+        StringIteratorFirst: helper(string_iterator_first);
+        GetStringIterator: native(string_prototype::SYMBOL_ITERATOR_FUNCTION) helper(get_string_iterator);
         GetMapIterator: helper(get_map_iterator);
         GetSetIterator: helper(get_set_iterator);
         GetArrayIterator: helper(get_array_iterator);
@@ -598,69 +634,36 @@ extern "C" fn number_constructor(vm: &Vm, _receiver: u64, argument: u64) -> Valu
     ValueResult(argument.to_number(vm).must().0)
 }
 
-/// `Object.keys(argument)`, or the empty value (see `own_property_keys()`).
-#[jit_abi]
-extern "C" fn object_keys(vm: &Vm, _receiver: u64, argument: u64) -> ValueResult {
-    ValueResult(own_property_keys(vm, argument, OwnPropertyKeyTypes::EnumerableString))
+/// The builder checks the realm. A list helper returns the empty value
+/// on failure. Its length-only counterpart returns -1 to resume at the call.
+macro_rules! define_own_property_lists {
+    ($($list:ident $(, $length:ident)? => $kind:expr;)*) => {
+        $(
+            #[jit_abi]
+            extern "C" fn $list(vm: &Vm, _receiver: u64, argument: u64) -> ValueResult {
+                let realm = vm.current_realm().expect("JIT code runs in a realm");
+                ValueResult(running_no_code(vm, $kind.try_create_array(vm, realm, Value::from_bits(argument))))
+            }
+
+            $(
+                #[jit_abi]
+                extern "C" fn $length(_vm: &Vm, _receiver: u64, argument: u64) -> Int32Result {
+                    let count = $kind.count(Value::from_bits(argument)).and_then(|n| u32::try_from(n).ok());
+                    Int32Result(u64::from(count.unwrap_or(u32::MAX)))
+                }
+            )?
+        )*
+    };
 }
 
-/// `Object.values(argument)` or `Object.entries(argument)` (by `kind`) of an object whose shape and storage hold its
-/// own properties as data properties, or the empty value.
-fn object_values_or_entries(vm: &Vm, argument: u64, kind: PropertyKind) -> u64 {
-    let argument = Value::from_bits(argument);
-    if !argument.is_object() {
-        return Value::EMPTY.0;
-    }
-    crate::runtime::object_constructor::try_values_from_storage(vm, argument.as_object(), kind)
-        .unwrap_or(Value::EMPTY)
-        .0
-}
-
-/// `Object.values(argument)`, or the empty value (see `object_values_or_entries()`).
-#[jit_abi]
-extern "C" fn object_values(vm: &Vm, _receiver: u64, argument: u64) -> ValueResult {
-    ValueResult(object_values_or_entries(vm, argument, PropertyKind::Value))
-}
-
-/// `Object.entries(argument)`, or the empty value (see `object_values_or_entries()`).
-#[jit_abi]
-extern "C" fn object_entries(vm: &Vm, _receiver: u64, argument: u64) -> ValueResult {
-    ValueResult(object_values_or_entries(vm, argument, PropertyKind::KeyAndValue))
-}
-
-/// A new array of the own property keys of the types `types` of an object with the ordinary [[OwnPropertyKeys]], or the
-/// empty value (see `try_own_property_keys_without_running_code()`). The builder checks that the builtin belongs to the
-/// calling realm, which supplies the array prototype.
-#[inline(always)]
-fn own_property_keys(vm: &Vm, argument: u64, types: OwnPropertyKeyTypes) -> u64 {
-    let argument = Value::from_bits(argument);
-    // NB: The builtins convert primitives to objects or throw for them.
-    if !argument.is_object() {
-        return declined(vm);
-    }
-    let realm = vm.current_realm().expect("JIT code runs in a realm");
-    running_no_code(
-        vm,
-        try_own_property_keys_without_running_code(vm, realm, argument.as_object(), types),
-    )
-}
-
-/// `Object.getOwnPropertyNames(argument)`, or the empty value (see `own_property_keys()`).
-#[jit_abi]
-extern "C" fn object_get_own_property_names(vm: &Vm, _receiver: u64, argument: u64) -> ValueResult {
-    ValueResult(own_property_keys(vm, argument, OwnPropertyKeyTypes::String))
-}
-
-/// `Object.getOwnPropertySymbols(argument)`, or the empty value (see `own_property_keys()`).
-#[jit_abi]
-extern "C" fn object_get_own_property_symbols(vm: &Vm, _receiver: u64, argument: u64) -> ValueResult {
-    ValueResult(own_property_keys(vm, argument, OwnPropertyKeyTypes::Symbol))
-}
-
-/// `Reflect.ownKeys(argument)`, or the empty value (see `own_property_keys()`).
-#[jit_abi]
-extern "C" fn reflect_own_keys(vm: &Vm, _receiver: u64, argument: u64) -> ValueResult {
-    ValueResult(own_property_keys(vm, argument, OwnPropertyKeyTypes::StringAndSymbol))
+define_own_property_lists! {
+    object_keys, object_keys_length => OwnPropertyList::Keys;
+    // Values and entries have the same count and must both perform Get.
+    object_values, object_values_length => OwnPropertyList::Values;
+    object_entries => OwnPropertyList::Entries;
+    object_get_own_property_names, object_get_own_property_names_length => OwnPropertyList::Names;
+    object_get_own_property_symbols, object_get_own_property_symbols_length => OwnPropertyList::Symbols;
+    reflect_own_keys, reflect_own_keys_length => OwnPropertyList::AllKeys;
 }
 
 /// Object.getPrototypeOf(value) and Reflect.getPrototypeOf(value), for an object with the ordinary [[GetPrototypeOf]],
@@ -674,24 +677,121 @@ extern "C" fn get_prototype_of(_vm: &Vm, _receiver: u64, value: u64) -> LookupRe
     LookupResult(value.as_object().prototype().map_or(Value::NULL, Value::from_object).0)
 }
 
-/// `Object.create(prototype, properties)` where `properties` is absent or undefined, or the empty value. The object is
-/// that of step 2 of the builtin, of the calling realm, whose builtin the builder checked it is.
+fn define_accessor(vm: &Vm, receiver: u64, property: u64, function: u64, part: AccessorPart) -> ValueResult {
+    let receiver = Value::from_bits(receiver);
+    let function = Value::from_bits(function);
+    if !receiver.is_object() || !function.is_function() {
+        return ValueResult::DECLINED;
+    }
+    let Some(key) = PropertyKey::from_value_without_coercion(vm, Value::from_bits(property)) else {
+        return ValueResult::DECLINED;
+    };
+    if object_prototype::define_ordinary_accessor(vm, &receiver.as_object(), &key, function.as_function(), part) {
+        ValueResult(Value::UNDEFINED.0)
+    } else {
+        ValueResult::DECLINED
+    }
+}
+
+#[jit_abi]
+extern "C" fn define_getter(vm: &Vm, receiver: u64, property: u64, function: u64) -> ValueResult {
+    define_accessor(vm, receiver, property, function, AccessorPart::Getter)
+}
+
+#[jit_abi]
+extern "C" fn define_setter(vm: &Vm, receiver: u64, property: u64, function: u64) -> ValueResult {
+    define_accessor(vm, receiver, property, function, AccessorPart::Setter)
+}
+
+fn lookup_accessor(vm: &Vm, receiver: u64, property: u64, part: AccessorPart) -> ValueResult {
+    let result =
+        object_prototype::try_lookup_accessor(vm, Value::from_bits(receiver), Value::from_bits(property), part);
+    ValueResult(result.unwrap_or(Value::EMPTY).0)
+}
+
+#[jit_abi]
+extern "C" fn lookup_getter(vm: &Vm, receiver: u64, property: u64) -> ValueResult {
+    lookup_accessor(vm, receiver, property, AccessorPart::Getter)
+}
+
+#[jit_abi]
+extern "C" fn lookup_setter(vm: &Vm, receiver: u64, property: u64) -> ValueResult {
+    lookup_accessor(vm, receiver, property, AccessorPart::Setter)
+}
+
+/// OrdinarySetPrototypeOf never runs code and only changes the object on success.
+/// Leave exotic receivers and errors to the builtin.
+#[inline(always)]
+fn try_set_prototype(vm: &Vm, receiver: Value, prototype: Value) -> bool {
+    if !receiver.is_object() {
+        return !receiver.is_nullish();
+    }
+    let object = receiver.as_object();
+    object.has_ordinary_set_prototype_of()
+        && object
+            .ordinary_set_prototype_of(vm, prototype.is_object().then(|| prototype.as_object()))
+            .must()
+}
+
+#[jit_abi]
+extern "C" fn object_set_prototype_of(vm: &Vm, _receiver: u64, value: u64, prototype: u64) -> ValueResult {
+    let prototype = Value::from_bits(prototype);
+    if (prototype.is_object() || prototype.is_null()) && try_set_prototype(vm, Value::from_bits(value), prototype) {
+        ValueResult(value)
+    } else {
+        ValueResult::DECLINED
+    }
+}
+
+#[jit_abi]
+extern "C" fn proto_setter(vm: &Vm, receiver: u64, prototype: u64) -> ValueResult {
+    let receiver = Value::from_bits(receiver);
+    let prototype = Value::from_bits(prototype);
+    // NB: Unlike Object.setPrototypeOf, the setter ignores invalid prototypes.
+    if receiver.is_nullish()
+        || ((prototype.is_object() || prototype.is_null()) && !try_set_prototype(vm, receiver, prototype))
+    {
+        return ValueResult::DECLINED;
+    }
+    ValueResult(Value::UNDEFINED.0)
+}
+
+/// `Object.create(prototype, properties)` where creating the object and defining
+/// any properties runs no code and throws nothing, or the empty value. The
+/// builder checks that the builtin belongs to the calling realm.
 #[jit_abi]
 extern "C" fn object_create(vm: &Vm, _receiver: u64, prototype: u64, properties: u64) -> ValueResult {
     let prototype = Value::from_bits(prototype);
     let properties = Value::from_bits(properties);
-    // NB: The builtin throws for other prototypes, and defines the properties.
-    if !(prototype.is_object() || prototype.is_null()) || !(properties.is_empty() || properties.is_undefined()) {
+    if !prototype.is_object() && !prototype.is_null() {
         return ValueResult::DECLINED;
     }
     let realm = vm.current_realm().expect("JIT code runs in a realm");
     let prototype = prototype.is_object().then(|| prototype.as_object());
-    ValueResult(Value::from_object(Object::create(vm, realm, prototype)).0)
+    let object = Object::create(vm, realm, prototype);
+    if !properties.is_empty() && !properties.is_undefined() && !object.try_define_properties_in_storage(vm, properties)
+    {
+        return ValueResult::DECLINED;
+    }
+    ValueResult(Value::from_object(object).0)
 }
 
-/// `Object.assign(target, ...sources)` of an object, where each source is undefined or null, or an object whose
-/// properties the target takes in one go (see `Object::copy_properties_in_one_go()`), or the empty value. Copying makes
-/// no object of a realm.
+/// Object.defineProperties when no descriptor read or write runs code or throws.
+#[jit_abi]
+extern "C" fn object_define_properties(vm: &Vm, _receiver: u64, target: u64, properties: u64) -> ValueResult {
+    let target = Value::from_bits(target);
+    if target.is_object()
+        && target
+            .as_object()
+            .try_define_properties_in_storage(vm, Value::from_bits(properties))
+    {
+        return ValueResult(target.0);
+    }
+    ValueResult::DECLINED
+}
+
+/// `Object.assign(target, ...sources)` of an object where every source can be copied without
+/// running user code, or the empty value. Copying makes no object of a realm.
 ///
 /// # Safety
 ///
@@ -705,40 +805,49 @@ unsafe extern "C" fn object_assign(
     source_count: u32,
 ) -> ValueResult {
     let target = Value::from_bits(target);
-    // NB: The builtin converts primitive targets and sources to objects, and throws for an undefined or null target.
+    // NB: The builtin converts primitive targets to objects and throws for an undefined or null target.
     if !target.is_object() {
         return ValueResult::DECLINED;
     }
     // SAFETY: The caller passes `source_count` values at `sources`.
     for source in unsafe { ak::slice_from_raw_parts(sources, source_count as usize) } {
-        if source.is_nullish() {
-            continue;
-        }
         // NB: The builtin starts over with the first source. Copying it again changes nothing, since no code ran.
-        if !source.is_object()
-            || !target
-                .as_object()
-                .copy_properties_in_one_go(vm, &source.as_object(), CopyPropertiesWith::Set)
-        {
+        if !try_assign_source(vm, &target.as_object(), *source) {
             return ValueResult::DECLINED;
         }
     }
     ValueResult(target.0)
 }
 
-/// `Object.getOwnPropertyDescriptor(object, key)` of an object, where that runs no code and makes no shape (see
-/// `try_own_property_descriptor_without_running_code()`), or the empty value.
+/// Build an object if the entries can be consumed without running user code.
+#[jit_abi]
+extern "C" fn object_from_entries(vm: &Vm, _receiver: u64, argument: u64) -> ValueResult {
+    let realm = vm.current_realm().expect("JIT code runs in a realm");
+    ValueResult(
+        object_constructor::try_from_entries(vm, realm, Value::from_bits(argument))
+            .map_or(Value::EMPTY, Value::from_object)
+            .0,
+    )
+}
+
+/// Ordinary descriptor maps, or the empty value if the builtin must handle the input.
+#[jit_abi]
+extern "C" fn object_get_own_property_descriptors(vm: &Vm, _receiver: u64, argument: u64) -> ValueResult {
+    let realm = vm.current_realm().expect("JIT code runs in a realm");
+    ValueResult(
+        object_constructor::try_property_descriptors(vm, realm, Value::from_bits(argument))
+            .map_or(Value::EMPTY, Value::from_object)
+            .0,
+    )
+}
+
+/// The descriptor of a property we can read without running code, or the empty value.
 #[jit_abi]
 extern "C" fn object_get_own_property_descriptor(vm: &Vm, _receiver: u64, object: u64, key: u64) -> ValueResult {
-    let object = Value::from_bits(object);
-    // NB: The builtin converts primitives to objects, and throws for undefined and null.
-    if !object.is_object() {
-        return ValueResult::DECLINED;
-    }
     ValueResult(
         crate::runtime::object_constructor::try_own_property_descriptor_without_running_code(
             vm,
-            object.as_object(),
+            Value::from_bits(object),
             Value::from_bits(key),
         )
         .unwrap_or(Value::EMPTY)
@@ -825,32 +934,25 @@ extern "C" fn proto_getter(vm: &Vm, receiver: u64) -> LookupResult {
     get_prototype_of(vm, Value::UNDEFINED.0, receiver)
 }
 
+/// Object.prototype.toLocaleString on an object with a known default conversion.
+#[jit_abi]
+extern "C" fn object_prototype_to_locale_string(vm: &Vm, receiver: u64) -> LookupResult {
+    let receiver = Value::from_bits(receiver);
+    if !receiver.is_object() {
+        return LookupResult::DECLINED;
+    }
+    LookupResult(crate::runtime::special_property_cache::object_to_locale_string(vm, &receiver.as_object()).0)
+}
+
 /// Object.prototype.toString of a value where it is known without running code or making a cell (the builtin's own
 /// shortcut), or the empty value.
 #[jit_abi]
 extern "C" fn object_prototype_to_string(vm: &Vm, receiver: u64) -> LookupResult {
     let receiver = Value::from_bits(receiver);
-    // NB: The tests of the receiver come first, so that the call does nothing else before the code for objects, and
-    //     declines for symbols and big ints, the primitives the builtin's own steps take, right away.
     if !receiver.is_object() {
-        if ObjectPrototype::is_symbol_or_big_int(receiver) {
-            return LookupResult::DECLINED;
-        }
-        return LookupResult(primitive_object_prototype_to_string(vm, receiver));
+        return LookupResult(ObjectPrototype::primitive_to_string_without_running_code(vm, receiver).0);
     }
-    LookupResult(
-        ObjectPrototype::object_to_string_without_running_code(receiver.as_object())
-            .map_or(Value::EMPTY, Value::from_string)
-            .0,
-    )
-}
-
-/// `object_prototype_to_string()` of a primitive.
-#[inline(never)]
-fn primitive_object_prototype_to_string(vm: &Vm, receiver: Value) -> u64 {
-    ObjectPrototype::primitive_to_string_without_running_code(vm, receiver)
-        .map_or(Value::EMPTY, Value::from_string)
-        .0
+    LookupResult(crate::runtime::special_property_cache::object_to_string(vm, &receiver.as_object()).0)
 }
 
 /// Function.prototype.toString of a function, or the empty value.
@@ -919,19 +1021,32 @@ extern "C" fn error_is_error(_vm: &Vm, _receiver: u64, argument: u64) -> LookupR
     LookupResult(Value::from_bool(is_error(Value::from_bits(argument))).0)
 }
 
-/// Object.keys(argument).length, or -1 to resume at the call without running any user code.
+/// Keep the argument, including primitives, when the integrity change can run without user code.
 #[jit_abi]
-extern "C" fn object_keys_length(_vm: &Vm, _receiver: u64, argument: u64) -> Int32Result {
-    let argument = Value::from_bits(argument);
-    if argument.is_object() {
-        let object = argument.as_object();
-        if object.own_property_keys_are_those_of_its_shape()
-            && let Some(count) = object.shape().cached_enumerable_string_key_count()
-        {
-            return Int32Result(count as u64);
-        }
+extern "C" fn object_freeze(vm: &Vm, _receiver: u64, value: u64) -> ValueResult {
+    set_integrity_level(vm, value, IntegrityLevel::Frozen)
+}
+
+#[jit_abi]
+extern "C" fn object_seal(vm: &Vm, _receiver: u64, value: u64) -> ValueResult {
+    set_integrity_level(vm, value, IntegrityLevel::Sealed)
+}
+
+fn set_integrity_level(vm: &Vm, value: u64, level: IntegrityLevel) -> ValueResult {
+    let argument = Value::from_bits(value);
+    if argument.is_object() && !argument.as_object().set_integrity_level_by_shape(vm, level) {
+        return ValueResult::DECLINED;
     }
-    Int32Result(u64::from(u32::MAX))
+    ValueResult(value)
+}
+
+#[jit_abi]
+extern "C" fn object_prevent_extensions(vm: &Vm, _receiver: u64, value: u64) -> ValueResult {
+    let argument = Value::from_bits(value);
+    if argument.is_object() && !argument.as_object().try_prevent_extensions(vm) {
+        return ValueResult::DECLINED;
+    }
+    ValueResult(value)
 }
 
 /// `Object.isFrozen(value)`, or the empty value where testing the object may run code.
@@ -984,6 +1099,31 @@ fn string(value: u64) -> Value {
 fn int32(value: Value) -> u64 {
     // NB: Strings are shorter than 2^31 code units, so their indices are int32 values.
     u64::from(value.as_i32() as u32)
+}
+
+#[jit_abi]
+extern "C" fn string_iterator_first(vm: &Vm, string_value: u64) -> StringResult {
+    let (value, _) = StringIterator::step_at(vm, string(string_value).as_string(), 0).expect("a nonempty string");
+    StringResult(value.0)
+}
+
+#[jit_abi]
+extern "C" fn string_from_wide_code_unit(vm: &Vm, unit: i32) -> StringResult {
+    let unit = u16::try_from(unit).expect("a string code unit fits in u16");
+    StringResult(Value::from_string(PrimitiveString::create_from_code_unit(vm, unit)).0)
+}
+
+#[jit_abi]
+extern "C" fn string_code_unit_at(_vm: &Vm, string_value: u64, index: i32) -> Int32Result {
+    let string = string(string_value).as_string();
+    assert!((index as usize) < string.length_in_utf16_code_units());
+    Int32Result(u64::from(string.code_unit_at(index as usize)))
+}
+
+#[jit_abi]
+extern "C" fn string_code_point_at(_vm: &Vm, string_value: u64, index: i32) -> Int32Result {
+    let string = string(string_value).as_string();
+    Int32Result(u64::from(primitive_string_code_point_at(&string, index as usize)))
 }
 
 /// `string.indexOf(search_string, position)`.
@@ -1188,7 +1328,7 @@ extern "C" fn get_string_iterator(vm: &Vm, string_value: u64) -> ValueResult {
     if !realm_watchpoints::strings_are_iterated_with_builtin_iterators(vm, realm) {
         return ValueResult::DECLINED;
     }
-    let string = string(string_value).as_string().utf16_string();
+    let string = string(string_value).as_string();
     ValueResult(Value::from_object(StringIterator::create(vm, realm, string).upcast::<Object>()).0)
 }
 
@@ -1228,21 +1368,13 @@ extern "C" fn get_array_iterator(vm: &Vm, value: u64) -> ValueResult {
 /// `string.toLowerCase()`.
 #[jit_abi]
 extern "C" fn string_to_lowercase(vm: &Vm, string_value: u64) -> ValueResult {
-    ValueResult(
-        StringPrototype::to_lowercase_string(vm, string(string_value).as_string())
-            .unwrap_or(Value::EMPTY)
-            .0,
-    )
+    StringPrototype::to_lowercase_string(vm, string(string_value).as_string()).into()
 }
 
 /// `string.toUpperCase()`.
 #[jit_abi]
 extern "C" fn string_to_uppercase(vm: &Vm, string_value: u64) -> ValueResult {
-    ValueResult(
-        StringPrototype::to_uppercase_string(vm, string(string_value).as_string())
-            .unwrap_or(Value::EMPTY)
-            .0,
-    )
+    StringPrototype::to_uppercase_string(vm, string(string_value).as_string()).into()
 }
 
 /// `string.lastIndexOf(search_string, position)`.
@@ -1304,15 +1436,33 @@ extern "C" fn string_substring(vm: &Vm, string_value: u64, start: i32, end: i32)
 /// `string.substr(start, length)`.
 #[jit_abi]
 extern "C" fn string_substr(vm: &Vm, string_value: u64, start: i32, length: i32) -> StringResult {
-    StringResult(
-        StringPrototype::substr_string(
-            vm,
-            string(string_value).as_string(),
-            f64::from(start),
-            Some(f64::from(length)),
-        )
-        .0,
-    )
+    StringResult(StringPrototype::substr_string(vm, string(string_value).as_string(), start, length).0)
+}
+
+#[jit_abi]
+extern "C" fn string_is_well_formed(_vm: &Vm, string_value: u64) -> BoolResult {
+    let string = string(string_value).as_string();
+    BoolResult(u64::from(is_string_well_formed_unicode(&string)))
+}
+
+#[jit_abi]
+extern "C" fn string_to_well_formed(vm: &Vm, string_value: u64) -> StringResult {
+    StringResult(StringPrototype::to_well_formed_string(vm, string(string_value).as_string()).0)
+}
+
+#[jit_abi]
+extern "C" fn string_normalize(vm: &Vm, string_value: u64, form: u64) -> ValueResult {
+    let form = argument_or_undefined(form);
+    if !form.is_string() && !form.is_undefined() {
+        return ValueResult::DECLINED;
+    }
+
+    StringPrototype::normalize_string(vm, string(string_value).as_string(), form).into()
+}
+
+#[jit_abi]
+extern "C" fn string_repeat(vm: &Vm, string_value: u64, count: i32) -> ValueResult {
+    StringPrototype::repeat_string(vm, string(string_value).as_string(), f64::from(count)).into()
 }
 
 /// `string.trim()`.
@@ -1448,42 +1598,35 @@ extern "C" fn string_locale_compare(vm: &Vm, string_value: u64, that_value: u64)
 /// `string.toLocaleLowerCase()`, which maps the case for the default locale.
 #[jit_abi]
 extern "C" fn string_to_locale_lowercase(vm: &Vm, string_value: u64) -> ValueResult {
-    ValueResult(
-        transform_case_string(
-            vm,
-            string(string_value).as_string(),
-            Value::UNDEFINED,
-            TargetCase::Lower,
-        )
-        .unwrap_or(Value::EMPTY)
-        .0,
+    transform_case_string(
+        vm,
+        string(string_value).as_string(),
+        Value::UNDEFINED,
+        TargetCase::Lower,
     )
+    .into()
 }
 
 /// `string.toLocaleUpperCase()`, which maps the case for the default locale.
 #[jit_abi]
 extern "C" fn string_to_locale_uppercase(vm: &Vm, string_value: u64) -> ValueResult {
-    ValueResult(
-        transform_case_string(
-            vm,
-            string(string_value).as_string(),
-            Value::UNDEFINED,
-            TargetCase::Upper,
-        )
-        .unwrap_or(Value::EMPTY)
-        .0,
+    transform_case_string(
+        vm,
+        string(string_value).as_string(),
+        Value::UNDEFINED,
+        TargetCase::Upper,
     )
+    .into()
 }
 
 /// StringPad(string, max_length, fill_string, placement), for a fill string that is absent (the empty value) or no
 /// object, or the empty value for objects, whose conversion may run code, and where the builtin throws: for symbols,
 /// and where the result is too long for a string.
-fn pad(vm: &Vm, string_value: u64, max_length: i32, fill_string: u64, placement: PadPlacement) -> u64 {
-    let fill_string = match Value::from_bits(fill_string) {
-        absent if absent == Value::EMPTY => Value::UNDEFINED,
-        object if object.is_object() => return Value::EMPTY.0,
-        fill_string => fill_string,
-    };
+fn pad(vm: &Vm, string_value: u64, max_length: i32, fill_string: u64, placement: PadPlacement) -> ValueResult {
+    let fill_string = argument_or_undefined(fill_string);
+    if fill_string.is_object() {
+        return ValueResult::DECLINED;
+    }
     pad_string(
         vm,
         string(string_value).as_string(),
@@ -1491,20 +1634,19 @@ fn pad(vm: &Vm, string_value: u64, max_length: i32, fill_string: u64, placement:
         fill_string,
         placement,
     )
-    .unwrap_or(Value::EMPTY)
-    .0
+    .into()
 }
 
 /// `string.padStart(max_length, fill_string)`, or the empty value (see `pad()`).
 #[jit_abi]
 extern "C" fn string_pad_start(vm: &Vm, string_value: u64, max_length: i32, fill_string: u64) -> ValueResult {
-    ValueResult(pad(vm, string_value, max_length, fill_string, PadPlacement::Start))
+    pad(vm, string_value, max_length, fill_string, PadPlacement::Start)
 }
 
 /// `string.padEnd(max_length, fill_string)`, or the empty value (see `pad()`).
 #[jit_abi]
 extern "C" fn string_pad_end(vm: &Vm, string_value: u64, max_length: i32, fill_string: u64) -> ValueResult {
-    ValueResult(pad(vm, string_value, max_length, fill_string, PadPlacement::End))
+    pad(vm, string_value, max_length, fill_string, PadPlacement::End)
 }
 
 /// `Symbol(description)`, for a description that is a string or absent (the empty value) or undefined, or the empty
@@ -1716,11 +1858,9 @@ define_getters! {
 /// `array.concat(argument)`, or the empty value where the call needs the ordinary path.
 #[jit_abi]
 extern "C" fn array_concat(vm: &Vm, receiver: u64, argument: u64) -> ValueResult {
-    ValueResult(
-        crate::runtime::array_prototype::try_concat_arrays(vm, Value::from_bits(receiver), Value::from_bits(argument))
-            .unwrap_or(Value::EMPTY)
-            .0,
-    )
+    let arguments = core::iter::once(Value::from_bits(argument));
+    let result = array_prototype::try_concat_arrays(vm, Value::from_bits(receiver), arguments);
+    ValueResult(result.unwrap_or(Value::EMPTY).0)
 }
 
 /// `ArraySpeciesCreate(originalArray, length)` of the builtins written in JavaScript, where it is ArrayCreate(length)
@@ -1742,35 +1882,32 @@ extern "C" fn array_species_create(vm: &Vm, _receiver: u64, original_array: u64,
     ValueResult(Value::from_object(array).0)
 }
 
-/// `array.includes(search_element, from_index)` of a simple dense array, or the empty value.
+/// `array.includes(search_element, from_index)` if no user code can run, or the empty value.
 #[jit_abi]
 extern "C" fn array_includes(_vm: &Vm, receiver: u64, search_element: u64, from_index: i32) -> ValueResult {
-    ValueResult(search_array(receiver, search_element, from_index, true))
+    search_array(receiver, search_element, from_index, ArraySearch::Includes)
 }
 
-/// `array.indexOf(search_element, from_index)` of a simple dense array, or the empty value.
+/// `array.indexOf(search_element, from_index)` if no user code can run, or the empty value.
 #[jit_abi]
 extern "C" fn array_index_of(_vm: &Vm, receiver: u64, search_element: u64, from_index: i32) -> ValueResult {
-    ValueResult(search_array(receiver, search_element, from_index, false))
+    search_array(receiver, search_element, from_index, ArraySearch::IndexOf)
 }
 
-fn search_array(receiver: u64, search_element: u64, from_index: i32, includes: bool) -> u64 {
+fn search_array(receiver: u64, search_element: u64, from_index: i32, search: ArraySearch) -> ValueResult {
     let receiver = Value::from_bits(receiver);
     if !receiver.is_object() {
-        return Value::EMPTY.0;
+        return ValueResult::DECLINED;
     }
-    crate::runtime::array_prototype::try_search_array(
-        receiver.as_object(),
-        Value::from_bits(search_element),
-        from_index,
-        includes,
-    )
-    .unwrap_or(Value::EMPTY)
-    .0
+    let array = receiver.as_object();
+    let length = array.indexed_array_like_size();
+    let from = array_prototype::clamp_array_index(from_index, length);
+    let needle = Value::from_bits(search_element);
+    let result = search.try_search(&array, u64::from(length), needle, u64::from(from));
+    ValueResult(result.unwrap_or(Value::EMPTY).0)
 }
 
-/// `array.join(separator)` of a simple packed array of primitives that convert without running code, for an
-/// undefined or string separator, or the empty value.
+/// `array.join(separator)` with a string or undefined separator, or the empty value if it could run code or throw.
 #[jit_abi]
 extern "C" fn array_join(vm: &Vm, receiver: u64, separator: u64) -> ValueResult {
     let receiver = Value::from_bits(receiver);
@@ -1860,7 +1997,7 @@ extern "C" fn array_slice(vm: &Vm, receiver: u64, start: i32, end: i32) -> Value
     }
     let realm = vm.current_realm().expect("JIT code runs in a realm");
     ValueResult(
-        crate::runtime::array_prototype::try_slice_packed_array(vm, realm, receiver.as_object(), start, end)
+        crate::runtime::array_prototype::try_slice_array(vm, realm, receiver.as_object(), start, end)
             .unwrap_or(Value::EMPTY)
             .0,
     )

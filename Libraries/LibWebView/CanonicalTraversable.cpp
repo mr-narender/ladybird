@@ -18,7 +18,6 @@
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
-#include <LibWebView/ExtensionContentScripts.h>
 #include <LibWebView/ExtensionWebNavigation.h>
 #include <LibWebView/ProcessResponsiveness.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
@@ -383,12 +382,13 @@ void CanonicalTraversable::represent_group_in(WebContentClient& client)
         if (!navigable)
             continue;
         auto& traversable = navigable->top_level_traversable();
-        if (client.page_id_for_traversable(traversable).has_value())
+        if (client.page_for_traversable(traversable))
             continue;
         auto page_id = Application::the().allocate_page_id();
         client.async_create_representing_page(page_id, traversable.remote_navigable_graph());
-        client.register_embedded_page(page_id, traversable);
-        traversable.m_representing_pages.append(*client.page(page_id));
+        auto page = client.register_embedded_page(page_id, traversable);
+        page->view().initialize_page(page);
+        traversable.m_representing_pages.append(move(page));
     }
 }
 
@@ -580,28 +580,31 @@ ErrorOr<NonnullRefPtr<WebContentPage>> CanonicalTraversable::obtain_page_to_host
     if (host && display_page && display_page->is_open() && host == &display_page->client())
         return display_page.release_nonnull();
 
-    auto current_entry_descriptor = m_session_history.entry_descriptor(m_session_history.current_entry());
-
-    Web::PageId page_id;
-    if (host && host->page_id_for_traversable(*this).has_value()) {
-        page_id = *host->page_id_for_traversable(*this);
-        host->async_begin_hosting_navigable(page_id, id(), current_entry_descriptor, system_visibility_state());
-    } else if (host) {
-        page_id = Application::the().allocate_page_id();
-        host->async_create_embedded_page(page_id, remote_navigable_graph(), id(), current_entry_descriptor, system_visibility_state());
-        host->register_embedded_page(page_id, *this);
-        represent_group_in(*host);
-    } else {
-        auto process = TRY(Application::the().launch_child_frame_web_content_process(view->is_private(), remote_navigable_graph(), id(), current_entry_descriptor, system_visibility_state()));
-        host = move(process.client);
-        page_id = process.page_id;
-        host->register_embedded_page(page_id, *this);
-        represent_group_in(*host);
-    }
-    auto& page = *host->page(page_id);
+    auto current_entry = m_session_history.entry_descriptor(m_session_history.current_entry());
+    auto page = TRY(obtain_page_for_navigable(*this, move(host), move(current_entry), view->is_private()));
     give_stand_in_its_opener(page);
     view->prepare_page_for_tab(page);
     return page;
+}
+
+ErrorOr<NonnullRefPtr<WebContentPage>> CanonicalTraversable::obtain_page_for_navigable(CanonicalNavigable& navigable, RefPtr<WebContentClient> host, Web::HTML::SessionHistoryEntryDescriptor current_entry, IsPrivate is_private)
+{
+    RefPtr<WebContentPage> page;
+    if (host) {
+        page = host->page_for_traversable(*this);
+        if (page) {
+            page->async_begin_hosting_navigable(navigable.id(), move(current_entry), system_visibility_state());
+            return page.release_nonnull();
+        }
+        auto page_id = Application::the().allocate_page_id();
+        host->async_create_embedded_page(page_id, remote_navigable_graph(), navigable.id(), move(current_entry), system_visibility_state());
+        page = host->register_embedded_page(page_id, *this);
+    } else {
+        page = TRY(Application::the().open_page_for_navigable_in_new_process(navigable, move(current_entry), is_private));
+    }
+
+    represent_group_in(page->client());
+    return page.release_nonnull();
 }
 
 Optional<CanonicalNavigable&> CanonicalTraversable::find(Web::HTML::CrossProcessId navigable_id)
@@ -827,7 +830,7 @@ ByteString CanonicalTraversable::queued_same_document_session_history_entries_fo
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload
 // NB: This is a reload from the browser's UI. One by script fires the navigate event in the process hosting the active
 //     document, which then asks for the reload history step.
-void CanonicalTraversable::reload(BypassCache bypass_cache, Optional<Utf16String> navigation_id)
+void CanonicalTraversable::reload(BypassCache bypass_cache, Optional<Utf16String> navigation_id, Optional<Web::HTML::CrossProcessId> only_document)
 {
     auto user_involvement = Web::HTML::UserNavigationInvolvement::BrowserUI;
 
@@ -845,6 +848,8 @@ void CanonicalTraversable::reload(BypassCache bypass_cache, Optional<Utf16String
         .document = {},
         .bypasses_cache = bypass_cache == BypassCache::Yes,
     };
+    if (only_document.has_value())
+        reload_request.document = ReloadRequest::Document { .id = *only_document, .entry_url = {} };
 
     // 3. Let traversable be navigable's traversable navigable.
     // 4. Append the following session history traversal steps to traversable:
@@ -914,9 +919,9 @@ CanonicalTraversable& CanonicalTraversable::create_a_new_top_level_traversable(W
     //    navigable target name: targetName
     //    about base URL: document's about base URL
     // NB: initialHistoryEntry carries targetName, document's about base URL, and the entry's navigation API key and ID.
-    auto history_entry = MUST(CanonicalSessionHistoryEntry::create_from_descriptor(initial_history_entry));
+    auto initiator = opener.has_value() ? Optional<DocumentCreator> { document->as_creator() } : Optional<DocumentCreator> {};
+    auto history_entry = MUST(CanonicalSessionHistoryEntry::create_from_descriptor(initial_history_entry, move(initiator)));
     history_entry->document_state->document = document;
-    history_entry->document_state->initiator_origin = opener.has_value() ? Optional<URL::Origin> { document->origin() } : Optional<URL::Origin> {};
     history_entry->document_state->origin = document->origin();
 
     // 5. Let traversable be a new traversable navigable.
@@ -1473,8 +1478,8 @@ void CanonicalTraversable::did_receive_changing_navigable_history_job_reached_po
     // AD-HOC: A reload fetches the URL its document's entry had when it was requested, which targetEntry then takes.
     auto const& reload_request = operation->reload_request;
     auto is_reloaded_entry = changing_navigable->target_entry.ptr() == operation->target_entry.ptr();
-    if (is_reloaded_entry && reload_request.has_value() && reload_request->document.has_value() && history_entry.url != reload_request->document->entry_url) {
-        history_entry.url = reload_request->document->entry_url;
+    if (is_reloaded_entry && reload_request.has_value() && reload_request->document.has_value() && reload_request->document->entry_url.has_value() && history_entry.url != *reload_request->document->entry_url) {
+        history_entry.url = *reload_request->document->entry_url;
         history_entry.classic_history_api_state = Web::HTML::storage_serialization_record_for_null();
         changing_navigable->reload_url = history_entry.url;
     }
@@ -1560,11 +1565,10 @@ void CanonicalTraversable::continue_history_navigation_population(Web::HTML::Cro
     NonnullRefPtr loader = populating->loader;
 
     add_history_operation_completion_endpoint(*operation, *host);
+    auto population = loader->take_population();
     if (auto document = loader->take_populated_document())
         changing_navigable->populated_document = move(document);
 
-    auto population = loader->take_population();
-    ExtensionContentScripts::add_to_population(*host, *loader, changing_navigable->populated_document.ptr(), population);
     if (host == &job_page) {
         host->async_continue_history_navigation_population(operation_id, move(population),
             host->history_requests().track([weak_this = make_weak_ptr<CanonicalTraversable>(), host, operation_id, navigable_id](IPC::ReplyOr<Messages::WebContentServer::ContinueHistoryNavigationPopulationResponse> reply) {
@@ -2359,7 +2363,7 @@ void CanonicalTraversable::navigate_to_a_javascript_url(WebContentPage& source_p
     document_state->history_policy_container = old_doc_state.history_policy_container;
     document_state->request_referrer = old_doc_state.request_referrer;
     document_state->request_referrer_policy = old_doc_state.request_referrer_policy;
-    document_state->initiator_origin = initiator_origin;
+    document_state->initiator = target_navigable.active_document().as_creator();
     document_state->origin = initiator_origin;
     document_state->about_base_url = old_doc_state.about_base_url;
     document_state->ever_populated = true;
@@ -2407,9 +2411,9 @@ void CanonicalTraversable::enqueue_history_operation(Web::HTML::CrossProcessId o
     if (auto const* parameters = request.get_pointer<Web::FinalizeSameDocumentNavigationHistoryOperationParameters>()) {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
         // NB: The process hosting navigable's active document ran these steps, and reports newEntry with the
-        //     synchronous navigation steps it appended. Those steps make newEntry navigable's active entry here: they
-        //     can jump the queue ahead of the steps creating navigable's nested history, and then find no session
-        //     history to hold newEntry.
+        //     synchronous navigation steps it appended. Those steps make newEntry navigable's active entry here: the
+        //     steps creating navigable's nested history can still be ahead of them in the queue, and until those have
+        //     run there is no session history to hold newEntry.
         if (auto navigable = find(parameters->navigable_id); navigable.has_value()) {
             if (parameters->previous_entry_persisted_state.has_value())
                 update_session_history_entry_persisted_state(*navigable, *parameters->previous_entry_persisted_state);
@@ -2548,12 +2552,12 @@ void CanonicalTraversable::apply_the_reload_history_step(HistoryOperation& opera
 
     // AD-HOC: Reload sets reload pending before queueing these steps, on a document state that pushState() and fragment
     //         entries share, so a traversal to one of them queued ahead of the reload would fetch its URL instead. It is
-    //         set here, and for a document's own reload only while navigable still displays that document.
+    //         set here, and a reload of one document only while navigable still displays that document.
     auto navigable = find(parameters.navigable_id);
     RefPtr entry = navigable.has_value() ? navigable->active_session_history_entry() : nullptr;
     auto const& reload_request = operation.reload_request;
-    auto asked_by_another_document = entry && reload_request.has_value() && reload_request->document.has_value() && navigable->active_document().id() != reload_request->document->id;
-    if (!entry || !reload_request.has_value() || asked_by_another_document) {
+    auto is_of_another_document = entry && reload_request.has_value() && reload_request->document.has_value() && navigable->active_document().id() != reload_request->document->id;
+    if (!entry || !reload_request.has_value() || is_of_another_document) {
         // NB: This reload has not set reload pending yet, so any that is set is left alone.
         did_not_apply_reload(parameters.navigable_id, nullptr, reload_navigation_id(operation.operation_id));
         finish_history_operation(operation.operation_id);

@@ -60,6 +60,7 @@
 #include <LibWebView/Application.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowserArguments.h>
+#include <LibWebView/CanonicalBrowsingContextGroup.h>
 #include <LibWebView/CompositorClient.h>
 #include <LibWebView/CompositorPresentationClient.h>
 #include <LibWebView/CookieJar.h>
@@ -124,6 +125,7 @@
 #include <LibWebView/WebUI/SupportUI.h>
 #include <LibWebView/WebWorkerClient.h>
 #include <LibWebView/WorkerAgentManager.h>
+#include <RustFFI.h>
 
 #if !defined(AK_OS_WINDOWS)
 #    include <LibWebView/TerminalWebView.h>
@@ -561,7 +563,7 @@ void BrowserArguments::add_options(Core::ArgsParser& args_parser)
     args_parser.add_option(file_scheme_urls_have_tuple_origins, "Treat file:// URLs as having tuple origins", "tuple-file-origins");
     args_parser.add_option(Core::ArgsParser::Option {
         .argument_mode = Core::ArgsParser::OptionArgumentMode::Required,
-        .help_string = "Wait for a debugger to attach to the given process name (ladybird-render, ladybird-net, etc.)",
+        .help_string = "Wait for a debugger to attach to each process of the given name (ladybird-render, ladybird-net, etc.)",
         .long_name = "debug-process",
         .value_name = "process-name",
         .accept_value = [&](StringView value) {
@@ -1141,6 +1143,7 @@ ErrorOr<void, String> Application::unload_extension(StringView id)
         if (m_extension_sidebars.get(view_id).value()->extension_id() == id)
             close_extension_sidebar_view(view_id);
     }
+    CanonicalBrowsingContextGroup::extension_did_unload(extension->base_url().origin());
     m_extension_registry->unload(*extension);
     // NB: The settings that the extension controlled go back to what they were without it.
     extension_settings_may_have_changed();
@@ -2917,19 +2920,11 @@ void Application::crash_compositor_process()
     m_compositor_client->async_crash();
 }
 
-TabProcesses Application::tab_processes() const
-{
-    // Disable site isolation when debugging WebContent. Otherwise, the process swap may interfere with the gdb session.
-    if (browser_options().debug_helper_processes.contains_slow(ProcessType::WebContent))
-        return TabProcesses::PerTabWithoutSiteIsolation;
-    return m_settings->tab_settings().tab_processes;
-}
-
 bool Application::tabs_may_share_processes() const
 {
     // NB: Tests run side by side, and must not take each other's state with them.
     return m_web_content_options.is_test_mode == IsTestMode::No
-        && tab_processes() != TabProcesses::PerTab;
+        && m_settings->tab_settings().tab_processes != TabProcesses::PerTab;
 }
 
 ErrorOr<NonnullRefPtr<WebContentPage>> Application::open_page_for_new_tab(IsPrivate is_private)
@@ -2951,6 +2946,15 @@ ErrorOr<NonnullRefPtr<WebContentPage>> Application::open_page_for_new_tab(IsPriv
     return web_content_client->open_initial_page_for_new_top_level_traversable();
 }
 
+ErrorOr<NonnullRefPtr<WebContentPage>> Application::open_page_for_navigable_in_new_process(CanonicalNavigable& navigable, Web::HTML::SessionHistoryEntryDescriptor current_entry, IsPrivate is_private)
+{
+    auto& traversable = navigable.top_level_traversable();
+    auto page_id = allocate_page_id();
+    auto document_state_id = current_entry.document_state.id;
+    auto client = TRY(create_web_content_client(session_for_new_view(is_private), page_id, navigable.id(), document_state_id, traversable.remote_navigable_graph(), move(current_entry), traversable.system_visibility_state()));
+    return client->register_embedded_page(page_id, traversable);
+}
+
 // A popup shows a page of its extension, and every page of an extension runs in that extension's process. A new view
 // normally starts with an empty document in a newly launched process. For a popup, that process would be dropped as
 // soon as the popup's page loads, and the page could not start loading until the process had started. So the
@@ -2958,7 +2962,7 @@ ErrorOr<NonnullRefPtr<WebContentPage>> Application::open_page_for_new_tab(IsPriv
 Optional<CanonicalTraversable&> Application::create_traversable_for_extension_popup(ViewImplementation const& owner_view, StringView extension_id)
 {
     auto extension = extension_registry().find_by_id(extension_id);
-    auto process = extension ? WebContentClient::process_hosting_extension(extension->uuid(), owner_view.is_private()) : nullptr;
+    auto process = extension ? WebContentClient::process_hosting_extension({ IsolationKey::Extension { extension->uuid() } }, owner_view.is_private()) : nullptr;
     if (!process)
         return {};
     return process->open_page_for_fresh_top_level_traversable().traversable();
@@ -2967,17 +2971,6 @@ Optional<CanonicalTraversable&> Application::create_traversable_for_extension_po
 ErrorOr<NonnullRefPtr<WebContentClient>> Application::launch_web_content_process_without_page(BrowsingSession& session)
 {
     return create_web_content_client(session, allocate_page_id());
-}
-
-ErrorOr<Application::ChildFrameWebContentProcess> Application::launch_child_frame_web_content_process(IsPrivate is_private, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::VisibilityState system_visibility_state)
-{
-    auto page_id = allocate_page_id();
-    auto initial_document_state_id = initial_history_entry.document_state.id;
-    auto client = TRY(create_web_content_client(session_for_new_view(is_private), page_id, root_navigable_id, initial_document_state_id, move(remote_navigables), move(initial_history_entry), system_visibility_state));
-    return ChildFrameWebContentProcess {
-        .client = move(client),
-        .page_id = page_id,
-    };
 }
 
 bool Application::keeps_spare_web_content_process() const
@@ -3109,6 +3102,14 @@ ErrorOr<void> Application::launch_services()
     m_helper_output_relay = HelperOutputRelay::create();
 #endif
     m_process_manager = make<ProcessManager>();
+#if defined(AK_OS_LINUX)
+    if (!m_browser_options.headless_mode.has_value() && !m_browser_options.webdriver_browser_endpoint.has_value()) {
+        FFI::frame_threads_enable_raising();
+        FFI::frame_threads_raise_main_thread(Core::System::getpid());
+        if (auto process_id = ui_process_id(); process_id.has_value())
+            FFI::frame_threads_raise_main_thread(*process_id);
+    }
+#endif
     m_process_manager->on_process_exited = [this](Process&& process, Optional<int> exit_status) {
         process_did_exit(move(process), exit_status);
     };
@@ -4298,6 +4299,10 @@ NonnullOwnPtr<DefaultBrowser> Application::create_default_browser()
 
 ChildIdentity Application::add_child_process(WebView::Process&& process)
 {
+#if defined(AK_OS_LINUX)
+    if (process.type() == ProcessType::Compositor)
+        FFI::frame_threads_raise_main_thread(process.pid());
+#endif
     return m_process_manager->add_process(move(process));
 }
 

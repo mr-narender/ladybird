@@ -9,8 +9,8 @@
 
 use super::animated_style_updates::{self, animations_of};
 use super::animation::{AnimationCell, AnimationHandle};
-use super::animation_frame::{schedule_wakeup, set_observes_compositor_animations};
 use super::composite_order::composite_order;
+use super::compositor_timers::{schedule_wakeup, set_observes_compositor_animations};
 use super::document_animations::{DocumentAnimationSetKind, DocumentAnimations};
 use super::effect::{AnimationEffectCell, AnimationEffectId, CompositorAnimationStateAccess, EffectFlag, EffectHandle};
 use super::ffi::element_tree_order;
@@ -34,7 +34,7 @@ use crate::css::property_metadata::property_id;
 use crate::css::selector::{PseudoElementType, pseudo_element_from_ffi};
 use crate::css::style::computed_style_read::computed_style_value_without_animations;
 use crate::css::style::reaction_application::{DisplayListInvalidation, request_document_repaint};
-use crate::css::style::scope_sheets::layout_node_arena_host;
+use crate::css::style::sheet_input::host_of;
 use crate::css::style::style_computer::style_environment_version_for_sharing;
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
 use crate::css::transform_functions::multiply_transform_functions;
@@ -54,13 +54,13 @@ use crate::dom::strings::units_equal_ascii;
 use crate::fast_hash::{FastMap, FastSet};
 use crate::html::body::body_element;
 use crate::html::window_hooks::time_origin;
+use crate::layout::host_reads::read_arena;
 use crate::layout::layout_changes::render_state_set_node_flag;
 use crate::layout::node_data::{CompositorAnimationFrameKind, NodeFlag, NodeKind, NodeSlotId};
 use crate::layout::node_facts;
 use crate::layout::render_state_node_is_live;
 use crate::layout::row_reads::RowSnapshot;
 use crate::layout::set_node_needs_compositor_animation_frame;
-use crate::layout::shell_reads::read_arena;
 use crate::layout::tree_update_marks::{FfiBoxMarks, render_state_mark_row_box};
 use crate::painting::client_rects::bounding_client_rect;
 use crate::painting::css_filter;
@@ -78,7 +78,7 @@ use crate::painting::paint_changes::{
 use crate::painting::paint_read::{GeometryRead as _, PaintRead};
 use crate::painting::paintable_geometry::committed_svg_additional_element_transform;
 use crate::painting::style_queries;
-use crate::painting::viewport_mapping::{FfiViewportMapping, viewport_mapping};
+use crate::painting::viewport_mapping::{LiveViewportMapping, viewport_mapping};
 use crate::painting::visual_animation_builder::{
     CompositorAnimationEffectState, CompositorAnimationTiming, Request, ResolveKeyframeValues,
     effect_only_translates_horizontally, effect_transform_preserves_axes,
@@ -473,7 +473,7 @@ struct Pass<'a> {
     document_host: &'a DocumentHost,
     viewport_size: CssPixelSize,
     /// The mapping of the viewport, made again as a pass forces nodes.
-    viewport_mapping: FfiViewportMapping<'a>,
+    viewport_mapping: LiveViewportMapping<'a>,
     device_pixels_per_css_pixel: f32,
     force_dark_applies: bool,
     time_origin: f64,
@@ -1393,7 +1393,7 @@ fn candidates_of(
 /// Updates which of the associated animations of `document` the compositor runs, replaces or throttles, and publishes
 /// the ones it runs with the visual context tree.
 pub(crate) fn update_compositor_animations(main_thread: &mut MainThread<'_>, document: NodeRef, read: &BegunRead) {
-    let document_host = layout_node_arena_host(document, true).expect("a document makes its host where it has none");
+    let document_host = host_of(document);
     let outcome = loop {
         let outcome = with_rooted_nodes(main_thread, |main_thread, nodes| {
             let observations = CompositorObservations::collect(main_thread, nodes, document);
@@ -1453,7 +1453,7 @@ fn select_compositor_animations<'a>(
         if document.cpp_flags().is_rendered() {
             viewport_mapping(main_thread, document_host, read, device_pixels_per_css_pixel)
         } else {
-            FfiViewportMapping::default()
+            LiveViewportMapping::default()
         }
     };
     let viewport_mapping = map_viewport(main_thread);
