@@ -22,6 +22,9 @@ interface HTMLElement : Element {
     [CEReactions] attribute DOMString autocapitalize;
     [CEReactions] attribute boolean autocorrect;
 
+    // scoped custom element registries
+    [CEReactions, Reflect=customelementregistry] attribute DOMString htmlCustomElementRegistry;
+
     [LegacyNullToEmptyString, CEReactions] attribute DOMString innerText;
     [LegacyNullToEmptyString, CEReactions] attribute DOMString outerText;
 
@@ -29,11 +32,10 @@ interface HTMLElement : Element {
 
     // The popover API
     undefined showPopover(optional ShowPopoverOptions options = {});
-    [ImplementedAs=hide_popover_for_bindings] undefined hidePopover();
+    undefined hidePopover();
     boolean togglePopover(optional (TogglePopoverOptions or boolean) options = {});
     [CEReactions] attribute DOMString? popover;
 
-    // FIXME: Should be `[CEReactions, Reflect, ReflectRange=(0, 8)]`
     [CEReactions, Reflect, ReflectRange=(0, 8)] attribute unsigned long headingOffset;
     [CEReactions, Reflect] attribute boolean headingReset;
 
@@ -92,7 +94,7 @@ enum InputMode {
 
 // https://html.spec.whatwg.org/multipage/interaction.html#elementcontenteditable
 interface mixin ElementContentEditable {
-    [CEReactions] attribute [FlyString] DOMString contentEditable;
+    [CEReactions] attribute DOMString contentEditable;
     [Reflect=enterkeyhint, Enumerated=EnterKeyHint, CEReactions] attribute DOMString enterKeyHint;
     readonly attribute boolean isContentEditable;
     [Reflect=inputmode, Enumerated=InputMode, CEReactions] attribute DOMString inputMode;

@@ -1,0 +1,6 @@
+still: Arrow, height undefined
+moved: Crosshair, height 80
+away: Arrow, height 60
+last frame presented by: clock
+box matches :hover after the task: false
+cursor after the task: Arrow

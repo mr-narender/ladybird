@@ -1,0 +1,48 @@
+<!doctype html>
+<script src="../include.js"></script>
+<script>
+    promiseTest(async () => {
+        // NB: Other copies of this test may run at the same time, so each loads an extension of its own.
+        const { id } = JSON.parse(await internals.loadTestExtension("unload"));
+        const server = httpTestServer();
+
+        const token = `pending-injection-${id}`;
+        const scriptUrl = new URL(
+            await server.createEcho("GET", `/pending-injection-script-${id}`, {
+                status: 200,
+                wait_for_unblock: token,
+                headers: { "Cache-Control": "no-store", "Content-Type": "text/javascript" },
+                body: "",
+            })
+        );
+        scriptUrl.hostname = "page.unload.localhost";
+        const pageUrl = new URL(
+            await server.createEcho("GET", `/pending-injection-page-${id}`, {
+                status: 200,
+                headers: { "Cache-Control": "no-store", "Content-Type": "text/html" },
+                body: `<!DOCTYPE html><script defer src="${scriptUrl.href}"><\/script><script>
+                    addEventListener("load", () => setTimeout(() => opener.postMessage(
+                        { page: "pending-injection", injected: document.documentElement.dataset.injected ?? "no" }, "*")));
+                <\/script>`,
+            })
+        );
+        pageUrl.hostname = "page.unload.localhost";
+
+        const queued = new Promise(resolve =>
+            addEventListener("message", event => {
+                if (event.data?.id === id && event.data.step === "queued") resolve(event.data.value);
+            })
+        );
+        const loaded = new Promise(resolve =>
+            addEventListener("message", event => {
+                if (event.data?.page === "pending-injection") resolve(event.data.injected);
+            })
+        );
+        const page = window.open(pageUrl.href);
+        println(`injection: ${await queued}`);
+        println(`unload: "${await internals.unloadExtension(id)}"`);
+        await fetch(`${server.baseURL}/unblock/${token}`);
+        println(`injected: ${await loaded}`);
+        page.close();
+    });
+</script>

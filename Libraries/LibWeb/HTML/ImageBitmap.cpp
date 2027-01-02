@@ -4,173 +4,300 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Checked.h>
+#include <AK/Debug.h>
 #include <AK/NonnullOwnPtr.h>
-#include <LibGC/Heap.h>
 #include <LibGfx/Bitmap.h>
-#include <LibJS/Runtime/ExternalMemory.h>
+#include <LibGfx/ColorSpace.h>
+#include <LibGfx/DecodedImageFrame.h>
 #include <LibWeb/HTML/ImageBitmap.h>
-#include <LibWeb/HTML/StructuredSerialize.h>
-#include <LibWeb/WebIDL/DOMException.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
+
+#if defined(AK_OS_LINUX)
+#    include <fcntl.h>
+#endif
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(ImageBitmap);
+static constexpr size_t shared_pixels_alignment = 64;
 
-[[nodiscard]] static WebIDL::ExceptionOr<NonnullRefPtr<Gfx::Bitmap>> create_bitmap_from_bitmap_data(JS::Realm& realm, Gfx::BitmapFormat const format, Gfx::AlphaType const alpha_type, int const width, int const height, size_t const pitch, ByteBuffer data)
+[[nodiscard]] static ErrorOr<void, StringView> validate_bitmap_layout(Gfx::BitmapFormat const format, Gfx::AlphaType const alpha_type, int const width, int const height)
 {
-    auto bitmap_data = TRY_OR_THROW_OOM(realm.vm(), try_make<ByteBuffer>(move(data)));
-    auto* pixels = bitmap_data->data();
-    return TRY_OR_THROW_OOM(realm.vm(), Gfx::Bitmap::create_wrapper(format, alpha_type, Gfx::IntSize(width, height), pitch, pixels, [bitmap_data = move(bitmap_data)] { }));
+    if (!Gfx::is_valid_bitmap_format(to_underlying(format)) || !Gfx::is_valid_alpha_type(to_underlying(alpha_type)))
+        return "Invalid ImageBitmap pixel format"sv;
+    Gfx::IntSize const size { width, height };
+    if (size.is_empty() || Gfx::Bitmap::size_would_overflow(format, size))
+        return "Invalid ImageBitmap dimensions"sv;
+    return {};
 }
 
-template<typename T, typename Encoder>
-static WebIDL::ExceptionOr<void> encode_bitmap_value(JS::Realm* realm, Encoder& encoder, T const& value)
+[[nodiscard]] static ErrorOr<NonnullRefPtr<Gfx::Bitmap const>, StringView> bitmap_borrowing_bitmap_data(Gfx::BitmapFormat const format, Gfx::AlphaType const alpha_type, int const width, int const height, size_t const pitch, ReadonlyBytes data)
 {
-    if constexpr (IsSame<Encoder, HTML::StructuredSerializeWriter>) {
-        encoder.encode(value);
-        return {};
-    } else {
-        return encode_or_throw_data_clone_error(*realm, encoder, value);
+    TRY(validate_bitmap_layout(format, alpha_type, width, height));
+    auto required_size = Checked<size_t> { pitch };
+    required_size *= static_cast<size_t>(height);
+    if (pitch < Gfx::Bitmap::minimum_pitch(width, format) || required_size.has_overflow() || required_size.value() > data.size())
+        return "Invalid ImageBitmap pixel buffer"sv;
+
+    // NB: The layout is validated above, so the wrapper is created.
+    NonnullRefPtr<Gfx::Bitmap const> bitmap = MUST(Gfx::Bitmap::create_wrapper(format, alpha_type, Gfx::IntSize(width, height), pitch, const_cast<u8*>(data.data())));
+    return bitmap;
+}
+
+enum class SerializedColorSpaceKind : u8 {
+    SRGB,
+    CICP,
+    ICCProfile,
+};
+
+struct SharedPixelsOfFrame {
+    Core::AnonymousBuffer shared_memory;
+    size_t offset_of_pixels { 0 };
+};
+
+[[nodiscard]] static ErrorOr<SharedPixelsOfFrame, StringView> shared_pixels_of_frame(ReceivedImageBitmapSharedPixels* received_shared_pixels, u32 const buffer_index, u64 const offset, Gfx::BitmapFormat const format, Gfx::AlphaType const alpha_type, int const width, int const height)
+{
+    TRY(validate_bitmap_layout(format, alpha_type, width, height));
+
+    if (!received_shared_pixels || buffer_index >= received_shared_pixels->buffers.size())
+        return "Invalid ImageBitmap shared pixels"sv;
+    auto buffer = received_shared_pixels->buffers[buffer_index];
+
+    auto const pitch = Gfx::Bitmap::minimum_pitch(width, format);
+    auto const pixel_size = Gfx::Bitmap::size_in_bytes(pitch, height);
+    Checked<u64> end = offset;
+    end += pixel_size;
+    if (offset % alignof(u32) != 0 || end.has_overflow() || end.value() > buffer.size())
+        return "Invalid ImageBitmap shared pixels"sv;
+
+    // NB: Validate resize protection before checking the backing size. A native sender can retain its descriptor
+    //     and truncate an unsealed buffer after the size check, faulting any process that accesses its pixels.
+#if defined(AK_OS_LINUX)
+    auto const seals = fcntl(buffer.fd(), F_GET_SEALS);
+    if (seals < 0 || (seals & (F_SEAL_SHRINK | F_SEAL_GROW)) != (F_SEAL_SHRINK | F_SEAL_GROW))
+        return "Unsealed ImageBitmap shared pixels"sv;
+    if (buffer.validate_backing_size().is_error())
+        return "Invalid ImageBitmap shared pixels"sv;
+    return SharedPixelsOfFrame { move(buffer), static_cast<size_t>(offset) };
+#else
+    // NB: Without resize seals, snapshot the buffer through an operation that reports truncation instead of faulting.
+    //     Every bitmap in the buffer reads from the one snapshot. Copying the entire shared buffer for every bitmap
+    //     would make batch transfers quadratic, and a snapshot of each bitmap would keep a descriptor for each.
+    auto& snapshot = received_shared_pixels->snapshots_of_buffers_without_resize_seals[buffer_index];
+    if (!snapshot.has_value()) {
+        auto snapshot_or_error = buffer.snapshot();
+        if (snapshot_or_error.is_error())
+            return "Failed to snapshot ImageBitmap shared pixels"sv;
+        snapshot = snapshot_or_error.release_value();
     }
+    return SharedPixelsOfFrame { *snapshot, static_cast<size_t>(offset) };
+#endif
 }
 
-template<typename Encoder>
-static WebIDL::ExceptionOr<void> serialize_bitmap(JS::Realm* realm, Encoder& encoder, RefPtr<Gfx::Bitmap> const& bitmap)
+size_t ImageBitmap::shared_pixels_size(Gfx::DecodedImageFrame const& frame)
 {
-    TRY(encode_bitmap_value(realm, encoder, bitmap != nullptr));
-    if (!bitmap)
-        return {};
-
-    TRY(encode_bitmap_value(realm, encoder, bitmap->width()));
-    TRY(encode_bitmap_value(realm, encoder, bitmap->height()));
-    TRY(encode_bitmap_value(realm, encoder, static_cast<u64>(bitmap->pitch())));
-    TRY(encode_bitmap_value(realm, encoder, bitmap->format()));
-    TRY(encode_bitmap_value(realm, encoder, bitmap->alpha_type()));
-    TRY(encode_bitmap_value(realm, encoder, ReadonlyBytes { bitmap->scanline_u8(0), bitmap->data_size() }));
-    return {};
+    auto const tightly_packed_size = Gfx::Bitmap::size_in_bytes(Gfx::Bitmap::minimum_pitch(frame.width(), frame.format()), frame.height());
+    return round_up_to_power_of_two(tightly_packed_size, shared_pixels_alignment);
 }
 
-template<typename Decoder>
-[[nodiscard]] static WebIDL::ExceptionOr<RefPtr<Gfx::Bitmap>> deserialize_bitmap(JS::Realm& realm, Decoder& decoder)
+// Hands a decoded frame over to the Rust implementation, which takes it over, or null and the message of the
+// "DataCloneError" DOMException to throw.
+static Gfx::DecodedImageFrame* frame_to_hand_over(ErrorOr<Gfx::DecodedImageFrame, StringView> frame, ReadonlyBytes& error)
 {
-    auto const has_bitmap = TRY(decode_or_throw_data_clone_error<bool>(realm, decoder));
-    if (!has_bitmap)
+    if (frame.is_error()) {
+        error = frame.error().bytes();
         return nullptr;
-    auto const width = TRY(decode_or_throw_data_clone_error<int>(realm, decoder));
-    auto const height = TRY(decode_or_throw_data_clone_error<int>(realm, decoder));
-    auto const pitch = TRY(decode_or_throw_data_clone_error<size_t>(realm, decoder));
-    auto const format = TRY(decode_or_throw_data_clone_error<Gfx::BitmapFormat>(realm, decoder));
-    auto const alpha_type = TRY(decode_or_throw_data_clone_error<Gfx::AlphaType>(realm, decoder));
-    auto data = TRY(decode_or_throw_data_clone_error<ByteBuffer>(realm, decoder));
-    return TRY(create_bitmap_from_bitmap_data(realm, format, alpha_type, width, height, pitch, move(data)));
+    }
+    return new Gfx::DecodedImageFrame(frame.release_value());
 }
 
-GC::Ref<ImageBitmap> ImageBitmap::create()
+static StringView message_for_serialization_error(AK::Error const& error)
 {
-    return GC::Heap::the().allocate<ImageBitmap>();
+    dbgln_if(STRUCTURED_SERIALIZE_DEBUG, "Rejecting structured serialized data: {}", error);
+    return "Unable to process structured serialized data"sv;
 }
 
-ImageBitmap::ImageBitmap() = default;
+extern "C" {
 
-ImageBitmap::~ImageBitmap() = default;
+// Defined in Bindings/Rust/src/html/exports.rs.
+void* web_image_bitmap_create(Gfx::DecodedImageFrame const* frame);
+u32 web_image_bitmap_width(void const* image_bitmap);
+u32 web_image_bitmap_height(void const* image_bitmap);
+bool web_image_bitmap_is_detached(void const* image_bitmap);
+void web_image_bitmap_close(void* image_bitmap);
+Gfx::DecodedImageFrame const* web_image_bitmap_frame(void const* image_bitmap);
 
-size_t ImageBitmap::external_memory_size() const
+// The color space of a frame, which the serialization steps of Bindings/Rust/src/html/image_bitmap.rs write and their
+// deserialization steps read. The bytes of an ICC profile that C++ hands over borrow from the frame.
+struct FrameColorSpace {
+    u8 kind { 0 };
+    u8 color_primaries { 0 };
+    u8 transfer_characteristics { 0 };
+    float maximum_content_light_level { 0 };
+    u8 const* icc_profile { nullptr };
+    size_t icc_profile_size { 0 };
+};
+
+// The bitmap data that the deserialization steps of Bindings/Rust/src/html/image_bitmap.rs read, which a frame is
+// created from.
+struct FramePixels {
+    i32 width { 0 };
+    i32 height { 0 };
+    u64 pitch { 0 };
+    i32 format { 0 };
+    i32 alpha_type { 0 };
+    u8 const* data { nullptr };
+    size_t data_size { 0 };
+    FrameColorSpace color_space;
+};
+
+// What Bindings/Rust/src/html/image_bitmap.rs asks of C++, which owns the encoding of the pixels of a transferred
+// frame: a frame that it is handed over is a Gfx::DecodedImageFrame allocated with new, or null for none.
+void web_image_bitmap_frame_color_space(Gfx::DecodedImageFrame const*, FrameColorSpace*);
+Gfx::DecodedImageFrame* web_image_bitmap_create_frame(FramePixels const*, ReadonlyBytes* error);
+bool web_image_bitmap_copy_to_shared_pixels(ImageBitmapSharedPixels*, Gfx::DecodedImageFrame const*, u32* buffer_index, u64* offset);
+Gfx::DecodedImageFrame* web_image_bitmap_create_frame_from_shared_pixels(ReceivedImageBitmapSharedPixels*, u32 buffer_index, u64 offset, FramePixels const*, ReadonlyBytes* error);
+
+// NB: The Rust side names these values by their underlying values.
+static_assert(to_underlying(Gfx::BitmapFormat::BGRx8888) == 1);
+static_assert(to_underlying(Gfx::BitmapFormat::BGRA8888) == 2);
+static_assert(to_underlying(Gfx::BitmapFormat::RGBx8888) == 3);
+static_assert(to_underlying(Gfx::BitmapFormat::RGBA8888) == 4);
+static_assert(to_underlying(Gfx::AlphaType::Premultiplied) == 0);
+static_assert(to_underlying(Gfx::AlphaType::Unpremultiplied) == 1);
+static_assert(to_underlying(SerializedColorSpaceKind::SRGB) == 0);
+static_assert(to_underlying(SerializedColorSpaceKind::CICP) == 1);
+static_assert(to_underlying(SerializedColorSpaceKind::ICCProfile) == 2);
+
+void web_image_bitmap_frame_color_space(Gfx::DecodedImageFrame const* frame, FrameColorSpace* color_space)
 {
-    auto size = Base::external_memory_size();
-    if (m_bitmap)
-        size = JS::saturating_add_external_memory_size(size, m_bitmap->data_size());
-    return size;
+    frame->color_space().data().visit(
+        [&](Empty) {
+            color_space->kind = to_underlying(SerializedColorSpaceKind::SRGB);
+        },
+        [&](Gfx::ColorSpace::CICP const& cicp) {
+            color_space->kind = to_underlying(SerializedColorSpaceKind::CICP);
+            color_space->color_primaries = to_underlying(cicp.color_primaries);
+            color_space->transfer_characteristics = to_underlying(cicp.transfer_characteristics);
+            color_space->maximum_content_light_level = cicp.maximum_content_light_level;
+        },
+        [&](NonnullRefPtr<Gfx::ColorSpace::ICCProfile const> const& icc_profile) {
+            color_space->kind = to_underlying(SerializedColorSpaceKind::ICCProfile);
+            color_space->icc_profile = icc_profile->bytes().data();
+            color_space->icc_profile_size = icc_profile->bytes().size();
+        });
 }
 
-// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#the-imagebitmap-interface:serialization-steps
-WebIDL::ExceptionOr<void> ImageBitmap::serialization_steps(HTML::StructuredSerializeWriter& serialized, bool, HTML::SerializationMemory&)
+[[nodiscard]] static ErrorOr<Gfx::ColorSpace> color_space_from(FrameColorSpace const& color_space)
 {
-    // FIXME: 1. If value's origin-clean flag is not set, then throw a "DataCloneError" DOMException.
-
-    // 2. Set serialized.[[BitmapData]] to a copy of value's bitmap data.
-    TRY(serialize_bitmap(nullptr, serialized, m_bitmap));
-
-    return {};
+    switch (static_cast<SerializedColorSpaceKind>(color_space.kind)) {
+    case SerializedColorSpaceKind::SRGB:
+        return Gfx::ColorSpace {};
+    case SerializedColorSpaceKind::CICP: {
+        auto color_primaries = Media::color_primaries_from_code_point(color_space.color_primaries);
+        auto transfer_characteristics = Media::transfer_characteristics_from_code_point(color_space.transfer_characteristics);
+        return Gfx::ColorSpace::from_cicp({ color_primaries, transfer_characteristics, Media::MatrixCoefficients::Identity, Media::VideoFullRangeFlag::Full }, color_space.maximum_content_light_level);
+    }
+    case SerializedColorSpaceKind::ICCProfile: {
+        auto icc_bytes = TRY(ByteBuffer::copy(color_space.icc_profile, color_space.icc_profile_size));
+        return Gfx::ColorSpace::from_icc_bytes(icc_bytes);
+    }
+    }
+    return Error::from_string_literal("Invalid ImageBitmap color space");
 }
 
-// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#the-imagebitmap-interface:deserialization-steps
-WebIDL::ExceptionOr<void> ImageBitmap::deserialization_steps(JS::Realm& realm, HTML::StructuredSerializeReader& serialized, HTML::DeserializationMemory&)
+Gfx::DecodedImageFrame* web_image_bitmap_create_frame(FramePixels const* pixels, ReadonlyBytes* error)
 {
-    // 1. Set value's bitmap data to serialized.[[BitmapData]].
-    set_bitmap(TRY(deserialize_bitmap(realm, serialized)));
-
-    return {};
+    auto frame = [&]() -> ErrorOr<Gfx::DecodedImageFrame, StringView> {
+        auto bitmap = TRY(bitmap_borrowing_bitmap_data(static_cast<Gfx::BitmapFormat>(pixels->format), static_cast<Gfx::AlphaType>(pixels->alpha_type), pixels->width, pixels->height, pixels->pitch, { pixels->data, pixels->data_size }));
+        auto color_space = color_space_from(pixels->color_space);
+        if (color_space.is_error())
+            return message_for_serialization_error(color_space.release_error());
+        auto frame = Gfx::DecodedImageFrame::create(*bitmap, color_space.release_value());
+        if (frame.is_error())
+            return message_for_serialization_error(frame.release_error());
+        return frame.release_value();
+    }();
+    return frame_to_hand_over(move(frame), *error);
 }
 
-// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#the-imagebitmap-interface:transfer-steps
-WebIDL::ExceptionOr<void> ImageBitmap::transfer_steps(JS::Realm& realm, HTML::TransferDataEncoder& data_holder)
+// AD-HOC: Copies the pixels of the frame to the shared memory of a transfer, if there is room for them there, and
+//         returns where they are.
+bool web_image_bitmap_copy_to_shared_pixels(ImageBitmapSharedPixels* shared_pixels, Gfx::DecodedImageFrame const* frame, u32* buffer_index, u64* offset)
 {
-    // FIXME: 1. If value's origin-clean flag is not set, then throw a "DataCloneError" DOMException.
-
-    // 2. Set dataHolder.[[BitmapData]] to value's bitmap data.
-    TRY(serialize_bitmap(&realm, data_holder, m_bitmap));
-
-    // 3. Unset value's bitmap data.
-    m_bitmap = nullptr;
-
-    return {};
+    if (!shared_pixels || ImageBitmap::shared_pixels_size(*frame) > shared_pixels->buffer.size() - shared_pixels->used_size)
+        return false;
+    // NB: The receiver reads the rows as tightly packed, which the rows of the frame need not be.
+    auto const row_size = Gfx::Bitmap::minimum_pitch(frame->width(), frame->format());
+    auto const pixels = frame->pixels();
+    auto* destination = shared_pixels->buffer.data<u8>() + shared_pixels->used_size;
+    for (int y = 0; y < frame->height(); ++y)
+        __builtin_memcpy(destination + static_cast<size_t>(y) * row_size, pixels.offset(static_cast<size_t>(y) * frame->pitch()), row_size);
+    *buffer_index = shared_pixels->buffer_index;
+    *offset = shared_pixels->used_size;
+    shared_pixels->used_size += ImageBitmap::shared_pixels_size(*frame);
+    return true;
 }
 
-// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#the-imagebitmap-interface:transfer-receiving-steps
-WebIDL::ExceptionOr<void> ImageBitmap::transfer_receiving_steps(JS::Realm& realm, HTML::TransferDataDecoder& data_holder)
+// AD-HOC: A frame over the pixels at the offset of the shared memory of a transfer, as the transfer steps of
+//         Bindings/Rust/src/html/image_bitmap.rs place them there. The values of the bitmap and the color space are in
+//         the pixels, whose bytes are unused.
+Gfx::DecodedImageFrame* web_image_bitmap_create_frame_from_shared_pixels(ReceivedImageBitmapSharedPixels* received_shared_pixels, u32 buffer_index, u64 offset, FramePixels const* pixels, ReadonlyBytes* error)
 {
-    // 1. Set value's bitmap data to dataHolder.[[BitmapData]].
-    set_bitmap(TRY(deserialize_bitmap(realm, data_holder)));
-
-    return {};
+    auto frame = [&]() -> ErrorOr<Gfx::DecodedImageFrame, StringView> {
+        auto format = static_cast<Gfx::BitmapFormat>(pixels->format);
+        auto alpha_type = static_cast<Gfx::AlphaType>(pixels->alpha_type);
+        auto shared_pixels = TRY(shared_pixels_of_frame(received_shared_pixels, buffer_index, offset, format, alpha_type, pixels->width, pixels->height));
+        auto color_space = color_space_from(pixels->color_space);
+        if (color_space.is_error())
+            return message_for_serialization_error(color_space.release_error());
+        auto frame = Gfx::DecodedImageFrame::create_over_shared_memory(move(shared_pixels.shared_memory), shared_pixels.offset_of_pixels, { pixels->width, pixels->height }, format, alpha_type, color_space.release_value());
+        if (frame.is_error())
+            return message_for_serialization_error(frame.release_error());
+        return frame.release_value();
+    }();
+    return frame_to_hand_over(move(frame), *error);
+}
 }
 
-HTML::TransferType ImageBitmap::primary_interface() const
+GC::Ref<ImageBitmap> ImageBitmap::create(RefPtr<Gfx::Bitmap const> bitmap)
 {
-    return TransferType::ImageBitmap;
+    Optional<Gfx::DecodedImageFrame> frame;
+    if (bitmap) {
+        if (auto frame_or_error = Gfx::DecodedImageFrame::create(*bitmap); !frame_or_error.is_error())
+            frame = frame_or_error.release_value();
+    }
+    return create(move(frame));
 }
 
-// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-imagebitmap-width
+GC::Ref<ImageBitmap> ImageBitmap::create(Optional<Gfx::DecodedImageFrame> frame)
+{
+    auto* image_bitmap = web_image_bitmap_create(frame.has_value() ? &frame.value() : nullptr);
+    return GC::Ref { *static_cast<ImageBitmap*>(image_bitmap) };
+}
+
 WebIDL::UnsignedLong ImageBitmap::width() const
 {
-    // 1. If this's [[Detached]] internal slot's value is true, then return 0.
-    if (is_detached())
-        return 0;
-    // 2. Return this's width, in CSS pixels.
-    return m_width;
+    return web_image_bitmap_width(this);
 }
 
-// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-imagebitmap-height
 WebIDL::UnsignedLong ImageBitmap::height() const
 {
-    // 1. If this's [[Detached]] internal slot's value is true, then return 0.
-    if (is_detached())
-        return 0;
-    // 2. Return this's height, in CSS pixels.
-    return m_height;
+    return web_image_bitmap_height(this);
 }
 
-// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-imagebitmap-close
+bool ImageBitmap::is_detached() const
+{
+    return web_image_bitmap_is_detached(this);
+}
+
 void ImageBitmap::close()
 {
-    // 1. Set this's [[Detached]] internal slot value to true.
-    set_detached(true);
-
-    // 2. Unset this's bitmap data.
-    m_bitmap = nullptr;
+    web_image_bitmap_close(this);
 }
 
-void ImageBitmap::set_bitmap(RefPtr<Gfx::Bitmap> bitmap)
+Gfx::DecodedImageFrame const* ImageBitmap::frame() const
 {
-    m_bitmap = move(bitmap);
-    m_width = m_bitmap ? m_bitmap->width() : 0;
-    m_height = m_bitmap ? m_bitmap->height() : 0;
-}
-
-Gfx::Bitmap* ImageBitmap::bitmap() const
-{
-    return m_bitmap.ptr();
+    return web_image_bitmap_frame(this);
 }
 
 }

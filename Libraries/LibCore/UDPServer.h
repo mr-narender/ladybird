@@ -13,6 +13,7 @@
 #include <LibCore/EventReceiver.h>
 #include <LibCore/Export.h>
 #include <LibCore/Forward.h>
+#include <LibCore/Handle.h>
 #include <LibCore/SocketAddress.h>
 
 namespace Core {
@@ -22,18 +23,15 @@ class CORE_API UDPServer : public EventReceiver {
 public:
     virtual ~UDPServer() override;
 
-    bool is_bound() const { return m_bound; }
-
     bool bind(IPv4Address const& address, u16 port);
     ErrorOr<ByteBuffer> receive(size_t size, sockaddr_in& from);
     ErrorOr<ByteBuffer> receive(size_t size);
 
     ErrorOr<size_t> send(ReadonlyBytes, sockaddr_in const& to);
 
-    Optional<IPv4Address> local_address() const;
     Optional<u16> local_port() const;
 
-    int fd() const { return m_fd; }
+    SocketHandle const& handle() const { return m_socket; }
 
     Function<void()> on_ready_to_receive;
 
@@ -41,7 +39,7 @@ protected:
     UDPServer();
 
 private:
-    int m_fd { -1 };
+    SocketHandle m_socket;
     bool m_bound { false };
     RefPtr<Notifier> m_notifier;
 };

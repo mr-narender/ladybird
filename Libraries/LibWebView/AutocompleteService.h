@@ -12,6 +12,7 @@
 #include <AK/Mutex.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/Optional.h>
+#include <AK/OwnPtr.h>
 #include <AK/RefCounted.h>
 #include <AK/String.h>
 #include <AK/Vector.h>
@@ -20,6 +21,8 @@
 #include <LibThreading/Thread.h>
 #include <LibWebView/Autocomplete.h>
 #include <LibWebView/Export.h>
+#include <LibWebView/ExtensionPlaces.h>
+#include <LibWebView/HistoryStore.h>
 
 namespace WebView {
 
@@ -41,10 +44,17 @@ public:
     ClientID register_client(OnQueryComplete);
     void unregister_client(ClientID);
 
-    void query(ClientID, AutocompleteQueryID, String, size_t max_suggestions);
+    void query(ClientID, AutocompleteQueryID, String, size_t max_suggestions, Vector<AutocompleteSuggestion> additional_suggestions = {});
     void cancel(ClientID);
-    void update_bookmarks(Vector<AutocompleteBookmark>);
     void record_engagement(OmniboxEngagement);
+    HistoryStore::Removal remove_history_entry(HistoryStore&, URL::URL const&, RemoveHistoryEntryEngagements);
+    ErrorOr<Vector<String>> forget_history_site(HistoryStore&, URL::URL const&);
+    bool clear_history_since(HistoryStore&, UnixDateTime);
+
+    // Finds the pages of the history that extensions search for, see ExtensionPlaces.h, and calls on_complete with them
+    // on the main thread, or with no value when this service has no connection to the history database.
+    using OnHistorySearchComplete = Function<void(Optional<ErrorOr<Vector<HistoryEntry>>>)>;
+    void search_history(ExtensionHistorySearch, OnHistorySearchComplete on_complete);
 
 private:
     struct Client final : public RefCounted<Client> {
@@ -62,9 +72,11 @@ private:
         AutocompleteQueryID query_id { 0 };
         String input;
         size_t max_suggestions { 0 };
+        Vector<AutocompleteSuggestion> additional_suggestions;
     };
 
     intptr_t worker_main(Optional<ByteString> history_database_directory);
+    void write_pending_engagements(HistoryStore&);
     void deliver(Query const&, Vector<AutocompleteSuggestion>);
     bool query_is_current(Query const&);
 
@@ -72,12 +84,24 @@ private:
     HashMap<ClientID, NonnullRefPtr<Client>> m_clients;
     ClientID m_next_client_id { 0 };
 
+    // Serialize history removal with taking and writing the batch, without blocking the UI on a history search.
+    // Also protects the in-memory fallback. Take this before m_worker_mutex when both are needed.
+    Mutex m_engagement_write_mutex;
+    OwnPtr<HistoryStore> m_transient_engagements;
+
     Mutex m_worker_mutex;
     ConditionVariable m_worker_condition { m_worker_mutex };
     HashMap<ClientID, Query> m_active_queries;
     Vector<Query> m_pending_queries;
-    Optional<Vector<AutocompleteBookmark>> m_pending_bookmarks;
     Vector<OmniboxEngagement> m_pending_engagements;
+    struct HistorySearch {
+        ExtensionHistorySearch search;
+        OnHistorySearchComplete on_complete;
+        bool was_interrupted { false };
+    };
+    Vector<HistorySearch> m_pending_history_searches;
+    bool m_running_interruptible_history_search { false };
+    bool m_history_search_was_interrupted { false };
     Optional<ClientID> m_running_query_client_id;
     Database::Database* m_interruptible_database { nullptr };
     bool m_stopping { false };

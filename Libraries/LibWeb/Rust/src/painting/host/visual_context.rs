@@ -4,49 +4,28 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::css::easing::FfiEasingDescriptor;
-use crate::css::ffi_support::FfiUtf16View;
-use crate::layout::used_values;
+use crate::layout::svg_formatting_context::FfiSvgNumberPercentage;
 use crate::layout::used_values::OptionalCssPixelRect;
 use libgfx_rust::filter::Filter;
 use libgfx_rust::{Color, CompositingAndBlendingOperator, IntRect, InterpolationColorSpace};
-use std::ffi::c_void;
 
 pub use crate::painting::visual_context::ffi_types::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How much of the visual context tree an update walks, in increasing order: the dirty boxes, every
+/// box into the kept tree, or every box into a fresh tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
-pub enum FfiVisualContextBoxDirtyKind {
-    StyleValueChange,
-    StyleStructuralChange,
-    ScrollableOverflowFlipped,
+pub enum VisualContextUpdateScope {
+    #[default]
+    DirtyPath,
+    EveryBox,
+    FreshTree,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum FfiVisualContextGlobalRebuildReason {
-    FirstBuild,
-    DocumentWideStructuralChange,
-    FilterResourcesChanged,
-    ForcedForTesting,
-    CanonicalDumpRequested,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum FfiVisualContextBoxNodeList {
-    SpatialNodes,
-    ClipNodes,
-    EffectNodes,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-#[repr(C)]
-pub struct FfiVisualContextUpdateOutcome {
-    pub performed_full_build: bool,
-    pub structural_epoch_changed: bool,
-    pub requires_display_list_recording: bool,
-    pub structural_epoch: u64,
+impl VisualContextUpdateScope {
+    pub fn rebuilds_every_box(self) -> bool {
+        self != Self::DirtyPath
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -109,32 +88,67 @@ pub struct SvgFilterPrimitiveValues {
     pub seed: f32,
     pub stitch_tile_width: f32,
     pub stitch_tile_height: f32,
+    /// feTurbulence: whether `stitchTiles` is `stitch`.
+    pub turbulence_stitches_tiles: bool,
     /// feDisplacementMap: the scale and the channel selector constants.
     pub scale: f32,
     pub x_channel_selector: u16,
     pub y_channel_selector: u16,
     pub image_src_rect: IntRect,
+    /// feImage: the image's natural size, zero along an axis where it has none.
+    pub image_natural_width: f32,
+    pub image_natural_height: f32,
+    /// feImage: how the image fits its subregion, in the encoding of its `preserveAspectRatio`
+    /// attribute facts.
+    pub image_preserve_aspect_ratio_align: u8,
+    pub image_preserve_aspect_ratio_meet_or_slice: u8,
+    /// The primitive's `x`, `y`, `width` and `height`, in `primitiveUnits`, each of them only where
+    /// [`Self::subregion_specified`] has its bit set.
+    pub subregion_x: FfiSvgNumberPercentage,
+    pub subregion_y: FfiSvgNumberPercentage,
+    pub subregion_width: FfiSvgNumberPercentage,
+    pub subregion_height: FfiSvgNumberPercentage,
+    /// Which of the subregion attributes the primitive specifies: x, y, width and height, from the
+    /// lowest bit up.
+    pub subregion_specified: u8,
 }
 
-/// One primitive of an SVG `<filter>` as the host flattens it: its values, and the names, lists
-/// and tables it borrows from the element for the duration of one push.
-#[derive(Clone, Copy)]
+pub(crate) const SUBREGION_SPECIFIES_X: u8 = 1 << 0;
+pub(crate) const SUBREGION_SPECIFIES_Y: u8 = 1 << 1;
+pub(crate) const SUBREGION_SPECIFIES_WIDTH: u8 = 1 << 2;
+pub(crate) const SUBREGION_SPECIFIES_HEIGHT: u8 = 1 << 3;
+
+/// The attribute facts of an SVG `<filter>` element itself: its filter region and the units its
+/// region and its primitives' lengths are in.
+// https://drafts.csswg.org/filter-effects-1/#FilterEffectsRegion
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
-pub struct FfiSvgFilterPrimitive {
-    pub values: SvgFilterPrimitiveValues,
-    pub in1: FfiUtf16View,
-    pub in2: FfiUtf16View,
-    pub result: FfiUtf16View,
-    /// feMerge: the `in` of each feMergeNode child.
-    pub merge_inputs: *const FfiUtf16View,
-    pub merge_input_count: usize,
-    /// feColorMatrix: the parsed `values` list.
-    pub color_matrix_values: *const f32,
-    pub color_matrix_value_count: usize,
-    /// feComponentTransfer: 256-entry lookup tables for A, R, G and B, null where the channel has no
-    /// transfer function.
-    pub component_transfer_tables: [*const u8; 4],
-    pub image_frame: *const c_void,
+pub struct FfiSvgFilterRegion {
+    pub filter_units_are_object_bounding_box: bool,
+    pub primitive_units_are_object_bounding_box: bool,
+    pub x: FfiSvgNumberPercentage,
+    pub y: FfiSvgNumberPercentage,
+    pub width: FfiSvgNumberPercentage,
+    pub height: FfiSvgNumberPercentage,
+}
+
+impl Default for FfiSvgFilterRegion {
+    // https://drafts.csswg.org/filter-effects-1/#element-attrdef-filter-x
+    // If the attribute is not specified, the effect is as if a value of -10% were specified.
+    fn default() -> Self {
+        let percentage = |value| FfiSvgNumberPercentage {
+            value,
+            is_percentage: true,
+        };
+        Self {
+            filter_units_are_object_bounding_box: true,
+            primitive_units_are_object_bounding_box: false,
+            x: percentage(-0.1),
+            y: percentage(-0.1),
+            width: percentage(1.2),
+            height: percentage(1.2),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -146,131 +160,13 @@ pub(crate) struct ResolvedSvgFilter {
     pub svg_filter_bounds: OptionalCssPixelRect,
 }
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct FfiVisualContextHostCallbacks {
-    pub context: *mut c_void,
-    pub tree_inputs: unsafe extern "C" fn(*mut c_void) -> FfiVisualContextTreeInputs,
-    pub scroll_offset: unsafe extern "C" fn(*mut c_void, *mut c_void) -> used_values::FfiCssPixelPoint,
-    pub node_identity: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i64,
-}
-
-impl FfiVisualContextHostCallbacks {
-    pub(crate) fn tree_inputs(&self) -> FfiVisualContextTreeInputs {
-        // SAFETY: The C++ host answers synchronously.
-        unsafe { (self.tree_inputs)(self.context) }
-    }
-    pub(crate) fn node_identity(&self, layout_node_shell: *mut c_void) -> i64 {
-        // SAFETY: The C++ host answers synchronously from a live layout node shell.
-        unsafe { (self.node_identity)(self.context, layout_node_shell) }
-    }
-    pub(crate) fn scroll_offset(&self, layout_node_shell: *mut c_void) -> used_values::FfiCssPixelPoint {
-        // SAFETY: The C++ host answers synchronously from a live layout node shell.
-        unsafe { (self.scroll_offset)(self.context, layout_node_shell) }
-    }
-}
-
-/// Whether a keyframe gives a property a value of its own, takes the target's underlying style
-/// for it, or leaves it out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum FfiCompositorKeyframeValueState {
-    Absent,
-    UsesUnderlyingStyle,
-    Present,
-}
-
-/// One keyframe of an effect as the compositor animation builder reads it. The values themselves
-/// are resolved through the host on demand; the keyframe only says which properties it carries.
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct FfiCompositorAnimationKeyframe {
-    pub offset: f64,
-    pub easing: FfiEasingDescriptor,
-    /// An easing the main thread could not describe keeps the effect off the compositor.
-    pub easing_is_supported: bool,
-    pub composite_is_replace: bool,
-    pub opacity: FfiCompositorKeyframeValueState,
-    pub background_color: FfiCompositorKeyframeValueState,
-    pub filter: FfiCompositorKeyframeValueState,
-    pub translate: FfiCompositorKeyframeValueState,
-    pub rotate: FfiCompositorKeyframeValueState,
-    pub scale: FfiCompositorKeyframeValueState,
-    pub transform: FfiCompositorKeyframeValueState,
-}
-
-/// The timing of an effect at the moment the main thread anchored it to the monotonic clock.
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct FfiCompositorAnimationTiming {
-    pub monotonic_time_at_anchor_ns: i64,
-    pub local_time_at_anchor_ms: f64,
-    pub playback_rate: f64,
-    pub start_delay_ms: f64,
-    pub iteration_duration_ms: f64,
-    pub iteration_count: f64,
-    pub iteration_start: f64,
-    pub playback_direction: FfiVisualAnimationPlaybackDirection,
-    pub fill_mode: FfiVisualAnimationFillMode,
-    pub easing: FfiEasingDescriptor,
-}
-
 pub const TARGETED_TRANSFORM_PROPERTY_TRANSLATE: u8 = 1;
 pub const TARGETED_TRANSFORM_PROPERTY_ROTATE: u8 = 2;
 pub const TARGETED_TRANSFORM_PROPERTY_SCALE: u8 = 4;
 pub const TARGETED_TRANSFORM_PROPERTY_TRANSFORM: u8 = 8;
 
-/// What the builder needs from an effect to build the compositor animation of one target kind, once
-/// the main thread has found the effect eligible.
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct FfiCompositorAnimationRequest {
-    pub target_kind: FfiVisualAnimationTargetKind,
-    /// The target's box, whose visual context nodes the animation drives.
-    pub layout_node: crate::layout::node_data::NodeSlotId,
-    pub timing: FfiCompositorAnimationTiming,
-    pub keyframes: *const FfiCompositorAnimationKeyframe,
-    pub keyframe_count: usize,
-    /// The identity of the effect's keyframe set and the versions of the style it resolves against;
-    /// the builder keeps the values it lowered while these stay the same.
-    pub key_frame_set_identity: u64,
-    pub target_style_generation: u64,
-    pub style_environment_version: u64,
-    /// The box transform percentages resolve against, in CSS pixels; zero for the other kinds.
-    pub reference_box_width: f32,
-    pub reference_box_height: f32,
-    pub device_pixels_per_css_pixel: f32,
-    /// The transform-family properties the effect targets, as TARGETED_TRANSFORM_PROPERTY flags.
-    pub targeted_transform_properties: u8,
-    /// Whether the effect targets the transform property and nothing else.
-    pub targets_only_transform: bool,
-}
-
-/// What the builder asks the main thread for while lowering keyframe values.
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct FfiCompositorAnimationHost {
-    pub context: *mut std::ffi::c_void,
-    /// The keyframe's value of the property, resolved and absolutized for the target, as a
-    /// retained style value; null when it resolves to nothing usable. With
-    /// `uses_underlying_style` set, the target's computed value without animations instead.
-    pub resolved_keyframe_value: unsafe extern "C" fn(
-        context: *mut std::ffi::c_void,
-        keyframe_index: usize,
-        property_id: u16,
-        uses_underlying_style: bool,
-    ) -> *const std::ffi::c_void,
-    /// The color a resolved color value names for the target; false when it names none.
-    pub resolve_color: unsafe extern "C" fn(
-        context: *mut std::ffi::c_void,
-        value: *const std::ffi::c_void,
-        color: *mut libgfx_rust::Color,
-    ) -> bool,
-}
-
 #[derive(Clone, Copy, Debug, Default)]
-#[repr(C)]
-pub struct FfiCompositorAnimationBuildOutcome {
+pub struct CompositorAnimationBuildOutcome {
     /// The animation is built and waits with the effect's other pending animations.
     pub built: bool,
     /// The animation was valid but the target owns no node of the kind it drives yet.

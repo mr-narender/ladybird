@@ -1,0 +1,34 @@
+[package]
+name = "libcore_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+ak = { path = "../../../AK/Rust" }
+ladybird_allocator = { path = "../../RustAllocator", optional = true }
+rustc-demangle = { version = "0.1", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
+
+[features]
+default = []
+# The extern "C" interface of the crate, for LibCore's copy of it alone.
+ffi = ["dep:ladybird_allocator", "dep:rustc-demangle"]
+# Helpers with which the unit tests of dependent crates wait for an event loop.
+test-support = []
+
+[lints]
+workspace = true

@@ -1,6 +1,26 @@
 {
+  "-libweb-html-document": {
+    "argument": ""
+  },
+  "-libweb-list-box": {
+    "argument": "",
+    "style-engine-state": true
+  },
+  "-webkit-any-link": {
+    "legacy-alias-for": "any-link"
+  },
   "-webkit-autofill": {
     "legacy-alias-for": "autofill"
+  },
+  "-webkit-full-screen": {
+    "legacy-alias-for": "fullscreen"
+  },
+  "active-view-transition": {
+    "argument": "",
+    "style-engine-state": true
+  },
+  "active-view-transition-type": {
+    "argument": "<view-transition-type>#"
   },
   "active": {
     "argument": "",
@@ -21,6 +41,9 @@
   "checked": {
     "argument": "",
     "style-engine-state": true
+  },
+  "current": {
+    "argument": ""
   },
   "default": {
     "argument": "",
@@ -73,6 +96,9 @@
   "has": {
     "argument": "<relative-selector-list>"
   },
+  "has-text": {
+    "argument": "<string>"
+  },
   "heading": {
     "argument": "<level>#?"
   },
@@ -83,7 +109,14 @@
   "host": {
     "argument": "<compound-selector>?"
   },
+  "host-context": {
+    "argument": "<compound-selector>"
+  },
   "hover": {
+    "argument": "",
+    "style-engine-state": true
+  },
+  "in-range": {
     "argument": "",
     "style-engine-state": true
   },
@@ -160,11 +193,19 @@
     "argument": "",
     "style-engine-state": true
   },
+  "out-of-range": {
+    "argument": "",
+    "style-engine-state": true
+  },
   "popover-open": {
     "argument": "",
     "style-engine-state": true
   },
   "paused": {
+    "argument": "",
+    "style-engine-state": true
+  },
+  "picture-in-picture": {
     "argument": "",
     "style-engine-state": true
   },

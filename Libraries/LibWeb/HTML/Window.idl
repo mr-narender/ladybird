@@ -2,20 +2,21 @@
 [Global=Window, Exposed=Window, LegacyUnenumerableNamedProperties]
 interface Window : EventTarget {
     // the current browsing context
-    [LegacyUnforgeable] readonly attribute WindowProxy window;
+    [LegacyUnforgeable, CachedAttribute] readonly attribute WindowProxy window;
     [Replaceable] readonly attribute WindowProxy self;
     [LegacyUnforgeable, CachedAttribute] readonly attribute Document document;
     attribute DOMString name;
     [PutForwards=href, LegacyUnforgeable] readonly attribute Location location;
     readonly attribute History history;
-    [Replaceable] readonly attribute Navigation navigation;
-    readonly attribute CustomElementRegistry customElements;
-    [Replaceable] readonly attribute BarProp locationbar;
-    [Replaceable] readonly attribute BarProp menubar;
-    [Replaceable] readonly attribute BarProp personalbar;
-    [Replaceable] readonly attribute BarProp scrollbars;
-    [Replaceable] readonly attribute BarProp statusbar;
-    [Replaceable] readonly attribute BarProp toolbar;
+    [Replaceable, ReturnsJSValue] readonly attribute Navigation navigation;
+    // AD-HOC: Nullable, as script of a wrapper world other than the main one gets null, see custom_elements().
+    readonly attribute CustomElementRegistry? customElements;
+    [Replaceable, ReturnsJSValue] readonly attribute BarProp locationbar;
+    [Replaceable, ReturnsJSValue] readonly attribute BarProp menubar;
+    [Replaceable, ReturnsJSValue] readonly attribute BarProp personalbar;
+    [Replaceable, ReturnsJSValue] readonly attribute BarProp scrollbars;
+    [Replaceable, ReturnsJSValue] readonly attribute BarProp statusbar;
+    [Replaceable, ReturnsJSValue] readonly attribute BarProp toolbar;
     attribute DOMString status;
     undefined close();
     readonly attribute boolean closed;
@@ -27,7 +28,7 @@ interface Window : EventTarget {
     [Replaceable] readonly attribute WindowProxy frames;
     [Replaceable] readonly attribute unsigned long length;
     [LegacyUnforgeable] readonly attribute WindowProxy? top;
-    attribute any opener;
+    [ReturnsJSValue] attribute any opener;
     [Replaceable] readonly attribute WindowProxy? parent;
     readonly attribute Element? frameElement;
     WindowProxy? open(optional USVString url = "", optional DOMString target = "_blank", optional [LegacyNullToEmptyString] DOMString features = "");
@@ -40,17 +41,17 @@ interface Window : EventTarget {
     // the user agent
     readonly attribute Navigator navigator;
     [Replaceable, ImplementedAs=navigator] readonly attribute Navigator clientInformation; // legacy alias of .navigator
-    [FIXME] readonly attribute boolean originAgentCluster;
+    readonly attribute boolean originAgentCluster;
 
     // user prompts
-    undefined alert();
-    undefined alert(DOMString message);
+    [ImplementedAs=alert] undefined alert();
+    [ImplementedAs=alert_with_message] undefined alert(DOMString message);
     boolean confirm(optional DOMString message = "");
     DOMString? prompt(optional DOMString message = "", optional DOMString default = "");
-    [FIXME] undefined print();
+    undefined print();
 
-    [NeedsCallerRealm] undefined postMessage(any message, USVString targetOrigin, optional sequence<object> transfer = []);
-    [NeedsCallerRealm, ImplementedInBindings] undefined postMessage(any message, optional WindowPostMessageOptions options = {});
+    [NeedsCallerRealm, ImplementedAs=post_message] undefined postMessage(any message, USVString targetOrigin, optional sequence<object> transfer = []);
+    [NeedsCallerRealm, ImplementedAs=post_message_with_options] undefined postMessage(any message, optional WindowPostMessageOptions options = {});
 
     // also has obsolete members
 };
@@ -61,12 +62,12 @@ dictionary WindowPostMessageOptions : StructuredSerializeOptions {
 
 // https://dom.spec.whatwg.org/#interface-window-extensions
 partial interface Window {
-    [Replaceable] readonly attribute (Event or undefined) event; // legacy
+    [Replaceable, ReturnsJSValue] readonly attribute (Event or undefined) event; // legacy
 };
 
 // https://w3c.github.io/requestidlecallback/#window_extensions
 partial interface Window {
-    [ImplementedInBindings] unsigned long requestIdleCallback(IdleRequestCallback callback, optional IdleRequestOptions options = {});
+    unsigned long requestIdleCallback(IdleRequestCallback callback, optional IdleRequestOptions options = {});
     undefined cancelIdleCallback(unsigned long handle);
 };
 

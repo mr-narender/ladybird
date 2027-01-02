@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<script src="../../include.js"></script>
+<script src="frame-in-flight.js"></script>
+<style>
+    body { margin: 0; }
+    #target { cursor: pointer; position: absolute; top: 50px; left: 50px; width: 100px; height: 24px; }
+    #target { transform: translateX(200px); }
+</style>
+<div id="other"></div>
+<div style="height: 2000px"></div>
+<div id="target"></div>
+<script>
+    asyncTest(async done => {
+        await whileLaneHovers(async time => {
+            const lines = [];
+            const step = frameStepper(time);
+            const events = [];
+            target.onmouseenter = () => events.push("enter");
+            target.onmouseleave = () => events.push("leave");
+            const log = label => lines.push(`${label}: hovered=${target.matches(":hover")} events=${events.join(" ") || "none"} cursor=${internals.currentCursor()}`);
+            internals.mouseMove(100, 73);
+            await step();
+            const animation = target.animate({ transform: ["translateX(200px)", "translateX(-200px)"] }, 1000000);
+            await step();
+            animation.currentTime = 500000;
+            await step();
+            lines.push(`under pointer: ${Math.abs(target.getBoundingClientRect().left - 50) < 10}`);
+            log("animation");
+            other.style.height = "10px";
+            await step();
+            log("layout");
+            animation.currentTime = 900000;
+            await step();
+            log("away");
+            window.scrollTo(0, 1);
+            await step();
+            log("scroll");
+            animation.currentTime = 500000;
+            await step();
+            internals.mouseMove(101, 70);
+            log("moved");
+            println(lines.join("\n"));
+        });
+        done();
+    });
+</script>

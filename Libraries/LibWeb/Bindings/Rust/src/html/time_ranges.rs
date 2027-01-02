@@ -1,0 +1,70 @@
+/*
+ * Copyright (c) 2023, Tim Flynn <trflynn89@serenityos.org>
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! https://html.spec.whatwg.org/multipage/media.html#time-ranges
+
+use libjs_rust::api::{Trace, Vm};
+
+use crate::bindings::interface::{Ref, Wrappable, allocate};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
+
+#[derive(Clone, Copy)]
+pub(crate) struct TimeRange {
+    pub(crate) start: f64,
+    pub(crate) end: f64,
+}
+
+// https://html.spec.whatwg.org/multipage/media.html#time-ranges
+#[derive(Trace)]
+pub(crate) struct TimeRanges {
+    #[gc(untraced)]
+    ranges: Box<[TimeRange]>,
+}
+
+impl Wrappable for TimeRanges {}
+
+impl TimeRanges {
+    pub(crate) fn create(vm: &Vm, ranges: Box<[TimeRange]>) -> Ref<Self> {
+        allocate(vm, |_| Self { ranges })
+    }
+}
+
+fn index_size_error() -> Exception {
+    Exception::dom(
+        "IndexSizeError",
+        "Index argument is greater than or equal to the number of ranges represented by this TimeRanges object",
+    )
+}
+
+impl TimeRanges {
+    fn range(&self, index: u32) -> WebIdlResult<TimeRange> {
+        // These methods must throw "IndexSizeError" DOMExceptions if called with an index argument greater than or
+        // equal to the number of ranges represented by the object.
+        self.ranges.get(index as usize).copied().ok_or_else(index_size_error)
+    }
+
+    // https://html.spec.whatwg.org/multipage/media.html#dom-timeranges-length
+    pub(crate) fn length(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
+        // NB: C++ counted the ranges with a size_t, which the bindings converted to an unsigned long.
+        Ok(self.ranges.len() as u32)
+    }
+
+    // https://html.spec.whatwg.org/multipage/media.html#dom-timeranges-start
+    pub(crate) fn start(&self, _: &BrandedCallContext<'_>, index: u32) -> WebIdlResult<f64> {
+        // The start(index) method must return the position of the start of the indexth range represented by the
+        // object, in seconds measured from the start of the timeline that the object covers.
+        Ok(self.range(index)?.start)
+    }
+
+    // https://html.spec.whatwg.org/multipage/media.html#dom-timeranges-end
+    pub(crate) fn end(&self, _: &BrandedCallContext<'_>, index: u32) -> WebIdlResult<f64> {
+        // The end(index) method must return the position of the end of the indexth range represented by the object,
+        // in seconds measured from the start of the timeline that the object covers.
+        Ok(self.range(index)?.end)
+    }
+}

@@ -1,0 +1,48 @@
+/*
+ * Copyright (c) 2020, the SerenityOS developers.
+ * Copyright (c) 2023-2026, Tim Flynn <trflynn89@ladybird.org>
+ * Copyright (c) 2025-2026, Gregory Bertilson <gregory@ladybird.org>
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+// NB: The shell HTMLMediaElement.h, which Rust/build.rs generates, ends by including this.
+
+#include <AK/Optional.h>
+#include <AK/Time.h>
+#include <AK/Utf16String.h>
+#include <LibGC/Function.h>
+#include <LibGC/Ptr.h>
+#include <LibURL/URL.h>
+#include <LibWeb/DOM/RustFFI.h>
+#include <LibWeb/Forward.h>
+#include <LibWeb/HTML/EventLoop/Task.h>
+#include <LibWebCommon/HTML/CORSSettingAttribute.h>
+
+namespace Web::HTML {
+
+void queue_a_media_element_task(HTMLMediaElement&, GC::Ref<GC::Function<void(HTMLMediaElement&)>>, Task::Retention = Task::Retention::DroppedWithDocument);
+Task::Source media_element_event_task_source(HTMLMediaElement const&);
+
+Utf16String const& media_current_src(HTMLMediaElement const&);
+Optional<URL::URL> media_fetched_url(HTMLMediaElement const&);
+
+enum class MediaReadyState : u8 {
+    HaveNothing = DOM::RustFFI::HAVE_NOTHING,
+    HaveMetadata = DOM::RustFFI::HAVE_METADATA,
+    HaveCurrentData = DOM::RustFFI::HAVE_CURRENT_DATA,
+    HaveFutureData = DOM::RustFFI::HAVE_FUTURE_DATA,
+    HaveEnoughData = DOM::RustFFI::HAVE_ENOUGH_DATA,
+};
+MediaReadyState media_ready_state(HTMLMediaElement const&);
+
+CORSSettingAttribute media_cors_setting(HTMLMediaElement const&);
+bool media_data_is_cors_cross_origin(HTMLMediaElement const&);
+
+// NB: libweb_rust calls these, see Rust/src/dom/hooks.rs.
+void run_media_step(DOM::Node*, DOM::RustFFI::MediaStep, double argument);
+
+}

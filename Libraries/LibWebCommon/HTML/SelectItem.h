@@ -29,7 +29,14 @@ struct SelectItemOptionGroup {
 
 struct SelectItemSeparator { };
 
-using SelectItem = Variant<SelectItemOption, SelectItemOptionGroup, SelectItemSeparator>;
+struct DataListSuggestion {
+    u32 id;
+    Utf16String value;
+    Utf16String label;
+    bool highlighted { false };
+};
+
+using SelectItem = Variant<SelectItemOption, SelectItemOptionGroup, SelectItemSeparator, DataListSuggestion>;
 
 }
 
@@ -41,16 +48,6 @@ WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::SelectItemOption const&)
 template<>
 WEBCOMMON_API ErrorOr<Web::HTML::SelectItemOption> decode(Decoder&);
 
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::SelectItemOptionGroup const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::SelectItemOptionGroup> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::SelectItemSeparator const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::SelectItemSeparator> decode(Decoder&);
-
 }
+
+#include <LibWebCommon/HTML/SelectItemCodecs.h>

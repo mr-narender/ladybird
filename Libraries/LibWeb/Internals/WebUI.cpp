@@ -4,30 +4,26 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibGC/Heap.h>
+#include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Internals/WebUI.h>
-#include <LibWeb/Page/Page.h>
 
 namespace Web::Internals {
 
-GC_DEFINE_ALLOCATOR(WebUI);
-
-GC::Ref<WebUI> WebUI::create(HTML::Window& window)
-{
-    return GC::Heap::the().allocate<WebUI>(window);
+extern "C" {
+// Implemented in Bindings/Rust/src/internals/web_ui.rs.
+void web_internals_install_web_ui(HTML::Window&);
+void web_internals_uninstall_web_ui(HTML::Window&);
 }
 
-WebUI::WebUI(HTML::Window& window)
-    : InternalsBase(window)
+void install_web_ui(DOM::Document& document)
 {
+    web_internals_install_web_ui(*document.window());
 }
 
-WebUI::~WebUI() = default;
-
-void WebUI::send_message(Utf16String const& name, JS::Value data)
+void uninstall_web_ui(DOM::Document& document)
 {
-    page().client().received_message_from_web_ui(name, data);
+    web_internals_uninstall_web_ui(*document.window());
 }
 
 }

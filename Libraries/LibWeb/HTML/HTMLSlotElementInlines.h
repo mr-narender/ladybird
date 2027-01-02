@@ -1,0 +1,27 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+// NB: The shell HTMLSlotElement.h, which Rust/build.rs generates, ends by including this.
+
+#include <LibWeb/DOM/Element.h>
+#include <LibWeb/DOM/RustFFI.h>
+
+namespace Web::DOM {
+
+// NB: Elements keep their assigned slot in their cores, and Text nodes in their extras. Ancestor walks ask this of every
+//     node they pass, so it is inline and checks the node's flag first. Only a slot is ever assigned to a slottable.
+inline GC::Ptr<HTML::HTMLSlotElement> assigned_slot_for_node(GC::Ref<Node> node)
+{
+    if (!node->has_assigned_slot())
+        return nullptr;
+    if (auto const* element = as_if<Element>(*node))
+        return static_cast<HTML::HTMLSlotElement*>(element->assigned_slot_in_core());
+    return static_cast<HTML::HTMLSlotElement*>(const_cast<Node*>(RustFFI::rust_dom_text_assigned_slot(node.ptr())));
+}
+
+}

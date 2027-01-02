@@ -6,8 +6,8 @@
 
 #pragma once
 
+#include <AK/Time.h>
 #include <AK/Types.h>
-#include <LibIPC/Forward.h>
 
 namespace Requests {
 
@@ -16,14 +16,12 @@ struct CacheSizes {
     u64 total { 0 };
 };
 
-}
-
-namespace IPC {
-
-template<>
-ErrorOr<void> encode(Encoder&, Requests::CacheSizes const&);
-
-template<>
-ErrorOr<Requests::CacheSizes> decode(Decoder&);
+// Total bytes of entries last accessed in the time bucket starting at last_access_time.
+struct CacheAccessBucket {
+    UnixDateTime last_access_time;
+    u64 size { 0 };
+};
 
 }
+
+#include <LibRequests/CacheSizesCodecs.h>

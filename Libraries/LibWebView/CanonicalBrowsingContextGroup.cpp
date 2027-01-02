@@ -12,24 +12,31 @@
 
 namespace WebView {
 
-NonnullRefPtr<CanonicalSimilarOriginWindowAgent> CanonicalSimilarOriginWindowAgent::create()
+NonnullRefPtr<CanonicalSimilarOriginWindowAgent> CanonicalSimilarOriginWindowAgent::create(Web::HTML::CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode, bool agent_cluster_is_origin_keyed)
 {
-    return adopt_ref(*new CanonicalSimilarOriginWindowAgent);
+    return adopt_ref(*new CanonicalSimilarOriginWindowAgent(agent_cluster_cross_origin_isolation_mode, agent_cluster_is_origin_keyed));
 }
 
 // Random, so that it cannot collide with the id a WebContent process gives a shared worker's agent cluster.
-CanonicalSimilarOriginWindowAgent::CanonicalSimilarOriginWindowAgent()
+CanonicalSimilarOriginWindowAgent::CanonicalSimilarOriginWindowAgent(Web::HTML::CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode, bool agent_cluster_is_origin_keyed)
     : m_agent_cluster_id(get_random<u64>())
+    , m_agent_cluster_is_origin_keyed(agent_cluster_is_origin_keyed)
+    , m_agent_cluster_cross_origin_isolation_mode(agent_cluster_cross_origin_isolation_mode)
 {
+}
+
+// A process that has exited, or has been asked to, hosts nothing.
+static RefPtr<WebContentClient> process_able_to_host(WeakPtr<WebContentClient> const& weak_process)
+{
+    auto process = weak_process.strong_ref();
+    if (!process || !process->is_available_for_reuse())
+        return nullptr;
+    return process;
 }
 
 RefPtr<WebContentClient> CanonicalSimilarOriginWindowAgent::hosting_process() const
 {
-    // A process that has exited, or has been asked to, hosts nothing.
-    auto process = m_hosting_process.strong_ref();
-    if (!process || !process->is_open() || process->has_requested_close())
-        return nullptr;
-    return process;
+    return process_able_to_host(m_hosting_process);
 }
 
 void CanonicalSimilarOriginWindowAgent::set_hosting_process_if_unset(WebContentClient& process)
@@ -61,6 +68,25 @@ void CanonicalBrowsingContextGroup::append_to_user_agent_browsing_context_group_
     auto& set = user_agent_browsing_context_group_set();
     group.m_id = set.next_group_id++;
     set.groups.append(group);
+}
+
+void CanonicalBrowsingContextGroup::extension_did_unload(URL::Origin const& origin)
+{
+    // NB: Surviving frames keep their agent, but a new load of the extension needs a new one.
+    auto site = URL::Site::obtain(origin);
+    auto uuid = origin.host().serialize();
+    for (auto& group : user_agent_browsing_context_group_set().groups) {
+        group->m_agent_cluster_map.remove(AgentClusterKey { origin });
+        group->m_agent_cluster_map.remove(AgentClusterKey { site });
+        group->m_processes.remove_all_matching([&](WeakPtr<WebContentClient> const& process) {
+            if (!process)
+                return true;
+            if (process->hosted_extension_uuid() == uuid)
+                return true;
+            auto const* sandboxed = process->isolation_key()->owner.get_pointer<IsolationKey::SandboxedOrigin>();
+            return sandboxed && sandboxed->origin == origin;
+        });
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#bcg-append
@@ -116,7 +142,7 @@ NonnullRefPtr<CanonicalSimilarOriginWindowAgent> CanonicalBrowsingContextGroup::
     auto key = origin.is_opaque() ? AgentClusterKey { origin } : AgentClusterKey { move(site) };
 
     // 3. If group's cross-origin isolation mode is not "none", then set key to origin.
-    if (m_cross_origin_isolation_mode != CrossOriginIsolationMode::None) {
+    if (m_cross_origin_isolation_mode != Web::HTML::CrossOriginIsolationMode::None) {
         key = AgentClusterKey { origin };
     }
     // 4. Otherwise, if group's historical agent cluster key map[origin] exists, then set key to group's historical
@@ -137,11 +163,16 @@ NonnullRefPtr<CanonicalSimilarOriginWindowAgent> CanonicalBrowsingContextGroup::
     // 6. If group's agent cluster map[key] does not exist:
     if (!m_agent_cluster_map.contains(key)) {
         // 1. Let agentCluster be a new agent cluster.
-        // 2. Let agent be a new similar-origin window agent.
-        // 3. Set agentCluster's agents to « agent ».
-        AgentCluster agent_cluster { CanonicalSimilarOriginWindowAgent::create() };
+        // 2. Set agentCluster's cross-origin isolation mode to group's cross-origin isolation mode.
+        // 3. If key is an origin:
+        //    1. Assert: key is origin.
+        //    2. Set agentCluster's is origin-keyed to true.
+        // 4. Add the result of creating an agent, given false, to agentCluster.
+        // NB: The agent cluster's single similar-origin window agent holds the agent cluster's id and cross-origin
+        //     isolation mode.
+        AgentCluster agent_cluster { CanonicalSimilarOriginWindowAgent::create(m_cross_origin_isolation_mode, key.value.has<URL::Origin>()) };
 
-        // 4. Set group's agent cluster map[key] to agentCluster.
+        // 5. Set group's agent cluster map[key] to agentCluster.
         m_agent_cluster_map.set(key, move(agent_cluster));
     }
 
@@ -149,17 +180,22 @@ NonnullRefPtr<CanonicalSimilarOriginWindowAgent> CanonicalBrowsingContextGroup::
     return m_agent_cluster_map.get(key)->similar_origin_window_agent;
 }
 
-RefPtr<CanonicalSimilarOriginWindowAgent> CanonicalBrowsingContextGroup::similar_origin_window_agent_for(URL::Origin const& origin) const
+RefPtr<WebContentClient> CanonicalBrowsingContextGroup::process_for(IsolationKey const& key) const
 {
-    auto key = origin.is_opaque() ? AgentClusterKey { origin } : AgentClusterKey { URL::Site::obtain(origin) };
-    if (m_cross_origin_isolation_mode != CrossOriginIsolationMode::None)
-        key = AgentClusterKey { origin };
-    else if (auto historical_key = m_historical_agent_cluster_key_map.get(origin); historical_key.has_value())
-        key = *historical_key;
-    auto agent_cluster = m_agent_cluster_map.get(key);
-    if (!agent_cluster.has_value())
-        return nullptr;
-    return agent_cluster->similar_origin_window_agent;
+    for (auto const& weak_process : m_processes) {
+        if (auto process = process_able_to_host(weak_process); process && process->isolation_key() == key)
+            return process;
+    }
+    return nullptr;
+}
+
+void CanonicalBrowsingContextGroup::register_process(WebContentClient& process)
+{
+    VERIFY(process.isolation_key().has_value());
+    m_processes.remove_all_matching([&](auto const& other) {
+        return !other || other->isolation_key() == process.isolation_key();
+    });
+    m_processes.append(process.make_weak_ptr<WebContentClient>());
 }
 
 }

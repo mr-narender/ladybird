@@ -1,0 +1,147 @@
+<!doctype html>
+<script src="../include.js"></script>
+<script>
+    // A tab call for a tab that a page opened, which webNavigation names before the tab is in a window, waits for the
+    // tab to be placed, or fails once the tab is gone. A call from a frame that goes away while it waits ends cleanly. A
+    // call that names several such tabs waits for all of them, and fails at once if it also names a tab that never was.
+    promiseTest(async () => {
+        const frames = [];
+        const addFrame = async () => {
+            const iframe = document.createElement("iframe");
+            iframe.src = "moz-extension://c0ffee00-0000-4000-8000-000000000001/war/unplaced-tabs-page.html";
+            const ready = new Promise(resolve =>
+                addEventListener("message", function listener(event) {
+                    if (event.source !== iframe.contentWindow) return;
+                    removeEventListener("message", listener);
+                    resolve();
+                })
+            );
+            document.body.appendChild(iframe);
+            await ready;
+            frames.push(iframe);
+            return iframe;
+        };
+        const ask = (iframe, message) =>
+            new Promise(resolve => {
+                addEventListener("message", function listener(event) {
+                    if (event.source !== iframe.contentWindow) return;
+                    removeEventListener("message", listener);
+                    resolve(event.data);
+                });
+                iframe.contentWindow.postMessage(message, "*");
+            });
+
+        const opener = await addFrame();
+        // NB: A tab that closes while it is held makes the call fail without a release, so it is released after that.
+        const run = async (name, fn, closes) => {
+            await internals.holdTabPlacementForTesting();
+            const { tabId } = await ask(opener, { step: "open" });
+            const { settled } = await ask(opener, { step: "call", tabId, fn });
+            println(`${name}: answered before the tab was placed: ${settled}`);
+            if (closes) await ask(opener, { step: "close" });
+            else await internals.releaseTabPlacementForTesting();
+            const { result, events } = await ask(opener, { step: "finish", tabId, fn });
+            println(`${name}: ${result.replace(String(tabId), "N")}, events: ${events.join(", ")}`);
+            if (closes) await internals.releaseTabPlacementForTesting();
+            else if (fn !== "remove") await ask(opener, { step: "close" });
+        };
+
+        await run("get", "get", false);
+        await run("remove", "remove", false);
+        await run("get of a tab that closed", "get", true);
+
+        // A call for a tab that never was fails at once while another tab waits, and webNavigation sees that tab.
+        {
+            await internals.holdTabPlacementForTesting();
+            const { tabId } = await ask(opener, { step: "open" });
+            const { order, result } = await ask(opener, { step: "unknown" });
+            println(`unknown tab: ${order.join(", ")}, ${result}`);
+            const frames = await ask(opener, { step: "frames", tabId });
+            println(`getAllFrames of the held tab: ${frames.result}`);
+            const flood = await ask(opener, { step: "flood", tabId });
+            println(`flood: ${flood.settled} answered at once: ${flood.early.replace(String(tabId), "N")}`);
+            await internals.releaseTabPlacementForTesting();
+            const { resolved } = await ask(opener, { step: "flood-finish" });
+            println(`flood: ${resolved} resolved after the release`);
+            await ask(opener, { step: "close" });
+        }
+
+        for (const fn of ["remove", "move"]) {
+            await internals.holdTabPlacementForTesting();
+            const first = (await ask(opener, { step: "open" })).tabId;
+            const second = (await ask(opener, { step: "open" })).tabId;
+            const name = text => text.replace(String(first), "A").replace(String(second), "B");
+            const unknown = await ask(opener, { step: "call-many", fn, tabIds: [first, 999999999] });
+            println(`${fn} with a tab that never was: ${unknown.settled}`);
+            const { settled } = await ask(opener, { step: "call-many", fn, tabIds: [first, second] });
+            println(`${fn} of two held tabs: ${settled}`);
+            await internals.releaseTabPlacementForTesting(String(first));
+            println(`${fn} once A is placed: ${name((await ask(opener, { step: "pending" })).settled)}`);
+            await internals.releaseTabPlacementForTesting(String(second));
+            println(`${fn} once B is placed: ${name((await ask(opener, { step: "result" })).result)}`);
+            await internals.releaseTabPlacementForTesting();
+            if (fn === "move") {
+                await ask(opener, { step: "close", tabId: first });
+                await ask(opener, { step: "close", tabId: second });
+            }
+        }
+
+        // webNavigation can name a successor before the UI tells us whether it shares the caller's window.
+        for (const sameWindow of [false, true]) {
+            await internals.holdTabPlacementForTesting();
+            const { tabId } = await ask(opener, { step: "open" });
+            const { settled } = await ask(opener, { step: "update", properties: { successorTabId: tabId } });
+            println(`held successor: ${settled}`);
+            if (sameWindow)
+                await internals.reportWindowForTesting(JSON.stringify({ tabs: ["this", tabId], current: 0 }));
+            await internals.releaseTabPlacementForTesting();
+            const { result } = await ask(opener, { step: "result" });
+            println(`successor in ${sameWindow ? "same" : "another"} window: ${result}`);
+            await ask(opener, { step: "close" });
+        }
+
+        // A single update can name three tabs before the UI reports any of them.
+        for (const heldTarget of [false, true]) {
+            await internals.holdTabPlacementForTesting();
+            const open = async () => (await ask(opener, { step: "open" })).tabId;
+            const tabId = heldTarget ? await open() : undefined;
+            const openerTabId = await open();
+            const successorTabId = await open();
+            const update = properties => ask(opener, { step: "update", tabId, properties });
+            const invalid = await update({ openerTabId, successorTabId: 999999999 });
+            println(`update with a tab that never was: ${invalid.settled}`);
+            const { settled } = await update({ openerTabId, successorTabId });
+            println(`update with ${heldTarget ? "three" : "two"} held tabs: ${settled}`);
+
+            const tabs = ["this"];
+            let windowId;
+            const place = async id => {
+                tabs.push(id);
+                const report = JSON.stringify({ window: windowId, tabs, current: 0 });
+                windowId = JSON.parse(await internals.reportWindowForTesting(report)).window;
+                await internals.releaseTabPlacementForTesting(String(id));
+            };
+            if (heldTarget) {
+                await place(tabId);
+                println(`update once target is placed: ${(await ask(opener, { step: "pending" })).settled}`);
+            }
+            await place(openerTabId);
+            println(`update once opener is placed: ${(await ask(opener, { step: "pending" })).settled}`);
+            await place(successorTabId);
+            println(`update once successor is placed: ${(await ask(opener, { step: "result" })).result}`);
+            await internals.releaseTabPlacementForTesting();
+            for (const tabId of tabs.slice(1)) await ask(opener, { step: "close", tabId });
+        }
+
+        // The frame that calls goes away while its call waits.
+        await internals.holdTabPlacementForTesting();
+        const { tabId } = await ask(opener, { step: "open" });
+        const caller = await addFrame();
+        const { settled } = await ask(caller, { step: "call", tabId, fn: "get" });
+        println(`removed caller: answered before the tab was placed: ${settled}`);
+        caller.remove();
+        await internals.releaseTabPlacementForTesting();
+        await ask(opener, { step: "close" });
+        println("removed caller: done");
+    });
+</script>

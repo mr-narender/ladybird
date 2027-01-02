@@ -12,38 +12,9 @@
 
 namespace AK {
 
-static inline void atomic_signal_fence(MemoryOrder order) noexcept
-{
-    return __atomic_signal_fence(order);
-}
-
 static inline void atomic_thread_fence(MemoryOrder order) noexcept
 {
     return __atomic_thread_fence(order);
-}
-
-static inline void full_memory_barrier() noexcept
-{
-    atomic_signal_fence(AK::MemoryOrder::memory_order_acq_rel);
-    atomic_thread_fence(AK::MemoryOrder::memory_order_acq_rel);
-}
-
-template<typename T>
-static inline T atomic_exchange(T volatile* var, T desired, MemoryOrder order = memory_order_seq_cst) noexcept
-{
-    return __atomic_exchange_n(var, desired, order);
-}
-
-template<typename T, typename V = RemoveVolatile<T>>
-static inline V* atomic_exchange(T volatile** var, V* desired, MemoryOrder order = memory_order_seq_cst) noexcept
-{
-    return __atomic_exchange_n(var, desired, order);
-}
-
-template<typename T, typename V = RemoveVolatile<T>>
-static inline V* atomic_exchange(T volatile** var, nullptr_t, MemoryOrder order = memory_order_seq_cst) noexcept
-{
-    return __atomic_exchange_n(const_cast<V**>(var), nullptr, order);
 }
 
 template<typename T>
@@ -83,21 +54,9 @@ static inline T atomic_fetch_sub(T volatile* var, T val, MemoryOrder order = mem
 }
 
 template<typename T>
-static inline T atomic_fetch_and(T volatile* var, T val, MemoryOrder order = memory_order_seq_cst) noexcept
-{
-    return __atomic_fetch_and(var, val, order);
-}
-
-template<typename T>
 static inline T atomic_fetch_or(T volatile* var, T val, MemoryOrder order = memory_order_seq_cst) noexcept
 {
     return __atomic_fetch_or(var, val, order);
-}
-
-template<typename T>
-static inline T atomic_fetch_xor(T volatile* var, T val, MemoryOrder order = memory_order_seq_cst) noexcept
-{
-    return __atomic_fetch_xor(var, val, order);
 }
 
 template<typename T>
@@ -141,12 +100,6 @@ template<typename T, typename V = RemoveVolatile<T>>
 static inline void atomic_store(T volatile** var, nullptr_t, MemoryOrder order = memory_order_seq_cst) noexcept
 {
     __atomic_store_n(const_cast<V**>(var), nullptr, order);
-}
-
-template<typename T>
-static inline bool atomic_is_lock_free(T volatile* ptr = nullptr) noexcept
-{
-    return __atomic_is_lock_free(sizeof(T), ptr);
 }
 
 template<typename T, MemoryOrder DefaultMemoryOrder = AK::MemoryOrder::memory_order_seq_cst>
@@ -214,11 +167,6 @@ public:
     ALWAYS_INLINE void store(T desired, MemoryOrder order = DefaultMemoryOrder) volatile noexcept
     {
         __atomic_store(&m_value, &desired, order);
-    }
-
-    ALWAYS_INLINE bool is_lock_free() const volatile noexcept
-    {
-        return __atomic_is_lock_free(sizeof(m_value), &m_value);
     }
 };
 
@@ -352,11 +300,6 @@ public:
     {
         __atomic_store_n(&m_value, desired, order);
     }
-
-    ALWAYS_INLINE bool is_lock_free() const volatile noexcept
-    {
-        return __atomic_is_lock_free(sizeof(m_value), &m_value);
-    }
 };
 
 template<typename T, MemoryOrder DefaultMemoryOrder>
@@ -453,16 +396,10 @@ public:
     {
         __atomic_store_n(&m_value, desired, order);
     }
-
-    bool is_lock_free() const volatile noexcept
-    {
-        return __atomic_is_lock_free(sizeof(m_value), &m_value);
-    }
 };
 
 }
 
 #if USING_AK_GLOBALLY
 using AK::Atomic;
-using AK::full_memory_barrier;
 #endif

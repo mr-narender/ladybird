@@ -31,6 +31,7 @@ public:
     void send_thread_state_resource_available_message(JsonObject);
     void set_pending_navigation_document_events_after_target_switch(String const& url, String const& title);
     void stop_listening();
+    void take_network_events_from(FrameActor& previous_target);
 
     JsonObject serialize_target() const;
 
@@ -50,6 +51,7 @@ private:
 
     void on_navigation_started(String url);
     void on_navigation_finished(String url, String title);
+    void schedule_target_switch();
     void send_document_event(StringView name, String const& url, Optional<StringView> title = {});
     void send_pending_navigation_document_events_after_target_switch();
 
@@ -68,6 +70,7 @@ private:
     WeakPtr<ThreadActor> m_thread;
     WeakPtr<AccessibilityActor> m_accessibility;
 
+    Optional<PendingNavigationDocumentEvents> m_finished_navigation;
     Optional<PendingNavigationDocumentEvents> m_pending_navigation_document_events_after_target_switch;
     HashMap<u64, NonnullRefPtr<NetworkEventActor>> m_network_events;
     bool m_is_listening { false };

@@ -2,8 +2,8 @@ Harness status: OK
 
 Found 230 tests
 
-162 Pass
-68 Fail
+166 Pass
+64 Fail
 Pass	idl_test setup
 Pass	idl_test validation
 Pass	Partial interface Document: original interface defined
@@ -92,7 +92,7 @@ Pass	Animation interface: operation pause()
 Pass	Animation interface: operation updatePlaybackRate(double)
 Pass	Animation interface: operation reverse()
 Pass	Animation interface: operation persist()
-Fail	Animation interface: operation commitStyles()
+Pass	Animation interface: operation commitStyles()
 Pass	Animation interface: attribute startTime
 Pass	Animation interface: attribute currentTime
 Fail	Animation interface: attribute trigger
@@ -119,7 +119,7 @@ Pass	Animation interface: new Animation() must inherit property "updatePlaybackR
 Pass	Animation interface: calling updatePlaybackRate(double) on new Animation() with too few arguments must throw TypeError
 Pass	Animation interface: new Animation() must inherit property "reverse()" with the proper type
 Pass	Animation interface: new Animation() must inherit property "persist()" with the proper type
-Fail	Animation interface: new Animation() must inherit property "commitStyles()" with the proper type
+Pass	Animation interface: new Animation() must inherit property "commitStyles()" with the proper type
 Pass	Animation interface: new Animation() must inherit property "startTime" with the proper type
 Pass	Animation interface: new Animation() must inherit property "currentTime" with the proper type
 Fail	Animation interface: new Animation() must inherit property "trigger" with the proper type
@@ -151,7 +151,7 @@ Pass	KeyframeEffect interface: attribute pseudoElement
 Pass	KeyframeEffect interface: attribute composite
 Pass	KeyframeEffect interface: operation getKeyframes()
 Pass	KeyframeEffect interface: operation setKeyframes(object?)
-Fail	KeyframeEffect interface: attribute iterationComposite
+Pass	KeyframeEffect interface: attribute iterationComposite
 Pass	KeyframeEffect must be primary interface of new KeyframeEffect(null, null)
 Pass	Stringification of new KeyframeEffect(null, null)
 Pass	KeyframeEffect interface: new KeyframeEffect(null, null) must inherit property "target" with the proper type
@@ -160,7 +160,7 @@ Pass	KeyframeEffect interface: new KeyframeEffect(null, null) must inherit prope
 Pass	KeyframeEffect interface: new KeyframeEffect(null, null) must inherit property "getKeyframes()" with the proper type
 Pass	KeyframeEffect interface: new KeyframeEffect(null, null) must inherit property "setKeyframes(object?)" with the proper type
 Pass	KeyframeEffect interface: calling setKeyframes(object?) on new KeyframeEffect(null, null) with too few arguments must throw TypeError
-Fail	KeyframeEffect interface: new KeyframeEffect(null, null) must inherit property "iterationComposite" with the proper type
+Pass	KeyframeEffect interface: new KeyframeEffect(null, null) must inherit property "iterationComposite" with the proper type
 Pass	AnimationEffect interface: new KeyframeEffect(null, null) must inherit property "getTiming()" with the proper type
 Pass	AnimationEffect interface: new KeyframeEffect(null, null) must inherit property "getComputedTiming()" with the proper type
 Pass	AnimationEffect interface: new KeyframeEffect(null, null) must inherit property "updateTiming(optional OptionalEffectTiming)" with the proper type

@@ -4,99 +4,119 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibCore/AnonymousBuffer.h>
-#include <LibGC/CellAllocator.h>
-#include <LibJS/Runtime/Realm.h>
-#include <LibJS/Runtime/VM.h>
+#include "StyleTestSupport.h"
+#include <LibCore/EventLoop.h>
 #include <LibTest/TestCase.h>
+#include <LibURL/Parser.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
-#include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/DOM/ElementFactory.h>
+#include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/HTMLDocument.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/Platform/FontPlugin.h>
 
-namespace {
-
-class TestPageClient final : public Web::PageClient {
-    GC_CELL(TestPageClient, Web::PageClient);
-    GC_DECLARE_ALLOCATOR(TestPageClient);
-
-public:
-    TestPageClient()
-        : m_palette(Gfx::PaletteImpl::create_with_anonymous_buffer(MUST(Core::AnonymousBuffer::create_with_size(sizeof(Gfx::SystemTheme)))))
-    {
-    }
-
-    virtual Web::PageId id() const override { return Web::PageId { 1 }; }
-    virtual Web::Page& page() override { return *m_page; }
-    virtual Web::Page const& page() const override { return *m_page; }
-    virtual bool is_connection_open() const override { return true; }
-    virtual Gfx::Palette palette() const override { return m_palette; }
-    virtual Web::DevicePixelRect screen_rect() const override { return {}; }
-    virtual double zoom_level() const override { return 1; }
-    virtual double device_pixel_ratio() const override { return 1; }
-    virtual double device_pixels_per_css_pixel() const override { return 1; }
-    virtual Web::CSS::PreferredColorScheme preferred_color_scheme() const override { return Web::CSS::PreferredColorScheme::Auto; }
-    virtual Web::CSS::PreferredContrast preferred_contrast() const override { return Web::CSS::PreferredContrast::Auto; }
-    virtual Web::CSS::PreferredMotion preferred_motion() const override { return Web::CSS::PreferredMotion::NoPreference; }
-    virtual size_t screen_count() const override { return 1; }
-    virtual Queue<Web::QueuedInputEvent>& input_event_queue() override { VERIFY_NOT_REACHED(); }
-    virtual void report_finished_handling_input_event(Web::PageId, u64, Web::EventResult) override { }
-    virtual Web::HTML::CrossProcessId allocate_cross_process_id() override { return { 1, m_next_cross_process_id++ }; }
-    virtual void request_frame() override { }
-    virtual void request_file(Web::FileRequest) override { }
-    virtual bool is_headless() const override { return true; }
-    virtual void visit_edges(Visitor& visitor) override
-    {
-        Base::visit_edges(visitor);
-        visitor.visit(m_page);
-    }
-
-    Gfx::Palette m_palette;
-    GC::Ptr<Web::Page> m_page;
-    u64 m_next_cross_process_id { 1 };
-};
-
-GC_DEFINE_ALLOCATOR(TestPageClient);
-
-}
-
-TEST_CASE(replacing_custom_property_only_inline_blocks_updates_dependent_style)
+TEST_CASE(content_blocking_policy_isolated_between_pages)
 {
-    static Web::Platform::FontPlugin font_plugin(false);
-    Web::Platform::FontPlugin::install(font_plugin);
-    auto principal_realm = Web::Bindings::create_a_principal_javascript_realm();
-    VERIFY(principal_realm.ptr());
-    auto& vm = Web::Bindings::main_thread_vm();
-    auto client = vm.heap().allocate<TestPageClient>();
-    auto page = Web::Page::create(client);
-    client->m_page = page.ptr();
-    auto traversable = Web::HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {});
-    page->set_top_level_traversable(traversable);
-    auto document = GC::Ref { *traversable->active_document() };
-    if (!document->body())
-        MUST(document->populate_with_html_head_and_body());
-    auto parent = MUST(Web::DOM::create_element(*document, "div"_utf16_fly_string, Web::Namespace::HTML));
-    auto child = MUST(Web::DOM::create_element(*document, "div"_utf16_fly_string, Web::Namespace::HTML));
-    MUST(document->body()->append_child(parent));
-    MUST(parent->append_child(child));
-    MUST(child->style()->set_property(Web::CSS::PropertyID::Color, "var(--paint, black)"_utf16));
-    document->update_style();
-
-    auto replace_block = [&](Utf16View declarations, Utf16View expected_color) {
-        auto block = Web::CSS::CSSStyleProperties::create({}, {});
-        MUST(block->set_css_text(declarations));
-        parent->set_inline_style(block);
-        document->update_style();
-        auto resolved = Web::CSS::CSSStyleProperties::create_resolved_style(Web::DOM::AbstractElement { *child });
-        EXPECT_EQ(resolved->get_property_value("color"_utf16_fly_string), expected_color);
+    install_font_plugin();
+    (void)Web::Bindings::create_a_window_for_testing();
+    auto make_page = [&] {
+        auto client = GC::Heap::the().allocate<TestPageClient>();
+        auto page = Web::Page::create(client);
+        client->m_page = page.ptr();
+        auto traversable = Web::HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {});
+        page->set_top_level_traversable(traversable);
+        return page;
     };
-    replace_block("--paint: red"_utf16, "rgb(255, 0, 0)"_utf16);
-    replace_block("--paint: blue"_utf16, "rgb(0, 0, 255)"_utf16);
-    replace_block(""_utf16, "rgb(0, 0, 0)"_utf16);
+    auto first_page = make_page();
+    auto second_page = make_page();
+    auto& first_document = *static_cast<Web::HTML::LocalNavigable&>(*first_page->top_level_traversable()).active_document();
+    auto& second_document = *static_cast<Web::HTML::LocalNavigable&>(*second_page->top_level_traversable()).active_document();
+    first_page->set_content_blocking_policy(false, {});
+    EXPECT(!first_document.content_blocking_enabled());
+    EXPECT(second_document.content_blocking_enabled());
+    first_page->set_content_blocking_policy(true, {});
+    auto site = URL::Parser::basic_parse("https://example.com:8443/"sv).value();
+    first_document.relevant_settings_object().set_top_level_creation_url(site);
+    second_document.relevant_settings_object().set_top_level_creation_url(site);
+    first_page->set_content_blocking_policy(true, { { "example.com"_string } });
+    EXPECT(!first_page->content_blocking_enabled_for_url(site));
+    EXPECT(second_page->content_blocking_enabled_for_url(site));
+    EXPECT(first_page->content_blocking_enabled_for_url(URL::Parser::basic_parse("https://shop.example.com/"sv).value()));
 }
+
+#ifdef AK_OS_MACOS
+static bool is_installed(Web::DOM::Document& document, Utf16FlyString const& family)
+{
+    auto element = Web::DOM::create_element(document, "span"_utf16_fly_string, Web::Namespace::HTML);
+    document.body()->append_child(*element);
+    element->set_attribute_value(Web::HTML::AttributeNames::style, Utf16String::formatted("font-family: '{}'", family));
+    auto installed = family_of_first_font(*element) == family;
+    element->remove();
+    return installed;
+}
+
+TEST_CASE(generic_font_families_follow_the_content_language)
+{
+    Core::EventLoop event_loop;
+    auto document = create_document();
+    auto parent = GC::Ref { *document->body() };
+    auto child = Web::DOM::create_element(*document, "span"_utf16_fly_string, Web::Namespace::HTML);
+    auto grandchild = Web::DOM::create_element(*document, "span"_utf16_fly_string, Web::Namespace::HTML);
+    parent->append_child(*child);
+    child->append_child(*grandchild);
+    auto check = [&](Utf16View language, Utf16FlyString const& expected) {
+        child->set_attribute_value(Web::HTML::AttributeNames::lang, language);
+        auto installed = is_installed(document, expected);
+        auto actual = family_of_first_font(*grandchild);
+        EXPECT_EQ(actual, installed ? expected : family_of_first_font(*parent));
+    };
+
+    parent->set_attribute_value(Web::HTML::AttributeNames::style, "font-family: sans-serif, 'Songti SC'"_utf16);
+    check("zh"_utf16, "PingFang SC"_utf16_fly_string);
+    check("zh-Hant-CN"_utf16, "PingFang TC"_utf16_fly_string);
+    check("JA-jp"_utf16, "Hiragino Sans"_utf16_fly_string);
+    check("ko"_utf16, "Apple SD Gothic Neo"_utf16_fly_string);
+    parent->set_attribute_value(Web::HTML::AttributeNames::style, "font-family: serif, 'Heiti SC'"_utf16);
+    check("zh-Hans-TW"_utf16, "Songti SC"_utf16_fly_string);
+    check("zh-TW"_utf16, "Songti TC"_utf16_fly_string);
+    check("zh-HK"_utf16, "Songti TC"_utf16_fly_string);
+    check("ja"_utf16, "Hiragino Mincho ProN"_utf16_fly_string);
+    check("ko"_utf16, "AppleMyungjo"_utf16_fly_string);
+}
+
+TEST_CASE(generic_fonts_follow_font_feature_values_changes)
+{
+    Core::EventLoop event_loop;
+    auto document = create_document();
+    auto target = Web::DOM::create_element(*document, "span"_utf16_fly_string, Web::Namespace::HTML);
+    target->set_text_content("1A"_utf16);
+    document->body()->append_child(*target);
+    // NB: The annotation forms of the characters, which put them into circles and parentheses, are wider.
+    auto width = [&] {
+        auto box = Web::inspect_element(*target, {}, WebView::DOMNodeProperties::Type::Layout, false, false);
+        return box.as_object().get_double_with_precision_loss("width"sv).value();
+    };
+    auto check = [&](Utf16View language, Utf16View generic, Utf16FlyString const& family) {
+        if (!is_installed(document, family))
+            return;
+        target->set_attribute_value(Web::HTML::AttributeNames::lang, language);
+        target->set_attribute_value(Web::HTML::AttributeNames::style, Utf16String::formatted("display: inline-block; font-variant-alternates: annotation(foo); font-family: {}", generic));
+        auto plain_width = width();
+        auto style = Web::DOM::create_element(*document, "style"_utf16_fly_string, Web::Namespace::HTML);
+        style->set_text_content(Utf16String::formatted("@font-feature-values '{}' {{ @annotation {{ foo: 1; }} }}", family));
+        document->body()->append_child(*style);
+        EXPECT(width() > plain_width);
+        style->remove();
+        EXPECT_EQ(width(), plain_width);
+        document->body()->append_child(*style);
+        EXPECT(width() > plain_width);
+        style->remove();
+    };
+    check("ja"_utf16, "serif"_utf16, "Hiragino Mincho ProN"_utf16_fly_string);
+    check("ja"_utf16, "sans-serif"_utf16, "Hiragino Sans"_utf16_fly_string);
+    check("ko"_utf16, "sans-serif"_utf16, "Apple SD Gothic Neo"_utf16_fly_string);
+}
+#endif

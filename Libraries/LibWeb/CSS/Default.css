@@ -3,6 +3,9 @@
  *       After that, rules from the HTML spec follow.
  */
 
+/* NB: This makes every rule below only match HTML elements, unless its selector starts with *|. */
+@namespace url(http://www.w3.org/1999/xhtml);
+
 html {
     font-family: serif;
 }
@@ -12,7 +15,7 @@ body {
 }
 
 center {
-    text-align: -libweb-center;
+    text-align: -webkit-center;
 }
 
 blink {
@@ -23,26 +26,97 @@ label {
     cursor: default;
 }
 
+/* Form controls use a fixed system font size instead of inheriting the page font. */
+input, textarea, select, button {
+    font: 13.333333px system-ui;
+}
+
 /* FIXME: This is a temporary hack until we can render a native-looking frame for these. */
+/* NB: The native appearance of a text field or button paints a thin border of its own over the border box. Once an
+ *     author style devolves the widget, its border is the inset or outset one below. */
 input:not([type=submit], input[type=button], input[type=image], input[type=reset], input[type=color], input[type=checkbox], input[type=file], input[type=radio], input[type=range]), textarea {
-    border: 1px solid ButtonBorder;
-    padding: 1px 2px;
-    min-height: 16px;
+    border: 2px inset ButtonBorder;
+    padding-block: 1px;
+    padding-inline: 3px;
     cursor: text;
 
     background-color: Field;
     color: FieldText;
+
+    &:disabled {
+        color: GrayText;
+    }
 }
 
 textarea {
+    border: 1px solid ButtonBorder;
     padding: 2px;
     display: inline-block;
     overflow: auto;
     font-family: monospace;
+    font-size: 13.333333px;
     resize: both;
     /* This matches the behavior of other engines.
      * Spec issue: https://github.com/whatwg/html/issues/953 */
     overflow-wrap: break-word;
+}
+
+@layer -internal-widget-defaults {
+    input::-webkit-search-cancel-button {
+        display: none;
+    }
+}
+
+@layer -internal-native-appearance {
+    input::-webkit-search-cancel-button {
+        display: block;
+    }
+
+    select {
+        padding: 2px 8px;
+    }
+
+    select:-libweb-list-box {
+        padding: 1px 0;
+    }
+
+    input[type=range]::slider-thumb {
+        border-radius: 50%;
+    }
+}
+
+input::-webkit-search-cancel-button {
+    appearance: auto;
+    flex: none;
+    box-sizing: border-box;
+    inline-size: 1em;
+    block-size: 1em;
+    margin: 0 2px;
+    padding: 0;
+    border: none;
+    background: none;
+    color: color-mix(in srgb, currentColor 55%, transparent);
+    cursor: default;
+    opacity: 0;
+    pointer-events: none;
+}
+
+input::-webkit-search-cancel-button:hover {
+    color: color-mix(in srgb, currentColor 75%, transparent);
+}
+
+input::-webkit-search-cancel-button:hover:active {
+    color: currentColor;
+}
+
+input[type="search" i]:enabled:read-write:is(:focus, :hover)::-webkit-search-cancel-button {
+    opacity: 1;
+    pointer-events: auto;
+}
+
+input[type="search" i]:read-only::-webkit-search-cancel-button,
+input[type="search" i]:disabled::-webkit-search-cancel-button {
+    display: none;
 }
 
 input::placeholder, textarea::placeholder {
@@ -50,15 +124,22 @@ input::placeholder, textarea::placeholder {
     line-height: initial;
 }
 
-button, input[type=submit], input[type=button], input[type=reset], select, ::file-selector-button {
-    padding: 1px 4px;
+button, input[type=submit], input[type=button], input[type=reset], input[type=color], input::file-selector-button {
+    padding: 1px 6px;
+}
+
+button, input[type=submit], input[type=button], input[type=reset], input[type=color], select, ::file-selector-button {
     background-color: ButtonFace;
-    border: 1px solid ButtonBorder;
+    border: 2px outset ButtonBorder;
     color: ButtonText;
     cursor: default;
 
     &:hover {
         background-color: -libweb-ButtonFaceHover;
+    }
+
+    &:active:hover:not(:disabled) {
+        background-color: color-mix(in srgb, ButtonFace, ButtonText 25%);
     }
 
     &:disabled {
@@ -67,96 +148,214 @@ button, input[type=submit], input[type=button], input[type=reset], select, ::fil
     }
 }
 
+/* https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
+ * NB: A select that renders as a list box looks like a text field holding its options, which have their own padding.
+ */
+select:-libweb-list-box {
+    vertical-align: text-bottom;
+
+    &, &:hover, &:active:hover:not(:disabled), &:disabled {
+        background-color: Field;
+        color: FieldText;
+    }
+}
+
+/* NB: A file input shows its button and the selected file's name on one line, and elides the name where it doesn't fit.
+ *     The ellipsis is !important so that no page can make up a file name with a custom text-overflow string. */
+input[type=file] {
+    white-space: pre;
+    text-overflow: ellipsis !important;
+}
+
+input[type=file]:enabled::file-selector-button:hover {
+    background-color: -libweb-ButtonFaceHover;
+}
+
+input[type=file]:enabled::file-selector-button:active:hover {
+    background-color: color-mix(in srgb, ButtonFace, ButtonText 25%);
+}
+
+input[type=file]:disabled::file-selector-button {
+    background-color: -libweb-ButtonFaceDisabled;
+    color: GrayText;
+}
+
+input[type=color] {
+    padding: 2px 8px;
+}
+
+input[type=color], select {
+    border: 1px solid ButtonBorder;
+}
+
+input[type=color] {
+    inline-size: 50px;
+    block-size: 27px;
+    padding-block: 1px;
+    padding-inline: 2px;
+
+    &::-webkit-color-swatch-wrapper {
+        display: flex;
+        inline-size: 100%;
+        block-size: 100%;
+        padding-block: 4px;
+        padding-inline: 2px;
+        box-sizing: border-box;
+    }
+
+    &::color-swatch {
+        flex: 1;
+        min-inline-size: 0;
+        border: 1px solid #777777;
+    }
+}
+
 input[type=image] {
     cursor: pointer;
 }
 
-option {
-    display: none;
+option, optgroup {
+    display: block;
+}
+
+select:-libweb-list-box {
+    & option, & optgroup::before {
+        min-block-size: 1.2em;
+        line-height: 1.2em;
+        padding-inline: 4px;
+        user-select: none;
+    }
+    & optgroup::before {
+        display: block;
+        content: attr(label);
+        font-weight: bold;
+    }
+    & optgroup optgroup {
+        display: none !important;
+    }
+    & optgroup > option {
+        padding-inline-start: 1.25em;
+    }
+    & option:disabled, & optgroup:disabled {
+        color: GrayText;
+    }
+    & option:checked {
+        background-color: color-mix(in srgb, currentcolor 22%, transparent);
+    }
+    &:focus option:checked {
+        background-color: AccentColor !important;
+        color: AccentColorText !important;
+    }
 }
 
 /* Custom <input type="range"> styles */
 input[type=range] {
     display: inline-block;
-    height: 16px;
+    margin: 2px;
 
     &::slider-track {
         display: block;
         position: relative;
-        height: 6px;
-        width: 100%;
-        box-sizing: border-box;
-        background-color: AccentColorText;
-        border: 1px solid rgba(0, 0, 0, 0.5);
+        block-size: 4px;
+        inline-size: 100%;
+        background-color: color-mix(in srgb, CanvasText 20%, transparent);
     }
 
     &::slider-fill {
         display: block;
         position: absolute;
-        height: 100%;
+        inset-inline-start: 0;
+        inset-block-start: 0;
+        block-size: 100%;
+        border-radius: inherit;
     }
 
+    /* NB: The native fill and ticks assume this thumb size, see HTMLInputElement::update_slider_shadow_tree_elements(). */
     &::slider-thumb {
         display: block;
-        margin-top: -6px;
+        position: relative;
+        grid-column: 2;
         width: 16px;
         height: 16px;
-        transform: translateX(-50%);
-        border-radius: 50%;
-        outline: 1px solid rgba(0, 0, 0, 0.5);
-        z-index: 1;
+        appearance: auto;
         background-color: AccentColor;
+    }
+
+    &:disabled::slider-thumb {
+        background-color: GrayText;
     }
 }
 
 /* Custom <meter> styles */
 meter {
     display: inline-block;
-    width: 300px;
-    height: 12px;
+    inline-size: 5em;
+    block-size: 1em;
+    vertical-align: -0.2em;
 
     &::slider-track {
         display: block;
-        height: 100%;
-        background-color: hsl(0, 0%, 96%);
-        border: 1px solid rgba(0, 0, 0, 0.5);
+        block-size: 0.5em;
+        margin-block-start: 0.25em;
+        border-radius: 0.25em;
+        overflow: hidden;
+        background-color: color-mix(in srgb, CanvasText 15%, transparent);
     }
 
     &::slider-fill {
         display: block;
-        height: 100%;
+        block-size: 100%;
     }
 
     &:optimal-value::slider-fill {
-        background-color: hsl(141, 53%, 53%);
+        background-color: #107c10;
     }
 
     &:suboptimal-value::slider-fill {
-        background-color: hsl(48, 100%, 67%);
+        background-color: #ffb900;
     }
 
     &:even-less-good-value::slider-fill {
-        background-color: hsl(348, 100%, 61%);
+        background-color: #d83b01;
     }
 }
 
 /* Custom <progress> styles */
 progress {
     display: inline-block;
-    width: 300px;
-    height: 12px;
+    inline-size: 10em;
+    block-size: 1em;
+    vertical-align: -0.2em;
 
     &::slider-track {
         display: block;
-        height: 100%;
-        background-color: AccentColorText;
-        border: 1px solid rgba(0, 0, 0, 0.5);
+        block-size: 0.5em;
+        margin-block-start: 0.25em;
+        border-radius: 0.25em;
+        overflow: hidden;
+        background-color: color-mix(in srgb, CanvasText 15%, transparent);
     }
 
     &::slider-fill {
         display: block;
-        height: 100%;
+        block-size: 100%;
         background-color: AccentColor;
+    }
+
+    /* NB: An indeterminate progress bar slides a fifth of the track to the far end and back. */
+    &:indeterminate::slider-fill {
+        inline-size: 20%;
+        border-radius: inherit;
+        animation: -ua-progress-indeterminate 1.25s linear infinite alternate;
+    }
+}
+
+@keyframes -ua-progress-indeterminate {
+    from {
+        transform: translateX(0);
+    }
+    to {
+        transform: translateX(400%);
     }
 }
 
@@ -226,6 +425,13 @@ listing, plaintext, pre, xmp {
     white-space: pre;
 }
 
+/* https://drafts.csswg.org/css-text-4/#text-autospace-property
+ * NB: Code and preformatted text keep their spacing as written, as the spec suggests for the UA stylesheet.
+ */
+code, kbd, listing, plaintext, pre, samp, tt, xmp {
+    text-autospace: no-autospace;
+}
+
 dialog:not([open]) {
     display: none;
 }
@@ -249,6 +455,7 @@ dialog:modal {
     inset-block: 0;
     max-width: calc(100% - 6px - 2em);
     max-height: calc(100% - 6px - 2em);
+    visibility: visible;
 }
 
 dialog::backdrop {
@@ -286,7 +493,7 @@ dialog:popover-open {
 /* 4.2. The ::backdrop Pseudo-Element
  * https://drafts.csswg.org/css-position-4/#backdrop
  */
-::backdrop {
+*|*::backdrop {
     position: fixed;
     inset: 0;
 }
@@ -336,8 +543,30 @@ ruby {
     display: ruby;
 }
 
+rb {
+    display: ruby-base;
+}
+
+rtc {
+    display: ruby-text-container;
+}
+
 rt {
     display: ruby-text;
+}
+
+rtc, rt {
+    font-size: 50%;
+    text-emphasis: none;
+    text-indent: 0;
+}
+
+rtc > rt {
+    font-size: inherit;
+}
+
+ruby, rb, rt, rtc {
+    unicode-bidi: isolate;
 }
 
 :link {
@@ -357,8 +586,13 @@ rt {
     cursor: pointer;
 }
 
-:focus-visible {
+*|*:focus-visible {
     outline: auto;
+}
+
+/* This matches the behavior of other engines. */
+html:focus-visible, body:focus-visible {
+    outline-style: none;
 }
 
 mark {
@@ -622,11 +856,16 @@ table[rules=all i] > tfoot > tr > td, table[rules=all i] > tfoot > tr > th {
     border-color: black;
 }
 
+/* https://html.spec.whatwg.org/multipage/rendering.html#tables-2 */
+:is(table, thead, tbody, tfoot, tr) > form:-libweb-html-document {
+    display: none !important;
+}
+
 /* 15.3.10 Form controls
  * https://html.spec.whatwg.org/multipage/rendering.html#form-controls
  */
 
-input, button, textarea {
+input, select, button, textarea {
     letter-spacing: initial;
     word-spacing: initial;
     line-height: initial;
@@ -637,6 +876,21 @@ input, select, button, textarea {
     text-indent: initial;
     text-shadow: initial;
     appearance: auto;
+}
+
+/* NB: A file input's button uses the system font at the size of the input's font, like other buttons, rather than the
+ *     page font that an author style gives the input. Nor does it take on the input's text styling. */
+::file-selector-button {
+    appearance: auto;
+    font: medium system-ui;
+    font-size: inherit;
+    letter-spacing: initial;
+    word-spacing: initial;
+    text-transform: initial;
+    text-indent: initial;
+    text-shadow: initial;
+    text-align: center;
+    white-space: nowrap;
 }
 
 input:not([type=range i], [type=checkbox i], [type=radio i]) {
@@ -671,6 +925,17 @@ select {
     white-space: pre;
 }
 
+select:not(:-libweb-list-box) {
+    overflow: clip !important;
+    overflow-clip-margin: 0 !important;
+}
+
+select:-libweb-list-box {
+    overflow-inline: hidden;
+    overflow-block: scroll;
+    white-space: nowrap;
+}
+
 input, button {
     display: inline-block;
 }
@@ -684,7 +949,24 @@ input:is([type=radio i], [type=checkbox i], [type=reset i], [type=button i],
     box-sizing: border-box;
 }
 
+/* AD-HOC: The spec gives every other button border-box sizing, but not a file input's button. Pages size that button
+ *         expecting the border box, as other browsers have it.
+ *         Spec issue: https://github.com/whatwg/html/issues/6452 */
+input::file-selector-button {
+    box-sizing: border-box;
+}
+
 textarea { white-space: pre-wrap; }
+
+input[type=checkbox i] {
+    margin-block: 3px;
+    margin-inline: 4px 3px;
+}
+
+input[type=radio i] {
+    margin-block: 3px 0;
+    margin-inline: 5px 3px;
+}
 
 /* 15.3.11 The hr element
  * https://html.spec.whatwg.org/multipage/rendering.html#the-hr-element-2
@@ -741,6 +1023,33 @@ iframe {
     border: 2px inset;
 }
 
+/* INTEROP: Other browsers do not honor these properties on frameset and frame elements, even for display: none. */
+frameset, frame {
+    display: block !important;
+    position: static !important;
+    float: none !important;
+    writing-mode: horizontal-tb !important;
+    direction: ltr !important;
+}
+
+/* https://html.spec.whatwg.org/multipage/rendering.html#frames-and-framesets
+   User agents are expected to render frameset elements as a box with the height and width of the viewport
+   INTEROP: Other browsers do not let any of these properties change the size of that box, or paint its background. */
+frameset {
+    width: 100vw !important;
+    height: 100vh !important;
+    flex: none !important;
+    padding: 0 !important;
+    border: none !important;
+    background: none !important;
+    min-width: auto !important;
+    max-width: none !important;
+    min-height: auto !important;
+    max-height: none !important;
+    contain: none !important;
+    content-visibility: visible !important;
+}
+
 video {
     object-fit: contain;
 }
@@ -749,45 +1058,13 @@ audio {
     width: 300px;
 }
 
-/* 15.4.3 Attributes for embedded content and images
- * https://html.spec.whatwg.org/multipage/rendering.html#attributes-for-embedded-content-and-images
+/* 15.4.2 Images
+ * https://html.spec.whatwg.org/multipage/rendering.html#img-contain-size
  */
 
-embed[align=left i], iframe[align=left i], img[align=left i],
-input[type=image i][align=left i], object[align=left i] {
-    float: left;
-}
-
-embed[align=right i], iframe[align=right i], img[align=right i],
-input[type=image i][align=right i], object[align=right i] {
-    float: right;
-}
-
-embed[align=top i], iframe[align=top i], img[align=top i],
-input[type=image i][align=top i], object[align=top i] {
-    vertical-align: top;
-}
-
-embed[align=baseline i], iframe[align=baseline i], img[align=baseline i],
-input[type=image i][align=baseline i], object[align=baseline i] {
-    vertical-align: baseline;
-}
-
-embed[align=texttop i], iframe[align=texttop i], img[align=texttop i],
-input[type=image i][align=texttop i], object[align=texttop i] {
-    vertical-align: text-top;
-}
-
-embed[align=absmiddle i], iframe[align=absmiddle i], img[align=absmiddle i],
-input[type=image i][align=absmiddle i], object[align=absmiddle i],
-embed[align=abscenter i], iframe[align=abscenter i], img[align=abscenter i],
-input[type=image i][align=abscenter i], object[align=abscenter i] {
-    vertical-align: middle;
-}
-
-embed[align=bottom i], iframe[align=bottom i], img[align=bottom i],
-input[type=image i][align=bottom i], object[align=bottom i] {
-    vertical-align: bottom;
+img:is([sizes="auto" i], [sizes^="auto," i]) {
+    contain: size !important;
+    contain-intrinsic-size: 300px 150px;
 }
 
 /* 15.5.5 The details and summary elements
@@ -807,11 +1084,13 @@ details > summary:first-of-type {
 /* https://drafts.csswg.org/css-lists-3/#marker-properties
  * "UAs must add the following rule to their default style sheet:"
  * FIXME: Also match ::before::marker and ::after::marker once compound pseudo-element selectors are supported. */
-::marker {
+*|*::marker {
     unicode-bidi: isolate;
     font-variant-numeric: tabular-nums;
     white-space: pre;
     text-transform: none;
+    /* INTEROP: The specification doesn't have this, but text-indent has no effect on markers in other engines. */
+    text-indent: 0 !important;
 }
 
 details[open] > summary:first-of-type {
@@ -824,8 +1103,13 @@ details[open] > summary:first-of-type {
 
 marquee {
     display: inline-block;
+    width: stretch;
     text-align: initial;
     overflow: hidden !important;
+}
+
+marquee:is([direction="up" i], [direction="down" i]) {
+    height: 200px;
 }
 
 /* 15.5.13 The meter element
@@ -897,16 +1181,16 @@ button, meter, progress, select {
 }
 
 /* https://drafts.csswg.org/css-view-transitions-1/#ua-styles */
-:root {
+*|*:root {
     view-transition-name: root;
 }
 
-:root::view-transition {
-    position: fixed;
+*|*:root::view-transition {
+    position: absolute;
     inset: 0;
 }
 
-:root::view-transition-group(*) {
+*|*:root::view-transition-group(*) {
     position: absolute;
     top: 0;
     left: 0;
@@ -915,22 +1199,22 @@ button, meter, progress, select {
     animation-fill-mode: both;
 }
 
-:root::view-transition-image-pair(*) {
+*|*:root::view-transition-image-pair(*) {
     position: absolute;
     inset: 0;
 }
 
-:root::view-transition-old(*),
-:root::view-transition-new(*) {
+*|*:root::view-transition-old(*),
+*|*:root::view-transition-new(*) {
     position: absolute;
     inset-block-start: 0;
     inline-size: 100%;
     block-size: auto;
 }
 
-:root::view-transition-image-pair(*),
-:root::view-transition-old(*),
-:root::view-transition-new(*) {
+*|*:root::view-transition-image-pair(*),
+*|*:root::view-transition-old(*),
+*|*:root::view-transition-new(*) {
     animation-duration: inherit;
     animation-fill-mode: inherit;
     animation-delay: inherit;
@@ -1751,10 +2035,18 @@ iframe:fullscreen {
   /* symbols: 'a' 'b' 'c' 'd' 'e' 'f' 'g' 'h' 'i' 'j' 'k' 'l' 'm' 'n' 'o' 'p' 'q' 'r' 's' 't' 'u' 'v' 'w' 'x' 'y' 'z'; */
 }
 
+@counter-style lower-latin {
+  system: extends lower-alpha;
+}
+
 @counter-style upper-alpha {
   system: alphabetic;
   symbols: '\41' '\42' '\43' '\44' '\45' '\46' '\47' '\48' '\49' '\4A' '\4B' '\4C' '\4D' '\4E' '\4F' '\50' '\51' '\52' '\53' '\54' '\55' '\56' '\57' '\58' '\59' '\5A';
   /* symbols: 'A' 'B' 'C' 'D' 'E' 'F' 'G' 'H' 'I' 'J' 'K' 'L' 'M' 'N' 'O' 'P' 'Q' 'R' 'S' 'T' 'U' 'V' 'W' 'X' 'Y' 'Z'; */
+}
+
+@counter-style upper-latin {
+  system: extends upper-alpha;
 }
 
 @counter-style fullwidth-lower-alpha {
@@ -1857,7 +2149,6 @@ iframe:fullscreen {
   system: numeric;
   symbols: '\1040' '\1041' '\1042' '\1043' '\1044' '\1045' '\1046' '\1047' '\1048' '\1049';
   /* symbols: '၀' '၁' '၂' '၃' '၄' '၅' '၆' '၇' '၈' '၉'; */
-  prefix: '('; suffix: ') ';
 }
 
 @counter-style shan {
@@ -1972,7 +2263,7 @@ iframe:fullscreen {
 
 @counter-style warang-citi {
   system: numeric;
-  symbols: '\118E90' '\118E1' '\118E2' '\118E3' '\118E4' '\118E5' '\118E6' '\118E7' '\118E8' '\118E9';
+  symbols: '\118E0' '\118E1' '\118E2' '\118E3' '\118E4' '\118E5' '\118E6' '\118E7' '\118E8' '\118E9';
   /* symbols: '𑣠' '𑣡' '𑣢' '𑣣' '𑣤' '𑣥' '𑣦' '𑣧' '𑣨' '𑣩'; */
 }
 
@@ -2017,9 +2308,8 @@ iframe:fullscreen {
 }
 
 @counter-style decimal-leading-zero {
-  system: fixed -9;
-  symbols: '\2D\30\39' '\2D\30\38' '\2D\30\37' '\2D\30\36' '\2D\30\35' '\2D\30\34' '\2D\30\33' '\2D\30\32' '\2D\30\31' '\30\30' '\30\31' '\30\32' '\30\33' '\30\34' '\30\35' '\30\36' '\30\37' '\30\38' '\30\39';
-  /* symbols: '-09' '-08' '-07' '-06' '-05' '-04' '-03' '-02' '-01' '00' '01' '02' '03' '04' '05' '06' '07' '08' '09'; */
+  system: extends decimal;
+  pad: 2 '0';
 }
 
 @counter-style dotted-decimal {
@@ -2157,8 +2447,8 @@ iframe:fullscreen {
   suffix: " ";
   /* for symbols, see normative text below */
   /* FIXME: If the image is directional, it must respond to the writing mode of the element */
-  symbols: \25BE;
-    /* ▾ */
+  symbols: \25BC;
+  /* ▼ */
 }
 
 @counter-style disclosure-closed {
@@ -2166,6 +2456,11 @@ iframe:fullscreen {
   suffix: " ";
   /* for symbols, see normative text below */
   /* FIXME: If the image is directional, it must respond to the writing mode of the element */
-  symbols: \25B8;
-  /* ▸ */
+  symbols: \25BA;
+  /* ► */
+}
+
+/* https://drafts.csswg.org/css-pseudo-4/#highlight-ua-styles */
+*|*:root::spelling-error {
+    text-decoration: spelling-error;
 }

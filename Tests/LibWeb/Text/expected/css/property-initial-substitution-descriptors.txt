@@ -1,0 +1,25 @@
+substitution: 0
+later valid: 1
+later substitution: 0
+important substitution: 1
+later important: 0
+var fallback env: 0
+env fallback var: 0
+var then env: 0
+env then var: 0
+later mixed: 0
+mixed then valid: 1
+mixed then valid initial value: value
+malformed var: 0
+malformed env: 1
+malformed env initial value: value
+env only: 0
+nested malformed var: 0
+mixed important: 1
+mixed important initial value: value
+typed later mixed: 0
+typed later nested: 0
+typed malformed env: 1
+typed malformed env initial value: 1px
+typed later valid: 1
+typed later valid initial value: 1px

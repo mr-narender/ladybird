@@ -14,6 +14,7 @@
     const ACCESS_CONTROL_ALLOW_HEADERS = [
         "Cache-Control",
         "If-Modified-Since",
+        "Pragma",
         "Range",
         TEST_CACHE_ENABLED_HEADER,
         TEST_CACHE_REQUEST_TIME_OFFSET,
@@ -104,6 +105,21 @@
         return response;
     }
 
+    // The revalidation holds the cache entry open by the time the server sees it, so the next request gets its result.
+    async function waitForBackgroundRevalidation(url) {
+        const deadline = performance.now() + 10000;
+
+        while (performance.now() < deadline) {
+            const recorded = await fetch(server.recordedRequestHeadersURL(url), { cache: "no-store" });
+
+            if ((await recorded.json())["If-Modified-Since"]) {
+                return;
+            }
+        }
+
+        throw new Error(`Expected a background revalidation of ${url}, but the server received none`);
+    }
+
     function expectHttpStatus(url, response, status) {
         if (response.status != status) {
             println(`Expected response status of ${status} for ${url}, received ${response.status}`);
@@ -147,12 +163,15 @@
             }
         })();
 
-        // Responses without a Cache-Control or Expires header are not cached.
+        // Responses without a Cache-Control or Expires header are stored, but not reused.
         await (async () => {
             url = await createRequest("/cache-test/missing-headers");
 
             response = await cacheFetch(url);
-            expectCacheStatus(url, response, "not-cached");
+            expectCacheStatus(url, response, "written-to-cache");
+
+            response = await cacheFetch(url);
+            expectCacheStatus(url, response, "written-to-cache");
         })();
 
         // Responses with a no-store Cache-Control directive are not cached.
@@ -265,11 +284,55 @@
             expectCacheStatus(url, response, "read-from-cache");
         })();
 
+        // Requests with a force-cache directive do not receive stale responses if they have a no-cache directive.
+        for (const [name, value] of [["Cache-Control", "no-cache"], ["Pragma", "no-cache"]]) {
+            url = await createRequest(`/cache-test/cache-mode/force-cache-with-${name.toLowerCase()}-no-cache`, {
+                headers: {
+                    Age: "2",
+                    "Cache-Control": "max-age=5",
+                },
+            });
+
+            response = await cacheFetch(url);
+            expectCacheStatus(url, response, "written-to-cache");
+
+            response = await cacheFetch(url, {
+                cache: "force-cache",
+                headers: {
+                    [name]: value,
+                    [TEST_CACHE_REQUEST_TIME_OFFSET]: "5",
+                },
+            });
+            expectCacheStatus(url, response, "written-to-cache");
+        }
+
+        // Requests with a no-cache pragma and no Cache-Control header do not receive stored responses without validation.
+        await (async () => {
+            url = await createRequest("/cache-test/request/pragma-no-cache", {
+                headers: {
+                    "Cache-Control": "max-age=999",
+                },
+            });
+
+            response = await cacheFetch(url);
+            expectCacheStatus(url, response, "written-to-cache");
+
+            response = await cacheFetch(url, {
+                headers: {
+                    Pragma: "no-cache",
+                },
+            });
+            expectCacheStatus(url, response, "written-to-cache");
+
+            response = await cacheFetch(url);
+            expectCacheStatus(url, response, "read-from-cache");
+        })();
+
         // Responses with only a max-age directive are cached.
         await (async () => {
             url = await createRequest("/cache-test/response/max-age", {
                 headers: {
-                    "Cache-Control": "max-age=5",
+                    "Cache-Control": "max-age=60",
                 },
             });
 
@@ -285,7 +348,7 @@
             url = await createRequest("/cache-test/response/max-age-fresh", {
                 headers: {
                     Age: "2",
-                    "Cache-Control": "max-age=5",
+                    "Cache-Control": "max-age=60",
                 },
             });
 
@@ -296,7 +359,7 @@
             expectCacheStatus(url, response, "read-from-cache");
         })();
 
-        // Responses with an age equal to their max-age directive are not cached.
+        // Responses with an age equal to their max-age directive are stored, but not reused.
         await (async () => {
             url = await createRequest("/cache-test/response/max-age-expired", {
                 headers: {
@@ -306,7 +369,10 @@
             });
 
             response = await cacheFetch(url);
-            expectCacheStatus(url, response, "not-cached");
+            expectCacheStatus(url, response, "written-to-cache");
+
+            response = await cacheFetch(url);
+            expectCacheStatus(url, response, "written-to-cache");
         })();
 
         // Responses with an age less than the requests's max-age directive are cached.
@@ -323,13 +389,13 @@
 
             response = await cacheFetch(url, {
                 headers: {
-                    "Cache-Control": "max-age=5",
+                    "Cache-Control": "max-age=60",
                 },
             });
             expectCacheStatus(url, response, "read-from-cache");
         })();
 
-        // Responses with an age equal to the request's max-age directive are not cached.
+        // Responses with an age equal to the request's max-age directive are stored, but not reused.
         await (async () => {
             url = await createRequest("/cache-test/request/max-age-expired", {
                 headers: {
@@ -338,12 +404,14 @@
                 },
             });
 
-            response = await cacheFetch(url, {
-                headers: {
-                    "Cache-Control": "max-age=5",
-                },
-            });
-            expectCacheStatus(url, response, "not-cached");
+            for (let i = 0; i < 2; ++i) {
+                response = await cacheFetch(url, {
+                    headers: {
+                        "Cache-Control": "max-age=5",
+                    },
+                });
+                expectCacheStatus(url, response, "written-to-cache");
+            }
         })();
 
         // Responses with an age within the requests's max-stale directive are cached.
@@ -351,7 +419,7 @@
             url = await createRequest("/cache-test/request/max-stale-fresh", {
                 headers: {
                     Age: "2",
-                    "Cache-Control": "max-age=5",
+                    "Cache-Control": "max-age=60",
                 },
             });
 
@@ -360,8 +428,8 @@
 
             response = await cacheFetch(url, {
                 headers: {
-                    "Cache-Control": "max-stale=5",
-                    [TEST_CACHE_REQUEST_TIME_OFFSET]: "5",
+                    "Cache-Control": "max-stale=60",
+                    [TEST_CACHE_REQUEST_TIME_OFFSET]: "60",
                 },
             });
             expectCacheStatus(url, response, "read-from-cache");
@@ -382,6 +450,26 @@
             response = await cacheFetch(url, {
                 headers: {
                     "Cache-Control": "max-stale=5",
+                    [TEST_CACHE_REQUEST_TIME_OFFSET]: "10",
+                },
+            });
+            expectCacheStatus(url, response, "written-to-cache");
+        })();
+
+        // Stale responses with a must-revalidate directive are not reused for a request with a max-stale directive.
+        await (async () => {
+            url = await createRequest("/cache-test/request/max-stale-must-revalidate", {
+                headers: {
+                    "Cache-Control": "max-age=5, must-revalidate",
+                },
+            });
+
+            response = await cacheFetch(url);
+            expectCacheStatus(url, response, "written-to-cache");
+
+            response = await cacheFetch(url, {
+                headers: {
+                    "Cache-Control": "max-stale=60",
                     [TEST_CACHE_REQUEST_TIME_OFFSET]: "10",
                 },
             });
@@ -414,7 +502,7 @@
             url = await createRequest("/cache-test/request/min-fresh-fresh", {
                 headers: {
                     Age: "2",
-                    "Cache-Control": "max-age=5",
+                    "Cache-Control": "max-age=60",
                 },
             });
 
@@ -429,7 +517,7 @@
             expectCacheStatus(url, response, "read-from-cache");
         })();
 
-        // Responses with an age outside of the requests's min-fresh directive are not cached.
+        // Responses with an age outside of the requests's min-fresh directive are stored, but not reused.
         await (async () => {
             url = await createRequest("/cache-test/request/min-fresh-expired", {
                 headers: {
@@ -446,7 +534,7 @@
                     "Cache-Control": "min-fresh=4",
                 },
             });
-            expectCacheStatus(url, response, "not-cached");
+            expectCacheStatus(url, response, "written-to-cache");
         })();
 
         // Incomplete responses are not cached.
@@ -496,7 +584,7 @@
             url = await createRequest("/cache-test/expired-and-refreshed", {
                 headers: {
                     Age: "2",
-                    "Cache-Control": "max-age=5",
+                    "Cache-Control": "max-age=60",
                 },
             });
 
@@ -508,7 +596,7 @@
 
             response = await cacheFetch(url, {
                 headers: {
-                    [TEST_CACHE_REQUEST_TIME_OFFSET]: "5",
+                    [TEST_CACHE_REQUEST_TIME_OFFSET]: "60",
                 },
             });
             expectCacheStatus(url, response, "written-to-cache");
@@ -520,7 +608,7 @@
             url = await createRequest("/cache-test/expired-and-refreshed-due-to-missing-revalidation-attributes", {
                 headers: {
                     Age: "2",
-                    "Cache-Control": "max-age=5,must-revalidate",
+                    "Cache-Control": "max-age=60,must-revalidate",
                 },
             });
 
@@ -532,7 +620,7 @@
 
             response = await cacheFetch(url, {
                 headers: {
-                    [TEST_CACHE_REQUEST_TIME_OFFSET]: "5",
+                    [TEST_CACHE_REQUEST_TIME_OFFSET]: "60",
                 },
             });
             expectCacheStatus(url, response, "written-to-cache");
@@ -544,7 +632,7 @@
             url = await createRequest("/cache-test/expired-and-refreshed-due-to-invalid-revalidation-attributes", {
                 headers: {
                     Age: "2",
-                    "Cache-Control": "max-age=5,must-revalidate",
+                    "Cache-Control": "max-age=60,must-revalidate",
                     "Last-Modified": new Date().toUTCString().replace("GMT", "+0000"),
                 },
             });
@@ -559,7 +647,7 @@
             // revalidation requests with an HTTP 200 (i.e. revalidation fails).
             response = await cacheFetch(url, {
                 headers: {
-                    [TEST_CACHE_REQUEST_TIME_OFFSET]: "5",
+                    [TEST_CACHE_REQUEST_TIME_OFFSET]: "60",
                 },
             });
             expectCacheStatus(url, response, "written-to-cache");
@@ -571,7 +659,7 @@
             url = await createRequest("/cache-test/expired-and-refreshed-due-to-unsuccessful-revalidation", {
                 headers: {
                     Age: "2",
-                    "Cache-Control": "max-age=5,must-revalidate",
+                    "Cache-Control": "max-age=60,must-revalidate",
                     "Last-Modified": new Date().toUTCString(),
                 },
             });
@@ -586,7 +674,7 @@
             // revalidation requests with an HTTP 200 (i.e. revalidation fails).
             response = await cacheFetch(url, {
                 headers: {
-                    [TEST_CACHE_REQUEST_TIME_OFFSET]: "5",
+                    [TEST_CACHE_REQUEST_TIME_OFFSET]: "60",
                 },
             });
             expectCacheStatus(url, response, "written-to-cache");
@@ -598,7 +686,7 @@
             url = await createRequest("/cache-test/expired-and-revalidated", {
                 headers: {
                     Age: "2",
-                    "Cache-Control": "max-age=5,must-revalidate",
+                    "Cache-Control": "max-age=60,must-revalidate",
                     "Last-Modified": new Date().toUTCString(),
                 },
             });
@@ -609,6 +697,31 @@
 
             response = await cacheFetch(url);
             expectCacheStatus(url, response, "read-from-cache");
+            expectHttpStatus(url, response, 200);
+
+            response = await cacheFetch(url, {
+                headers: {
+                    [TEST_CACHE_REQUEST_TIME_OFFSET]: "60",
+                    [TEST_CACHE_RESPOND_WITH_NOT_MODIFIED]: "1",
+                },
+            });
+            expectCacheStatus(url, response, "read-from-cache");
+            expectHttpStatus(url, response, 200);
+        })();
+
+        // Expired responses with a valid revalidation attribute are revalidated, even without a must-revalidate cache
+        // directive.
+        await (async () => {
+            url = await createRequest("/cache-test/expired-and-revalidated-without-must-revalidate", {
+                headers: {
+                    Age: "2",
+                    "Cache-Control": "max-age=5",
+                    "Last-Modified": new Date().toUTCString(),
+                },
+            });
+
+            response = await cacheFetch(url);
+            expectCacheStatus(url, response, "written-to-cache");
             expectHttpStatus(url, response, 200);
 
             response = await cacheFetch(url, {
@@ -804,6 +917,8 @@
             expectCacheStatus(url, response, "read-from-cache");
             expectRevalidationStatus(url, response, null);
 
+            await waitForBackgroundRevalidation(url);
+
             // We must issue another request to inspect the status of the background revalidation request triggered by
             // the previous request.
             response = await cacheFetch(url, {
@@ -828,7 +943,7 @@
         await (async () => {
             url = await createRequest("/cache-test/stale-while-revalidate-expired", {
                 headers: {
-                    "Cache-Control": "max-age=10,stale-while-revalidate=10",
+                    "Cache-Control": "max-age=60,stale-while-revalidate=60",
                     "Last-Modified": new Date().toUTCString(),
                 },
             });
@@ -843,17 +958,19 @@
             // revalidation requests with an HTTP 200 (i.e. revalidation fails).
             response = await cacheFetch(url, {
                 headers: {
-                    [TEST_CACHE_REQUEST_TIME_OFFSET]: 12,
+                    [TEST_CACHE_REQUEST_TIME_OFFSET]: 62,
                 },
             });
             expectCacheStatus(url, response, "read-from-cache");
+
+            await waitForBackgroundRevalidation(url);
 
             // We must issue another request to inspect the status of the background revalidation request triggered by
             // the previous request. Even though revalidation failed, the revalidation request itself will have written
             // a fresh response to disk, thus this request is served from cache.
             response = await cacheFetch(url, {
                 headers: {
-                    [TEST_CACHE_REQUEST_TIME_OFFSET]: 15,
+                    [TEST_CACHE_REQUEST_TIME_OFFSET]: 65,
                 },
             });
             expectCacheStatus(url, response, "read-from-cache");
@@ -861,7 +978,7 @@
 
             response = await cacheFetch(url, {
                 headers: {
-                    [TEST_CACHE_REQUEST_TIME_OFFSET]: 60,
+                    [TEST_CACHE_REQUEST_TIME_OFFSET]: 240,
                 },
             });
             expectCacheStatus(url, response, "written-to-cache");
@@ -873,7 +990,7 @@
         await (async () => {
             url = await createRequest("/cache-test/stale-while-revalidate-with-credentials", {
                 headers: {
-                    "Cache-Control": "max-age=10,stale-while-revalidate=10",
+                    "Cache-Control": "max-age=60,stale-while-revalidate=60",
                     "Last-Modified": new Date().toUTCString(),
                 },
             });
@@ -887,19 +1004,21 @@
             response = await cacheFetch(url, {
                 credentials: "include",
                 headers: {
-                    [TEST_CACHE_REQUEST_TIME_OFFSET]: 12,
+                    [TEST_CACHE_REQUEST_TIME_OFFSET]: 62,
                     [TEST_CACHE_RESPOND_WITH_NOT_MODIFIED]: "1",
                 },
             });
             expectCacheStatus(url, response, "read-from-cache");
             expectRevalidationStatus(url, response, null);
 
+            await waitForBackgroundRevalidation(url);
+
             // We must issue another request to inspect the status of the background revalidation request triggered by
             // the previous request.
             response = await cacheFetch(url, {
                 credentials: "include",
                 headers: {
-                    [TEST_CACHE_REQUEST_TIME_OFFSET]: 15,
+                    [TEST_CACHE_REQUEST_TIME_OFFSET]: 65,
                     [TEST_CACHE_RESPOND_WITH_NOT_MODIFIED]: "1",
                 },
             });
@@ -909,7 +1028,7 @@
             response = await cacheFetch(url, {
                 credentials: "include",
                 headers: {
-                    [TEST_CACHE_REQUEST_TIME_OFFSET]: 60,
+                    [TEST_CACHE_REQUEST_TIME_OFFSET]: 240,
                 },
             });
             expectCacheStatus(url, response, "written-to-cache");
@@ -942,7 +1061,7 @@
         await (async () => {
             url = await createRequest("/cache-test/vary/match", {
                 headers: {
-                    "Cache-Control": "max-age=10",
+                    "Cache-Control": "max-age=60",
                     Vary: "Accept",
                 },
             });
@@ -990,7 +1109,7 @@
         await (async () => {
             url = await createRequest("/cache-test/vary/missing", {
                 headers: {
-                    "Cache-Control": "max-age=10",
+                    "Cache-Control": "max-age=60",
                     Vary: "Accept",
                 },
             });
@@ -1013,7 +1132,7 @@
         await (async () => {
             url = await createRequest("/cache-test/vary/vertical-tab", {
                 headers: {
-                    "Cache-Control": "max-age=10",
+                    "Cache-Control": "max-age=60",
                     Vary: "Accept\v",
                 },
             });
@@ -1038,7 +1157,7 @@
         await (async () => {
             url = await createRequest("/cache-test/vary/normalization", {
                 headers: {
-                    "Cache-Control": "max-age=10",
+                    "Cache-Control": "max-age=60",
                     Vary: "Accept-Language",
                 },
             });
@@ -1069,7 +1188,7 @@
         await (async () => {
             url = await createRequest("/cache-test/vary/multiple", {
                 headers: {
-                    "Cache-Control": "max-age=10",
+                    "Cache-Control": "max-age=60",
                     Vary: "Accept, Accept-Language",
                 },
             });

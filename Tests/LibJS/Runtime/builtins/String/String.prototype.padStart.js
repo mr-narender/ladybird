@@ -32,3 +32,28 @@ test("UTF-16", () => {
     expect(s.padStart(4, "😀")).toBe("😀😀");
     expect(s.padStart(5, "😀")).toBe("😀\ud83d😀");
 });
+
+test("result longer than the maximum string length", () => {
+    expect(() => {
+        "a".padStart(2 ** 32);
+    }).toThrowWithMessage(RangeError, "string size must not overflow");
+    expect(() => {
+        "a".padStart(2 ** 53 - 1, "xyz");
+    }).toThrowWithMessage(RangeError, "string size must not overflow");
+    expect("a".padStart(2 ** 53 - 1, "")).toBe("a");
+});
+
+test("truncated filler can change storage width or split a surrogate pair", () => {
+    const input = ("x" + "é".repeat(34)).slice(1);
+    expect(input.padStart(35, "é雪")).toBe("é" + input);
+    expect(input.padEnd(35, "😀")).toBe(input + "\ud83d");
+    expect("雪".padStart(6, "éx")).toBe("éxéxé雪");
+    expect("雪".padEnd(6, "éx")).toBe("雪éxéxé");
+});
+
+test("convert the filler before checking the size of the padded string", () => {
+    const huge = Number.MAX_SAFE_INTEGER;
+    expect("x".padStart(huge, "")).toBe("x");
+    expect(() => "x".padEnd(huge, Symbol())).toThrow(TypeError);
+    expect(() => "x".padEnd(huge, " ")).toThrow(RangeError);
+});

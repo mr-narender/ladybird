@@ -1,0 +1,2 @@
+SVGClipBox <clipPath#outer>
+SVGClipBox <clipPath#inner>

@@ -1,0 +1,33 @@
+get: answered before the tab was placed: false
+get: resolved true, events: onCreated
+remove: answered before the tab was placed: false
+remove: resolved undefined, events: onCreated, onRemoved
+get of a tab that closed: answered before the tab was placed: false
+get of a tab that closed: rejected: Invalid tab ID: N, events: 
+unknown tab: get, query, rejected: Invalid tab ID: 999999999
+getAllFrames of the held tab: resolved 1
+flood: 1 answered at once: rejected: Invalid tab ID: N
+flood: 64 resolved after the release
+remove with a tab that never was: rejected: Invalid tab ID: 999999999
+remove of two held tabs: pending
+remove once A is placed: pending
+remove once B is placed: resolved undefined
+move with a tab that never was: rejected: Invalid tab ID: 999999999
+move of two held tabs: pending
+move once A is placed: pending
+move once B is placed: resolved 0
+held successor: pending
+successor in another window: rejected: Successor tab must be in the same window as the tab being updated
+held successor: pending
+successor in same window: resolved true
+update with a tab that never was: rejected: Invalid tab ID: 999999999
+update with two held tabs: pending
+update once opener is placed: pending
+update once successor is placed: resolved true
+update with a tab that never was: rejected: Invalid tab ID: 999999999
+update with three held tabs: pending
+update once target is placed: pending
+update once opener is placed: pending
+update once successor is placed: resolved true
+removed caller: answered before the tab was placed: false
+removed caller: done

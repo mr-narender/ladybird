@@ -5,125 +5,68 @@
  */
 
 #include <LibCore/Timer.h>
-#include <LibGC/Function.h>
+#include <LibGC/CellAllocator.h>
 #include <LibGC/Heap.h>
-#include <LibWeb/Platform/Timer.h>
 
 namespace Web::Platform {
 
+// The timer of Bindings/Rust/src/platform/timer.rs. It keeps the cell that it runs its steps with alive.
+class Timer final : public GC::Cell {
+    GC_CELL(Timer, GC::Cell);
+    GC_DECLARE_ALLOCATOR(Timer);
+
+public:
+    using Steps = void (*)(void* cell);
+
+    Core::Timer& timer() { return m_timer; }
+
+private:
+    Timer(GC::Cell& cell, Steps steps, bool repeating)
+        : m_cell(cell)
+        , m_timer(Core::Timer::create())
+    {
+        m_timer->set_single_shot(!repeating);
+        m_timer->on_timeout = [this, steps] { steps(m_cell.ptr()); };
+    }
+
+    virtual void finalize() override
+    {
+        Base::finalize();
+        m_timer->stop();
+    }
+
+    virtual void visit_edges(GC::Cell::Visitor& visitor) override
+    {
+        Base::visit_edges(visitor);
+        visitor.visit(m_cell);
+    }
+
+    GC::Ref<GC::Cell> m_cell;
+    NonnullRefPtr<Core::Timer> m_timer;
+};
+
 GC_DEFINE_ALLOCATOR(Timer);
 
-Timer::Timer()
-    : m_timer(Core::Timer::create())
+extern "C" {
+
+Timer* web_platform_timer_create(void* cell, Timer::Steps, bool repeating);
+void web_platform_timer_restart(Timer*, i64 nanoseconds);
+void web_platform_timer_stop(Timer*);
+
+Timer* web_platform_timer_create(void* cell, Timer::Steps steps, bool repeating)
 {
-    m_timer->on_timeout = [this] {
-        if (on_timeout)
-            on_timeout->function()();
-        if (!is_active())
-            m_activity_root.release();
-    };
+    return GC::Heap::the().allocate<Timer>(*static_cast<GC::Cell*>(cell), steps, repeating).ptr();
 }
 
-Timer::~Timer() = default;
-
-void Timer::finalize()
+void web_platform_timer_restart(Timer* timer, i64 nanoseconds)
 {
-    Base::finalize();
-    stop();
-    on_timeout = nullptr;
+    timer->timer().restart(AK::Duration::from_nanoseconds(nanoseconds));
 }
 
-void Timer::visit_edges(JS::Cell::Visitor& visitor)
+void web_platform_timer_stop(Timer* timer)
 {
-    Base::visit_edges(visitor);
-    visitor.visit(on_timeout);
+    timer->timer().stop();
 }
-
-GC::Ref<Timer> Timer::create(GC::Heap& heap)
-{
-    return heap.allocate<Timer>();
-}
-
-GC::Ref<Timer> Timer::create_repeating(GC::Heap& heap, int interval_ms, GC::Ptr<GC::Function<void()>> timeout_handler)
-{
-    auto timer = heap.allocate<Timer>();
-    timer->set_single_shot(false);
-    timer->set_interval(interval_ms);
-    timer->on_timeout = move(timeout_handler);
-    return timer;
-}
-
-GC::Ref<Timer> Timer::create_single_shot(GC::Heap& heap, int interval_ms, GC::Ptr<GC::Function<void()>> timeout_handler)
-{
-    auto timer = heap.allocate<Timer>();
-    timer->set_single_shot(true);
-    timer->set_interval(interval_ms);
-    timer->on_timeout = move(timeout_handler);
-    return timer;
-}
-
-void Timer::start()
-{
-    m_timer->start();
-    m_activity_root.take(*this);
-}
-
-void Timer::start(int interval_ms)
-{
-    m_timer->start(interval_ms);
-    m_activity_root.take(*this);
-}
-
-void Timer::restart()
-{
-    m_timer->restart();
-    m_activity_root.take(*this);
-}
-
-void Timer::restart(int interval_ms)
-{
-    m_timer->restart(interval_ms);
-    m_activity_root.take(*this);
-}
-
-void Timer::stop()
-{
-    m_timer->stop();
-    m_activity_root.release();
-}
-
-void Timer::set_active(bool active)
-{
-    m_timer->set_active(active);
-    if (active)
-        m_activity_root.take(*this);
-    else
-        m_activity_root.release();
-}
-
-bool Timer::is_active() const
-{
-    return m_timer->is_active();
-}
-
-int Timer::interval() const
-{
-    return m_timer->interval();
-}
-
-void Timer::set_interval(int interval_ms)
-{
-    m_timer->set_interval(interval_ms);
-}
-
-bool Timer::is_single_shot() const
-{
-    return m_timer->is_single_shot();
-}
-
-void Timer::set_single_shot(bool single_shot)
-{
-    m_timer->set_single_shot(single_shot);
 }
 
 }

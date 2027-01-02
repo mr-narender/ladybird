@@ -59,24 +59,6 @@ public:
             octet(SubnetClass::D));
     }
 
-    ByteString to_byte_string_reversed() const
-    {
-        return ByteString::formatted("{}.{}.{}.{}",
-            octet(SubnetClass::D),
-            octet(SubnetClass::C),
-            octet(SubnetClass::B),
-            octet(SubnetClass::A));
-    }
-
-    ErrorOr<String> to_string() const
-    {
-        return String::formatted("{}.{}.{}.{}",
-            octet(SubnetClass::A),
-            octet(SubnetClass::B),
-            octet(SubnetClass::C),
-            octet(SubnetClass::D));
-    }
-
     static Optional<IPv4Address> from_string(StringView string)
     {
         auto const parts = string.split_view('.');

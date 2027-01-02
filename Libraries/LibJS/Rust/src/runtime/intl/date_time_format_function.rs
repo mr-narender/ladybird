@@ -1,0 +1,104 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
+
+use crate::gc::class::{GcCell, cast_ref, define_cell};
+use crate::interpreter::vm::Vm;
+use crate::layout::cell::Gc;
+use crate::layout::member::RecordedCell;
+use crate::layout::object::Object;
+use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
+use crate::runtime::completion::ThrowCompletionOr;
+use crate::runtime::function_object::FunctionObject;
+use crate::runtime::intl::date_time_format::{
+    DateTimeFormat, FormattableDateTime, format_date_time, to_date_time_formattable,
+};
+use crate::runtime::native_function::{
+    NATIVE_FUNCTION_METHODS, NATIVE_FUNCTION_VIRTUAL_METHODS, NativeFunction, NativeFunctionMethods,
+};
+use crate::runtime::object::ObjectMethods;
+use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::realm::Realm;
+use crate::runtime::temporal::now::system_utc_epoch_milliseconds;
+
+#[repr(C)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "Intl.DateTimeFormatFunction")]
+pub struct DateTimeFormatFunction {
+    base: NativeFunction,
+    #[snapshot("[[DateTimeFormat]]")]
+    date_time_format: RecordedCell<Gc<DateTimeFormat>>, // [[DateTimeFormat]]
+}
+
+static DATE_TIME_FORMAT_FUNCTION_VIRTUAL_METHODS: NativeFunctionMethods = NativeFunctionMethods {
+    call: DateTimeFormatFunction::call,
+    ..NATIVE_FUNCTION_VIRTUAL_METHODS
+};
+
+static DATE_TIME_FORMAT_FUNCTION_METHODS: ObjectMethods = ObjectMethods {
+    initialize: DateTimeFormatFunction::initialize,
+    native_function: Some(&DATE_TIME_FORMAT_FUNCTION_VIRTUAL_METHODS),
+    ..NATIVE_FUNCTION_METHODS
+};
+
+define_cell!(
+    DateTimeFormatFunction,
+    Object,
+    extends: [NativeFunction, FunctionObject, Object],
+    methods: DATE_TIME_FORMAT_FUNCTION_METHODS
+);
+
+impl DateTimeFormatFunction {
+    // 11.5.4 DateTime Format Functions, https://tc39.es/ecma402/#sec-datetime-format-functions
+    // 15.6.3 DateTime Format Functions, https://tc39.es/proposal-temporal/#sec-datetime-format-functions
+    pub fn create(vm: &Vm, realm: Gc<Realm>, date_time_format: Gc<DateTimeFormat>) -> Gc<DateTimeFormatFunction> {
+        realm.create_object(vm, |_| DateTimeFormatFunction {
+            base: NativeFunction::new_with_prototype(vm, Self::CLASS, realm, realm.function_prototype(), None),
+            date_time_format: RecordedCell::new(date_time_format),
+        })
+    }
+
+    fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
+        (NATIVE_FUNCTION_METHODS.initialize)(object, vm, realm);
+        object.define_function_length(vm, 1);
+        object.define_direct_property(
+            vm,
+            &NAMES.name,
+            Value::from_string(vm.empty_string()),
+            PropertyAttributes::new(Attribute::CONFIGURABLE),
+        );
+    }
+
+    fn call(function: &NativeFunction, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let function: &DateTimeFormatFunction = cast_ref(function);
+
+        let date_value = vm.argument(0);
+
+        // 1. Let dtf be F.[[DateTimeFormat]].
+        // 2. Assert: Type(dtf) is Object and dtf has an [[InitializedDateTimeFormat]] internal slot.
+        let date_time_format = function.date_time_format.get();
+
+        // 3. If date is not provided or is undefined, then
+        let date = if date_value.is_undefined() {
+            // a. Let x be ! Call(%Date.now%, undefined).
+            // NB: %Date.now% returns SystemUTCEpochMilliseconds(), which is taken directly, since a call can exceed
+            //     the stack limit.
+            FormattableDateTime::Number(system_utc_epoch_milliseconds())
+        }
+        // 4. Else,
+        else {
+            // a. Let x be ? ToDateTimeFormattable(date).
+            to_date_time_formattable(vm, date_value)?
+        };
+
+        // 5. Return ? FormatDateTime(dtf, x).
+        let formatted = format_date_time(vm, &date_time_format, &date)?;
+        Ok(Value::from_utf16_string(vm, formatted))
+    }
+}

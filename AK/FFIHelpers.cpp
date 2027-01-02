@@ -4,10 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AddOnlyAtomicSet.h>
+#include <AK/AssertionFailure.h>
+#include <AK/ByteString.h>
 #include <AK/FFIHelpers.h>
-#include <AK/FlyString.h>
 #include <AK/Forward.h>
-#include <AK/String.h>
+#include <AK/StringConversions.h>
 #include <AK/StringView.h>
 #include <AK/Try.h>
 #include <AK/Utf16FlyString.h>
@@ -16,16 +18,6 @@
 #include <AK/kmalloc.h>
 
 namespace AK {
-
-FlyString ffi_fly_string(u8 const* ptr, size_t len)
-{
-    return MUST(FlyString::from_utf8(ffi_string_view(ptr, len)));
-}
-
-String ffi_string(u8 const* ptr, size_t len)
-{
-    return MUST(String::from_utf8(ffi_string_view(ptr, len)));
-}
 
 StringView ffi_string_view(u8 const* ptr, size_t len)
 {
@@ -37,10 +29,10 @@ StringView ffi_string_view(u8 const* ptr, size_t len)
 
 }
 
-extern "C" FlatPtr ladybird_utf16_string_create_uninitialized(size_t length, bool has_ascii_storage)
+extern "C" FlatPtr ladybird_utf16_string_create_uninitialized(size_t length, bool has_latin1_storage)
 {
-    auto storage_type = has_ascii_storage
-        ? AK::Detail::Utf16StringData::StorageType::ASCII
+    auto storage_type = has_latin1_storage
+        ? AK::Detail::Utf16StringData::StorageType::Latin1
         : AK::Detail::Utf16StringData::StorageType::UTF16;
     auto data = AK::Detail::Utf16StringData::create_uninitialized_for_ffi(storage_type, length);
     return reinterpret_cast<FlatPtr>(&data.leak_ref());
@@ -52,13 +44,23 @@ extern "C" FlatPtr ladybird_utf16_fly_string_from_utf8(u8 const* data, size_t le
     return AK::Utf16FlyString::from_utf8(AK::ffi_string_view(data, length)).into_raw();
 }
 
+extern "C" FlatPtr ak_intern_latin1(u8 const*, size_t);
+extern "C" FlatPtr ak_intern_utf16(u16 const*, size_t);
+extern "C" FlatPtr ak_intern_string(FlatPtr);
+
+extern "C" FlatPtr ladybird_utf16_fly_string_from_latin1(u8 const* data, size_t length)
+{
+    return ak_intern_latin1(data, length);
+}
+
 extern "C" FlatPtr ladybird_utf16_fly_string_from_utf16(u16 const* data, size_t length)
 {
-    if (data == nullptr) {
-        VERIFY(length == 0);
-        return AK::Utf16FlyString {}.into_raw();
-    }
-    return AK::Utf16FlyString::from_utf16({ reinterpret_cast<char16_t const*>(data), length }).into_raw();
+    return ak_intern_utf16(data, length);
+}
+
+extern "C" FlatPtr ladybird_utf16_fly_string_from_utf16_string(FlatPtr raw)
+{
+    return ak_intern_string(raw);
 }
 
 extern "C" void ladybird_utf16_string_unref(FlatPtr raw)
@@ -66,51 +68,50 @@ extern "C" void ladybird_utf16_string_unref(FlatPtr raw)
     AK::Utf16String::unref_raw(raw);
 }
 
-extern "C" void* ladybird_alloc(size_t size, size_t alignment)
+extern "C" void ladybird_convert_to_decimal_exponential_form(double value, bool* sign, u64* fraction, i32* exponent)
 {
-    // NB: mimalloc only guarantees natural alignment up to the allocation size.
-    if (alignment <= alignof(max_align_t))
-        return ak_kmalloc(max(size, alignment));
-
-    Checked<size_t> allocation_size = size;
-    allocation_size += alignment - 1;
-    allocation_size += sizeof(void*);
-    if (allocation_size.has_overflow())
-        return nullptr;
-    auto* allocation = ak_kmalloc(allocation_size.value());
-    if (!allocation)
-        return nullptr;
-    auto aligned_address = align_up_to(reinterpret_cast<FlatPtr>(allocation) + sizeof(void*), alignment);
-    auto* pointer = reinterpret_cast<void**>(aligned_address);
-    pointer[-1] = allocation;
-    return pointer;
+    auto form = AK::convert_to_decimal_exponential_form(value);
+    *sign = form.sign;
+    *fraction = form.fraction;
+    *exponent = form.exponent;
 }
 
-extern "C" void* ladybird_alloc_zeroed(size_t size, size_t alignment)
+extern "C" void ladybird_convert_to_decimal_exponential_form_with_trailing_zeroes(double value, bool* sign, u64* fraction, i32* exponent)
 {
-    if (alignment <= alignof(max_align_t))
-        return ak_kcalloc(1, max(size, alignment));
-    auto* pointer = ladybird_alloc(size, alignment);
-    if (pointer)
-        __builtin_memset(pointer, 0, size);
-    return pointer;
+    auto form = AK::convert_to_decimal_exponential_form<AK::RemoveTrailingZeroes::No>(value);
+    *sign = form.sign;
+    *fraction = form.fraction;
+    *exponent = form.exponent;
 }
 
-extern "C" void ladybird_dealloc(void* pointer, size_t alignment)
+// NB: Each library that links a Rust crate with a per-thread pool has a copy of that pool, and each copy adds its own
+//     release function.
+static AddOnlyAtomicSet<void (*)(), 8> s_idle_thread_memory_releases;
+
+extern "C" void ladybird_add_idle_thread_memory_release(void (*release)())
 {
-    if (pointer && alignment > alignof(max_align_t))
-        pointer = static_cast<void**>(pointer)[-1];
-    ak_kfree(pointer);
+    s_idle_thread_memory_releases.add(release);
 }
 
-extern "C" void* ladybird_realloc(void* pointer, size_t old_size, size_t new_size, size_t alignment)
+void ak_release_idle_thread_memory()
 {
-    if (alignment <= alignof(max_align_t))
-        return ak_krealloc(pointer, max(new_size, alignment));
-    auto* new_pointer = ladybird_alloc(new_size, alignment);
-    if (new_pointer) {
-        __builtin_memcpy(new_pointer, pointer, min(old_size, new_size));
-        ladybird_dealloc(pointer, alignment);
-    }
-    return new_pointer;
+    s_idle_thread_memory_releases.for_each([](auto* release) {
+        release();
+        return IterationDecision::Continue;
+    });
+}
+
+extern "C" void ladybird_release_idle_thread_memory()
+{
+    ak_release_idle_thread_memory();
+}
+
+extern "C" void ladybird_release_unused_allocator_memory()
+{
+    ak_kmalloc_collect();
+}
+
+extern "C" void ladybird_report_main_returned_error(u8 const* message, size_t length)
+{
+    AK::report_main_returned_error(ByteString { AK::ffi_string_view(message, length) }.characters());
 }

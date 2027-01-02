@@ -23,7 +23,7 @@ interface SVGFEBlendElement : SVGElement {
 
     readonly attribute SVGAnimatedString in1;
     readonly attribute SVGAnimatedString in2;
-    [ImplementedAs=mode_for_bindings] readonly attribute SVGAnimatedEnumeration mode;
+    readonly attribute SVGAnimatedEnumeration mode;
 };
 
 SVGFEBlendElement includes SVGFilterPrimitiveStandardAttributes;

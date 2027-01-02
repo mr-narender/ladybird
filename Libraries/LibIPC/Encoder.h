@@ -14,7 +14,6 @@
 #include <AK/Utf16FlyString.h>
 #include <AK/Variant.h>
 #include <LibCore/Forward.h>
-#include <LibCore/SharedCircularQueue.h>
 #include <LibIPC/Attachment.h>
 #include <LibIPC/Concepts.h>
 #include <LibIPC/File.h>
@@ -40,12 +39,6 @@ public:
 
     template<typename T>
     ErrorOr<void> encode(T const& value);
-
-    ErrorOr<void> extend_capacity(size_t capacity)
-    {
-        TRY(m_buffer.extend_data_capacity(capacity));
-        return {};
-    }
 
     ErrorOr<void> append(u8 const* values, size_t count)
     {
@@ -121,6 +114,9 @@ template<>
 ErrorOr<void> encode(Encoder&, UnixDateTime const&);
 
 template<>
+ErrorOr<void> encode(Encoder&, MonotonicTime const&);
+
+template<>
 ErrorOr<void> encode(Encoder&, IPv4Address const&);
 
 template<>
@@ -131,6 +127,9 @@ ErrorOr<void> encode(Encoder&, URL::URL const&);
 
 template<>
 ErrorOr<void> encode(Encoder&, URL::Origin const&);
+
+template<>
+ErrorOr<void> encode(Encoder&, URL::Origin::Tuple const&);
 
 template<>
 ErrorOr<void> encode(Encoder&, URL::Host const&);
@@ -202,13 +201,6 @@ ErrorOr<void> encode(Encoder& encoder, T const& hashmap)
     return {};
 }
 
-template<Concepts::SharedSingleProducerCircularQueue T>
-ErrorOr<void> encode(Encoder& encoder, T const& queue)
-{
-    TRY(encoder.encode(TRY(IPC::File::clone_fd(queue.fd()))));
-    return {};
-}
-
 template<Concepts::Optional T>
 ErrorOr<void> encode(Encoder& encoder, T const& optional)
 {
@@ -220,6 +212,12 @@ ErrorOr<void> encode(Encoder& encoder, T const& optional)
     return {};
 }
 
+template<Concepts::ChannelEnd T>
+ErrorOr<void> encode(Encoder& encoder, T const& end)
+{
+    return encoder.encode(end.handle());
+}
+
 template<Concepts::Variant T>
 ErrorOr<void> encode(Encoder& encoder, T const& variant)
 {
@@ -228,6 +226,13 @@ ErrorOr<void> encode(Encoder& encoder, T const& variant)
     return variant.visit([&](auto const& value) {
         return encoder.encode(value);
     });
+}
+
+template<Concepts::Encoded T>
+ErrorOr<void> encode(Encoder& encoder, T const& value)
+{
+    TRY(encoder.encode_size(value.bytes().size()));
+    return encoder.append(value.bytes().data(), value.bytes().size());
 }
 
 // This must be last so that it knows about the above specializations.

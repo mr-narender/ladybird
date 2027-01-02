@@ -9,6 +9,7 @@
 #include <AK/Assertions.h>
 #include <AK/Badge.h>
 #include <AK/Platform.h>
+#include <AK/Time.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/EventLoopImplementation.h>
 #include <LibCore/EventReceiver.h>
@@ -82,6 +83,12 @@ int EventLoop::exec()
     return m_impl->exec();
 }
 
+void EventLoop::run_between_pumps(Function<void()> steps)
+{
+    VERIFY(current_event_loop() == this);
+    m_impl->run_between_pumps(move(steps));
+}
+
 void EventLoop::spin_until(Function<bool()> goal_condition)
 {
     VERIFY(current_event_loop() == this);
@@ -105,9 +112,9 @@ void EventLoop::unregister_signal(int handler_id)
     EventLoopManager::the().unregister_signal(handler_id);
 }
 
-intptr_t EventLoop::register_timer(EventReceiver& object, int milliseconds, bool should_reload)
+intptr_t EventLoop::register_timer(EventReceiver& object, AK::Duration interval, bool should_reload)
 {
-    return EventLoopManager::the().register_timer(object, milliseconds, should_reload);
+    return EventLoopManager::the().register_timer(object, interval, should_reload);
 }
 
 void EventLoop::unregister_timer(intptr_t timer_id)
@@ -125,9 +132,9 @@ void EventLoop::unregister_notifier(Badge<Notifier>, Notifier& notifier)
     EventLoopManager::the().unregister_notifier(notifier);
 }
 
-void EventLoop::register_process(pid_t pid, ESCAPING Function<void(pid_t)> exit_handler)
+ErrorOr<void> EventLoop::register_process(Process const& process, ESCAPING Function<void(pid_t, Optional<int> exit_code)> exit_handler)
 {
-    EventLoopManager::the().register_process(pid, move(exit_handler));
+    return EventLoopManager::the().register_process(process, move(exit_handler));
 }
 
 void EventLoop::unregister_process(pid_t pid)
@@ -166,6 +173,15 @@ StrongEventLoopReference WeakEventLoopReference::take()
     return StrongEventLoopReference(*this);
 }
 
+bool WeakEventLoopReference::deferred_invoke(Function<void()> invokee)
+{
+    auto event_loop = take();
+    if (!event_loop.is_alive())
+        return false;
+    event_loop->deferred_invoke(move(invokee));
+    return true;
+}
+
 StrongEventLoopReference::StrongEventLoopReference(WeakEventLoopReference& event_loop_weak)
 {
     event_loop_weak.m_lock.lock_read();
@@ -185,12 +201,6 @@ bool StrongEventLoopReference::is_alive() const
 StrongEventLoopReference::operator bool() const
 {
     return is_alive();
-}
-
-EventLoop* StrongEventLoopReference::operator*() const
-{
-    VERIFY(is_alive());
-    return m_event_loop_weak->m_event_loop;
 }
 
 EventLoop* StrongEventLoopReference::operator->() const

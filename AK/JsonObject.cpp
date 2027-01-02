@@ -65,26 +65,6 @@ Optional<JsonValue const&> JsonObject::get(StringView key) const
     return it->value;
 }
 
-Optional<i8> JsonObject::get_i8(StringView key) const
-{
-    return get_integer<i8>(key);
-}
-
-Optional<u8> JsonObject::get_u8(StringView key) const
-{
-    return get_integer<u8>(key);
-}
-
-Optional<i16> JsonObject::get_i16(StringView key) const
-{
-    return get_integer<i16>(key);
-}
-
-Optional<u16> JsonObject::get_u16(StringView key) const
-{
-    return get_integer<u16>(key);
-}
-
 Optional<i32> JsonObject::get_i32(StringView key) const
 {
     return get_integer<i32>(key);
@@ -103,11 +83,6 @@ Optional<i64> JsonObject::get_i64(StringView key) const
 Optional<u64> JsonObject::get_u64(StringView key) const
 {
     return get_integer<u64>(key);
-}
-
-Optional<FlatPtr> JsonObject::get_addr(StringView key) const
-{
-    return get_integer<FlatPtr>(key);
 }
 
 Optional<bool> JsonObject::get_bool(StringView key) const
@@ -165,29 +140,9 @@ Optional<double> JsonObject::get_double_with_precision_loss(StringView key) cons
     return {};
 }
 
-Optional<float> JsonObject::get_float_with_precision_loss(StringView key) const
-{
-    auto maybe_value = get(key);
-    if (maybe_value.has_value())
-        return maybe_value->get_float_with_precision_loss();
-    return {};
-}
-
 bool JsonObject::has(StringView key) const
 {
     return m_members.contains(key);
-}
-
-bool JsonObject::has_null(StringView key) const
-{
-    auto value = get(key);
-    return value.has_value() && value->is_null();
-}
-
-bool JsonObject::has_bool(StringView key) const
-{
-    auto value = get(key);
-    return value.has_value() && value->is_bool();
 }
 
 bool JsonObject::has_string(StringView key) const
@@ -196,58 +151,16 @@ bool JsonObject::has_string(StringView key) const
     return value.has_value() && value->is_string();
 }
 
-bool JsonObject::has_i8(StringView key) const
-{
-    auto value = get(key);
-    return value.has_value() && value->is_integer<i8>();
-}
-
-bool JsonObject::has_u8(StringView key) const
-{
-    auto value = get(key);
-    return value.has_value() && value->is_integer<u8>();
-}
-
-bool JsonObject::has_i16(StringView key) const
-{
-    auto value = get(key);
-    return value.has_value() && value->is_integer<i16>();
-}
-
-bool JsonObject::has_u16(StringView key) const
-{
-    auto value = get(key);
-    return value.has_value() && value->is_integer<u16>();
-}
-
 bool JsonObject::has_i32(StringView key) const
 {
     auto value = get(key);
     return value.has_value() && value->is_integer<i32>();
 }
 
-bool JsonObject::has_u32(StringView key) const
-{
-    auto value = get(key);
-    return value.has_value() && value->is_integer<u32>();
-}
-
 bool JsonObject::has_i64(StringView key) const
 {
     auto value = get(key);
     return value.has_value() && value->is_integer<i64>();
-}
-
-bool JsonObject::has_u64(StringView key) const
-{
-    auto value = get(key);
-    return value.has_value() && value->is_integer<u64>();
-}
-
-bool JsonObject::has_number(StringView key) const
-{
-    auto value = get(key);
-    return value.has_value() && value->is_number();
 }
 
 bool JsonObject::has_array(StringView key) const

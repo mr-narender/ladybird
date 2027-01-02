@@ -12,40 +12,9 @@
 #include <LibDevTools/Actors/ThreadActor.h>
 #include <LibDevTools/DevToolsDelegate.h>
 #include <LibDevTools/DevToolsServer.h>
+#include <LibWebCommon/DOM/NodeType.h>
 
 namespace DevTools {
-
-static void received_console_result(JsonObject& response, String result_id, String input, JsonValue result)
-{
-    response.set("type"sv, "evaluationResult"_string);
-    response.set("timestamp"sv, AK::UnixDateTime::now().milliseconds_since_epoch());
-    response.set("resultID"sv, move(result_id));
-    response.set("input"sv, move(input));
-    response.set("result"sv, move(result));
-    response.set("exception"sv, JsonValue {});
-    response.set("exceptionMessage"sv, JsonValue {});
-    response.set("hasException"sv, false);
-    response.set("helperResult"sv, JsonValue {});
-}
-
-static void received_debugger_evaluation_result(JsonObject& response, ThreadActor& thread, String result_id, String input, WebView::DebuggerEvaluationResult result)
-{
-    response.set("type"sv, "evaluationResult"_string);
-    response.set("timestamp"sv, AK::UnixDateTime::now().milliseconds_since_epoch());
-    response.set("resultID"sv, move(result_id));
-    response.set("input"sv, move(input));
-    if (result.is_throw) {
-        response.set("result"sv, JsonValue {});
-        response.set("exception"sv, thread.serialize_debugger_value(result.value));
-        response.set("hasException"sv, true);
-    } else {
-        response.set("result"sv, thread.serialize_debugger_value(result.value));
-        response.set("exception"sv, JsonValue {});
-        response.set("hasException"sv, false);
-    }
-    response.set("exceptionMessage"sv, JsonValue {});
-    response.set("helperResult"sv, JsonValue {});
-}
 
 NonnullRefPtr<ConsoleActor> ConsoleActor::create(DevToolsServer& devtools, String name, WeakPtr<TabActor> tab, WeakPtr<ThreadActor> thread)
 {
@@ -61,14 +30,103 @@ ConsoleActor::ConsoleActor(DevToolsServer& devtools, String name, WeakPtr<TabAct
 
 ConsoleActor::~ConsoleActor() = default;
 
+void ConsoleActor::did_unregister()
+{
+    while (!m_pending_evaluations.is_empty())
+        send_evaluation_error(m_pending_evaluations.begin()->key, "The console target went away"_string);
+    Actor::did_unregister();
+}
+
+void ConsoleActor::send_evaluation_result(String result_id, JsonValue value, bool is_throw, JsonValue exception_message)
+{
+    auto input = m_pending_evaluations.take(result_id);
+    if (!input.has_value())
+        return;
+
+    JsonObject response;
+    response.set("type"sv, "evaluationResult"sv);
+    response.set("timestamp"sv, AK::UnixDateTime::now().milliseconds_since_epoch());
+    response.set("resultID"sv, move(result_id));
+    response.set("input"sv, input.release_value());
+    response.set("result"sv, is_throw ? JsonValue {} : move(value));
+    response.set("exception"sv, is_throw ? move(value) : JsonValue {});
+    response.set("exceptionMessage"sv, move(exception_message));
+    response.set("hasException"sv, is_throw);
+    response.set("helperResult"sv, JsonValue {});
+    send_message(move(response));
+}
+
+void ConsoleActor::send_evaluation_error(String result_id, String error)
+{
+    send_evaluation_result(move(result_id), error, true, error);
+}
+
+// The client selects the element of an inspectObject event's grip in its Inspector, resolving the grip's
+// contentDomReference to a node actor through the walker's getNodeActorFromContentDomReference request.
+void ConsoleActor::inspect_element(Web::UniqueNodeID node_id)
+{
+    auto tab = m_tab.strong_ref();
+    if (!tab)
+        return;
+
+    JsonObject preview;
+    preview.set("kind"sv, "DOMNode"sv);
+    preview.set("nodeType"sv, to_underlying(Web::DOM::NodeType::ELEMENT_NODE));
+
+    JsonObject content_dom_reference;
+    content_dom_reference.set("browsingContextId"sv, tab->description().id);
+    content_dom_reference.set("id"sv, node_id.value());
+
+    JsonObject grip;
+    grip.set("type"sv, "object"sv);
+    grip.set("preview"sv, move(preview));
+    grip.set("contentDomReference"sv, move(content_dom_reference));
+
+    JsonObject message;
+    message.set("type"sv, "inspectObject"sv);
+    message.set("objectActor"sv, move(grip));
+    message.set("inspectFromAnnotation"sv, "browser-context-menu"sv);
+    send_message(move(message));
+}
+
 void ConsoleActor::handle_message(Message const& message)
 {
     JsonObject response;
 
     if (message.type == "autocomplete"sv) {
-        response.set("matches"sv, JsonArray {});
-        response.set("matchProp"sv, String {});
-        send_response(message, move(response));
+        auto text = get_required_parameter<String>(message, "text"sv);
+        if (!text.has_value())
+            return;
+
+        // The client asks for the completions at the cursor, a UTF-16 offset into the text, so only the text before it
+        // is completed.
+        auto input = text.release_value();
+        if (auto cursor = message.data.get_integer<size_t>("cursor"sv); cursor.has_value()) {
+            auto utf16_input = Utf16String::from_utf8(input);
+            if (*cursor < utf16_input.length_in_code_units())
+                input = utf16_input.substring_view(0, *cursor).to_utf8_but_should_be_ported_to_utf16();
+        }
+
+        auto tab = m_tab.strong_ref();
+        if (!tab) {
+            response.set("matches"sv, JsonValue {});
+            send_response(message, move(response));
+            return;
+        }
+
+        devtools().delegate().complete_console_input(tab->description(), input,
+            async_handler(message, [](auto&, DevToolsDelegate::ConsoleInputCompletion completion, auto& response) {
+                if (completion.matches.has_value()) {
+                    JsonArray matches;
+                    for (auto& match : *completion.matches)
+                        matches.must_append(move(match));
+                    response.set("matches"sv, move(matches));
+                } else {
+                    response.set("matches"sv, JsonValue {});
+                }
+                response.set("matchProp"sv, move(completion.match_prop));
+                response.set("isElementAccess"sv, false);
+            }));
         return;
     }
 
@@ -82,64 +140,57 @@ void ConsoleActor::handle_message(Message const& message)
         response.set("resultID"sv, result_id);
         send_response(message, move(response));
 
-        // FIXME: We do not support eager evaluation of scripts. Just bail for now.
+        m_pending_evaluations.set(result_id, *text);
+        // FIXME: We do not support eager evaluation of scripts.
         if (message.data.get_bool("eager"sv).value_or(false)) {
+            send_evaluation_error(result_id, "Eager evaluation is not supported"_string);
             return;
         }
 
-        auto frame_actor = message.data.get_string("frameActor"sv);
-        if (frame_actor.has_value()) {
-            auto tab = m_tab.strong_ref();
+        auto tab = m_tab.strong_ref();
+        if (!tab) {
+            send_evaluation_error(result_id, "Unable to locate tab"_string);
+            return;
+        }
+
+        if (auto frame_actor = message.data.get_string("frameActor"sv); frame_actor.has_value()) {
             auto thread = m_thread.strong_ref();
             auto frame_id = thread ? thread->frame_id_for_actor(*frame_actor) : Optional<u64> {};
-            if (!tab || !thread || !frame_id.has_value()) {
-                JsonObject evaluation_result;
-                evaluation_result.set("type"sv, "evaluationResult"sv);
-                evaluation_result.set("timestamp"sv, AK::UnixDateTime::now().milliseconds_since_epoch());
-                evaluation_result.set("resultID"sv, move(result_id));
-                evaluation_result.set("input"sv, *text);
-                evaluation_result.set("result"sv, JsonValue {});
-                evaluation_result.set("exception"sv, "Unable to locate paused frame"sv);
-                evaluation_result.set("exceptionMessage"sv, "Unable to locate paused frame"sv);
-                evaluation_result.set("hasException"sv, true);
-                evaluation_result.set("helperResult"sv, JsonValue {});
-                send_message(move(evaluation_result));
+            if (!frame_id.has_value()) {
+                send_evaluation_error(result_id, "Unable to locate paused frame"_string);
                 return;
             }
 
             devtools().delegate().evaluate_javascript_in_debugger_frame(tab->description(), *frame_id, *text,
-                [weak_self = make_weak_ptr<ConsoleActor>(), weak_thread = thread->make_weak_ptr<ThreadActor>(), result_id = move(result_id), input = *text](auto result) mutable {
-                    auto self = weak_self.strong_ref();
-                    auto thread = weak_thread.strong_ref();
-                    if (!self || !thread)
+                weak_callback(*this, [result_id, frame = *frame_actor](auto& self, auto result) {
+                    auto thread = self.m_thread.strong_ref();
+                    if (!thread || !thread->frame_id_for_actor(frame).has_value()) {
+                        self.send_evaluation_error(result_id, "Unable to locate paused frame"_string);
                         return;
-                    JsonObject response;
-                    if (result.is_error()) {
-                        auto error = result.release_error();
-                        response.set("type"sv, "evaluationResult"sv);
-                        response.set("timestamp"sv, AK::UnixDateTime::now().milliseconds_since_epoch());
-                        response.set("resultID"sv, move(result_id));
-                        response.set("input"sv, move(input));
-                        response.set("result"sv, JsonValue {});
-                        response.set("exception"sv, error);
-                        response.set("exceptionMessage"sv, move(error));
-                        response.set("hasException"sv, true);
-                        response.set("helperResult"sv, JsonValue {});
-                    } else {
-                        received_debugger_evaluation_result(response, *thread, move(result_id), move(input), result.release_value());
                     }
-                    self->send_message(move(response));
-                });
+                    if (result.is_error()) {
+                        self.send_evaluation_error(result_id, result.release_error());
+                        return;
+                    }
+                    auto evaluation = result.release_value();
+                    self.send_evaluation_result(result_id, thread->serialize_debugger_value(evaluation.value), evaluation.is_throw);
+                }));
             return;
         }
 
-        if (auto tab = m_tab.strong_ref()) {
-            devtools().delegate().evaluate_javascript(tab->description(), *text,
-                async_handler({}, [result_id, input = *text](auto&, auto result, auto& response) {
-                    received_console_result(response, move(result_id), move(input), move(result));
-                }));
-        }
-
+        devtools().delegate().evaluate_javascript(tab->description(), *text,
+            weak_callback(*this, [result_id](auto& self, auto result) {
+                if (result.is_error()) {
+                    self.send_evaluation_error(result_id, MUST(String::formatted("{}", result.error())));
+                    return;
+                }
+                auto thread = self.m_thread.strong_ref();
+                if (!thread) {
+                    self.send_evaluation_error(result_id, "The console target went away"_string);
+                    return;
+                }
+                self.send_evaluation_result(result_id, thread->serialize_debugger_value(result.value(), WebView::DebuggerObjectScope::Console));
+            }));
         return;
     }
 

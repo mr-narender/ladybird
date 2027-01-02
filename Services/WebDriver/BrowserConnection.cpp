@@ -33,10 +33,10 @@ void BrowserConnection::did_close_window(String handle)
         on_did_close_window(move(handle));
 }
 
-void BrowserConnection::command_complete(u64 command_id, Web::WebDriver::Response response)
+void BrowserConnection::bidi_event(String name, JsonValue params, Vector<String> top_level_traversable_ids, Vector<String> user_context_ids)
 {
-    if (on_command_complete)
-        on_command_complete(command_id, move(response));
+    if (on_bidi_event)
+        on_bidi_event(move(name), move(params), move(top_level_traversable_ids), move(user_context_ids));
 }
 
 }

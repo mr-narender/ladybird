@@ -198,23 +198,6 @@ public:
         return *this;
     }
 
-    ALWAYS_INLINE bool assign_if_null(RefPtr&& other)
-    {
-        if (this == &other)
-            return is_null();
-        *this = move(other);
-        return true;
-    }
-
-    template<typename U>
-    ALWAYS_INLINE bool assign_if_null(RefPtr<U>&& other)
-    {
-        if (this == &other)
-            return is_null();
-        *this = move(other);
-        return true;
-    }
-
     ALWAYS_INLINE void clear()
     {
         auto* ptr = exchange(m_ptr, nullptr);
@@ -300,36 +283,6 @@ struct Traits<RefPtr<T>> : public DefaultTraits<RefPtr<T>> {
 };
 
 template<typename T, typename U>
-inline NonnullRefPtr<T> static_ptr_cast(NonnullRefPtr<U> const& ptr)
-{
-    return NonnullRefPtr<T>(static_cast<T&>(*ptr));
-}
-
-template<typename T, typename U>
-inline RefPtr<T> static_ptr_cast(RefPtr<U> const& ptr)
-{
-    return RefPtr<T>(static_cast<T*>(ptr.ptr()));
-}
-
-template<typename T>
-inline NonnullRefPtr<T> fixme_launder_const_through_pointer_cast(NonnullRefPtr<T const> const& ptr)
-{
-    return NonnullRefPtr<T>(const_cast<T&>(*ptr));
-}
-
-template<typename T>
-inline RefPtr<T> fixme_launder_const_through_pointer_cast(RefPtr<T const> const& ptr)
-{
-    return RefPtr<T>(const_cast<T*>(ptr.ptr()));
-}
-
-template<typename T>
-inline NonnullRefPtr<T> fixme_launder_const_through_pointer_cast(T const& ptr)
-{
-    return NonnullRefPtr<T>(const_cast<T&>(ptr));
-}
-
-template<typename T, typename U>
 requires(IsConvertible<U*, T*>)
 inline void swap(RefPtr<T>& a, RefPtr<U>& b)
 {
@@ -350,5 +303,4 @@ inline RefPtr<T> adopt_ref_if_nonnull(T* object)
 #if USING_AK_GLOBALLY
 using AK::adopt_ref_if_nonnull;
 using AK::RefPtr;
-using AK::static_ptr_cast;
 #endif

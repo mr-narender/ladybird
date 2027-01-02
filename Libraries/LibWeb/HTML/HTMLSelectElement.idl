@@ -18,13 +18,13 @@ interface HTMLSelectElement : HTMLElement {
     getter HTMLOptionElement? item(unsigned long index);
     HTMLOptionElement? namedItem(DOMString name);
     [CEReactions] undefined add((HTMLOptionElement or HTMLOptGroupElement) element, optional (HTMLElement or long)? before = null);
-    [CEReactions] undefined remove(); // ChildNode overload
-    [CEReactions] undefined remove(long index);
-    [FIXME, CEReactions] setter undefined (unsigned long index, HTMLOptionElement? option);
+    [CEReactions, ImplementedAs=remove] undefined remove(); // ChildNode overload
+    [CEReactions, ImplementedAs=remove_option] undefined remove(long index);
+    [CEReactions] setter undefined (unsigned long index, HTMLOptionElement? option);
 
     [SameObject] readonly attribute HTMLCollection selectedOptions;
-    attribute long selectedIndex;
-    attribute DOMString value;
+    [CEReactions] attribute long selectedIndex;
+    [CEReactions] attribute DOMString value;
 
     readonly attribute boolean willValidate;
     readonly attribute ValidityState validity;

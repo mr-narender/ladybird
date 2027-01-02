@@ -16,6 +16,8 @@
 namespace GC {
 
 class GC_API RootHashMapBase {
+    AK_MAKE_NONCOPYABLE(RootHashMapBase);
+
 public:
     virtual void gather_roots(HashMap<Cell*, GC::HeapRoot>&) const = 0;
 
@@ -33,12 +35,12 @@ public:
     using List = IntrusiveList<&RootHashMapBase::m_list_node>;
 };
 
-template<typename K, typename V, typename KeyTraits = Traits<K>, typename ValueTraits = Traits<V>, bool IsOrdered = false>
+template<typename K, typename V, typename KeyTraits = Traits<K>, typename ValueTraits = Traits<V>>
 class RootHashMap final
     : public RootHashMapBase
-    , public HashMap<K, V, KeyTraits, ValueTraits, IsOrdered> {
+    , public HashMap<K, V, KeyTraits, ValueTraits> {
 
-    using HashMapBase = HashMap<K, V, KeyTraits, ValueTraits, IsOrdered>;
+    using HashMapBase = HashMap<K, V, KeyTraits, ValueTraits>;
 
 public:
     RootHashMap()
@@ -48,12 +50,41 @@ public:
 
     ~RootHashMap() = default;
 
+    RootHashMap(RootHashMap const& other)
+        : RootHashMapBase(*other.m_heap)
+        , HashMapBase(static_cast<HashMapBase const&>(other))
+    {
+    }
+
+    RootHashMap(RootHashMap&& other)
+        : RootHashMapBase(*other.m_heap)
+        , HashMapBase(move(static_cast<HashMapBase&>(other)))
+    {
+    }
+
+    RootHashMap& operator=(RootHashMap const& other)
+    {
+        if (&other == this)
+            return *this;
+
+        assign_heap(other.m_heap);
+        HashMapBase::operator=(static_cast<HashMapBase const&>(other));
+        return *this;
+    }
+
+    RootHashMap& operator=(RootHashMap&& other)
+    {
+        assign_heap(other.m_heap);
+        HashMapBase::operator=(move(static_cast<HashMapBase&>(other)));
+        return *this;
+    }
+
     virtual void gather_roots(HashMap<Cell*, GC::HeapRoot>& roots) const override
     {
-        static constexpr bool KeyIsGCType = Detail::RootableValueTraits<K>::is_rootable;
-        static constexpr bool ValueIsGCType = Detail::RootableValueTraits<V>::is_rootable;
+        static constexpr bool KeyIsGCType = Detail::IsRootableValue<K>;
+        static constexpr bool ValueIsGCType = Detail::IsRootableValue<V>;
         static_assert(KeyIsGCType || ValueIsGCType,
-            "RootHashMap requires at least one of key or value types to be convertible to Cell const* or derive from NanBoxedValue");
+            "RootHashMap requires its key or value type to be a cell, derive from NanBoxedValue, or be a traced value");
         for (auto& [key, value] : *this) {
             if constexpr (KeyIsGCType)
                 Detail::gather_root(roots, key, HeapRoot::Type::RootHashMap);
@@ -62,8 +93,5 @@ public:
         }
     }
 };
-
-template<typename K, typename V, typename KeyTraits = Traits<K>, typename ValueTraits = Traits<V>>
-using OrderedRootHashMap = RootHashMap<K, V, KeyTraits, ValueTraits, true>;
 
 }

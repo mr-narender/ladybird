@@ -1,0 +1,89 @@
+/*
+ * Copyright (c) 2026, Tim Ledbetter <tim.ledbetter@ladybird.org>
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/Optional.h>
+#include <AK/String.h>
+#include <AK/Variant.h>
+#include <AK/Vector.h>
+#include <LibGC/Forward.h>
+#include <LibWebCommon/Export.h>
+
+namespace Web::Gamepad {
+
+// Handles are never reused.
+using GamepadHandle = u32;
+
+struct WEBCOMMON_API GamepadInputDescriptor {
+    Optional<u32> canonical_index;
+    i16 logical_minimum { 0 };
+    i16 logical_maximum { 0 };
+};
+
+struct WEBCOMMON_API GamepadDescription {
+    GamepadHandle handle { 0 };
+    String id;
+    bool has_standard_mapping { false };
+    bool supports_dual_rumble { false };
+    bool supports_trigger_rumble { false };
+    Vector<GamepadInputDescriptor> axes;
+    Vector<GamepadInputDescriptor> buttons;
+};
+
+struct WEBCOMMON_API GamepadState {
+    GamepadHandle handle { 0 };
+    Vector<i16> axis_values;
+    Vector<i16> button_values;
+
+    bool operator==(GamepadState const&) const = default;
+};
+
+struct WEBCOMMON_API GamepadDualRumbleEffect {
+    u16 strong_magnitude { 0 };
+    u16 weak_magnitude { 0 };
+    u32 duration { 0 };
+};
+
+struct WEBCOMMON_API GamepadTriggerRumbleEffect {
+    u16 left_trigger_magnitude { 0 };
+    u16 right_trigger_magnitude { 0 };
+    u32 duration { 0 };
+};
+
+struct WEBCOMMON_API GamepadConnectedEvent {
+    GamepadDescription description;
+};
+
+struct WEBCOMMON_API GamepadDisconnectedEvent {
+    GamepadHandle handle { 0 };
+};
+
+using GamepadChangeEvent = Variant<GamepadConnectedEvent, GamepadDisconnectedEvent>;
+
+struct WEBCOMMON_API ReceivedDualRumbleEffect {
+    u16 low_frequency_rumble { 0 };
+    u16 high_frequency_rumble { 0 };
+};
+
+struct WEBCOMMON_API ReceivedTriggerRumbleEffect {
+    u16 left_rumble { 0 };
+    u16 right_rumble { 0 };
+};
+
+struct WEBCOMMON_API VirtualGamepad {
+    GamepadHandle handle { 0 };
+    Vector<i32> buttons;
+    Vector<i32> axes;
+    Vector<i32> triggers;
+};
+
+}
+
+GC_UNTRACED_CAPTURE(Web::Gamepad::GamepadDescription);
+GC_UNTRACED_CAPTURE(Web::Gamepad::GamepadState);
+
+#include <LibWebCommon/Gamepad/GamepadSnapshotCodecs.h>

@@ -7,12 +7,11 @@
 #pragma once
 
 #include <AK/Types.h>
-#include <LibIPC/Forward.h>
 
 namespace Requests {
 
 struct NetworkUsage {
-    i32 process_id { 0 };
+    int client_id { 0 };
     u64 page_id { 0 };
     u64 download_bytes { 0 };
     u64 upload_bytes { 0 };
@@ -20,11 +19,4 @@ struct NetworkUsage {
 
 }
 
-namespace IPC {
-
-template<>
-ErrorOr<void> encode(Encoder&, Requests::NetworkUsage const&);
-template<>
-ErrorOr<Requests::NetworkUsage> decode(Decoder&);
-
-}
+#include <LibRequests/NetworkUsageCodecs.h>

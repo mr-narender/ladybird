@@ -1,0 +1,143 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+use libgc_api::Trace;
+use libsnapshot_rust::{Loader, Refusal, Snapshot};
+
+use crate::gc::class::{GcCell, define_cell};
+use crate::interpreter::vm::Vm;
+use crate::layout::cell::Gc;
+use crate::layout::member::NullableMember;
+use crate::layout::object::Object;
+use crate::layout::value::Value;
+use crate::runtime::array::Array;
+use crate::runtime::common_property_names::NAMES;
+use crate::runtime::map::Position;
+use crate::runtime::object::{IterationKind, MayInterfereWithIndexedPropertyAccess, PropertyKind};
+use crate::runtime::property_key::PropertyKey;
+use crate::runtime::realm::Realm;
+use crate::runtime::realm_watchpoints::{inherits_without_own_properties, sets_are_iterated_with_builtin_iterators};
+use crate::runtime::set::Set;
+use crate::snapshot::expect;
+
+#[repr(C)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "SetIterator", after = SetIterator::check_loaded)]
+pub struct SetIterator {
+    base: Object,
+    #[snapshot("[[IteratedSet]]")]
+    set: NullableMember<Set>,
+    #[gc(untraced)]
+    #[snapshot("[[SetIterationKind]]")]
+    iteration_kind: IterationKind,
+    #[snapshot("[[SetNextIndex]]")]
+    position: Position,
+}
+
+define_cell!(SetIterator, Object, extends: [Object]);
+
+impl SetIterator {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        expect(
+            self.iteration_kind.0 != PropertyKind::Key,
+            "a Set iterator goes through keys",
+        )
+    }
+
+    /// Whether GetIterator on the set gets the values iterator of this realm
+    /// and its builtin next method without calling any user code.
+    fn uses_builtin_values(vm: &Vm, realm: Gc<Realm>, set: Gc<Set>) -> bool {
+        let set_prototype = realm.intrinsics().set_prototype(vm);
+        let iterator_key = PropertyKey::from(vm.well_known_symbols().iterator);
+        inherits_without_own_properties(set.upcast(), set_prototype, &[&iterator_key])
+            && sets_are_iterated_with_builtin_iterators(vm, realm)
+    }
+
+    /// Consume a Set or an iterator of one without running user code.
+    /// Only commit the visible iterator to its done state on success.
+    pub(super) fn try_consume<R>(
+        vm: &Vm,
+        realm: Gc<Realm>,
+        object: Gc<Object>,
+        collect: impl FnOnce(Gc<Set>, PropertyKind, u64) -> Option<R>,
+    ) -> Option<R> {
+        if let Some(set) = object.downcast::<Set>() {
+            if !Self::uses_builtin_values(vm, realm, set) {
+                return None;
+            }
+            return collect(set, PropertyKind::Value, 0);
+        }
+        let iterator = Self::get_iterator_without_running_code(vm, realm, Value::from_object(object))?;
+        iterator.try_consume_remaining(collect)
+    }
+
+    pub(super) fn try_consume_remaining<R>(
+        &self,
+        collect: impl FnOnce(Gc<Set>, PropertyKind, u64) -> Option<R>,
+    ) -> Option<R> {
+        let result = collect(
+            self.set.get()?,
+            self.iteration_kind.0,
+            self.position.next_insertion_id(),
+        )?;
+        self.set.set(None);
+        Some(result)
+    }
+
+    /// The Set iterator that GetIterator gets for `value` without running any code, whose next method is the builtin
+    /// %SetIteratorPrototype%.next of `realm`: a new iterator of the values of a Set that inherits from %Set.prototype%
+    /// of the realm without an own @@iterator, as %Set.prototype.values% makes it, or a Set iterator that inherits from
+    /// %SetIteratorPrototype% without an own @@iterator or `next`, which %IteratorPrototype%[@@iterator] returns (see
+    /// `realm_watchpoints::sets_are_iterated_with_builtin_iterators()`). None for other values.
+    pub fn get_iterator_without_running_code(vm: &Vm, realm: Gc<Realm>, value: Value) -> Option<Gc<SetIterator>> {
+        if !value.is_object() {
+            return None;
+        }
+        let object = value.as_object();
+        if let Some(set) = object.downcast::<Set>() {
+            return Self::uses_builtin_values(vm, realm, set)
+                .then(|| SetIterator::create(vm, realm, set, PropertyKind::Value));
+        }
+        let iterator = object.downcast::<SetIterator>()?;
+        let iterator_key = PropertyKey::from(vm.well_known_symbols().iterator);
+        let iterator_prototype = realm.intrinsics().set_iterator_prototype();
+        (inherits_without_own_properties(object, iterator_prototype, &[&iterator_key, &NAMES.next])
+            && sets_are_iterated_with_builtin_iterators(vm, realm))
+        .then_some(iterator)
+    }
+
+    pub fn create(vm: &Vm, realm: Gc<Realm>, set: Gc<Set>, iteration_kind: PropertyKind) -> Gc<SetIterator> {
+        realm.create_object(vm, |_| SetIterator {
+            base: Object::new_with_prototype(
+                vm,
+                Self::CLASS,
+                realm,
+                Some(realm.intrinsics().set_iterator_prototype()),
+                MayInterfereWithIndexedPropertyAccess::No,
+            ),
+            set: NullableMember::new(Some(set)),
+            iteration_kind: IterationKind(iteration_kind),
+            position: Position::default(),
+        })
+    }
+
+    /// The value of the next step, or None where the iterator is done or has no value left, which makes it done. JIT
+    /// code steps iterators with this too.
+    #[inline(always)]
+    pub fn step(&self, vm: &Vm) -> Option<Value> {
+        let Some(value) = self.set.get()?.next_value(&self.position) else {
+            self.set.set(None);
+            return None;
+        };
+        assert!(self.iteration_kind.0 != PropertyKind::Key);
+        if self.iteration_kind.0 == PropertyKind::Value {
+            return Some(value);
+        }
+
+        let realm = vm.current_realm().expect("an iterator steps in a realm");
+        Some(Value::from_object(Array::create_pair(vm, realm, value, value)))
+    }
+}

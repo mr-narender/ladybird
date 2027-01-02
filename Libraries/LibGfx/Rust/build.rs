@@ -5,27 +5,22 @@
  */
 
 use std::env;
-use std::error::Error;
 use std::path::PathBuf;
 
-fn main() -> Result<(), Box<dyn Error>> {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
-    let out_dir = PathBuf::from(env::var("OUT_DIR")?);
+fn main() {
+    ladybird_build_support::generate_crate_ffi_header("RustFFI.h");
+    generate_font_service_endpoints();
+}
 
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=cbindgen.toml");
-    println!("cargo:rerun-if-changed=src");
-
-    cbindgen::generate(manifest_dir).map_or_else(
-        |error| match error {
-            cbindgen::Error::ParseSyntaxError { .. } => {}
-            e => panic!("{e:?}"),
-        },
-        |bindings| {
-            let header_path = out_dir.join("RustFFI.h");
-            bindings.write_to_file(&header_path);
-        },
-    );
-
-    Ok(())
+/// The endpoints that src/system_fonts/ipc_types.rs includes.
+fn generate_font_service_endpoints() {
+    let definitions = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets this")).join("../Font");
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets this"));
+    ladybird_build_support::generate_ipc_rust_modules(["FontClient", "FontServer"].map(|name| {
+        (
+            definitions.join(format!("{name}.ipc")),
+            out_dir.join(format!("{name}Endpoint.rs")),
+        )
+    }))
+    .expect("the IPC compiler generates the endpoints");
 }

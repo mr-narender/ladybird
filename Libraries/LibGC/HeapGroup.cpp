@@ -51,14 +51,19 @@ void HeapGroup::run_collection(ReadonlySpan<FlatPtr> callee_saved_registers, boo
     for (auto* heap : m_heaps) {
         VERIFY(!heap->m_collecting_garbage);
         if (heap->m_gc_deferrals) {
-            heap->m_should_gc_when_deferral_ends = true;
+            heap->request_deferred_work(Heap::DeferredWork::CollectGarbage);
             return;
         }
     }
 
-    for (auto* heap : m_heaps) {
+    for (auto* heap : m_heaps)
         heap->finish_pending_incremental_sweep();
+    for (auto* heap : m_heaps) {
+        VERIFY(!heap->is_incremental_sweep_active());
+        heap->did_start_collection();
+        heap->give_back_local_free_lists();
         heap->m_collecting_garbage = true;
+        heap->prepare_for_marking(Heap::CollectionType::CollectGarbage);
     }
     ScopeGuard unset_collecting = [&] {
         for (auto* heap : m_heaps)
@@ -71,8 +76,13 @@ void HeapGroup::run_collection(ReadonlySpan<FlatPtr> callee_saved_registers, boo
 
     Heap::mark_live_cells_across(m_heaps, roots);
 
+    // Weak pointers may point across heaps, so clear them in every heap before any heap runs its finalizers.
+    for (auto* heap : m_heaps)
+        heap->clear_weak_pointers_to_dead_cells(print_report);
     for (auto* heap : m_heaps)
         heap->run_post_mark_phases(print_report);
+    for (auto* heap : m_heaps)
+        heap->m_weak_pointers_to_dead_cells_are_cleared = false;
 
     for (auto* heap : m_heaps) {
         Core::ElapsedTimer measurement_timer { Core::TimerType::Precise };

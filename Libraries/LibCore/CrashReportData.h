@@ -27,8 +27,19 @@ struct Image {
     BinaryID binary;
 };
 
+// Records are read by later launches, which may be other builds, so these values never change.
+enum class FailureKind : u32 {
+    None = 0,
+    Verification = 1,
+    Assertion = 2,
+    RustPanic = 3,
+    SandboxViolation = 4,
+    MainReturnedError = 5,
+    UnexpectedError = 6,
+};
+
 struct Assertion {
-    u32 kind { 0 }; // 1: VERIFY, 2: ASSERT, 3: Rust panic.
+    FailureKind kind { FailureKind::None };
     u32 length { 0 };
     u32 truncated { 0 };
     Array<char, 2048> message {};
@@ -50,8 +61,59 @@ struct ReportFrame {
     Array<char, 2048> description {};
 };
 
+// The browser uses the space after the frames for its build description. The compositor uses it for the devices
+// it initialized, so their names survive a crash before the browser hears from it.
+constexpr u64 process_description_offset = sizeof(ReportHeader) + maximum_frames * sizeof(ReportFrame);
+
+struct VulkanDescription {
+    Array<char, 384> device {};
+};
+
+struct WebGLDescription {
+    Array<char, 32> render_node {};
+    Array<char, 512> renderer {};
+};
+
+struct CodeAddress {
+    BinaryID binary;
+    u64 address { 0 };
+};
+
+struct SignalContext {
+    CodeAddress program_counter;
+    CodeAddress return_address;
+    u64 fault_address { 0 };
+    u32 has_fault_address { 0 };
+    u32 return_address_is_candidate { 0 };
+};
+
+// A later launch can recover a browser's record. Keep the header, frames and build description at fixed offsets.
+constexpr u64 build_description_offset = process_description_offset;
+constexpr size_t maximum_build_description_length = 16 * KiB;
+constexpr u64 signal_context_offset = build_description_offset + sizeof(u32) + maximum_build_description_length;
+
+// The files that a report names its binaries by. On Linux, a process records those of the binaries it has loaded when it
+// lists them, not when it crashes. On Windows, it records the binaries that a stack is in as it writes the stack, and
+// gives only their file names.
+struct ModuleFile {
+    BinaryID binary;
+    Array<char, 256> path {};
+#if defined(AK_OS_WINDOWS)
+    // Symbol servers index a PDB by its name and GUID, and the binary itself by its name, timestamp and size.
+    Array<char, 256> pdb_name {};
+    u32 timestamp { 0 };
+    u32 image_size { 0 };
+#endif
+};
+constexpr size_t maximum_module_files = 512;
+constexpr u64 module_file_count_offset = signal_context_offset + sizeof(SignalContext);
+constexpr u64 module_files_offset = module_file_count_offset + sizeof(u64);
+constexpr u64 record_size = module_files_offset + maximum_module_files * sizeof(ModuleFile);
+
 // Bounded and allocation-free, suitable for a fatal assertion callback.
 CORE_API Assertion sanitize_assertion(AK::AssertionFailureKind, char const* message);
+// The sandbox's description of a system call it refused, e.g. "disallowed syscall fcntl (72), [...], args [...]".
+CORE_API Assertion sanitize_sandbox_violation(char const* description);
 CORE_API void describe_backtrace_frame(ReportFrame&, AK::AssertionBacktraceFrame const&);
 CORE_API StringView sanitize_backtrace_symbol(StringView);
 

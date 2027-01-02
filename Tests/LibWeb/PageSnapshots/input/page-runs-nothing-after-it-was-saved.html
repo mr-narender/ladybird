@@ -1,0 +1,26 @@
+<!doctype html>
+<meta name="variant" content="?comes-back" />
+<script>
+    const processThatSavedThePage = internals.webContentProcessId();
+    const cookie = `process-that-went-on-${processThatSavedThePage}`;
+    const noteProcess = () => {
+        if (internals.webContentProcessId() === processThatSavedThePage) document.cookie = `${cookie}=1`;
+    };
+    for (const type of ["pagehide", "unload", "visibilitychange"]) addEventListener(type, noteProcess);
+    document.addEventListener("freeze", () => setTimeout(noteProcess, 50));
+
+    let waitIsOver = false;
+    function afterLoad() {
+        // NB: Nothing tells when the other process has ended. Too short a wait only hides that the page went on.
+        setTimeout(() => (waitIsOver = true), 300);
+        return { "the saved page went on": document.cookie.includes(cookie) };
+    }
+
+    function isReadyFor(step) {
+        return step !== "later" || waitIsOver;
+    }
+
+    function later() {
+        return { "the saved page went on": document.cookie.includes(cookie) };
+    }
+</script>

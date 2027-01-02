@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    // An extension page opens, loads, reloads and closes tabs, sees their events and their requests, and sees the URL
+    // and the title of a tab only if it has the host permission for the tab's URL.
+    promiseTest(async () => {
+        const server = httpTestServer();
+        // NB: Other copies of this test may run at the same time, so each copy names its pages with an ID of its own.
+        const id = crypto.randomUUID();
+        const page = async (name, hostname, language = "") => {
+            const text = name === "first" ? "<p>Esta es una página escrita en español.</p>" : "";
+            const url = new URL(
+                await server.createEcho("GET", `/tab-${name}-${id}`, {
+                    status: 200,
+                    headers: { "Cache-Control": "no-store", "Content-Type": "text/html" },
+                    body: `<html lang="${language}"><title>${id} ${name}</title>${text}`,
+                })
+            );
+            url.hostname = hostname;
+            return url.href;
+        };
+        // The size of a tab is the viewport in logical pixels, even on a high-density screen.
+        internals.setDevicePixelRatio(2);
+        const urls = {
+            id,
+            width: innerWidth,
+            height: innerHeight,
+            first: await page("first", "a.webrequest.localhost", "es-MX"),
+            second: await page("second", "a.webrequest.localhost"),
+            hidden: await page("hidden", "other.localhost", "PT-BR-x-example"),
+        };
+
+        const report = new Promise(resolve => addEventListener("message", event => resolve(event.data), { once: true }));
+        const iframe = document.createElement("iframe");
+        iframe.src = "moz-extension://c0ffee00-0000-4000-8000-000000000001/war/tabs-page.html";
+        iframe.onload = () => iframe.contentWindow.postMessage(urls, "*");
+        document.body.appendChild(iframe);
+        for (const line of await report) println(line);
+    });
+</script>

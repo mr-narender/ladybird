@@ -6,7 +6,6 @@
 
 #pragma once
 
-#include <AK/IntrusiveList.h>
 #include <AK/Platform.h>
 #include <AK/StringView.h>
 #include <AK/Types.h>
@@ -16,110 +15,45 @@
 #include <LibGC/Forward.h>
 #include <LibGC/Internals.h>
 
-#ifdef HAS_ADDRESS_SANITIZER
-#    include <sanitizer/asan_interface.h>
-#endif
-
 namespace GC {
 
+// The header of a block of cells. LibGC's Rust core creates blocks and keeps track of which of their cells are
+// allocated, in the block's descriptor, see BlockDescriptor.h. The header is only what C++ reads from a cell's block.
 class GC_API HeapBlock : public HeapBlockBase {
     AK_MAKE_NONCOPYABLE(HeapBlock);
     AK_MAKE_NONMOVABLE(HeapBlock);
 
 public:
     using HeapBlockBase::BLOCK_SIZE;
-    static NonnullOwnPtr<HeapBlock> create(Heap&, CellAllocator&);
 
-    size_t cell_size() const { return m_cell_size; }
-    size_t cell_count() const { return (HeapBlock::BLOCK_SIZE - sizeof(HeapBlock)) / m_cell_size; }
-    bool is_full() const { return !has_lazy_freelist() && !m_freelist; }
+    // Fills in the header of a block that an allocator just took.
+    static void initialize(void* block, Heap&, CellAllocator&);
 
-    ALWAYS_INLINE Cell* allocate()
-    {
-        Cell* allocated_cell = nullptr;
-        if (m_freelist) {
-            VERIFY(is_valid_cell_pointer(m_freelist.ptr()));
-            allocated_cell = exchange(m_freelist, m_freelist->next).ptr();
-        } else if (has_lazy_freelist()) {
-            allocated_cell = cell(m_next_lazy_freelist_index++);
-        }
+    size_t cell_size() const;
+    size_t cell_count() const;
 
-        if (allocated_cell) {
-            ASAN_UNPOISON_MEMORY_REGION(allocated_cell, m_cell_size);
-        }
-        return allocated_cell;
-    }
+    // How far into a block its first cell is.
+    static size_t cells_offset();
 
-    void deallocate(Cell*);
+    // Whether the incremental sweep has yet to sweep the block.
+    bool is_pending_sweep() const;
 
-    template<typename Callback>
-    void for_each_cell(Callback callback)
-    {
-        auto end = has_lazy_freelist() ? m_next_lazy_freelist_index : cell_count();
-        for (size_t i = 0; i < end; ++i)
-            callback(cell(i));
-    }
-
-    template<Cell::State state, typename Callback>
-    void for_each_cell_in_state(Callback callback)
-    {
-        for_each_cell([&](auto* cell) {
-            if (cell->state() == state)
-                callback(cell);
-        });
-    }
+    // How many cells of the block are allocated. The cells of a run that an allocator took from the block to hand out
+    // count as allocated too, see CellAllocator::LocalFreeCells.
+    u32 allocated_cell_count() const;
 
     static HeapBlock* from_cell(Cell const* cell)
     {
         return static_cast<HeapBlock*>(HeapBlockBase::from_cell(cell));
     }
 
-    Cell* cell_from_possible_pointer(FlatPtr pointer)
-    {
-        if (pointer < reinterpret_cast<FlatPtr>(m_storage))
-            return nullptr;
-        size_t cell_index = (pointer - reinterpret_cast<FlatPtr>(m_storage)) / m_cell_size;
-        auto end = has_lazy_freelist() ? m_next_lazy_freelist_index : cell_count();
-        if (cell_index >= end)
-            return nullptr;
-        return cell(cell_index);
-    }
-
-    bool is_valid_cell_pointer(Cell const* cell)
-    {
-        return cell_from_possible_pointer((FlatPtr)cell);
-    }
-
-    IntrusiveListNode<HeapBlock> m_list_node;
-    IntrusiveListNode<HeapBlock> m_sweep_list_node;
-
     CellAllocator& cell_allocator() { return m_cell_allocator; }
 
 private:
     HeapBlock(Heap&, CellAllocator&);
 
-    bool has_lazy_freelist() const { return m_next_lazy_freelist_index < cell_count(); }
-
-    struct FreelistEntry final : public Cell {
-        GC_CELL(FreelistEntry, Cell);
-
-        RawPtr<FreelistEntry> next;
-    };
-
-    Cell* cell(size_t index)
-    {
-        return reinterpret_cast<Cell*>(&m_storage[index * cell_size()]);
-    }
-
     CellAllocator& m_cell_allocator;
-    u32 m_cell_size { 0 };
-    u32 m_next_lazy_freelist_index { 0 };
-
-    Ptr<FreelistEntry> m_freelist;
-    alignas(__BIGGEST_ALIGNMENT__) u8 m_storage[];
-
-public:
-    static constexpr size_t min_possible_cell_size = sizeof(FreelistEntry);
+    [[maybe_unused]] alignas(max_cell_alignment) u8 m_storage[];
 };
 
 }

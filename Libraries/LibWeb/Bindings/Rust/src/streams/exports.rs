@@ -1,0 +1,290 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The C ABI through which the C++ class of Streams/ReadableStream.h sets streams up and reads them, for the
+//! specifications that LibWeb implements in C++.
+
+use core::ffi::c_void;
+
+use ak::Utf16String;
+use libjs_rust::api::{Value, Vm};
+
+use crate::bindings::Exception;
+use crate::bindings::conversions::BufferSource;
+use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
+use crate::bindings::interface::{InterfaceCell, Ref, allocate, cell_into_abi};
+use crate::bindings::promise::exception_value;
+use crate::bindings::world::{StoredPromise, with_call_context};
+use crate::streams::algorithms::{CancelAlgorithm, PullAlgorithm};
+use crate::streams::cpp::{CppBytesSteps, CppFailureSteps, CppPromiseAlgorithm, CppReadRequest};
+use crate::streams::readable_byte_stream_controller::readable_byte_stream_controller_enqueue_native_bytes;
+use crate::streams::readable_stream::ReadableStreamReader;
+use crate::streams::readable_stream::{ReadableStream, ReadableStreamState, is_readable_stream_locked};
+use crate::streams::readable_stream_default_reader::{ReadAllBytesSteps, ReadableStreamDefaultReader};
+use crate::streams::readable_stream_generic_reader::ReadableStreamGenericReader;
+use crate::streams::readable_stream_tee::readable_stream_tee;
+use crate::streams::underlying_source::ReadableStreamController;
+
+fn promise_into_abi(promise: StoredPromise) -> *mut c_void {
+    promise.as_ptr().cast()
+}
+
+/// A new ReadableStream in the principal realm of the settings object.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_readable_stream_create(
+    settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+) -> *mut c_void {
+    let realm = CppEnvironmentSettingsObject::from_lent(settings_object).realm();
+    cell_into_abi(allocate(Vm::of_this_thread(), |_| ReadableStream::new(realm)))
+}
+
+/// The settings object of the realm of the stream, which is that of its principal realm in every wrapper world.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_readable_stream_settings_object(stream: &InterfaceCell) -> *mut c_void {
+    settings_object_of_realm(Vm::of_this_thread(), stream.object::<ReadableStream>().realm()).as_ptr()
+}
+
+/// A new promise in the realm of the stream.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_readable_stream_create_promise(stream: &InterfaceCell) -> *mut c_void {
+    let vm = Vm::of_this_thread();
+    promise_into_abi(StoredPromise::create(vm, stream.object::<ReadableStream>().realm()))
+}
+
+/// Sets the stream up with byte reading support, https://streams.spec.whatwg.org/#readablestream-set-up-with-byte-reading-support,
+/// given the pullAlgorithm that C++ gives, if any, and no cancelAlgorithm.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_readable_stream_set_up_with_byte_reading_support(
+    stream: &InterfaceCell,
+    pull_algorithm: Option<&LentCppCell<cpp_class::PromiseAlgorithm>>,
+    high_water_mark: f64,
+) {
+    let vm = Vm::of_this_thread();
+    let (stream, pull_algorithm) = (
+        stream.object::<ReadableStream>(),
+        pull_algorithm.map(CppPromiseAlgorithm::from_lent),
+    );
+    // NB: C++ sets a stream up in the realm that it created the stream in.
+    with_call_context(vm, stream.realm(), |cx| {
+        ReadableStream::set_up_with_byte_reading_support(
+            stream,
+            cx,
+            PullAlgorithm::WithByteReadingSupport(pull_algorithm),
+            CancelAlgorithm::ReturnsResolvedUndefined,
+            high_water_mark,
+        );
+    });
+}
+
+/// The [[state]] of the stream: 0 for "readable", 1 for "closed", and 2 for "errored".
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_readable_stream_state(stream: &InterfaceCell) -> u8 {
+    let stream = stream.object::<ReadableStream>();
+    match stream.state() {
+        ReadableStreamState::Readable => 0,
+        ReadableStreamState::Closed => 1,
+        ReadableStreamState::Errored => 2,
+    }
+}
+
+/// https://streams.spec.whatwg.org/#readablestream-locked
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_readable_stream_is_locked(stream: &InterfaceCell) -> bool {
+    let stream = stream.object::<ReadableStream>();
+    // A ReadableStream stream is locked if ! IsReadableStreamLocked(stream) returns true.
+    is_readable_stream_locked(stream)
+}
+
+/// https://streams.spec.whatwg.org/#is-readable-stream-disturbed
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_readable_stream_is_disturbed(stream: &InterfaceCell) -> bool {
+    let stream = stream.object::<ReadableStream>();
+    // A ReadableStream stream is disturbed if stream.[[disturbed]] is true.
+    stream.disturbed()
+}
+
+/// Whether the [[closeRequested]] of the stream's controller is true.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_readable_stream_close_requested(stream: &InterfaceCell) -> bool {
+    let stream = stream.object::<ReadableStream>();
+    match stream.controller() {
+        Some(ReadableStreamController::ReadableStreamDefaultController(controller)) => controller.close_requested(),
+        Some(ReadableStreamController::ReadableByteStreamController(controller)) => controller.close_requested(),
+        None => false,
+    }
+}
+
+/// ReadableByteStreamControllerEnqueue on the controller of the stream, a ReadableByteStreamController, with a chunk of
+/// the bytes, https://streams.spec.whatwg.org/#readable-byte-stream-controller-enqueue, which must not throw.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_readable_stream_enqueue_native_bytes(stream: &InterfaceCell, bytes: ak::Span<'_, u8>) {
+    let vm = stream.vm();
+    let stream = stream.object::<ReadableStream>();
+    stream.with_context(vm, |cx| {
+        let Some(ReadableStreamController::ReadableByteStreamController(controller)) = stream.controller() else {
+            panic!("C++ enqueues bytes into a stream with a ReadableByteStreamController");
+        };
+        let result = readable_byte_stream_controller_enqueue_native_bytes(cx, controller, bytes.as_slice());
+        assert!(result.is_ok(), "the stream takes the bytes");
+    });
+}
+
+/// The byte length of the current BYOB request view of the stream, if it has one,
+/// https://streams.spec.whatwg.org/#readablestream-current-byob-request-view
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_readable_stream_current_byob_request_view_byte_length(
+    stream: &InterfaceCell,
+    byte_length: &mut u64,
+) -> bool {
+    let vm = stream.vm();
+    let stream = stream.object::<ReadableStream>();
+    let Some(view) = ReadableStream::current_byob_request_view(stream, vm) else {
+        return false;
+    };
+    *byte_length = BufferSource::from(view).extent().byte_length as u64;
+    true
+}
+
+/// Pulls from the bytes into the stream, https://streams.spec.whatwg.org/#readablestream-pull-from-bytes, and if that
+/// throws, errors the stream with the exception if it is readable and returns false.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_readable_stream_pull_from_bytes_or_error_if_readable(
+    stream: &InterfaceCell,
+    bytes: ak::Span<'_, u8>,
+) -> bool {
+    let vm = stream.vm();
+    let stream = stream.object::<ReadableStream>();
+    let Err(exception) = ReadableStream::pull_from_bytes(stream, vm, bytes.as_slice()) else {
+        return true;
+    };
+    let error = exception_value(vm, stream.realm(), exception);
+    if stream.is_readable() {
+        ReadableStream::error(stream, vm, error);
+    }
+    false
+}
+
+/// https://streams.spec.whatwg.org/#readablestream-close
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_readable_stream_close(stream: &InterfaceCell) {
+    let vm = stream.vm();
+    let stream = stream.object::<ReadableStream>();
+    ReadableStream::close(stream, vm);
+}
+
+/// https://streams.spec.whatwg.org/#readablestream-error, with a new "AbortError" DOMException in the realm of the
+/// stream, given a message that the export takes over.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_readable_stream_error_with_abort_error(stream: &InterfaceCell, message: Utf16String) {
+    error_with_exception(stream, Exception::Dom("AbortError", message));
+}
+
+/// https://streams.spec.whatwg.org/#readablestream-error, with a new TypeError in the realm of the stream, given a
+/// message that the export takes over.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_readable_stream_error_with_type_error(stream: &InterfaceCell, message: Utf16String) {
+    error_with_exception(stream, Exception::TypeError(message));
+}
+
+fn error_with_exception(stream: &InterfaceCell, exception: Exception) {
+    let vm = stream.vm();
+    let stream = stream.object::<ReadableStream>();
+    ReadableStream::error(stream, vm, exception_value(vm, stream.realm(), exception));
+}
+
+/// To tee a ReadableStream stream, https://streams.spec.whatwg.org/#readablestream-tee, which sets the branches. The
+/// stream must not be locked.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_readable_stream_tee(
+    stream: &InterfaceCell,
+    branch1: &mut *mut c_void,
+    branch2: &mut *mut c_void,
+) {
+    let vm = stream.vm();
+    let stream = stream.object::<ReadableStream>();
+    stream.with_context(vm, |cx| {
+        // To tee a ReadableStream stream, return ? ReadableStreamTee(stream, true).
+        let Ok((first, second)) = readable_stream_tee(cx, stream, true) else {
+            panic!("C++ tees a stream that is not locked");
+        };
+        *branch1 = cell_into_abi(first);
+        *branch2 = cell_into_abi(second);
+    });
+}
+
+/// To get a reader for a ReadableStream, https://streams.spec.whatwg.org/#readablestream-get-a-reader. Returns null
+/// where that throws a TypeError, as the stream is locked.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_readable_stream_get_a_reader(stream: &InterfaceCell) -> *mut c_void {
+    let reader = ReadableStream::get_a_reader(stream.object::<ReadableStream>(), stream.vm());
+    reader.map_or(core::ptr::null_mut(), cell_into_abi)
+}
+
+/// The reader as a ReadableStreamReader.
+fn default_reader(reader: Ref<ReadableStreamDefaultReader>) -> ReadableStreamReader {
+    ReadableStreamReader::ReadableStreamDefaultReader(reader)
+}
+
+/// To read a chunk from a ReadableStreamDefaultReader, given a read request of C++,
+/// https://streams.spec.whatwg.org/#readablestreamdefaultreader-read-a-chunk
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_readable_stream_default_reader_read_a_chunk(
+    reader: &InterfaceCell,
+    read_request: &LentCppCell<cpp_class::ReadRequest>,
+) {
+    let vm = reader.vm();
+    let (reader, read_request) = (
+        reader.object::<ReadableStreamDefaultReader>(),
+        CppReadRequest::from_lent(read_request),
+    );
+    ReadableStreamDefaultReader::read_a_chunk(vm, reader, read_request);
+}
+
+/// To read all bytes from a ReadableStreamDefaultReader, given the successSteps and the failureSteps of C++,
+/// https://streams.spec.whatwg.org/#readablestreamdefaultreader-read-all-bytes
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_readable_stream_default_reader_read_all_bytes(
+    reader: &InterfaceCell,
+    success_steps: &LentCppCell<cpp_class::BytesSteps>,
+    failure_steps: &LentCppCell<cpp_class::FailureSteps>,
+) {
+    let vm = reader.vm();
+    let (reader, success_steps, failure_steps) = (
+        reader.object::<ReadableStreamDefaultReader>(),
+        CppBytesSteps::from_lent(success_steps),
+        CppFailureSteps::from_lent(failure_steps),
+    );
+    ReadableStreamDefaultReader::read_all_bytes(
+        vm,
+        reader,
+        ReadAllBytesSteps::Cpp {
+            success_steps,
+            failure_steps,
+        },
+    );
+}
+
+/// The steps of the reader's cancel() with undefined as the reason, https://streams.spec.whatwg.org/#generic-reader-cancel
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_readable_stream_default_reader_cancel(reader: &InterfaceCell) -> *mut c_void {
+    let vm = reader.vm();
+    let reader = reader.object::<ReadableStreamDefaultReader>();
+    promise_into_abi(ReadableStreamGenericReader::cancel(
+        vm,
+        default_reader(reader),
+        Some(Value::UNDEFINED),
+    ))
+}
+
+/// The settings object of the realm of the reader's [[closedPromise]].
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_readable_stream_default_reader_closed_promise_settings_object(
+    reader: &InterfaceCell,
+) -> *mut c_void {
+    let reader = reader.object::<ReadableStreamDefaultReader>();
+    settings_object_of_realm(Vm::of_this_thread(), reader.generic().closed_promise_realm()).as_ptr()
+}

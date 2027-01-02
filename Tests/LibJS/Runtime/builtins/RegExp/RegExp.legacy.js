@@ -58,7 +58,9 @@ test("They should be read only (strict mode)", () => {
         RegExp["$1"] = "fisk";
         expect(true).toBeFalse(); // SHOULD NOT REACH HERE
     } catch (e) {
-        expect(String(e)).toBe("TypeError: Cannot set property '$1' of [object RegExpConstructor]");
+        expect(String(e)).toBe(
+            "TypeError: Cannot set property '$1' of [object RegExpConstructor] which has only a getter"
+        );
         expect(RegExp.$1).toBe("123.456");
     }
 
@@ -200,6 +202,21 @@ test("replace must interleave matching and replacing when a global regexp is mat
 test("the last parenthesis didn't match.", () => {
     expect(/foo(?:a(x))?/.exec("foobx")).toEqual(["foo", undefined]);
     expect(RegExp.lastParen).toBe("");
+});
+
+test("the last parenthesis can be past $9", () => {
+    /(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/.exec("abcdefghij");
+    expect(RegExp.lastParen).toBe("j");
+    expect(RegExp.$9).toBe("i");
+
+    /(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)?/.exec("abcdefghij");
+    expect(RegExp.lastParen).toBe("");
+
+    "abcdefghij".replace(/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/g, "");
+    expect(RegExp.lastParen).toBe("j");
+
+    "abcdefghij".split(/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/);
+    expect(RegExp.lastParen).toBe("j");
 });
 
 test("$1 to $9", () => {

@@ -7,6 +7,10 @@
 #pragma once
 
 #include "CaptureFile.h"
+#include "LineAssembler.h"
+#ifndef AK_OS_WINDOWS
+#    include "StderrCapture.h"
+#endif
 
 #include <AK/Function.h>
 #include <AK/HashMap.h>
@@ -34,6 +38,10 @@ public:
     void write_test_output(TestWebView const&);
     bool write_helper_process_output();
 
+    // A worker's thread goes away when no test is looking at it any more, so the run as a whole fails if one crashes.
+    size_t crashed_worker_count() const { return m_crashed_worker_count; }
+    size_t crashed_media_helper_count() const { return m_crashed_media_helper_count; }
+
     TestRunCapture(TestRunCapture const&) = delete;
     TestRunCapture& operator=(TestRunCapture const&) = delete;
 
@@ -45,6 +53,8 @@ private:
         pid_t web_content_pid { -1 };
         RefPtr<Core::Notifier> stdout_notifier;
         RefPtr<Core::Notifier> stderr_notifier;
+        LineAssembler stdout_lines;
+        LineAssembler stderr_lines;
     };
 
     struct HelperOutputSource {
@@ -59,16 +69,21 @@ private:
         pid_t pid { 0 };
         RefPtr<Core::Notifier> stdout_notifier;
         RefPtr<Core::Notifier> stderr_notifier;
+        LineAssembler stdout_lines;
+        LineAssembler stderr_lines;
     };
 
-    struct BrowserStderrCapture {
-        OwnPtr<Core::File> reader;
-        RefPtr<Core::Notifier> notifier;
-        Optional<int> original_fd;
+    enum class TeeStream : u8 {
+        StandardOutput,
+        StandardError,
     };
 
     ViewOutputCapture* output_capture_for_view(TestWebView const&);
-    void log_helper_message(HelperOutputSource, int tee_fd, StringView);
+    void tee(TeeStream, StringView);
+    void log_helper_message(HelperOutputSource, TeeStream, LineAssembler&, StringView);
+    void write_helper_output(HelperOutputSource, StringView);
+    void finish_lines(HelperOutputCapture&);
+    static void finish_lines(ViewOutputCapture&);
     void restore_stderr();
     void setup_output_capture_for_helper_process(WebView::Process&);
     void setup_output_capture_for_view(TestWebView&, ViewOutputCapture&);
@@ -80,9 +95,14 @@ private:
     HashMap<TestWebView const*, NonnullOwnPtr<ViewOutputCapture>> m_test_output_captures;
     HashMap<pid_t, NonnullOwnPtr<HelperOutputCapture>> m_helper_output_captures;
     CaptureFile m_helper_output;
+    size_t m_crashed_worker_count { 0 };
+    size_t m_crashed_media_helper_count { 0 };
     Optional<HelperOutputSource> m_last_helper_source;
     UnixDateTime m_run_started_at;
-    BrowserStderrCapture m_stderr_capture;
+#ifndef AK_OS_WINDOWS
+    RefPtr<StderrCapture> m_stderr_capture;
+    LineAssembler m_stderr_lines;
+#endif
 };
 
 }

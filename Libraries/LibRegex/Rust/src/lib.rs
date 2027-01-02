@@ -5,17 +5,22 @@
  */
 
 #[cfg(feature = "allocator")]
-/// cbindgen:ignore
-#[path = "../../../RustAllocator.rs"]
-mod rust_allocator;
+extern crate ladybird_allocator;
+
+#[path = "../../../RustDemangle.rs"]
+mod rust_demangle;
 
 #[path = "../../../RustPanic.rs"]
 mod rust_panic;
 
-pub mod ast;
+#[cfg(test)]
+#[path = "../../../../Tests/LibRegex/unicode_test_stubs.rs"]
+mod unicode_test_stubs;
+
 pub mod bytecode;
-pub mod compiler;
+mod copy_out;
 pub mod ffi;
-pub mod parser;
+mod literal_alternatives;
 pub mod regex;
 pub mod vm;
+mod work_zone;

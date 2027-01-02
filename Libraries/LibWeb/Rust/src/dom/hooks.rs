@@ -1,0 +1,772 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The table of C++ callbacks through which the DOM algorithms in Rust run a node's virtual hooks, such as its insertion
+//! and removing steps, and the steps of the systems whose state C++ keeps: the selections and highlights of live
+//! ranges, the filters of traversers and collections, the effects of slot assignments and of mutations, the style
+//! engine's records and layout tree updates.
+//!
+//! C++ registers the table once, before any node exists. Every wrapper takes the main thread token mutably, so no read
+//! handle lives across a call into C++. The documentation of each wrapper says whether its callback can run script,
+//! allocate or change the tree; code that calls one that can holds its nodes as `NodeRef`s and reads every link it
+//! needs again after it returns.
+
+use core::any::Any;
+use core::cell::UnsafeCell;
+use core::ffi::c_void;
+use core::ptr::NonNull;
+use libwebcommon_rust::referrer_policy::ReferrerPolicy;
+
+use super::mutation_observers::MutationRecordFacts;
+use super::node_class::NodeClassId;
+use super::node_core::DOCUMENT_HAS_EDITING_HISTORY;
+use super::node_ref::NodeRef;
+use super::node_ref::RawNodeRef;
+use super::node_ref::RawNullableNodeRef;
+use super::range::RangeCell;
+use crate::bindings_hooks::bindings_hooks;
+use crate::css::color_resolution::Rgba;
+use crate::css::css_pixels::{CssPixelRect, CssPixels};
+use crate::css::display::FfiDisplay;
+use crate::css::property_metadata::property_id;
+use crate::css::style::computed_style_read;
+use crate::css::style_value::StyleValueData;
+use crate::html::key_input::{EventHandlerRef, EventHandlerStep, EventResult, KeyInputFacts};
+use crate::html::navigable::{NavigableRef, UserNavigationInvolvement};
+use crate::page::queue_editing_tasks;
+use crate::stage::MayRunScript;
+use crate::stage::{MainThread, ScriptHook};
+
+/// Whether a node a removing step runs for is the root of the subtree that is removed, laid out as C++'s
+/// DOM::Node::IsSubtreeRoot, which is this type.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IsSubtreeRoot {
+    No,
+    Yes,
+}
+
+/// What a step of a DOM algorithm threw, for the caller of the algorithm to throw again. The caller hands the algorithm
+/// a slot that holds [`HookException::None`].
+pub enum HookException {
+    None,
+    /// A "NotSupportedError" DOMException with the message.
+    NotSupportedError(&'static str),
+    /// A TypeError with the message.
+    TypeError(ak::Utf16String),
+    /// A value that JavaScript code threw, which the bindings box, as only they know its type.
+    Thrown(Box<dyn Any>),
+}
+
+/// The callbacks, as DOM/Node.cpp registers them. A callback is a safe function where the types of its parameters carry
+/// all it needs: a RawNodeRef is a live node on the main thread, and nothing else it takes holds a raw pointer or the raw
+/// word of a string. Only the wrappers in this module call those, and take the main thread token mutably to do so. Each takes the nodes it acts on as DOM::Node pointers, null only
+/// where a RawNullableNodeRef may be.
+///
+/// Only a ScriptHook can run script, or update style or layout.
+#[repr(C)]
+pub struct DomHooks {
+    pub tell_pointers_of_removal: extern "C" fn(old_parent: RawNodeRef),
+    pub document_element_leaves: ScriptHook<extern "C" fn(document: RawNodeRef)>,
+    pub mutation_side_effects: unsafe extern "C" fn(
+        target: RawNodeRef,
+        facts: &MutationRecordFacts,
+        added_nodes: ak::Span<'_, NodeRef>,
+        removed_nodes: ak::Span<'_, NodeRef>,
+    ),
+    /// See [`ElementStepHooks`].
+    pub element_steps: ElementStepHooks,
+    /// See [`EditingHooks`].
+    pub editing: EditingHooks,
+    /// See [`KeyInputHooks`].
+    pub key_input: KeyInputHooks,
+}
+
+/// The callbacks through which the handling of keys, see html/key_input.rs, reaches the event handler of a navigable, the
+/// page and the clipboard.
+///
+/// Only a ScriptHook can run script, or update style or layout.
+#[repr(C)]
+pub struct KeyInputHooks {
+    pub event_handler_of_document: extern "C" fn(document: RawNodeRef) -> EventHandlerRef,
+    /// See [`key_input_facts`].
+    pub facts: extern "C" fn(document: RawNodeRef, facts: &mut KeyInputFacts) -> EventHandlerRef,
+    pub event_handler_step:
+        ScriptHook<extern "C" fn(document: RawNodeRef, step: EventHandlerStep, modifiers: u32) -> EventResult>,
+}
+
+/// The callbacks through which editing, see editing/history.rs, reaches the page.
+///
+/// Only a ScriptHook can run script, or update style or layout.
+#[repr(C)]
+pub struct EditingHooks {
+    pub editing_history_state_changed: extern "C" fn(document: RawNodeRef, can_undo: bool, can_redo: bool),
+    pub had_user_edits_changed: extern "C" fn(document: RawNodeRef),
+}
+
+/// The callbacks through which the steps that Rust runs for classes of elements, see element_steps.rs, and the members
+/// of their interfaces that Rust has, reach the systems that C++ keeps.
+///
+/// Only a ScriptHook can run script, or update style or layout.
+#[repr(C)]
+pub struct ElementStepHooks {
+    pub document_title_changed: extern "C" fn(document: RawNodeRef),
+    pub theme_color_changed: extern "C" fn(document: RawNodeRef, color: u32),
+    /// `policy` is a ReferrerPolicy.
+    pub set_referrer_policy: extern "C" fn(document: RawNodeRef, policy: u8),
+    pub enforce_meta_content_security_policy: unsafe extern "C" fn(document: RawNodeRef, input: usize),
+    pub accessibility_tree_changed: extern "C" fn(node: RawNodeRef),
+    pub format_date_time_parts: unsafe extern "C" fn(
+        pattern: u8,
+        epoch_milliseconds: *const f64,
+        sample_count: usize,
+        context: *mut c_void,
+        on_part: unsafe extern "C" fn(context: *mut c_void, sample: usize, kind: DateTimePartKind, value: usize),
+    ),
+    pub did_focus_web_authentication_field: extern "C" fn(document: RawNodeRef),
+    pub show_validation_message: ScriptHook<extern "C" fn(control: RawNodeRef) -> bool>,
+    pub plan_form_navigation:
+        unsafe extern "C" fn(form: RawNodeRef, navigation: &FormNavigation, submitter: RawNodeRef) -> u64,
+    pub focus_action: ScriptHook<extern "C" fn(node: RawNodeRef, action: FocusAction, value: u8)>,
+    pub remove_task: extern "C" fn(task_id: u64),
+    pub main_thread_task_generation: extern "C" fn() -> u64,
+    pub select_step: extern "C" fn(select: RawNodeRef, step: SelectStep) -> bool,
+    pub select_type_ahead: unsafe extern "C" fn(
+        select: RawNodeRef,
+        code_point: u32,
+        count: usize,
+        current: i64,
+        label_at: TypeAheadLabelAt,
+        context: *const c_void,
+    ) -> i64,
+    pub media_step: extern "C" fn(element: RawNodeRef, step: MediaStep, argument: f64),
+    pub intersection_observation_facts: unsafe extern "C" fn(
+        document: RawNodeRef,
+        observer_document: RawNullableNodeRef,
+        facts: &mut IntersectionObservationFacts,
+    ) -> RawNullableNodeRef,
+    pub scripting_is_disabled: extern "C" fn(node: RawNodeRef) -> bool,
+}
+
+/// The registered table, which C++ sets once, before any node exists, and never changes after that.
+#[repr(transparent)]
+struct RegisteredHooks(UnsafeCell<Option<&'static DomHooks>>);
+
+// SAFETY: The table is set once, before any node exists, and only the main thread, which made every node since, reads
+//         it.
+unsafe impl Sync for RegisteredHooks {}
+
+static HOOKS: RegisteredHooks = RegisteredHooks(UnsafeCell::new(None));
+
+/// Tells the editing history of `document`, if it has one, of a mutation, and answers whether its style engine may have
+/// deferred a style change event to consume before one.
+#[inline(always)]
+pub(super) fn notify_editing_history_and_check_deferred_style_change_event(document: NodeRef) -> bool {
+    // NB: Mutations during a recorded editing command must go through the Editing proxy functions.
+    if document.document_core().flags() & DOCUMENT_HAS_EDITING_HISTORY != 0 {
+        crate::editing::history::notify_dom_mutation(document);
+    }
+    document.document_core().may_have_deferred_style_change_event()
+}
+
+/// Lets the event loop take the layout in flight of the document of `parent` in, ahead of a change of its children:
+/// the steps that follow a change of the children of an html element ask which box is the body element's, which takes a
+/// frame in flight in where the tree is in the middle of the change.
+///
+/// Allocates. Can update style and layout, and leaves the tree as it is.
+#[inline]
+pub(crate) fn prepare_to_change_children(main_thread: &mut MayRunScript<'_>, parent: NodeRef) {
+    if parent.class_id() == NodeClassId::HTMLHtmlElement && parent.is_connected() {
+        crate::css::style::computed_style_read::prepare_to_take_frame_in(main_thread, parent);
+    }
+}
+
+/// Lets the event loop observe the intersections of the layout in flight ahead of the removal or the move of `node`, or of
+/// its children.
+///
+/// Allocates. Can update style and layout, and leaves the tree as it is.
+#[inline]
+pub(crate) fn prepare_to_disconnect(main_thread: &mut MayRunScript<'_>, node: NodeRef) {
+    if node.is_connected() {
+        crate::css::style::computed_style_read::prepare_to_disconnect(main_thread, node);
+    }
+}
+
+#[inline]
+fn hooks(_main_thread: &mut MainThread<'_>) -> &'static DomHooks {
+    // SAFETY: Nothing writes the table after the first node exists, see RegisteredHooks.
+    unsafe { *HOOKS.0.get() }.expect("the DOM hooks are registered before any node exists")
+}
+
+/// Registers the DOM's callbacks.
+///
+/// # Safety
+///
+/// No node may exist yet, and the call must be made on the main thread, before any other thread starts.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_register_hooks(hooks: &'static DomHooks) {
+    // SAFETY: Guaranteed by the caller.
+    unsafe { *HOOKS.0.get() = Some(hooks) };
+}
+
+/// Tells the page of the title of `document`, which may have changed, where the document is the active document of a
+/// traversable navigable.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn document_title_changed(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    (hooks(main_thread).element_steps.document_title_changed)(document);
+}
+
+/// What a part of a date and time that the formatter of the user's locale writes holds, as C++ hands it to Rust: a
+/// component of the date and time, or a literal between them.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DateTimePartKind {
+    Literal,
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
+    DayPeriod,
+}
+
+/// The components of a date and time that [`format_date_time_parts`] formats: the year, numeric.
+pub const DATE_TIME_PATTERN_YEAR: u8 = 1 << 0;
+/// The month, two-digit.
+pub const DATE_TIME_PATTERN_MONTH: u8 = 1 << 1;
+/// The day, two-digit.
+pub const DATE_TIME_PATTERN_DAY: u8 = 1 << 2;
+/// The hour, two-digit.
+pub const DATE_TIME_PATTERN_HOUR: u8 = 1 << 3;
+/// The minute, two-digit.
+pub const DATE_TIME_PATTERN_MINUTE: u8 = 1 << 4;
+/// The second, two-digit.
+pub const DATE_TIME_PATTERN_SECOND: u8 = 1 << 5;
+
+/// The parts that the date and time formatter of the default locale writes for each moment of `samples`, in
+/// milliseconds since the epoch, in UTC, with the components that `pattern` names, of the DATE_TIME_PATTERN flags,
+/// leaving out the parts of other kinds than [`DateTimePartKind`] has. Each part comes with the index of its moment in
+/// `samples`. One formatter formats all of them.
+///
+/// Runs no script, and leaves the tree as it is.
+pub(crate) fn format_date_time_parts(
+    main_thread: &mut MainThread<'_>,
+    pattern: u8,
+    samples: &[f64],
+) -> Vec<(usize, DateTimePartKind, ak::Utf16String)> {
+    unsafe extern "C" fn on_part(context: *mut c_void, sample: usize, kind: DateTimePartKind, value: usize) {
+        // SAFETY: The context is the list below, and C++ hands over the string.
+        unsafe {
+            (*context.cast::<Vec<(usize, DateTimePartKind, ak::Utf16String)>>()).push((
+                sample,
+                kind,
+                ak::Utf16String::from_raw_owned(value),
+            ));
+        }
+    }
+    let mut parts = Vec::new();
+    // SAFETY: The callback is called on the main thread, reads the samples only during the call, and calls on_part
+    //         before it returns.
+    unsafe {
+        (hooks(main_thread).element_steps.format_date_time_parts)(
+            pattern,
+            samples.as_ptr(),
+            samples.len(),
+            (&raw mut parts).cast(),
+            on_part,
+        );
+    }
+    parts
+}
+
+/// Tells the page of `document` that the user interacted with a field with the "webauthn" autofill token, which offers
+/// the credentials of a request with conditional mediation.
+///
+/// Runs no script, and leaves the tree as it is.
+pub(crate) fn did_focus_web_authentication_field(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    (hooks(main_thread).element_steps.did_focus_web_authentication_field)(document);
+}
+
+/// Reports the problems with the constraints of `control` to the user, and answers whether it did.
+#[inline]
+pub(crate) fn show_validation_message(main_thread: &mut MayRunScript<'_>, control: NodeRef) -> bool {
+    (hooks(main_thread)
+        .element_steps
+        .show_validation_message
+        .get(main_thread))(control)
+}
+
+/// The request content-types of a POST resource, as HTML::POSTResource::RequestContentType numbers them.
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#post-resource-request-content-type
+pub const REQUEST_CONTENT_TYPE_URLENCODED: u8 = 0;
+pub const REQUEST_CONTENT_TYPE_MULTIPART_FORM_DATA: u8 = 1;
+pub const REQUEST_CONTENT_TYPE_TEXT_PLAIN: u8 = 2;
+
+/// The POST resource of a form navigation.
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#post-resource
+#[repr(C)]
+pub struct FormPostResource {
+    /// The request body, a byte sequence that lives for the call.
+    pub request_body: *const u8,
+    pub request_body_length: usize,
+    /// The request content-type, as HTML::POSTResource::RequestContentType numbers it.
+    pub request_content_type: u8,
+    /// The multipart/form-data boundary string, a raw AK::Utf16String, or 0 for any other content-type.
+    pub boundary: usize,
+}
+
+/// What plan_form_navigation navigates with.
+#[repr(C)]
+pub struct FormNavigation {
+    pub target_navigable: NavigableRef,
+    /// The cell of the liburl_rust::RustUrl.
+    pub url: *const c_void,
+    /// The POST resource, or null.
+    pub post_resource: *const FormPostResource,
+    /// The entry list, which C++ takes.
+    pub entry_list: NonNull<c_void>,
+    /// Whether historyHandling is "replace", rather than "auto".
+    pub replace: bool,
+    /// Whether referrerPolicy is "no-referrer", rather than the empty string.
+    pub no_referrer: bool,
+    pub user_involvement: UserNavigationInvolvement,
+}
+
+/// Queues an element task on the DOM manipulation task source given `form` that sets its planned navigation to null
+/// and navigates as `navigation` says, using the node document of `form`, and answers the id of the task. Navigations
+/// to the target navigable from javascript: URLs that are queued are canceled first, where the URL is not one.
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#plan-to-navigate
+///
+/// Allocates and queues a task. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn plan_form_navigation(
+    main_thread: &mut MainThread<'_>,
+    form: NodeRef,
+    navigation: &FormNavigation,
+    submitter: NodeRef,
+) -> u64 {
+    // SAFETY: The callback is called on the main thread with a live form and a navigation whose parts live for the
+    //         call, and takes the entry list.
+    unsafe { (hooks(main_thread).element_steps.plan_form_navigation)(form, navigation, submitter) }
+}
+
+/// What the editing algorithms ask of the resolved value of the 'display' of an element, or none where it has none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedDisplay {
+    pub has_value: bool,
+    pub is_none: bool,
+    pub is_inline_outside: bool,
+    pub is_flow_inside: bool,
+    pub is_flow_root_inside: bool,
+    pub is_table_inside: bool,
+    pub is_block_outside: bool,
+    pub is_flex_inside: bool,
+    pub is_grid_inside: bool,
+    pub is_contents: bool,
+}
+
+/// The resolved value of the 'display' of `element`, as the editing algorithms read it.
+///
+/// Allocates. Can update style and layout, and leaves the tree as it is.
+pub(crate) fn resolved_display(main_thread: &mut MayRunScript<'_>, element: NodeRef) -> ResolvedDisplay {
+    let Some(value) = computed_style_read::resolved_value(main_thread, element, property_id::DISPLAY) else {
+        return ResolvedDisplay::default();
+    };
+    let StyleValueData::Display { raw } = *value.data() else {
+        return ResolvedDisplay::default();
+    };
+    let display = FfiDisplay::from_raw(raw);
+    ResolvedDisplay {
+        has_value: true,
+        is_none: display.is_none(),
+        is_inline_outside: display.is_inline_outside(),
+        is_flow_inside: display.is_flow_inside(),
+        is_flow_root_inside: display.is_flow_root_inside(),
+        is_table_inside: display.is_table_inside(),
+        is_block_outside: display.is_block_outside(),
+        is_flex_inside: display.is_flex_inside(),
+        is_grid_inside: display.is_grid_inside(),
+        is_contents: display.is_contents(),
+    }
+}
+
+/// The keyword that is the resolved value of the property numbered `property` of `element`, as the editing algorithms
+/// read it, or none where that value is no keyword.
+///
+/// Allocates. Can update style and layout, and leaves the tree as it is.
+pub(crate) fn resolved_keyword(main_thread: &mut MayRunScript<'_>, element: NodeRef, property: u16) -> Option<u16> {
+    match *computed_style_read::resolved_value(main_thread, element, property)?.data() {
+        StyleValueData::Keyword { keyword } => Some(keyword),
+        _ => None,
+    }
+}
+
+/// A step that C++ takes for the focus algorithms in Rust that changes state or fires events, see [`focus_action`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusAction {
+    /// Asks the process that hosts the content navigable of the node, a navigable container, to run the focusing
+    /// steps for it. The value is the FocusTrigger of the focus.
+    RequestFocusingStepsForRemoteNavigable,
+    /// Asks the process that hosts the content navigable of the node, a navigable container, to carry on sequential
+    /// focus navigation into that navigable. The value is 1 to move forward, and 0 to move backward.
+    RequestSequentialFocusNavigationInRemoteNavigable,
+    /// Asks the process that holds the container of the node navigable of the node, a document, to carry on sequential
+    /// focus navigation from that container. The value is 1 to move forward, and 0 to move backward.
+    RequestSequentialFocusNavigationInRemoteParent,
+}
+
+/// Takes `action` for `node`, given `value`, as the action describes them.
+///
+/// Can run script, allocate and change the tree where the action fires an event, commits changes or scrolls.
+#[inline]
+pub(crate) fn focus_action(main_thread: &mut MayRunScript<'_>, node: NodeRef, action: FocusAction, value: u8) {
+    (hooks(main_thread).element_steps.focus_action.get(main_thread))(node, action, value);
+}
+
+/// A step that C++ takes for a media element, see [`media_step`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaStep {
+    /// Updates the ended attribute of the element when the event loop next reaches step 1.
+    UponHasEndedPlaybackPossiblyChanged,
+    /// Removes the tasks of the media element event task source of the element from their task queues, as the media
+    /// element load algorithm does.
+    RemovePendingTasks,
+    /// Tells the page of the element, the player of a Picture-in-Picture window, whether its controls show, which the
+    /// argument says.
+    PictureInPicturePlayerControlsVisibilityChanged,
+    /// Asks for a rendering update.
+    RequestFrame,
+}
+
+/// Runs `step` for `element`, a media element, with `argument` where it takes one.
+///
+/// Can allocate. Runs no script but where the step says so, and leaves the tree as it is.
+#[inline]
+pub(crate) fn media_step(main_thread: &mut MainThread<'_>, element: NodeRef, step: MediaStep, argument: f64) {
+    (hooks(main_thread).element_steps.media_step)(element, step, argument);
+}
+
+/// A step that C++ takes for a select element, whose rendering Rust keeps, see [`select_step`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectStep {
+    /// Forgets the keys typed into the type-ahead search of the element.
+    ForgetTypeAhead,
+    /// Answers whether a type-ahead search of the element is under way, which the next key typed continues.
+    TypeAheadIsSearching,
+}
+
+/// Runs `step` for `select`, a select element.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn select_step(main_thread: &mut MainThread<'_>, select: NodeRef, step: SelectStep) -> bool {
+    (hooks(main_thread).element_steps.select_step)(select, step)
+}
+
+/// What the type-ahead search of a select element calls for the label of the option at an index, given the context
+/// that [`select_type_ahead`] passes along, as the raw word of a string that passes to the caller.
+pub type TypeAheadLabelAt = unsafe extern "C" fn(context: *const c_void, index: usize) -> usize;
+
+/// Runs the type-ahead search of `select`, a select element, for the typed `code_point`, over `count` options, from the
+/// option at `current`, if any, and answers the index of the option it finds, if any. The search calls `label_at` with
+/// `context` for the label of each option it looks at, an empty label for one that cannot be chosen. The search is
+/// shared with the drop-down box that the page shows.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+///
+/// # Safety
+///
+/// `label_at` must be sound to call with `context` and any index below `count` for the duration of the call.
+#[inline]
+pub(crate) unsafe fn select_type_ahead(
+    main_thread: &mut MainThread<'_>,
+    select: NodeRef,
+    code_point: u32,
+    count: usize,
+    current: Option<usize>,
+    label_at: TypeAheadLabelAt,
+    context: *const c_void,
+) -> Option<usize> {
+    let current = current.map_or(-1, |index| i64::try_from(index).unwrap_or(i64::MAX));
+    // SAFETY: The callback is called on the main thread with a live element, and `label_at` is sound to call with
+    //         `context`, as the caller guarantees.
+    let found = unsafe {
+        (hooks(main_thread).element_steps.select_type_ahead)(select, code_point, count, current, label_at, context)
+    };
+    usize::try_from(found).ok()
+}
+
+// The states of an image request.
+// https://html.spec.whatwg.org/multipage/images.html#img-req-state
+
+pub const IMAGE_REQUEST_STATE_UNAVAILABLE: u8 = 0;
+pub const IMAGE_REQUEST_STATE_PARTIALLY_AVAILABLE: u8 = 1;
+pub const IMAGE_REQUEST_STATE_COMPLETELY_AVAILABLE: u8 = 2;
+pub const IMAGE_REQUEST_STATE_BROKEN: u8 = 3;
+
+/// The type of an inline check, https://w3c.github.io/webappsec-csp/#directive-inline-check
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineType {
+    Navigation,
+    Script,
+    ScriptAttribute,
+    Style,
+    StyleAttribute,
+}
+
+/// Removes the task whose id is `task_id` from its task queue, if it is still in it.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn remove_task(main_thread: &mut MainThread<'_>, task_id: u64) {
+    (hooks(main_thread).element_steps.remove_task)(task_id);
+}
+
+/// The task_generation() of the main thread's event loop.
+pub(crate) fn main_thread_task_generation(main_thread: &mut MainThread<'_>) -> u64 {
+    (hooks(main_thread).element_steps.main_thread_task_generation)()
+}
+
+/// Tells whoever reads the accessibility tree of the document of `node` that it changed, where an assistive technology
+/// consumes it.
+///
+/// Runs no script, and leaves the tree as it is.
+pub(crate) fn accessibility_tree_changed(main_thread: &mut MainThread<'_>, node: NodeRef) {
+    (hooks(main_thread).element_steps.accessibility_tree_changed)(node);
+}
+
+/// Tells the page of `document` that its theme color is `color` now.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn theme_color_changed(main_thread: &mut MainThread<'_>, document: NodeRef, color: Rgba) {
+    // NB: C++ reads the color as a Gfx::Color, whose value has the alpha, red, green and blue from its top byte down.
+    let value = u32::from_be_bytes([color.a, color.r, color.g, color.b]);
+    (hooks(main_thread).element_steps.theme_color_changed)(document, value);
+}
+
+/// Sets the referrer policy of the policy container of `document` to `policy`.
+///
+/// Runs no script, and leaves the tree as it is.
+pub(crate) fn set_referrer_policy(main_thread: &mut MainThread<'_>, document: NodeRef, policy: ReferrerPolicy) {
+    (hooks(main_thread).element_steps.set_referrer_policy)(document, policy as u8);
+}
+
+/// Steps 3 to 5 of the Content security policy state of a meta element, whose content attribute's value is `input`,
+/// which enforce the policy it gives on `document`.
+/// https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-content-security-policy
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn enforce_meta_content_security_policy(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    input: &ak::Utf16String,
+) {
+    // SAFETY: The callback is called on the main thread with a live document and a live string.
+    unsafe { (hooks(main_thread).element_steps.enforce_meta_content_security_policy)(document, input.raw_identity()) }
+}
+
+/// Ends the active view transition of `document`, if it has one, as its document element is about to be removed.
+///
+/// Runs no script. Updates style, and changes the internal tree of the transition alone.
+#[inline]
+pub(crate) fn document_element_leaves(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
+    (hooks(main_thread).document_element_leaves.get(main_thread))(document);
+}
+
+/// Tells the pointers of the page that nodes left `old_parent`, which they may have been over.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn tell_pointers_of_removal(main_thread: &mut MainThread<'_>, old_parent: NodeRef) {
+    // OPTIMIZATION: No pointer was over a node of a document without DOCUMENT_STYLE_HAS_HAD_POINTER_BOUNDARY_TARGET.
+    if old_parent.document_core().has_had_pointer_boundary_target() {
+        (hooks(main_thread).tell_pointers_of_removal)(old_parent);
+    }
+}
+
+/// A new live range whose start is (`start_node`, `start_offset`) and whose end is (`end_node`, `end_offset`), which
+/// the Rust bindings allocate.
+///
+/// Allocates from the heap. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn create_range(
+    _: &mut MainThread<'_>,
+    start_node: NodeRef,
+    start_offset: u32,
+    end_node: NodeRef,
+    end_offset: u32,
+) -> NonNull<RangeCell> {
+    (bindings_hooks().create_range)(start_node.cell(), start_offset, end_node.cell(), end_offset)
+}
+
+/// Tells what hears of every mutation in the document of `target` but its mutation observers, an assistive
+/// technology, the document's translator and DevTools, of the mutation a mutation record made of `facts`,
+/// `added_nodes` and `removed_nodes` is queued for.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn mutation_side_effects(
+    main_thread: &mut MainThread<'_>,
+    target: NodeRef,
+    facts: &MutationRecordFacts,
+    added_nodes: &[NodeRef],
+    removed_nodes: &[NodeRef],
+) {
+    // SAFETY: The callback is called on the main thread with live nodes, which the caller roots, and the strings of the
+    //         facts, which the caller holds.
+    unsafe {
+        (hooks(main_thread).mutation_side_effects)(
+            target,
+            facts,
+            ak::Span::new(added_nodes),
+            ak::Span::new(removed_nodes),
+        );
+    }
+}
+
+/// What C++ answers of a document for the intersection observations of a rendering update, see
+/// [`intersection_observation_facts`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IntersectionObservationFacts {
+    /// Whether the document has a navigable.
+    pub has_navigable: bool,
+    /// Whether the document has the committed box of its viewport.
+    pub is_rendered: bool,
+    /// Whether the document has paint state.
+    pub has_paint_state: bool,
+    /// Whether the layout of the document is up to date.
+    pub layout_is_up_to_date: bool,
+    /// Whether the origin of the document is same origin with that of the observer's document.
+    pub is_same_origin_with_observer_document: bool,
+    /// Whether the navigable of the document is a local root that another process embeds, which shows the part of
+    /// its viewport below, in raw CSS pixels.
+    pub has_viewport_intersection: bool,
+    pub viewport_intersection_x: i32,
+    pub viewport_intersection_y: i32,
+    pub viewport_intersection_width: i32,
+    pub viewport_intersection_height: i32,
+    /// The size of the viewport of the document's navigable, in raw CSS pixels, or zero without a navigable.
+    pub viewport_width: i32,
+    pub viewport_height: i32,
+    /// The device pixels per CSS pixel of the document's page, where the document is rendered.
+    pub device_pixels_per_css_pixel: f64,
+}
+
+impl IntersectionObservationFacts {
+    /// The part of the document's viewport that the process that embeds it shows, if its navigable is a local root that
+    /// another process embeds.
+    pub(crate) fn viewport_intersection(&self) -> Option<CssPixelRect> {
+        self.has_viewport_intersection.then(|| {
+            CssPixelRect::new(
+                CssPixels::from_raw(self.viewport_intersection_x),
+                CssPixels::from_raw(self.viewport_intersection_y),
+                CssPixels::from_raw(self.viewport_intersection_width),
+                CssPixels::from_raw(self.viewport_intersection_height),
+            )
+        })
+    }
+}
+
+/// The facts of `document` that the intersection observations of a rendering update read, the same-origin fact
+/// against `observer_document`, and the active document of the local root of its navigable, if it has one.
+///
+/// Runs no script, allocates nothing on the heap, and leaves the tree as it is.
+#[inline]
+pub(crate) fn intersection_observation_facts(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    observer_document: Option<NodeRef>,
+) -> (IntersectionObservationFacts, Option<NodeRef>) {
+    let mut facts = IntersectionObservationFacts::default();
+    // SAFETY: The callback is called on the main thread with a live document, and a live document or null.
+    let local_root_document = unsafe {
+        (hooks(main_thread).element_steps.intersection_observation_facts)(
+            document,
+            observer_document.into(),
+            &mut facts,
+        )
+    };
+    (facts, local_root_document.into())
+}
+
+/// Whether scripting is disabled for `node`. Runs no script.
+/// https://html.spec.whatwg.org/multipage/webappapis.html#concept-n-noscript
+#[inline]
+pub(crate) fn scripting_is_disabled(main_thread: &mut MainThread<'_>, node: NodeRef) -> bool {
+    (hooks(main_thread).element_steps.scripting_is_disabled)(node)
+}
+
+/// A directionality, numbered as C++'s DOM::Element::Directionality numbers them.
+/// https://html.spec.whatwg.org/multipage/dom.html#the-directionality
+pub const DIRECTIONALITY_LTR: u8 = 0;
+pub const DIRECTIONALITY_RTL: u8 = 1;
+
+/// Tells the page of `document` that the user edited `document` for the first time.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn had_user_edits_changed(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    (hooks(main_thread).editing.had_user_edits_changed)(document);
+}
+
+/// Finishes an editing command that ran in `document`: queues the global tasks `tasks`, as [`queue_editing_tasks`]
+/// does, and then scrolls the focus of the selection of `document` into view.
+///
+/// Can update style and layout.
+#[inline]
+pub(crate) fn finish_editing_command(main_thread: &mut MayRunScript<'_>, document: NodeRef, tasks: u8) {
+    queue_editing_tasks(document, tasks);
+    crate::dom::text_cursor::scroll_selection_focus_into_view(main_thread, document);
+}
+
+/// Tells the user interface of the page of `document` whether undo and redo are available.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn editing_history_state_changed(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    can_undo: bool,
+    can_redo: bool,
+) {
+    (hooks(main_thread).editing.editing_history_state_changed)(document, can_undo, can_redo);
+}
+
+/// What handles the input events of the navigable whose active document is `document`, or null if none has it. Runs no
+/// script.
+pub(crate) fn event_handler_of_document(main_thread: &mut MainThread<'_>, document: NodeRef) -> EventHandlerRef {
+    (hooks(main_thread).key_input.event_handler_of_document)(document)
+}
+
+/// Fills `facts` with what the page of `document` tells now, and answers what handles the input events of its focused
+/// navigable, or null if this process does not host that. Runs no script.
+pub(crate) fn key_input_facts(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    facts: &mut KeyInputFacts,
+) -> EventHandlerRef {
+    (hooks(main_thread).key_input.facts)(document, facts)
+}
+
+/// Takes the step in the navigable of `document`, its active document, which answers as the step says. Can run script.
+pub(crate) fn event_handler_step(
+    main_thread: &mut MayRunScript<'_>,
+    document: NodeRef,
+    step: EventHandlerStep,
+    modifiers: u32,
+) -> EventResult {
+    (hooks(main_thread).key_input.event_handler_step.get(main_thread))(document, step, modifiers)
+}

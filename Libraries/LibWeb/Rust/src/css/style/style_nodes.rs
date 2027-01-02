@@ -1,0 +1,204 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The nodes of a document by their style node identity, and the tree scopes numbered for its shadow roots, which the
+//! document host keeps. The engine plans in identities, and turning a plan back into nodes reads the table here, which
+//! holds each node strongly from the identity's registration until it is unregistered.
+//!
+//! Tree scopes are numbered per document, with zero naming the document's own scope. A scope is never numbered twice, so
+//! a sheet detached with an identity that has been retired detaches nothing rather than something else.
+
+use crate::fast_hash::FastSet;
+use std::cell::{Cell, RefCell};
+
+use libgc_api::Visitor;
+
+use super::sheet_input::host_of;
+use super::tree::{StyleNodeID, TreeScopeID};
+use crate::dom::node_core::NodeMember;
+use crate::dom::node_ref::{NodeRef, RawNullableNodeRef};
+use crate::render_state::DocumentHost;
+
+#[derive(Default)]
+pub(crate) struct StyleNodes {
+    /// Indexed by the identity of an element, a shadow root or the document.
+    elements: RefCell<Vec<NodeMember>>,
+    /// Indexed by the text index of a text node's identity.
+    texts: RefCell<Vec<NodeMember>>,
+    /// The element identities that left their nodes since a rendering update last took in what the lanes reported.
+    retired_beside_lanes: RefCell<FastSet<u32>>,
+    last_tree_scope: Cell<u32>,
+}
+
+fn register_node(nodes: &mut Vec<NodeMember>, index: usize, node: NodeRef) {
+    // Fresh identities normally arrive in order. Only fill a gap if a later
+    // identity arrives first, as a shadow root can before an element.
+    if index == nodes.len() {
+        nodes.push(NodeMember::new(node.pointer()));
+        return;
+    }
+    if index > nodes.len() {
+        nodes.resize_with(index + 1, NodeMember::null);
+    }
+    nodes[index].set(Some(node.pointer()));
+}
+
+impl StyleNodes {
+    /// Makes `node` the node `style_node` names.
+    pub(crate) fn register(&self, style_node: StyleNodeID, node: NodeRef) {
+        if let Some(index) = style_node.text_index() {
+            register_node(&mut self.texts.borrow_mut(), index as usize, node);
+            return;
+        }
+        register_node(&mut self.elements.borrow_mut(), style_node.element_slot(), node);
+    }
+
+    /// Forgets the node `style_node` names, as it leaves its node.
+    pub(crate) fn unregister(&self, host: &DocumentHost, style_node: StyleNodeID) {
+        if let Some(index) = style_node.text_index() {
+            if let Some(slot) = self.texts.borrow().get(index as usize) {
+                slot.set(None);
+            }
+            return;
+        }
+        let in_table = self
+            .elements
+            .borrow()
+            .get(style_node.element_slot())
+            .map(|slot| slot.set(None))
+            .is_some();
+        if in_table {
+            self.retired_beside_lanes.borrow_mut().insert(style_node.raw());
+            host.consume_element_style_input(style_node);
+        }
+    }
+
+    /// The number of element identities the document has a slot for, which every identity of an element, a shadow root
+    /// or the document is less than.
+    pub(super) fn element_slot_count(&self) -> u32 {
+        self.elements.borrow().len() as u32
+    }
+
+    pub(crate) fn node(&self, style_node: StyleNodeID) -> Option<NodeRef> {
+        let nodes = match style_node.text_index() {
+            Some(_) => self.texts.borrow(),
+            None => self.elements.borrow(),
+        };
+        let index = style_node
+            .text_index()
+            .map_or(style_node.element_slot(), |index| index as usize);
+        // SAFETY: The table keeps the nodes it holds alive.
+        nodes.get(index).and_then(|slot| unsafe { NodeRef::from_member(slot) })
+    }
+
+    /// The node an identity the render clock's lanes report names, or none where the identity left its node since the
+    /// rendering update the lanes follow took them in last: the identity may name another node by now, which the
+    /// lanes, on a fork of the render state from before, never saw.
+    pub(super) fn lane_node(&self, style_node: StyleNodeID) -> Option<NodeRef> {
+        if self.retired_beside_lanes.borrow().contains(&style_node.raw()) {
+            return None;
+        }
+        self.node(style_node)
+    }
+
+    /// The scope the tree whose root is `document_or_shadow_root` stands in. A shadow root's scope is numbered once and
+    /// kept for as long as the root belongs to its document, which is what makes an attach and its later detach name the
+    /// same thing.
+    pub(crate) fn tree_scope_of(&self, document_or_shadow_root: NodeRef) -> TreeScopeID {
+        let Some(core) = document_or_shadow_root
+            .is_shadow_root()
+            .then(|| document_or_shadow_root.document_fragment_core())
+            .flatten()
+        else {
+            return TreeScopeID::DOCUMENT;
+        };
+        if core.style_engine_tree_scope() == TreeScopeID::DOCUMENT {
+            let tree_scope = self.allocate_tree_scope();
+            core.set_style_engine_tree_scope(tree_scope);
+        }
+        core.style_engine_tree_scope()
+    }
+
+    fn allocate_tree_scope(&self) -> TreeScopeID {
+        // NB: A number is never given out twice, not even once the root it numbered is gone.
+        let tree_scope = self
+            .last_tree_scope
+            .get()
+            .checked_add(1)
+            .expect("tree scope numbers left");
+        self.last_tree_scope.set(tree_scope);
+        TreeScopeID(tree_scope)
+    }
+
+    pub(super) fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        // SAFETY: The collector traces while the main thread is stopped, and the main thread never stops while it
+        //         changes the tables, as nothing it calls with them borrowed allocates.
+        let (elements, texts) = unsafe { (&*self.elements.as_ptr(), &*self.texts.as_ptr()) };
+        for slot in elements.iter().chain(texts) {
+            visitor.visit_member(slot);
+        }
+    }
+}
+
+/// The node `style_node` names in the document of `host`, or none.
+pub(crate) fn node_for_style_node(document: NodeRef, style_node: u32) -> Option<NodeRef> {
+    let host = document.document_core().style_engine_host()?;
+    host.engine_memo().style_nodes.node(StyleNodeID::from_raw(style_node)?)
+}
+
+/// Forgets the node `style_node` names in `document`, as it leaves its node.
+pub(crate) fn unregister(document: NodeRef, style_node: StyleNodeID) {
+    let host = host_of(document);
+    host.engine_memo().style_nodes.unregister(host, style_node);
+}
+
+/// The node an identity the render clock's lanes report names in the document of `host`, or null where the identity
+/// left its node since a rendering update last took in what the lanes reported.
+///
+/// # Safety
+///
+/// `host` must be a live document host, on its document's thread. The caller roots the node before it next calls into
+/// anything that may collect.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn style_engine_node_for_lane_style_node(
+    host: &DocumentHost,
+    style_node: u32,
+) -> RawNullableNodeRef {
+    StyleNodeID::from_raw(style_node)
+        .and_then(|style_node| host.engine_memo().style_nodes.lane_node(style_node))
+        .into()
+}
+
+/// Forgets the identities that left their nodes, once a rendering update took in what the lanes reported.
+#[unsafe(no_mangle)]
+pub extern "C" fn style_engine_forget_style_nodes_retired_beside_lanes(host: &DocumentHost) {
+    host.engine_memo().style_nodes.retired_beside_lanes.borrow_mut().clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::node_core::NodeType;
+    use crate::dom::test_tree::node;
+    use crate::stage::MainThread;
+
+    #[test]
+    fn registration_can_leave_a_gap_and_fill_it_later() {
+        let main_thread = MainThread::for_test();
+        let mut nodes = Vec::new();
+        let first = NodeRef::from(node(&main_thread, NodeType::ELEMENT_NODE));
+        let next = NodeRef::from(node(&main_thread, NodeType::ELEMENT_NODE));
+        let later = NodeRef::from(node(&main_thread, NodeType::ELEMENT_NODE));
+        register_node(&mut nodes, 0, first);
+        register_node(&mut nodes, 2, later);
+        assert!(nodes[1].get().is_none());
+        register_node(&mut nodes, 1, next);
+        assert_eq!(nodes.len(), 3);
+        for (slot, expected) in nodes.iter().zip([first, next, later]) {
+            assert!(slot.get() == Some(expected.pointer()));
+        }
+    }
+}

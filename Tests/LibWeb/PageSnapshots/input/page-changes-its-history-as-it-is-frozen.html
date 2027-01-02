@@ -1,0 +1,12 @@
+<!doctype html>
+<script>
+    document.addEventListener("freeze", () => {
+        location.hash = "changed-by-the-listener";
+        // The page is saved once this is settled. Otherwise, the browser may still wait for the page to take the step.
+        internals.flushSessionHistoryTraversalQueue();
+    });
+
+    function afterLoad() {
+        return location.hash;
+    }
+</script>

@@ -7,70 +7,79 @@
 #pragma once
 
 #include <AK/Optional.h>
-#include <AK/RefCounted.h>
-#include <LibCompositing/DisplayList/DisplayListResourceStorage.h>
+#include <LibGC/Cell.h>
+#include <LibGC/CellTypeInfo.h>
 #include <LibGfx/Color.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibGfx/ScalingMode.h>
 #include <LibGfx/Size.h>
-#include <LibJS/Heap/Cell.h>
+#include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/Forward.h>
-#include <LibWeb/Painting/ImagePaint.h>
 #include <LibWebCommon/CSS/PreferredColorScheme.h>
+#include <LibWebCommon/CSS/SizeWithAspectRatio.h>
 #include <LibWebCommon/PixelUnits.h>
+
+namespace Web::Layout::RustFFI {
+
+struct FfiNaturalSize;
+
+}
 
 namespace Web::HTML {
 
 // https://html.spec.whatwg.org/multipage/images.html#img-req-data
-class DecodedImageData : public JS::Cell {
-    GC_CELL(DecodedImageData, JS::Cell);
-    friend class Web::Internals::Internals;
-
+// The decoded image data is kept in Bindings/Rust/src/html/decoded_image_data.rs, which C++ reads the facts of without a
+// call, see Rust/src/html/decoded_image.rs.
+class DecodedImageData final : public GC::ForeignCell {
 public:
-    class Client {
-    public:
-        virtual GC::Ptr<DecodedImageData> decoded_image_data() const = 0;
-        virtual void decoded_image_data_did_update() = 0;
+    using Kind = DOM::RustFFI::DecodedImageKind;
 
-    protected:
-        void register_with_decoded_image_data_if_needed();
-        void unregister_with_decoded_image_data_if_needed();
-    };
+    Kind kind() const { return facts().kind; }
+    bool is_vector() const { return kind() == Kind::Vector; }
 
-    virtual ~DecodedImageData();
+    [[nodiscard]] bool is_cors_cross_origin() const { return facts().is_cors_cross_origin; }
 
-    [[nodiscard]] bool is_cors_cross_origin() const { return m_is_cors_cross_origin; }
-    void set_is_cors_cross_origin(bool value) { m_is_cors_cross_origin = value; }
+    // NB: Only an SVG image reads the size and the color scheme.
+    Optional<Gfx::DecodedImageFrame> default_frame(Gfx::IntSize, CSS::PreferredColorScheme, bool premultiply_alpha = true) const;
+    Optional<Gfx::DecodedImageFrame> current_frame(Gfx::IntSize, CSS::PreferredColorScheme) const;
 
-    virtual Optional<Painting::ImagePaint> image_paint(Painting::ImagePaintRequest const&) const = 0;
-    // An SVG used as an image resolves `prefers-color-scheme` from the used `color-scheme` of the
-    // element referencing it, so the scheme is part of what is being asked for rather than a
-    // property of the page.
-    virtual Optional<Compositing::DisplayListResource> record_display_list(Gfx::IntSize, CSS::PreferredColorScheme, Compositing::DisplayListResourceStorage&) const;
+    // The intrinsic width, height and aspect ratio of the image.
+    CSS::SizeWithAspectRatio natural_size() const;
 
-    virtual Optional<Gfx::DecodedImageFrame> default_frame(Gfx::IntSize = {}) const = 0;
-    virtual Optional<Gfx::DecodedImageFrame> current_frame(Gfx::IntSize = {}) const = 0;
+    bool has_clients() const { return facts().has_clients; }
+    // The memory that the image data owns outside the heap.
+    size_t external_memory_size() const;
+    // The id by which display lists name the image where the compositor decodes it, or 0.
+    u64 still_image_id() const;
 
-    virtual void restart_animation() { }
-
-    virtual Optional<CSSPixels> intrinsic_width() const = 0;
-    virtual Optional<CSSPixels> intrinsic_height() const = 0;
-    virtual Optional<CSSPixelFraction> intrinsic_aspect_ratio() const = 0;
-
-    // Only bitmap-backed data answers this, so asking never rasterizes an SVG image.
-    virtual Optional<Gfx::Color> color_if_single_pixel_bitmap() const { return {}; }
-
-    bool has_clients() const { return !m_clients.is_empty(); }
-
-protected:
-    DecodedImageData();
-
-    void notify_clients_did_update();
-    virtual void on_client_registered() { }
+    // What only an SVG image has: its document, which renders it, the root element of that document, and what tells its
+    // renderings apart.
+    SVG::SVGSVGElement& svg_root_element() const;
+    DOM::Document& svg_document() const;
+    // Tells the image that its document asked for a frame, so that what it rendered is out of date.
+    void did_request_frame();
 
 private:
-    HashTable<Client*> m_clients;
-    bool m_is_cors_cross_origin { false };
+    DOM::RustFFI::DecodedImageDataFacts const& facts() const { return *reinterpret_cast<DOM::RustFFI::DecodedImageDataFacts const*>(reinterpret_cast<u8 const*>(this) + DOM::RustFFI::DECODED_IMAGE_DATA_FACTS_OFFSET); }
 };
+
+// The image data an element shows in its image box, or none, and the natural size it shows it at, which the current
+// pixel density of the current request of an img element corrects. None for an element that shows no image there.
+struct ShownImage {
+    // The frame to draw the image with at `size`, or at its natural size, if it has one, without a size.
+    Optional<Gfx::DecodedImageFrame> current_frame(CSS::PreferredColorScheme, Optional<Gfx::IntSize> size = {}) const;
+    Optional<Gfx::DecodedImageFrame> default_frame(CSS::PreferredColorScheme, Optional<Gfx::IntSize> size = {}, bool premultiply_alpha = true) const;
+
+    GC::Ptr<DecodedImageData> data;
+    CSS::SizeWithAspectRatio natural_size;
+};
+WEB_API Optional<ShownImage> shown_image_of(DOM::Element const&);
+CSS::SizeWithAspectRatio natural_size_from(Layout::RustFFI::FfiNaturalSize const&);
+// The color scheme in which the element draws an SVG image, in its box or anywhere else.
+WEB_API CSS::PreferredColorScheme vector_image_color_scheme_of(DOM::Element const&);
+// As vector_image_color_scheme_of(), for whatever draws the image outside of a rendering update, e.g. a script: brings the
+// style of an element that shows an SVG image up to date first.
+CSS::PreferredColorScheme up_to_date_vector_image_color_scheme_of(DOM::Element const&);
+// Only the image data, whose natural size can take a style update of the document of an SVG image to find.
+WEB_API GC::Ptr<DecodedImageData> shown_image_data_of(DOM::Element const&);
 
 }

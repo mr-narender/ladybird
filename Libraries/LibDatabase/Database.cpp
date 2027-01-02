@@ -247,7 +247,7 @@ ErrorOr<void> Database::try_apply_placeholder(StatementID statement_id, int inde
     } else if constexpr (IsOneOf<ValueType, ByteBuffer, Bytes, ReadonlyBytes>) {
         TRY(bind_blob_bytes(statement, index, value));
     } else if constexpr (IsSame<ValueType, UnixDateTime>) {
-        TRY(try_apply_placeholder(statement_id, index, value.offset_to_epoch().to_milliseconds()));
+        TRY(try_apply_placeholder(statement_id, index, value.milliseconds_since_epoch()));
     } else if constexpr (IsSame<ValueType, double>) {
         SQL_TRY(sqlite3_bind_double(statement, index, value));
     } else if constexpr (IsIntegral<ValueType>) {
@@ -436,7 +436,8 @@ ErrorOr<void> Database::execute_raw(ByteString const& sql)
 
 ErrorOr<void> Database::Transaction::begin()
 {
-    TRY(m_database.execute_raw("BEGIN IMMEDIATE;"));
+    VERIFY(!m_active);
+    TRY(m_database.execute_raw(m_kind == Kind::Write ? "BEGIN IMMEDIATE;" : "BEGIN DEFERRED;"));
     m_active = true;
     return {};
 }
@@ -464,6 +465,32 @@ ErrorOr<void> Database::transaction(Function<ErrorOr<void>()> callback)
     TRY(callback());
     TRY(transaction.commit());
     return {};
+}
+
+ErrorOr<void> Database::read_transaction(Function<ErrorOr<void>()> callback)
+{
+    Transaction transaction { *this, Transaction::Kind::Read };
+    TRY(transaction.begin());
+    TRY(callback());
+    TRY(transaction.commit());
+    return {};
+}
+
+ErrorOr<void> Database::durable_transaction(Function<ErrorOr<void>()> callback)
+{
+    // NB: On macOS, only F_FULLFSYNC flushes the drive's own cache, which fullfsync makes SQLite use.
+    TRY(set_synchronous_pragma(Synchronous::Full));
+    TRY(execute_raw("PRAGMA fullfsync=ON;"));
+    auto result = transaction(move(callback));
+    auto restored_fullfsync = execute_raw("PRAGMA fullfsync=OFF;");
+    auto restored_synchronous = set_synchronous_pragma(m_options.synchronous);
+    // NB: The transaction may have been committed by now, which its caller must not take for a failure. Settings that
+    //     were not restored only make later writes slower.
+    if (restored_fullfsync.is_error())
+        warnln("Unable to restore the fullfsync setting of a database: {}", restored_fullfsync.error());
+    if (restored_synchronous.is_error())
+        warnln("Unable to restore the synchronous setting of a database: {}", restored_synchronous.error());
+    return result;
 }
 
 ErrorOr<MigrationOutcome> Database::migrate(StringView store_name, ReadonlySpan<Migration> migrations, MigrationMode mode)

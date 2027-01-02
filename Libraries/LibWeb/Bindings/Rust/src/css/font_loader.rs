@@ -1,0 +1,295 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The loads of a font computer: one for each list of sources that font faces share, which tries the sources in order
+//! until one gives a font, and tells the faces that wait for it.
+
+use core::cell::{Cell, RefCell};
+use core::ptr::NonNull;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use libfetch_rust::infrastructure::http::request::{Destination, Mode};
+use libgfx_rust::font_data::FontData;
+use libgfx_rust::font_database::FontDatabase;
+use libgfx_rust::typeface::Typeface;
+use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Vm};
+use libweb_rust::dom::document_load_event_delayer::DocumentLoadEventDelayer;
+use libweb_rust::fonts::LoadableFontSource;
+
+use super::fetch::StyleResourceContext;
+use super::font_computer::FontComputer;
+use super::font_face::{CssConnectionRef, FontFace};
+use crate::bindings::interface::Ref;
+use crate::bindings::promise::run_on_thread_pool;
+use crate::dom::document::CppDocument;
+use crate::fetch::fetching::ProcessResponseConsumeBody;
+use crate::fetch::infrastructure::fetch_controller::CppFetchController;
+use crate::fetch::infrastructure::http::response_view::CppResponseView;
+use crate::fetch::infrastructure::http::responses::BodyBytes;
+use crate::html::microtask_queue::run_in_decoded_svg_document;
+
+// OPTIMIZATION: Decompressing a WOFF2 font of up to 128 KiB takes about a millisecond. That is less than the main
+//               thread may take to pick up the result of a decompression on the thread pool, as that waits for whatever
+//               task is running then.
+const MAXIMUM_SIZE_OF_WOFF2_FONT_TO_DECOMPRESS_ON_MAIN_THREAD: usize = 128 * 1024;
+
+/// What waits for a font to load from its data.
+pub(crate) trait WaitsForFont: Sized + 'static {
+    fn did_load_font(this: Gc<EmbedderCell<Self>>, vm: &Vm, typeface: Result<Arc<Typeface>, &str>);
+}
+
+/// https://drafts.csswg.org/css-fonts-4/#fetch-a-font
+/// 2. ISSUE: Load a font from stream according to its type.
+/// Loads a font from `data` for `waiting`, which hears of it before this returns, or later where the font is unpacked on
+/// the thread pool.
+// NB: The type is the one the data has, whatever the response's Content-Type says.
+pub(crate) fn load_font<T: WaitsForFont>(
+    vm: &Vm,
+    data: &[u8],
+    document: Option<&CppDocument>,
+    waiting: Gc<EmbedderCell<T>>,
+) {
+    if !data.starts_with(b"wOF2") || data.len() <= MAXIMUM_SIZE_OF_WOFF2_FONT_TO_DECOMPRESS_ON_MAIN_THREAD {
+        T::did_load_font(
+            waiting,
+            vm,
+            FontData::unpack(data).and_then(|font_data| font_data.typeface_for_page(0)),
+        );
+        return;
+    }
+
+    let file = data.to_vec();
+    run_on_thread_pool(
+        vm,
+        move || FontData::unpack(&file),
+        (document.cloned(), waiting),
+        |vm, (document, waiting), font_data| {
+            // NB: The data comes back outside any task, so an SVG image's document isn't the one its shared window
+            //     is associated with anymore. Restore it, so the font load updates and repaints that document.
+            let decoded_svg_document = document.as_ref().filter(|document| document.is_decoded_svg());
+            run_in_decoded_svg_document(vm, decoded_svg_document.map(CppDocument::as_cell), || {
+                if let Some(document) = &document {
+                    document.font_computer().flush_deferred_style_change_event(vm);
+                }
+                let typeface = font_data.and_then(|font_data| font_data.typeface_for_page(0));
+                T::did_load_font(waiting, vm, typeface);
+            });
+        },
+    );
+}
+
+#[derive(Trace)]
+pub(crate) struct FontLoader {
+    font_computer: Gc<EmbedderCell<FontComputer>>,
+    /// The rule that the sources come from, if any, which the face that asked for them first can have left since.
+    connection: Option<CssConnectionRef>,
+    #[gc(untraced)]
+    sources: Rc<[LoadableFontSource]>,
+    next_source: Cell<usize>,
+    #[gc(untraced)]
+    typeface: RefCell<Option<Arc<Typeface>>>,
+    fetch_controller: GcRefCell<Option<CppFetchController>>,
+    subscribers: GcRefCell<Vec<Ref<FontFace>>>,
+    has_received_font_data: Cell<bool>,
+    has_completed: Cell<bool>,
+    #[gc(untraced)]
+    document_load_event_delayer: RefCell<Option<DocumentLoadEventDelayer>>,
+}
+
+// NB: Style sheets share state with the whole document's style without synchronization.
+static FONT_LOADER_CLASS: EmbedderClass<FontLoader> = EmbedderClass::new("FontLoader").traced_on_owner_thread_only();
+
+impl EmbedderValue for FontLoader {
+    const CLASS: &'static EmbedderClass<Self> = &FONT_LOADER_CLASS;
+}
+
+pub(crate) type FontLoaderRef = Gc<EmbedderCell<FontLoader>>;
+
+impl FontLoader {
+    pub(crate) fn create(
+        vm: &Vm,
+        font_computer: Gc<EmbedderCell<FontComputer>>,
+        connection: Option<CssConnectionRef>,
+        sources: Rc<[LoadableFontSource]>,
+        subscriber: Ref<FontFace>,
+    ) -> FontLoaderRef {
+        FONT_LOADER_CLASS.allocate(vm, |_| Self {
+            font_computer,
+            connection,
+            sources,
+            next_source: Cell::new(0),
+            typeface: RefCell::new(None),
+            fetch_controller: GcRefCell::new(None),
+            subscribers: GcRefCell::new(vec![subscriber]),
+            has_received_font_data: Cell::new(false),
+            has_completed: Cell::new(false),
+            document_load_event_delayer: RefCell::new(None),
+        })
+    }
+
+    /// Tells the font face once the load has completed, which is at once where it has already.
+    pub(crate) fn subscribe(&self, vm: &Vm, font_face: Ref<FontFace>) {
+        if self.has_completed.get() {
+            let typeface = self.typeface.borrow().clone();
+            font_face.did_load_sources(vm, typeface);
+            return;
+        }
+        self.subscribers.borrow_mut(vm).push(font_face);
+    }
+
+    fn is_loading(&self) -> bool {
+        self.fetch_controller.borrow().is_some() && self.typeface.borrow().is_none()
+    }
+
+    pub(crate) fn may_finish_from_cache(&self) -> bool {
+        self.fetch_controller
+            .borrow()
+            .as_ref()
+            .is_none_or(|controller| !controller.requires_network())
+    }
+
+    pub(crate) fn has_started_request(&self) -> bool {
+        self.fetch_controller
+            .borrow()
+            .as_ref()
+            .is_some_and(CppFetchController::has_started_request)
+    }
+
+    pub(crate) fn has_received_font_data(&self) -> bool {
+        self.has_received_font_data.get()
+    }
+
+    pub(crate) fn did_request_for_rendering(&self) {
+        // INTEROP: Delay the document load event til the fetch for this font has settled. Blink, Gecko, and WebKit all
+        //          keep the document from completing while a font load requested for rendering is pending — so pages
+        //          that measure font-dependent geometry in a load-event handler see the loaded font, not a fallback.
+        if !self.is_loading() || self.document_load_event_delayer.borrow().is_some() {
+            return;
+        }
+        if let Some(document) = self.font_computer.document() {
+            let document = NonNull::from(document.cell());
+            // SAFETY: The document is live, and documents are only used on the main thread.
+            let delayer = unsafe { DocumentLoadEventDelayer::for_document_cell(document) };
+            *self.document_load_event_delayer.borrow_mut() = Some(delayer);
+        }
+    }
+
+    fn take_next_source(&self) -> Option<&LoadableFontSource> {
+        let source = self.sources.get(self.next_source.get())?;
+        self.next_source.set(self.next_source.get() + 1);
+        Some(source)
+    }
+
+    pub(crate) fn start_loading_next_source(this: FontLoaderRef, vm: &Vm) {
+        // A loader that has settled must not consume another source: its typeface is final, and fetching a
+        // further src would replace it after subscribers already saw the settled one. load_font_face()
+        // hands back an existing loader for a shared source list, so a second FontFace can reach here after
+        // the first one finished.
+        if this.has_completed.get() {
+            return;
+        }
+
+        if this
+            .fetch_controller
+            .borrow()
+            .as_ref()
+            .is_some_and(CppFetchController::is_ongoing)
+        {
+            return;
+        }
+
+        loop {
+            // https://drafts.csswg.org/css-fonts-4/#src-desc
+            // NB: Try local names and URLs in source order, continuing after an unavailable face.
+            let Some(source) = this.take_next_source() else {
+                Self::font_did_load_or_fail(this, vm, None);
+                return;
+            };
+            if let Some(name) = source.local_name() {
+                let typeface = FontDatabase::of_process().provider.typeface_by_local_name(&name);
+                if typeface.is_some() {
+                    Self::font_did_load_or_fail(this, vm, typeface);
+                    return;
+                }
+                continue;
+            }
+
+            // https://drafts.csswg.org/css-fonts-4/#fetch-a-font
+            // To fetch a font given a selected <url> url for @font-face rule, fetch url, with ruleOrDeclaration being
+            // rule, destination "font", CORS mode "cors", and processResponse being the following steps given response
+            // res and null, failure or a byte stream stream:
+            this.has_received_font_data.set(false);
+            let sheet = this.connection.as_ref().map(|connection| &**connection.sheet());
+            let context = StyleResourceContext::new(this.font_computer.relevant_settings_object(), sheet);
+            let (url, modifiers) = source.url();
+            let steps = ProcessFontResponse(this);
+            let controller = context
+                .resolve(url)
+                .map(|url| context.fetch(vm, url, modifiers, Destination::Font, Mode::Cors, steps));
+            let is_fetching = controller.is_some();
+            *this.fetch_controller.borrow_mut(vm) = controller;
+
+            if is_fetching || this.has_completed.get() {
+                return;
+            }
+        }
+    }
+
+    fn current_source_did_fail(this: FontLoaderRef, vm: &Vm) {
+        // NB: If we have other sources available, try the next one.
+        if this.next_source.get() == this.sources.len() {
+            Self::font_did_load_or_fail(this, vm, None);
+        } else {
+            this.fetch_controller.borrow_mut(vm).take();
+            Self::start_loading_next_source(this, vm);
+        }
+    }
+
+    fn font_did_load_or_fail(this: FontLoaderRef, vm: &Vm, typeface: Option<Arc<Typeface>>) {
+        *this.typeface.borrow_mut() = typeface.clone();
+        this.has_completed.set(true);
+        let delayer = this.document_load_event_delayer.borrow_mut().take();
+        drop(delayer);
+        // Each subscriber publishes its now-loaded FontFace to FontComputer. The face's complete
+        // descriptors are needed to compare the old and new selections, so invalidation happens there.
+        let subscribers = MarkedVec::new(vm);
+        subscribers.extend_from_slice(&this.subscribers.borrow());
+        this.subscribers.borrow_mut(vm).clear();
+        for font_face in subscribers.values().iter() {
+            font_face.did_load_sources(vm, typeface.clone());
+        }
+        this.fetch_controller.borrow_mut(vm).take();
+    }
+}
+
+impl WaitsForFont for FontLoader {
+    fn did_load_font(this: FontLoaderRef, vm: &Vm, typeface: Result<Arc<Typeface>, &str>) {
+        match typeface {
+            Ok(typeface) => Self::font_did_load_or_fail(this, vm, Some(typeface)),
+            Err(_) => Self::current_source_did_fail(this, vm),
+        }
+    }
+}
+
+/// The processResponse steps of the fetch of a font, https://drafts.csswg.org/css-fonts-4/#fetch-a-font
+#[derive(Trace)]
+struct ProcessFontResponse(FontLoaderRef);
+
+impl ProcessResponseConsumeBody for ProcessFontResponse {
+    fn process_response(&self, vm: &Vm, _: &CppResponseView, stream: BodyBytes<'_>) {
+        // 1. If stream is null, return.
+        // 2. Load a font from stream according to its type.
+        let loader = self.0;
+        loader.font_computer.flush_deferred_style_change_event(vm);
+        let Some(data) = stream.byte_sequence() else {
+            FontLoader::current_source_did_fail(loader, vm);
+            return;
+        };
+        loader.has_received_font_data.set(true);
+        load_font(vm, data, loader.font_computer.document(), loader);
+    }
+}

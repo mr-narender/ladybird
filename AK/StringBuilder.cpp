@@ -5,10 +5,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/ByteBuffer.h>
 #include <AK/ByteString.h>
 #include <AK/Checked.h>
-#include <AK/FlyString.h>
 #include <AK/String.h>
 #include <AK/StringBuilder.h>
 #include <AK/StringData.h>
@@ -246,7 +244,7 @@ ErrorOr<void> StringBuilder::Buffer::try_ensure_capacity_slowpath(size_t new_cap
         m_outline_buffer = new_buffer;
     }
 
-    m_outline_capacity = kmalloc_usable_size(m_outline_buffer);
+    m_outline_capacity = kmalloc_usable_size(m_outline_buffer, new_capacity);
     m_inline = false;
     return {};
 }
@@ -318,11 +316,6 @@ ErrorOr<void> StringBuilder::try_append(StringView string)
     return {};
 }
 
-void StringBuilder::append_ascii_without_validation(ReadonlyBytes string)
-{
-    MUST(try_append_ascii_without_validation(string));
-}
-
 ErrorOr<void> StringBuilder::try_append_ascii_without_validation(ReadonlyBytes string)
 {
     if (string.is_empty())
@@ -375,6 +368,9 @@ ErrorOr<void> StringBuilder::try_append_repeated(Utf16View const& string, size_t
 
     if (string.has_ascii_storage()) {
         TRY(will_append(string.length_in_code_units() * n));
+    } else if (string.has_latin1_storage()) {
+        auto utf8_length = simdutf::utf8_length_from_latin1(reinterpret_cast<char const*>(string.latin1_span().data()), string.length_in_code_units());
+        TRY(will_append(utf8_length * n));
     } else {
         auto utf8_length = simdutf::utf8_length_from_utf16(string.utf16_span().data(), string.length_in_code_units());
         TRY(will_append(utf8_length * n));
@@ -426,11 +422,6 @@ void StringBuilder::append_repeated(Utf16View const& string, size_t n)
     MUST(try_append_repeated(string, n));
 }
 
-ErrorOr<ByteBuffer> StringBuilder::to_byte_buffer() const
-{
-    return ByteBuffer::copy(data(), length());
-}
-
 ByteString StringBuilder::to_byte_string() const
 {
     if (is_empty())
@@ -450,16 +441,6 @@ String StringBuilder::to_string_without_validation()
     if (m_buffer.is_inline())
         return String::from_utf8_without_validation(string_view().bytes());
     return String::from_string_builder_without_validation({}, *this);
-}
-
-FlyString StringBuilder::to_fly_string_without_validation() const
-{
-    return FlyString::from_utf8_without_validation(string_view().bytes());
-}
-
-ErrorOr<FlyString> StringBuilder::to_fly_string() const
-{
-    return FlyString::from_utf8(string_view());
 }
 
 u8* StringBuilder::data()
@@ -525,7 +506,12 @@ ErrorOr<void> StringBuilder::try_append(Utf16View const& utf16_view)
     if (utf16_view.is_empty())
         return {};
     if (utf16_view.has_ascii_storage())
-        return try_append_ascii_without_validation(utf16_view.bytes());
+        return try_append_ascii_without_validation(utf16_view.ascii_bytes());
+    if (utf16_view.has_latin1_storage()) {
+        for (auto code_point : utf16_view)
+            TRY(try_append_code_point(code_point));
+        return {};
+    }
 
     auto remaining_view = utf16_view.utf16_span();
     auto maximum_utf8_length = UnicodeUtils::maximum_utf8_length_from_utf16(remaining_view);
@@ -573,14 +559,6 @@ ErrorOr<void> StringBuilder::try_append(Utf16View const& utf16_view)
 void StringBuilder::append(Utf16View const& utf16_view)
 {
     MUST(try_append(utf16_view));
-}
-
-void StringBuilder::append_as_lowercase(char ch)
-{
-    if (ch >= 'A' && ch <= 'Z')
-        append(ch + 0x20);
-    else
-        append(ch);
 }
 
 void StringBuilder::append_escaped_for_json(StringView string)

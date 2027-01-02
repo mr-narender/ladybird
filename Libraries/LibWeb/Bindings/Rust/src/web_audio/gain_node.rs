@@ -1,0 +1,85 @@
+/*
+ * Copyright (c) 2024, Shannon Booth <shannon@serenityos.org>
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+use std::sync::Arc;
+
+use libjs_rust::api::Trace;
+use libweb_webaudio::rendering::render_nodes::create_gain_render_node;
+
+use super::audio_node::{AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, inherits_audio_node};
+use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
+use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
+use crate::bindings::WebIdlResult;
+use crate::bindings::interface::{Ref, allocate};
+use crate::bindings::world::BrandedCallContext;
+
+// https://webaudio.github.io/web-audio-api/#GainNode
+#[derive(Trace)]
+#[repr(C)]
+pub(crate) struct GainNode {
+    node: AudioNode,
+
+    // https://webaudio.github.io/web-audio-api/#dom-gainnode-gain
+    gain: Ref<AudioParam>,
+}
+
+inherits_audio_node!(GainNode, AudioNode);
+
+pub(crate) struct GainOptions {
+    pub parent: AudioNodeOptions,
+    pub gain: f32,
+}
+
+impl GainNode {
+    // https://webaudio.github.io/web-audio-api/#dom-gainnode-gainnode
+    pub(crate) fn construct(
+        cx: &BrandedCallContext<'_>,
+        context: AnyBaseAudioContext,
+        options: GainOptions,
+    ) -> WebIdlResult<Ref<Self>> {
+        Self::create(cx, context, &options)
+    }
+
+    pub(crate) fn create(
+        cx: &BrandedCallContext<'_>,
+        context: AnyBaseAudioContext,
+        options: &GainOptions,
+    ) -> WebIdlResult<Ref<Self>> {
+        // Create the node and allocate memory
+        let node = allocate(cx.vm(), |defer_gc| Self {
+            node: AudioNode::new(defer_gc, context, 2),
+            gain: AudioParam::create(
+                cx.vm(),
+                context,
+                None,
+                options.gain,
+                f32::MIN,
+                f32::MAX,
+                AutomationRate::ARate,
+                FixedAutomationRate::No,
+            ),
+        });
+        node.node.set_this(AnyAudioNode::GainNode(node));
+        node.gain.set_owner(AnyAudioNode::GainNode(node));
+
+        // Default options for channel count and interpretation
+        // https://webaudio.github.io/web-audio-api/#GainNode
+        // FIXME: Set tail-time to no
+        node.node
+            .initialize_audio_node_options(cx, &options.parent, &AudioNodeDefaultOptions::default())?;
+        node.node.queue_render_node_creation(create_gain_render_node(
+            node.node.node_id(),
+            BaseAudioContext::RENDER_QUANTUM_SIZE as usize,
+            Arc::clone(node.gain.render_param()),
+        ));
+        Ok(node)
+    }
+
+    pub(crate) fn gain(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioParam>> {
+        Ok(self.gain)
+    }
+}

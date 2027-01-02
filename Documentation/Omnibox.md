@@ -52,7 +52,7 @@ generation. Stale results can therefore neither reopen the popup nor become an E
 
 `AutocompleteSuggestion` contains:
 
-- Its source: literal URL, history, bookmark, adaptive engagement, or search.
+- Its source: literal URL, history, bookmark, adaptive engagement, search, or remote URL.
 - Destination text and optional title, subtitle, and favicon.
 - The input used for presentation highlighting.
 - A match class and separate relevance components.
@@ -69,12 +69,33 @@ URL destinations are compared semantically. Scheme differences remain meaningful
 serializations of the same URL are merged. `www.` and bare hosts share a diversity family but are
 not otherwise treated as the same destination.
 
+URLs that differ only by a trailing slash or by tracking query parameters are the same destination.
+Their row goes to the URL without tracking parameters when there is one, unless the user typed the
+other.
+
 Search destinations are identified by Unicode case-folded text with whitespace normalized. This
 allows an exact remote suggestion to merge with the verbatim search action.
 
+A remote suggestion that is an https address on a public site, taken as it would be if the user
+typed it, is a remote URL rather than a search. Rows do not show the scheme, so an http address
+stays a search rather than look like the https site. Addresses with an IP, localhost, a port or no
+public suffix stay searches, so the search engine cannot name the user's own machine or network
+directly. A public host name can still resolve there, as it can for any link on the web. Addresses
+with a user name, such as `https://bank.example@evil.example/`, also stay searches, since they name
+one site and go to another. An address without a scheme, such as `google.com`, may be a
+phrase like `setup.py` instead, so it is a remote URL only when a local candidate is on the same
+host, ignoring `www.`. Until the local candidates arrive, such an address on a site among the
+local candidates for the earlier text, from which remote suggestions carry over, stays a remote URL.
+Any other such address is left out, so a row does not turn from a search into a page. A remote URL
+merges with local candidates for the same URL, and with a local presentation of the same origin,
+whose title and favicon are kept.
+
 When history, bookmark, and adaptive candidates identify the same URL, their score components and
 eligibility flags are combined. Bookmark presentation is preferred so its title and favicon remain
-visible.
+visible. A bookmark without a title or favicon takes those of the other candidate.
+
+When rows for the root of the same origin are folded into one, such as `example.com` and
+`www.example.com`, the row that is kept takes the favicon and title of a folded row if it has none.
 
 ## Matching
 
@@ -91,8 +112,24 @@ Match classes, from strongest to weakest, include:
 - Title substring.
 - Exact or prefix adaptive association.
 
-Title matching uses Unicode case folding. URL completion uses ASCII case-insensitive comparison
-because serialized non-ASCII URL components are already encoded.
+Title matching uses Unicode case folding.
+
+A URL is compared in two spellings: as it is serialized, and decoded, with internationalized domain
+names in Unicode and percent-encoded non-ASCII text decoded. The serialized spelling is compared with
+the case-folded typed text. Against the decoded spelling, Unicode case folding only finds a
+candidate, as a URL substring match. An exact or prefix match there requires the typed text,
+ignoring ASCII case, to start the decoded address, or to start the serialized URL once its host is
+converted to Punycode and its other non-ASCII text is percent-encoded.
+
+Typed text converted that way is also compared with the serialized URL when it does not start the
+decoded address. This matches text that mixes the two spellings, and text with characters that the
+URL parser maps to others, such as an ideographic full stop between labels. A prefix match of this
+kind does not count while the last label of the host is being typed in non-ASCII text, because a
+partial label converts to different Punycode than the complete one.
+
+History is looked up with the typed text and with those serialized spellings. A domain label that
+is only partly typed usually converts to different Punycode than the complete label, so it rarely
+finds anything by URL until the label is complete.
 
 History titles participate after three input code points. Exact history titles outrank title-prefix
 matches, allowing a page named `Wikimedia Commons` to rank ahead of pages whose titles merely end
@@ -148,6 +185,11 @@ An exact input-to-URL association of at least two characters becomes automatic a
 choice, including search-like input containing whitespace. This allows the omnibox to learn a
 deliberate navigation without allowing passive title matches to replace the search action.
 
+After one use of a site, meaning an address without a path, query or credentials, at least two
+characters from the start of the input used for it complete to the site, if they also start its
+address. This also covers a site that redirects to another address, for which history only has the
+page it redirected to. Pages need the repeated use described above.
+
 Adaptive scores decay with time. Prefix evidence is scaled by the square root of the typed-prefix
 length divided by the learned-input length, so very short prefixes receive less credit.
 
@@ -162,7 +204,8 @@ constructs a bounded result list while preserving the verbatim action and limiti
 The current limits are soft:
 
 - At most four local navigation rows before deferred local rows.
-- At most three remote search rows before deferred remote rows.
+- At most three remote rows before deferred remote rows.
+- At most three past searches before deferred past searches. They do not count as remote rows.
 - At most two rows per origin for ordinary host queries.
 - At most one row per origin and five total rows for one- and two-character host queries.
 
@@ -188,9 +231,20 @@ for example:
 - A sufficiently long URL prefix backed by direct visits.
 - A bookmark URL prefix of at least two characters.
 - An adaptive association whose evidence meets the short-prefix thresholds.
+- At least two characters from the start of the input used for a site before, if they also start
+  its address.
 
 Title-only, folder, substring, previous-search, and remote suggestion matches are not automatic URL
 actions. The verbatim URL-or-search action remains available in every non-empty result list.
+
+When the typed text has no scheme but is taken for a web address, such as `setup.py`, the address
+is the verbatim action, and a search for the text follows it. That search is never selected
+automatically, and it merges with a remote suggestion of the same text.
+
+Typed text names a local file only as an absolute path, such as `/tmp/index.html`. The browser's
+working directory is not visible to the user, so a relative name such as `home` is not looked up
+there and stays a search, even if a file or directory by that name exists. Only paths given as
+command-line arguments are resolved against the working directory.
 
 Automatic defaults use hysteresis during incremental refreshes. A challenger replaces the current
 default only when it exceeds the incumbent by both 10 percent and 100 relevance points. This avoids
@@ -208,6 +262,9 @@ Inline completion is intentionally stricter than automatic selection. A candidat
 
 Title, folder, substring, search, and literal URL candidates never inline-complete. The typed prefix
 is preserved exactly; only the borrowed suffix is selected.
+
+A completion extends the address as the location bar shows it, so the borrowed suffix may hold
+non-ASCII text.
 
 An existing completion is retained across forward typing while it remains valid and is within 150
 relevance points of the best inline candidate. A materially better non-inline default clears it.
@@ -230,6 +287,9 @@ Arrow keys explicitly select rows. A selected row may preview its destination in
 the original query remains available for restoration. Pointer hover only changes row appearance; it
 does not select, preview, or train the result.
 
+A previewed navigation row shows its decoded address. Committing it goes to the row's serialized
+URL, not to a reparse of the text on display.
+
 Escape closes the popup and restores the query. Clicking outside does the same. If the user edits or
 rejects a completion, Enter commits the text currently owned by the user rather than silently
 choosing an unrelated automatic row.
@@ -238,8 +298,10 @@ An explicitly selected row remains selected across a refresh of the same generat
 with the same destination still exists. If it disappears, its preview is removed. Automatic
 selection is recalculated separately.
 
-Enter never waits for suggestions. If the displayed rows belong to an older query generation, the
-current input is immediately committed through normal URL-or-search resolution.
+Enter never waits for suggestions. If the displayed rows belong to an older query generation, Enter
+goes to the inline completion on display, since every key press checks that it still extends the
+text as typed. Without one, the current input is immediately committed through normal
+URL-or-search resolution. Either way, Enter goes where the field shows, however soon it is pressed.
 
 ## Persistence and deletion
 
@@ -290,14 +352,16 @@ enabled.
 
 The implementation has three main deterministic test layers:
 
-- `TestAutocompleteRanker` verifies matching, relevance components, eligibility, decay, and short
+- `TestAutocompleteRanker.cpp` verifies matching, relevance components, eligibility, decay, and short
   query behavior.
-- `TestAutocompleteMuxer` verifies destination merging, diversity, source limits, verbatim
+- `TestAutocompleteMuxer.cpp` verifies destination merging, diversity, source limits, verbatim
   preservation, and representative selection.
-- `TestOmnibox` drives the editing state machine with a scripted provider, covering stale delivery,
+- `TestOmnibox.cpp` drives the editing state machine with a scripted provider, covering stale delivery,
   completion acceptance and rejection, selection preservation, activation, and engagement recording.
 
-`TestAutocomplete` exercises the asynchronous integration with the application, service worker,
+These sources and the browser storage tests are part of `TestLibWebView`.
+
+The `TestAutocomplete` suite in `TestLibWebView` exercises the asynchronous integration with the application, service worker,
 bookmark updates, private-profile reads, and remote failure handling. History-store tests cover
 persisted ranking state, migrations, and deletion behavior.
 

@@ -14,6 +14,13 @@ pub enum NestedRecordsRole {
     RepeatedTile,
     MaskContent,
     PatternTile,
+    VectorImage,
+}
+
+pub fn holds_nested_records(command_type: DisplayListCommandType, payload: &[u8]) -> bool {
+    let mut holds_nested_records = false;
+    for_each_nested_record_span(command_type, payload, |_, _| holds_nested_records = true);
+    holds_nested_records
 }
 
 pub fn for_each_nested_record_span(
@@ -21,10 +28,9 @@ pub fn for_each_nested_record_span(
     payload: &[u8],
     mut visit: impl FnMut(NestedRecordsRole, DisplayListDataSpan),
 ) {
-    let mut visit_pattern_tile = |paint_kind: PathPaintKind, paint_style: DisplayListPaintStyle| {
-        if paint_kind == PathPaintKind::PaintStyle && paint_style.paint_style_type == DisplayListPaintStyleType::Pattern
-        {
-            visit(NestedRecordsRole::PatternTile, paint_style.pattern_tile);
+    let mut visit_pattern_tile = |paint: PathPaint| {
+        if let PathPaintStyle::Pattern(pattern) = paint.read_style(payload) {
+            visit(NestedRecordsRole::PatternTile, pattern.tile);
         }
     };
     match command_type {
@@ -47,14 +53,14 @@ pub fn for_each_nested_record_span(
                 read_command::<DeclareMaskContent>(payload).content,
             );
         }
-        DisplayListCommandType::FillPath => {
-            let command = read_command::<FillPath>(payload);
-            visit_pattern_tile(command.paint_kind, command.paint_style);
+        DisplayListCommandType::PaintVectorImage => {
+            visit(
+                NestedRecordsRole::VectorImage,
+                read_command::<PaintVectorImage>(payload).records,
+            );
         }
-        DisplayListCommandType::StrokePath => {
-            let command = read_command::<StrokePath>(payload);
-            visit_pattern_tile(command.paint_kind, command.paint_style);
-        }
+        DisplayListCommandType::FillPath => visit_pattern_tile(read_command::<FillPath>(payload).paint),
+        DisplayListCommandType::StrokePath => visit_pattern_tile(read_command::<StrokePath>(payload).paint),
         _ => {}
     }
 }

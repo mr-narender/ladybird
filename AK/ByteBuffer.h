@@ -20,7 +20,7 @@ namespace Detail {
 template<size_t inline_capacity>
 class ByteBuffer {
 public:
-    AK_ALLOC_WITH_KMALLOC;
+    AK_ALLOC_WITH_KMALLOC_PARTITION(HeapPartition::Container);
 
     ByteBuffer() = default;
 
@@ -95,21 +95,6 @@ public:
         return copy(bytes.data(), bytes.size());
     }
 
-    [[nodiscard]] static ErrorOr<ByteBuffer> xor_buffers(ReadonlyBytes first, ReadonlyBytes second)
-    {
-        if (first.size() != second.size())
-            return Error::from_errno(EINVAL);
-
-        auto buffer = TRY(create_uninitialized(first.size()));
-        auto buffer_data = buffer.data();
-        auto first_data = first.data();
-        auto second_data = second.data();
-        for (size_t i = 0; i < first.size(); ++i)
-            buffer_data[i] = first_data[i] ^ second_data[i];
-
-        return { move(buffer) };
-    }
-
     template<size_t other_inline_capacity>
     bool operator==(ByteBuffer<other_inline_capacity> const& other) const
     {
@@ -163,9 +148,6 @@ public:
 
     [[nodiscard]] u8* offset_pointer(size_t offset) { return data() + offset; }
     [[nodiscard]] u8 const* offset_pointer(size_t offset) const { return data() + offset; }
-
-    [[nodiscard]] void* end_pointer() { return data() + m_size; }
-    [[nodiscard]] void const* end_pointer() const { return data() + m_size; }
 
     [[nodiscard]] ErrorOr<ByteBuffer> slice(size_t offset, size_t size) const
     {
@@ -247,12 +229,6 @@ public:
         return Bytes { data() + old_size, length };
     }
 
-    /// Like get_bytes_for_writing, but crashes if allocation fails.
-    Bytes must_get_bytes_for_writing(size_t length) LIFETIME_BOUND
-    {
-        return MUST(get_bytes_for_writing(length));
-    }
-
     void append(u8 byte)
     {
         MUST(try_append(byte));
@@ -317,23 +293,6 @@ public:
     operator ReadonlyBytes() const& LIFETIME_BOUND { return bytes(); }
 
     ALWAYS_INLINE size_t capacity() const { return m_inline ? inline_capacity : m_outline_capacity; }
-    ALWAYS_INLINE bool is_inline() const { return m_inline; }
-
-    struct OutlineBuffer {
-        Bytes buffer;
-        size_t capacity { 0 };
-    };
-    Optional<OutlineBuffer> leak_outline_buffer(Badge<StringBuilder>)
-    {
-        if (m_inline)
-            return {};
-
-        auto buffer = bytes();
-        m_inline = true;
-        m_size = 0;
-
-        return OutlineBuffer { buffer, capacity() };
-    }
 
 private:
     void move_from(ByteBuffer&& other)
@@ -371,7 +330,7 @@ private:
         auto* new_buffer = static_cast<u8*>(kmalloc(HeapPartition::Buffer, new_capacity));
         if (!new_buffer)
             return Error::from_errno(ENOMEM);
-        new_capacity = kmalloc_usable_size(new_buffer);
+        new_capacity = kmalloc_usable_size(new_buffer, new_capacity);
 
         if (m_inline) {
             __builtin_memcpy(new_buffer, data(), m_size);
@@ -398,21 +357,5 @@ private:
 };
 
 }
-
-template<>
-struct Traits<ByteBuffer> : public DefaultTraits<ByteBuffer> {
-    static unsigned hash(ByteBuffer const& byte_buffer)
-    {
-        return Traits<ReadonlyBytes>::hash(byte_buffer.span());
-    }
-    static bool equals(ByteBuffer const& byte_buffer, Bytes const& other)
-    {
-        return byte_buffer.bytes() == other;
-    }
-    static bool equals(ByteBuffer const& byte_buffer, ReadonlyBytes const& other)
-    {
-        return byte_buffer.bytes() == other;
-    }
-};
 
 }

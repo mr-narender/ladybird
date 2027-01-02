@@ -1,0 +1,56 @@
+<!doctype html>
+<script src="../include.js"></script>
+<script src="popup-helpers.js"></script>
+<script>
+    // The popup of an extension's toolbar button is shown once its page has loaded and shows content, at the size of that
+    // content.
+    const extensionId = "basic@extensions.tests.ladybird.org";
+
+    promiseTest(async () => {
+        const messages = [];
+        let waiter = null;
+        addEventListener("message", event => {
+            messages.push(event.data);
+            waiter?.();
+        });
+        let token = null;
+        async function nextMessage(type) {
+            for (;;) {
+                const index = messages.findIndex(
+                    message => message.type === type && (type === "relay ready" || message.token === token)
+                );
+                if (index !== -1) return messages.splice(index, 1)[0];
+                await new Promise(resolve => (waiter = resolve));
+            }
+        }
+        const iframe = document.createElement("iframe");
+        iframe.src = "moz-extension://c0ffee00-0000-4000-8000-000000000001/war/popup-relay.html";
+        document.body.appendChild(iframe);
+        await nextMessage("relay ready");
+        const send = command => iframe.contentWindow.postMessage({ ...command, token }, "*");
+
+        println(`Opened: "${await internals.openExtensionPopup(extensionId)}"`);
+        const opened = await popupWithToken();
+        token = new URL(opened.url).hash.substring(1);
+        println(`Shown once it loaded: ${opened.isShown}`);
+
+        send({ type: "hidden content" });
+        const laidOut = await popupState(state => state.width === 200);
+        println(`Shown with transparent content: ${laidOut.isShown}`);
+
+        send({ type: "reveal" });
+        const shown = await popupState(state => state.isShown);
+        println(`Shown with visible content, at ${shown.width}x${shown.height}`);
+
+        // A popup that shows no content, such as one that is all a frame, is shown without it after a while.
+        await internals.openExtensionPopup(extensionId);
+        const openedAgain = await popupWithToken();
+        token = new URL(openedAgain.url).hash.substring(1);
+        println(`Shown once it loaded: ${openedAgain.isShown}`);
+        send({ type: "background" });
+        println(`Shown with only a background: ${(await popupState(state => state.isShown)).isShown}`);
+
+        send({ type: "close" });
+        println(`Closed by its script: ${JSON.stringify(await popupState(state => state === null))}`);
+    });
+</script>

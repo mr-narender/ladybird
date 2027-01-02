@@ -10,31 +10,43 @@
 
 namespace AK {
 
-FlyString ffi_fly_string(u8 const* ptr, size_t len);
-
-String ffi_string(u8 const* ptr, size_t len);
-
 StringView ffi_string_view(u8 const* ptr, size_t len);
 
 }
 
 extern "C" {
 
-// Ordinary allocations can be handed to ak_kfree. Over-aligned allocations must retain their alignment
-// and use ladybird_dealloc, which recovers the original AK allocation.
-void* ladybird_alloc(size_t size, size_t alignment);
-void* ladybird_alloc_zeroed(size_t size, size_t alignment);
-void* ladybird_realloc(void*, size_t old_size, size_t new_size, size_t alignment);
-void ladybird_dealloc(void*, size_t alignment);
+// The Rust caller selects the domain and handles changes of alignment.
+// A resize stays in the same domain unless the caller changes it. Any thread can free it.
+void* ladybird_heap_alloc(u8 domain, size_t size, size_t alignment);
+void* ladybird_heap_realloc(u8 domain, void*, size_t new_size);
+void ladybird_heap_free(void*);
 
-FlatPtr ladybird_utf16_string_create_uninitialized(size_t, bool has_ascii_storage);
+// Gives the memory the calling thread freed back to the system (see ak_kmalloc_collect()).
+void ladybird_release_unused_allocator_memory();
+
+// Adds a function that ak_release_idle_thread_memory() calls. The function gives back the memory that the calling
+// thread keeps for its next jobs, and does nothing on a thread that keeps none. Adding a function a second time does
+// nothing.
+void ladybird_add_idle_thread_memory_release(void (*)());
+
+// Calls ak_release_idle_thread_memory().
+void ladybird_release_idle_thread_memory();
+
+// As AK::report_main_returned_error(), for a message that is not null-terminated.
+void ladybird_report_main_returned_error(u8 const* message, size_t length);
+
+FlatPtr ladybird_utf16_string_create_uninitialized(size_t, bool has_latin1_storage);
 FlatPtr ladybird_utf16_fly_string_from_utf8(u8 const*, size_t);
+FlatPtr ladybird_utf16_fly_string_from_latin1(u8 const*, size_t);
 FlatPtr ladybird_utf16_fly_string_from_utf16(u16 const*, size_t);
+FlatPtr ladybird_utf16_fly_string_from_utf16_string(FlatPtr);
 void ladybird_utf16_string_unref(FlatPtr);
+
+void ladybird_convert_to_decimal_exponential_form(double, bool* sign, u64* fraction, i32* exponent);
+void ladybird_convert_to_decimal_exponential_form_with_trailing_zeroes(double, bool* sign, u64* fraction, i32* exponent);
 }
 
 #ifdef USING_AK_GLOBALLY
-using AK::ffi_fly_string;
-using AK::ffi_string;
 using AK::ffi_string_view;
 #endif

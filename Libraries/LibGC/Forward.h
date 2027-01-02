@@ -6,16 +6,21 @@
 
 #pragma once
 
+#include <AK/StdLibExtras.h>
 #include <AK/Types.h>
+#include <AK/kmalloc.h>
 #include <LibGC/Export.h>
+#include <LibGC/HoldsNoCellEdges.h>
 
 namespace GC {
 
+struct CAPI;
 class Cell;
 class CellAllocator;
 struct CellTypeInfo;
 struct CellTypeThunks;
 class DeferGC;
+class ForeignCell;
 class RootImpl;
 class Heap;
 class HeapGroup;
@@ -29,9 +34,6 @@ class WeakImpl;
 template<typename T>
 class Function;
 
-template<typename T>
-class HeapHashTable;
-
 template<class T>
 class Root;
 
@@ -41,14 +43,11 @@ class Ref;
 template<class T>
 class Ptr;
 
-template<class T, size_t inline_capacity = 0>
-class ConservativeVector;
+template<class T>
+class Member;
 
-template<typename K, typename V, typename KeyTraits, typename ValueTraits, bool IsOrdered>
-class ConservativeHashMap;
-
-template<typename T, typename TraitsForT, bool IsOrdered>
-class ConservativeHashTable;
+template<class T>
+class NonnullMember;
 
 template<class T>
 class HeapVector;
@@ -56,10 +55,26 @@ class HeapVector;
 template<class T, size_t inline_capacity = 0>
 class RootVector;
 
-template<typename T, typename TraitsForT, bool IsOrdered>
-class RootHashTable;
-
 template<typename K, typename V>
 class WeakHashMap;
+
+}
+
+namespace AK {
+
+// Keep arrays of native cell pointers and root handles with pointer arrays
+// even at call sites where the pointed-to cell is incomplete.
+template<typename T>
+inline constexpr HeapPartition ArrayHeapPartition<GC::Ptr<T>> = HeapPartition::PointerArray;
+template<typename T>
+inline constexpr HeapPartition ArrayHeapPartition<GC::Ref<T>> = HeapPartition::PointerArray;
+template<typename T>
+inline constexpr HeapPartition ArrayHeapPartition<GC::Root<T>> = HeapPartition::PointerArray;
+template<typename T>
+inline constexpr HeapPartition ArrayHeapPartition<GC::Member<T>> = HeapPartition::PointerArray;
+template<typename T>
+inline constexpr HeapPartition ArrayHeapPartition<GC::NonnullMember<T>> = HeapPartition::PointerArray;
+template<typename T>
+inline constexpr HeapPartition ArrayHeapPartition<GC::Function<T>> = HeapPartition::Callable;
 
 }

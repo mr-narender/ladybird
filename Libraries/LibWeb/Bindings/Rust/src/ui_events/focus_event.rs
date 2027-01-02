@@ -1,0 +1,117 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! FocusEvent, https://w3c.github.io/uievents/#interface-focusevent
+
+use ak::Utf16String;
+use libjs_rust::api::{Trace, Vm};
+use libweb_rust::dom::bindings::event_target_of_node;
+use libweb_rust::dom::dispatch::FocusEventType;
+use libweb_rust::dom::event::EventKind;
+use libweb_rust::dom::node::NodeCell;
+
+use super::ui_event::{UIEvent, UIEventData, UIEventInit};
+use crate::bindings::WebIdlResult;
+use crate::bindings::conversions::CppInterface;
+use crate::bindings::dom_node::wrap_wrappable;
+use crate::bindings::interface::{Ref, Wrappable, allocate};
+use crate::bindings::world::BrandedCallContext;
+use crate::dom::document::relevant_window_proxy;
+use crate::dom::event::AnyEvent;
+use crate::dom::event::EventInterface;
+use crate::dom::event::inherits_event;
+use libweb_rust::dom::bindings::EventRef;
+
+/// The dictionary FocusEventInit of UIEvents/FocusEvent.idl.
+pub(crate) struct FocusEventInit {
+    pub(crate) parent: UIEventInit,
+    pub(crate) related_target: Option<CppInterface>,
+}
+
+// https://w3c.github.io/uievents/#interface-focusevent
+#[derive(Trace)]
+#[repr(C)]
+pub(crate) struct FocusEvent {
+    ui_event: UIEvent,
+}
+
+inherits_event!(FocusEvent, UIEvent, ui_event);
+
+impl Wrappable for FocusEvent {}
+
+impl FocusEvent {
+    pub(crate) fn create_for_create_event(vm: &Vm) -> Ref<Self> {
+        allocate(vm, |_| Self {
+            ui_event: UIEvent::new_for_create_event::<Self>(EventKind::Other),
+        })
+    }
+
+    pub(crate) fn construct(
+        cx: &BrandedCallContext<'_>,
+        r#type: Utf16String,
+        event_init_dict: FocusEventInit,
+    ) -> WebIdlResult<Ref<Self>> {
+        let ui_event = UIEvent::new::<Self>(&r#type, &event_init_dict.parent);
+        let object = allocate(cx.vm(), |_| Self { ui_event });
+        object
+            .event()
+            .set_related_target_to_wrapped(event_init_dict.related_target);
+        Ok(object)
+    }
+
+    // https://w3c.github.io/uievents/#dom-focusevent-relatedtarget
+    pub(crate) fn related_target(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
+        Ok(self.event().related_target().map(|target| {
+            // SAFETY: The event keeps its related target alive, an EventTarget, which is a
+            //         Bindings::Wrappable.
+            unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, target.cast())) }
+        }))
+    }
+}
+
+/// The raw word of the interned string "focus".
+const FOCUS: usize = ak::fly_string_raw!("focus");
+/// The raw word of the interned string "blur".
+const BLUR: usize = ak::fly_string_raw!("blur");
+/// The raw word of the interned string "focusin".
+const FOCUSIN: usize = ak::fly_string_raw!("focusin");
+/// The raw word of the interned string "focusout".
+const FOCUSOUT: usize = ak::fly_string_raw!("focusout");
+
+/// Creates the trusted FocusEvent of the type `event_type` that is to be fired at `target` or at the relevant global
+/// object of its node document, a Window, for the dispatch in libweb_rust.
+/// https://html.spec.whatwg.org/multipage/interaction.html#fire-a-focus-event
+pub(crate) fn create_focus_event(
+    target: &NodeCell,
+    event_type: FocusEventType,
+    related_target: Option<&NodeCell>,
+) -> EventRef {
+    // NB: The view of a focus event is the relevant global object of target's node document either way, and the
+    //     event's view attribute is initialized to its WindowProxy.
+    let view = relevant_window_proxy(target);
+    let (r#type, bubbles) = match event_type {
+        FocusEventType::Focus => (FOCUS, false),
+        FocusEventType::Blur => (BLUR, false),
+        FocusEventType::Focusin => (FOCUSIN, true),
+        FocusEventType::Focusout => (FOCUSOUT, true),
+    };
+    let event = UIEventData {
+        r#type,
+        view,
+        detail: 0,
+        bubbles,
+        cancelable: false,
+        composed: true,
+    };
+    // SAFETY: The static or the constant keeps the interned string alive, and the view is the live WindowProxy that
+    //         LibWeb returned.
+    let ui_event = unsafe { UIEvent::from_data::<FocusEvent>(EventKind::Other, &event) };
+    let object = allocate(Vm::of_this_thread(), |_| FocusEvent { ui_event });
+    object
+        .event()
+        .set_related_target(related_target.map(event_target_of_node));
+    AnyEvent::from(object).event_ref()
+}

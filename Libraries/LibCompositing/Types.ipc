@@ -1,0 +1,128 @@
+// Copyright (c) 2026-present, the Ladybird developers.
+//
+// SPDX-License-Identifier: BSD-2-Clause
+
+// NB: The IPC compiler cannot check that each struct here lists every field of its C++ type. A field left out
+//     here does not cross IPC.
+
+#include <LibCompositing/Types.h>
+#include <LibCompositing/WebGL/Types.h>
+#include <LibGfx/Rect.h>
+#include <LibWebCommon/Bindings/PredefinedColorSpace.h>
+
+enum Compositing::WindowResizingInProgress : u8 {
+    No,
+    Yes,
+}
+
+enum Compositing::ContextVisibility : u8 {
+    Visible,
+    Hidden,
+}
+
+enum Compositing::RenderingOpportunityFrameTime : u8 {
+    DisplayTick,
+    BetweenDisplayTicks,
+}
+
+// How long a remote layer keeps the frame it shows while it waits for the first frame of the context it was given to
+// show: briefly where the frame is of another tab, and until that frame comes where the context takes the tab over.
+enum Compositing::RemoteLayerWaitForFrame : u8 {
+    Briefly,
+    UntilItComes,
+}
+
+enum Compositing::RemoteLayerHostKind : u8 {
+    None,
+    CoreAnimationContext,
+    Win32ChildWindow,
+}
+
+[Equatable]
+struct Compositing::RemoteLayerHostHandle {
+    Compositing::RemoteLayerHostKind kind;
+    u64 id;
+}
+
+[ExistingCpp]
+enum Compositing::ScrollAnimationKind : u8 {
+    SmoothScroll = 0,
+    Wheel = 1,
+    Momentum = 2,
+    Keyboard = 3,
+}
+
+[ExistingCpp]
+enum Compositing::WebGL::WebGLVersion : i32 {
+    WebGL1,
+    WebGL2,
+}
+
+// Published with a display list or an incremental scroll-state snapshot. An absent target keeps keyboard default
+// actions on WebContent. The epoch also binds incremental updates to the tree whose target they describe.
+struct Compositing::KeyboardScrollState {
+    u64 generation;
+    Optional<Web::AsyncScrollNodeStableID> target;
+    float page_scroll_distance;
+    float arrow_scroll_distance;
+}
+
+enum Compositing::VisualContextNodeKind : u8 {
+    Spatial,
+    Effect,
+}
+
+// A node of the visual context tree that the name of a layer mentions, with the element whose box owns it. The
+// compositor names the node, and the view asks the page for the element.
+[Equatable, RustDerive=Eq]
+struct Compositing::CompositorLayerNodeDescription {
+    Compositing::VisualContextNodeKind kind;
+    u32 index;
+    String element;
+}
+
+[Equatable, RustDerive=Eq+Default]
+struct Compositing::CompositorLayerDescription {
+    u64 id;
+    u32 index;
+    // Without the index and the raster space.
+    String name;
+    String raster_space;
+    String details;
+    // Empty for a layer the window server shows.
+    Optional<String> why_window_server_does_not_show_it;
+    u32 rgb_of_outline;
+    bool hidden;
+    // In the device pixels of the viewport: what of the layer's outline the frame shows.
+    Gfx::IntRect visible_rect_in_viewport;
+    Vector<Compositing::CompositorLayerNodeDescription> nodes;
+    u64 tiles_rastered_since_reset;
+    String raster_causes_since_reset;
+}
+
+[Equatable, RustDerive=Eq+Default]
+struct Compositing::CompositorTileHighlightDescription {
+    String raster_cause;
+    u32 rgb;
+}
+
+[Equatable, RustDerive=Eq+Default]
+struct Compositing::CompositorLayersDescription {
+    // From the base layer up.
+    Vector<Compositing::CompositorLayerDescription> layers;
+    Vector<String> notes;
+    String summary_of_last_frame;
+    Vector<Compositing::CompositorTileHighlightDescription> tile_highlights;
+    String summary_since_reset;
+    // The tree whose nodes the layers name, which the page names the elements of only while it holds the same tree.
+    u64 visual_context_tree_structural_epoch;
+}
+
+// https://html.spec.whatwg.org/multipage/canvas.html#predefinedcolorspace
+[ExistingCpp]
+enum Web::Bindings::PredefinedColorSpace : u8 {
+    Srgb,
+    SrgbLinear,
+    DisplayP3,
+    DisplayP3Linear,
+}

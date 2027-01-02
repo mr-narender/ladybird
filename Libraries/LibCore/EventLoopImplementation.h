@@ -7,8 +7,10 @@
 #pragma once
 
 #include <AK/Atomic.h>
+#include <AK/Error.h>
 #include <AK/Function.h>
 #include <AK/Optional.h>
+#include <AK/Vector.h>
 #include <LibCore/Export.h>
 #include <LibCore/Forward.h>
 
@@ -26,7 +28,7 @@ public:
 
     virtual NonnullOwnPtr<EventLoopImplementation> make_implementation() = 0;
 
-    virtual intptr_t register_timer(EventReceiver&, int milliseconds, bool should_reload) = 0;
+    virtual intptr_t register_timer(EventReceiver&, AK::Duration interval, bool should_reload) = 0;
     virtual void unregister_timer(intptr_t timer_id) = 0;
 
     virtual void register_notifier(Notifier&) = 0;
@@ -38,7 +40,7 @@ public:
     virtual int register_signal(int signal_number, Function<void(int)> handler) = 0;
     virtual void unregister_signal(int handler_id) = 0;
 
-    virtual void register_process([[maybe_unused]] pid_t pid, [[maybe_unused]] ESCAPING Function<void(pid_t)> exit_handler) { VERIFY_NOT_REACHED(); }
+    virtual ErrorOr<void> register_process([[maybe_unused]] Process const&, [[maybe_unused]] ESCAPING Function<void(pid_t, Optional<int> exit_code)> exit_handler) { VERIFY_NOT_REACHED(); }
     virtual void unregister_process([[maybe_unused]] pid_t pid) { VERIFY_NOT_REACHED(); }
 
 protected:
@@ -56,7 +58,8 @@ public:
         DontWaitForEvents,
     };
 
-    virtual int exec() = 0;
+    virtual int exec();
+    virtual void run_between_pumps(ESCAPING Function<void()>);
     virtual size_t pump(PumpMode) = 0;
     virtual void quit(int) = 0;
     virtual void wake() = 0;
@@ -72,6 +75,8 @@ protected:
     ThreadEventQueue& m_thread_event_queue;
 
 private:
+    Vector<Function<void()>> m_steps_between_pumps;
+    bool m_in_exec { false };
     Atomic<int> m_exit_code { 0 };
     Atomic<bool> m_exit_requested { false };
 };

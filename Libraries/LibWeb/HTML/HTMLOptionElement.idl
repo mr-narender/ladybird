@@ -7,7 +7,7 @@ interface HTMLOptionElement : HTMLElement {
     readonly attribute HTMLFormElement? form;
     [CEReactions] attribute DOMString label;
     [CEReactions, Reflect=selected] attribute boolean defaultSelected;
-    attribute boolean selected;
+    [CEReactions, DirectGetter] attribute boolean selected;
     [CEReactions] attribute DOMString value;
 
     [CEReactions] attribute DOMString text;

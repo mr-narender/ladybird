@@ -1,0 +1,380 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The C ABI through which LibWeb's C++ creates and reads the ImageBitmap and MessagePort objects that it handles,
+//! which Libraries/LibWeb/HTML/ImageBitmap.cpp and Libraries/LibWeb/HTML/MessagePort.cpp declare. A cell is the cell of an object of the interface that the name of
+//! the function says. Libraries/LibWeb/HTML/BroadcastChannel.cpp hands the BroadcastChannel objects the messages that
+//! other processes post, and Libraries/LibWeb/HTML/Window.cpp runs the window post message steps.
+//! Libraries/LibWeb/HTML/TextTrackCue.cpp reads and updates the TextTrackCue objects that its text tracks hold.
+
+use core::ffi::c_void;
+use core::ptr::NonNull;
+use libweb_rust::dom::bindings::ScriptHook;
+
+use ak::Utf16String;
+use libgfx_rust::image_frame::ImageFrameHandle;
+use libjs_rust::api::{RawDescriptor, Vm};
+use liburl_rust::FfiOrigin;
+use libweb_rust::bindings_hooks::{BindingsHooks, SecurityHooks, register_bindings_hooks};
+
+use super::broadcast_channel::{BROADCAST_CHANNEL_MESSAGE_CLASS, BroadcastChannel, BroadcastChannelMessage};
+use super::image_bitmap::ImageBitmap;
+use super::message_port::MessagePort;
+use super::navigable;
+use super::navigable_scrolling;
+use super::rendering_update;
+use super::storage_event::{StorageEvent, StorageEventInit};
+use super::window::{PostedMessage, queue_posted_message};
+use crate::bindings::conversions::UsvString;
+use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
+use crate::bindings::event_target::CppEventTarget;
+use crate::bindings::global_object::CppWindow;
+use crate::bindings::interface::Ref;
+use crate::bindings::interface::{InterfaceCell, cell_into_abi, wrap};
+use crate::bindings::structured_data::{TransferDataReader, TransferDataWriter, Transferable};
+use crate::bindings::world::with_call_context;
+use crate::bindings::wrapper;
+use crate::clipboard::clipboard_actions;
+use crate::content_security_policy::blocking_algorithms::inline_behavior_is_blocked;
+use crate::css::highlight_registry;
+use crate::dom::event::EventInit;
+use crate::dom::event_hooks;
+use crate::dom::mutation_observer;
+use crate::html::port_channel::give_up_on_parked_end;
+use crate::html::structured_serialize::cpp::SerializedTransferRecord;
+use crate::html::structured_serialize::message_record::MessageRecord;
+use crate::html::structured_serialize::transfer_data_holder::{TransferDataHolder, TransferPayload};
+use crate::html::structured_serialize::transfer_record::TransferRecord;
+use crate::html::window;
+use crate::html::{
+    close_watcher, custom_element_registry, document_lifecycle, embedded_content, file_input, form_submission,
+    html_image_element, html_link_element, html_media_element, html_script_element, microtask_queue, preload_entry,
+    shared_responses,
+};
+use crate::page;
+use crate::page::pointers;
+use crate::storage_api::storage_key::StorageKey;
+use crate::svg::resource_document;
+use crate::trusted_types::trusted_type_policy::{
+    trusted_type_compliant_script_text, trusted_types_compliant_attribute_value,
+};
+use crate::webidl;
+
+/// `frame` is a Gfx::DecodedImageFrame that the caller lends for the call, which the ImageBitmap keeps a copy of as its
+/// bitmap data, or null for none.
+///
+/// # Safety
+///
+/// `frame` must be a live frame or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_image_bitmap_create(frame: *const c_void) -> *mut c_void {
+    let vm = Vm::of_this_thread();
+    // SAFETY: The caller passes a live frame.
+    let frame = (!frame.is_null()).then(|| unsafe { ImageFrameHandle::retain(frame) });
+    cell_into_abi(ImageBitmap::create(vm, frame))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_image_bitmap_width(image_bitmap: &InterfaceCell) -> u32 {
+    image_bitmap.object::<ImageBitmap>().width_of_bitmap()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_image_bitmap_height(image_bitmap: &InterfaceCell) -> u32 {
+    image_bitmap.object::<ImageBitmap>().height_of_bitmap()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_image_bitmap_is_detached(image_bitmap: &InterfaceCell) -> bool {
+    image_bitmap.object::<ImageBitmap>().is_detached()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_image_bitmap_close(image_bitmap: &InterfaceCell) {
+    image_bitmap.object::<ImageBitmap>().close_bitmap();
+}
+
+/// The Gfx::DecodedImageFrame of the bitmap data of the ImageBitmap, or null if it has none. The frame is valid until
+/// the bitmap data is unset, by close() or a transfer.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_image_bitmap_frame(image_bitmap: &InterfaceCell) -> *const c_void {
+    image_bitmap.object::<ImageBitmap>().raw_frame()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_message_port_create(
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+) -> *mut c_void {
+    let vm = settings.vm();
+    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
+    cell_into_abi(MessagePort::create(vm, realm))
+}
+
+/// Entangles the two ports, https://html.spec.whatwg.org/multipage/web-messaging.html#entangle
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_message_port_entangle(port: &InterfaceCell, remote_port: &InterfaceCell) {
+    let vm = port.vm();
+    let (port, remote_port) = (port.object::<MessagePort>(), remote_port.object::<MessagePort>());
+    MessagePort::entangle(vm, port, remote_port);
+}
+
+/// Sets the port's message event target, https://html.spec.whatwg.org/multipage/web-messaging.html#message-event-target
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_message_port_set_message_event_target(
+    port: &InterfaceCell,
+    event_target: &LentCppCell<cpp_class::EventTarget>,
+) {
+    let (port, event_target) = (port.object::<MessagePort>(), CppEventTarget::from_lent(event_target));
+    port.set_message_event_target(event_target);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_message_port_enable(port: &InterfaceCell) {
+    let vm = port.vm();
+    let port = port.object::<MessagePort>();
+    MessagePort::enable(port, vm);
+}
+
+/// The close() method steps of the port, https://html.spec.whatwg.org/multipage/web-messaging.html#dom-messageport-close
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_message_port_pending_outgoing_message_count(port: &InterfaceCell) -> usize {
+    port.object::<MessagePort>().pending_outgoing_message_count()
+}
+
+/// The transfer steps of the MessagePort of a new channel to a worker, which C++ runs outside
+/// StructuredSerializeWithTransfer, into a data holder that holds no type, whose carrier it hands over. The data holder
+/// goes through the browser process, and the token in `out_parked_end_token` is for settling what became of it. The
+/// port must not be detached.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_message_port_transfer_steps(
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+    port: &InterfaceCell,
+    may_leave_process: bool,
+    out_parked_end_token: &mut u64,
+) -> *mut c_void {
+    let vm = settings.vm();
+    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
+    let port = port.object::<MessagePort>();
+    with_call_context(vm, realm, |cx| {
+        let data_holder = TransferDataHolder::new();
+        let result = MessagePort::transfer_steps(&port, cx, &mut TransferDataWriter::new(&data_holder, realm, None));
+        assert!(result.is_ok(), "the port of a new channel can be transferred");
+        let mut payload = data_holder.finish();
+        *out_parked_end_token = payload.park_channel_end(may_leave_process);
+        payload.into_cpp()
+    })
+}
+
+/// Tells that nobody in this process is going to claim the channel end of the token, unless somebody did.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_message_port_give_up_on_parked_end(token: u64) {
+    give_up_on_parked_end(token);
+}
+
+/// The transfer-receiving steps of a MessagePort that C++ runs outside StructuredDeserializeWithTransfer, which wrap the
+/// new MessagePort in the realm of the settings object and return it. The steps cannot throw for a MessagePort.
+///
+/// # Safety
+///
+/// `data_holder` must be an HTML::TransferDataEncoder that C++ hands over.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_rust_message_port_transfer_receiving_steps(
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+    data_holder: *mut c_void,
+) -> *mut c_void {
+    let vm = settings.vm();
+    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
+    // SAFETY: The caller hands over the data holder.
+    let mut payload = unsafe { TransferPayload::from_cpp(data_holder) };
+    with_call_context(vm, realm, |cx| {
+        let mut data_holder = TransferDataReader::new(&mut payload, realm);
+        let Ok(port) = MessagePort::transfer_receiving_steps(cx, &mut data_holder) else {
+            panic!("the transfer-receiving steps of a MessagePort do not throw");
+        };
+        wrap(cx, port);
+        cell_into_abi(port)
+    })
+}
+
+unsafe extern "C" {
+    /// Creates the VM of the calling thread, which has none, whose heap becomes the default heap of the thread, and
+    /// hands out a reference to it. Defined in LibJS/Runtime/VM.cpp.
+    fn js_embedder_create_vm();
+
+    /// Gives up the reference to the VM of the calling thread that js_embedder_create_vm() handed out.
+    fn js_embedder_release_vm();
+}
+
+/// Creates the VM of a new agent on the calling thread, which has none. Its heap becomes the default heap of the
+/// thread, from which the C++ cells of the agent are allocated. The agent keeps its VM until
+/// web_rust_release_agent_vm().
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_create_agent_vm() {
+    register_bindings_hooks(BindingsHooks {
+        animations: crate::animations::animation::HOOKS,
+        clipboard: clipboard_actions::HOOKS,
+        close_watchers: close_watcher::HOOKS,
+        create_range: crate::dom::range::create_range,
+        custom_elements: custom_element_registry::HOOKS,
+        discard_speculative_preloads: preload_entry::discard_speculative_preloads,
+        document_lifecycle: document_lifecycle::HOOKS,
+        embedded_content: embedded_content::HOOKS,
+        events: event_hooks::HOOKS,
+        fetch_a_style_sheet_import: crate::css::style_sheet_import::fetch_an_import,
+        file_lists: file_input::HOOKS,
+        font_computers: crate::css::font_computer::HOOKS,
+        form_submission: form_submission::HOOKS,
+        highlight_registries: highlight_registry::HOOKS,
+        images: html_image_element::HOOKS,
+        intersection_observers: crate::intersection_observer::observers_of_documents::HOOKS,
+        make_attribute_map: crate::dom::named_node_map::make_attribute_map,
+        media_elements: html_media_element::HOOKS,
+        microtasks: microtask_queue::HOOKS,
+        mutation_observers: mutation_observer::HOOKS,
+        navigation: navigable::HOOKS,
+        node_objects: wrapper::HOOKS,
+        page: page::HOOKS,
+        pointers: pointers::key_input::HOOKS,
+        promises: webidl::promise::HOOKS,
+        run_linked_resource_steps: ScriptHook::new(html_link_element::run_linked_resource_steps),
+        rendering_update: rendering_update::HOOKS,
+        resource_documents: resource_document::HOOKS,
+        scripts: html_script_element::HOOKS,
+        scrolling: navigable_scrolling::HOOKS,
+        stop_sharing_responses: shared_responses::stop_sharing_responses,
+        security: SecurityHooks {
+            inline_behavior_is_blocked,
+            trusted_type_compliant_script_text,
+            trusted_types_compliant_attribute_value: ScriptHook::new(trusted_types_compliant_attribute_value),
+        },
+        windows: window::HOOKS,
+    });
+    // SAFETY: The caller's thread has no VM.
+    unsafe { js_embedder_create_vm() };
+}
+
+/// Gives up the VM of the agent of the calling thread, once the agent is gone, which destroys the VM and its heap
+/// unless something else still keeps it.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_release_agent_vm() {
+    // SAFETY: The caller's thread has the VM of an agent from web_rust_create_agent_vm().
+    unsafe { js_embedder_release_vm() };
+}
+
+/// The size of the stack that the thread of an agent should have at least, which its JavaScript engine needs.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_agent_thread_stack_size() -> usize {
+    libjs_rust::api::MINIMUM_THREAD_STACK_SIZE
+}
+
+/// Turns logging every exception where it is thrown on or off for every agent of the process, with debug output.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_set_log_all_javascript_exceptions(enabled: bool) {
+    fn write_exception_log_line(line: &[u8]) {
+        ak::dbgln!("{}", String::from_utf8_lossy(line));
+    }
+    libjs_rust::api::set_log_all_exceptions(enabled, Some(write_exception_log_line));
+}
+
+/// Forgets what waits for work on the thread pool, for an agent that goes away. It does this before it handles the
+/// events that are still queued, so that no work completes in between.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_discard_thread_pool_completions() {
+    libweb_rust::thread_pool::discard_completions();
+}
+
+/// Releases what the thread's agent keeps outside its heap, for an agent that goes away.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_shut_down_agent() {
+    let vm = Vm::of_this_thread();
+    MessagePort::shut_down_ports_of_agent(vm);
+    crate::html::broadcast_channel::forget_broadcast_channels_of_agent();
+    crate::html::event_source::forget_event_sources_of_agent();
+    crate::html::window::forget_windows_of_agent();
+    crate::canvas_2d::context_loss::forget_contexts_of_agent();
+    crate::web_gl::context_loss::forget_contexts_of_agent();
+    crate::web_sockets::web_socket::forget_web_sockets_of_agent();
+    crate::service_worker::shut_down_service_workers_of_agent();
+    crate::web_assembly::Agent::shut_down();
+    crate::indexed_db::internal::storage::shut_down_storage();
+    crate::permissions_api::permission_store::forget_statuses_of_this_agent();
+    crate::web_locks::agent::shut_down();
+}
+
+/// Steps 6 to 9 of BroadcastChannel's postMessage(), for a message that another process posted, whose channel name
+/// C++ hands over.
+///
+/// # Safety
+///
+/// the origins and the bytes lent, `channel_name` an owned AK::Utf16String, and
+/// `shared_store_lifeline` a descriptor that is open for the call, or NO_DESCRIPTOR.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_rust_broadcast_channel_deliver_message_locally(
+    storage_key_origin: *const FfiOrigin,
+    channel_name: Utf16String,
+    source_origin: *const FfiOrigin,
+    serialized_message: ak::Span<'_, u8>,
+    shared_store_lifeline: RawDescriptor,
+) {
+    let vm = Vm::of_this_thread();
+    // SAFETY: The caller lends the origins.
+    let (storage_key, source_origin) = unsafe {
+        (
+            StorageKey {
+                origin: (*storage_key_origin).to_origin(),
+            },
+            (*source_origin).to_origin(),
+        )
+    };
+    let message = BROADCAST_CHANNEL_MESSAGE_CLASS.allocate(vm, |defer_gc| BroadcastChannelMessage {
+        storage_key,
+        channel_name,
+        source_origin,
+        // SAFETY: The caller keeps the descriptor open for the call.
+        serialized: unsafe {
+            MessageRecord::received(defer_gc, serialized_message.as_slice(), &[], &[], shared_store_lifeline)
+        },
+    });
+    BroadcastChannel::deliver_message_locally(vm, message, None);
+}
+
+pub(crate) fn create_storage_event_for_create_event(vm: &Vm) -> Ref<StorageEvent> {
+    let event_init = StorageEventInit {
+        parent: EventInit::default(),
+        key: None,
+        old_value: None,
+        new_value: None,
+        url: UsvString::from_utf8(""),
+        storage_area: None,
+    };
+    StorageEvent::create(vm, &Utf16String::from_utf8(""), event_init)
+}
+
+/// # Safety
+///
+/// The VM, the Window and the source, if any, must be live, and the record and the origins are lent for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_window_queue_posted_message(
+    target_window: &LentCppCell<cpp_class::Window>,
+    record: *mut c_void,
+    target_origin: *const FfiOrigin,
+    origin: *const FfiOrigin,
+    source: *mut c_void,
+) {
+    let vm = target_window.vm();
+    // SAFETY: The caller lends the Window, the source, the record and the origins.
+    unsafe {
+        let posted_message = PostedMessage {
+            target_window: CppWindow::from_lent(target_window),
+            serialize_with_transfer_result: TransferRecord::from_cpp(vm, SerializedTransferRecord::from_raw(record)),
+            target_origin: target_origin.as_ref().map(|origin| origin.to_origin()),
+            origin: (*origin).to_origin(),
+            source: NonNull::new(source).map(|source| CppCell::from_raw(source.as_ptr())),
+        };
+        queue_posted_message(vm, posted_message);
+    }
+}

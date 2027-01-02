@@ -8,7 +8,6 @@
 
 #include <AK/ByteBuffer.h>
 #include <AK/Concepts.h>
-#include <AK/FlyString.h>
 #include <AK/String.h>
 #include <AK/StringUtils.h>
 #include <AK/Vector.h>
@@ -16,11 +15,7 @@
 TEST_CASE(hash_compatible)
 {
     static_assert(AK::Concepts::HashCompatible<String, StringView>);
-    static_assert(AK::Concepts::HashCompatible<String, FlyString>);
     static_assert(AK::Concepts::HashCompatible<StringView, String>);
-    static_assert(AK::Concepts::HashCompatible<StringView, FlyString>);
-    static_assert(AK::Concepts::HashCompatible<FlyString, String>);
-    static_assert(AK::Concepts::HashCompatible<FlyString, StringView>);
 
     static_assert(AK::Concepts::HashCompatible<ByteString, StringView>);
     static_assert(AK::Concepts::HashCompatible<StringView, ByteString>);
@@ -216,20 +211,6 @@ TEST_CASE(replace_all_overlapping)
     EXPECT_EQ(replace_like_in_jakt("\\\\\\\\\\\\\\\\"sv), "\\\\\\\\"sv);
     EXPECT_EQ(replace_like_in_jakt(" auto str4 = \"\\\";"sv), " auto str4 = \"\";"sv);
     EXPECT_EQ(replace_like_in_jakt(" auto str5 = \"\\\\\";"sv), " auto str5 = \"\\\";"sv);
-}
-
-TEST_CASE(to_snakecase)
-{
-    EXPECT_EQ(AK::StringUtils::to_snakecase("foobar"sv), "foobar");
-    EXPECT_EQ(AK::StringUtils::to_snakecase("Foobar"sv), "foobar");
-    EXPECT_EQ(AK::StringUtils::to_snakecase("FOOBAR"sv), "foobar");
-    EXPECT_EQ(AK::StringUtils::to_snakecase("fooBar"sv), "foo_bar");
-    EXPECT_EQ(AK::StringUtils::to_snakecase("FooBar"sv), "foo_bar");
-    EXPECT_EQ(AK::StringUtils::to_snakecase("fooBAR"sv), "foo_bar");
-    EXPECT_EQ(AK::StringUtils::to_snakecase("FOOBar"sv), "foo_bar");
-    EXPECT_EQ(AK::StringUtils::to_snakecase("foo_bar"sv), "foo_bar");
-    EXPECT_EQ(AK::StringUtils::to_snakecase("FBar"sv), "f_bar");
-    EXPECT_EQ(AK::StringUtils::to_snakecase("FooB"sv), "foo_b");
 }
 
 TEST_CASE(to_titlecase)

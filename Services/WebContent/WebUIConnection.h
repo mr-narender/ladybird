@@ -12,7 +12,6 @@
 #include <LibGC/Ptr.h>
 #include <LibIPC/ConnectionFromClient.h>
 #include <LibIPC/Transport.h>
-#include <LibIPC/TransportHandle.h>
 #include <LibJS/Heap/Cell.h>
 #include <LibWeb/Forward.h>
 #include <WebContent/WebUIClientEndpoint.h>
@@ -22,18 +21,16 @@ namespace WebContent {
 
 class WebUIConnection final : public IPC::ConnectionFromClient<WebUIClientEndpoint, WebUIServerEndpoint> {
 public:
-    static ErrorOr<NonnullRefPtr<WebUIConnection>> connect(IPC::TransportHandle, Web::DOM::Document&);
+    WebUIConnection(NonnullOwnPtr<IPC::Transport>, Web::DOM::Document&);
     virtual ~WebUIConnection() override;
 
-    void visit_edges(JS::Cell::Visitor&);
+    void visit_edges(GC::Cell::Visitor&);
 
-    void received_message_from_web_ui(Utf16String const& name, JS::Value data);
+    void received_message_from_web_ui(Utf16String const& name, JsonValue data);
 
     Web::DOM::Document const& document() const { return m_document; }
 
 private:
-    WebUIConnection(NonnullOwnPtr<IPC::Transport>, Web::DOM::Document&);
-
     virtual void die() override { }
     virtual void send_message(String name, JsonValue data) override;
 

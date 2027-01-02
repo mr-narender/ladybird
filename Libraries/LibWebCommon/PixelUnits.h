@@ -74,9 +74,6 @@ public:
     static constexpr i32 max_integer_value = NumericLimits<int>::max() >> fractional_bits;
     static constexpr i32 min_integer_value = NumericLimits<int>::min() >> fractional_bits;
 
-    // NOTE: This is apparently the largest value allowed by Firefox. Probably enough for us as well.
-    static constexpr float max_dimension_value = 17895700;
-
     constexpr CSSPixels() = default;
     template<Signed I>
     constexpr CSSPixels(I value)
@@ -481,21 +478,6 @@ constexpr Web::DevicePixels abs(Web::DevicePixels const& value)
     return AK::abs(value.value());
 }
 
-constexpr Web::CSSPixels square_distance_between(Web::CSSPixelPoint const& a, Web::CSSPixelPoint const& b)
-{
-    auto delta_x = abs(a.x() - b.x());
-    auto delta_y = abs(a.y() - b.y());
-    return delta_x * delta_x + delta_y * delta_y;
-}
-
-constexpr Web::CSSPixelPoint constrained(Web::CSSPixelPoint const& point, Web::CSSPixelRect const& rect)
-{
-    return {
-        clamp(point.x(), rect.left(), rect.right() - 1),
-        clamp(point.y(), rect.top(), rect.bottom() - 1),
-    };
-}
-
 template<>
 template<>
 [[nodiscard]] ALWAYS_INLINE Web::CSSPixelRect Web::CSSPixelRect::to_rounded<Web::CSSPixels>() const
@@ -561,19 +543,6 @@ WEBCOMMON_API ErrorOr<void> encode(Encoder& encoder, Web::CSSPixelPoint const& v
 template<>
 WEBCOMMON_API ErrorOr<Web::CSSPixelPoint> decode(Decoder& decoder);
 
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder& encoder, Web::DevicePixelPoint const& value);
-template<>
-WEBCOMMON_API ErrorOr<Web::DevicePixelPoint> decode(Decoder& decoder);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder& encoder, Web::DevicePixelSize const& value);
-template<>
-WEBCOMMON_API ErrorOr<Web::DevicePixelSize> decode(Decoder& decoder);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder& encoder, Web::DevicePixelRect const& value);
-template<>
-WEBCOMMON_API ErrorOr<Web::DevicePixelRect> decode(Decoder& decoder);
-
 }
+
+#include <LibWebCommon/PixelUnitsCodecs.h>

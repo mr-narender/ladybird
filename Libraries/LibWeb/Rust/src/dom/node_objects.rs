@@ -1,0 +1,1083 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The classes of nodes, whose objects Rust defines. Rust lays out each object as a struct of its own, allocates it
+//! from LibGC's heap with a type info of its own, traces it, finalizes it and destroys it. Those of elements are in
+//! element_objects.rs. C++ has a class for each, as a shell that only names the type, through which C++ code reaches
+//! the node. It never makes one, and its destructor never runs.
+//!
+//! What C++ still owns of such a node is what the prefixes keep in opaque slots (see prefix.rs): the vtable pointer,
+//! which is that of DOM::Element for every element and that of DOM::Node for every other node, and the cell header.
+//! Rust writes them as the constructors of the C++ classes would. LibGC dispatches through the type info Rust gives
+//! each class, whose functions trace, finalize, measure and destroy the node.
+//!
+//! Only a document has more: after the prefix Rust makes comes a payload, which C++ constructs in place (see
+//! DOM::RustMadePrefix), visits, finalizes and destroys.
+//!
+//! The objects are allocated with the size and alignment of their structs, in blocks of their own for each
+//! class. All but elements are traced on the main thread only, which changes their rare data and event target data.
+
+use core::cell::UnsafeCell;
+use core::ffi::c_void;
+use core::ptr::NonNull;
+
+use libgc_api::capi::{self, CellTypeInfo, GCVisitor};
+use libgc_api::cell::{self, Allocator, RustCell};
+use libgc_api::{Trace, Visitor};
+use liburl_rust::{RustUrl, Url};
+
+use super::attr::AttrCore;
+use super::attr::attr_value;
+use super::attributes;
+use super::element_objects::{self, ElementClasses};
+use super::entry_node::EntryEventTarget;
+use super::event_target::{EventTargetDataField, EventTargetMember, EventTargetRef};
+use super::node::NodeCell;
+use super::node::compress;
+use super::node_class::NodeClassId;
+use super::node_core::CharacterDataCore;
+use super::node_core::DocumentCore;
+use super::node_core::DocumentFragmentCore;
+use super::node_core::DocumentTypeCore;
+use super::node_core::NODE_IS_CLOSED_SHADOW_ROOT;
+use super::node_core::NODE_IS_CONNECTED;
+use super::node_core::NodePointer;
+use super::node_core::NodeType;
+use super::node_core::ProcessingInstructionCore;
+use super::node_core::TreeVersions;
+use super::node_directory::free_slot;
+use super::node_ref::NodeRef;
+use super::prefix::CharacterDataPrefix;
+use super::prefix::CxxWords;
+use super::prefix::DocumentFragmentPrefix;
+use super::prefix::DocumentPrefix;
+use super::prefix::NodePrefix;
+use super::prefix::ParentNodePrefix;
+use super::prefix::ShadowRootPrefix;
+use super::prefix::TextPrefix;
+use super::prefix::prefix_of;
+use super::qualified_name::QualifiedNameImpl;
+use super::shadow_root;
+use super::slots::ShadowRootCore;
+use super::trace::configure_write_barriers;
+use crate::html::event_loop::documents::register_document;
+use crate::layout;
+use crate::stage::MainThread;
+
+crate::stage::main_thread_ffi_entries!(without_host);
+
+/// What C++ registers for the nodes, whose objects Rust defines: the vtable pointers it would write into them, and the
+/// callbacks through which it visits, finalizes and destroys the payload of a document.
+///
+/// Only a ScriptHook can run script, or update style or layout.
+#[repr(C)]
+pub struct NodeObjectHooks {
+    /// The vtable pointer of every node that is neither an element nor a document.
+    pub node_vtable: *const c_void,
+    /// The vtable pointer of every element.
+    pub element_vtable: *const c_void,
+    /// The size of a document, with its payload.
+    pub document_size: usize,
+    /// Visits the cells that `document` holds in its payload. Runs on the main thread, while the collector marks or
+    /// gathers a graph of the heap.
+    pub visit_document_edges: unsafe extern "C" fn(document: &NodeCell, visitor: *mut GCVisitor),
+    /// Has C++ forget `document`, which the collector found dead.
+    pub finalize_document: unsafe extern "C" fn(document: &NodeCell),
+    /// Destroys the payload of `document`, which the collector is about to free.
+    pub destroy_document: unsafe extern "C" fn(document: &NodeCell),
+}
+
+/// The hooks C++ registers, and an allocator for each class, which live for the rest of the process.
+pub(super) struct NodeObjects {
+    gc_layout: capi::GCLayout,
+    pub(super) hooks: &'static NodeObjectHooks,
+    pub(super) null_weak_impl: u64,
+    /// The words C++ would write into a new node that is neither an element nor a document.
+    node_words: CxxWords,
+    text: Allocator,
+    cdata_section: Allocator,
+    comment: Allocator,
+    processing_instruction: Allocator,
+    document_type: Allocator,
+    attr: Allocator,
+    document_fragment: Allocator,
+    shadow_root: Allocator,
+    document: Allocator,
+    pub(super) element_classes: ElementClasses,
+    /// The addresses of the types of all of these, in order.
+    types: Box<[usize]>,
+}
+
+impl NodeObjects {
+    /// Whether the cells of blocks with the type are nodes.
+    pub(super) fn is_type_of_nodes(&self, foreign_type: *const c_void) -> bool {
+        self.types.binary_search(&foreign_type.addr()).is_ok()
+    }
+}
+
+/// The registered state, which C++ sets once, before any node exists, and never changes after that.
+#[repr(transparent)]
+struct RegisteredNodeObjects(UnsafeCell<Option<NodeObjects>>);
+
+// SAFETY: The state is set once, before any node exists, and only the main thread, which makes, finalizes and destroys
+//         every node, and traces those C++ visits, reads it.
+unsafe impl Sync for RegisteredNodeObjects {}
+
+static NODE_OBJECTS: RegisteredNodeObjects = RegisteredNodeObjects(UnsafeCell::new(None));
+
+#[inline(always)]
+pub(super) fn node_objects() -> &'static NodeObjects {
+    // SAFETY: Nothing writes the state after the first node exists, see RegisteredNodeObjects.
+    unsafe { (*NODE_OBJECTS.0.get()).as_ref() }.expect("the node object hooks are registered before any node exists")
+}
+
+/// An allocator of the objects of `T`, which LibGC traces on the main thread only.
+///
+/// NB: No allocator of nodes is movable, see gc_allocator_set_movable(), so collections never move a node: C++
+///     constructs the payload of a node in place and keeps pointers into it, and the live collections and the
+///     C++ tables keyed by node hold nodes by address without visiting them.
+///
+/// # Safety
+///
+/// Only rust_dom_register_node_objects() may call it, once for each type.
+unsafe fn allocator_of<T: NodeObject>(types: &mut Vec<usize>) -> Allocator {
+    types.push(core::ptr::from_ref(T::TYPE_INFO).addr());
+    // SAFETY: The allocator lives for the rest of the process, as the heaps it allocates from may, and the address of
+    //         the type info, which lives as long, is unique to the type.
+    unsafe {
+        let allocator = Allocator::new(T::TYPE_INFO, T::NAME, core::ptr::from_ref(T::TYPE_INFO).cast());
+        capi::gc_allocator_set_traced_on_owner_thread_only(allocator.as_raw());
+        // NB: The fields of a node dirty it as the memory they hold outside the heap changes.
+        configure_write_barriers(&allocator, T::edge_stores());
+        allocator
+    }
+}
+
+/// Registers the hooks of the nodes whose objects Rust defines, and makes their allocators.
+///
+/// # Safety
+///
+/// No node may exist yet, and the call must be made on the main thread, before any other thread starts.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_register_node_objects(hooks: &'static NodeObjectHooks) {
+    // NB: The null impl counts no references, so every null GC::Weak can hold it without taking one.
+    let null_weak_impl = capi::gc_weak_impl_null().addr() as u64;
+    let words = |vtable: *const c_void| CxxWords {
+        vtable: vtable.addr() as u64,
+        null_weak_impl,
+    };
+    let mut types = Vec::new();
+    // SAFETY: Guaranteed by the caller.
+    unsafe {
+        let mut node_objects = NodeObjects {
+            gc_layout: libgc_api::layout::check_layout(),
+            hooks,
+            null_weak_impl,
+            node_words: words(hooks.node_vtable),
+            text: allocator_of::<TextObject>(&mut types),
+            cdata_section: allocator_of::<CDATASectionObject>(&mut types),
+            comment: allocator_of::<CommentObject>(&mut types),
+            processing_instruction: allocator_of::<ProcessingInstructionObject>(&mut types),
+            document_type: allocator_of::<DocumentTypeObject>(&mut types),
+            attr: allocator_of::<AttrObject>(&mut types),
+            document_fragment: allocator_of::<DocumentFragmentObject>(&mut types),
+            shadow_root: allocator_of::<ShadowRootObject>(&mut types),
+            document: document_allocator(hooks.document_size, &mut types),
+            element_classes: element_objects::make_classes(words(hooks.element_vtable), &mut types),
+            types: Box::default(),
+        };
+        types.sort_unstable();
+        node_objects.types = types.into_boxed_slice();
+        *NODE_OBJECTS.0.get() = Some(node_objects);
+    }
+}
+
+/// The allocator of documents, which are `document_size` bytes large. LibGC traces them on the main thread only, as
+/// their payload holds cells that only C++ visits.
+///
+/// # Safety
+///
+/// Only rust_dom_register_node_objects() may call it, once.
+unsafe fn document_allocator(document_size: usize, types: &mut Vec<usize>) -> Allocator {
+    assert!(
+        document_size >= size_of::<DocumentObject>() && document_size.is_multiple_of(align_of::<DocumentObject>()),
+        "a document is its prefix and a payload"
+    );
+    let type_info: &'static CellTypeInfo = Box::leak(Box::new(CellTypeInfo {
+        cell_size: document_size as u32,
+        external_memory_size: Some(external_memory_size),
+        ..cell::type_info_of::<DocumentObject>(Some(finalize_document))
+    }));
+    types.push(core::ptr::from_ref(type_info).addr());
+    // SAFETY: The type info lives for the rest of the process, as the heaps the allocator allocates from may, and its
+    //         address is unique to documents.
+    unsafe {
+        let allocator = Allocator::new(type_info, DocumentObject::NAME, core::ptr::from_ref(type_info).cast());
+        capi::gc_allocator_set_traced_on_owner_thread_only(allocator.as_raw());
+        allocator
+    }
+}
+
+/// A DOM::Document, or a document of a class that derives from it: the prefix of the class, which Rust makes, traces
+/// and releases, followed by the payload of the class.
+/// https://dom.spec.whatwg.org/#interface-document
+#[repr(C)]
+pub struct DocumentObject {
+    document: DocumentPrefix,
+}
+
+// SAFETY: Traces every field, and has C++ visit the members of the payload.
+unsafe impl Trace for DocumentObject {
+    #[inline(always)]
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        self.document.trace(visitor);
+        let Some(raw) = visitor.as_raw() else {
+            return;
+        };
+        // SAFETY: LibGC traces live nodes on the main thread, with a visitor that outlives the call.
+        unsafe { (node_objects().hooks.visit_document_edges)(self.node(), raw.as_ptr()) }
+    }
+}
+
+// SAFETY: The object is #[repr(C)], starts with the header of its cell, which its WrappablePrefix lays out, and is the
+//         size and alignment of the prefix of DOM::Document, which fits a cell.
+unsafe impl RustCell for DocumentObject {
+    const NAME: &'static str = "Document";
+}
+
+impl DocumentObject {
+    #[inline(always)]
+    fn node(&self) -> &NodeCell {
+        // SAFETY: The object starts with its NodePrefix, so it is a node.
+        unsafe { &*core::ptr::from_ref(self).cast::<NodeCell>() }
+    }
+
+    pub(super) fn core(&self) -> &DocumentCore {
+        &self.document.core
+    }
+}
+
+impl Drop for DocumentObject {
+    fn drop(&mut self) {
+        let node = &mut self.document.parent_node.node;
+        // NB: The destructor of DOM::EventTarget, which the one of a document runs, would free the data too.
+        node.event_target.data = EventTargetDataField::default();
+        // SAFETY: LibGC destroys the object once, on the main thread, and nothing reads it after this. The destructor
+        //         of DOM::Document takes the core as release() leaves it.
+        unsafe {
+            self.document.core.release(&mut main_thread());
+            (node_objects().hooks.destroy_document)(self.node());
+        }
+    }
+}
+
+/// An object whose class Rust defines, which starts with the NodePrefix of every node.
+///
+/// # Safety
+///
+/// The type must be #[repr(C)], start with a NodePrefix, and be no smaller and no less aligned than the C++ class it
+/// defines, which C++ asserts.
+unsafe trait NodeObject: RustCell {
+    /// The type info of the class, which the allocator of the class allocates with.
+    const TYPE_INFO: &'static CellTypeInfo;
+}
+
+/// The type info of the objects of `T`, which LibGC traces with T's Trace, and destroys by dropping them in place.
+const fn type_info_of<T: NodeObject>() -> CellTypeInfo {
+    CellTypeInfo {
+        external_memory_size: Some(external_memory_size),
+        ..cell::type_info_of::<T>(Some(finalize_node_object))
+    }
+}
+
+/// The type info of the objects of `T`, a class of CharacterData nodes, as [`type_info_of`] makes it, whose size
+/// includes that of their data.
+const fn character_data_type_info_of<T: NodeObject>() -> CellTypeInfo {
+    /// # Safety
+    ///
+    /// Only LibGC calls it, with a live CharacterData node.
+    unsafe extern "C" fn external_memory_size_with_data(cell: *const c_void) -> usize {
+        // SAFETY: Guaranteed by the caller. Every CharacterData node starts with a CharacterDataPrefix.
+        unsafe {
+            let data_size = prefix_of::<CharacterDataPrefix, _>(cell)
+                .core
+                .data()
+                .external_memory_size();
+            external_memory_size(cell).saturating_add(data_size)
+        }
+    }
+    CellTypeInfo {
+        external_memory_size: Some(external_memory_size_with_data),
+        ..type_info_of::<T>()
+    }
+}
+
+/// Finalizes a node: frees its slot in the node directory, if it has one.
+///
+/// # Safety
+///
+/// Only LibGC calls it, with a dead node of a class whose objects Rust defines, on the main thread.
+unsafe extern "C" fn finalize_node_object(cell: *mut c_void) {
+    // SAFETY: Guaranteed by the caller. The node stays intact until the collector destroys it.
+    unsafe {
+        let node = NodeRef::from_cell_unchecked(NonNull::new_unchecked(cell).cast());
+        free_slot(&mut main_thread(), node);
+    }
+}
+
+/// # Safety
+///
+/// Only LibGC calls it, with a dead document, on the main thread.
+unsafe extern "C" fn finalize_document(cell: *mut c_void) {
+    // SAFETY: Guaranteed by the caller. The document stays intact until the collector destroys it.
+    unsafe {
+        let document = NodeRef::from_cell_unchecked(NonNull::new_unchecked(cell).cast());
+        layout::forget_finalized_document(&mut main_thread(), document);
+        finalize_node_object(cell);
+        (node_objects().hooks.finalize_document)(document.cell());
+    }
+}
+
+/// # Safety
+///
+/// Only LibGC calls it, with a live node of a class whose objects Rust defines.
+unsafe extern "C" fn external_memory_size(cell: *const c_void) -> usize {
+    // SAFETY: Guaranteed by the caller. Every node starts with a NodePrefix.
+    unsafe { prefix_of::<NodePrefix, _>(cell) }.external_memory_size()
+}
+
+/// Releases the reference that `object` holds to the GC::WeakImpl of its wrapper, as its Drop does before it drops its
+/// fields.
+///
+/// # Safety
+///
+/// LibGC must be destroying the object, which nothing reads after this but its Drop.
+#[inline(always)]
+unsafe fn release_wrapper<T: NodeObject>(object: &T) {
+    // SAFETY: Guaranteed by the caller. The object starts with its NodePrefix.
+    unsafe {
+        prefix_of::<NodePrefix, _>(core::ptr::from_ref(object))
+            .event_target
+            .wrappable
+            .release_main_world_wrapper(node_objects().null_weak_impl);
+    }
+}
+
+/// Allocates a node of `T` in the heap of `context`, whose value `make` makes from its node pointer, with `allocator`,
+/// which must be one of objects of `T`. Can collect garbage, which `make` cannot.
+#[inline(always)]
+pub(super) fn allocate<T: RustCell>(
+    _main_thread: &mut MainThread<'_>,
+    context: NodeRef,
+    allocator: &Allocator,
+    make: impl FnOnce(NodePointer) -> T,
+) -> NodeRef {
+    // OPTIMIZATION: The document keeps the address of its heap, so that making a node asks LibGC for it no more.
+    // NB: The heap of the document is that of the main thread, whose token the caller holds.
+    let heap = context.document_core().heap();
+    // SAFETY: The allocator is one of objects of T. The caller holds the context node on the stack, keeping
+    //         its document alive across any collection the allocation runs. `make` neither allocates nor reads
+    //         the cell.
+    let object = unsafe {
+        cell::allocate_with(heap, allocator, |cell: NonNull<T>| {
+            // SAFETY: A NodeCell has no size, so the uninitialized storage is one.
+            make(compress(cell.cast::<NodeCell>().as_ref()))
+        })
+    };
+    // SAFETY: The new node is live, and the caller holds it on the stack.
+    unsafe { NodeRef::from_cell_unchecked(object.cast()) }
+}
+
+/// Implements the RustCell of an object type.
+macro_rules! node_object {
+    ($object:ident, $name:literal) => {
+        // SAFETY: The object is #[repr(C)], starts with the header of its cell, which its WrappablePrefix lays out, and
+        //         is the size and alignment of the C++ class, which fits a cell.
+        unsafe impl RustCell for $object {
+            const NAME: &'static str = $name;
+        }
+    };
+}
+
+/// A whole DOM::Text.
+/// https://dom.spec.whatwg.org/#interface-text
+#[derive(Trace)]
+#[repr(C)]
+pub struct TextObject {
+    text: TextPrefix,
+}
+
+node_object!(TextObject, "Text");
+
+static TEXT_TYPE_INFO: CellTypeInfo = character_data_type_info_of::<TextObject>();
+
+// SAFETY: The object starts with its NodePrefix.
+unsafe impl NodeObject for TextObject {
+    const TYPE_INFO: &'static CellTypeInfo = &TEXT_TYPE_INFO;
+}
+
+impl Drop for TextObject {
+    fn drop(&mut self) {
+        // SAFETY: LibGC destroys the object once, and nothing reads it after this.
+        unsafe {
+            release_wrapper(self);
+            drop(self.text.character_data.core.take_data());
+        }
+    }
+}
+
+/// A whole DOM::CDATASection, which is a Text node with a class of its own.
+/// https://dom.spec.whatwg.org/#interface-cdatasection
+#[derive(Trace)]
+#[repr(C)]
+pub struct CDATASectionObject {
+    text: TextPrefix,
+}
+
+node_object!(CDATASectionObject, "CDATASection");
+
+static CDATA_SECTION_TYPE_INFO: CellTypeInfo = character_data_type_info_of::<CDATASectionObject>();
+
+// SAFETY: The object starts with its NodePrefix.
+unsafe impl NodeObject for CDATASectionObject {
+    const TYPE_INFO: &'static CellTypeInfo = &CDATA_SECTION_TYPE_INFO;
+}
+
+impl Drop for CDATASectionObject {
+    fn drop(&mut self) {
+        // SAFETY: LibGC destroys the object once, and nothing reads it after this.
+        unsafe {
+            release_wrapper(self);
+            drop(self.text.character_data.core.take_data());
+        }
+    }
+}
+
+/// A whole DOM::Comment.
+/// https://dom.spec.whatwg.org/#interface-comment
+#[derive(Trace)]
+#[repr(C)]
+pub struct CommentObject {
+    character_data: CharacterDataPrefix,
+}
+
+node_object!(CommentObject, "Comment");
+
+static COMMENT_TYPE_INFO: CellTypeInfo = character_data_type_info_of::<CommentObject>();
+
+// SAFETY: The object starts with its NodePrefix.
+unsafe impl NodeObject for CommentObject {
+    const TYPE_INFO: &'static CellTypeInfo = &COMMENT_TYPE_INFO;
+}
+
+impl Drop for CommentObject {
+    fn drop(&mut self) {
+        // SAFETY: LibGC destroys the object once, and nothing reads it after this.
+        unsafe {
+            release_wrapper(self);
+            drop(self.character_data.core.take_data());
+        }
+    }
+}
+
+/// A whole DOM::ProcessingInstruction.
+/// https://dom.spec.whatwg.org/#interface-processinginstruction
+#[derive(Trace)]
+#[repr(C)]
+pub struct ProcessingInstructionObject {
+    character_data: CharacterDataPrefix,
+    pub(super) core: ProcessingInstructionCore,
+}
+
+node_object!(ProcessingInstructionObject, "ProcessingInstruction");
+
+static PROCESSING_INSTRUCTION_TYPE_INFO: CellTypeInfo = character_data_type_info_of::<ProcessingInstructionObject>();
+
+// SAFETY: The object starts with its NodePrefix.
+unsafe impl NodeObject for ProcessingInstructionObject {
+    const TYPE_INFO: &'static CellTypeInfo = &PROCESSING_INSTRUCTION_TYPE_INFO;
+}
+
+impl Drop for ProcessingInstructionObject {
+    fn drop(&mut self) {
+        // SAFETY: LibGC destroys the object once, and nothing reads it after this.
+        unsafe {
+            release_wrapper(self);
+            drop(self.character_data.core.take_data());
+            self.core.release();
+        }
+    }
+}
+
+/// A whole DOM::DocumentType.
+/// https://dom.spec.whatwg.org/#interface-documenttype
+#[derive(Trace)]
+#[repr(C)]
+pub struct DocumentTypeObject {
+    node: NodePrefix,
+    pub(super) core: DocumentTypeCore,
+}
+
+node_object!(DocumentTypeObject, "DocumentType");
+
+static DOCUMENT_TYPE_TYPE_INFO: CellTypeInfo = type_info_of::<DocumentTypeObject>();
+
+// SAFETY: The object starts with its NodePrefix.
+unsafe impl NodeObject for DocumentTypeObject {
+    const TYPE_INFO: &'static CellTypeInfo = &DOCUMENT_TYPE_TYPE_INFO;
+}
+
+impl Drop for DocumentTypeObject {
+    fn drop(&mut self) {
+        // SAFETY: LibGC destroys the object once, and nothing reads it after this.
+        unsafe {
+            release_wrapper(self);
+            self.core.release();
+        }
+    }
+}
+
+/// A whole DOM::Attr.
+/// https://dom.spec.whatwg.org/#interface-attr
+#[derive(Trace)]
+#[repr(C)]
+pub struct AttrObject {
+    node: NodePrefix,
+    pub(super) core: AttrCore,
+}
+
+node_object!(AttrObject, "Attr");
+
+static ATTR_TYPE_INFO: CellTypeInfo = type_info_of::<AttrObject>();
+
+// SAFETY: The object starts with its NodePrefix.
+unsafe impl NodeObject for AttrObject {
+    const TYPE_INFO: &'static CellTypeInfo = &ATTR_TYPE_INFO;
+}
+
+impl Drop for AttrObject {
+    fn drop(&mut self) {
+        // SAFETY: LibGC destroys the object once, on the main thread, and nothing reads it after this.
+        unsafe {
+            release_wrapper(self);
+            self.core.release(&mut main_thread());
+        }
+    }
+}
+
+/// A whole DOM::DocumentFragment.
+/// https://dom.spec.whatwg.org/#interface-documentfragment
+#[derive(Trace)]
+#[repr(C)]
+pub struct DocumentFragmentObject {
+    document_fragment: DocumentFragmentPrefix,
+}
+
+node_object!(DocumentFragmentObject, "DocumentFragment");
+
+static DOCUMENT_FRAGMENT_TYPE_INFO: CellTypeInfo = type_info_of::<DocumentFragmentObject>();
+
+// SAFETY: The object starts with its NodePrefix.
+unsafe impl NodeObject for DocumentFragmentObject {
+    const TYPE_INFO: &'static CellTypeInfo = &DOCUMENT_FRAGMENT_TYPE_INFO;
+}
+
+impl Drop for DocumentFragmentObject {
+    fn drop(&mut self) {
+        // SAFETY: LibGC destroys the object once, and nothing reads it after this. The fields Rust defines of a fragment
+        //         hold nothing to release.
+        unsafe { release_wrapper(self) }
+    }
+}
+
+/// A whole DOM::ShadowRoot.
+/// https://dom.spec.whatwg.org/#interface-shadowroot
+#[derive(Trace)]
+#[repr(C)]
+pub struct ShadowRootObject {
+    shadow_root: ShadowRootPrefix,
+}
+
+node_object!(ShadowRootObject, "ShadowRoot");
+
+static SHADOW_ROOT_TYPE_INFO: CellTypeInfo = CellTypeInfo {
+    finalize: Some(finalize_shadow_root),
+    ..type_info_of::<ShadowRootObject>()
+};
+
+// SAFETY: The object starts with its NodePrefix, and is larger than DOM::ShadowRoot, whose shell has no members.
+unsafe impl NodeObject for ShadowRootObject {
+    const TYPE_INFO: &'static CellTypeInfo = &SHADOW_ROOT_TYPE_INFO;
+}
+
+/// # Safety
+///
+/// Only LibGC calls it, with a dead shadow root.
+unsafe extern "C" fn finalize_shadow_root(cell: *mut c_void) {
+    // SAFETY: Guaranteed by the caller. The finalizers of all dead cells run before any of them is destroyed, so the
+    //         document of the shadow root can still be read.
+    unsafe {
+        finalize_node_object(cell);
+        shadow_root::finalize(NodeRef::from_cell_unchecked(NonNull::new_unchecked(cell).cast()));
+    }
+}
+
+impl Drop for ShadowRootObject {
+    fn drop(&mut self) {
+        // SAFETY: LibGC destroys the object once, on the main thread, and nothing reads it after this.
+        unsafe {
+            release_wrapper(self);
+            self.shadow_root.core.release(&mut main_thread());
+        }
+    }
+}
+
+/// The copy of `node` that "clone a single node" makes given `document`, where `node` is of a class whose objects Rust
+/// defines, or none for a node of any other class. The node is no element, and its class runs no cloning steps, so the
+/// copy is also what steps 2 and 3 of "clone a node" make of it.
+/// https://dom.spec.whatwg.org/#clone-a-single-node
+pub(super) fn clone_single_node(main_thread: &mut MainThread<'_>, document: NodeRef, node: NodeRef) -> Option<NodeRef> {
+    // 4. Otherwise, set copy to the result of creating a node that implements the same interfaces as node, given
+    //    document.
+    // 5. Fulfill these additional requirements, switching on the interface node implements:
+    // 8. Set copy's node document to document.
+    // NB: Each copy is made with document as its node document.
+    let copy = match node.class_id() {
+        // -> DocumentType
+        NodeClassId::DocumentType => {
+            // Set copy's name, public ID, and system ID to those of node.
+            let core = node.document_type_core().expect("the node is a doctype");
+            let (name, public_id, system_id) = (
+                core.name().to_fly_string(),
+                core.public_id().to_utf16_string(),
+                core.system_id().to_utf16_string(),
+            );
+            create_document_type(main_thread, document, name, public_id, system_id)
+        }
+        // -> Text
+        NodeClassId::Text => {
+            // Set copy's data to that of node.
+            let data = node.read(main_thread).data().to_utf16_string();
+            create_text(main_thread, document, data)
+        }
+        // NB: A CDATASection node is a Text node, whose copy is one too.
+        NodeClassId::CDATASection => {
+            let data = node.read(main_thread).data().to_utf16_string();
+            create_cdata_section(main_thread, document, data)
+        }
+        // -> Comment
+        NodeClassId::Comment => {
+            // Set copy's data to that of node.
+            let data = node.read(main_thread).data().to_utf16_string();
+            create_comment(main_thread, document, data)
+        }
+        // -> ProcessingInstruction
+        NodeClassId::ProcessingInstruction => {
+            // Set copy's target and data to those of node.
+            let target = node
+                .processing_instruction_core()
+                .expect("the node is a processing instruction")
+                .target()
+                .to_fly_string();
+            let data = node.read(main_thread).data().to_utf16_string();
+            create_processing_instruction(main_thread, document, data, target)
+        }
+        // -> Attr
+        NodeClassId::Attr => {
+            // Set copy's namespace, namespace prefix, local name, and value to those of node.
+            let core = node.attr_core().expect("the node is an Attr node");
+            let name = attributes::hold_qualified_name(core.qualified_name().parts());
+            let value = attr_value(main_thread, core);
+            create_attr(main_thread, document, name, value, None)
+        }
+        // -> Otherwise
+        //    Do nothing.
+        NodeClassId::DocumentFragment => create_document_fragment(main_thread, document),
+        _ => return None,
+    };
+
+    // 9. Return copy.
+    Some(copy)
+}
+
+/// The prefix of a new Text node of the class `class_id`, whose C++ class has the vtable pointer of `words`.
+#[inline(always)]
+fn text_prefix(
+    words: CxxWords,
+    class_id: NodeClassId,
+    node_type: NodeType,
+    node: NodePointer,
+    document: NodePointer,
+    data: ak::Utf16String,
+) -> TextPrefix {
+    TextPrefix::new(CharacterDataPrefix {
+        node: NodePrefix::new(words, class_id, node_type, node, document),
+        core: CharacterDataCore::new(data),
+    })
+}
+
+/// A new Text node with the data `data` in the node document of `context`.
+pub(crate) fn create_text(main_thread: &mut MainThread<'_>, context: NodeRef, data: ak::Utf16String) -> NodeRef {
+    create_text_with_links(main_thread, context, data, None, |_| {})
+}
+
+/// A new Text node with the data `data` and no parent, for the fragment parser that allocates from `allocator`.
+pub(crate) fn create_text_for_parser(
+    main_thread: &mut MainThread<'_>,
+    allocator: &ParserAllocations<'_>,
+    data: ak::Utf16String,
+) -> NodeRef {
+    create_text_with_links(main_thread, *allocator.document, data, Some(allocator), |_| {})
+}
+
+/// The counters and local free lists the fragment parser allocates from. The list
+/// for Text is shared by the whole fragment. Each tag has its own element list.
+pub(crate) struct ParserAllocations<'a> {
+    document: &'a NodeRef,
+    objects: &'static NodeObjects,
+    info: cell::InlineAllocationInfo,
+    text_free_list: Option<NonNull<c_void>>,
+    used_local_cells: core::cell::Cell<bool>,
+}
+
+impl<'a> ParserAllocations<'a> {
+    pub(crate) fn new(document: &'a NodeRef) -> Self {
+        let objects = node_objects();
+        let heap = NonNull::new(document.document_core().heap()).expect("the document has a heap");
+        // SAFETY: The document keeps its heap alive, and the Text allocator lives for the process.
+        let local = unsafe { capi::gc_heap_allocator_local_free_list(heap.as_ptr(), objects.text.as_raw()) };
+        let info = cell::InlineAllocationInfo::new(heap, &objects.gc_layout);
+        Self {
+            document,
+            objects,
+            info,
+            text_free_list: NonNull::new(local),
+            used_local_cells: core::cell::Cell::new(false),
+        }
+    }
+
+    pub(crate) fn finish(self, _main_thread: &mut MainThread<'_>) {
+        if self.used_local_cells.get() {
+            // SAFETY: The document keeps the heap alive and all nodes in the fragment are initialized.
+            unsafe { capi::gc_heap_finish_local_allocations(self.document.document_core().heap()) };
+        }
+    }
+
+    pub(super) fn local_free_list(&self, allocator: &'static Allocator) -> Option<NonNull<c_void>> {
+        // SAFETY: As above, both the heap and the allocator outlive this fragment.
+        NonNull::new(unsafe {
+            capi::gc_heap_allocator_local_free_list(self.document.document_core().heap(), allocator.as_raw())
+        })
+    }
+
+    /// # Safety
+    ///
+    /// The list must belong to `allocator` on this heap and hand out cells of
+    /// `cell_size` bytes starting with a T. As with allocate(), the caller must
+    /// finish constructing the object before the next allocation.
+    #[inline]
+    pub(super) unsafe fn allocate<T: RustCell>(
+        &self,
+        main_thread: &mut MainThread<'_>,
+        allocator: &Allocator,
+        local: NonNull<c_void>,
+        cell_size: usize,
+        make: impl FnOnce(NodePointer) -> T,
+    ) -> NodeRef {
+        // SAFETY: Guaranteed by the caller.
+        if let Some(storage) = unsafe { self.info.take_from_local_free_list(local, cell_size, true) } {
+            self.used_local_cells.set(true);
+            // SAFETY: As in allocate(), NodeCell has no size and make neither reads the cell nor allocates.
+            unsafe {
+                let cell = storage.cast::<NodeCell>();
+                storage.cast::<T>().write(make(compress(cell.as_ref())));
+                return NodeRef::from_cell_unchecked(cell);
+            }
+        }
+        allocate(main_thread, *self.document, allocator, make)
+    }
+}
+
+/// Initialize the new node's links before publishing it. The caller must update any links
+/// from existing nodes immediately after allocation.
+#[inline]
+pub(super) fn create_text_with_links(
+    main_thread: &mut MainThread<'_>,
+    context: NodeRef,
+    data: ak::Utf16String,
+    parser_allocator: Option<&ParserAllocations<'_>>,
+    initialize_links: impl FnOnce(&mut super::node_core::NodeCore),
+) -> NodeRef {
+    let objects = parser_allocator.map_or_else(node_objects, |allocator| allocator.objects);
+    // OPTIMIZATION: The node document is already a compressed pointer, even for
+    //               the document itself. Use it as is when initializing a new node.
+    let document_pointer = context.core().document();
+    let make = |node| {
+        let mut text = text_prefix(
+            objects.node_words,
+            NodeClassId::Text,
+            NodeType::TEXT_NODE,
+            node,
+            document_pointer,
+            data,
+        );
+        initialize_links(&mut text.character_data.node.core);
+        TextObject { text }
+    };
+    if let Some(allocator) = parser_allocator
+        && let Some(local) = allocator.text_free_list
+    {
+        debug_assert!(context.document() == *allocator.document);
+        // SAFETY: The list belongs to this document's heap and hands out Text objects.
+        return unsafe { allocator.allocate(main_thread, &objects.text, local, size_of::<TextObject>(), make) };
+    }
+    allocate(main_thread, context, &objects.text, make)
+}
+
+/// A new CDATASection node with the node document `document` and the data `data`.
+pub(crate) fn create_cdata_section(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    data: ak::Utf16String,
+) -> NodeRef {
+    let objects = node_objects();
+    let document_pointer = document.core().document();
+    allocate(main_thread, document, &objects.cdata_section, |node| {
+        CDATASectionObject {
+            text: text_prefix(
+                objects.node_words,
+                NodeClassId::CDATASection,
+                NodeType::CDATA_SECTION_NODE,
+                node,
+                document_pointer,
+                data,
+            ),
+        }
+    })
+}
+
+/// A new Comment node with the node document `document` and the data `data`.
+pub(crate) fn create_comment(main_thread: &mut MainThread<'_>, document: NodeRef, data: ak::Utf16String) -> NodeRef {
+    let objects = node_objects();
+    let document_pointer = document.core().document();
+    allocate(main_thread, document, &objects.comment, |node| CommentObject {
+        character_data: CharacterDataPrefix {
+            node: NodePrefix::new(
+                objects.node_words,
+                NodeClassId::Comment,
+                NodeType::COMMENT_NODE,
+                node,
+                document_pointer,
+            ),
+            core: CharacterDataCore::new(data),
+        },
+    })
+}
+
+/// A new ProcessingInstruction node with the node document `document`, the data `data` and the target `target`.
+pub(crate) fn create_processing_instruction(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    data: ak::Utf16String,
+    target: ak::Utf16FlyString,
+) -> NodeRef {
+    let objects = node_objects();
+    let document_pointer = document.core().document();
+    allocate(main_thread, document, &objects.processing_instruction, |node| {
+        ProcessingInstructionObject {
+            character_data: CharacterDataPrefix {
+                node: NodePrefix::new(
+                    objects.node_words,
+                    NodeClassId::ProcessingInstruction,
+                    NodeType::PROCESSING_INSTRUCTION_NODE,
+                    node,
+                    document_pointer,
+                ),
+                core: CharacterDataCore::new(data),
+            },
+            core: ProcessingInstructionCore::new(target),
+        }
+    })
+}
+
+/// A new DocumentType node with the node document `document`, and the name, public ID and system ID given.
+pub(crate) fn create_document_type(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    name: ak::Utf16FlyString,
+    public_id: ak::Utf16String,
+    system_id: ak::Utf16String,
+) -> NodeRef {
+    let objects = node_objects();
+    let document_pointer = document.core().document();
+    allocate(main_thread, document, &objects.document_type, |node| {
+        DocumentTypeObject {
+            node: NodePrefix::new(
+                objects.node_words,
+                NodeClassId::DocumentType,
+                NodeType::DOCUMENT_TYPE_NODE,
+                node,
+                document_pointer,
+            ),
+            core: DocumentTypeCore::new(name, public_id, system_id),
+        }
+    })
+}
+
+/// A new Attr node with the node document `document`, named `name`, with the value `value` and the element
+/// `owner_element`, whose references pass to it.
+pub(super) fn create_attr(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    name: NonNull<QualifiedNameImpl>,
+    value: ak::Utf16String,
+    owner_element: Option<NodePointer>,
+) -> NodeRef {
+    let objects = node_objects();
+    let document_pointer = document.core().document();
+    allocate(main_thread, document, &objects.attr, |node| AttrObject {
+        node: NodePrefix::new(
+            objects.node_words,
+            NodeClassId::Attr,
+            NodeType::ATTRIBUTE_NODE,
+            node,
+            document_pointer,
+        ),
+        core: AttrCore::new(name, value, owner_element),
+    })
+}
+
+/// A new DocumentFragment node with the node document `document`, which has no host.
+pub(crate) fn create_document_fragment(main_thread: &mut MainThread<'_>, document: NodeRef) -> NodeRef {
+    let objects = node_objects();
+    let document_pointer = document.core().document();
+    allocate(main_thread, document, &objects.document_fragment, |node| {
+        DocumentFragmentObject {
+            document_fragment: DocumentFragmentPrefix {
+                parent_node: ParentNodePrefix::new(NodePrefix::new(
+                    objects.node_words,
+                    NodeClassId::DocumentFragment,
+                    NodeType::DOCUMENT_FRAGMENT_NODE,
+                    node,
+                    document_pointer,
+                )),
+                tree_versions: TreeVersions::new(),
+                core: DocumentFragmentCore::new(),
+            },
+        }
+    })
+}
+
+/// A new shadow root with the node document `document` and the host `host`, which is closed if `closed`.
+pub(super) fn create_shadow_root(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    host: NodeRef,
+    closed: bool,
+) -> NodeRef {
+    let objects = node_objects();
+    let document_pointer = document.core().document();
+    let host_pointer = host.pointer();
+    let shadow_root = allocate(main_thread, document, &objects.shadow_root, |node| {
+        let node_prefix = NodePrefix::new(
+            objects.node_words,
+            NodeClassId::ShadowRoot,
+            NodeType::DOCUMENT_FRAGMENT_NODE,
+            node,
+            document_pointer,
+        );
+        if closed {
+            node_prefix.core.set_initial_flags(NODE_IS_CLOSED_SHADOW_ROOT);
+        }
+        ShadowRootObject {
+            shadow_root: ShadowRootPrefix {
+                document_fragment: DocumentFragmentPrefix {
+                    parent_node: ParentNodePrefix::new(node_prefix),
+                    tree_versions: TreeVersions::new(),
+                    core: DocumentFragmentCore::with_host(host_pointer),
+                },
+                core: ShadowRootCore::new(),
+            },
+        }
+    });
+    shadow_root::register(document, shadow_root);
+    shadow_root
+}
+
+/// The prefix of a new document of the class `class_id` with the URL `url`, which is connected and its own node
+/// document, allocated in the heap of `relevant_global_event_target`, over which C++ then constructs the payload, as
+/// DOM::Document::allocate() does.
+fn create_document(
+    _main_thread: &mut MainThread<'_>,
+    class_id: NodeClassId,
+    relevant_global_event_target: EventTargetRef,
+    url: Url,
+) -> NonNull<NodeCell> {
+    let objects = node_objects();
+    assert!(class_id.is_a(NodeClassId::Document));
+    // NB: The constructor of DOM::Document writes the vtable pointer.
+    let words = CxxWords {
+        vtable: 0,
+        null_weak_impl: objects.null_weak_impl,
+    };
+    // SAFETY: The target is live, and its heap is that of the main thread, whose token the caller holds.
+    let heap = unsafe { cell::heap_of(NonNull::from(relevant_global_event_target.cell()).cast::<c_void>()) };
+    // SAFETY: The allocator is one of documents, whose objects start with a DocumentObject. The target, which is
+    //         held on the stack, outlives a collection the allocation runs, and the closure neither allocates
+    //         nor reads the cell.
+    let object = unsafe {
+        cell::allocate_with(heap, &objects.document, |cell: NonNull<DocumentObject>| {
+            // SAFETY: A NodeCell has no size, so the uninitialized storage is one.
+            let node = compress(cell.cast::<NodeCell>().as_ref());
+            // NB: A document is its own node document, and its own shadow-including root, so it is always connected.
+            let node_prefix = NodePrefix::new(words, class_id, NodeType::DOCUMENT_NODE, node, node);
+            node_prefix.core.set_initial_flags(NODE_IS_CONNECTED);
+            DocumentObject {
+                document: DocumentPrefix::new(
+                    ParentNodePrefix::new(node_prefix),
+                    heap,
+                    EventTargetMember::new(Some(relevant_global_event_target)),
+                    url,
+                ),
+            }
+        })
+    };
+    object.cast()
+}
+
+/// The prefix of a new document of the class `class_id` with the URL `url`, allocated in the heap of its relevant
+/// global object `relevant_global_event_target`, for DOM::Document::allocate(), which then constructs the payload over
+/// it.
+///
+/// # Safety
+///
+/// The caller must lend `url` for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_create_document(
+    class_id: NodeClassId,
+    relevant_global_event_target: EntryEventTarget<'_>,
+    url: &RustUrl,
+) -> NonNull<NodeCell> {
+    let (mut main_thread, relevant_global_event_target) = relevant_global_event_target.enter();
+    // SAFETY: Guaranteed by the caller.
+    let url = unsafe { url.to_url() };
+    let document = create_document(&mut main_thread, class_id, relevant_global_event_target, url);
+    // SAFETY: The document is the live one just made.
+    register_document(NodeRef::from_cell(unsafe { document.as_ref() }, &main_thread));
+    document
+}
+
+// NB: The C++ classes assert that they have the sizes and alignments of these.
+const _: () = assert!(size_of::<TextObject>() == 104 && align_of::<TextObject>() == 8);
+const _: () = assert!(size_of::<CDATASectionObject>() == 104 && align_of::<CDATASectionObject>() == 8);
+const _: () = assert!(size_of::<CommentObject>() == 104 && align_of::<CommentObject>() == 8);
+const _: () =
+    assert!(size_of::<ProcessingInstructionObject>() == 112 && align_of::<ProcessingInstructionObject>() == 8);
+const _: () = assert!(size_of::<DocumentTypeObject>() == 120 && align_of::<DocumentTypeObject>() == 8);
+const _: () = assert!(size_of::<AttrObject>() == 120 && align_of::<AttrObject>() == 8);
+const _: () = assert!(size_of::<DocumentFragmentObject>() == 120 && align_of::<DocumentFragmentObject>() == 8);
+const _: () = assert!(size_of::<ShadowRootObject>() == 216 && align_of::<ShadowRootObject>() == 8);
+const _: () = assert!(size_of::<DocumentObject>() == size_of::<DocumentPrefix>() && align_of::<DocumentObject>() == 8);

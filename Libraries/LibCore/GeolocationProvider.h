@@ -12,6 +12,7 @@
 #include <AK/Optional.h>
 #include <AK/String.h>
 #include <LibCore/Export.h>
+#include <LibCore/GeolocationAuthorization.h>
 
 namespace Core {
 
@@ -55,6 +56,16 @@ public:
     virtual void cancel_current_position_request(RequestId) = 0;
     virtual ErrorOr<WatchId, GeolocationError> start_watching_position(SuccessCallback on_success, ErrorCallback on_error) = 0;
     virtual void stop_watching_position(WatchId) = 0;
+
+    virtual GeolocationAuthorization authorization() const { return GeolocationAuthorization::Unknown; }
+    Function<void()> on_authorization_change;
+
+    // Called with true right before the system may ask the user if the browser gets the location, and with false after.
+    Function<void(bool is_asking_user)> on_system_prompt_change;
+
+    // Says if the system may ask the user now, although no page has just asked for the location. A provider that tries
+    // again on its own, and can't rule out such a question, waits for as long as this says no.
+    Function<bool()> may_ask_user_unprompted;
 };
 
 }
