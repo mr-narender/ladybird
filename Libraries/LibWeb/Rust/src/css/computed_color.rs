@@ -1,0 +1,29 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+use crate::css::color_resolution::{ColorResolutionInput, Rgba};
+use crate::css::computed_value_types::{InheritedTextValues, InheritedUIValues};
+use crate::css::computed_value_views::ComputedValuesView;
+
+/// What a color resolves against in a computed style: the used color-scheme picks `light-dark()`
+/// branches and system colors, and the computed `color` is what `currentcolor` names. A missing group
+/// leaves its part unset. The values resolved here are absolutized, so no length context is needed.
+pub(crate) fn for_style_groups<'a>(
+    inherited_ui_values: Option<&'a InheritedUIValues>,
+    inherited_text_values: Option<&'a InheritedTextValues>,
+) -> ColorResolutionInput<'a> {
+    ColorResolutionInput {
+        scheme: inherited_ui_values.map(|values| values.color_scheme),
+        current_color: inherited_text_values.map(|values| Rgba::from_packed(values.color)),
+        current_color_value: inherited_text_values.and_then(|values| values.color_style_value.optional_data()),
+        length: None,
+        channels: None,
+    }
+}
+
+pub(crate) fn for_style(style: ComputedValuesView<'_>) -> ColorResolutionInput<'_> {
+    for_style_groups(Some(style.inherited_ui()), Some(style.inherited_text()))
+}

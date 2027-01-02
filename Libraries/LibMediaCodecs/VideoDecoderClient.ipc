@@ -1,0 +1,16 @@
+#include <LibMediaCodecs/DecoderError.h>
+#include <LibMediaCodecs/VideoFrameMetadata.h>
+#include <LibMediaCodecs/VideoFramePixels.h>
+#include <LibMediaCodecs/VideoSurface.h>
+
+endpoint VideoDecoderClient
+{
+    // Sent before the frames decoded under the new name, such as when a new format moves decoding to software.
+    decoder_renamed(u64 decoder_id, String name) =|
+    frame_decoded(u64 decoder_id, u32 generation, u64 frame_id, Media::VideoFrameMetadata metadata, Media::VideoFramePixels pixels) =|
+    any_decode_in_progress_changed(u64 decoder_id, bool any_decode_is_in_progress) =|
+    decoder_failed(u64 decoder_id, u32 generation, Media::DecoderError error) =|
+    // Every slot the decoder can output into is held by the client, so it waits for one to be released. Anything the
+    // decoder reports after this means it is no longer waiting.
+    decoder_waiting_for_storage(u64 decoder_id, u32 generation) =|
+}

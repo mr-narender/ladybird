@@ -7,9 +7,9 @@
 #pragma once
 
 #include <AK/Optional.h>
+#include <AK/String.h>
 #include <AK/StringView.h>
 #include <AK/Time.h>
-#include <LibIPC/Forward.h>
 
 namespace HTTP::HSTS {
 
@@ -24,14 +24,9 @@ struct ParsedHSTSPolicy {
 
 Optional<ParsedHSTSPolicy> parse_header(StringView header_value);
 
-}
-
-namespace IPC {
-
-template<>
-ErrorOr<void> encode(Encoder&, HTTP::HSTS::ParsedHSTSPolicy const&);
-
-template<>
-ErrorOr<HTTP::HSTS::ParsedHSTSPolicy> decode(Decoder&);
+// The form in which domain names are compared: in lowercase, and without the dot that ends a fully qualified name.
+String canonicalize_domain_name(StringView);
 
 }
+
+#include <LibHTTP/HSTS/ParsedHSTSPolicyCodecs.h>

@@ -169,27 +169,10 @@ public:
         return { this->m_values, min(size(), length) };
     }
 
-    [[nodiscard]] Span align_to(size_t alignment) const
-    {
-        auto* start = reinterpret_cast<T*>(align_up_to((FlatPtr)data(), alignment));
-        auto* end = reinterpret_cast<T*>(align_down_to((FlatPtr)(data() + size()), alignment));
-        if (end < start)
-            return {};
-        size_t length = end - start;
-        return { start, length };
-    }
-
     [[nodiscard]] ALWAYS_INLINE constexpr T* offset(size_t start) const
     {
         VERIFY(start < this->m_size);
         return this->m_values + start;
-    }
-
-    ALWAYS_INLINE constexpr void overwrite(size_t offset, void const* data, size_t data_size)
-    {
-        // make sure we're not told to write past the end
-        VERIFY(offset + data_size <= size() * sizeof(T));
-        TypedTransfer<T>::copy(this->data() + offset, static_cast<T const*>(data), data_size / sizeof(T));
     }
 
     ALWAYS_INLINE constexpr size_t copy_to(Span<RemoveConst<T>> other) const
@@ -238,18 +221,6 @@ public:
         return TypedTransfer<T>::compare(offset_pointer(size() - other.size()), other.data(), other.size());
     }
 
-    [[nodiscard]] constexpr size_t matching_prefix_length(ReadonlySpan<T> other) const
-    {
-        auto maximum_length = min(size(), other.size());
-
-        for (size_t i = 0; i < maximum_length; i++) {
-            if (data()[i] != other.data()[i])
-                return i;
-        }
-
-        return maximum_length;
-    }
-
     [[nodiscard]] ALWAYS_INLINE constexpr T const& at(size_t index) const
     {
         VERIFY(index < this->m_size);
@@ -285,12 +256,6 @@ public:
     [[nodiscard]] ALWAYS_INLINE constexpr T const& operator[](size_t index) const
     {
         return at(index);
-    }
-
-    void reverse()
-    {
-        for (size_t i = 0; i < size() / 2; ++i)
-            AK::swap(at(i), at(size() - i - 1));
     }
 
     [[nodiscard]] ALWAYS_INLINE constexpr T& operator[](size_t index)
@@ -348,17 +313,6 @@ public:
     }
 
     template<typename TUnaryPredicate>
-    Optional<T&> last_matching(TUnaryPredicate const& predicate)
-    {
-        for (ssize_t i = size() - 1; i >= 0; --i) {
-            if (predicate(at(i))) {
-                return at(i);
-            }
-        }
-        return {};
-    }
-
-    template<typename TUnaryPredicate>
     Optional<T&> first_matching(TUnaryPredicate const& predicate)
     {
         for (size_t i = 0; i < size(); ++i) {
@@ -390,16 +344,6 @@ public:
 
 template<typename T>
 struct Traits<Span<T>> : public DefaultTraits<Span<T>> {
-    static unsigned hash(Span<T> const& span)
-    {
-        unsigned hash = 0;
-        for (auto const& value : span) {
-            auto value_hash = Traits<T>::hash(value);
-            hash = pair_int_hash(hash, value_hash);
-        }
-        return hash;
-    }
-
     constexpr static bool is_trivial() { return true; }
 };
 
@@ -409,20 +353,6 @@ using ReadonlySpan = Span<T const>;
 using ReadonlyBytes = ReadonlySpan<u8>;
 using Bytes = Span<u8>;
 
-template<typename T>
-requires(IsTrivial<T>)
-ReadonlyBytes to_readonly_bytes(Span<T> span)
-{
-    return span.template reinterpret<u8 const>();
-}
-
-template<typename T>
-requires(IsTrivial<T> && !IsConst<T>)
-Bytes to_bytes(Span<T> span)
-{
-    return span.template reinterpret<u8>();
-}
-
 }
 
 #if USING_AK_GLOBALLY
@@ -430,6 +360,4 @@ using AK::Bytes;
 using AK::ReadonlyBytes;
 using AK::ReadonlySpan;
 using AK::Span;
-using AK::to_bytes;
-using AK::to_readonly_bytes;
 #endif

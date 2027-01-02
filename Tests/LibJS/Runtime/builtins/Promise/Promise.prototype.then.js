@@ -194,6 +194,34 @@ describe("normal behavior", () => {
         expect(sequence).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
     });
 
+    test("a reaction cannot resolve its own result, even after its prototype changes", () => {
+        const { promise, resolve } = Promise.withResolvers();
+        const result = promise.then(() => result);
+        let reason;
+        result.catch(error => {
+            reason = error;
+        });
+        Object.setPrototypeOf(result, null);
+        resolve();
+        runQueuedPromiseJobs();
+        expect(reason).toBeInstanceOf(TypeError);
+    });
+
+    test("pending and queued reactions keep their result promises alive", () => {
+        const { promise, resolve } = Promise.withResolvers();
+        let value;
+        promise
+            .then(x => x + 1)
+            .then(x => {
+                value = x;
+            });
+        gc();
+        resolve(41);
+        gc();
+        runQueuedPromiseJobs();
+        expect(value).toBe(42);
+    });
+
     test("PromiseCapability with throwing resolve function", () => {
         class PromiseLike {
             constructor(executor) {
@@ -219,5 +247,41 @@ describe("normal behavior", () => {
         // If we survive this, the exception has been silently ignored
         resolvePromise();
         runQueuedPromiseJobs();
+    });
+
+    test("reactions of a pending promise run in the order they were added", () => {
+        for (const settle of ["resolve", "reject"]) {
+            const log = [];
+            let functions;
+            const promise = new Promise((resolve, reject) => {
+                functions = { resolve, reject };
+            });
+            for (let i = 0; i < 4; ++i) {
+                promise.then(
+                    () => log.push(`fulfilled ${i}`),
+                    () => log.push(`rejected ${i}`)
+                );
+            }
+            functions[settle]();
+            promise.then(
+                () => log.push("fulfilled after"),
+                () => log.push("rejected after")
+            );
+            runQueuedPromiseJobs();
+            const state = settle === "resolve" ? "fulfilled" : "rejected";
+            expect(log).toEqual([`${state} 0`, `${state} 1`, `${state} 2`, `${state} 3`, `${state} after`]);
+        }
+    });
+
+    test("a reaction with only one handler passes the other settlement on", () => {
+        const log = [];
+        Promise.reject(1)
+            .then(() => log.push("skipped"))
+            .then(undefined, reason => log.push(`rejected ${reason}`));
+        Promise.resolve(2)
+            .then(undefined, () => log.push("skipped"))
+            .then(value => log.push(`fulfilled ${value}`));
+        runQueuedPromiseJobs();
+        expect(log).toEqual(["rejected 1", "fulfilled 2"]);
     });
 });

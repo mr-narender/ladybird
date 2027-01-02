@@ -6,12 +6,11 @@
 
 #pragma once
 
+#include <AK/JsonValue.h>
 #include <AK/Span.h>
 #include <AK/Types.h>
 #include <AK/Utf16String.h>
 #include <AK/Vector.h>
-#include <LibIPC/Forward.h>
-#include <LibWebCommon/Export.h>
 #include <LibWebCommon/HTML/Scripting/ScriptRegistryTypes.h>
 
 namespace WebView {
@@ -55,6 +54,17 @@ struct DebuggerValue {
     Utf16String text;
     u64 object_id { 0 };
     String object_class;
+
+    // The fields an object's grip has beyond its type, actor, and class: its preview, e.g. An object inside them is
+    // named by an objectId field, rather than an actor.
+    JsonValue grip_fields;
+};
+
+// Whether the debugger's paused state holds an object, so it's gone once the debugger resumes, or the console does, so
+// it stays until the page navigates.
+enum class DebuggerObjectScope : u8 {
+    Pause,
+    Console,
 };
 
 struct DebuggerBinding {
@@ -81,6 +91,8 @@ struct DebuggerObjectProperties {
 struct DebuggerEvaluationResult {
     DebuggerValue value;
     bool is_throw { false };
+    // The text of what was thrown, such as "TypeError: x is not a function".
+    Optional<Utf16String> exception_message {};
 };
 
 enum class DebuggerEnvironmentType : u8 {
@@ -217,90 +229,4 @@ struct DebuggerPause {
 
 }
 
-namespace IPC {
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::DebuggerConfiguration const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::DebuggerConfiguration> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::DebuggerValue const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::DebuggerValue> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::DebuggerBinding const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::DebuggerBinding> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::DebuggerProperty const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::DebuggerProperty> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::DebuggerObjectProperties const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::DebuggerObjectProperties> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::DebuggerEvaluationResult const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::DebuggerEvaluationResult> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::DebuggerEnvironment const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::DebuggerEnvironment> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::DebuggerBreakpointLocation const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::DebuggerBreakpointLocation> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::DebuggerBreakpointOptions const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::DebuggerBreakpointOptions> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::DebuggerSourcePosition const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::DebuggerSourcePosition> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::DebuggerBlackboxRange const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::DebuggerBlackboxRange> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::DebuggerLocation const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::DebuggerLocation> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::DebuggerFrame const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::DebuggerFrame> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::DebuggerPause const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::DebuggerPause> decode(Decoder&);
-
-}
+#include <LibWebCommon/WebView/DebuggerCodecs.h>

@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<body style="height: 100px">
+<script src="../include.js"></script>
+<script src="why-page-cannot-be-saved.js"></script>
+<script>
+    // NB: A page that has made a name from random numbers can't be saved.
+    const server = httpTestServer().withEchoScope(`unfinished-work-${internals.webContentProcessId()}-${Date.now()}`);
+
+    // Each starts something that no file has, under the name that the browser gives it, and returns how to end it.
+    const isOverSoon = {
+        "a request that is under way": async () => {
+            const url = await server.createEcho("GET", "/slow", { status: 200, headers: {}, delay_ms: 60000 });
+            const controller = new AbortController();
+            fetch(url, { signal: controller.signal }).catch(() => {});
+            return () => controller.abort();
+        },
+        "a navigation that is under way": async () => {
+            location = await server.createEcho("GET", "/slow-page", { status: 200, headers: {}, delay_ms: 60000 });
+            return () => stop();
+        },
+        "script or a task that does not come to an end": () => {
+            const channel = new MessageChannel();
+            channel.port1.onmessage = () => channel.port2.postMessage("");
+            channel.port2.postMessage("");
+            return () => channel.port1.close();
+        },
+    };
+    const staysForLong = {
+        "a worker": () => {
+            const worker = new Worker("data:text/javascript,");
+            return () => worker.terminate();
+        },
+        "a meter that has lost its range": () => {
+            const meter = document.body.appendChild(document.createElement("meter"));
+            meter.value = 0.5;
+            // The bar keeps the width that it had.
+            meter.max = 0;
+            return () => meter.remove();
+        },
+        "an svg element that is the document element": () => {
+            const html = document.documentElement;
+            const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+            html.replaceWith(svg);
+            return () => svg.replaceWith(html);
+        },
+        'the function "get isTrusted", which script has changed': () => {
+            const { get } = Object.getOwnPropertyDescriptor(new Event("event"), "isTrusted");
+            Object.defineProperty(get, "name", { value: "of script" });
+            return () => Object.defineProperty(get, "name", { value: "get isTrusted" });
+        },
+        "a module that is being evaluated": async () => {
+            const { promise, resolve } = Promise.withResolvers();
+            const isEvaluating = new Promise(isEvaluating => {
+                window.evaluateForLong = () => {
+                    isEvaluating();
+                    return promise;
+                };
+            });
+            const module = import("data:text/javascript,await evaluateForLong()");
+            await isEvaluating;
+            return async () => {
+                resolve();
+                await module;
+            };
+        },
+        "a media element": () => {
+            let audio = new Audio();
+            return () => (audio = null);
+        },
+        "files that the user has chosen": () => {
+            const input = document.body.appendChild(document.createElement("input"));
+            input.type = "file";
+            const chosen = new DataTransfer();
+            chosen.items.add(new File(["text"], "file.txt"));
+            input.files = chosen.files;
+            return () => input.remove();
+        },
+        "a PerformanceObserver": () => {
+            const observer = new PerformanceObserver(() => {});
+            observer.observe({ entryTypes: ["mark"] });
+            return () => observer.disconnect();
+        },
+        "a navigation that a script handles": () => {
+            const { promise, resolve } = Promise.withResolvers();
+            navigation.addEventListener("navigate", event => event.intercept({ handler: () => promise }), {
+                once: true,
+            });
+            const { finished } = navigation.navigate("#handled");
+            return async () => {
+                resolve();
+                await finished;
+            };
+        },
+        "a view transition": async () => {
+            const { promise, resolve } = Promise.withResolvers();
+            const transition = document.startViewTransition(() => promise);
+            transition.ready.catch(() => {});
+            return async () => {
+                transition.skipTransition();
+                resolve();
+                await transition.finished;
+            };
+        },
+        "a popover that is open": () => {
+            const popover = document.body.appendChild(document.createElement("div"));
+            popover.popover = "manual";
+            popover.showPopover();
+            return () => popover.remove();
+        },
+        "a modal dialog that is open": () => {
+            const dialog = document.body.appendChild(document.createElement("dialog"));
+            dialog.showModal();
+            return () => dialog.remove();
+        },
+        "a listener for changes of cookies": () => {
+            const listener = () => {};
+            cookieStore.addEventListener("change", listener);
+            return () => cookieStore.removeEventListener("change", listener);
+        },
+        "a rejected promise that script can still handle": async () => {
+            const isReported = eventOnce("unhandledrejection");
+            const promise = Promise.reject();
+            await isReported;
+            return async () => {
+                const isHandled = eventOnce("rejectionhandled");
+                promise.catch(() => {});
+                await isHandled;
+            };
+        },
+        "text that an input method composes": () => {
+            const input = document.body.appendChild(document.createElement("input"));
+            input.focus();
+            internals.setMarkedTextFromInputMethod("half a word");
+            return () => {
+                internals.unmarkTextFromInputMethod();
+                input.remove();
+            };
+        },
+        "a selection that starts and ends in different trees": () => {
+            const host = document.body.appendChild(document.createElement("div"));
+            const shadowRoot = host.attachShadow({ mode: "open" });
+            shadowRoot.append("text");
+            getSelection().setBaseAndExtent(document.body, 0, shadowRoot.firstChild, 2);
+            return () => {
+                getSelection().removeAllRanges();
+                host.remove();
+            };
+        },
+        "a TextDecoder that may have got a part of a character": () => {
+            let decoder = new TextDecoder();
+            decoder.decode(new Uint8Array([0xd0]), { stream: true });
+            return () => (decoder = null);
+        },
+        "a request for the position of the device": async () => {
+            await internals.setPermission("geolocation", "granted");
+            internals.setGeolocationEmulatedPosition(1, 2);
+            const id = await new Promise(resolve => {
+                const id = navigator.geolocation.watchPosition(() => resolve(id));
+            });
+            return () => navigator.geolocation.clearWatch(id);
+        },
+        "a pseudo-element that is scrolled": async () => {
+            const style = document.head.appendChild(document.createElement("style"));
+            const host = document.body.appendChild(document.createElement("div"));
+            host.id = "host";
+            style.textContent = `
+                #host::before {
+                    content: "a\\a b\\a c\\a d\\a e\\a f\\a g\\a h";
+                    white-space: pre;
+                    display: block;
+                    height: 50px;
+                    overflow: scroll;
+                }
+            `;
+            const isScrolled = new Promise(resolve => host.addEventListener("scroll", resolve, { once: true }));
+            const { x, y } = host.getBoundingClientRect();
+            internals.wheel(x + 5, y + 5, 0, 20);
+            await isScrolled;
+            return () => {
+                host.remove();
+                style.remove();
+            };
+        },
+        "an Attr node that script has changed": () => {
+            document.body.title = "a title";
+            document.body.getAttributeNode("title").expando = "of an Attr node";
+            return () => document.body.removeAttribute("title");
+        },
+    };
+    // The page would not hear of these while it is in its file.
+    const listeners = Object.fromEntries(
+        [
+            "deviceorientation",
+            "deviceorientationabsolute",
+            "devicemotion",
+            "gamepadconnected",
+            "gamepaddisconnected",
+            "languagechange",
+            "offline",
+            "online",
+            "orientationchange",
+            "storage",
+        ].map(type => [
+            `a listener for ${type} events`,
+            () => {
+                const listener = () => {};
+                addEventListener(type, listener);
+                return () => removeEventListener(type, listener);
+            },
+        ])
+    );
+    // A page that is not frozen gets to these before it is saved.
+    const startsAsPageIsFrozen = {
+        "input of the user that the page did not handle yet": () => {
+            internals.queueMouseMove(10, 10);
+            return () => {};
+        },
+    };
+    const neverEnds = {
+        "a search in the page": () => {
+            internals.findInPage("text");
+        },
+        "a module that is being fetched": async () => {
+            import(await server.createEcho("GET", "/slow-module", { status: 200, headers: {}, delay_ms: 60000 }));
+        },
+        "the object by which scripts know a CSSStyleSheet": async () => {
+            await import("data:text/css,", { with: { type: "css" } });
+        },
+        "a cell of WebAssembly": async () => {
+            await import("data:application/wasm;base64,AGFzbQEAAAA=");
+        },
+        "a refresh of the page that is still to come": () => {
+            document.head.append(
+                Object.assign(document.createElement("meta"), { httpEquiv: "refresh", content: "10000" })
+            );
+        },
+    };
+
+    function eventOnce(type) {
+        return new Promise(resolve => {
+            addEventListener(
+                type,
+                event => {
+                    event.preventDefault();
+                    resolve();
+                },
+                { once: true }
+            );
+        });
+    }
+
+    // On a busy computer, the page may not have come to rest by the end of a short limit.
+    async function printWhetherPageCannotBeSavedFor(name, limits = [undefined]) {
+        let reasons;
+        for (const limit of limits) {
+            reasons = await whyPageCannotBeSaved(limit);
+            if (reasons.includes(name)) break;
+        }
+        println(`${name}: ${reasons.includes(name) ? "keeps the page from being saved" : `FAIL, ${reasons.join(", ")}`}`);
+    }
+
+    promiseTest(async () => {
+        if (document.readyState !== "complete") await eventOnce("load");
+        for (const [name, start] of Object.entries(isOverSoon)) {
+            const end = await start();
+            await printWhetherPageCannotBeSavedFor(name, [500, 2000, 8000]);
+            await end();
+        }
+        for (const [name, start] of Object.entries({ ...staysForLong, ...listeners })) {
+            const end = await start();
+            await printWhetherPageCannotBeSavedFor(name);
+            await end();
+        }
+        for (const [name, start] of Object.entries(startsAsPageIsFrozen)) {
+            let end;
+            document.addEventListener("freeze", () => (end = start()), { once: true });
+            await printWhetherPageCannotBeSavedFor(name);
+            end();
+        }
+        for (const [name, start] of Object.entries(neverEnds)) {
+            await start();
+            await printWhetherPageCannotBeSavedFor(name);
+        }
+    });
+</script>
+</body>

@@ -1,4 +1,4 @@
-$916dd419 for-in-block-order.js:5:1
+$3cd6167b for-in-block-order.js:5:1
   Registers: 8
   Blocks:    1
   Constants:
@@ -6,40 +6,37 @@ $916dd419 for-in-block-order.js:5:1
 
 block0:
   [   0] Enter
-  [   8] GetGlobal dst:reg6, `foo`
-  [  18] NewObject dst:reg7
-  [  28] Call dst:reg5, callee:reg6, this_value:Undefined, foo, arguments:[reg7]
-  [  50] End value:reg5
+  [   1] Mov dst:reg5, src:Undefined
+  [   4] GetGlobal value_feedback:0, dst:reg6, `foo`
+  [   c] NewObject dst:reg7
+  [  10] Call call_feedback:0, dst:reg5, callee:reg6, this_value:Undefined, arguments:[reg7]
+  [  18] End value:reg5
 
 
-foo$b44aa151 for-in-block-order.js:2:16
+foo$dca95dae for-in-block-order.js:2:16
   Registers: 10
-  Blocks:    6
+  Blocks:    5
   Locals:    k~0
   Constants:
-    [0] = Undefined
-    [1] = Int32(0)
+    [0] = Int32(0)
+    [1] = Undefined
 
 block0:
   [   0] Enter
-  [   8] MovSrcUndefined dst:k~0
-  [  10] JumpNullish condition:arg0, true_target:block3, false_target:block4
+  [   1] Mov dst:reg5, src:arg0
+  [   4] JumpNullish condition:reg5, true_target:block4, false_target:block1
 
 block1:
-  [  20] End value:Undefined
+  [   e] GetObjectPropertyIterator dst_keys:reg6, dst_receiver:reg5, object:reg5
+  [  16] Mov dst:reg7, src:Int32(0)
 
 block2:
-  [  28] ObjectPropertyIteratorNext dst_value:reg8, dst_done:reg9, receiver:reg5, keys:reg6, cursor:reg7
-  [  40] JumpIf condition:reg9, true_target:block1, false_target:block5
+  [  19] ObjectPropertyIteratorNext dst_value:reg8, dst_done:reg9, receiver:reg5, keys:reg6, cursor:reg7
+  [  1f] JumpTrue condition:reg9, target:block4
 
 block3:
-  [  50] Jump target:block1
+  [  25] Mov dst:k~0, src:reg8
+  [  28] JumpLoop target:block2
 
 block4:
-  [  58] GetObjectPropertyIterator dst_keys:reg6, dst_receiver:reg5, object:arg0
-  [  70] Mov dst:reg7, src:Int32(0)
-  [  80] Jump target:block2
-
-block5:
-  [  88] Mov dst:k~0, src:reg8
-  [  98] Jump target:block2
+  [  2d] End value:Undefined

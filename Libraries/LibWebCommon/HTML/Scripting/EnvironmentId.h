@@ -6,8 +6,10 @@
 
 #pragma once
 
+#include <AK/Array.h>
 #include <AK/Format.h>
 #include <AK/String.h>
+#include <LibGC/HoldsNoCellEdges.h>
 #include <LibIPC/Forward.h>
 #include <LibWebCommon/Export.h>
 
@@ -17,6 +19,8 @@ namespace Web::HTML {
 class WEBCOMMON_API EnvironmentId {
 public:
     static EnvironmentId generate();
+    static EnvironmentId from_uuid_bytes(Array<u8, 16>);
+    static EnvironmentId from_string(String value) { return EnvironmentId { move(value) }; }
 
     EnvironmentId() = default;
 
@@ -46,6 +50,8 @@ struct AK::Formatter<Web::HTML::EnvironmentId> : Formatter<StringView> {
         return Formatter<StringView>::format(builder, id.to_string());
     }
 };
+
+GC_UNTRACED_CAPTURE(Web::HTML::EnvironmentId);
 
 namespace IPC {
 

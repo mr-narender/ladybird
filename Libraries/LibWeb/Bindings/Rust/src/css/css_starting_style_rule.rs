@@ -1,0 +1,40 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! CSSStartingStyleRule, https://drafts.csswg.org/css-transitions-2/#the-cssstartingstylerule-interface
+
+use super::css_grouping_rule::CSSGroupingRule;
+use super::css_rule::impl_rule_wrappable;
+use super::css_rule::{RuleText, serialize_block_of_rules};
+use crate::bindings::interface::{Ref, allocate, inherits};
+use ak::Utf16String;
+use libjs_rust::api::{Trace, Vm};
+use libweb_rust::NativeRule;
+use std::rc::Rc;
+
+#[derive(Trace)]
+#[repr(C)]
+pub(crate) struct CSSStartingStyleRule {
+    grouping_rule: CSSGroupingRule,
+}
+
+impl_rule_wrappable!(CSSStartingStyleRule);
+
+inherits!(CSSStartingStyleRule, CSSGroupingRule, grouping_rule);
+
+impl CSSStartingStyleRule {
+    pub(crate) fn create(vm: &Vm, native_rule: Rc<NativeRule>) -> Ref<Self> {
+        allocate(vm, |_| Self {
+            grouping_rule: CSSGroupingRule::new(native_rule),
+        })
+    }
+
+    // https://drafts.csswg.org/cssom/#serialize-a-css-rule
+    pub(crate) fn serialized(&self, vm: &Vm) -> Utf16String {
+        // AD-HOC: There is no spec for this yet, so this follows the other grouping rules.
+        serialize_block_of_rules(RuleText::new("@starting-style"), vm, self.child_rules(vm))
+    }
+}

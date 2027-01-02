@@ -8,6 +8,7 @@
 
 #include <AK/ByteBuffer.h>
 #include <AK/Error.h>
+#include <AK/Mutex.h>
 #include <AK/Noncopyable.h>
 #include <AK/Optional.h>
 #include <AK/StdLibExtras.h>
@@ -32,15 +33,26 @@ public:
 
     static constexpr size_t default_cage_size = 4ull * TiB;
     static_assert(is_power_of_two(default_cage_size));
-    static constexpr size_t cage_offset_mask = default_cage_size - 1;
+    static constexpr size_t minimum_cage_size = 16ull * GiB;
+    // NB: JIT code accesses typed array elements at a masked offset plus a
+    //     zero-extended 32-bit index scaled by at most 8, which this keeps in
+    //     inaccessible memory past the cage.
+    static constexpr size_t cage_guard_size = 32ull * GiB;
+    static_assert(cage_guard_size >= (1ull << 32) * 8, "JIT typed array accesses reach a 32-bit index times 8 bytes past a masked offset");
     static constexpr size_t invalid_offset = NumericLimits<size_t>::max();
 
     static PrimitiveStorage& the();
-    static constexpr size_t mask_offset(size_t offset) { return offset & cage_offset_mask; }
 
-    ErrorOr<PrimitiveStorageHandle> try_allocate(size_t size, ZeroFillNewBytes = ZeroFillNewBytes::Yes);
-    ErrorOr<PrimitiveStorageHandle> try_reserve(size_t size, size_t capacity, ZeroFillNewBytes = ZeroFillNewBytes::Yes, size_t guard_size = 0);
-    ErrorOr<PrimitiveStorageHandle> try_adopt_shared_fd(int fd, size_t size);
+    // The handle and layout as of the allocation or resize, while the entry is still locked.
+    struct Layout {
+        PrimitiveStorageHandle handle;
+        size_t offset;
+        size_t size;
+        size_t capacity;
+    };
+
+    ErrorOr<Layout> try_allocate(size_t size, ZeroFillNewBytes = ZeroFillNewBytes::Yes);
+    ErrorOr<Layout> try_reserve(size_t size, size_t capacity, ZeroFillNewBytes = ZeroFillNewBytes::Yes, size_t guard_size = 0);
 
     ErrorOr<void> ensure_cage();
 
@@ -51,16 +63,15 @@ public:
     size_t offset(PrimitiveStorageHandle) const;
     size_t size(PrimitiveStorageHandle) const;
     size_t capacity(PrimitiveStorageHandle) const;
-    size_t committed_size(PrimitiveStorageHandle) const;
 
     u8* data(PrimitiveStorageHandle);
     u8 const* data(PrimitiveStorageHandle) const;
     u8* data(PrimitiveStorageHandle, size_t byte_offset);
     u8 const* data(PrimitiveStorageHandle, size_t byte_offset) const;
 
-    ErrorOr<void> try_resize(PrimitiveStorageHandle, size_t new_size, ZeroFillNewBytes = ZeroFillNewBytes::No);
-    ErrorOr<void> try_reserve(PrimitiveStorageHandle, size_t new_capacity);
-    ErrorOr<void> try_resize_and_reserve(PrimitiveStorageHandle, size_t new_size, size_t new_capacity, ZeroFillNewBytes = ZeroFillNewBytes::No);
+    ErrorOr<Layout> try_resize(PrimitiveStorageHandle, size_t new_size, ZeroFillNewBytes = ZeroFillNewBytes::No);
+    ErrorOr<Layout> try_reserve(PrimitiveStorageHandle, size_t new_capacity);
+    ErrorOr<Layout> try_resize_and_reserve(PrimitiveStorageHandle, size_t new_size, size_t new_capacity, ZeroFillNewBytes = ZeroFillNewBytes::No);
     void free(PrimitiveStorageHandle);
 
     u8* cage_base() { return m_allocator.cage_base(); }
@@ -87,7 +98,6 @@ private:
         };
 
         ErrorOr<Allocation> allocate(size_t size, size_t capacity, ZeroFillNewBytes, size_t guard_size, bool force_large);
-        ErrorOr<Allocation> adopt_shared_fd(int fd, size_t size);
         ErrorOr<void> resize(Allocation&, size_t old_size, size_t new_size, ZeroFillNewBytes);
         ErrorOr<Allocation> reallocate(Allocation const&, size_t old_size, size_t new_size, size_t new_capacity, ZeroFillNewBytes, bool force_large);
         void deallocate(Allocation&);
@@ -116,8 +126,8 @@ private:
         };
 
         ErrorOr<Allocation> allocate_small_storage(size_t size, ZeroFillNewBytes);
-        ErrorOr<Allocation> allocate_large_storage(size_t size, size_t capacity, ZeroFillNewBytes, size_t guard_size);
-        ErrorOr<Allocation> allocate_from_new_slab(u16 size_class_index, size_t slot_size, ZeroFillNewBytes, size_t requested_size);
+        ErrorOr<Allocation> allocate_large_storage(size_t size, size_t capacity, size_t guard_size);
+        ErrorOr<Allocation> allocate_from_new_slab(u16 size_class_index, size_t slot_size);
         ErrorOr<size_t> allocate_cage_range(size_t reservation_size);
         ErrorOr<void> commit_large_storage(Allocation&, size_t new_size);
         void decommit_large_storage(Allocation const&);
@@ -132,19 +142,31 @@ private:
         size_t m_next_offset { 0 };
         Vector<FreeRange> m_free_ranges;
         Vector<Slab> m_small_slabs[13];
+        // The indices of the slabs of each size class that have a free slot, so that allocation never visits a full one.
+        Vector<u16> m_small_slabs_with_free_slots[13];
+        // Indices of empty slabs that were decommitted and released, ready to be reused by future slab allocations.
+        Vector<u16> m_reusable_small_slab_indices[13];
     };
 
     struct Entry {
         size_t size { 0 };
         Allocator::Allocation allocation;
+
+        Layout layout(PrimitiveStorageHandle handle) const
+        {
+            return { handle, allocation.offset, size, allocation.capacity };
+        }
     };
 
-    PrimitiveStorageHandle install_allocation(Allocator::Allocation, size_t size);
+    Layout install_allocation(Allocator::Allocation, size_t size);
     Entry* entry_for(PrimitiveStorageHandle);
     Entry const* entry_for(PrimitiveStorageHandle) const;
     u8* data_unchecked(Entry const&) const;
     ErrorOr<void> reallocate_entry(Entry&, size_t new_size, size_t new_capacity, ZeroFillNewBytes, bool force_large);
 
+    // All threads share the storage, so that a SharedArrayBuffer can be in several VMs. This guards the table of entries
+    // and the allocator, not the bytes of the storage.
+    mutable Mutex m_mutex;
     Allocator m_allocator;
     Vector<Entry> m_entries;
 };

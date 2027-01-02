@@ -1,0 +1,15 @@
+[package]
+name = "ladybird_allocator"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+# Match the features used by typed clients. Otherwise, linking separately built Rust
+# archives into one executable can pull in two copies of the global allocator.
+liballocator = { path = "../LibAllocator" }
+
+[lints]
+workspace = true

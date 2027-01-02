@@ -4,8 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibIPC/Decoder.h>
-#include <LibIPC/Encoder.h>
 #include <LibWebCommon/HTML/NavigationSourceSnapshot.h>
 
 namespace Web::HTML {
@@ -33,33 +31,8 @@ NavigationSourceSnapshot create_navigation_source_snapshot_without_a_source_docu
             .embedder_policy = {},
             .referrer_policy = ReferrerPolicy::DEFAULT_REFERRER_POLICY,
         },
-    };
-}
-
-}
-
-namespace IPC {
-
-template<>
-ErrorOr<void> encode(Encoder& encoder, Web::HTML::NavigationSourceSnapshot const& snapshot)
-{
-    TRY(encoder.encode(snapshot.has_transient_activation));
-    TRY(encoder.encode(snapshot.sandboxing_flags));
-    TRY(encoder.encode(snapshot.allows_downloading));
-    TRY(encoder.encode(snapshot.fetch_client));
-    TRY(encoder.encode(snapshot.source_policy_container));
-    return {};
-}
-
-template<>
-ErrorOr<Web::HTML::NavigationSourceSnapshot> decode(Decoder& decoder)
-{
-    return Web::HTML::NavigationSourceSnapshot {
-        .has_transient_activation = TRY(decoder.decode<bool>()),
-        .sandboxing_flags = TRY(decoder.decode<Web::HTML::SandboxingFlagSet>()),
-        .allows_downloading = TRY(decoder.decode<bool>()),
-        .fetch_client = TRY(decoder.decode<Optional<Web::HTML::SerializedEnvironmentSettingsObject>>()),
-        .source_policy_container = TRY(decoder.decode<Web::HTML::SerializedPolicyContainer>()),
+        .browsing_context_group_has_multiple_contexts = false,
+        .browsing_context_group_has_remote_contexts = false,
     };
 }
 

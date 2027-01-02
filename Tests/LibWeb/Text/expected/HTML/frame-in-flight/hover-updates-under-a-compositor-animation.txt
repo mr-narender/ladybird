@@ -1,0 +1,6 @@
+under pointer: true
+animation: hovered=false events=none cursor=Arrow
+layout: hovered=true events=enter cursor=Hand
+away: hovered=true events=enter cursor=Hand
+scroll: hovered=false events=enter leave cursor=Arrow
+moved: hovered=true events=enter leave enter cursor=Hand

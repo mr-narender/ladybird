@@ -4,28 +4,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use std::env;
-use std::error::Error;
-use std::path::PathBuf;
+#[path = "src/url/idna/generate.rs"]
+mod idna;
 
-fn main() -> Result<(), Box<dyn Error>> {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
-    let out_dir = PathBuf::from(env::var("OUT_DIR")?);
-
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=cbindgen.toml");
-    println!("cargo:rerun-if-changed=src");
-
-    cbindgen::generate(manifest_dir).map_or_else(
-        |error| match error {
-            cbindgen::Error::ParseSyntaxError { .. } => {}
-            e => panic!("{e:?}"),
-        },
-        |bindings| {
-            let header_path = out_dir.join("RustFFI.h");
-            bindings.write_to_file(&header_path);
-        },
-    );
-
+fn main() -> std::io::Result<()> {
+    idna::generate_idna_tables()?;
+    ladybird_build_support::generate_crate_ffi_header("RustFFI.h");
     Ok(())
 }

@@ -7,69 +7,71 @@
 #pragma once
 
 #include <AK/Types.h>
-#include <LibCompositing/DisplayList/AccumulatedVisualContext.h>
-#include <LibCompositing/DisplayList/DisplayListResourceStorage.h>
-#include <LibGfx/Filter.h>
-#include <LibWeb/CSS/StyleValues/AbstractImageStyleValue.h>
+#include <LibGfx/DecodedImageFrame.h>
+#include <LibWeb/Compositor/NavigablePresenter.h>
+#include <LibWeb/Compositor/Snapshot.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/PaintConfig.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
-#include <LibWeb/Painting/FlexboxInspectorOverlay.h>
-#include <LibWeb/Painting/GridInspectorOverlay.h>
+#include <LibWeb/Painting/DisplayListDumpOptions.h>
+#include <LibWeb/Painting/DisplayListRecording.h>
 #include <LibWeb/Painting/PaintableTypes.h>
+
+namespace Web::Compositor {
+
+class CompositorHost;
+struct FlightPresentation;
+
+}
 
 namespace Web::Painting {
 
-struct ImagePaint;
-struct ImagePaintRequest;
+WEB_API void set_paint_viewport_scrollbars(bool enabled);
 
-WEB_API void dump_stacking_context_tree(StringBuilder&, DOM::Document const&);
-WEB_API void dump_layout_tree(StringBuilder&, Layout::Node const&, bool interactive);
+WEB_API Utf16String dump_stacking_context_tree(Layout::BegunRead const&, DOM::Document const&);
 
-WEB_API Layout::RustFFI::FfiVisualContextUpdateOutcome rust_update_accumulated_visual_contexts(DOM::Document&);
-WEB_API Vector<u32> rust_owned_visual_context_node_indices(Layout::Node const&, Layout::RustFFI::FfiVisualContextBoxNodeList);
-WEB_API bool rust_background_color_can_be_compositor_animated(Layout::Node const&);
-WEB_API void const* retain_rust_main_visual_context_tree(DOM::Document const&);
-WEB_API Layout::RustFFI::FfiPhysicalOverflowDirections rust_physical_overflow_directions(Layout::Node const&);
-WEB_API void register_geometry_host(Layout::NodeArena&);
-WEB_API Layout::RustFFI::FfiRenderingPreparationOutcome rust_prepare_for_rendering(DOM::Document&, bool visual_context_update_pending);
-WEB_API void rust_update_visual_viewport_transform(DOM::Document&);
-enum class ForceScrollStateRefresh {
-    No,
-    Yes,
-};
-// Refreshes the snapshot from the Rust scroll state; false when nothing had invalidated it and
-// the refresh was not forced.
-WEB_API bool rust_refresh_scroll_state(DOM::Document&, Compositing::ScrollStateSnapshot&, ForceScrollStateRefresh = ForceScrollStateRefresh::No);
-WEB_API void rust_invalidate_scroll_state(DOM::Document&);
-WEB_API void mirror_rust_invalidate_paint_cache(Layout::Node const&);
-WEB_API void rust_invalidate_propagated_text_decoration_caches(Layout::Node const&);
-struct InspectorOverlayInputs {
-    Layout::Node const* highlighted_layout_node { nullptr };
-    Color tooltip_color;
-    Color tooltip_text_color;
-    Color tooltip_border_color;
-    struct GridHighlight {
-        Layout::Node const* layout_node { nullptr };
-        GridInspectorOverlayOptions options;
-    };
-    struct FlexHighlight {
-        Layout::Node const* layout_node { nullptr };
-        FlexboxInspectorOverlayOptions options;
-    };
-    Vector<GridHighlight> grid_highlights;
-    Vector<FlexHighlight> flex_highlights;
-    Optional<CSSPixelRect> caret_debug_rect;
+struct ElementSnapshot {
+    Compositor::Snapshot snapshot;
+    CSSPixelSize size;
+    CSSPixelPoint point_in_raster;
 };
 
-WEB_API RefPtr<Compositing::DisplayList> record_rust_display_list(DOM::Document&, Compositing::DisplayList const& placeholder_display_list, Compositing::DisplayListResourceStorage&, PaintCommandCacheMode, HTML::PaintConfig const&, InspectorOverlayInputs const&);
-WEB_API Utf16String serialize_painting_dump(DOM::Document const&, Compositing::AccumulatedVisualContextTree const&, Compositing::DisplayList const&, Compositing::DisplayListResourceStorage const&);
+// Starts recording the document's viewport against its visual context tree, of the structural epoch given, unless it has
+// no box to record. Records the document's viewport for the host to publish, or, given `committed`, the presentation of
+// the navigable's next frame, commits the frame to the render owner, which presents it beside the event loop.
+WEB_API Optional<DisplayListRecording> start_rust_display_list_recording(Layout::BegunRead const&, DOM::Document&, u64 visual_context_tree_structural_epoch, Optional<Gfx::Color> surface_clear_color, PaintCommandCacheMode, HTML::PaintConfig const&, Optional<Compositor::FlightPresentation> committed = {});
+// Has the compositor keep a snapshot of the box of the element alone, scaled down to fit in
+// `maximum_size`, if given. Returns the snapshot, its size after that scale, and where `point_in_viewport` lands in it.
+WEB_API Optional<ElementSnapshot> snapshot_element(Layout::BegunRead const&, DOM::Element&, Optional<CSSPixelSize> maximum_size = {}, Optional<CSSPixelPoint> point_in_viewport = {});
+// Captures the image of an element with a box for a view transition into `image`, which Rust lends, see
+// render_state_capture_view_transition_image().
+void capture_view_transition_image(Layout::BegunRead const&, DOM::Element&, bool is_document_element, void* image);
+// Commits the navigable's next frame, which keeps the display list the compositor has, to the render owner, which
+// presents it with `presentation` beside the event loop.
+WEB_API void commit_unrecorded_frame(Layout::BegunRead const&, DOM::Document&, Compositor::FlightPresentation presentation);
+// Renders the SVG images of the document's committed frame that waits for them, which only the main thread renders, and
+// hands the frame back to the Paint thread, which presents it with them.
+WEB_API void render_vector_images(Layout::BegunRead const&, DOM::Document&);
+// Publishes the recording, which has landed and stands.
+WEB_API void publish_rust_display_list_recording(Layout::BegunRead const&, DOM::Document&);
+// Dumps the display list the document recorded last.
+WEB_API Utf16String serialize_painting_dump(Layout::BegunRead const&, DOM::Document const&, DisplayListDumpOptions const&);
 
-WEB_API CSS::ColorResolutionContext gradient_stop_color_resolution_context(Layout::NodeWithStyle const&);
-// The graph applying a list of filter functions in order, or nothing for an empty list.
-WEB_API Optional<Gfx::Filter> filter_from_functions(ReadonlySpan<Compositing::RustFFI::FfiFilterFunction>);
+struct OwnersOfVisualContextNodes {
+    // Zero for a document without a visual context tree.
+    u64 structural_epoch { 0 };
+    // By the position of each node among those asked of, empty for a node without a live owner.
+    Vector<Web::CompositorLayerNodeOwner> owners;
+};
+// Describes the boxes that own the nodes, which are of the document's visual context tree or shown by its boxes.
+WEB_API OwnersOfVisualContextNodes describe_owners_of_visual_context_nodes(DOM::Document const&, ReadonlySpan<Web::CompositorLayerNode>);
 
-WEB_API Compositing::DisplayListResource record_image_paint_display_list(ImagePaint const&, ImagePaintRequest const&, double device_pixels_per_css_pixel);
+// Has the compositor rasterize one image frame drawn into the destination rectangle, in device pixels, into `target`.
+WEB_API bool rasterize_image_frame(Compositor::CompositorHost const&, Gfx::DecodedImageFrame const&, Gfx::FloatRect const& dest_rect, Gfx::ScalingMode, NonnullRefPtr<Gfx::Bitmap> target);
+// Has the compositor keep a snapshot of the size, at most 8192 pixels on a side, that an image frame or what a canvas
+// shows fills.
+WEB_API Optional<Compositor::Snapshot> snapshot_image_frame(Compositor::CompositorHost const&, Gfx::DecodedImageFrame const&, Gfx::IntSize);
+WEB_API Optional<Compositor::Snapshot> snapshot_canvas(Compositor::CompositorHost const&, Optional<Compositing::CanvasId>, Gfx::IntSize);
 
 }

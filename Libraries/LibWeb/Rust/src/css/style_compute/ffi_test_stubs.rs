@@ -1,0 +1,42 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The standalone cargo test binary has no C++ side, so release callbacks are
+//! stubbed out here.
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ladybird_gfx_decoded_image_frame_retain(
+    frame: *const std::ffi::c_void,
+    out_snapshot: *mut libgfx_rust::image_frame::FfiImageFrameSnapshot,
+) -> *mut std::ffi::c_void {
+    // Test frames are dangling pointers; their address stands in for the id.
+    unsafe {
+        *out_snapshot = libgfx_rust::image_frame::FfiImageFrameSnapshot {
+            id: frame as usize as u64,
+            ..Default::default()
+        }
+    };
+    frame.cast_mut()
+}
+#[unsafe(no_mangle)]
+extern "C" fn ladybird_gfx_decoded_image_frame_release(_frame: *mut std::ffi::c_void) {}
+#[unsafe(no_mangle)]
+extern "C" fn ladybird_gfx_decoded_image_frame_allocate_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+#[unsafe(no_mangle)]
+extern "C" fn ladybird_gfx_process_next_structural_epoch() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+#[unsafe(no_mangle)]
+extern "C" fn ladybird_gfx_process_next_display_list_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+#[unsafe(no_mangle)]
+extern "C" fn unicode_layout_segmenter_destroy(_handle: *mut std::ffi::c_void) {}

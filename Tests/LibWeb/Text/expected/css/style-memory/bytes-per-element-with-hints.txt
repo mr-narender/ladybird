@@ -1,0 +1,15 @@
+repeated:
+  elementDeclarations: within 12
+  styleValues: within 4
+  records: within 4
+  payloads: within 4
+repeated two:
+  elementDeclarations: within 12
+  styleValues: within 4
+  records: within 4
+  payloads: within 4
+unique:
+  elementDeclarations: within 40
+  styleValues: within 92
+  records: within 160
+  payloads: within 368

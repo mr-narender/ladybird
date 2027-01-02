@@ -1,0 +1,341 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! Upgrading an element, https://html.spec.whatwg.org/multipage/custom-elements.html#concept-upgrade-an-element, and
+//! constructing an autonomous custom element while creating an element,
+//! https://dom.spec.whatwg.org/#concept-create-element: the steps that run the custom element constructor. The
+//! steps that only change the state of the elements are in Rust/src/html/custom_element_algorithms.rs.
+
+use core::cell::OnceCell;
+use core::mem::ManuallyDrop;
+use core::ptr::NonNull;
+
+use ak::Utf16FlyString;
+use libjs_rust::api::{Gc, GcRefCell, Object, Realm, Root, Throw, ThrowCompletionOr, Trace, Value, Vm, same_value};
+use libweb_rust::dom::bindings::{self as dom_bindings, AutonomousCustomElementError};
+use libweb_rust::dom::node::NodeCell;
+use libweb_rust::dom::node_class::NodeClassId;
+use libweb_rust::dom::node_ref::NodeRef;
+use libweb_rust::html::custom_element_registry::{self as engine};
+
+use crate::bindings::Exception;
+use crate::bindings::callback::CallbackFunction;
+use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::dom_node::{DomNode, wrap_wrappable};
+use crate::bindings::interface::{Ref, realm_of_node_document, report_an_exception_to_global_object};
+use crate::bindings::promise::exception_value;
+use crate::bindings::world;
+use crate::bindings::world::on_main_thread;
+use crate::bindings::world::with_call_context;
+use crate::html::custom_element_registry::{
+    CustomElementRegistry, DefinitionRef, definition_of, handle_of_definition, registry_of,
+};
+
+/// An entry of the active custom element constructor map: a constructor and its CustomElementRegistry.
+#[derive(Trace)]
+struct ActiveCustomElementConstructor {
+    constructor: CallbackFunction,
+    registry: Ref<CustomElementRegistry>,
+}
+
+thread_local! {
+    // https://html.spec.whatwg.org/multipage/custom-elements.html#active-custom-element-constructor-map
+    // Each similar-origin window agent has an associated active custom element constructor map, which is a map of
+    // constructors to CustomElementRegistry objects.
+    // NB: A thread runs the script of one similar-origin window agent, the one of its VM. The root lives as long as the
+    //     VM, which keeps its roots until it goes away.
+    static ACTIVE_CUSTOM_ELEMENT_CONSTRUCTOR_MAP: OnceCell<ManuallyDrop<Root<'static, GcRefCell<Vec<ActiveCustomElementConstructor>>>>> =
+        const { OnceCell::new() };
+}
+
+fn with_active_custom_element_constructor_map<R>(
+    vm: &'static Vm,
+    steps: impl FnOnce(&GcRefCell<Vec<ActiveCustomElementConstructor>>) -> R,
+) -> R {
+    ACTIVE_CUSTOM_ELEMENT_CONSTRUCTOR_MAP.with(|map| {
+        let root = map.get_or_init(|| ManuallyDrop::new(Root::new(vm, GcRefCell::new(Vec::new()))));
+        steps(root.get())
+    })
+}
+
+/// Sets the active custom element constructor map of the surrounding agent for the constructor to the registry, or
+/// removes the constructor from it where the registry is null. Returns what the map had for the constructor before, for
+/// restore_active_custom_element_constructor().
+fn set_active_custom_element_constructor(
+    constructor: &CallbackFunction,
+    registry: Option<engine::CustomElementRegistry>,
+) -> Option<Ref<CustomElementRegistry>> {
+    replace_active_custom_element_constructor(constructor, registry.map(registry_of))
+}
+
+/// Sets the active custom element constructor map of the surrounding agent for the constructor back to the registry it
+/// had before set_active_custom_element_constructor() changed it, or removes the constructor from it where it had none.
+fn restore_active_custom_element_constructor(
+    constructor: &CallbackFunction,
+    previous_registry: Option<Ref<CustomElementRegistry>>,
+) {
+    replace_active_custom_element_constructor(constructor, previous_registry);
+}
+
+fn replace_active_custom_element_constructor(
+    constructor: &CallbackFunction,
+    registry: Option<Ref<CustomElementRegistry>>,
+) -> Option<Ref<CustomElementRegistry>> {
+    let vm = Vm::of_this_thread();
+    with_active_custom_element_constructor_map(vm, |map| {
+        let mut map = map.borrow_mut(vm);
+        let object = constructor.callback_object();
+        let index = map
+            .iter()
+            .position(|entry| entry.constructor.callback_object() == object);
+        match (index, registry) {
+            (Some(index), Some(registry)) => Some(core::mem::replace(&mut map[index].registry, registry)),
+            (Some(index), None) => Some(map.remove(index).registry),
+            (None, Some(registry)) => {
+                map.push(ActiveCustomElementConstructor {
+                    constructor: constructor.clone(),
+                    registry,
+                });
+                None
+            }
+            (None, None) => None,
+        }
+    })
+}
+
+/// Step 3 of the HTMLConstructor steps, https://html.spec.whatwg.org/multipage/dom.html#htmlconstructor: the registry
+/// that the active custom element constructor map of the surrounding agent has for NewTarget, a function object, if any.
+pub(crate) fn active_custom_element_constructor_registry(new_target: Gc<Object>) -> Option<Ref<CustomElementRegistry>> {
+    let vm = Vm::of_this_thread();
+    with_active_custom_element_constructor_map(vm, |map| {
+        map.borrow()
+            .iter()
+            .find(|entry| entry.constructor.callback_object() == new_target)
+            .map(|entry| entry.registry)
+    })
+}
+
+/// A "NotSupportedError" DOMException with the message, created in the realm.
+fn not_supported_error(vm: &Vm, realm: Gc<Realm>, message: &str) -> Throw {
+    with_call_context(vm, realm, |cx| Exception::dom("NotSupportedError", message).throw(cx))
+}
+
+/// The result of constructing the constructor of a custom element definition with no arguments, as script of the
+/// world of the constructor sees it, https://webidl.spec.whatwg.org/#construct-a-callback-function
+fn construct_with_no_arguments(vm: &Vm, constructor: &CallbackFunction) -> ThrowCompletionOr<Value> {
+    with_call_context(vm, constructor.callback_realm(), |cx| {
+        constructor
+            .construct(cx, ())
+            .map(world::Value::raw)
+            .map_err(|exception| exception.throw(cx))
+    })
+}
+
+// https://html.spec.whatwg.org/multipage/custom-elements.html#concept-upgrade-an-element
+fn upgrade_an_element(vm: &Vm, element: DomNode, definition: DefinitionRef) -> ThrowCompletionOr<()> {
+    let cx = on_main_thread(vm);
+
+    // 1. If element's custom element state is not "undefined" or "uncustomized", then return.
+    // 2. Set element's custom element definition to definition.
+    // 3. Set element's custom element state to "failed".
+    // 4. For each attribute in element's attribute list, in order, enqueue a custom element callback reaction with
+    //    element, callback name "attributeChangedCallback", and « attribute's local name, null, attribute's value,
+    //    attribute's namespace ».
+    // 5. If element is connected, then enqueue a custom element callback reaction with element, callback name
+    //    "connectedCallback", and « ».
+    if !dom_bindings::begin_upgrading_an_element(cx, element.cell(), handle_of_definition(definition)) {
+        return Ok(());
+    }
+
+    // 6. Add element to the end of definition's construction stack.
+    definition.push_onto_construction_stack(vm, CppCell::of_node(element.cell()));
+
+    // 7. Let C be definition's constructor.
+    let constructor = definition.constructor();
+
+    // 8. Let previousRegistry be the surrounding agent's active custom element constructor map[C] with default null.
+    // 9. If element's custom element registry is null, then remove the surrounding agent's active custom element
+    //    constructor map[C].
+    // 10. Otherwise, set the surrounding agent's active custom element constructor map[C] to element's custom element
+    //     registry.
+    let registry = dom_bindings::look_up_a_custom_element_registry(cx, element.cell());
+    let previous_registry = set_active_custom_element_constructor(constructor, registry);
+
+    // 11. Run the following steps while catching any exceptions:
+    let result = (|| {
+        // 1. If definition's disable shadow is true and element's shadow root is non-null, then throw a
+        //    "NotSupportedError" DOMException.
+        if definition.disable_shadow() && dom_bindings::shadow_root(cx, element.cell()).is_some() {
+            let realm = realm_of_node_document(element.cell());
+            return Err(not_supported_error(
+                vm,
+                realm,
+                "Custom element definition disables shadow DOM and the custom element has a shadow root",
+            ));
+        }
+
+        // 2. Set element's custom element state to "precustomized".
+        dom_bindings::precustomize_an_element(cx, element.cell());
+
+        let constructor_realm = constructor.callback_realm();
+        // SAFETY: An element is a live wrappable.
+        let element_wrapper = unsafe {
+            with_call_context(vm, constructor_realm, |cx| {
+                wrap_wrappable(cx, NonNull::from(element.cell()).cast())
+            })
+        };
+
+        // 3. Let constructResult be the result of constructing C, with no arguments.
+        let construct_result = construct_with_no_arguments(vm, constructor)?;
+
+        // 4. If SameValue(constructResult, element) is false, then throw a TypeError.
+        if !same_value(construct_result, Value::from_object(element_wrapper)) {
+            return Err(with_call_context(vm, constructor_realm, |cx| {
+                Exception::type_error(
+                    "Constructing the custom element returned a different element from the custom element",
+                )
+                .throw(cx)
+            }));
+        }
+
+        Ok(())
+    })();
+
+    // Then, perform the following steps, regardless of whether the above steps threw an exception or not:
+    // 1. If previousRegistry is null, then remove the surrounding agent's active custom element constructor map[C].
+    // 2. Otherwise, set the surrounding agent's active custom element constructor map[C] to previousRegistry.
+    restore_active_custom_element_constructor(constructor, previous_registry);
+
+    // 2. Remove the last entry from the end of definition's construction stack.
+    definition.pop_construction_stack(vm);
+
+    // Finally, if the above steps threw an exception, then:
+    if let Err(error) = result {
+        // 1. Set element's custom element definition to null.
+        // 2. Empty element's custom element reaction queue.
+        dom_bindings::fail_to_upgrade_an_element(cx, element.cell());
+
+        // 3. Rethrow the exception (thus terminating this algorithm).
+        return Err(error);
+    }
+
+    // 10. If element is a form-associated custom element, then:
+    //     1. Reset the form owner of element.
+    //     2. If element is disabled, then enqueue a custom element callback reaction with element, callback name
+    //        "formDisabledCallback", and « true ».
+    // 11. Set element's custom element state to "custom".
+    dom_bindings::finish_upgrading_an_element(cx, element.cell());
+
+    Ok(())
+}
+
+/// Upgrades the element using the definition, https://html.spec.whatwg.org/multipage/custom-elements.html#concept-upgrade-an-element,
+/// and if that throws an exception, reports it for the definition's constructor's corresponding JavaScript object's
+/// associated realm's global object, as upgrading the element in an upgrade reaction and in creating an element both
+/// do. Returns whether it threw.
+pub(crate) fn upgrade_an_element_and_report(element: &NodeCell, definition: engine::CustomElementDefinition) -> bool {
+    let definition = definition_of(definition);
+    let Err(error) = upgrade_an_element(Vm::of_this_thread(), element.into(), definition) else {
+        return false;
+    };
+    report_an_exception_to_global_object(definition.constructor().callback_realm(), error.value());
+    true
+}
+
+/// Steps 5.1.3 of creating an element, https://dom.spec.whatwg.org/#concept-create-element, which construct an autonomous
+/// custom element, and the steps that report what they throw for the definition's constructor's corresponding JavaScript
+/// object's associated realm's global object. Returns the element, or none if the steps threw.
+pub(crate) fn construct_autonomous_custom_element_and_report(
+    document: &NodeCell,
+    local_name: &Utf16FlyString,
+    prefix: Option<&Utf16FlyString>,
+    registry: Option<engine::CustomElementRegistry>,
+    definition: engine::CustomElementDefinition,
+) -> Option<NodeRef> {
+    let vm = Vm::of_this_thread();
+    let document = DomNode::from(document);
+    let definition = definition_of(definition);
+
+    // 1. Let C be definition’s constructor.
+    let constructor = definition.constructor();
+
+    // 2. Let previousRegistry be the surrounding agent’s active custom element constructor map[C] with default null.
+    // 3. Set the surrounding agent’s active custom element constructor map[C] to registry.
+    let previous_registry = set_active_custom_element_constructor(constructor, registry);
+
+    // 4. Run these steps while catching any exceptions:
+    let result = (|| -> ThrowCompletionOr<NodeRef> {
+        // 1. Set result to the result of constructing C, with no arguments.
+        // NB: IDL does not currently convert the object for us, so we will have to do it here.
+        let constructed_element = construct_with_no_arguments(vm, constructor)?;
+        let Some(result) = constructed_element
+            .is_object()
+            .then(|| DomNode::of_wrapper(&constructed_element.as_object(), NodeClassId::HTMLElement))
+            .flatten()
+        else {
+            return Err(Throw::new(exception_value(
+                vm,
+                realm_of_node_document(document.cell()),
+                Exception::type_error("Custom element constructor must return an object that implements HTMLElement"),
+            )));
+        };
+
+        // FIXME: 2. Assert: result’s custom element state and custom element definition are initialized.
+        // 3. Assert: result’s namespace is the HTML namespace.
+        // 4. If result’s attribute list is not empty, then throw a "NotSupportedError" DOMException.
+        // 5. If result has children, then throw a "NotSupportedError" DOMException.
+        // 6. If result’s parent is not null, then throw a "NotSupportedError" DOMException.
+        // 7. If result’s node document is not document, then throw a "NotSupportedError" DOMException.
+        // 8. If result’s local name is not equal to localName, then throw a "NotSupportedError" DOMException.
+        // 9. Set result’s namespace prefix to prefix.
+        // 10. Set result’s is value to null.
+        // 11. Set result’s custom element registry to registry.
+        let finished = dom_bindings::finish_constructing_an_autonomous_custom_element(
+            on_main_thread(vm),
+            result.cell(),
+            document.cell(),
+            local_name,
+            prefix,
+            registry,
+        );
+        let message = match finished {
+            Ok(result) => return Ok(result),
+            Err(AutonomousCustomElementError::HasAttributes) => {
+                "Synchronously created custom element cannot have attributes"
+            }
+            Err(AutonomousCustomElementError::HasChildren) => {
+                "Synchronously created custom element cannot have children"
+            }
+            Err(AutonomousCustomElementError::HasParent) => "Synchronously created custom element cannot have a parent",
+            Err(AutonomousCustomElementError::InOtherDocument) => {
+                "Synchronously created custom element must be in the same document that element creation was invoked in"
+            }
+            Err(AutonomousCustomElementError::HasOtherLocalName) => {
+                "Synchronously created custom element must have the same local name that element creation was invoked with"
+            }
+        };
+        Err(not_supported_error(
+            vm,
+            realm_of_node_document(document.cell()),
+            message,
+        ))
+    })();
+
+    // 5. If previousRegistry is null, then remove the surrounding agent’s active custom element constructor map[C].
+    // 6. Otherwise, set the surrounding agent’s active custom element constructor map[C] to previousRegistry.
+    restore_active_custom_element_constructor(constructor, previous_registry);
+
+    match result {
+        Ok(result) => Some(result),
+        Err(error) => {
+            // If any of these steps threw an exception, then:
+            //     1. Report exception for definition’s constructor’s corresponding JavaScript object’s associated realm’s
+            //        global object.
+            report_an_exception_to_global_object(constructor.callback_realm(), error.value());
+            None
+        }
+    }
+}

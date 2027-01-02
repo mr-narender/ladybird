@@ -8,8 +8,6 @@
 
 #include <AK/Assertions.h>
 #include <AK/Forward.h>
-#include <AK/NonnullOwnPtr.h>
-#include <AK/RedBlackTree.h>
 #include <AK/Result.h>
 #include <AK/ScopeGuard.h>
 #include <AK/StringView.h>
@@ -20,11 +18,6 @@ namespace AK {
 constexpr auto is_any_of(StringView values)
 {
     return [values](auto c) { return values.contains(c); };
-}
-
-constexpr auto is_not_any_of(StringView values)
-{
-    return [values](auto c) { return !values.contains(c); };
 }
 
 constexpr auto is_path_separator = is_any_of("/\\"sv);
@@ -154,21 +147,6 @@ public:
         return true;
     }
 
-    constexpr CharType consume_escaped_character(CharType escape_char = '\\', StringView escape_map = "n\nr\rt\tb\bf\f"sv)
-    {
-        if (!consume_specific(escape_char))
-            return consume();
-
-        auto c = consume();
-
-        for (size_t i = 0; i < escape_map.length(); i += 2) {
-            if (c == escape_map[i])
-                return escape_map[i + 1];
-        }
-
-        return c;
-    }
-
     // Consume a number of characters
     constexpr ViewType consume(size_t count)
     {
@@ -185,20 +163,6 @@ public:
         auto rest = m_input.substring_view(m_index, input_length() - m_index);
         m_index = input_length();
         return rest;
-    }
-
-    // Consume until a new line is found
-    constexpr ViewType consume_line()
-    {
-        auto start = m_index;
-        while (!is_eof() && peek() != '\r' && peek() != '\n')
-            m_index++;
-
-        auto length = m_index - start;
-        consume_specific('\r');
-        consume_specific('\n');
-
-        return m_input.substring_view(start, length);
     }
 
     // Consume and return characters until `stop` is peeked
@@ -489,39 +453,6 @@ protected:
 
 }
 
-class LineTrackingLexer : public GenericLexer {
-public:
-    struct Position {
-        size_t offset { 0 };
-        size_t line { 0 };
-        size_t column { 0 };
-    };
-
-    LineTrackingLexer(StringView input, Position start_position)
-        : GenericLexer(input)
-        , m_first_line_start_position(start_position)
-        , m_line_start_positions(make<RedBlackTree<size_t, size_t>>())
-    {
-        m_line_start_positions->insert(0, 0);
-        auto first_newline = input.find('\n').map([](auto x) { return x + 1; }).value_or(input.length());
-        m_line_start_positions->insert(first_newline, 1);
-        m_largest_known_line_start_position = first_newline;
-    }
-
-    LineTrackingLexer(StringView input)
-        : LineTrackingLexer(input, { 0, 1, 1 })
-    {
-    }
-
-    Position position_for(size_t) const;
-    Position current_position() const { return position_for(m_index); }
-
-protected:
-    Position m_first_line_start_position;
-    mutable NonnullOwnPtr<RedBlackTree<size_t, size_t>> m_line_start_positions; // offset -> line index
-    mutable size_t m_largest_known_line_start_position { 0 };
-};
-
 }
 
 #if USING_AK_GLOBALLY
@@ -529,5 +460,4 @@ using AK::GenericLexer;
 using AK::is_any_of;
 using AK::is_path_separator;
 using AK::is_quote;
-using AK::LineTrackingLexer;
 #endif

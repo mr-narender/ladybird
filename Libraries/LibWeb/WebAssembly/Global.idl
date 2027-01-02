@@ -16,9 +16,10 @@ dictionary GlobalDescriptor {
 };
 
 // https://webassembly.github.io/spec/js-api/#global
-[LegacyNamespace=WebAssembly, Exposed=*]
+// AD-HOC: Script of another wrapper world gets a clone of the object, or null, never a wrapper of it.
+[LegacyNamespace=WebAssembly, Exposed=*, ImplementedIn=Rust, NotSharedAcrossWorlds]
 interface Global {
-    [ImplementedInBindings] constructor(GlobalDescriptor descriptor, optional any v);
-    [ImplementedInBindings, NeedsCallerRealm] any valueOf();
-    [ImplementedInBindings, NeedsCallerRealm] attribute any value;
+    constructor(GlobalDescriptor descriptor, optional any v);
+    [NeedsCallerRealm] any valueOf();
+    [NeedsCallerRealm] attribute any value;
 };

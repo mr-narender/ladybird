@@ -18,9 +18,16 @@ ErrorOr<void> encode(Encoder& encoder, Web::FileAPI::SerializedBlobURLEntry cons
     if (blob) {
         TRY(encoder.encode(blob->token));
         TRY(encoder.encode(blob->type));
-        TRY(encoder.encode(blob->data));
+        auto const* buffer = blob->data.get_pointer<Core::AnonymousBuffer>();
+        bool share = buffer && buffer->size() >= Web::FileAPI::BlobURLData::minimum_shared_size;
+        TRY(encoder.encode(share));
+        if (share)
+            TRY(encoder.encode(*buffer));
+        else
+            TRY(encoder.encode(blob->data.bytes()));
     }
     TRY(encoder.encode(entry.origin));
+    TRY(encoder.encode(entry.environment_policy_container));
     return {};
 }
 
@@ -31,11 +38,14 @@ ErrorOr<Web::FileAPI::SerializedBlobURLEntry> decode(Decoder& decoder)
     if (TRY(decoder.decode<bool>())) {
         auto token = TRY(decoder.decode<URL::BlobURLEntry::Token>());
         auto type = TRY(decoder.decode<String>());
-        auto data = TRY(decoder.decode<Core::AnonymousBuffer>());
+        auto data = TRY(decoder.decode<bool>())
+            ? Web::FileAPI::BlobURLData { TRY(decoder.decode<Core::AnonymousBuffer>()) }
+            : Web::FileAPI::BlobURLData { Core::ImmutableBytes::adopt(TRY(decoder.decode<ByteBuffer>())) };
         object = Web::FileAPI::SerializedBlobURLEntry::Blob { .token = token, .type = move(type), .data = move(data) };
     }
     auto origin = TRY(decoder.decode<URL::Origin>());
-    return Web::FileAPI::SerializedBlobURLEntry { .object = move(object), .origin = move(origin) };
+    auto environment_policy_container = TRY(decoder.decode<Web::HTML::SerializedPolicyContainer>());
+    return Web::FileAPI::SerializedBlobURLEntry { .object = move(object), .origin = move(origin), .environment_policy_container = move(environment_policy_container) };
 }
 
 }

@@ -1,0 +1,44 @@
+<!doctype html>
+<script src="../include.js"></script>
+<style>
+    label { font: 20px monospace; }
+    #unselectable { user-select: none; }
+</style>
+<a href="?foo">link</a><br>
+<input type="checkbox" id="checkbox"><br>
+<button><label for="checkbox" id="in-button">Check</label></button><br>
+<label for="checkbox" id="unselectable"><span>Check</span></label><br>
+<label for="checkbox" id="canceled" onmousedown="event.preventDefault()">Check</label><br>
+<label for="checkbox" id="selectable">Select this text</label><br>
+<label for="checkbox" id="across-shadow-root"><span id="host"><template shadowrootmode="open">Select this</template></span> text</label>
+<script>
+    test(() => {
+        const checkbox = document.getElementById("checkbox");
+        const selection = getSelection();
+        for (const id of ["in-button", "unselectable", "canceled"]) {
+            checkbox.checked = false;
+            selection.selectAllChildren(document.querySelector("a"));
+            const rect = document.getElementById(id).getBoundingClientRect();
+            internals.click(rect.x + rect.width / 2, rect.y + rect.height / 2);
+            println(`${id}: checked=${checkbox.checked}`);
+        }
+
+        checkbox.checked = false;
+        selection.removeAllRanges();
+        const rect = document.getElementById("selectable").getBoundingClientRect();
+        const y = rect.y + rect.height / 2;
+        internals.mouseDown(rect.x + 2, y);
+        internals.mouseMove(rect.x + 60, y, 0, 1);
+        internals.mouseUp(rect.x + 60, y);
+        println(`drag: selected=${!selection.isCollapsed}, checked=${checkbox.checked}`);
+
+        checkbox.checked = false;
+        selection.removeAllRanges();
+        const labelRect = document.getElementById("across-shadow-root").getBoundingClientRect();
+        const labelY = labelRect.y + labelRect.height / 2;
+        internals.mouseDown(labelRect.x + 2, labelY);
+        internals.mouseMove(labelRect.right - 2, labelY, 0, 1);
+        internals.mouseUp(labelRect.right - 2, labelY);
+        println(`drag out of a shadow tree: checked=${checkbox.checked}`);
+    });
+</script>

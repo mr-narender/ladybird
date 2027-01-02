@@ -9,6 +9,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AllocationTrace.h>
 #include <AK/Debug.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
@@ -17,90 +18,95 @@
 #include <AK/QuickSort.h>
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
+#include <AK/Utf16StringBuilder.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Process.h>
+#include <LibCore/StatsLog.h>
 #include <LibCore/System.h>
-#include <LibDevTools/IndexedDBSerialization.h>
+#include <LibCore/Timer.h>
+#include <LibFetch/Loader/ContentBlocker.h>
+#include <LibFetch/Loader/LoaderConfig.h>
 #include <LibGC/Heap.h>
+#include <LibGC/Internals.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/Color.h>
 #include <LibGfx/Font/FontDatabase.h>
-#include <LibGfx/Font/SharedFontProvider.h>
-#include <LibGfx/SystemTheme.h>
+#include <LibGfx/Palette.h>
 #include <LibIPC/Transport.h>
-#include <LibJS/Runtime/ConsoleObject.h>
-#include <LibJS/Runtime/Date.h>
+#include <LibRequests/RequestClient.h>
 #include <LibUnicode/TimeZone.h>
-#include <LibWasm/Types.h>
-#include <LibWeb/ARIA/RoleType.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/CSS/CustomPropertyData.h>
-#include <LibWeb/CSS/Parser/ErrorReporter.h>
-#include <LibWeb/CSS/StyleComputer.h>
-#include <LibWeb/CSS/StyleScope.h>
-#include <LibWeb/CSS/StyleSheetState.h>
+#include <LibWeb/Bindings/WrapperWorld.h>
+#include <LibWeb/CSS/ProcessStyleData.h>
 #include <LibWeb/Compositor/CompositorConnection.h>
 #include <LibWeb/Compositor/CompositorHost.h>
-#include <LibWeb/CookieStore/CookieStore.h>
-#include <LibWeb/DOM/AbstractElement.h>
-#include <LibWeb/DOM/Attr.h>
-#include <LibWeb/DOM/CharacterData.h>
+#include <LibWeb/Compositor/RenderClock.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
-#include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/ShadowRoot.h>
-#include <LibWeb/DOM/Text.h>
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Dump.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
-#include <LibWeb/Geometry/DOMRect.h>
-#include <LibWeb/HTML/AutoplaySettings.h>
+#include <LibWeb/Gamepad/GamepadRegistry.h>
+#include <LibWeb/Gamepad/NavigatorGamepad.h>
 #include <LibWeb/HTML/BroadcastChannel.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
-#include <LibWeb/HTML/HTMLTextAreaElement.h>
+#include <LibWeb/HTML/HTMLOptionElement.h>
 #include <LibWeb/HTML/HistoryExecutor.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
+#include <LibWeb/HTML/Scripting/Agent.h>
+#include <LibWeb/HTML/Scripting/DevToolsConsole.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
-#include <LibWeb/HTML/Storage.h>
+#include <LibWeb/HTML/SessionHistoryEntry.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WorkerAgentParent.h>
-#include <LibWeb/Layout/Node.h>
-#include <LibWeb/Layout/Viewport.h>
-#include <LibWeb/Loader/ContentBlocker.h>
+#include <LibWeb/Layout/ForcedReadScope.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Loader/SourceHighlighter.h>
-#include <LibWeb/Namespace.h>
-#include <LibWeb/Painting/BoxViews.h>
-#include <LibWeb/Painting/DocumentPaintState.h>
-#include <LibWeb/Painting/FlexboxInspectorOverlay.h>
+#include <LibWeb/Page/EventHandler.h>
+#include <LibWeb/Page/PageSnapshot.h>
+#include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/PaintingRustBridge.h>
+#include <LibWeb/PermissionsAPI/Permissions.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/FontPlugin.h>
-#include <LibWeb/Selection/Selection.h>
+#include <LibWeb/SVG/SVGDecodedImageData.h>
+#include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
+#include <LibWeb/UIEvents/EventNames.h>
+#include <LibWeb/WebDriver/BiDi/Network.h>
+#include <LibWeb/WebExtensions/ContentScripts.h>
+#include <LibWeb/WebExtensions/ExtensionAPI.h>
+#include <LibWeb/WebLocks/AbstractOperations.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
 #include <LibWebCommon/Infra/Strings.h>
 #include <LibWebCommon/Loader/UserAgent.h>
+#include <LibWebCommon/Page/Screenshot.h>
 #include <LibWebCommon/WebDriver/Error.h>
-#include <LibWebCommon/WebView/Attribute.h>
-#include <LibWebCommon/WebView/DictionaryLookup.h>
+#include <LibWebCommon/WebExtensions/MatchPatternSet.h>
+#include <LibWebCommon/WebView/AccessibilityNodeData.h>
 #include <WebContent/ConnectionFromClient.h>
 #include <WebContent/DevToolsDebugger.h>
-#include <WebContent/DevToolsIndexedDB.h>
 #include <WebContent/PageClient.h>
 #include <WebContent/PageHost.h>
 #include <WebContent/TestConnection.h>
 #include <WebContent/WebContentClientEndpoint.h>
 #include <WebContent/WebContentCompositorHost.h>
+#include <WebContent/WebDriverBiDi.h>
+#include <WebContent/WebDriverConnection.h>
+#include <WebContent/Worker/WorkerThread.h>
+
+template<typename... Values>
+struct GC::IsUntracedCapture<IPC::Reply<Values...>> : TrueType { };
 
 namespace WebContent {
 
@@ -109,9 +115,18 @@ ConnectionFromClient::ConnectionFromClient(NonnullOwnPtr<IPC::Transport> transpo
     , m_page_host(PageHost::create(*this))
     , m_enable_test_mode(enable_test_mode)
 {
+    // The UI process started this process, and die() ends it. So, once the UI process has closed the connection, shut
+    // down right away, rather than handle startup messages and make sync requests on a closed connection.
+    set_peer_owns_this_process(true);
+
+    Web::StorageAPI::set_storage_area_mirror_client(this);
 }
 
-ConnectionFromClient::~ConnectionFromClient() = default;
+ConnectionFromClient::~ConnectionFromClient()
+{
+    Web::StorageAPI::set_storage_area_mirror_client(nullptr);
+    Web::IndexedDB::close_storage_connections();
+}
 
 Web::Compositor::CompositorConnection* ConnectionFromClient::compositor_process_connection() const
 {
@@ -120,83 +135,118 @@ Web::Compositor::CompositorConnection* ConnectionFromClient::compositor_process_
     return m_compositor_connection.ptr();
 }
 
+// How long a canvas waits for the first Compositor process, which the Browser can hold back until the system probe
+// reports — or gives up, after 4 seconds.
+static constexpr auto first_compositor_connection_timeout = AK::Duration::from_seconds(5);
+
+Web::Compositor::CompositorConnection* ConnectionFromClient::wait_for_first_compositor_process_connection()
+{
+    if (m_compositor_connection || m_gave_up_waiting_for_first_compositor_connection)
+        return compositor_process_connection();
+
+    auto message = wait_for_specific_endpoint_message_until<Messages::WebContentServer::ConnectToCompositorProcess>(MonotonicTime::now() + first_compositor_connection_timeout);
+    if (!message) {
+        m_gave_up_waiting_for_first_compositor_connection = true;
+        return nullptr;
+    }
+    connect_to_compositor_process(message->connection_id(), message->take_end(), message->take_render_clock_end(), message->last_keyboard_dispatch_id());
+    return compositor_process_connection();
+}
+
 void ConnectionFromClient::did_destroy_compositor_context(Web::CompositorContextId context_id)
 {
     async_did_destroy_compositor_context(context_id);
 }
 
+static void finish_websockets_of_this_thread()
+{
+    if (Web::ResourceLoader::is_initialized())
+        Web::ResourceLoader::the().finish_websockets();
+}
+
+// Has the WebSockets of the main thread and of the workers close, and hand over what they still have to send.
+static void finish_websockets_of_all_threads()
+{
+    auto deadline = MonotonicTime::now() + Web::ResourceLoader::WEBSOCKET_FINISHING_TIME_LIMIT;
+    WebWorker::post_to_worker_threads(finish_websockets_of_this_thread);
+    finish_websockets_of_this_thread();
+    while (Requests::RequestClient::count_with_unfinished_websockets() > 0 && MonotonicTime::now() < deadline)
+        (void)Core::System::sleep_ms(5);
+}
+
 void ConnectionFromClient::die()
 {
+    finish_websockets_of_all_threads();
+    // Immediate termination skips atexit handlers.
+    AK::AllocationTrace::finish();
     Core::Process::terminate_immediately(0);
 }
 
-Messages::WebContentServer::InitTransportResponse ConnectionFromClient::init_transport([[maybe_unused]] int peer_pid)
+// What the main thread and each worker thread give up when the process is short of memory.
+static void release_memory_of_this_thread()
 {
-#ifdef AK_OS_WINDOWS
-    m_transport->set_peer_pid(peer_pid);
-    return Core::System::getpid();
-#endif
-    VERIFY_NOT_REACHED();
+    Web::Fetch::Fetching::clear_http_memory_cache();
+    // NB: This comes last, so that what the steps before it let go of goes back to the system as well.
+    GC::Heap::the().collect_garbage_and_return_memory_to_system();
 }
 
-void ConnectionFromClient::set_font_catalog(IPC::File file, u64 size, u64 generation)
+// The browser asks for this when the process is near its memory limit, or when its tabs were hidden for a while. The
+// process gives up everything it can work without. What it gives up may cost time to make again.
+void ConnectionFromClient::release_memory()
 {
-    if (m_font_provider) {
-        if (auto result = m_font_provider->replace_catalog(move(file), size, generation); result.is_error())
-            dbgln("WebContent: Unable to replace font catalog: {}", result.error());
-        else
-            Web::Platform::FontPlugin::the().update_generic_fonts();
+    // NB: The browser asks for more than one reason, and one release serves all requests that wait for it.
+    static bool is_pending = false;
+    if (is_pending)
         return;
-    }
+    is_pending = true;
 
-    Gfx::SharedFontProviderCallbacks callbacks;
-    callbacks.match_local_font = [this](String const& name) {
-        auto response = send_sync_but_allow_failure<Messages::WebContentClient::MatchLocalFont>(name);
-        if (!response)
-            return Gfx::BrokeredFont {};
-        return response->take_font();
-    };
-    callbacks.open_font = [this](u64 requested_generation, u64 face_id) {
-        auto response = send_sync_but_allow_failure<Messages::WebContentClient::OpenSystemFont>(requested_generation, face_id);
-        if (!response)
-            return Gfx::BrokeredFont {};
-        return response->take_font();
-    };
-    callbacks.match_font = [this](String const& family, u16 weight, u16 width, u8 slope) {
-        auto response = send_sync_but_allow_failure<Messages::WebContentClient::MatchSystemFont>(family, weight, width, slope);
-        if (!response)
-            return Gfx::BrokeredFont {};
-        return response->take_font();
-    };
-    callbacks.match_font_for_code_point = [this](u32 code_point, u16 weight, u16 width, u8 slope, bool prefer_color_emoji) {
-        auto response = send_sync_but_allow_failure<Messages::WebContentClient::MatchSystemFontForCodePoint>(code_point, weight, width, slope, prefer_color_emoji);
-        if (!response)
-            return Gfx::BrokeredFont {};
-        return response->take_font();
-    };
-    callbacks.resolve_generic_family = [this](String const& family, u16 weight, u8 slope) -> Optional<FlyString> {
-        auto response = send_sync_but_allow_failure<Messages::WebContentClient::ResolveGenericFont>(family, weight, slope);
-        if (!response)
-            return {};
-        auto resolved_family = response->take_resolved_family();
-        if (!resolved_family.has_value())
-            return {};
-        return FlyString { resolved_family.release_value() };
-    };
+    Web::CSS::release_kept_style_data();
+    Web::CSS::release_shaped_texts();
+    // NB: The JIT hints are shared by every thread of the process, so they go here, once, with the HTTP memory caches.
+    Web::Bindings::clear_javascript_jit_hints();
 
-    auto provider = Gfx::SharedFontProvider::create_from_catalog_file_or_empty(move(file), size, generation, move(callbacks));
-    if (provider.is_error()) {
-        dbgln("WebContent: Unable to install fallback font catalog: {}", provider.error());
-        return;
-    }
-    m_font_provider = provider.value().ptr();
-    Gfx::FontDatabase::the().install_system_font_provider(provider.release_value());
-    Web::Platform::FontPlugin::install(*new Web::Platform::FontPlugin(m_enable_test_mode, m_font_provider));
+    WebWorker::post_to_worker_threads(release_memory_of_this_thread);
+    // NB: This is deferred so that garbage collection runs with as little on the stack as possible.
+    Core::deferred_invoke([] {
+        is_pending = false;
+        Web::HTML::main_thread_event_loop().release_rendering_of_hidden_documents();
+        release_memory_of_this_thread();
+    });
 }
 
-void ConnectionFromClient::initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::VisibilityState system_visibility_state)
+static void clear_caches(Function<void()> on_complete = {})
 {
-    m_page_host->initialize(initial_page_id, move(remote_navigables), root_navigable_id, cross_process_id_allocator, move(initial_history_entry), system_visibility_state);
+    Web::Fetch::Fetching::clear_http_memory_cache();
+    Web::Bindings::clear_javascript_jit_hints();
+    Web::CSS::release_kept_style_data();
+    WebWorker::post_to_worker_threads(Web::Fetch::Fetching::clear_http_memory_cache, move(on_complete));
+}
+
+void ConnectionFromClient::clear_http_memory_cache(bool websites_only, IPC::Reply<> reply)
+{
+    auto on_complete = [reply = move(reply)] { reply(); };
+    if (websites_only) {
+        Web::Fetch::Fetching::clear_website_http_memory_cache_entries();
+        WebWorker::post_to_worker_threads(Web::Fetch::Fetching::clear_website_http_memory_cache_entries, move(on_complete));
+        return;
+    }
+    clear_caches(move(on_complete));
+}
+
+void ConnectionFromClient::set_font_service(IPC::ChannelEnd<FontClientEndpoint> end, IPC::File catalog, u64 catalog_size, u64 generation)
+{
+    MUST(Gfx::FontDatabase::install_font_service(end, move(catalog), catalog_size, generation));
+    Web::Platform::FontPlugin::install(m_enable_test_mode);
+}
+
+void ConnectionFromClient::initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator, Web::HTML::RendererSeed renderer_seed, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::EnvironmentId initial_environment_id, Web::HTML::VisibilityState system_visibility_state)
+{
+    m_page_host->initialize(initial_page_id, move(remote_navigables), root_navigable_id, cross_process_id_allocator, renderer_seed, move(initial_history_entry), initial_document_id, move(initial_environment_id), system_visibility_state);
+}
+
+void ConnectionFromClient::create_top_level_page(Web::PageId page_id, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::EnvironmentId initial_environment_id, Web::HTML::VisibilityState system_visibility_state)
+{
+    m_page_host->create_top_level_page(page_id, root_navigable_id, move(initial_history_entry), initial_document_id, move(initial_environment_id), system_visibility_state);
 }
 
 void ConnectionFromClient::create_representing_page(Web::PageId page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables)
@@ -229,12 +279,6 @@ void ConnectionFromClient::update_remote_navigable(Web::PageId page_id, Web::HTM
 {
     if (auto page = this->page(page_id); page.has_value())
         page->page().update_remote_navigable(navigable_id, move(state));
-}
-
-void ConnectionFromClient::content_navigable_completely_finished_loading(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().content_navigable_completely_finished_loading(navigable_id);
 }
 
 void ConnectionFromClient::update_local_root_container_state(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ReplicatedContainerState state)
@@ -272,16 +316,33 @@ void ConnectionFromClient::stop_hosting_navigable(Web::PageId page_id, Web::HTML
     }
 }
 
-void ConnectionFromClient::set_hosted_root_viewport(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::DevicePixelSize size, Web::DevicePixelRect viewport_intersection, double device_pixel_ratio)
+void ConnectionFromClient::set_rendering_stats_displayed(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, bool displayed)
+{
+    if (!Core::StatsLog::the())
+        return;
+    if (auto page = this->page(page_id); page.has_value()) {
+        auto* navigable = as_if<Web::HTML::LocalNavigable>(page->page().navigable_with_id(navigable_id).ptr());
+        if (navigable && navigable->is_local_root())
+            Web::set_rendering_pending_ancestors_displayed(*navigable, displayed);
+    }
+}
+
+void ConnectionFromClient::set_hosted_root_viewport(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::DevicePixelSize size, Web::DevicePixelRect viewport_intersection, double device_pixel_ratio, double zoom)
 {
     if (auto page = this->page(page_id); page.has_value())
-        page->set_hosted_root_viewport(navigable_id, size, viewport_intersection, device_pixel_ratio);
+        page->set_hosted_root_viewport(navigable_id, size, viewport_intersection, device_pixel_ratio, zoom);
 }
 
 void ConnectionFromClient::set_viewport_is_fullscreen(Web::PageId page_id, Web::ViewportIsFullscreen is_fullscreen)
 {
     if (auto page = this->page(page_id); page.has_value())
         page->page().set_viewport_is_fullscreen(is_fullscreen);
+}
+
+void ConnectionFromClient::end_middle_button_scroll_for_press(Web::PageId page_id, u64 input_event_id)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->page().end_middle_button_scroll_for_press(input_event_id);
 }
 
 void ConnectionFromClient::set_ongoing_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id)
@@ -296,82 +357,40 @@ void ConnectionFromClient::navigate_to_a_fragment(Web::PageId page_id, Web::HTML
         page->navigate_to_a_fragment(navigable_id, url, history_handling, user_involvement, move(navigation_id));
 }
 
-void ConnectionFromClient::navigate_to_a_javascript_url(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior history_handling, URL::Origin initiator_origin, Web::HTML::NavigationSourceSnapshot source_snapshot_params, Web::HTML::UserNavigationInvolvement user_involvement, Web::ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id)
+void ConnectionFromClient::navigate_to_a_javascript_url(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::JavaScriptURLTarget target, URL::URL url, Web::HTML::HistoryHandlingBehavior history_handling, URL::Origin initiator_origin, Web::HTML::NavigationSourceSnapshot source_snapshot_params, Web::HTML::UserNavigationInvolvement user_involvement, Web::ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id)
 {
     if (auto page = this->page(page_id); page.has_value()) {
-        page->navigate_to_a_javascript_url(navigable_id, url, history_handling, initiator_origin, source_snapshot_params, user_involvement, csp_navigation_type, move(navigation_id));
+        page->navigate_to_a_javascript_url(navigable_id, target, url, history_handling, initiator_origin, source_snapshot_params, user_involvement, csp_navigation_type, move(navigation_id));
         return;
     }
-    async_did_fail_navigation_population(page_id, navigable_id, move(navigation_id));
+    async_did_fail_navigation_population(page_id, navigable_id, move(navigation_id), Web::HTML::ResponseBodyAdopted::No);
 }
 
-void ConnectionFromClient::run_navigation_unload_check(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::UnloadPromptShown unload_prompt_shown)
-{
-    if (auto page = this->page(page_id); page.has_value()) {
-        page->run_navigation_unload_check(navigable_id, navigation_id, unload_prompt_shown);
-        return;
-    }
-    async_did_fail_navigation_population(page_id, navigable_id, move(navigation_id));
-}
-
-void ConnectionFromClient::create_navigation_params(Web::PageId page_id, Web::HTML::NavigationPopulationRequest request)
-{
-    if (auto page = this->page(page_id); page.has_value()) {
-        page->create_navigation_params(move(request));
-        return;
-    }
-    async_did_finish_navigation_params_creation(page_id, request.navigable_id, move(request.navigation_id), {});
-}
-
-void ConnectionFromClient::cancel_navigation_params_creation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->cancel_navigation_params_creation(navigable_id, navigation_id);
-}
-
-void ConnectionFromClient::navigate_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::PreparedNavigationDescriptor navigation)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->navigate_navigable(navigable_id, move(navigation));
-}
-
-void ConnectionFromClient::deliver_posted_message(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::PostedMessageDescriptor message)
+void ConnectionFromClient::deliver_posted_message(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::MessageDescriptor message)
 {
     if (auto page = this->page(page_id); page.has_value())
         page->deliver_posted_message(navigable_id, move(message));
 }
 
-void ConnectionFromClient::close_traversable_from_script(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId source_navigable_id)
+void ConnectionFromClient::report_violation_of_environment(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, u64 policy_index, Web::ContentSecurityPolicy::RemoteViolationDirective directive, URL::URL resource)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->report_violation_of_environment(environment_id, policy_index, directive, move(resource));
+}
+
+void ConnectionFromClient::report_navigation_response_violation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::ContentSecurityPolicy::SerializedPolicy policy, Utf16String directive, URL::URL resource)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->report_navigation_response_violation(navigable_id, policy, Utf16FlyString { directive }, move(resource));
+}
+
+void ConnectionFromClient::close_traversable_from_script(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
-        return;
-    auto source = page->page().navigable_with_id(source_navigable_id);
-    if (!source)
         return;
     if (auto* traversable = as_if<Web::HTML::LocalTraversableNavigable>(page->page().navigable_with_id(navigable_id).ptr()))
-        traversable->close_top_level_traversable_from_script(*source);
-}
-
-void ConnectionFromClient::run_focusing_steps_for_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::FocusTrigger focus_trigger)
-{
-    auto page = this->page(page_id);
-    if (!page.has_value())
-        return;
-    if (auto* navigable = as_if<Web::HTML::LocalNavigable>(page->page().navigable_with_id(navigable_id).ptr()))
-        Web::HTML::run_focusing_steps(navigable->active_document(), nullptr, focus_trigger);
-}
-
-void ConnectionFromClient::focus_window_of_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id)
-{
-    auto page = this->page(page_id);
-    if (!page.has_value())
-        return;
-    auto* navigable = as_if<Web::HTML::LocalNavigable>(page->page().navigable_with_id(navigable_id).ptr());
-    if (!navigable)
-        return;
-    if (auto window = navigable->active_window())
-        window->focus();
+        traversable->close_top_level_traversable_from_script();
 }
 
 void ConnectionFromClient::set_opener_of_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId opener_navigable_id)
@@ -380,7 +399,7 @@ void ConnectionFromClient::set_opener_of_navigable(Web::PageId page_id, Web::HTM
     if (!page.has_value())
         return;
     auto* navigable = as_if<Web::HTML::LocalNavigable>(page->page().navigable_with_id(navigable_id).ptr());
-    auto* opener = as_if<Web::HTML::RemoteNavigable>(page->page().navigable_with_id(opener_navigable_id).ptr());
+    auto opener = Web::HTML::navigable_with_id_in_any_page(page->page(), opener_navigable_id);
     if (!navigable || !navigable->active_browsing_context() || !opener)
         return;
     navigable->active_browsing_context()->set_opener_browsing_context(*opener);
@@ -405,9 +424,45 @@ Optional<PageClient const&> ConnectionFromClient::page(Web::PageId index, Source
     return {};
 }
 
+ErrorOr<OwnPtr<IPC::MessageBuffer>> ConnectionFromClient::handle_raw(Web::PageId page_id, IPC::RawMessage& message)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value()) {
+        message.abandon();
+        return nullptr;
+    }
+    auto outcome = message.hand_to_rust([&](auto raw_message) { page->page().handle_message_from_browser(raw_message); });
+    if (outcome.misbehavior.has_value())
+        did_misbehave(message.message_name(), *outcome.misbehavior);
+    return move(outcome.response);
+}
+
+static constexpr auto keepalive_fetches_check_interval = AK::Duration::from_milliseconds(10);
+
 void ConnectionFromClient::close_server()
 {
-    shutdown();
+    // NB: RequestServer drops the requests of a process that is gone. The UI process ends this one itself if its
+    //     fetches take too long.
+    auto& fetch_controllers = Web::HTML::surrounding_agent().fetch_controller_registry;
+    if (!fetch_controllers.has_unfinished_keepalive_fetch()) {
+        shutdown();
+        return;
+    }
+
+    m_keepalive_fetches_timer = Core::Timer::create_repeating(keepalive_fetches_check_interval, [this, &fetch_controllers] {
+        if (fetch_controllers.has_unfinished_keepalive_fetch())
+            return;
+        m_keepalive_fetches_timer->stop();
+        shutdown();
+    });
+    m_keepalive_fetches_timer->start();
+}
+
+void ConnectionFromClient::start_worker_thread(IPC::ChannelEnd<WebWorkerServerEndpoint> worker_end, Web::HTML::AgentType agent_type)
+{
+    // NB: The UI process notices a transport that nobody takes up, and tells the owners that their worker is gone.
+    if (auto result = WebWorker::start_worker_thread(move(worker_end), agent_type); result.is_error())
+        dbgln("Unable to start a thread for a worker: {}", result.error());
 }
 
 Messages::WebContentServer::GetWindowHandleResponse ConnectionFromClient::get_window_handle(Web::PageId page_id)
@@ -425,16 +480,52 @@ void ConnectionFromClient::set_window_handle(Web::PageId page_id, String handle)
     }
 }
 
-void ConnectionFromClient::run_webdriver_command(Web::PageId page_id, u64 command_id, Optional<Web::HTML::CrossProcessId> navigable_id, String name, JsonValue payload, Vector<String> arguments)
+// A WebDriver command sees what the commands before it did, including window resizes
+// that are waiting for the next rendering opportunity.
+static void take_viewport_sizes_held_for_webdriver_command(PageHost& page_host)
+{
+    page_host.for_each_page([](PageClient& page_client) {
+        if (page_client.page().has_local_traversable())
+            page_client.page().local_traversable()->take_held_viewport_size();
+    });
+}
+
+void ConnectionFromClient::run_webdriver_command(Web::PageId page_id, u64 command_id, Optional<Web::HTML::CrossProcessId> navigable_id, String name, JsonValue payload, Vector<String> arguments, Optional<Compositing::ScreenshotRequestId> screenshot_request_id, IPC::Reply<Web::WebDriver::Response> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
         // NB: A command the driver is waiting on must be answered even when its page is gone here.
-        async_webdriver_command_complete(page_id, command_id, Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchWindow, "Window not found"sv));
+        reply(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchWindow, "Window not found"sv));
         return;
     }
 
-    page->run_webdriver_command(command_id, navigable_id, name, move(payload), move(arguments));
+    take_viewport_sizes_held_for_webdriver_command(*m_page_host);
+    if (auto on_complete = page->prepare_webdriver_command(name, navigable_id, payload, move(reply)))
+        page->ensure_webdriver_session().run_command(command_id, navigable_id, name, move(payload), move(arguments), screenshot_request_id, *on_complete);
+}
+
+void ConnectionFromClient::run_webdriver_bidi_command(Web::PageId page_id, u64, Web::HTML::CrossProcessId navigable_id, String method, JsonValue params, Optional<Compositing::ScreenshotRequestId> screenshot_request_id, IPC::Reply<Web::WebDriver::Response> reply)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value()) {
+        // NB: A command the driver is waiting on must be answered even when its page is gone here.
+        reply(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchFrame, "Browsing context not found"sv));
+        return;
+    }
+
+    take_viewport_sizes_held_for_webdriver_command(*m_page_host);
+    if (auto on_complete = page->prepare_webdriver_command(method, navigable_id, params, move(reply)))
+        WebContent::run_webdriver_bidi_command(*page, navigable_id, method, move(params), screenshot_request_id, *on_complete);
+}
+
+void ConnectionFromClient::set_webdriver_bidi_session_state(Web::WebDriver::BiDiSessionState state)
+{
+    WebContent::set_webdriver_bidi_session_state(*this, move(state));
+}
+
+void ConnectionFromClient::resolve_webdriver_bidi_network_interception(Web::Fetch::Infrastructure::FetchControllerToken controller, Web::Fetch::Engine::ContinuationId continuation, Web::Fetch::Engine::NetworkDecision decision, IPC::Reply<bool> reply)
+{
+    reply(Web::WebDriver::BiDi::resolve_network_interception(controller, continuation, move(decision)));
 }
 
 void ConnectionFromClient::set_webdriver_session_config(Web::PageId page_id, Web::WebDriver::UserPromptHandler user_prompt_handler, Web::WebDriver::PageLoadStrategy page_load_strategy, bool strict_file_interactability, JsonValue timeouts)
@@ -443,62 +534,68 @@ void ConnectionFromClient::set_webdriver_session_config(Web::PageId page_id, Web
         page->set_webdriver_session_config(move(user_prompt_handler), page_load_strategy, strict_file_interactability, timeouts);
 }
 
-void ConnectionFromClient::did_handle_webdriver_mouse_event(Web::PageId page_id, u64 request_id)
+void ConnectionFromClient::run_webdriver_user_prompt_handling(Web::PageId page_id, IPC::Reply<Web::WebDriver::Response> reply)
 {
     if (auto page = this->page(page_id); page.has_value())
-        page->did_handle_webdriver_mouse_event(request_id);
+        page->run_webdriver_user_prompt_handling(move(reply));
 }
 
-void ConnectionFromClient::run_webdriver_user_prompt_handling(Web::PageId page_id, u64 request_id)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->run_webdriver_user_prompt_handling(request_id);
-}
-
-void ConnectionFromClient::connect_to_web_ui(Web::PageId page_id, IPC::TransportHandle handle)
+void ConnectionFromClient::connect_to_web_ui(Web::PageId page_id, IPC::ChannelEnd<WebUIServerEndpoint> end)
 {
     if (auto page = this->page(page_id); page.has_value()) {
         // FIXME: Propagate this error back to the browser.
-        if (auto result = page->connect_to_web_ui(move(handle)); result.is_error())
+        if (auto result = page->connect_to_web_ui(end); result.is_error())
             dbgln("Unable to connect to the WebUI host: {}", result.error());
     }
 }
 
-void ConnectionFromClient::connect_to_image_decoder(IPC::TransportHandle handle)
+void ConnectionFromClient::connect_to_compositor_process(i32 connection_id, IPC::ChannelEnd<CompositorWebContentClientEndpoint> end, IPC::ChannelEnd<RenderClockClientEndpoint> render_clock_end, u64 last_keyboard_dispatch_id)
 {
-    if (on_image_decoder_connection)
-        on_image_decoder_connection(handle);
-}
-
-void ConnectionFromClient::connect_to_wasm_compiler([[maybe_unused]] IPC::TransportHandle handle)
-{
-#if defined(HAVE_WASM_COMPILER_SERVICE)
-    if (on_wasm_compiler_connection)
-        on_wasm_compiler_connection(move(handle));
-#endif
-}
-
-void ConnectionFromClient::connect_to_compositor_process(IPC::TransportHandle handle)
-{
-    auto transport = MUST(handle.create_transport());
-    m_compositor_connection = adopt_ref(*new Web::Compositor::CompositorConnection(move(transport)));
-    m_compositor_connection->on_mouse_event = [this](Web::PageId page_id, Web::MouseEvent event) {
-        mouse_event(page_id, move(event));
-    };
-    m_compositor_connection->on_key_event = [this](Web::PageId page_id, Web::KeyEvent event) {
-        key_event(page_id, move(event));
-    };
-    m_compositor_connection->on_compositor_lost = [this] {
+    if (m_compositor_connection) {
+        m_compositor_connection->stop_telling_client();
+        // NB: This process may have yet to notice that it lost the connection.
         m_page_host->compositor_process_lost();
-    };
-
-#ifdef AK_OS_WINDOWS
-    // Perform Windows peer PID handshake before any other IPC
-    if constexpr (requires { m_compositor_connection->transport().set_peer_pid(0); }) {
-        auto response = m_compositor_connection->send_sync<Messages::CompositorWebContentServer::InitTransport>(Core::System::getpid());
-        m_compositor_connection->transport().set_peer_pid(response->compositor_pid());
+        // Drop canvas commands recorded for the previous Compositor process: the new process allocates canvas ids from
+        // scratch, so flushing stale segments could target the wrong canvas.
+        if (auto* compositor_host = m_page_host->compositor_host())
+            compositor_host->discard_canvas_2d_stream();
     }
-#endif
+    // A nested event loop can leave keys in an older Hub batch. The new connection cannot
+    // answer those keys, and its pointer events must still follow them.
+    m_last_key_before_compositor_connection = max(m_last_key_before_compositor_connection, last_keyboard_dispatch_id);
+    m_last_keyboard_scroll_result_id = m_last_key_before_compositor_connection;
+    m_compositor_connection = MUST(Web::Compositor::CompositorConnection::create(end, *this));
+    m_compositor_connection_id = connection_id;
+    Web::Compositor::attach_render_clock(render_clock_end);
+    m_compositor_connection->present_frames();
+    dispatch_ready_input();
+}
+
+void ConnectionFromClient::compositor_was_lost()
+{
+    m_page_host->compositor_process_lost();
+    async_did_lose_compositor_connection(m_compositor_connection_id);
+    dispatch_ready_input();
+}
+
+void ConnectionFromClient::compositor_forwarded_mouse_event(Web::PageId page_id, Web::MouseEvent event)
+{
+    mouse_event(page_id, {}, move(event), m_last_keyboard_scroll_result_id);
+}
+
+void ConnectionFromClient::compositor_forwarded_pinch_event(Web::PageId page_id, Web::PinchEvent event)
+{
+    pinch_event(page_id, {}, event, m_last_keyboard_scroll_result_id);
+}
+
+void ConnectionFromClient::compositor_finished_keyboard_scroll(u64 dispatch_id, bool performed_default_action, Optional<u64> user_input_scroll_count_with_nothing_to_scroll)
+{
+    finish_keyboard_scroll(dispatch_id, { performed_default_action, user_input_scroll_count_with_nothing_to_scroll });
+}
+
+void ConnectionFromClient::request_video_presentation_channel()
+{
+    async_request_video_presentation_channel();
 }
 
 void ConnectionFromClient::compositor_process_reconnected()
@@ -506,18 +603,26 @@ void ConnectionFromClient::compositor_process_reconnected()
     m_page_host->compositor_process_reconnected();
 }
 
-void ConnectionFromClient::connect_to_request_server(IPC::TransportHandle handle)
+void ConnectionFromClient::connect_to_request_server(IPC::ChannelEnd<RequestClientEndpoint> end, int client_id, Optional<Utf16String> top_level_site)
 {
     if (on_request_server_connection)
-        on_request_server_connection(handle);
+        on_request_server_connection(end, client_id, top_level_site);
 }
 
-ErrorOr<NonnullOwnPtr<IPC::Transport>> ConnectionFromClient::request_media_server_transport()
+RefPtr<Requests::RequestClient> ConnectionFromClient::connect_for_host_permission(URL::URL const& url)
 {
-    auto response = send_sync_but_allow_failure<Messages::WebContentClient::RequestMediaServerConnection>();
-    if (!response || !response->handle().has_value())
-        return Error::from_string_literal("The Browser did not connect a media server");
-    return response->take_handle()->create_transport();
+    auto response = send_sync_but_allow_failure<Messages::WebContentClient::DidRequestConnectionForHostPermission>(url);
+    if (!response)
+        return {};
+    auto end = response->take_end();
+    if (!end.has_value())
+        return {};
+    auto request_client = end->connect<Requests::RequestClient>(response->client_id());
+    if (request_client.is_error()) {
+        dbgln("Failed to connect to the RequestServer of {}: {}", url.serialized_host(), request_client.error());
+        return {};
+    }
+    return request_client.release_value();
 }
 
 TestConnection* ConnectionFromClient::test_connection()
@@ -527,10 +632,9 @@ TestConnection* ConnectionFromClient::test_connection()
     return m_test_connection;
 }
 
-void ConnectionFromClient::connect_to_test_endpoint(IPC::TransportHandle handle)
+void ConnectionFromClient::connect_to_test_endpoint(IPC::ChannelEnd<WebContentTestServerEndpoint> end)
 {
-    auto transport = MUST(handle.create_transport());
-    m_test_connection = TestConnection::construct(move(transport), *this);
+    m_test_connection = MUST(end.connect<TestConnection>(*this));
 }
 
 void ConnectionFromClient::update_system_theme(Web::PageId page_id, Core::AnonymousBuffer theme_buffer)
@@ -539,7 +643,6 @@ void ConnectionFromClient::update_system_theme(Web::PageId page_id, Core::Anonym
     if (!page.has_value())
         return;
 
-    Gfx::set_system_theme(theme_buffer);
     auto impl = Gfx::PaletteImpl::create_with_anonymous_buffer(theme_buffer);
     page->set_palette_impl(*impl);
 }
@@ -551,77 +654,49 @@ void ConnectionFromClient::set_site_compatibility_data(JsonValue data)
         warnln("Ignoring invalid site compatibility data: {}", parsed_data.error());
         return;
     }
-    Web::ResourceLoader::the().set_site_compatibility_data(parsed_data.release_value());
+    Web::set_site_compatibility_data(parsed_data.release_value());
+    m_page_host->invalidate_user_style();
 }
 
-void ConnectionFromClient::update_screen_rects(Web::PageId page_id, Vector<Web::DevicePixelRect> rects, u32 main_screen)
+void ConnectionFromClient::set_permission_snapshot(Web::Permissions::PermissionSnapshot snapshot)
+{
+    Web::PermissionsAPI::apply_snapshot(snapshot);
+}
+
+void ConnectionFromClient::update_screen_rects(Web::PageId page_id, Vector<Web::DevicePixelRect> rects, Vector<Web::DevicePixelRect> available_rects, u32 main_screen)
 {
     if (auto page = this->page(page_id); page.has_value())
-        page->set_screen_rects(rects, main_screen);
+        page->set_screen_rects(rects, available_rects, main_screen);
 }
 
-void ConnectionFromClient::populate_navigation(Web::PageId page_id, Web::HTML::NavigationPopulationRequest request, Web::HTML::NavigationPopulationResult result)
+void ConnectionFromClient::populate_navigation(Web::PageId page_id, Web::HTML::NavigationPopulation population)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
-        async_did_fail_navigation_population(page_id, request.navigable_id, move(request.navigation_id));
+        async_did_fail_navigation_population(page_id, population.navigable_id, population.navigation_id.release_value(), Web::HTML::ResponseBodyAdopted::No);
         return;
     }
 
-    page->populate_navigation(move(request), move(result));
+    page->populate_navigation(move(population));
 }
 
 void ConnectionFromClient::stop_loading(Web::PageId page_id)
 {
-    if (auto page = this->page(page_id); page.has_value())
+    if (auto page = this->page(page_id); page.has_value() && page->page().has_local_traversable())
         page->page().local_traversable()->stop_loading();
 }
 
-void ConnectionFromClient::cancel_download(Web::PageId page_id, u64 download_id)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->cancel_download(download_id);
-}
-
-void ConnectionFromClient::history_operation_started(Web::PageId page_id, Web::HTML::CrossProcessId operation_id)
+void ConnectionFromClient::run_beforeunload_check(Web::PageId page_id, Web::HTML::CrossProcessId check_id, Vector<Web::HTML::CrossProcessId> document_ids, Optional<Utf16String> navigation_id, Optional<Web::HTML::SessionHistoryEntryDescriptor> target_entry, Optional<Web::HTML::UserNavigationInvolvement> user_involvement_for_navigate_event, Web::HTML::UnloadPromptShown unload_prompt_shown, IPC::Reply<Web::HTML::CheckIfUnloadingIsCanceledResult, Web::HTML::UnloadPromptShown> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
-        async_history_operation_ready(page_id, operation_id, Web::HTML::HistoryStepResult::CanceledByMissingPage);
+        reply(navigation_id.has_value() ? Web::HTML::CheckIfUnloadingIsCanceledResult::CanceledByNavigate : Web::HTML::CheckIfUnloadingIsCanceledResult::Continue, unload_prompt_shown);
         return;
     }
 
-    page->page().history_executor().handle_ui_history_operation_started(operation_id, GC::create_function(Web::HTML::main_thread_event_loop().heap(), [this, page_id, operation_id](Web::HistoryOperationReadyResult result) {
-        async_history_operation_ready(page_id, operation_id, move(result));
+    page->page().history_executor().run_ui_beforeunload_check(check_id, move(document_ids), move(navigation_id), move(target_entry), user_involvement_for_navigate_event, unload_prompt_shown, GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(move(reply)), [](auto& reply, Web::HTML::CheckIfUnloadingIsCanceledResult result, Web::HTML::UnloadPromptShown prompt_shown) {
+        reply(result, prompt_shown);
     }));
-}
-
-void ConnectionFromClient::reconstruct_child_navigable_history(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::ReconstructedChildNavigation navigation)
-{
-    auto page = this->page(page_id);
-    auto* navigable = page.has_value() ? as_if<Web::HTML::LocalNavigable>(page->page().navigable_with_id(navigable_id).ptr()) : nullptr;
-    if (!navigable || navigable->has_been_destroyed())
-        return;
-    navigable->route_child_created_during_history_reconstruction(move(navigation));
-}
-
-void ConnectionFromClient::run_beforeunload_check(Web::PageId page_id, Web::HTML::CrossProcessId check_id, Vector<Web::HTML::CrossProcessId> navigable_ids, Optional<Web::HTML::SessionHistoryEntryDescriptor> target_entry, Optional<Web::HTML::UserNavigationInvolvement> user_involvement_for_navigate_event, Web::HTML::UnloadPromptShown unload_prompt_shown)
-{
-    auto page = this->page(page_id);
-    if (!page.has_value()) {
-        async_beforeunload_check_result(page_id, check_id, Web::HTML::HistoryStepResult::Applied, unload_prompt_shown);
-        return;
-    }
-
-    page->page().history_executor().run_ui_beforeunload_check(move(navigable_ids), move(target_entry), user_involvement_for_navigate_event, unload_prompt_shown, GC::create_function(Web::HTML::main_thread_event_loop().heap(), [this, page_id, check_id](Web::HTML::HistoryStepResult result, Web::HTML::UnloadPromptShown unload_prompt_shown) {
-        async_beforeunload_check_result(page_id, check_id, result, unload_prompt_shown);
-    }));
-}
-
-void ConnectionFromClient::unload_check_result(Web::PageId page_id, Web::HTML::CrossProcessId check_id, Web::HTML::HistoryStepResult result)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->did_receive_unload_check_result(check_id, result);
 }
 
 void ConnectionFromClient::discard_embedded_page(Web::PageId page_id)
@@ -640,8 +715,8 @@ void ConnectionFromClient::discard_embedded_page(Web::PageId page_id)
             continue;
         }
         for (auto coalesced_event_id : event.coalesced_event_ids)
-            async_did_finish_handling_input_event(page_id, coalesced_event_id, Web::EventResult::Dropped);
-        async_did_finish_handling_input_event(page_id, Web::input_event_id(event.event), Web::EventResult::Dropped);
+            async_did_finish_handling_input_event(page_id, coalesced_event_id, Web::EventResult::Dropped, {});
+        async_did_finish_handling_input_event(page_id, Web::input_event_id(event.event), Web::EventResult::Dropped, {});
     }
     while (!events_for_other_pages.is_empty())
         m_input_event_queue.enqueue(events_for_other_pages.dequeue());
@@ -649,86 +724,102 @@ void ConnectionFromClient::discard_embedded_page(Web::PageId page_id)
     page->page().discard();
 }
 
-void ConnectionFromClient::queue_navigation_api_state_clear_task(Web::PageId page_id, Web::HTML::CrossProcessId, Web::HTML::CrossProcessId navigable_id)
+void ConnectionFromClient::continue_history_navigation_population(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::NavigationPopulation population, IPC::Reply<Web::HTML::ChangingNavigableHistoryStepJobDisposition, bool> reply)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value()) {
+        reply(Web::HTML::ChangingNavigableHistoryStepJobDisposition::Skipped, false);
+        return;
+    }
+    page->page().history_executor().resume_history_navigation_population(operation_id, move(population), GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(move(reply)), [](auto& reply, Optional<Web::HTML::ChangingNavigableHistoryStepJobDisposition> disposition, bool update_only, Optional<Web::HTML::NavigationSourceSnapshot>) {
+        reply(disposition.value(), update_only);
+    }));
+}
+
+void ConnectionFromClient::populate_history_entry_document(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Optional<Web::Bindings::NavigationType> navigation_type, bool ongoing_navigation_is_traversal, Web::HTML::NavigationPopulation population, IPC::Reply<Web::HTML::ChangingNavigableHistoryStepJobDisposition, bool> reply)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value()) {
+        reply(Web::HTML::ChangingNavigableHistoryStepJobDisposition::Skipped, false);
+        return;
+    }
+    page->page().history_executor().populate_ui_history_entry_document(operation_id, move(target_entry), navigation_type, ongoing_navigation_is_traversal, move(population),
+        GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(move(reply)), [](auto& reply, Optional<Web::HTML::ChangingNavigableHistoryStepJobDisposition> disposition, bool update_only, Optional<Web::HTML::NavigationSourceSnapshot>) {
+            reply(disposition.value(), update_only);
+        }));
+}
+
+void ConnectionFromClient::run_changing_navigable_history_job(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Web::HTML::UserNavigationInvolvement user_involvement, Optional<Web::Bindings::NavigationType> navigation_type, Optional<Utf16String> finalized_navigation_id, bool ongoing_navigation_is_traversal, Web::HTML::HistoryStepPopulation population, IPC::Reply<Optional<Web::HTML::ChangingNavigableHistoryStepJobDisposition>, bool, Optional<Web::HTML::NavigationSourceSnapshot>> reply)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value()) {
+        reply(Web::HTML::ChangingNavigableHistoryStepJobDisposition::Skipped, false, {});
+        return;
+    }
+
+    page->page().history_executor().run_ui_changing_navigable_history_job(operation_id, navigable_id, move(target_entry), user_involvement, navigation_type, move(finalized_navigation_id), ongoing_navigation_is_traversal, population, GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(move(reply)), [](auto& reply, Optional<Web::HTML::ChangingNavigableHistoryStepJobDisposition> disposition, bool update_only, Optional<Web::HTML::NavigationSourceSnapshot> source_snapshot) {
+        reply(disposition, update_only, source_snapshot);
+    }));
+}
+
+void ConnectionFromClient::clear_ongoing_history_traversal(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->page().history_executor().clear_ui_changing_navigable_ongoing_traversal(operation_id, navigable_id);
+}
+
+void ConnectionFromClient::apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, Web::HTML::HistoryEntryUpdates updates, bool hold_parser_start, IPC::Reply<Optional<Web::HTML::HostedNavigableState>, Optional<Web::HTML::SessionHistoryEntryPersistedState>> reply)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value()) {
+        reply({}, {});
+        return;
+    }
+
+    page->page().history_executor().apply_ui_changing_navigable_continuation(operation_id, navigable_id, target_entry, { script_history_length, script_history_index }, move(entries_for_navigation_api), move(updates), hold_parser_start, GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(move(reply)), [](auto& reply, Optional<Web::HTML::HostedNavigableState> activated_navigable_state, Optional<Web::HTML::SessionHistoryEntryPersistedState> previous_entry_persisted_state) {
+        reply(activated_navigable_state, previous_entry_persisted_state);
+    }));
+}
+
+void ConnectionFromClient::unload_displayed_document_and_apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, Web::HTML::HistoryEntryUpdates updates, bool hold_parser_start, IPC::Reply<Optional<Web::HTML::HostedNavigableState>, Optional<Web::HTML::SessionHistoryEntryPersistedState>> reply)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value()) {
+        reply({}, {});
+        return;
+    }
+
+    page->page().history_executor().unload_displayed_document_and_apply_ui_changing_navigable_continuation(operation_id, navigable_id, target_entry, { script_history_length, script_history_index }, move(entries_for_navigation_api), move(updates), hold_parser_start, GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(move(reply)), [](auto& reply, Optional<Web::HTML::HostedNavigableState> activated_navigable_state, Optional<Web::HTML::SessionHistoryEntryPersistedState> previous_entry_persisted_state) {
+        reply(activated_navigable_state, previous_entry_persisted_state);
+    }));
+}
+
+// NB: A document that went away, or that is not the one the navigable shows any more, has no parser to start.
+void ConnectionFromClient::release_held_parser_start(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id)
 {
     auto page = this->page(page_id);
     auto* navigable = page.has_value() ? as_if<Web::HTML::LocalNavigable>(page->page().navigable_with_id(navigable_id).ptr()) : nullptr;
-    if (!navigable)
-        return;
-
-    navigable->queue_navigation_api_state_clear_task();
-}
-
-void ConnectionFromClient::continue_history_navigation_population(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Optional<Web::Bindings::NavigationType> navigation_type, Web::HTML::HistoryNavigationPopulation population)
-{
-    auto page = this->page(page_id);
-    auto navigable_id = population.request.navigable_id;
-    if (!page.has_value()) {
-        async_changing_navigable_history_job_ready(page_id, operation_id, navigable_id, Web::HTML::ChangingNavigableHistoryStepJobDisposition::Skipped, Web::HTML::UnloadDisplayedDocument::No);
+    auto document = navigable ? navigable->active_document() : nullptr;
+    if (document && document->id() == document_id) {
+        document->release_held_parser_start();
         return;
     }
-    auto& history_executor = page->page().history_executor();
-    if (history_executor.resume_history_navigation_population(operation_id, move(population)))
-        return;
-    auto user_involvement = population.request.user_involvement;
-    history_executor.run_ui_changing_navigable_history_job(operation_id, navigable_id, move(target_entry), user_involvement, navigation_type, Web::HTML::TraversalYieldsTo::Nothing, {},
-        GC::create_function(Web::HTML::main_thread_event_loop().heap(), [this, page_id, operation_id, navigable_id](Web::HTML::ChangingNavigableHistoryStepJobDisposition disposition, Web::HTML::UnloadDisplayedDocument unload_displayed_document) {
-            async_changing_navigable_history_job_ready(page_id, operation_id, navigable_id, disposition, unload_displayed_document);
-        }),
-        move(population));
+    // NB: A release that comes before the document became active cancels the hold.
+    Web::HTML::HistoryExecutor::cancel_held_parser_start(navigable_id, document_id);
 }
 
-void ConnectionFromClient::run_changing_navigable_history_job(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Web::HTML::UserNavigationInvolvement user_involvement, Optional<Web::Bindings::NavigationType> navigation_type, Web::HTML::TraversalYieldsTo traversal_yields_to, Optional<Utf16String> canceled_navigation_id)
-{
-    auto page = this->page(page_id);
-    if (!page.has_value()) {
-        async_changing_navigable_history_job_ready(page_id, operation_id, navigable_id, Web::HTML::ChangingNavigableHistoryStepJobDisposition::Skipped, Web::HTML::UnloadDisplayedDocument::No);
-        return;
-    }
-
-    page->page().history_executor().run_ui_changing_navigable_history_job(operation_id, navigable_id, move(target_entry), user_involvement, navigation_type, traversal_yields_to, move(canceled_navigation_id), GC::create_function(Web::HTML::main_thread_event_loop().heap(), [this, page_id, operation_id, navigable_id](Web::HTML::ChangingNavigableHistoryStepJobDisposition disposition, Web::HTML::UnloadDisplayedDocument unload_displayed_document) {
-        async_changing_navigable_history_job_ready(page_id, operation_id, navigable_id, disposition, unload_displayed_document);
-    }));
-}
-
-void ConnectionFromClient::prepare_changing_navigable_for_unload(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id)
-{
-    auto page = this->page(page_id);
-    if (!page.has_value()) {
-        async_changing_navigable_unload_preparation_complete(page_id, operation_id, navigable_id);
-        return;
-    }
-
-    page->page().history_executor().prepare_ui_changing_navigable_for_unload(operation_id, navigable_id, GC::create_function(Web::HTML::main_thread_event_loop().heap(), [this, page_id, operation_id, navigable_id] {
-        async_changing_navigable_unload_preparation_complete(page_id, operation_id, navigable_id);
-    }));
-}
-
-void ConnectionFromClient::apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, Web::HTML::UnloadDisplayedDocument unload_displayed_document)
-{
-    auto page = this->page(page_id);
-    if (!page.has_value()) {
-        async_changing_navigable_continuation_applied(page_id, operation_id, navigable_id, {}, {});
-        return;
-    }
-
-    page->page().history_executor().apply_ui_changing_navigable_continuation(operation_id, navigable_id, { script_history_length, script_history_index }, move(entries_for_navigation_api), unload_displayed_document, GC::create_function(Web::HTML::main_thread_event_loop().heap(), [this, page_id, operation_id, navigable_id](Optional<Web::HTML::HostedNavigableState> activated_navigable_state, Optional<Web::HTML::SessionHistoryEntryPersistedState> previous_entry_persisted_state) {
-        async_changing_navigable_continuation_applied(page_id, operation_id, navigable_id, move(activated_navigable_state), move(previous_entry_persisted_state));
-    }));
-}
-
-void ConnectionFromClient::run_descendant_unload_task(Web::PageId page_id, Web::HTML::CrossProcessId unload_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ChildNavigableDestruction child_navigable_destruction, Web::HTML::StopHostingAfterUnload stop_hosting_after_unload)
+void ConnectionFromClient::run_descendant_unload_task(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ChildNavigableDestruction child_navigable_destruction, Web::HTML::StopHostingAfterUnload stop_hosting_after_unload, IPC::Reply<> reply)
 {
     auto page = this->page(page_id);
     auto navigable = Web::HTML::local_navigable_with_id(navigable_id);
     if (!page.has_value() || !navigable) {
-        async_descendant_unload_task_complete(page_id, unload_id, navigable_id);
+        reply();
         return;
     }
     VERIFY(&navigable->page() == &page->page());
 
-    navigable->run_ui_descendant_unload_task(child_navigable_destruction, stop_hosting_after_unload, GC::create_function(navigable->heap(), [this, page_id, unload_id, navigable_id] {
-        async_descendant_unload_task_complete(page_id, unload_id, navigable_id);
+    navigable->run_ui_descendant_unload_task(child_navigable_destruction, stop_hosting_after_unload, GC::create_function(navigable->heap(), GC::captures(move(reply)), [](auto& reply) {
+        reply();
     }));
 }
 
@@ -744,7 +835,7 @@ void ConnectionFromClient::continue_child_navigable_destruction(Web::PageId page
         navigable = Web::HTML::remote_navigable_with_id(page->page(), navigable_id);
     if (!navigable)
         return;
-    Web::HTML::NavigableContainer::continue_destroying_the_child_navigable(*navigable);
+    Web::HTML::continue_destroying_the_child_navigable(*navigable);
 }
 
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#abort-a-document-and-its-descendants
@@ -758,13 +849,13 @@ void ConnectionFromClient::abort_navigable_document(Web::PageId page_id, Web::HT
         return;
 
     // 3. For each descendantNavigable of descendantNavigables, queue a global task on the navigation and traversal task source given descendantNavigable's active window to perform the following steps:
-    Web::HTML::queue_global_task(Web::HTML::Task::Source::NavigationAndTraversal, Web::HTML::relevant_global_object(*navigable->active_window()), GC::create_function(GC::Heap::the(), [navigable = GC::Ref { *navigable }] {
+    Web::HTML::queue_global_task(Web::HTML::Task::Source::NavigationAndTraversal, navigable->active_window()->relevant_settings_object(), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *navigable }), [](auto& navigable) {
         auto document = navigable->active_document();
         if (!document)
             return;
         // NOTE: This is not in the spec but we need to abort ongoing navigations in all descendant navigables.
         //       See https://github.com/whatwg/html/issues/9711
-        navigable->set_ongoing_navigation({});
+        navigable->stop_ongoing_navigation();
 
         // 1. Abort descendantNavigable's active document.
         // NB: With its own descendants, hosted here or elsewhere, which the requesting process could not reach.
@@ -801,22 +892,12 @@ void ConnectionFromClient::fullscreen_navigable_container(Web::PageId page_id, W
         if (auto navigable = page->page().navigable_with_id(navigable_id))
             container = navigable->container();
     }
-    if (container) {
-        // 11 to 13, for the part of the chain of containers this process holds.
-        if (auto hosted_root = page->page().fullscreen_element_and_its_containers(*container, request_type, Web::Page::ElementIsRequestedElement::No)) {
-            page->page().client().page_did_request_container_fullscreen(hosted_root->id(), requesting_navigable_id, request_type);
-            return;
-        }
-    }
+    // 11 to 13, for the part of the chain of containers this process holds.
+    if (container && page->page().fullscreen_container(*container, requesting_navigable_id, request_type))
+        return;
 
     // The request waits in the process holding the requesting document until the whole chain is fullscreen.
     async_navigable_container_fullscreen_complete(page_id, requesting_navigable_id);
-}
-
-void ConnectionFromClient::container_fullscreen_complete(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().container_fullscreen_complete(navigable_id);
 }
 
 // https://fullscreen.spec.whatwg.org/#exit-fullscreen
@@ -831,7 +912,7 @@ void ConnectionFromClient::unfullscreen_navigable_container(Web::PageId page_id,
 
     // 12.6. If container's iframe fullscreen flag is set, break.
     auto* iframe = container ? as_if<Web::HTML::HTMLIFrameElement>(*container) : nullptr;
-    if (!container || (iframe && iframe->iframe_fullscreen_flag()) || !container->document().is_fully_active() || !container->document().fullscreen_element()) {
+    if (!container || (iframe && Web::HTML::iframe_fullscreen_flag(*iframe)) || !container->document().is_fully_active() || !container->document().fullscreen_element()) {
         // The collection ends here, and the requesting process finishes its exit with the documents it holds.
         async_navigable_container_unfullscreen_complete(page_id, navigable_id);
         return;
@@ -841,36 +922,30 @@ void ConnectionFromClient::unfullscreen_navigable_container(Web::PageId page_id,
     // above, and the resize the process holding the top-level traversable decides on. The requesting process waits
     // for that exit to complete.
     Web::HTML::TemporaryExecutionContext context { container->document().relevant_settings_object(), Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-    container->document().exit_fullscreen(nullptr, navigable_id);
+    container->document().exit_fullscreen(navigable_id);
 }
 
-void ConnectionFromClient::container_unfullscreen_complete(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().container_unfullscreen_complete(navigable_id);
-}
-
-void ConnectionFromClient::run_traversable_close_unload_task(Web::PageId page_id, Web::HTML::CrossProcessId)
+void ConnectionFromClient::run_traversable_close_unload_task(Web::PageId page_id)
 {
     if (auto page = this->page(page_id); page.has_value())
         as<Web::HTML::LocalTraversableNavigable>(*page->page().local_traversable()).run_ui_traversable_close_unload_task();
 }
 
-void ConnectionFromClient::update_nonchanging_navigable_history_state(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, u64 script_history_length, u64 script_history_index)
+void ConnectionFromClient::update_nonchanging_navigable_history_state(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, u64 script_history_length, u64 script_history_index, Optional<Web::HTML::SessionHistoryEntryIdentity> oldest_entry, IPC::Reply<> reply)
 {
     auto page = this->page(page_id);
     auto* navigable = page.has_value() ? as_if<Web::HTML::LocalNavigable>(page->page().navigable_with_id(navigable_id).ptr()) : nullptr;
     if (!navigable) {
-        async_nonchanging_navigable_history_state_updated(page_id, operation_id, navigable_id);
+        reply();
         return;
     }
 
-    navigable->update_nonchanging_navigable_history_step_state({ script_history_length, script_history_index }, GC::create_function(navigable->heap(), [this, page_id, operation_id, navigable_id] {
-        async_nonchanging_navigable_history_state_updated(page_id, operation_id, navigable_id);
+    navigable->update_nonchanging_navigable_history_step_state({ script_history_length, script_history_index }, move(oldest_entry), GC::create_function(navigable->heap(), GC::captures(move(reply)), [](auto& reply) {
+        reply();
     }));
 }
 
-void ConnectionFromClient::complete_history_operation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::HistoryStepResult result, Optional<i32> committed_step, u64 session_history_entry_count)
+void ConnectionFromClient::complete_history_operation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HistoryOperationOutcome outcome, Optional<i32> target_entry_step, u64 session_history_entry_count)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
@@ -878,7 +953,7 @@ void ConnectionFromClient::complete_history_operation(Web::PageId page_id, Web::
 
     if (auto* traversable = as_if<Web::HTML::LocalTraversableNavigable>(*page->page().top_level_traversable()))
         traversable->set_session_history_entry_count(session_history_entry_count);
-    page->page().history_executor().complete_ui_history_operation(operation_id, result, committed_step);
+    page->page().history_executor().complete_ui_history_operation(operation_id, move(outcome), target_entry_step);
 }
 
 void ConnectionFromClient::set_viewport(Web::PageId page_id, Web::DevicePixelSize size, double device_pixel_ratio, Web::ViewportIsFullscreen is_fullscreen)
@@ -889,26 +964,142 @@ void ConnectionFromClient::set_viewport(Web::PageId page_id, Web::DevicePixelSiz
     }
 }
 
-void ConnectionFromClient::key_event(Web::PageId page_id, Web::KeyEvent event)
+void ConnectionFromClient::key_event(Web::PageId page_id, Web::KeyEvent event, u64 dispatch_id, bool wait_for_keyboard_scroll)
 {
-    enqueue_input_event({ page_id, move(event), {}, {} });
+    auto& pending = m_pending_key_events.ensure(dispatch_id);
+    pending.page_id = page_id;
+    pending.event = move(event);
+    // A nested event loop may already have closed the page before this batch resumes.
+    if (!wait_for_keyboard_scroll || !m_page_host->page(page_id).has_value())
+        pending.scroll_result = KeyboardScrollResult {};
+    dispatch_ready_input();
 }
 
-void ConnectionFromClient::mouse_event(Web::PageId page_id, Web::MouseEvent event)
+void ConnectionFromClient::dispatch_key_event_without_scrolling(Web::PageId, u64 dispatch_id)
 {
-    enqueue_mouse_event(page_id, {}, move(event));
+    finish_keyboard_scroll(dispatch_id, {});
 }
 
-void ConnectionFromClient::mouse_event_in_hosted_root(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::MouseEvent event)
+void ConnectionFromClient::finish_key_events_for_closed_page(Web::PageId page_id)
 {
-    enqueue_mouse_event(page_id, navigable_id, move(event));
+    // Closing a page can unbind its compositor context before a key reaches it. Let the input
+    // queue drop the key without holding up other pages sharing the connection.
+    for (auto& [_, pending] : m_pending_key_events) {
+        if (pending.event.has_value() && pending.page_id == page_id)
+            pending.scroll_result = KeyboardScrollResult {};
+    }
+    dispatch_ready_input();
+}
+
+void ConnectionFromClient::page_did_close(PageClient& page)
+{
+    // NB: A page that stayed attached would keep the scripts of every other page here in debug mode.
+    if (m_devtools_debugger)
+        m_devtools_debugger->detach(page);
+}
+
+void ConnectionFromClient::finish_keyboard_scroll(u64 dispatch_id, KeyboardScrollResult result)
+{
+    if (dispatch_id < m_next_keyboard_dispatch_id)
+        return;
+    auto& pending = m_pending_key_events.ensure(dispatch_id);
+    if (pending.scroll_result.has_value())
+        return;
+    pending.scroll_result = result;
+    m_last_keyboard_scroll_result_id = max(m_last_keyboard_scroll_result_id, dispatch_id);
+    dispatch_ready_input();
+}
+
+// Either half of a key can arrive first, and a nested event loop can dispatch a later Hub batch
+// before the current one finishes. Always wait for the Hub, even after losing the compositor.
+void ConnectionFromClient::dispatch_ready_input()
+{
+    for (;;) {
+        auto pending = m_pending_key_events.find(m_next_keyboard_dispatch_id);
+        if (pending == m_pending_key_events.end() || !pending->value.event.has_value())
+            return;
+        if (!pending->value.scroll_result.has_value()
+            && m_next_keyboard_dispatch_id > m_last_key_before_compositor_connection
+            && m_compositor_connection && m_compositor_connection->can_reach_compositor())
+            return;
+
+        auto page_id = pending->value.page_id;
+        auto event = pending->value.event.release_value();
+        auto result = pending->value.scroll_result;
+        auto following_input = move(pending->value.following_input);
+        m_pending_key_events.remove(pending);
+        ++m_next_keyboard_dispatch_id;
+
+        if (!result.has_value()) {
+            async_did_finish_handling_input_event(page_id, event.id, Web::EventResult::Dropped, {});
+        } else {
+            // A scroll result suppresses the key's default action, including text insertion. Only a
+            // scroll key can have had its default action performed by the compositor.
+            if (event.type == Web::KeyEvent::Type::KeyDown && !event.native_editing_binding_resolved && Web::is_keyboard_scroll_key(event.key, event.modifiers)) {
+                event.async_scroll_performed_default_action = result->performed_default_action;
+                event.user_input_scroll_count_with_nothing_to_scroll = result->user_input_scroll_count_with_nothing_to_scroll;
+            }
+            enqueue_input_event({ page_id, move(event), {}, {} });
+        }
+        for (auto& input : following_input)
+            enqueue_ready_input(move(input));
+    }
+}
+
+// Input through the compositor follows the last scroll result on that connection. For input
+// sent directly, such as a locked pointer, the Hub names the preceding key itself.
+void ConnectionFromClient::enqueue_input_after_key(u64 dispatch_id, Web::QueuedInputEvent input)
+{
+    if (dispatch_id >= m_next_keyboard_dispatch_id) {
+        m_pending_key_events.ensure(dispatch_id).following_input.append(move(input));
+        return;
+    }
+    enqueue_ready_input(move(input));
+}
+
+void ConnectionFromClient::enqueue_ready_input(Web::QueuedInputEvent input)
+{
+    if (auto* mouse = input.event.get_pointer<Web::MouseEvent>())
+        enqueue_mouse_event(input.page_id, input.navigable_id, move(*mouse));
+    else if (auto* pinch = input.event.get_pointer<Web::PinchEvent>())
+        enqueue_pinch_event(input.page_id, input.navigable_id, move(*pinch));
+    else
+        enqueue_input_event(move(input));
+}
+
+void ConnectionFromClient::mouse_event(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> navigable_id, Web::MouseEvent event, u64 after_keyboard_dispatch_id)
+{
+    enqueue_input_after_key(after_keyboard_dispatch_id, { page_id, move(event), {}, navigable_id });
+}
+
+void ConnectionFromClient::update_hover_in_hosted_root(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Optional<Web::CSSPixelPoint> position, Web::CSSPixelPoint screen_position, u32 buttons, u32 modifiers)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value())
+        return;
+    auto* navigable = as_if<Web::HTML::LocalNavigable>(page->page().navigable_with_id(navigable_id).ptr());
+    if (!navigable || !navigable->is_local_root() || navigable->is_top_level_traversable())
+        return;
+    if (position.has_value())
+        position = navigable->from_unzoomed_position(*position);
+    navigable->event_handler().update_hover_from_embedder(position, screen_position, buttons, modifiers);
+}
+
+// The compositor numbers every wheel step, so the step number does not decide whether they may become one.
+static bool wheel_steps_are_of_one_gesture(Optional<Web::WheelGestureMark> const& first, Optional<Web::WheelGestureMark> const& second)
+{
+    if (!first.has_value() || !second.has_value())
+        return first.has_value() == second.has_value();
+    return first->gesture_id == second->gesture_id
+        && first->lasts_until_fingers_lift == second->lasts_until_fingers_lift
+        && first->left_to_ui == second->left_to_ui;
 }
 
 void ConnectionFromClient::enqueue_mouse_event(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> navigable_id, Web::MouseEvent event)
 {
     auto page = m_page_host->page(page_id);
     if (!page.has_value()) {
-        async_did_finish_handling_input_event(page_id, event.id, Web::EventResult::Dropped);
+        async_did_finish_handling_input_event(page_id, event.id, Web::EventResult::Dropped, {});
         return;
     }
 
@@ -925,10 +1116,23 @@ void ConnectionFromClient::enqueue_mouse_event(Web::PageId page_id, Optional<Web
         if (auto const* mouse_event = m_input_event_queue.tail().event.get_pointer<Web::MouseEvent>()) {
             if (mouse_event->type != event.type)
                 return nullptr;
+            if (mouse_event->locked_pointer_movement.has_value() != event.locked_pointer_movement.has_value())
+                return nullptr;
+            auto* previous_pointer = mouse_event->pointer_data.ptr();
+            auto* pointer = event.pointer_data.ptr();
+            if (!!previous_pointer != !!pointer)
+                return nullptr;
+            if (pointer && (previous_pointer->pointer_id != pointer->pointer_id || previous_pointer->pointer_type != pointer->pointer_type))
+                return nullptr;
+            // Each step that zooms the browser needs the page's own answer, since the view zooms for every step the page
+            // doesn't cancel.
             if (event.type == Web::MouseEvent::Type::MouseWheel
-                && (mouse_event->async_scroll_performed_default_action != event.async_scroll_performed_default_action
+                && (Web::wheel_step_zooms_the_browser(event.modifiers, event.wheel_delta_precision)
+                    || mouse_event->modifiers != event.modifiers
+                    || mouse_event->async_scroll_performed_default_action != event.async_scroll_performed_default_action
                     || mouse_event->wheel_delta_precision != event.wheel_delta_precision
-                    || mouse_event->scroll_gesture_phase != event.scroll_gesture_phase))
+                    || mouse_event->scroll_gesture_phase != event.scroll_gesture_phase
+                    || !wheel_steps_are_of_one_gesture(mouse_event->wheel_gesture_mark, event.wheel_gesture_mark)))
                 return nullptr;
             return mouse_event;
         }
@@ -939,6 +1143,10 @@ void ConnectionFromClient::enqueue_mouse_event(Web::PageId page_id, Optional<Web
     if (auto const* last_mouse_event = event_to_coalesce()) {
         event.wheel_delta_x += last_mouse_event->wheel_delta_x;
         event.wheel_delta_y += last_mouse_event->wheel_delta_y;
+        event.wheel_tick_120ths_x += last_mouse_event->wheel_tick_120ths_x;
+        event.wheel_tick_120ths_y += last_mouse_event->wheel_tick_120ths_y;
+        if (event.locked_pointer_movement.has_value())
+            event.locked_pointer_movement = *event.locked_pointer_movement + *last_mouse_event->locked_pointer_movement;
 
         auto coalesced_event_id = last_mouse_event->id;
         m_input_event_queue.tail().event = move(event);
@@ -951,16 +1159,21 @@ void ConnectionFromClient::enqueue_mouse_event(Web::PageId page_id, Optional<Web
     enqueue_input_event({ page_id, move(event), {}, navigable_id });
 }
 
-void ConnectionFromClient::drag_event(Web::PageId page_id, Web::DragEvent event)
+void ConnectionFromClient::drag_event(Web::PageId page_id, Web::DragEvent event, u64 after_keyboard_dispatch_id)
 {
-    enqueue_input_event({ page_id, move(event), {}, {} });
+    enqueue_input_after_key(after_keyboard_dispatch_id, { page_id, move(event), {}, {} });
 }
 
-void ConnectionFromClient::pinch_event(Web::PageId page_id, Web::PinchEvent event)
+void ConnectionFromClient::pinch_event(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> navigable_id, Web::PinchEvent event, u64 after_keyboard_dispatch_id)
+{
+    enqueue_input_after_key(after_keyboard_dispatch_id, { page_id, move(event), {}, navigable_id });
+}
+
+void ConnectionFromClient::enqueue_pinch_event(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> navigable_id, Web::PinchEvent event)
 {
     auto page = m_page_host->page(page_id);
     if (!page.has_value()) {
-        async_did_finish_handling_input_event(page_id, event.id, Web::EventResult::Dropped);
+        async_did_finish_handling_input_event(page_id, event.id, Web::EventResult::Dropped, {});
         return;
     }
 
@@ -968,11 +1181,15 @@ void ConnectionFromClient::pinch_event(Web::PageId page_id, Web::PinchEvent even
     //               deltas are multiplicative, so preserve the combined scale change.
     //               Only coalesce events with the same focal point, as applying
     //               one combined zoom around a different point is not equivalent
-    //               to applying each zoom in sequence.
-    if (!m_input_event_queue.is_empty() && m_input_event_queue.tail().page_id == page_id) {
+    //               to applying each zoom in sequence. A frame another process hosts
+    //               hands each pinch it lets through back for its own zoom, so the
+    //               events to such a frame stay apart.
+    if (!navigable_id.has_value() && !m_input_event_queue.is_empty() && m_input_event_queue.tail().page_id == page_id && !m_input_event_queue.tail().navigable_id.has_value()) {
         if (auto const* pinch_event = m_input_event_queue.tail().event.get_pointer<Web::PinchEvent>()) {
-            if (pinch_event->position != event.position || pinch_event->modifiers != event.modifiers)
-                return enqueue_input_event({ page_id, move(event), {}, {} });
+            if (pinch_event->position != event.position || pinch_event->modifiers != event.modifiers
+                || pinch_event->async_zoom_performed_default_action != event.async_zoom_performed_default_action
+                || pinch_event->wheel_event_was_dispatched != event.wheel_event_was_dispatched)
+                return enqueue_input_event({ page_id, move(event), {}, navigable_id });
 
             event.scale_delta = (1.0 + pinch_event->scale_delta) * (1.0 + event.scale_delta) - 1.0;
             auto coalesced_event_id = pinch_event->id;
@@ -984,7 +1201,16 @@ void ConnectionFromClient::pinch_event(Web::PageId page_id, Web::PinchEvent even
         }
     }
 
-    enqueue_input_event({ page_id, move(event), {}, {} });
+    enqueue_input_event({ page_id, move(event), {}, navigable_id });
+}
+
+static bool is_discrete_input_event(Web::InputEvent const& event)
+{
+    if (event.has<Web::KeyEvent>())
+        return true;
+    if (auto const* mouse_event = event.get_pointer<Web::MouseEvent>())
+        return first_is_one_of(mouse_event->type, Web::MouseEvent::Type::MouseDown, Web::MouseEvent::Type::MouseUp);
+    return false;
 }
 
 void ConnectionFromClient::enqueue_input_event(Web::QueuedInputEvent event)
@@ -992,12 +1218,162 @@ void ConnectionFromClient::enqueue_input_event(Web::QueuedInputEvent event)
     auto page_id = event.page_id;
     auto page = m_page_host->page(page_id);
     if (!page.has_value()) {
-        async_did_finish_handling_input_event(page_id, Web::input_event_id(event.event), Web::EventResult::Dropped);
+        async_did_finish_handling_input_event(page_id, Web::input_event_id(event.event), Web::EventResult::Dropped, {});
         return;
     }
 
+    auto is_discrete = is_discrete_input_event(event.event);
     m_input_event_queue.enqueue(move(event));
     page->page().client().request_frame();
+    if (is_discrete)
+        Web::HTML::main_thread_event_loop().queue_task_to_process_input_events();
+}
+
+// Whether the destroyed document at the end of the path is reachable only because script holds objects of its realm, as
+// of a removed iframe whose built-ins the page kept. That is when the first cell of the document's realm on the path is
+// held for script: by a JS object, or by a callback that the platform keeps for script, such as an event listener,
+// maybe through other cells of the JS runtime, such as the environment of a closure. Any other cell holding it keeps the
+// document alive by itself.
+// NB: Only the shortest path is looked at, so a document that a leak keeps alive too can be put down to script. Cells
+//     of the Wasm runtime count as cells of the engine, as their heap blocks do not tell them apart.
+static bool is_held_by_script(GC::Heap::RetainingPath const& path)
+{
+    auto& document = static_cast<Web::DOM::Document&>(*path.steps.last().cell);
+    // NB: A window that another document reuses is that document's, as is its realm.
+    auto window = document.window();
+    if (window && &window->associated_document() != &document)
+        window = nullptr;
+
+    auto is_of_document_realm = [&](GC::Cell const& cell) {
+        if (&cell == &document)
+            return true;
+        if (!window)
+            return false;
+        return &cell == window.ptr() || Web::Bindings::is_of_principal_realm_of_window(cell, *window);
+    };
+
+    auto entry = path.steps.find_first_index_if([&](auto const& step) { return is_of_document_realm(*step.cell); });
+    VERIFY(entry.has_value());
+    for (size_t i = *entry; i > 0; --i) {
+        auto const& holder = *path.steps[i - 1].cell;
+        // NB: As for documents, the class the heap block records tells a callback apart without a cast.
+        if (holder.cell_kind() == GC::CellKind::Object || GC::class_name_of(holder) == "CallbackType"sv)
+            return true;
+        // NB: The heap block of a cell that is not a C++ object records the type its foreign implementation gave it.
+        if (!GC::HeapBlockBase::from_cell(&holder)->foreign_type())
+            return false;
+        // NB: The wrapper of a platform object that is implemented in Rust holds the object as its host data.
+        if (i >= 2 && Web::Bindings::is_wrapper_with_host_data(*path.steps[i - 2].cell, holder))
+            return false;
+    }
+    return false;
+}
+
+namespace {
+
+// Paths to destroyed documents, grouped by the root and the classes along them.
+struct LeakedDocumentPaths {
+    void add(GC::Heap::RetainingPath const& path)
+    {
+        StringBuilder builder;
+        builder.append(GC::Heap::describe_root(path.root));
+        for (size_t i = 0; i < path.steps.size(); ++i) {
+            builder.append(i == 0 ? ": "sv : " -> "sv);
+            builder.append(path.steps[i].class_name);
+        }
+        auto signature = builder.to_string_without_validation();
+        auto& count = counts.ensure(signature, [&] -> size_t {
+            order.append(signature);
+            return 0;
+        });
+        ++count;
+        ++documents;
+    }
+
+    JsonArray print_and_serialize()
+    {
+        quick_sort(order, [&](auto const& a, auto const& b) { return counts.get(a).value() > counts.get(b).value(); });
+        JsonArray groups;
+        for (auto const& signature : order) {
+            auto count = counts.get(signature).value();
+            dbgln("  {}x {}", count, signature);
+            JsonObject group;
+            group.set("count"sv, count);
+            group.set("path"sv, signature);
+            groups.must_append(move(group));
+        }
+        return groups;
+    }
+
+    size_t documents { 0 };
+    HashMap<String, size_t> counts;
+    Vector<String> order;
+};
+
+}
+
+// Prints the shortest path from a root to each destroyed document that is still reachable, grouped by the classes along
+// it. Whatever keeps such a document alive leaks it, unless script holds objects of its realm. Those are listed apart.
+static void report_leaked_documents()
+{
+    static constexpr size_t max_documents = 1000;
+    auto paths = GC::Heap::the().find_retaining_paths([](GC::Cell& cell) {
+        // NB: Most cells are not C++ objects, so check the class their heap block records before casting.
+        if (!GC::class_name_of(cell).is_one_of("Document"sv, "HTMLDocument"sv, "XMLDocument"sv))
+            return false;
+        return static_cast<Web::DOM::Document&>(cell).has_been_destroyed();
+    },
+        max_documents);
+
+    LeakedDocumentPaths leaked;
+    LeakedDocumentPaths held_by_script;
+    for (auto const& path : paths) {
+        if (is_held_by_script(path))
+            held_by_script.add(path);
+        else
+            leaked.add(path);
+    }
+
+    auto or_more = paths.size() >= max_documents ? " (or more)"sv : ""sv;
+    dbgln("Leaked documents: {} destroyed documents are reachable{}", leaked.documents, or_more);
+    auto leaked_groups = leaked.print_and_serialize();
+    if (held_by_script.documents > 0)
+        dbgln("Held by script: {} destroyed documents are reachable through objects of their realms that script holds{}", held_by_script.documents, or_more);
+    auto held_by_script_groups = held_by_script.print_and_serialize();
+
+    if (auto* log = Core::StatsLog::the()) {
+        JsonObject data;
+        data.set("documents"sv, leaked.documents);
+        // NB: The search stops at max_documents destroyed documents, held by script or not.
+        data.set("truncated"sv, paths.size() >= max_documents);
+        data.set("paths"sv, move(leaked_groups));
+        data.set("documents_held_by_script"sv, held_by_script.documents);
+        data.set("paths_held_by_script"sv, move(held_by_script_groups));
+        log->event("leaked_documents"sv, move(data));
+    }
+}
+
+void ConnectionFromClient::set_page_options(Web::PageId page_id, WebView::PageOptions options)
+{
+    auto client = page(page_id);
+    if (!client.has_value())
+        return;
+
+    Web::update_loader_config([&](auto& config) { config.user_agent = options.user_agent; });
+    Web::ResourceLoader::set_navigator_compatibility_mode(options.navigator_compatibility_mode);
+    auto& page = client->page();
+    page.set_should_block_pop_ups(options.blocks_pop_ups);
+    if (page.is_scripting_enabled() != options.scripting_enabled) {
+        page.set_is_scripting_enabled(options.scripting_enabled);
+        page.invalidate_style_for_preference_change();
+    }
+    // The debug overlays are drawn by the traversable, which only the page displaying the tab has; a page hosting a
+    // child frame of the tab gets the same options and has nothing to draw them on.
+    if (page.has_local_traversable()) {
+        auto traversable = page.local_traversable();
+        traversable->set_should_show_line_box_borders(options.shows_line_box_borders);
+        traversable->set_should_show_caret_hit_test_debug_overlay(options.shows_caret_hit_test_debug_overlay);
+    }
 }
 
 void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request, ByteString argument)
@@ -1006,116 +1382,18 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
     if (!page.has_value())
         return;
 
-    if (request == "dump-session-history") {
-        Web::dump_tree(*page->page().local_traversable());
-        return;
-    }
-
-    if (request == "dump-display-list") {
-        if (auto doc = page->page().local_traversable()->active_document()) {
-            auto display_list_dump = doc->dump_display_list();
-            dbgln("{}", display_list_dump.to_utf8());
-        }
-        return;
-    }
-
-    if (request == "dump-dom-tree") {
-        if (auto doc = page->page().local_traversable()->active_document())
-            Web::dump_tree(*doc);
-        return;
-    }
-
-    if (request == "dump-layout-tree") {
-        if (auto doc = page->page().local_traversable()->active_document()) {
-            if (auto* viewport = doc->layout_node())
-                Web::dump_tree(*viewport);
-        }
-        return;
-    }
-
-    if (request == "dump-stacking-context-tree") {
-        if (auto doc = page->page().local_traversable()->active_document()) {
-            if (doc->layout_node()) {
-                VERIFY(doc->has_committed_viewport_box());
-                doc->update_paint_and_hit_testing_properties_if_needed();
-                StringBuilder builder;
-                Web::Painting::dump_stacking_context_tree(builder, *doc);
-                dbgln("{}", builder.string_view());
-            }
-        }
-        return;
-    }
-
-    if (request == "dump-style-sheets") {
-        if (auto doc = page->page().local_traversable()->active_document()) {
-            dbgln("=== In document: ===");
-            for (auto& sheet : doc->style_scope().style_sheets()) {
-                Web::dump_sheet(sheet);
-            }
-
-            doc->for_each_shadow_root([&](auto& shadow_root) {
-                dbgln("=== In shadow root {}: ===", shadow_root.host()->debug_description());
-                shadow_root.for_each_css_style_sheet([&](auto& sheet) {
-                    Web::dump_sheet(sheet);
-                });
-            });
-        }
-        return;
-    }
-
-    if (request == "dump-all-resolved-styles") {
-        auto dump_style = [](String const& title, Web::CSS::ComputedValues const& style, RefPtr<Web::CSS::CustomPropertyData const> custom_property_data) {
-            dbgln("+ {}", title);
-            for (size_t i = to_underlying(Web::CSS::first_longhand_property_id); i <= to_underlying(Web::CSS::last_longhand_property_id); ++i) {
-                auto property_id = static_cast<Web::CSS::PropertyID>(i);
-                dbgln("|  {} = {}", Web::CSS::string_from_property_id(property_id), style.computed_style_value(property_id)->to_string(Web::CSS::SerializationMode::Normal));
-            }
-            if (custom_property_data) {
-                custom_property_data->for_each_property([](Utf16FlyString const& name, Web::CSS::StyleProperty const& property) {
-                    dbgln("|  {} = {}", name, property.value->to_string(Web::CSS::SerializationMode::Normal));
-                });
-            }
-            dbgln("---");
-        };
-
-        if (auto doc = page->page().local_traversable()->active_document()) {
-            Queue<Web::DOM::Node*> nodes_to_visit;
-            nodes_to_visit.enqueue(doc->document_element());
-            while (!nodes_to_visit.is_empty()) {
-                auto node = nodes_to_visit.dequeue();
-                for (auto& child : node->children_as_vector())
-                    nodes_to_visit.enqueue(child.ptr());
-                if (auto* element = as_if<Web::DOM::Element>(node)) {
-                    auto styles = doc->style_computer().materialize_style_record({ *element });
-                    dump_style(MUST(String::formatted("Element {}", node->debug_description())), *styles, element->custom_property_data({}));
-
-                    element->for_each_synthetic_pseudo_element([&](Web::CSS::PseudoElement pseudo_element_type, Web::DOM::PseudoElement const& pseudo_element) {
-                        auto computed_values = element->computed_style(pseudo_element_type);
-                        if (!computed_values)
-                            return;
-
-                        dump_style(MUST(String::formatted("PseudoElement {}::{}", node->debug_description(), Web::CSS::pseudo_element_name(pseudo_element_type))), *computed_values, pseudo_element.custom_property_data());
-                    });
-                }
-            }
-        }
-        return;
-    }
-
-    if (request == "dump-all-css-errors") {
-        Web::CSS::Parser::ErrorReporter::the().dump();
-        return;
-    }
-
-    if (request == "dump-wasm-stats") {
-        Wasm::dump_module_stats();
+    if (request == "report-leaked-documents") {
+        // NOTE: We use deferred_invoke here so that as little as possible on the stack becomes a root.
+        Core::deferred_invoke([] {
+            report_leaked_documents();
+        });
         return;
     }
 
     if (request == "collect-garbage") {
         // NOTE: We use deferred_invoke here to ensure that GC runs with as little on the stack as possible.
         Core::deferred_invoke([] {
-            Web::Bindings::main_thread_vm().heap().collect_garbage(GC::Heap::CollectionType::CollectGarbage, true);
+            GC::Heap::the().collect_garbage(GC::Heap::CollectionType::CollectGarbage, true);
         });
         return;
     }
@@ -1128,6 +1406,9 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
     }
 
     if (request == "set-force-dark") {
+        // Force dark is the traversable's, which only the page displaying the tab has.
+        if (!page->page().has_local_traversable())
+            return;
         bool state = argument == "on";
         auto traversable = page->page().local_traversable();
         traversable->set_force_dark_enabled(state);
@@ -1137,81 +1418,8 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
         return;
     }
 
-    if (request == "set-line-box-borders") {
-        bool state = argument == "on";
-        auto traversable = page->page().local_traversable();
-        traversable->set_should_show_line_box_borders(state);
-        return;
-    }
-
-    if (request == "set-caret-hit-test-debug-overlay") {
-        bool state = argument == "on";
-        auto traversable = page->page().local_traversable();
-        traversable->set_should_show_caret_hit_test_debug_overlay(state);
-        return;
-    }
-
-    if (request == "clear-cache") {
-        Web::Fetch::Fetching::clear_http_memory_cache();
-        return;
-    }
-
-    if (request == "spoof-user-agent") {
-        Web::ResourceLoader::the().set_user_agent(MUST(String::from_byte_string(argument)));
-        return;
-    }
-
-    if (request == "scripting") {
-        page->page().set_is_scripting_enabled(argument == "on");
-        return;
-    }
-
-    if (request == "block-pop-ups") {
-        page->page().set_should_block_pop_ups(argument == "on");
-        return;
-    }
-
-    if (request == "dump-local-storage") {
-        if (auto document = page->page().local_traversable()->active_document()) {
-            auto storage_or_error = document->window()->local_storage();
-            if (storage_or_error.is_error())
-                dbgln("Failed to retrieve local storage: {}", storage_or_error.release_error());
-            else
-                storage_or_error.release_value()->dump();
-        }
-        return;
-    }
-
-    if (request == "dump-session-storage") {
-        if (auto document = page->page().local_traversable()->active_document()) {
-            auto storage_or_error = document->window()->session_storage();
-            if (storage_or_error.is_error())
-                dbgln("Failed to retrieve session storage: {}", storage_or_error.release_error());
-            else
-                storage_or_error.release_value()->dump();
-        }
-        return;
-    }
-
-    if (request == "navigator-compatibility-mode") {
-        Web::NavigatorCompatibilityMode compatibility_mode;
-        if (argument == "chrome") {
-            compatibility_mode = Web::NavigatorCompatibilityMode::Chrome;
-        } else if (argument == "gecko") {
-            compatibility_mode = Web::NavigatorCompatibilityMode::Gecko;
-        } else if (argument == "webkit") {
-            compatibility_mode = Web::NavigatorCompatibilityMode::WebKit;
-        } else {
-            dbgln("Unknown navigator compatibility mode '{}', defaulting to Chrome", argument);
-            compatibility_mode = Web::NavigatorCompatibilityMode::Chrome;
-        }
-
-        Web::ResourceLoader::the().set_navigator_compatibility_mode(compatibility_mode);
-        return;
-    }
-
-    if (request == "content-blocking") {
-        page->page().set_content_blocking_enabled(argument == "on");
+    if (request == "clear-user-style") {
+        page->page().set_user_style({});
         return;
     }
 }
@@ -1219,129 +1427,90 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
 void ConnectionFromClient::get_source(Web::PageId page_id)
 {
     if (auto page = this->page(page_id); page.has_value()) {
-        if (auto doc = page->page().local_traversable()->active_document()) {
-            auto html = Web::highlight_source(doc->url(), doc->base_url(), doc->source().to_utf8(), Syntax::Language::HTML);
-            async_did_get_highlighted_source(page_id, move(html));
-        }
+        if (auto doc = page->page().local_top_level_document())
+            async_did_get_highlighted_source(page_id, Web::highlight_source(*doc));
     }
 }
 
-void ConnectionFromClient::inspect_dom_tree(Web::PageId page_id)
+void ConnectionFromClient::inspect_dom_tree(Web::PageId page_id, IPC::Reply<String> reply)
 {
     if (auto page = this->page(page_id); page.has_value()) {
-        if (auto doc = page->page().local_traversable()->active_document())
-            async_did_inspect_dom_tree(page_id, doc->dump_dom_tree_as_json().to_utf8());
+        if (auto doc = page->page().local_top_level_document())
+            reply(Web::inspect_dom_tree(*doc).to_utf8());
     }
 }
 
-void ConnectionFromClient::inspect_storage(Web::PageId page_id, Web::StorageAPI::StorageEndpointType storage_endpoint, u64 request_id)
+void ConnectionFromClient::answer_devtools_request(Web::PageId page_id, String request, IPC::Reply<String> reply)
+{
+    if (auto page = this->page(page_id); page.has_value()) {
+        if (auto document = page->page().local_top_level_document())
+            reply(Web::answer_devtools_request(*document, request));
+    }
+}
+
+void ConnectionFromClient::inspect_storage(Web::PageId page_id, Web::StorageAPI::StorageEndpointType storage_endpoint, IPC::Reply<JsonValue> reply)
 {
     auto page = this->page(page_id);
-    if (!page.has_value()) {
-        async_did_inspect_storage(page_id, request_id, "[]"_string);
-        return;
-    }
-
-    auto document = page->page().local_traversable()->active_document();
-    if (!document || !document->window()) {
-        async_did_inspect_storage(page_id, request_id, "[]"_string);
-        return;
-    }
-
-    Web::WebIDL::ExceptionOr<GC::Ref<Web::HTML::Storage>> storage_or_error = [&]() -> Web::WebIDL::ExceptionOr<GC::Ref<Web::HTML::Storage>> {
-        if (storage_endpoint == Web::StorageAPI::StorageEndpointType::LocalStorage)
-            return document->window()->local_storage();
-        VERIFY(storage_endpoint == Web::StorageAPI::StorageEndpointType::SessionStorage);
-        return document->window()->session_storage();
-    }();
-
-    if (storage_or_error.is_error()) {
-        async_did_inspect_storage(page_id, request_id, "[]"_string);
-        return;
-    }
-
-    auto storage = storage_or_error.release_value();
-    JsonArray storage_items;
-    for (auto i = 0uz; i < storage->length(); ++i) {
-        auto name = storage->key(i);
-        if (!name.has_value())
-            continue;
-
-        auto value = storage->get_item(*name);
-        if (!value.has_value())
-            continue;
-
-        JsonObject item;
-        item.set("name"sv, name.release_value().to_utf8());
-        item.set("value"sv, value.release_value().to_utf8());
-        storage_items.must_append(move(item));
-    }
-
-    async_did_inspect_storage(page_id, request_id, storage_items.serialized());
+    auto document = page.has_value() ? page->page().local_top_level_document() : nullptr;
+    reply(document ? Web::inspect_storage(*document, storage_endpoint) : JsonValue { JsonArray {} });
 }
 
-static Optional<GC::Ref<Web::HTML::Storage>> active_session_storage_for_page(PageClient& page)
+Web::StorageAPI::StorageAreaConnection ConnectionFromClient::connect_to_storage_area(Web::PageId page_id, Web::StorageAPI::StorageEndpointType storage_endpoint, Web::HTML::EnvironmentId const& environment_id)
 {
-    auto document = page.page().local_traversable()->active_document();
-    if (!document || !document->window())
-        return {};
-
-    auto storage_or_error = document->window()->session_storage();
-    if (storage_or_error.is_exception())
-        return {};
-
-    return storage_or_error.release_value();
+    auto response = send_sync_but_allow_failure<Messages::WebContentClient::ConnectToStorageArea>(page_id, storage_endpoint, environment_id);
+    if (!response) {
+        dbgln("WebContent client disconnected during ConnectToStorageArea. Exiting peacefully.");
+        Core::Process::terminate_immediately(0);
+    }
+    return { response->area_id(), response->take_keys(), response->take_values(), response->usage() };
 }
 
-Messages::WebContentServer::SetSessionStorageItemResponse ConnectionFromClient::set_session_storage_item(Web::PageId page_id, Utf16String key, Utf16String value)
+void ConnectionFromClient::disconnect_from_storage_area(Web::StorageAPI::StorageAreaId area_id)
 {
-    auto page = this->page(page_id);
-    if (!page.has_value())
-        return Optional<WebView::StorageSetResult> {};
-
-    auto storage = active_session_storage_for_page(*page);
-    if (!storage.has_value())
-        return Optional<WebView::StorageSetResult> {};
-
-    auto old_value = (*storage)->get_item(key);
-    auto result = (*storage)->set_item(key, value);
-    if (result.is_exception())
-        return WebView::StorageSetResult { WebView::StorageOperationError::QuotaExceededError };
-
-    return WebView::StorageSetResult { move(old_value) };
+    async_disconnect_from_storage_area(area_id);
 }
 
-Messages::WebContentServer::RemoveSessionStorageItemResponse ConnectionFromClient::remove_session_storage_item(Web::PageId page_id, Utf16String key)
+void ConnectionFromClient::set_storage_item(Web::StorageAPI::StorageAreaId area_id, Utf16String const& key, Utf16String const& value, String const& document_url)
 {
-    auto page = this->page(page_id);
-    if (!page.has_value())
-        return Optional<Utf16String> {};
-
-    auto storage = active_session_storage_for_page(*page);
-    if (!storage.has_value())
-        return Optional<Utf16String> {};
-
-    auto old_value = (*storage)->get_item(key);
-    if (old_value.has_value())
-        (*storage)->remove_item(key);
-    return old_value;
+    async_set_storage_item(area_id, key, value, document_url);
 }
 
-Messages::WebContentServer::ClearSessionStorageResponse ConnectionFromClient::clear_session_storage(Web::PageId page_id)
+void ConnectionFromClient::remove_storage_item(Web::StorageAPI::StorageAreaId area_id, Utf16String const& key, String const& document_url)
 {
-    auto page = this->page(page_id);
-    if (!page.has_value())
-        return false;
-
-    auto storage = active_session_storage_for_page(*page);
-    if (!storage.has_value() || (*storage)->length() == 0)
-        return false;
-
-    (*storage)->clear();
-    return true;
+    async_remove_storage_item(area_id, key, document_url);
 }
 
-void ConnectionFromClient::inspect_dom_node(Web::PageId page_id, WebView::DOMNodeProperties::Type property_type, Web::UniqueNodeID node_id, Optional<Web::CSS::PseudoElement> pseudo_element, JsonValue options_value)
+void ConnectionFromClient::clear_storage_area(Web::StorageAPI::StorageAreaId area_id, String const& document_url)
+{
+    async_clear_storage_area(area_id, document_url);
+}
+
+void ConnectionFromClient::storage_area_changed(Web::StorageAPI::StorageAreaId area_id, Optional<Utf16String> key, Optional<Utf16String> old_value, Optional<Utf16String> new_value, String url)
+{
+    Web::StorageAPI::storage_area_did_change(area_id, key, old_value, new_value, url);
+}
+
+void ConnectionFromClient::storage_area_write_acknowledged(Web::StorageAPI::StorageAreaId area_id)
+{
+    Web::StorageAPI::storage_area_did_acknowledge_write(area_id);
+}
+
+void ConnectionFromClient::storage_area_write_refused(Web::StorageAPI::StorageAreaId area_id, Vector<Utf16String> keys, Vector<Utf16String> values)
+{
+    Web::StorageAPI::storage_area_did_refuse_write(area_id, move(keys), move(values));
+}
+
+void ConnectionFromClient::storage_area_write_failed(Web::StorageAPI::StorageAreaId area_id)
+{
+    Web::StorageAPI::storage_area_did_fail_write(area_id);
+}
+
+void ConnectionFromClient::storage_area_reset(Web::StorageAPI::StorageAreaId area_id, Vector<Utf16String> keys, Vector<Utf16String> values)
+{
+    Web::StorageAPI::storage_area_did_reset(area_id, move(keys), move(values));
+}
+
+void ConnectionFromClient::inspect_dom_node(Web::PageId page_id, WebView::DOMNodeProperties::Type property_type, Web::UniqueNodeID node_id, Optional<Web::CSS::PseudoElement> pseudo_element, JsonValue options_value, IPC::Reply<JsonValue> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
@@ -1351,195 +1520,22 @@ void ConnectionFromClient::inspect_dom_node(Web::PageId page_id, WebView::DOMNod
 
     auto* node = Web::DOM::Node::from_unique_id(node_id);
     if (!node || !node->is_element()) {
-        async_did_inspect_dom_node(page_id, { property_type, {} });
+        reply({});
         return;
     }
 
     auto& element = as<Web::DOM::Element>(*node);
     node->document().set_inspected_node(node);
 
-    Web::DOM::AbstractElement abstract_element { element, pseudo_element };
-    node->document().update_style_for_element(abstract_element);
-
-    auto computed_values = element.computed_style(pseudo_element);
-
-    if (!computed_values) {
-        async_did_inspect_dom_node(page_id, { property_type, {} });
-        return;
-    }
-
-    node->document().update_layout(Web::DOM::UpdateLayoutReason::Debugging);
-
-    // Nodes without layout (aka non-visible nodes) do not have box metrics, but DevTools can still ask for their style
-    // rules and computed properties.
-    if (property_type == WebView::DOMNodeProperties::Type::Layout && !node->layout_node()) {
-        async_did_inspect_dom_node(page_id, { property_type, {} });
-        return;
-    }
-
-    auto serialize_computed_style = [&]() {
-        JsonObject serialized;
-
-        for (auto i = to_underlying(Web::CSS::first_longhand_property_id); i <= to_underlying(Web::CSS::last_longhand_property_id); ++i) {
-            auto property_id = static_cast<Web::CSS::PropertyID>(i);
-            auto value = computed_values->computed_style_value(property_id);
-            serialized.set(
-                Web::CSS::string_from_property_id(property_id).to_utf16_string().to_utf8_but_should_be_ported_to_utf16(),
-                value->to_string(Web::CSS::SerializationMode::Normal));
-        }
-
-        // FIXME: Custom properties are not included in ComputedValues, so add them manually.
-        if (auto custom_property_data = element.custom_property_data(pseudo_element)) {
-            custom_property_data->for_each_property([&](Utf16FlyString const& name, Web::CSS::StyleProperty const& value) {
-                serialized.set(name.to_utf16_string().to_utf8_but_should_be_ported_to_utf16(), value.value->to_string(Web::CSS::SerializationMode::Normal));
-            });
-        }
-
-        return serialized;
-    };
-
-    auto serialize_layout = [&](Web::Layout::Node const* layout_node) {
-        if (!layout_node || !layout_node->is_box() || !Web::Painting::has_committed_box(*layout_node)) {
-            return JsonObject {};
-        }
-
-        auto const box_model = Web::Painting::box_model(*layout_node);
-
-        JsonObject serialized;
-
-        serialized.set("width"sv, Web::Painting::content_width(*layout_node).to_double());
-        serialized.set("height"sv, Web::Painting::content_height(*layout_node).to_double());
-
-        serialized.set("padding-top"sv, box_model.padding.top.to_double());
-        serialized.set("padding-right"sv, box_model.padding.right.to_double());
-        serialized.set("padding-bottom"sv, box_model.padding.bottom.to_double());
-        serialized.set("padding-left"sv, box_model.padding.left.to_double());
-
-        serialized.set("margin-top"sv, box_model.margin.top.to_double());
-        serialized.set("margin-right"sv, box_model.margin.right.to_double());
-        serialized.set("margin-bottom"sv, box_model.margin.bottom.to_double());
-        serialized.set("margin-left"sv, box_model.margin.left.to_double());
-
-        serialized.set("border-top-width"sv, box_model.border.top.to_double());
-        serialized.set("border-right-width"sv, box_model.border.right.to_double());
-        serialized.set("border-bottom-width"sv, box_model.border.bottom.to_double());
-        serialized.set("border-left-width"sv, box_model.border.left.to_double());
-
-        auto serialize_property = [&](Web::CSS::PropertyID property_id) {
-            return computed_values->computed_style_value(property_id)->to_string(Web::CSS::SerializationMode::Normal);
-        };
-        serialized.set("box-sizing"sv, serialize_property(Web::CSS::PropertyID::BoxSizing));
-        serialized.set("display"sv, serialize_property(Web::CSS::PropertyID::Display));
-        serialized.set("float"sv, serialize_property(Web::CSS::PropertyID::Float));
-        serialized.set("line-height"sv, serialize_property(Web::CSS::PropertyID::LineHeight));
-        serialized.set("position"sv, serialize_property(Web::CSS::PropertyID::Position));
-        serialized.set("z-index"sv, serialize_property(Web::CSS::PropertyID::ZIndex));
-
-        return serialized;
-    };
-
-    auto serialize_used_fonts = [&]() {
-        JsonArray serialized;
-
-        computed_values->font_list().for_each_font_entry([&](Gfx::FontCascadeList::Entry const& entry) {
-            auto const& font = *entry.font;
-
-            JsonObject font_object;
-            font_object.set("name"sv, font.family().to_string());
-            font_object.set("size"sv, font.point_size());
-            font_object.set("weight"sv, font.weight());
-            serialized.must_append(move(font_object));
-        });
-
-        return serialized;
-    };
-
-    auto serialize_applied_style_rules = [&]() {
-        JsonObject const empty_options;
-        auto const& options = options_value.is_object() ? options_value.as_object() : empty_options;
-        auto include_inherited = options.get_bool("inherited"sv).value_or(false);
-        auto include_user_agent_styles = options.get_string("filter"sv).map([](auto const& filter) { return filter == "ua"sv; }).value_or(false);
-        return node->document().style_computer().collect_devtools_applied_style_rules(abstract_element, include_inherited, include_user_agent_styles);
-    };
-
-    JsonValue serialized;
-
-    switch (property_type) {
-    case WebView::DOMNodeProperties::Type::AppliedStyleRules:
-        serialized = serialize_applied_style_rules();
-        break;
-    case WebView::DOMNodeProperties::Type::ComputedStyle:
-        serialized = serialize_computed_style();
-        break;
-    case WebView::DOMNodeProperties::Type::Layout:
-        serialized = serialize_layout(element.layout_node());
-        break;
-    case WebView::DOMNodeProperties::Type::UsedFonts:
-        serialized = serialize_used_fonts();
-        break;
-    }
-
-    async_did_inspect_dom_node(page_id, { property_type, move(serialized) });
+    JsonObject const empty_options;
+    auto const& options = options_value.is_object() ? options_value.as_object() : empty_options;
+    auto include_inherited_rules = options.get_bool("inherited"sv).value_or(false);
+    auto include_user_agent_rules = options.get_string("filter"sv).map([](auto const& filter) { return filter == "ua"sv; }).value_or(false);
+    auto tell_rule_identity = options.get_bool("ruleIdentity"sv).value_or(false);
+    reply(Web::inspect_element(element, pseudo_element, property_type, include_inherited_rules, include_user_agent_rules, tell_rule_identity));
 }
 
-static Optional<JsonObject> flex_layout_for_node(Web::DOM::Node const& node)
-{
-    auto const* layout_node = node.layout_node();
-    if (!layout_node || !Web::Painting::has_committed_box(*layout_node))
-        return {};
-
-    auto serialized_layout = Web::Painting::flex_layout_json(*layout_node, node.unique_id());
-    if (!serialized_layout.has_value())
-        return {};
-
-    auto layout = MUST(JsonValue::from_string(*serialized_layout));
-    VERIFY(layout.is_object());
-    return move(layout.as_object());
-}
-
-static Optional<JsonObject> grid_layout_for_node(Web::DOM::Node const& node)
-{
-    auto const* layout_node = node.layout_node();
-    if (!layout_node || !Web::Painting::has_committed_box(*layout_node))
-        return {};
-
-    auto serialized_layout = Web::Painting::grid_layout_json(*layout_node, node.unique_id());
-    if (!serialized_layout.has_value())
-        return {};
-
-    auto layout = MUST(JsonValue::from_string(*serialized_layout));
-    VERIFY(layout.is_object());
-    return move(layout.as_object());
-}
-
-static void append_grid_layouts_for_node_and_frame_descendants(Web::DOM::Node& root_node, JsonArray& grid_layouts)
-{
-    root_node.for_each_in_inclusive_subtree([&](Web::DOM::Node& node) {
-        if (auto grid_layout = grid_layout_for_node(node); grid_layout.has_value())
-            grid_layouts.must_append(grid_layout.release_value());
-
-        auto* navigable_container = as_if<Web::HTML::NavigableContainer>(node);
-        if (!navigable_container)
-            return Web::TraversalDecision::Continue;
-
-        auto content_navigable = navigable_container->content_navigable();
-        if (!content_navigable)
-            return Web::TraversalDecision::Continue;
-
-        auto content_document = as<Web::HTML::LocalNavigable>(*content_navigable).active_document();
-        if (!content_document)
-            return Web::TraversalDecision::Continue;
-
-        if (!content_document->origin().is_same_origin_domain(navigable_container->document().origin()))
-            return Web::TraversalDecision::Continue;
-
-        content_document->update_layout(Web::DOM::UpdateLayoutReason::Debugging);
-        append_grid_layouts_for_node_and_frame_descendants(*content_document, grid_layouts);
-        return Web::TraversalDecision::Continue;
-    });
-}
-
-void ConnectionFromClient::inspect_grid_layouts(Web::PageId page_id, Web::UniqueNodeID root_node_id)
+void ConnectionFromClient::inspect_grid_layouts(Web::PageId page_id, Web::UniqueNodeID root_node_id, IPC::Reply<JsonValue> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
@@ -1547,19 +1543,14 @@ void ConnectionFromClient::inspect_grid_layouts(Web::PageId page_id, Web::Unique
 
     auto* root_node = Web::DOM::Node::from_unique_id(root_node_id);
     if (!root_node) {
-        async_did_inspect_grid_layouts(page_id, "[]"_string);
+        reply(JsonArray {});
         return;
     }
 
-    root_node->document().update_layout(Web::DOM::UpdateLayoutReason::Debugging);
-
-    JsonArray grid_layouts;
-    append_grid_layouts_for_node_and_frame_descendants(*root_node, grid_layouts);
-
-    async_did_inspect_grid_layouts(page_id, grid_layouts.serialized());
+    reply(Web::inspect_grid_layouts(*root_node));
 }
 
-void ConnectionFromClient::inspect_current_grid(Web::PageId page_id, Web::UniqueNodeID node_id)
+void ConnectionFromClient::inspect_current_grid(Web::PageId page_id, Web::UniqueNodeID node_id, IPC::Reply<JsonValue> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
@@ -1567,23 +1558,14 @@ void ConnectionFromClient::inspect_current_grid(Web::PageId page_id, Web::Unique
 
     auto* node = Web::DOM::Node::from_unique_id(node_id);
     if (!node) {
-        async_did_inspect_current_grid(page_id, "null"_string);
+        reply({});
         return;
     }
 
-    node->document().update_layout(Web::DOM::UpdateLayoutReason::Debugging);
-
-    for (auto const* current = node; current; current = current->parent_or_shadow_host_node()) {
-        if (auto grid_layout = grid_layout_for_node(*current); grid_layout.has_value()) {
-            async_did_inspect_current_grid(page_id, grid_layout->serialized());
-            return;
-        }
-    }
-
-    async_did_inspect_current_grid(page_id, "null"_string);
+    reply(Web::inspect_current_grid(*node));
 }
 
-void ConnectionFromClient::inspect_current_flexbox(Web::PageId page_id, Web::UniqueNodeID node_id, bool only_look_at_parents)
+void ConnectionFromClient::inspect_current_flexbox(Web::PageId page_id, Web::UniqueNodeID node_id, bool only_look_at_parents, IPC::Reply<JsonValue> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
@@ -1591,107 +1573,28 @@ void ConnectionFromClient::inspect_current_flexbox(Web::PageId page_id, Web::Uni
 
     auto* node = Web::DOM::Node::from_unique_id(node_id);
     if (!node) {
-        async_did_inspect_current_flexbox(page_id, "null"_string);
+        reply({});
         return;
     }
 
-    node->document().update_layout(Web::DOM::UpdateLayoutReason::Debugging);
-
-    for (auto const* current = only_look_at_parents ? node->parent_or_shadow_host_node() : node; current; current = current->parent_or_shadow_host_node()) {
-        if (auto flex_layout = flex_layout_for_node(*current); flex_layout.has_value()) {
-            async_did_inspect_current_flexbox(page_id, flex_layout->serialized());
-            return;
-        }
-    }
-
-    async_did_inspect_current_flexbox(page_id, "null"_string);
+    reply(Web::inspect_current_flexbox(*node, only_look_at_parents));
 }
 
-void ConnectionFromClient::inspect_indexed_database_storage(Web::PageId page_id, u64 request_id)
+void ConnectionFromClient::inspect_indexed_databases(Web::PageId page_id, Web::IndexedDB::InspectionRequest request, String host, JsonValue names, JsonValue options, IPC::Reply<JsonValue> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
         return;
 
-    auto document = page->page().local_traversable()->active_document();
+    auto document = page->page().local_top_level_document();
     if (!document) {
-        async_did_inspect_indexed_database(page_id, request_id, "{}"_string);
+        if (request == Web::IndexedDB::InspectionRequest::InspectStorage || request == Web::IndexedDB::InspectionRequest::InspectObjects)
+            reply(JsonObject {});
         return;
     }
 
-    async_did_inspect_indexed_database(page_id, request_id, DevToolsIndexedDB::serialize_storage(*document).serialized());
-}
-
-void ConnectionFromClient::inspect_indexed_database_objects(Web::PageId page_id, u64 request_id, String host, JsonValue names, JsonValue options)
-{
-    auto page = this->page(page_id);
-    if (!page.has_value())
-        return;
-
-    auto document = page->page().local_traversable()->active_document();
-    if (!document) {
-        async_did_inspect_indexed_database(page_id, request_id, "{}"_string);
-        return;
-    }
-
-    async_did_inspect_indexed_database(page_id, request_id, DevToolsIndexedDB::serialize_objects(*document, host, names, options).serialized());
-}
-
-static void send_indexed_database_operation_result(ConnectionFromClient& connection, Web::PageId page_id, u64 request_id, ErrorOr<JsonObject> result)
-{
-    if (result.is_error()) {
-        JsonObject error;
-        error.set("error"sv, result.error().string_literal());
-        connection.async_did_inspect_indexed_database(page_id, request_id, error.serialized());
-        return;
-    }
-
-    connection.async_did_inspect_indexed_database(page_id, request_id, result.release_value().serialized());
-}
-
-void ConnectionFromClient::delete_indexed_database(Web::PageId page_id, u64 request_id, String host, String name)
-{
-    auto page = this->page(page_id);
-    if (!page.has_value())
-        return;
-
-    auto document = page->page().local_traversable()->active_document();
-    if (!document) {
-        async_did_inspect_indexed_database(page_id, request_id, "{}"_string);
-        return;
-    }
-
-    send_indexed_database_operation_result(*this, page_id, request_id, DevToolsIndexedDB::delete_database(*document, host, name));
-}
-
-void ConnectionFromClient::clear_indexed_database_object_store(Web::PageId page_id, u64 request_id, String host, String name)
-{
-    auto page = this->page(page_id);
-    if (!page.has_value())
-        return;
-
-    auto document = page->page().local_traversable()->active_document();
-    if (!document) {
-        async_did_inspect_indexed_database(page_id, request_id, "{}"_string);
-        return;
-    }
-
-    send_indexed_database_operation_result(*this, page_id, request_id, DevToolsIndexedDB::clear_object_store(*document, host, name));
-}
-
-void ConnectionFromClient::delete_indexed_database_record(Web::PageId page_id, u64 request_id, String host, String name)
-{
-    auto page = this->page(page_id);
-    if (!page.has_value())
-        return;
-
-    auto document = page->page().local_traversable()->active_document();
-    if (!document) {
-        async_did_inspect_indexed_database(page_id, request_id, "{}"_string);
-        return;
-    }
-
-    send_indexed_database_operation_result(*this, page_id, request_id, DevToolsIndexedDB::delete_record(*document, host, name));
+    if (auto answer = Web::IndexedDB::answer_devtools(*document, request, host, names, options); answer.has_value())
+        reply(answer.release_value());
 }
 
 void ConnectionFromClient::clear_inspected_dom_node(Web::PageId page_id)
@@ -1701,8 +1604,8 @@ void ConnectionFromClient::clear_inspected_dom_node(Web::PageId page_id)
         return;
 
     for (auto& navigable : Web::HTML::all_local_navigables()) {
-        if (navigable->active_document() != nullptr) {
-            navigable->active_document()->set_inspected_node(nullptr);
+        if (navigable.active_document() != nullptr) {
+            navigable.active_document()->set_inspected_node(nullptr);
         }
     }
 }
@@ -1714,8 +1617,8 @@ void ConnectionFromClient::highlight_dom_node(Web::PageId page_id, Web::UniqueNo
         return;
 
     for (auto& navigable : Web::HTML::all_local_navigables()) {
-        if (navigable->active_document() != nullptr) {
-            navigable->active_document()->set_highlighted_node(nullptr, {});
+        if (navigable.active_document() != nullptr) {
+            navigable.active_document()->remove_inspector_overlays(Web::DOM::RustFFI::InspectorOverlayKind::Highlight);
         }
     }
 
@@ -1729,48 +1632,31 @@ void ConnectionFromClient::highlight_dom_node(Web::PageId page_id, Web::UniqueNo
         return;
 
     document.update_layout(Web::DOM::UpdateLayoutReason::Debugging);
-    if (!node->layout_node())
+    if (!node->has_layout_box())
         return;
 
-    document.set_highlighted_node(node, pseudo_element);
+    Web::DOM::Document::highlight_node(*node, pseudo_element);
 }
 
-static Web::Painting::FlexboxInspectorOverlayOptions flexbox_inspector_overlay_options_from_json(JsonValue const& options)
+static Gfx::Color inspector_overlay_color(JsonObject const& options, Gfx::Color fallback)
 {
-    Web::Painting::FlexboxInspectorOverlayOptions result;
-
-    if (options.is_object()) {
-        auto const& object = options.as_object();
-        if (auto color = object.get_string("color"sv); color.has_value()) {
-            if (auto parsed_color = Gfx::Color::from_string(*color); parsed_color.has_value())
-                result.color = *parsed_color;
-        }
-    }
-
-    return result;
+    if (auto color = options.get_string("color"sv); color.has_value())
+        return Gfx::Color::from_string(*color).value_or(fallback);
+    return fallback;
 }
 
-static Web::Painting::GridInspectorOverlayOptions grid_inspector_overlay_options_from_json(JsonValue const& options)
+static Web::DOM::RustFFI::GridOverlayOptions grid_overlay_options_from_json(JsonObject const& options)
 {
-    Web::Painting::GridInspectorOverlayOptions result;
-
-    if (options.is_object()) {
-        auto const& object = options.as_object();
-        if (auto color = object.get_string("color"sv); color.has_value()) {
-            if (auto parsed_color = Gfx::Color::from_string(*color); parsed_color.has_value())
-                result.color = *parsed_color;
-        }
-
-        result.show_area_names = object.get_bool("showGridAreasOverlay"sv).value_or(result.show_area_names);
-        result.show_line_numbers = object.get_bool("showGridLineNumbers"sv).value_or(result.show_line_numbers);
-        result.show_infinite_lines = object.get_bool("showInfiniteLines"sv).value_or(result.show_infinite_lines);
-        result.show_track_sizes = object.get_bool("showGridTrackSizes"sv)
-                                      .value_or(object.get_bool("showGridTrackSizeLabels"sv)
-                                              .value_or(object.get_bool("showTrackSizes"sv)
-                                                      .value_or(result.show_track_sizes)));
-    }
-
-    return result;
+    return {
+        .color = inspector_overlay_color(options, { 76, 179, 212 }),
+        .show_area_names = options.get_bool("showGridAreasOverlay"sv).value_or(true),
+        .show_line_numbers = options.get_bool("showGridLineNumbers"sv).value_or(true),
+        .show_track_sizes = options.get_bool("showGridTrackSizes"sv)
+            .value_or(options.get_bool("showGridTrackSizeLabels"sv)
+                    .value_or(options.get_bool("showTrackSizes"sv)
+                            .value_or(false))),
+        .show_infinite_lines = options.get_bool("showInfiniteLines"sv).value_or(false),
+    };
 }
 
 void ConnectionFromClient::highlight_flexbox(Web::PageId page_id, Web::UniqueNodeID node_id, JsonValue options)
@@ -1785,10 +1671,10 @@ void ConnectionFromClient::highlight_flexbox(Web::PageId page_id, Web::UniqueNod
 
     auto& document = node->document();
     document.update_layout(Web::DOM::UpdateLayoutReason::Debugging);
-    if (!node->layout_node())
+    if (!node->has_layout_box())
         return;
 
-    document.set_flexbox_highlighted_node(node, flexbox_inspector_overlay_options_from_json(options));
+    Web::DOM::Document::put_flexbox_overlay(*node, inspector_overlay_color(options.is_object() ? options.as_object() : JsonObject {}, { 148, 0, 255 }));
 }
 
 void ConnectionFromClient::clear_flexbox_highlight(Web::PageId page_id, Web::UniqueNodeID node_id)
@@ -1797,16 +1683,9 @@ void ConnectionFromClient::clear_flexbox_highlight(Web::PageId page_id, Web::Uni
     if (!page.has_value())
         return;
 
-    if (node_id != 0) {
-        auto* node = Web::DOM::Node::from_unique_id(node_id);
-        if (node)
-            node->document().clear_flexbox_highlighted_node(node);
-        return;
-    }
-
     for (auto& navigable : Web::HTML::all_local_navigables()) {
-        if (navigable->active_document())
-            navigable->active_document()->clear_flexbox_highlighted_node(nullptr);
+        if (navigable.active_document())
+            navigable.active_document()->remove_inspector_overlays(Web::DOM::RustFFI::InspectorOverlayKind::Flexbox, node_id);
     }
 }
 
@@ -1822,10 +1701,10 @@ void ConnectionFromClient::highlight_grid(Web::PageId page_id, Web::UniqueNodeID
 
     auto& document = node->document();
     document.update_layout(Web::DOM::UpdateLayoutReason::Debugging);
-    if (!node->layout_node())
+    if (!node->has_layout_box())
         return;
 
-    document.set_grid_highlighted_node(node, grid_inspector_overlay_options_from_json(options));
+    Web::DOM::Document::put_grid_overlay(*node, grid_overlay_options_from_json(options.is_object() ? options.as_object() : JsonObject {}));
 }
 
 void ConnectionFromClient::clear_grid_highlight(Web::PageId page_id, Web::UniqueNodeID node_id)
@@ -1834,91 +1713,80 @@ void ConnectionFromClient::clear_grid_highlight(Web::PageId page_id, Web::Unique
     if (!page.has_value())
         return;
 
-    if (node_id != 0) {
-        auto* node = Web::DOM::Node::from_unique_id(node_id);
-        if (node)
-            node->document().clear_grid_highlighted_node(node);
-        return;
-    }
-
     for (auto& navigable : Web::HTML::all_local_navigables()) {
-        if (navigable->active_document())
-            navigable->active_document()->clear_grid_highlighted_node(nullptr);
+        if (navigable.active_document())
+            navigable.active_document()->remove_inspector_overlays(Web::DOM::RustFFI::InspectorOverlayKind::Grid, node_id);
     }
 }
 
-void ConnectionFromClient::inspect_accessibility_tree(Web::PageId page_id)
+void ConnectionFromClient::inspect_accessibility_tree(Web::PageId page_id, IPC::Reply<String> reply)
 {
-    if (auto page = this->page(page_id); page.has_value()) {
+    if (auto page = this->page(page_id); page.has_value() && page->page().has_local_traversable()) {
         if (auto doc = page->page().local_traversable()->active_document())
-            async_did_inspect_accessibility_tree(page_id, doc->dump_accessibility_tree_as_json().to_utf8());
+            reply(doc->dump_accessibility_tree_as_json().to_utf8());
     }
 }
 
-void ConnectionFromClient::get_hovered_node_id(Web::PageId page_id)
+void ConnectionFromClient::request_accessibility_tree(Web::PageId page_id)
 {
-    auto page = this->page(page_id);
-    if (!page.has_value())
-        return;
-
-    Web::UniqueNodeID node_id = 0;
-
-    if (auto document = page->page().local_traversable()->active_document()) {
-        if (auto* hovered_node = document->hovered_node())
-            node_id = hovered_node->unique_id();
+    // Only an assistive technology asks for the tree (the UIs ask on its behalf once one uses the platform
+    // accessibility API), so from here on, focus changes and DOM changes reach it as well: see
+    // report_accessibility_focus() in Rust and the accessibility_tree_changed hook of LibWeb/DOM/Node.cpp. Users without an
+    // assistive technology never reach this path, so they pay for neither.
+    if (auto page = this->page(page_id); page.has_value()) {
+        page->page().set_accessibility_interested(true);
+        page->publish_accessibility_tree(true);
     }
-
-    async_did_get_hovered_node_id(page_id, node_id);
 }
 
-void ConnectionFromClient::get_node_id_at_position(Web::PageId page_id, u64 request_id, Web::DevicePixelPoint position)
+void ConnectionFromClient::get_node_id_at_position(Web::PageId page_id, Web::DevicePixelPoint position, IPC::Reply<Web::UniqueNodeID> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
-        async_did_get_node_id_at_position(page_id, request_id, 0);
+        reply(0);
         return;
     }
 
-    async_did_get_node_id_at_position(page_id, request_id, page->page().node_id_at_position(position));
+    reply(page->page().node_id_at_position(position));
 }
 
-void ConnectionFromClient::list_style_sheets(Web::PageId page_id)
+void ConnectionFromClient::list_style_sheets(Web::PageId page_id, IPC::Reply<Vector<Web::CSS::StyleSheetIdentifier>> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
         return;
 
-    async_did_list_style_sheets(page_id, page->list_style_sheets());
+    reply(page->list_style_sheets());
 }
 
-void ConnectionFromClient::request_style_sheet_source(Web::PageId page_id, Web::CSS::StyleSheetIdentifier identifier)
+void ConnectionFromClient::request_style_sheet_source(Web::PageId page_id, Web::CSS::StyleSheetIdentifier identifier, IPC::Reply<Utf16String> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
         return;
 
-    if (auto document = page->page().local_traversable()->active_document()) {
+    if (auto document = page->page().local_top_level_document()) {
         if (auto stylesheet = document->get_style_sheet_source(identifier); stylesheet.has_value())
-            async_did_get_style_sheet_source(page_id, identifier, document->base_url(), stylesheet.value());
+            reply(*stylesheet);
     }
 }
 
-void ConnectionFromClient::list_devtools_sources(Web::PageId page_id, u64 request_id)
+void ConnectionFromClient::list_devtools_sources(Web::PageId page_id, IPC::Reply<Vector<Web::HTML::ScriptRegistryDescription>> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
         return;
 
-    async_did_list_devtools_sources(page_id, request_id, page->list_devtools_sources());
+    reply(page->list_devtools_sources());
 }
 
-void ConnectionFromClient::request_devtools_source(Web::PageId page_id, Web::HTML::ScriptRegistry::Identifier source_id)
+void ConnectionFromClient::request_devtools_source(Web::PageId page_id, Web::HTML::ScriptRegistry::Identifier source_id, IPC::Reply<Optional<Web::HTML::ScriptRegistryContent>> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
         return;
 
-    async_did_get_devtools_source(page_id, source_id, page->devtools_source_content(source_id));
+    reply(page->devtools_source_content(source_id));
 }
 
 void ConnectionFromClient::attach_debugger(Web::PageId page_id)
@@ -1978,106 +1846,101 @@ void ConnectionFromClient::update_debugger_blackboxing(Web::PageId page_id, Utf1
     m_devtools_debugger->update_blackboxing(*page, move(url), move(ranges), operation);
 }
 
-static Optional<String> debugger_breakpoint_operation_error(ErrorOr<void> result)
-{
-    if (!result.is_error())
-        return {};
-    return String::from_utf8_without_validation(result.error().string_literal().bytes());
-}
-
-void ConnectionFromClient::set_debugger_breakpoint(Web::PageId page_id, u64 request_id, WebView::DebuggerBreakpointLocation location, WebView::DebuggerBreakpointOptions options)
+void ConnectionFromClient::set_debugger_breakpoint(Web::PageId page_id, WebView::DebuggerBreakpointLocation location, WebView::DebuggerBreakpointOptions options, IPC::Reply<bool> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
-        async_did_complete_debugger_breakpoint_operation(page_id, request_id, "Unable to locate page"_string);
+        reply(false);
         return;
     }
 
     if (!m_devtools_debugger)
         m_devtools_debugger = make<DevToolsDebugger>(*this);
-    async_did_complete_debugger_breakpoint_operation(page_id, request_id, debugger_breakpoint_operation_error(m_devtools_debugger->set_breakpoint(*page, move(location), move(options))));
+    reply(!m_devtools_debugger->set_breakpoint(*page, move(location), move(options)).is_error());
 }
 
-void ConnectionFromClient::remove_debugger_breakpoint(Web::PageId page_id, u64 request_id, WebView::DebuggerBreakpointLocation location)
+void ConnectionFromClient::remove_debugger_breakpoint(Web::PageId page_id, WebView::DebuggerBreakpointLocation location, IPC::Reply<bool> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value() || !m_devtools_debugger) {
-        async_did_complete_debugger_breakpoint_operation(page_id, request_id, {});
+        reply(true);
         return;
     }
 
-    async_did_complete_debugger_breakpoint_operation(page_id, request_id, debugger_breakpoint_operation_error(m_devtools_debugger->remove_breakpoint(*page, location)));
+    reply(!m_devtools_debugger->remove_breakpoint(*page, location).is_error());
 }
 
-void ConnectionFromClient::get_debugger_source_positions(Web::PageId page_id, u64 request_id, Web::HTML::ScriptRegistry::Identifier source_id)
+void ConnectionFromClient::get_debugger_source_positions(Web::PageId page_id, Web::HTML::ScriptRegistry::Identifier source_id, IPC::Reply<Vector<WebView::DebuggerSourcePosition>> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
-        async_did_get_debugger_source_positions(page_id, request_id, {});
+        reply({});
         return;
     }
-    async_did_get_debugger_source_positions(page_id, request_id, page->devtools_source_breakpoint_positions(source_id));
+    reply(page->devtools_source_breakpoint_positions(source_id));
 }
 
-void ConnectionFromClient::get_debugger_environments(Web::PageId page_id, u64 request_id, u64 frame_id)
+void ConnectionFromClient::get_debugger_environments(Web::PageId page_id, u64 frame_id, IPC::Reply<Optional<String>, Vector<WebView::DebuggerEnvironment>> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
-        async_did_get_debugger_environments(page_id, request_id, "Unable to locate page"_string, {});
+        reply("Unable to locate page"_string, {});
         return;
     }
     if (!m_devtools_debugger) {
-        async_did_get_debugger_environments(page_id, request_id, "No debugger client is attached"_string, {});
+        reply("No debugger client is attached"_string, {});
         return;
     }
-    async_did_get_debugger_environments(page_id, request_id, {}, m_devtools_debugger->environments_for_frame(*page, frame_id));
+    reply({}, m_devtools_debugger->environments_for_frame(*page, frame_id));
 }
 
-void ConnectionFromClient::evaluate_javascript_in_debugger_frame(Web::PageId page_id, u64 request_id, u64 frame_id, Utf16String source_text)
+void ConnectionFromClient::evaluate_javascript_in_debugger_frame(Web::PageId page_id, u64 frame_id, Utf16String source_text, IPC::Reply<Optional<String>, WebView::DebuggerEvaluationResult> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
-        async_did_evaluate_javascript_in_debugger_frame(page_id, request_id, "Unable to locate page"_string, {});
+        reply("Unable to locate page"_string, {});
         return;
     }
     if (!m_devtools_debugger) {
-        async_did_evaluate_javascript_in_debugger_frame(page_id, request_id, "No debugger client is attached"_string, {});
+        reply("No debugger client is attached"_string, {});
         return;
     }
 
     auto result = m_devtools_debugger->evaluate_in_frame(*page, frame_id, source_text);
     if (result.is_error()) {
-        async_did_evaluate_javascript_in_debugger_frame(page_id, request_id, MUST(String::from_utf8(result.release_error().string_literal())), {});
+        reply(MUST(String::from_utf8(result.release_error().string_literal())), {});
         return;
     }
-    async_did_evaluate_javascript_in_debugger_frame(page_id, request_id, {}, result.release_value());
+    reply({}, result.release_value());
 }
 
-void ConnectionFromClient::get_debugger_object_properties(Web::PageId page_id, u64 request_id, u64 object_id)
+void ConnectionFromClient::get_debugger_object_properties(Web::PageId page_id, u64 object_id, WebView::DebuggerObjectScope scope, IPC::Reply<Optional<String>, WebView::DebuggerObjectProperties> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
-        async_did_get_debugger_object_properties(page_id, request_id, "Unable to locate page"_string, {});
+        reply("Unable to locate page"_string, {});
         return;
     }
-    if (!m_devtools_debugger) {
-        async_did_get_debugger_object_properties(page_id, request_id, "No debugger client is attached"_string, {});
+    if (scope == WebView::DebuggerObjectScope::Pause && !m_devtools_debugger) {
+        reply("No debugger client is attached"_string, {});
         return;
     }
 
-    auto properties = m_devtools_debugger->properties_for_object(*page, object_id);
+    auto properties = scope == WebView::DebuggerObjectScope::Console
+        ? page->console_object_properties(object_id)
+        : m_devtools_debugger->properties_for_object(*page, object_id);
     if (properties.is_error()) {
-        async_did_get_debugger_object_properties(page_id, request_id, MUST(String::from_utf8(properties.release_error().string_literal())), {});
+        reply(MUST(String::from_utf8(properties.release_error().string_literal())), {});
         return;
     }
-    async_did_get_debugger_object_properties(page_id, request_id, {}, properties.release_value());
+    reply({}, properties.release_value());
 }
 
-void ConnectionFromClient::resolve_dom_node_url(Web::PageId page_id, u64 request_id, Optional<Web::UniqueNodeID> node_id, String url)
+void ConnectionFromClient::resolve_dom_node_url(Web::PageId page_id, Optional<Web::UniqueNodeID> node_id, String url, IPC::Reply<String> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
-        async_did_resolve_dom_node_url(page_id, request_id, move(url));
+        reply(move(url));
         return;
     }
 
@@ -2088,7 +1951,7 @@ void ConnectionFromClient::resolve_dom_node_url(Web::PageId page_id, u64 request
             return nullptr;
         }
 
-        return page->page().local_traversable()->active_document().ptr();
+        return page->page().local_top_level_document().ptr();
     }();
 
     auto resolved_url = document
@@ -2099,294 +1962,126 @@ void ConnectionFromClient::resolve_dom_node_url(Web::PageId page_id, u64 request
               .value_or(url)
         : url;
 
-    async_did_resolve_dom_node_url(page_id, request_id, move(resolved_url));
+    reply(move(resolved_url));
 }
 
-void ConnectionFromClient::set_listen_for_dom_mutations(Web::PageId page_id, bool listen_for_dom_mutations)
-{
-    auto page = this->page(page_id);
-    if (!page.has_value())
-        return;
-
-    page->page().set_listen_for_dom_mutations(listen_for_dom_mutations);
-    if (!listen_for_dom_mutations)
-        page->clear_pending_dom_mutations();
-}
-
-void ConnectionFromClient::did_connect_devtools_client(Web::PageId page_id)
+void ConnectionFromClient::set_listen_for_dom_changes(Web::PageId page_id, bool listen_for_dom_changes)
 {
     if (auto page = this->page(page_id); page.has_value())
-        page->did_connect_devtools_client();
+        page->page().set_listen_for_dom_changes(listen_for_dom_changes);
 }
 
-void ConnectionFromClient::did_disconnect_devtools_client(Web::PageId page_id)
+void ConnectionFromClient::set_has_devtools_client(Web::PageId page_id, bool has_devtools_client)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->set_has_devtools_client(has_devtools_client);
+}
+
+// The Hub holds the session history, but only learns where the user is in a document once they leave it. Each navigable
+// of the page saves what it would save then, and the Hub hears when all of them have.
+void ConnectionFromClient::save_session_history_entry_states(Web::PageId page_id, IPC::Reply<> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
         return;
-
-    page->did_disconnect_devtools_client();
+    for (auto const& navigable : page->page().hosted_navigables()) {
+        navigable->save_persisted_state_to_active_session_history_entry();
+        auto entry = navigable->active_session_history_entry();
+        if (!entry)
+            continue;
+        if (auto persisted_state = Web::HTML::create_session_history_entry_persisted_state(*entry); persisted_state.has_value())
+            async_did_save_session_history_entry_state(page_id, navigable->id(), persisted_state.release_value());
+    }
+    reply();
 }
 
-void ConnectionFromClient::get_dom_node_inner_html(Web::PageId page_id, Web::UniqueNodeID node_id)
+void ConnectionFromClient::save_page(Web::PageId page_id, IPC::File file, Web::SavedPageKey key, AK::Duration limit, IPC::Reply<Optional<String>> reply)
 {
-    auto* dom_node = Web::DOM::Node::from_unique_id(node_id);
-    if (!dom_node)
+    auto page = this->page(page_id);
+    if (!page.has_value())
         return;
-
-    Utf16String html;
-
-    if (dom_node->is_element()) {
-        auto const& element = static_cast<Web::DOM::Element const&>(*dom_node);
-        html = element.inner_html().release_value_but_fixme_should_propagate_errors();
-    } else if (dom_node->is_text() || dom_node->is_comment()) {
-        auto const& character_data = static_cast<Web::DOM::CharacterData const&>(*dom_node);
-        html = character_data.data();
-    } else {
-        return;
-    }
-
-    async_did_get_dom_node_html(page_id, html.to_utf8_but_should_be_ported_to_utf16());
-}
-
-void ConnectionFromClient::get_dom_node_outer_html(Web::PageId page_id, Web::UniqueNodeID node_id)
-{
-    auto* dom_node = Web::DOM::Node::from_unique_id(node_id);
-    if (!dom_node)
-        return;
-
-    Utf16String html;
-
-    if (dom_node->is_element()) {
-        auto const& element = static_cast<Web::DOM::Element const&>(*dom_node);
-        html = element.outer_html().release_value_but_fixme_should_propagate_errors();
-    } else if (dom_node->is_text() || dom_node->is_comment()) {
-        auto const& character_data = static_cast<Web::DOM::CharacterData const&>(*dom_node);
-        html = character_data.data();
-    } else {
-        return;
-    }
-
-    async_did_get_dom_node_html(page_id, html.to_utf8_but_should_be_ported_to_utf16());
-}
-
-void ConnectionFromClient::set_dom_node_outer_html(Web::PageId page_id, Web::UniqueNodeID node_id, String html)
-{
-    auto* dom_node = Web::DOM::Node::from_unique_id(node_id);
-    if (!dom_node) {
-        async_did_finish_editing_dom_node(page_id, {});
-        return;
-    }
-
-    if (dom_node->is_element()) {
-        auto& element = static_cast<Web::DOM::Element&>(*dom_node);
-        element.set_outer_html(html).release_value_but_fixme_should_propagate_errors();
-    } else if (dom_node->is_text() || dom_node->is_comment()) {
-        auto& character_data = static_cast<Web::DOM::CharacterData&>(*dom_node);
-        character_data.set_data(Utf16String::from_utf8(html));
-    } else {
-        async_did_finish_editing_dom_node(page_id, {});
-        return;
-    }
-
-    async_did_finish_editing_dom_node(page_id, node_id);
-}
-
-void ConnectionFromClient::set_dom_node_text(Web::PageId page_id, Web::UniqueNodeID node_id, String text)
-{
-    auto* dom_node = Web::DOM::Node::from_unique_id(node_id);
-    if (!dom_node || (!dom_node->is_text() && !dom_node->is_comment())) {
-        async_did_finish_editing_dom_node(page_id, {});
-        return;
-    }
-
-    auto& character_data = static_cast<Web::DOM::CharacterData&>(*dom_node);
-    character_data.set_data(Utf16String::from_utf8(text));
-
-    async_did_finish_editing_dom_node(page_id, character_data.unique_id());
-}
-
-void ConnectionFromClient::set_dom_node_tag(Web::PageId page_id, Web::UniqueNodeID node_id, Utf16FlyString name)
-{
-    auto* dom_node = Web::DOM::Node::from_unique_id(node_id);
-    if (!dom_node || !dom_node->is_element() || !dom_node->parent()) {
-        async_did_finish_editing_dom_node(page_id, {});
-        return;
-    }
-
-    auto& element = static_cast<Web::DOM::Element&>(*dom_node);
-    auto new_element = Web::DOM::create_element(element.document(), move(name), element.namespace_uri(), element.prefix(), element.is_value()).release_value_but_fixme_should_propagate_errors();
-
-    element.for_each_attribute([&](Web::DOM::Attr const& attribute) {
-        new_element->set_attribute_value(attribute.local_name(), attribute.value(), attribute.prefix(), attribute.namespace_uri());
+    Web::save_page(page->page(), move(file), key, limit, [reply = move(reply)](Optional<String> why_not_saved) {
+        reply(why_not_saved);
     });
-
-    while (auto* child_node = element.first_child()) {
-        MUST(element.remove_child(*child_node));
-        MUST(new_element->append_child(*child_node));
-    }
-
-    element.parent()->replace_child(*new_element, element).release_value_but_fixme_should_propagate_errors();
-    async_did_finish_editing_dom_node(page_id, new_element->unique_id());
 }
 
-void ConnectionFromClient::add_dom_node_attributes(Web::PageId page_id, Web::UniqueNodeID node_id, Vector<WebView::Attribute> attributes)
+void ConnectionFromClient::resume_saved_page(Web::PageId page_id)
 {
-    auto* dom_node = Web::DOM::Node::from_unique_id(node_id);
-    if (!dom_node || !dom_node->is_element()) {
-        async_did_finish_editing_dom_node(page_id, {});
-        return;
-    }
-
-    auto& element = static_cast<Web::DOM::Element&>(*dom_node);
-
-    for (auto const& attribute : attributes) {
-        // NOTE: We ignore invalid attributes for now, but we may want to send feedback to the user that this failed.
-        element.set_attribute_value(attribute.name, attribute.value);
-    }
-
-    async_did_finish_editing_dom_node(page_id, element.unique_id());
+    if (auto page = this->page(page_id); page.has_value())
+        Web::let_saved_page_go_on(page->page());
 }
 
-void ConnectionFromClient::replace_dom_node_attribute(Web::PageId page_id, Web::UniqueNodeID node_id, Utf16FlyString name, Vector<WebView::Attribute> replacement_attributes)
+void ConnectionFromClient::start_sending_console_output(Web::PageId page_id, bool messages, bool errors)
 {
-    auto* dom_node = Web::DOM::Node::from_unique_id(node_id);
-    if (!dom_node || !dom_node->is_element()) {
-        async_did_finish_editing_dom_node(page_id, {});
-        return;
-    }
-
-    auto& element = static_cast<Web::DOM::Element&>(*dom_node);
-    bool should_remove_attribute = true;
-
-    for (auto const& attribute : replacement_attributes) {
-        if (should_remove_attribute && name.equals_ignoring_ascii_case(attribute.name))
-            should_remove_attribute = false;
-
-        // NOTE: We ignore invalid attributes for now, but we may want to send feedback to the user that this failed.
-        element.set_attribute_value(attribute.name, attribute.value);
-    }
-
-    if (should_remove_attribute)
-        element.remove_attribute(name);
-
-    async_did_finish_editing_dom_node(page_id, element.unique_id());
+    if (auto page = this->page(page_id); page.has_value())
+        page->start_sending_console_output(messages, errors);
 }
 
-void ConnectionFromClient::create_child_element(Web::PageId page_id, Web::UniqueNodeID node_id)
+void ConnectionFromClient::log_console_warning(Web::PageId page_id, Web::HTML::CrossProcessId document_id, String message)
 {
-    auto* dom_node = Web::DOM::Node::from_unique_id(node_id);
-    if (!dom_node) {
-        async_did_finish_editing_dom_node(page_id, {});
+    auto page = this->page(page_id);
+    if (!page.has_value() || !page->page().has_local_traversable())
         return;
-    }
-
-    auto element = Web::DOM::create_element(dom_node->document(), Web::HTML::TagNames::div, Web::Namespace::HTML).release_value_but_fixme_should_propagate_errors();
-    dom_node->append_child(element).release_value_but_fixme_should_propagate_errors();
-
-    async_did_finish_editing_dom_node(page_id, element->unique_id());
+    auto document = page->page().local_traversable()->active_document();
+    if (document && document->id() == document_id)
+        Web::HTML::log_console_warning(*document, move(message));
 }
 
-void ConnectionFromClient::create_child_text_node(Web::PageId page_id, Web::UniqueNodeID node_id)
-{
-    auto* dom_node = Web::DOM::Node::from_unique_id(node_id);
-    if (!dom_node) {
-        async_did_finish_editing_dom_node(page_id, {});
-        return;
-    }
-
-    auto text_node = Web::DOM::Text::create(dom_node->document(), "text"_utf16);
-    dom_node->append_child(text_node).release_value_but_fixme_should_propagate_errors();
-
-    async_did_finish_editing_dom_node(page_id, text_node->unique_id());
-}
-
-void ConnectionFromClient::insert_dom_node_before(Web::PageId page_id, Web::UniqueNodeID node_id, Web::UniqueNodeID parent_node_id, Optional<Web::UniqueNodeID> sibling_node_id)
-{
-    auto* dom_node = Web::DOM::Node::from_unique_id(node_id);
-    auto* parent_dom_node = Web::DOM::Node::from_unique_id(parent_node_id);
-
-    if (!dom_node || !parent_dom_node) {
-        async_did_finish_editing_dom_node(page_id, {});
-        return;
-    }
-
-    GC::Ptr<Web::DOM::Node> sibling_dom_node;
-    if (sibling_node_id.has_value()) {
-        sibling_dom_node = Web::DOM::Node::from_unique_id(*sibling_node_id);
-
-        if (!sibling_dom_node) {
-            async_did_finish_editing_dom_node(page_id, {});
-            return;
-        }
-    }
-
-    parent_dom_node->insert_before(*dom_node, sibling_dom_node);
-    async_did_finish_editing_dom_node(page_id, dom_node->unique_id());
-}
-
-void ConnectionFromClient::clone_dom_node(Web::PageId page_id, Web::UniqueNodeID node_id)
-{
-    auto* dom_node = Web::DOM::Node::from_unique_id(node_id);
-    if (!dom_node || !dom_node->parent_node()) {
-        async_did_finish_editing_dom_node(page_id, {});
-        return;
-    }
-
-    auto dom_node_clone = MUST(dom_node->clone_node(nullptr, true));
-    dom_node->parent_node()->insert_before(dom_node_clone, dom_node->next_sibling());
-
-    async_did_finish_editing_dom_node(page_id, dom_node_clone->unique_id());
-}
-
-void ConnectionFromClient::remove_dom_node(Web::PageId page_id, Web::UniqueNodeID node_id)
+void ConnectionFromClient::take_document_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId request_id, bool from_the_viewport)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
-        return;
+        return async_did_cancel_screenshot(request_id);
 
-    auto active_document = page->page().local_traversable()->active_document();
-    if (!active_document) {
-        async_did_finish_editing_dom_node(page_id, {});
+    page->queue_screenshot_task(request_id, {}, from_the_viewport ? Web::ScreenshotOrigin::Viewport : Web::ScreenshotOrigin::Document);
+}
+
+void ConnectionFromClient::take_tab_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId request_id, Web::HTML::CrossProcessId document_id, Optional<Gfx::IntRect> rect)
+{
+    auto client = page(page_id);
+    if (!client.has_value())
+        return async_did_cancel_screenshot(request_id);
+
+    auto& page = client->page();
+    auto document = page.local_top_level_document();
+    if (!document || document->id() != document_id || !document->is_fully_active()) {
+        page.cancel_screenshot(request_id);
         return;
     }
 
-    auto* dom_node = Web::DOM::Node::from_unique_id(node_id);
-    if (!dom_node) {
-        async_did_finish_editing_dom_node(page_id, {});
+    // A background tab has no rendering opportunities. Paint it for the capture without making it visible.
+    auto& navigable = *page.local_traversable();
+    auto area = rect.has_value() ? page.enclosing_device_rect(rect->to_type<Web::CSSPixels>()).to_type<int>() : navigable.present_viewport_rect();
+    if (area.is_empty() || area.width() > Web::maximum_screenshot_dimension || area.height() > Web::maximum_screenshot_dimension
+        || area.width() * area.height() > Web::maximum_tab_capture_pixels) {
+        page.cancel_screenshot(request_id);
         return;
     }
 
-    auto* previous_dom_node = dom_node->previous_sibling();
-    if (!previous_dom_node)
-        previous_dom_node = dom_node->parent();
-
-    dom_node->remove();
-
-    async_did_finish_editing_dom_node(page_id, previous_dom_node->unique_id());
+    // An explicit rectangle is in the document. Otherwise capture the visible viewport.
+    using Space = Web::HTML::LocalNavigable::ScreenshotCoordinateSpace;
+    Web::HTML::PaintConfig paint_config { .canvas_fill_rect = area };
+    navigable.render_screenshot(request_id, area.size(), paint_config, [](auto) { }, rect.has_value() ? area.location() : Gfx::IntPoint {}, rect.has_value() ? Space::Document : Space::Viewport);
 }
 
-void ConnectionFromClient::take_document_screenshot(Web::PageId page_id)
+void ConnectionFromClient::take_dom_node_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId request_id, Web::UniqueNodeID node_id)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
-        return;
+        return async_did_cancel_screenshot(request_id);
 
-    page->queue_screenshot_task({});
+    page->queue_screenshot_task(request_id, node_id);
 }
 
-void ConnectionFromClient::take_dom_node_screenshot(Web::PageId page_id, Web::UniqueNodeID node_id)
+void ConnectionFromClient::screenshot_finished(Web::PageId page_id, Compositing::ScreenshotRequestId request_id)
 {
-    auto page = this->page(page_id);
-    if (!page.has_value())
-        return;
-
-    page->queue_screenshot_task(node_id);
+    if (auto page = this->page(page_id); page.has_value())
+        page->page().screenshot_finished(request_id);
 }
 
 static void append_page_text(Web::Page& page, StringBuilder& builder)
 {
-    auto document = page.local_traversable()->active_document();
+    auto document = page.local_top_level_document();
     if (!document) {
         builder.append("(no DOM tree)"sv);
         return;
@@ -2398,40 +2093,37 @@ static void append_page_text(Web::Page& page, StringBuilder& builder)
         return;
     }
 
-    builder.append(body->inner_text());
+    builder.append(Web::HTML::get_the_text_steps(*body));
 }
 
 static void append_layout_tree(Web::Page& page, StringBuilder& builder)
 {
-    auto document = page.local_traversable()->active_document();
+    auto document = page.local_top_level_document();
     if (!document) {
         builder.append("(no DOM tree)"sv);
         return;
     }
 
-    document->update_layout(Web::DOM::UpdateLayoutReason::Debugging);
+    page.local_traversable()->update_layout_of_hosted_inclusive_descendant_documents(Web::DOM::UpdateLayoutReason::Debugging);
 
-    auto* layout_root = document->layout_node();
-    if (!layout_root) {
+    if (auto dump = Web::dump_layout_tree(*document); dump.has_value())
+        builder.append(*dump);
+    else
         builder.append("(no layout tree)"sv);
-        return;
-    }
-
-    Web::dump_tree(builder, *layout_root);
 }
 
 static void append_stacking_context_tree(Web::Page& page, StringBuilder& builder)
 {
-    auto document = page.local_traversable()->active_document();
+    auto document = page.local_top_level_document();
     if (!document) {
         builder.append("(no DOM tree)"sv);
         return;
     }
 
+    Web::Layout::ForcedReadScope read { *document };
     document->update_layout(Web::DOM::UpdateLayoutReason::Debugging);
 
-    auto* layout_root = document->layout_node();
-    if (!layout_root) {
+    if (!document->has_layout_box()) {
         builder.append("(no layout tree)"sv);
         return;
     }
@@ -2440,21 +2132,42 @@ static void append_stacking_context_tree(Web::Page& page, StringBuilder& builder
         return;
     }
 
-    document->update_paint_and_hit_testing_properties_if_needed();
-    Web::Painting::dump_stacking_context_tree(builder, *document);
+    builder.append(Web::Painting::dump_stacking_context_tree(read, *document).to_utf8());
+}
+
+static void append_display_list(Web::Page& page, StringBuilder& builder)
+{
+    auto document = page.local_top_level_document();
+    if (!document) {
+        builder.append("(no DOM tree)"sv);
+        return;
+    }
+
+    builder.append(document->dump_display_list({}).to_utf8());
 }
 
 static void append_gc_graph(StringBuilder& builder)
 {
-    auto gc_graph = Web::Bindings::main_thread_vm().heap().dump_graph();
+    auto gc_graph = GC::Heap::the().dump_graph();
     gc_graph.serialize(builder);
 }
 
-void ConnectionFromClient::request_internal_page_info(Web::PageId page_id, WebView::PageInfoType type)
+void ConnectionFromClient::describe_owners_of_visual_context_nodes(Web::PageId page_id, Vector<Web::CompositorLayerNode> nodes, IPC::Reply<u64, Vector<Web::CompositorLayerNodeOwner>> reply)
+{
+    Web::Painting::OwnersOfVisualContextNodes owners;
+    auto page = this->page(page_id);
+    if (auto document = page.has_value() && page->page().has_local_traversable() ? page->page().local_traversable()->active_document() : nullptr)
+        owners = Web::Painting::describe_owners_of_visual_context_nodes(*document, nodes);
+    else
+        owners.owners.resize(nodes.size());
+    reply(owners.structural_epoch, owners.owners);
+}
+
+void ConnectionFromClient::request_internal_page_info(Web::PageId page_id, WebView::PageInfoType type, IPC::Reply<Optional<IPC::BufferCopiedOnReceipt>> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
-        async_did_get_internal_page_info(page_id, type, {});
+        reply({});
         return;
     }
 
@@ -2476,6 +2189,192 @@ void ConnectionFromClient::request_internal_page_info(Web::PageId page_id, WebVi
         append_stacking_context_tree(page->page(), builder);
     }
 
+    if (has_flag(type, WebView::PageInfoType::DisplayList)) {
+        if (!builder.is_empty())
+            builder.append("\n"sv);
+        append_display_list(page->page(), builder);
+    }
+
+    if (has_flag(type, WebView::PageInfoType::AccessibilityTree)) {
+        if (!builder.is_empty())
+            builder.append("\n"sv);
+        auto doc = page->page().local_top_level_document();
+        if (doc) {
+            doc->update_layout(Web::DOM::UpdateLayoutReason::InspectAccessibilityTree);
+            auto nodes = doc->build_accessibility_node_data();
+
+            HashMap<i64, WebView::AccessibilityNodeData const*> node_map;
+            i64 root_id = -1;
+            for (auto const& node : nodes) {
+                node_map.set(node.id, &node);
+                if (node.parent_id == -1)
+                    root_id = node.id;
+            }
+
+            // Anchor links like <a href="#section"> resolve to the document's own URL plus a fragment — e.g.,
+            // file:///path/to/test.html#section. Dumping that absolute URL would make the test's expectations depend on
+            // the absolute path of the test source on disk — which differs from machine to machine. So, when a node's
+            // URL starts with the document's own URL (modulo fragment), strip that prefix and dump only the suffix —
+            // that is, just the fragment — so that the result is path-independent output.
+            auto document_url_no_fragment = doc->url().serialize(URL::ExcludeFragment::Yes);
+
+            Function<void(i64, int)> dump_node = [&](i64 id, int depth) {
+                auto const* node = node_map.get(id).value_or(nullptr);
+                if (!node)
+                    return;
+
+                for (int i = 0; i < depth; ++i)
+                    builder.append("  "sv);
+
+                builder.append(node->role.view());
+
+                if (!node->name.is_empty()) {
+                    builder.append(" name=\""sv);
+                    builder.append(node->name.bytes_as_string_view());
+                    builder.append("\""sv);
+                }
+
+                if (!node->details->description.is_empty()) {
+                    builder.append(" description=\""sv);
+                    builder.append(node->details->description.bytes_as_string_view());
+                    builder.append("\""sv);
+                }
+
+                if (!node->details->value.is_empty()) {
+                    builder.append(" value=\""sv);
+                    builder.append(node->details->value.bytes_as_string_view());
+                    builder.append("\""sv);
+                }
+
+                if (!node->details->url.is_empty()) {
+                    builder.append(" url=\""sv);
+                    auto url_view = node->details->url.bytes_as_string_view();
+                    if (url_view.starts_with(document_url_no_fragment))
+                        builder.append(url_view.substring_view(document_url_no_fragment.bytes_as_string_view().length()));
+                    else
+                        builder.append(url_view);
+                    builder.append("\""sv);
+                }
+
+                if (!node->details->language.is_empty()) {
+                    builder.append(" lang=\""sv);
+                    builder.append(node->details->language.bytes_as_string_view());
+                    builder.append("\""sv);
+                }
+
+                if (!node->details->keybinding.is_empty()) {
+                    builder.append(" accesskey=\""sv);
+                    builder.append(node->details->keybinding.bytes_as_string_view());
+                    builder.append("\""sv);
+                }
+
+                if (node->heading_level > 0)
+                    builder.appendff(" level={}", node->heading_level);
+                else if (node->hierarchical_level > 0)
+                    builder.appendff(" level={}", node->hierarchical_level);
+
+                if (!node->details->live.is_empty()) {
+                    builder.append(" live=\""sv);
+                    builder.append(node->details->live.bytes_as_string_view());
+                    builder.append("\""sv);
+                }
+
+                if (node->details->value_numeric.has_value()) {
+                    builder.appendff(" value={}", *node->details->value_numeric);
+                    if (node->details->value_minimum.has_value())
+                        builder.appendff(" min={}", *node->details->value_minimum);
+                    if (node->details->value_maximum.has_value())
+                        builder.appendff(" max={}", *node->details->value_maximum);
+                }
+
+                if (node->details->column_span != 1)
+                    builder.appendff(" colspan={}", node->details->column_span);
+                if (node->details->row_span != 1)
+                    builder.appendff(" rowspan={}", node->details->row_span);
+                if (node->details->cell_column_index >= 0)
+                    builder.appendff(" cell_col={}", node->details->cell_column_index);
+                if (node->details->table_row_count >= 0)
+                    builder.appendff(" rows={}", node->details->table_row_count);
+                if (node->details->table_column_count >= 0)
+                    builder.appendff(" cols={}", node->details->table_column_count);
+
+                using CheckedState = WebView::AccessibilityNodeData::CheckedState;
+                switch (node->checked_state) {
+                case CheckedState::Checked:
+                    builder.append(" checked"sv);
+                    break;
+                case CheckedState::Unchecked:
+                    builder.append(" unchecked"sv);
+                    break;
+                case CheckedState::Mixed:
+                    builder.append(" mixed"sv);
+                    break;
+                case CheckedState::NotApplicable:
+                    break;
+                }
+
+                using ExpandedState = WebView::AccessibilityNodeData::ExpandedState;
+                switch (node->expanded_state) {
+                case ExpandedState::Expanded:
+                    builder.append(" expanded"sv);
+                    break;
+                case ExpandedState::Collapsed:
+                    builder.append(" collapsed"sv);
+                    break;
+                case ExpandedState::NotApplicable:
+                    break;
+                }
+
+                if (node->is_focused)
+                    builder.append(" focused"sv);
+                if (node->is_disabled)
+                    builder.append(" disabled"sv);
+                if (node->is_selected)
+                    builder.append(" selected"sv);
+                if (node->is_editable)
+                    builder.append(" editable"sv);
+                if (auto const& range = node->details->text_control_selection_utf16; range.has_value() && range->start != range->end)
+                    builder.appendff(" selection={}-{}", range->start, range->end);
+                if (node->is_password)
+                    builder.append(" password"sv);
+                if (node->is_multi_line)
+                    builder.append(" multiline"sv);
+                if (node->is_read_only)
+                    builder.append(" readonly"sv);
+                if (node->is_required)
+                    builder.append(" required"sv);
+                if (node->is_invalid)
+                    builder.append(" invalid"sv);
+                if (node->is_multi_selectable)
+                    builder.append(" multiselectable"sv);
+                using PressedState = WebView::AccessibilityNodeData::PressedState;
+                switch (node->pressed_state) {
+                case PressedState::Pressed:
+                    builder.append(" pressed"sv);
+                    break;
+                case PressedState::NotPressed:
+                    builder.append(" unpressed"sv);
+                    break;
+                case PressedState::Mixed:
+                    builder.append(" mixed"sv);
+                    break;
+                case PressedState::NotApplicable:
+                    break;
+                }
+                if (node->is_visited)
+                    builder.append(" visited"sv);
+
+                builder.append("\n"sv);
+
+                for (auto child_id : node->child_ids)
+                    dump_node(child_id, depth + 1);
+            };
+
+            if (root_id != -1)
+                dump_node(root_id, 0);
+        }
+    }
+
     if (has_flag(type, WebView::PageInfoType::GCGraph)) {
         if (!builder.is_empty())
             builder.append("\n"sv);
@@ -2485,306 +2384,43 @@ void ConnectionFromClient::request_internal_page_info(Web::PageId page_id, WebVi
     auto buffer = MUST(Core::AnonymousBuffer::create_with_size(builder.length()));
     if (builder.length() > 0)
         memcpy(buffer.data<void>(), builder.string_view().characters_without_null_termination(), builder.length());
-    async_did_get_internal_page_info(page_id, type, buffer);
+    reply(buffer);
 }
 
-void ConnectionFromClient::get_selected_text(Web::PageId page_id, u64 request_id)
+void ConnectionFromClient::generate_text_fragment_url(Web::PageId page_id, u64 generation_id, IPC::Reply<Optional<URL::URL>> reply)
 {
-    ByteString selection;
-    if (auto page = this->page(page_id); page.has_value()) {
-        if (auto navigable = page->page().hosted_focused_navigable())
-            selection = navigable->selected_text().to_utf8().to_byte_string();
-    }
-    async_did_get_selected_text(page_id, request_id, selection);
-}
-
-static WebView::DictionaryLookupTextStyle dictionary_lookup_text_style_from_layout_node(Web::Layout::Node const& layout_node, double zoom_level)
-{
-    auto const& font = layout_node.first_available_font();
-    return {
-        .font_family = font.family().to_string(),
-        .ui_point_size = font.pixel_size() * static_cast<float>(zoom_level),
-        .weight = font.weight(),
-        .slope = font.slope(),
-    };
-}
-
-static Web::Layout::Node const* layout_node_for_dictionary_lookup(Web::DOM::Node const& node)
-{
-    for (auto const* current = &node; current; current = current->parent_or_shadow_host_node()) {
-        auto const* layout_node = current->layout_node();
-        if (layout_node && layout_node->has_style_or_parent_with_style())
-            return layout_node;
-    }
-
-    return nullptr;
-}
-
-static Optional<Gfx::IntPoint> dictionary_lookup_baseline_origin_for_range(Web::DOM::Range& range, Web::Page& page, Web::Layout::Node const& layout_node)
-{
-    auto& document = range.start_container()->document();
-    auto navigable = document.navigable();
-    if (!navigable)
-        return {};
-
-    auto to_page_viewport_point = [&](Web::CSSPixelPoint point) {
-        auto scroll_offset = navigable->viewport_scroll_offset();
-        Web::CSSPixelPoint viewport_point { point.x() - scroll_offset.x(), point.y() - scroll_offset.y() };
-        return navigable->to_page_position(viewport_point);
-    };
-
-    auto rect = range.get_bounding_client_rect();
-    if (rect->width() <= 0 || rect->height() <= 0)
-        return {};
-
-    auto const& font = layout_node.first_available_font();
-    Web::CSSPixelPoint baseline_origin {
-        Web::CSSPixels::nearest_value_for(rect->x()),
-        Web::CSSPixels::nearest_value_for(rect->y() + font.pixel_metrics().ascent),
-    };
-    return page.css_to_device_point(to_page_viewport_point(baseline_origin)).to_type<int>();
-}
-
-void ConnectionFromClient::get_selected_text_for_lookup(Web::PageId page_id, u64 request_id)
-{
-    auto page = this->page(page_id);
-    if (!page.has_value()) {
-        async_did_get_selected_text_for_lookup(page_id, request_id, {});
-        return;
-    }
-
-    auto navigable = page->page().hosted_focused_navigable();
-    auto text = navigable ? navigable->selected_text() : Utf16String {};
-    if (text.is_empty()) {
-        async_did_get_selected_text_for_lookup(page_id, request_id, {});
-        return;
-    }
-
-    auto document = navigable->active_document();
-    auto range = document ? document->get_selection()->range() : nullptr;
-    auto const* layout_node = range ? layout_node_for_dictionary_lookup(range->start_container()) : nullptr;
-    if (!layout_node && document) {
-        if (auto active_element = document->active_element())
-            layout_node = layout_node_for_dictionary_lookup(*active_element);
-    }
-
-    Optional<WebView::DictionaryLookupTextStyle> style;
-    Optional<Gfx::IntPoint> baseline_origin;
-    if (layout_node) {
-        style = dictionary_lookup_text_style_from_layout_node(*layout_node, navigable->page().client().zoom_level());
-        if (range)
-            baseline_origin = dictionary_lookup_baseline_origin_for_range(*range, page->page(), *layout_node);
-    }
-
-    async_did_get_selected_text_for_lookup(page_id, request_id, WebView::DictionaryLookup {
-                                                                    .text = text.to_utf8(),
-                                                                    .style = move(style),
-                                                                    .baseline_origin = baseline_origin,
-                                                                });
-}
-
-void ConnectionFromClient::select_word_for_dictionary_lookup(Web::PageId page_id, u64 request_id, Web::DevicePixelPoint position)
-{
-    bool selected = false;
-#if defined(AK_OS_MACOS)
+    Optional<URL::URL> generated_url;
     if (auto page = this->page(page_id); page.has_value())
-        selected = page->page().select_word_for_dictionary_lookup(position);
-#else
-    (void)position;
-#endif
-    async_did_select_word_for_dictionary_lookup(page_id, request_id, selected);
+        generated_url = page->generate_text_fragment_url(generation_id);
+    reply(generated_url);
 }
 
-void ConnectionFromClient::cut_selected_text(Web::PageId page_id, u64 request_id)
+void ConnectionFromClient::set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites)
 {
-    ByteString selection;
-    if (auto page = this->page(page_id); page.has_value()) {
-        if (auto navigable = page->page().hosted_focused_navigable())
-            selection = navigable->cut_selected_text().to_utf8().to_byte_string();
-    }
-    async_did_cut_selected_text(page_id, request_id, selection);
+    if (auto page = this->page(page_id); page.has_value())
+        page->page().set_content_blocking_policy(enabled, disabled_sites);
 }
 
-void ConnectionFromClient::select_all(Web::PageId page_id)
+void ConnectionFromClient::set_content_blockers(Optional<IPC::File> compiled_rules, u64 compiled_rules_size)
 {
-    if (auto page = this->page(page_id); page.has_value()) {
-        if (auto navigable = page->page().hosted_focused_navigable())
-            navigable->select_all();
-    }
-}
-
-void ConnectionFromClient::undo(Web::PageId page_id)
-{
-    if (auto page = this->page(page_id); page.has_value()) {
-        if (auto navigable = page->page().hosted_focused_navigable())
-            navigable->undo();
-    }
-    update_input_method_state(page_id);
-}
-
-void ConnectionFromClient::redo(Web::PageId page_id)
-{
-    if (auto page = this->page(page_id); page.has_value()) {
-        if (auto navigable = page->page().hosted_focused_navigable())
-            navigable->redo();
-    }
-    update_input_method_state(page_id);
-}
-
-void ConnectionFromClient::find_in_page(Web::PageId page_id, Utf16String query, CaseSensitivity case_sensitivity)
-{
-    auto page = this->page(page_id);
-    if (!page.has_value())
-        return;
-
-    auto result = page->page().find_in_page({ .string = query, .case_sensitivity = case_sensitivity });
-    async_did_find_in_page(page_id, result.current_match_index, result.total_match_count);
-}
-
-void ConnectionFromClient::find_in_page_next_match(Web::PageId page_id)
-{
-    auto page = this->page(page_id);
-    if (!page.has_value())
-        return;
-
-    auto result = page->page().find_in_page_next_match();
-    async_did_find_in_page(page_id, result.current_match_index, result.total_match_count);
-}
-
-void ConnectionFromClient::find_in_page_previous_match(Web::PageId page_id)
-{
-    auto page = this->page(page_id);
-    if (!page.has_value())
-        return;
-
-    auto result = page->page().find_in_page_previous_match();
-    async_did_find_in_page(page_id, result.current_match_index, result.total_match_count);
-}
-
-void ConnectionFromClient::paste(Web::PageId page_id, Utf16String text)
-{
-    if (auto page = this->page(page_id); page.has_value()) {
-        if (auto navigable = page->page().hosted_focused_navigable())
-            navigable->paste(text);
-    }
-}
-
-void ConnectionFromClient::paste_from_clipboard(Web::PageId page_id)
-{
-    if (auto page = this->page(page_id); page.has_value()) {
-        if (auto navigable = page->page().hosted_focused_navigable())
-            navigable->paste_from_clipboard();
-    }
-}
-
-void ConnectionFromClient::set_marked_text_from_input_method(Web::PageId page_id, Utf16String text)
-{
-    if (auto page = this->page(page_id); page.has_value()) {
-        if (auto navigable = page->page().hosted_focused_navigable())
-            navigable->set_marked_text_from_input_method(text);
-    }
-    update_input_method_state(page_id);
-}
-
-void ConnectionFromClient::commit_text_from_input_method(Web::PageId page_id, Utf16String text, i32 replacement_start, i32 replacement_length)
-{
-    if (auto page = this->page(page_id); page.has_value()) {
-        if (auto navigable = page->page().hosted_focused_navigable())
-            navigable->commit_text_from_input_method(text, replacement_start, replacement_length);
-    }
-    update_input_method_state(page_id);
-}
-
-void ConnectionFromClient::unmark_text_from_input_method(Web::PageId page_id)
-{
-    if (auto page = this->page(page_id); page.has_value()) {
-        if (auto navigable = page->page().hosted_focused_navigable())
-            navigable->unmark_text_from_input_method();
-    }
-    update_input_method_state(page_id);
-}
-
-static constexpr size_t maximum_input_method_surrounding_text_length = 1024;
-
-void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
-{
-    auto page = this->page(page_id);
-    if (!page.has_value())
-        return;
-
-    // Push the updated input state to the UI, so platform input methods can place their overlays. We deliberately
-    // push this asynchronously instead of answering a synchronous request from inside a UI-side text-input callback.
-    // Blocking there re-enters the run loop and can deadlock input-method server <-> UI <-> WebContent message flow.
-    Optional<Web::DevicePixelRect> caret_rect;
-    bool is_enabled = false;
-    i32 cursor_position = 0;
-    i32 anchor_position = 0;
-    Utf16String text_before_cursor;
-    Utf16String text_after_cursor;
-
-    auto navigable = page->page().hosted_focused_navigable();
-    if (auto document = navigable ? navigable->active_document() : nullptr) {
-        if (auto rect = document->current_caret_rect(); rect.has_value())
-            caret_rect = page->page().enclosing_device_rect(*rect);
-
-        if (auto const* text_control = as_if<Web::HTML::FormAssociatedTextControlElement>(document->focused_area().ptr())) {
-            if (text_control->selection_start_binding().has_value()) {
-                auto value = text_control->relevant_value();
-                auto selection_start = text_control->selection_start();
-                auto selection_end = text_control->selection_end();
-                auto cursor = text_control->selection_direction_state() == Web::HTML::SelectionDirection::Backward ? selection_start : selection_end;
-                auto anchor = cursor == selection_start ? selection_end : selection_start;
-                auto value_length = value.length_in_code_units();
-                auto text_before_start = cursor > maximum_input_method_surrounding_text_length ? cursor - maximum_input_method_surrounding_text_length : 0;
-                auto text_after_length = min(value_length - cursor, maximum_input_method_surrounding_text_length);
-
-                auto const& html_element = text_control->text_control_to_html_element();
-                if (auto const* input_element = as_if<Web::HTML::HTMLInputElement>(html_element))
-                    is_enabled = input_element->is_mutable();
-                else if (auto const* text_area_element = as_if<Web::HTML::HTMLTextAreaElement>(html_element))
-                    is_enabled = text_area_element->is_mutable();
-
-                cursor_position = AK::clamp_to<i32>(cursor);
-                anchor_position = AK::clamp_to<i32>(anchor);
-                text_before_cursor = Utf16String::from_utf16(value.substring_view(text_before_start, cursor - text_before_start));
-                text_after_cursor = Utf16String::from_utf16(value.substring_view(cursor, text_after_length));
-            }
-        } else if (auto focused_area = document->focused_area(); focused_area && focused_area->is_editable_or_editing_host()) {
-            // The focused area is contenteditable, or a document with designMode enabled. Qt answers Qt::ImEnabled from
-            // this. While it's false, no composition begins: A dead key would be dropped before the engine ever saw it.
-            is_enabled = true;
-
-            // Approximate the surrounding text as the contents of the Text node containing the selection focus. This
-            // reports exactly the text a replacement request can reach. With the caret between elements, an empty
-            // context is reported: Composition still works — but the input method just gets no surrounding text.
-            if (auto selection = document->get_selection()) {
-                if (auto const* text_node = as_if<Web::DOM::Text>(selection->focus_node().ptr())) {
-                    auto const& data = text_node->data();
-                    auto data_length = data.length_in_code_units();
-                    auto cursor = min(static_cast<size_t>(selection->focus_offset()), data_length);
-                    auto anchor = selection->anchor_node() == selection->focus_node()
-                        ? min(static_cast<size_t>(selection->anchor_offset()), data_length)
-                        : cursor;
-                    auto text_before_start = cursor > maximum_input_method_surrounding_text_length ? cursor - maximum_input_method_surrounding_text_length : 0;
-                    auto text_after_length = min(data_length - cursor, maximum_input_method_surrounding_text_length);
-
-                    cursor_position = AK::clamp_to<i32>(cursor);
-                    anchor_position = AK::clamp_to<i32>(anchor);
-                    text_before_cursor = Utf16String::from_utf16(data.substring_view(text_before_start, cursor - text_before_start));
-                    text_after_cursor = Utf16String::from_utf16(data.substring_view(cursor, text_after_length));
-                }
-            }
+    // No file stands for no rules.
+    Core::ImmutableBytes compiled_rules_bytes;
+    if (compiled_rules.has_value()) {
+        if (compiled_rules_size == 0 || compiled_rules_size > NumericLimits<size_t>::max()) {
+            dbgln("Refusing invalid content blocker rules size {}", compiled_rules_size);
+            return;
         }
+        auto mapping = Core::MappedFile::map_from_shared_memory(compiled_rules->take_handle(), "content blocker rules"sv, static_cast<size_t>(compiled_rules_size));
+        if (mapping.is_error()) {
+            dbgln("Failed to map content blocker rules: {}", mapping.error());
+            return;
+        }
+        compiled_rules_bytes = Core::ImmutableBytes::adopt_mapped_file(mapping.release_value());
     }
 
-    async_did_update_input_method_state(page_id, caret_rect, is_enabled, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor));
-}
-
-void ConnectionFromClient::set_content_blockers(Core::AnonymousBuffer patterns_buffer)
-{
     auto& blocker = Web::ContentBlocker::the();
     auto had_cosmetic_rules = blocker.has_cosmetic_rules();
-    auto result = blocker.set_rules_from_bytes(patterns_buffer.bytes());
+    auto result = blocker.set_compiled_rules(move(compiled_rules_bytes));
     if (result.is_error()) {
         dbgln("Failed to set content blockers: {}", result.error());
         return;
@@ -2794,9 +2430,65 @@ void ConnectionFromClient::set_content_blockers(Core::AnonymousBuffer patterns_b
         m_page_host->invalidate_user_style();
 }
 
-void ConnectionFromClient::set_autoplay_settings(Web::PageId, Web::HTML::AutoplayPolicy policy, Vector<Utf16String> allowlist)
+// NB: Extensions see a request only once it reaches RequestServer. The memory cache serves and stores no response for a
+//     URL whose requests a webRequest listener of an extension may see, so that the listener sees each of them, and
+//     the cache keeps nothing that a listener changed.
+class URLsThatExtensionsObserve final : public Web::Fetch::Fetching::URLSet {
+public:
+    // NB: Patterns that are not valid name every URL, so that no request that a listener may see comes from the cache.
+    explicit URLsThatExtensionsObserve(RefPtr<Web::WebExtensions::MatchPatternSet> patterns)
+        : m_patterns(move(patterns))
+    {
+    }
+
+    virtual bool contains(URL::URL const& url) const override { return !m_patterns || m_patterns->matches(url); }
+
+private:
+    RefPtr<Web::WebExtensions::MatchPatternSet> m_patterns;
+};
+
+void ConnectionFromClient::set_urls_that_extensions_observe(Vector<String> patterns)
 {
-    Web::HTML::AutoplaySettings::the().set_policy(policy, allowlist);
+    RefPtr<Web::Fetch::Fetching::URLSet const> urls;
+    if (!patterns.is_empty())
+        urls = adopt_ref(*new URLsThatExtensionsObserve(Web::WebExtensions::MatchPatternSet::create(patterns)));
+    Web::Fetch::Fetching::set_urls_that_bypass_http_memory_cache(move(urls));
+}
+
+void ConnectionFromClient::set_force_dark_settings(Web::PageId page_id, bool enabled, HashMap<String, bool> per_host)
+{
+    if (auto page = this->page(page_id); page.has_value() && page->page().has_local_traversable())
+        page->page().local_traversable()->set_force_dark_settings(enabled, move(per_host));
+}
+
+void ConnectionFromClient::set_force_dark_for_local_roots(Web::PageId page_id, bool enabled)
+{
+    if (auto page = this->page(page_id); page.has_value() && !page->page().has_local_traversable())
+        page->page().set_force_dark_for_local_roots(enabled);
+}
+
+void ConnectionFromClient::set_autoplay_settings(Web::PageId, Web::HTML::AutoplayPolicy policy, OrderedHashMap<String, Web::HTML::AutoplayPolicy> site_policies)
+{
+    Web::Page::set_autoplay_settings(policy, site_policies);
+}
+
+void ConnectionFromClient::render_svg_icon(Web::PageId page_id, Core::AnonymousBuffer data, Gfx::IntSize size, Web::CSS::PreferredColorScheme color_scheme, IPC::Reply<Optional<Gfx::ShareableBitmap>> reply)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value() || !data.is_valid()) {
+        reply({});
+        return;
+    }
+    m_page_host->ensure_compositor_host();
+    page->set_preferred_color_scheme(color_scheme);
+    Web::SVG::render_svg_icon(page->page(), data.bytes(), size, color_scheme)
+        ->when_resolved([reply = move(reply)](RefPtr<Gfx::Bitmap const> const& bitmap) {
+            auto result = bitmap ? bitmap->to_shareable_bitmap() : Gfx::ShareableBitmap {};
+            if (result.is_valid())
+                reply(result);
+            else
+                reply({});
+        });
 }
 
 void ConnectionFromClient::set_preferred_color_scheme(Web::PageId page_id, Web::CSS::PreferredColorScheme color_scheme)
@@ -2823,7 +2515,7 @@ void ConnectionFromClient::set_preferred_languages(Web::PageId, Vector<String> p
     // object global return a new set of language tags, the user agent must queue a global task on the DOM manipulation
     // task source given global to fire an event named languagechange at global, and wait until that task begins to be
     // executed before actually returning a new value.
-    Web::ResourceLoader::the().set_preferred_languages(move(preferred_languages));
+    Web::update_loader_config([&](auto& config) { config.preferred_languages = move(preferred_languages); });
 }
 
 void ConnectionFromClient::set_browsing_behavior(Web::PageId page_id, WebView::BrowsingBehavior browsing_behavior)
@@ -2834,27 +2526,14 @@ void ConnectionFromClient::set_browsing_behavior(Web::PageId page_id, WebView::B
     }
 }
 
-void ConnectionFromClient::consume_user_activation(Web::PageId page_id, Web::HTML::UserActivationConsumption consumption)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        Web::HTML::Window::consume_user_activation_of_windows_hosted_by(page->page(), consumption);
-}
-
 void ConnectionFromClient::set_enable_global_privacy_control(Web::PageId, bool enable)
 {
-    Web::ResourceLoader::the().set_enable_global_privacy_control(enable);
+    Web::update_loader_config([&](auto& config) { config.enable_global_privacy_control = enable; });
 }
 
-void ConnectionFromClient::set_geolocation_emulated_position(Web::PageId page_id, WebView::GeolocationPositionData position, Optional<u16> error_code)
+void ConnectionFromClient::set_network_prediction_enabled(Web::PageId, bool enabled)
 {
-    if (auto page = this->page(page_id); page.has_value())
-        page->set_geolocation_emulated_position(position, error_code);
-}
-
-void ConnectionFromClient::geolocation_position_response(Web::PageId page_id, u64 request_id, WebView::GeolocationPositionData position, Optional<u16> error_code)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->geolocation_position_response(request_id, position, error_code);
+    Web::update_loader_config([&](auto& config) { config.network_prediction_enabled = enabled; });
 }
 
 void ConnectionFromClient::set_has_focus(Web::PageId page_id, bool has_focus)
@@ -2869,10 +2548,22 @@ void ConnectionFromClient::set_focused_navigable(Web::PageId page_id, Web::HTML:
         page->page().focused_navigable_changed_in_another_page(navigable_id);
 }
 
-void ConnectionFromClient::set_is_scripting_enabled(Web::PageId page_id, bool is_scripting_enabled)
+void ConnectionFromClient::set_top_level_traversable_is_closable_by_script(Web::PageId page_id, bool closable)
 {
     if (auto page = this->page(page_id); page.has_value())
-        page->set_is_scripting_enabled(is_scripting_enabled);
+        page->page().set_top_level_traversable_is_closable_by_script(closable);
+}
+
+void ConnectionFromClient::set_page_is_never_rendered(Web::PageId page_id, bool is_never_rendered)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->page().set_is_never_rendered(is_never_rendered);
+}
+
+void ConnectionFromClient::set_extension_view(Web::PageId page_id, Web::WebExtensions::ExtensionViewType type, Optional<u64> tab_id, Optional<u64> window_id)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->page().set_extension_view(type, tab_id, window_id);
 }
 
 void ConnectionFromClient::set_zoom_level(Web::PageId page_id, double zoom_level)
@@ -2887,6 +2578,18 @@ void ConnectionFromClient::set_maximum_frames_per_second(Web::PageId page_id, do
         page->set_maximum_frames_per_second(maximum_frames_per_second);
 }
 
+void ConnectionFromClient::set_screen_shows_high_dynamic_range(Web::PageId page_id, bool screen_shows_high_dynamic_range)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->set_screen_shows_high_dynamic_range(screen_shows_high_dynamic_range);
+}
+
+void ConnectionFromClient::set_frame_rate_capped(Web::PageId page_id, bool capped)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->set_frame_rate_capped(capped);
+}
+
 void ConnectionFromClient::set_window_position(Web::PageId page_id, Web::DevicePixelPoint position)
 {
     if (auto page = this->page(page_id); page.has_value())
@@ -2899,30 +2602,65 @@ void ConnectionFromClient::set_window_size(Web::PageId page_id, Web::DevicePixel
         page->set_window_size(size);
 }
 
-void ConnectionFromClient::did_complete_window_rect_request(Web::PageId page_id, u64 completion_id)
+void ConnectionFromClient::set_hosted_extension(String uuid, String bootstrap_json)
 {
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().did_complete_window_rect_request(completion_id);
+    Web::WebExtensions::set_hosted_extension(move(uuid), move(bootstrap_json));
 }
 
-void ConnectionFromClient::handle_file_return(Web::PageId, i32 error, Optional<IPC::File> file, i32 request_id)
+void ConnectionFromClient::extension_did_unload(u64 extension_load_serial, bool hosted)
 {
-    auto file_request = m_requested_files.take(request_id);
-
-    VERIFY(file_request.has_value());
-    VERIFY(file_request.value().on_file_request_finish);
-
-    file_request.value().on_file_request_finish(error != 0 ? Error::from_errno(error) : ErrorOr<i32> { file->take_fd() });
+    Web::WebExtensions::cancel_declared_content_scripts(extension_load_serial);
+    Web::WebExtensions::revoke_content_script_page_access(extension_load_serial);
+    if (hosted)
+        Web::WebExtensions::hosted_extension_did_unload();
 }
 
-void ConnectionFromClient::request_file(Web::PageId page_id, Web::FileRequest file_request)
+void ConnectionFromClient::deliver_extension_event(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 token, String event_name, String arguments_json)
 {
-    i32 const id = last_id++;
+    if (!Web::WebExtensions::deliver_event(document_id, content_script_extension_uuid, token, move(event_name), move(arguments_json)) && token != 0)
+        async_did_reply_to_extension_event(page_id, document_id, move(content_script_extension_uuid), token, false, false, {}, {});
+}
 
-    auto path = file_request.path();
-    m_requested_files.set(id, move(file_request));
+void ConnectionFromClient::deliver_extension_web_request_event(Web::PageId page_id, Web::HTML::CrossProcessId document_id, u64 token, String event_name, String arguments_json, bool is_request_of_this_process)
+{
+    auto request_of_this_process = is_request_of_this_process ? Web::WebExtensions::RequestOfThisProcess::Yes : Web::WebExtensions::RequestOfThisProcess::No;
+    if (!Web::WebExtensions::deliver_event(document_id, {}, token, move(event_name), move(arguments_json), request_of_this_process) && token != 0)
+        async_did_reply_to_extension_event(page_id, document_id, {}, token, false, false, {}, {});
+}
 
-    async_did_request_file(page_id, path, id);
+void ConnectionFromClient::deliver_extension_response_filter_data(Web::PageId, Web::HTML::CrossProcessId document_id, u64 filter_id, ByteBuffer data)
+{
+    Web::WebExtensions::deliver_response_filter_data(document_id, filter_id, data);
+}
+
+void ConnectionFromClient::end_extension_response_filter(Web::PageId, Web::HTML::CrossProcessId document_id, u64 filter_id, Optional<String> error)
+{
+    Web::WebExtensions::end_response_filter(document_id, filter_id, error);
+}
+
+// NB: The answer goes out once the process handles the message, which it cannot while a script runs for ever.
+void ConnectionFromClient::check_responsiveness(Web::PageId, IPC::Reply<> reply)
+{
+    reply();
+}
+
+void ConnectionFromClient::retire_extension_event(Web::PageId, Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 token)
+{
+    Web::WebExtensions::retire_event(document_id, content_script_extension_uuid, token);
+}
+
+void ConnectionFromClient::inject_extension_content(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id, Web::WebExtensions::ContentInjection injection, IPC::Reply<Web::WebExtensions::ContentInjectionOutcome, Optional<String>> reply)
+{
+    auto page = this->page(page_id);
+    auto* navigable = page.has_value() ? as_if<Web::HTML::LocalNavigable>(page->page().navigable_with_id(navigable_id).ptr()) : nullptr;
+    auto document = navigable ? navigable->active_document() : nullptr;
+    if (!document || document->id() != document_id) {
+        reply(Web::WebExtensions::ContentInjectionOutcome::DocumentWentAway, {});
+        return;
+    }
+    auto injection_id = m_next_extension_content_injection_id++;
+    reply.on_cancelled([injection_id] { Web::WebExtensions::cancel_injection(injection_id); });
+    Web::WebExtensions::inject_content(*document, injection_id, move(injection), move(reply));
 }
 
 void ConnectionFromClient::blob_url_entry_removed(Utf16String url)
@@ -2960,24 +2698,46 @@ void ConnectionFromClient::update_visibility_state(Web::PageId page_id, Web::HTM
 
     // 2. Queue a global task on the user interaction task source given document's relevant global object
     //    to update the visibility state of document with newState.
-    Web::HTML::queue_global_task(Web::HTML::Task::Source::UserInteraction, Web::HTML::relevant_global_object(*document), GC::create_function(GC::Heap::the(), [visibility_state, document] {
-        document->update_the_visibility_state(visibility_state);
+    Web::HTML::queue_global_task(Web::HTML::Task::Source::UserInteraction, Web::HTML::relevant_settings_object(*document), GC::create_function(GC::Heap::the(), GC::captures(visibility_state, document), [](auto& visibility_state, auto& document) {
+        document->page().update_visibility_state(*document, visibility_state);
     }));
 }
 
 void ConnectionFromClient::reset_zoom(Web::PageId page_id)
 {
-    if (auto page = this->page(page_id); page.has_value())
+    if (auto page = this->page(page_id); page.has_value() && page->page().has_local_traversable())
         page->page().local_traversable()->reset_zoom();
 }
 
-void ConnectionFromClient::js_console_input(Web::PageId page_id, String js_source)
+void ConnectionFromClient::js_console_input(Web::PageId page_id, String js_source, IPC::Reply<WebView::DebuggerValue> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
         return;
 
-    page->js_console_input(js_source);
+    if (auto result = page->js_console_input(js_source); result.has_value())
+        reply(*result);
+}
+
+void ConnectionFromClient::evaluate_console_input(Web::PageId page_id, String source, IPC::Reply<WebView::DebuggerEvaluationResult> reply)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value())
+        return;
+
+    page->evaluate_console_input(source, [reply = move(reply)](auto result) { reply(move(result)); });
+}
+
+void ConnectionFromClient::complete_js_console_input(Web::PageId page_id, String input, IPC::Reply<Optional<Vector<String>>, String> reply)
+{
+    auto page = this->page(page_id);
+    auto completion = page.has_value() ? page->complete_js_console_input(input) : OptionalNone {};
+    if (!completion.has_value()) {
+        reply(OptionalNone {}, String {});
+        return;
+    }
+
+    reply(move(completion->matches), move(completion->match_prop));
 }
 
 void ConnectionFromClient::run_javascript(Web::PageId page_id, String js_source)
@@ -2986,139 +2746,136 @@ void ConnectionFromClient::run_javascript(Web::PageId page_id, String js_source)
         page->run_javascript(js_source);
 }
 
-void ConnectionFromClient::did_open_dialog_in_another_process(Web::PageId page_id, Web::Page::PendingDialog dialog, Utf16String message)
+void ConnectionFromClient::copy_context_menu_image(Web::PageId page_id)
 {
     if (auto page = this->page(page_id); page.has_value())
-        page->page().did_open_dialog_in_another_process(dialog, message);
+        page->page().copy_context_menu_image();
 }
 
-void ConnectionFromClient::alert_closed(Web::PageId page_id)
+void ConnectionFromClient::set_system_time_zone(Utf16String time_zone)
 {
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().alert_closed();
-}
-
-void ConnectionFromClient::confirm_closed(Web::PageId page_id, bool accepted)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().confirm_closed(accepted);
-}
-
-void ConnectionFromClient::prompt_closed(Web::PageId page_id, Optional<Utf16String> response)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().prompt_closed(move(response));
-}
-
-void ConnectionFromClient::color_picker_update(Web::PageId page_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().color_picker_update(picked_color, state);
-}
-
-void ConnectionFromClient::file_picker_closed(Web::PageId page_id, Vector<Web::HTML::SelectedFile> selected_files)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().file_picker_closed(selected_files);
-}
-
-void ConnectionFromClient::select_dropdown_closed(Web::PageId page_id, Optional<u32> selected_item_id)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().select_dropdown_closed(selected_item_id);
-}
-
-void ConnectionFromClient::retrieved_clipboard_entries(Web::PageId page_id, u64 request_id, Vector<Web::Clipboard::SystemClipboardItem> items)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().retrieved_clipboard_entries(request_id, move(items));
-}
-
-void ConnectionFromClient::did_delete_all_cookies(Web::PageId page_id, u64 request_id)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->did_delete_all_cookies(request_id);
-}
-
-void ConnectionFromClient::toggle_media_play_state(Web::PageId page_id)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().toggle_media_play_state();
-}
-
-void ConnectionFromClient::toggle_media_mute_state(Web::PageId page_id)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().toggle_media_mute_state();
-}
-
-void ConnectionFromClient::toggle_media_loop_state(Web::PageId page_id)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().toggle_media_loop_state();
-}
-
-void ConnectionFromClient::toggle_media_fullscreen_state(Web::PageId page_id)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().toggle_media_fullscreen_state();
-}
-
-void ConnectionFromClient::toggle_media_controls_state(Web::PageId page_id)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().toggle_media_controls_state();
-}
-
-void ConnectionFromClient::set_page_mute_state(Web::PageId page_id, Web::HTML::MuteState mute_state)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().set_page_mute_state(mute_state);
-}
-
-void ConnectionFromClient::set_user_style(Web::PageId page_id, String source)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().set_user_style(Utf16String::from_utf8(source));
-}
-
-void ConnectionFromClient::system_time_zone_changed()
-{
-    JS::clear_system_time_zone_cache();
-    Unicode::clear_system_time_zone_cache();
+    if (auto result = Unicode::set_current_time_zone(time_zone); result.is_error())
+        dbgln("Failed to set the system time zone to {}: {}", time_zone, result.error());
+    Web::Bindings::clear_javascript_system_time_zone_cache();
 }
 
 void ConnectionFromClient::set_system_font_family(String family)
 {
-    Web::Platform::FontPlugin::the().set_system_font_family(FlyString { family });
+    Web::Platform::FontPlugin::set_system_font_family(Utf16FlyString::from_utf8(family));
 }
 
-void ConnectionFromClient::set_document_cookie_version_buffer(Web::PageId page_id, Core::AnonymousBuffer document_cookie_version_buffer)
+void ConnectionFromClient::set_gamepad_state_buffer(Web::Gamepad::GamepadStateBuffer gamepad_state_buffer)
 {
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().client().page_did_receive_document_cookie_version_buffer(move(document_cookie_version_buffer));
+    Web::Gamepad::GamepadRegistry::the().set_shared_state_buffer(move(gamepad_state_buffer));
 }
 
-void ConnectionFromClient::set_document_cookie_version_index(Web::PageId page_id, i64 document_id, Core::SharedVersionIndex document_index)
+void ConnectionFromClient::gamepad_connected(Web::Gamepad::GamepadDescription description)
 {
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().client().page_did_receive_document_cookie_version_index(document_id, document_index);
+    dispatch_gamepad_change_event(Web::Gamepad::GamepadConnectedEvent { move(description) });
+    dispatch_changed_gamepad_states();
 }
 
-void ConnectionFromClient::cookies_changed(Web::PageId page_id, Vector<HTTP::Cookie::Cookie> cookies)
+void ConnectionFromClient::gamepad_disconnected(Web::Gamepad::GamepadHandle handle)
 {
-    if (auto page = this->page(page_id); page.has_value()) {
-        auto window = page->page().local_traversable()->active_window();
-        if (!window)
-            return;
+    dispatch_gamepad_change_event(Web::Gamepad::GamepadDisconnectedEvent { handle });
+}
 
-        window->cookie_store()->process_cookie_changes(Web::HTML::relevant_global_object(*window), move(cookies));
+void ConnectionFromClient::gamepad_states_changed()
+{
+    dispatch_changed_gamepad_states();
+}
+
+void ConnectionFromClient::dispatch_gamepad_change_event(Web::Gamepad::GamepadChangeEvent const& event)
+{
+    auto& registry = Web::Gamepad::GamepadRegistry::the();
+    event.visit(
+        [&](Web::Gamepad::GamepadConnectedEvent const& connected_event) {
+            registry.gamepad_connected(connected_event.description);
+            m_page_host->for_each_page([&](PageClient& page) {
+                Web::Gamepad::handle_gamepad_connected(page.page(), connected_event.description);
+            });
+        },
+        [&](Web::Gamepad::GamepadDisconnectedEvent const& disconnected_event) {
+            registry.gamepad_disconnected(disconnected_event.handle);
+            m_page_host->for_each_page([&](PageClient& page) {
+                Web::Gamepad::handle_gamepad_disconnected(page.page(), disconnected_event.handle);
+            });
+        });
+}
+
+void ConnectionFromClient::dispatch_changed_gamepad_states()
+{
+    for (auto const& state : Web::Gamepad::GamepadRegistry::the().take_changed_shared_states()) {
+        m_page_host->for_each_page([&](PageClient& page) {
+            Web::Gamepad::handle_gamepad_updated(page.page(), state);
+        });
     }
+}
+
+void ConnectionFromClient::pump_and_dispatch_gamepad_events()
+{
+    auto* test_connection = this->test_connection();
+    if (!test_connection)
+        return;
+
+    auto response = test_connection->send_sync_but_allow_failure<Messages::WebContentTestClient::PumpGamepadEvents>();
+    if (!response)
+        return;
+    for (auto const& event : response->take_events())
+        dispatch_gamepad_change_event(event);
+    dispatch_changed_gamepad_states();
 }
 
 void ConnectionFromClient::broadcast_channel_message(Web::HTML::BroadcastChannelMessage message)
 {
-    Web::HTML::BroadcastChannel::deliver_message_locally(message);
+    Web::HTML::deliver_broadcast_channel_message_locally(move(message));
+}
+
+void ConnectionFromClient::web_lock_notice(Web::WebLocks::LockNotice notice)
+{
+    Web::WebLocks::deliver_lock_notice(move(notice));
+}
+
+void ConnectionFromClient::service_worker_registration_state_changed(u64 registration_id, Web::ServiceWorker::ServiceWorkerRegistrationSlot target, Optional<Web::ServiceWorker::ServiceWorkerDescriptor> source)
+{
+    Web::ServiceWorker::service_worker_registration_state_changed(registration_id, target, move(source));
+}
+
+void ConnectionFromClient::service_worker_update_found(u64 registration_id)
+{
+    Web::ServiceWorker::service_worker_update_found(registration_id);
+}
+
+void ConnectionFromClient::service_worker_registration_update_via_cache_changed(u64 registration_id, Web::ServiceWorker::ServiceWorkerUpdateViaCache update_via_cache)
+{
+    Web::ServiceWorker::service_worker_registration_update_via_cache_changed(registration_id, update_via_cache);
+}
+
+void ConnectionFromClient::request_service_worker_client_snapshots(Vector<Web::HTML::EnvironmentId> client_ids, IPC::Reply<Vector<Web::ServiceWorker::ServiceWorkerClientSnapshot>> reply)
+{
+    reply(Web::ServiceWorker::service_worker_client_snapshots(client_ids));
+}
+
+void ConnectionFromClient::navigate_service_worker_client(Web::HTML::EnvironmentId client_id, URL::URL url, IPC::Reply<Optional<Web::ServiceWorker::ServiceWorkerJobError>, Optional<Utf16String>> reply)
+{
+    Web::ServiceWorker::navigate_window_client(client_id, url, GC::create_function(GC::Heap::the(), GC::captures(move(reply)), [](auto& reply, Optional<Web::ServiceWorker::ServiceWorkerJobError> error, Optional<Utf16String> started_navigation_id) {
+        reply(error, started_navigation_id);
+    }));
+}
+
+void ConnectionFromClient::service_worker_message_to_client(Web::HTML::EnvironmentId client_id, Web::ServiceWorker::ServiceWorkerDescriptor source, URL::Origin origin, Web::HTML::SerializedTransferRecord message)
+{
+    Web::ServiceWorker::service_worker_message_to_client(client_id, move(source), origin, move(message));
+}
+
+void ConnectionFromClient::service_worker_state_changed(Web::ServiceWorker::ServiceWorkerDescriptor worker)
+{
+    Web::ServiceWorker::service_worker_state_changed(move(worker));
+}
+
+void ConnectionFromClient::service_worker_controller_changed(Web::HTML::EnvironmentId client_id, Web::ServiceWorker::ServiceWorkerDescriptor controller)
+{
+    Web::ServiceWorker::service_worker_controller_changed(client_id, move(controller));
 }
 
 void ConnectionFromClient::did_worker_agent_fail_loading_script(Web::HTML::WorkerAgentOwnerToken owner_token)
@@ -3126,9 +2883,9 @@ void ConnectionFromClient::did_worker_agent_fail_loading_script(Web::HTML::Worke
     Web::HTML::WorkerAgentParent::did_fail_loading_worker_script(owner_token);
 }
 
-void ConnectionFromClient::did_worker_agent_report_exception(Web::HTML::WorkerAgentOwnerToken owner_token, Utf16String message, Utf16String filename, u32 lineno, u32 colno)
+void ConnectionFromClient::did_worker_agent_report_content_security_policy_violation(Web::HTML::WorkerAgentOwnerToken owner_token, u64 policy_index, String effective_directive, URL::URL resource)
 {
-    Web::HTML::WorkerAgentParent::did_report_worker_exception(owner_token, move(message), move(filename), lineno, colno);
+    Web::HTML::WorkerAgentParent::did_report_content_security_policy_violation(owner_token, policy_index, move(effective_directive), move(resource));
 }
 
 void ConnectionFromClient::did_worker_agent_close(Web::HTML::WorkerAgentOwnerToken owner_token)
@@ -3141,26 +2898,28 @@ void ConnectionFromClient::did_worker_agent_die(Web::HTML::WorkerAgentOwnerToken
     Web::HTML::WorkerAgentParent::did_worker_agent_die(owner_token);
 }
 
-// https://html.spec.whatwg.org/multipage/speculative-loading.html#nav-traversal-ui:close-a-top-level-traversable
-void ConnectionFromClient::request_close(Web::PageId page_id)
-{
-    // Browser user agents should offer users the ability to arbitrarily close any top-level traversable in their top-level traversable set.
-    // For example, by clicking a "close tab" button.
-    if (auto page = this->page(page_id); page.has_value())
-        as<Web::HTML::LocalTraversableNavigable>(*page->page().top_level_traversable()).close_top_level_traversable();
-}
-
-void ConnectionFromClient::force_close(Web::PageId page_id)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        as<Web::HTML::LocalTraversableNavigable>(*page->page().top_level_traversable()).close_top_level_traversable(Web::HTML::LocalTraversableNavigable::PromptToUnload::No);
-}
-
-void ConnectionFromClient::exit_fullscreen(Web::PageId page_id)
+void ConnectionFromClient::traversable_close_requested(Web::PageId page_id)
 {
     if (auto page = this->page(page_id); page.has_value()) {
-        Web::HTML::TemporaryExecutionContext context(page->page().local_traversable()->active_document()->relevant_settings_object(), Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-        page->page().local_traversable()->active_document()->fully_exit_fullscreen();
+        // NB: The page can have stopped hosting the traversable before it hears of this.
+        if (auto* traversable = as_if<Web::HTML::LocalTraversableNavigable>(page->page().top_level_traversable().ptr()))
+            traversable->set_closing(true);
+    }
+}
+
+void ConnectionFromClient::traversable_close_canceled(Web::PageId page_id)
+{
+    if (auto page = this->page(page_id); page.has_value()) {
+        if (auto* traversable = as_if<Web::HTML::LocalTraversableNavigable>(page->page().top_level_traversable().ptr()))
+            traversable->did_cancel_close();
+    }
+}
+
+void ConnectionFromClient::set_offers_to_trust_certificates(Web::PageId page_id, bool self_signed, bool invalid)
+{
+    if (auto page = this->page(page_id); page.has_value()) {
+        page->page().set_offers_to_trust_self_signed_certificates(self_signed);
+        page->page().set_offers_to_trust_invalid_certificates(invalid);
     }
 }
 

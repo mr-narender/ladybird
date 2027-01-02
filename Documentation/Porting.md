@@ -13,26 +13,22 @@ There are two types of ports that can be made to Ladybird:
 
 ### UI Ports
 
-There are currently two supported UI ports:
+There is currently one supported UI port:
 
-* [Android UI](https://developer.android.com/develop/ui) - The native UI on Android.
-* [Qt](https://doc.qt.io/qt-6/) - The UI used on all other platforms.
+* [Qt](https://doc.qt.io/qt-6/) - The UI used on all platforms.
 
 ### Platform Ports
 
-There are currently two supported platform ports:
+There are currently three supported platform ports:
 
 - GNU/Linux: The Linux platform port that may work on other POSIX platforms
 - macOS: The macOS platform port
+- Windows: The native Windows platform port
 
 Many other POSIX desktop platforms are known to work, or have worked in the past, but are not officially supported.
 Among others, these include Alpine Linux, FreeBSD, OpenBSD, and Haiku. Support for these systems is community-driven,
 meaning there is no regular CI to ensure that each master branch commit maintains their functionality.
 Contributions to restore or improve compatibility are welcome!
-
-There is currently one in progress platform port:
-
-- Android: The Android platform port, using the Android SDK/NDK directly.
 
 ## Porting Steps
 
@@ -41,8 +37,9 @@ There is currently one in progress platform port:
 UI ports mostly concern themselves with the UI layer. This means the main Ladybird process, using LibWebView.
 
 To create a new Ladybird UI, you will need to implement a new `WebView::ViewImplementation` subclass.
-ViewImplementation is the main interface between the UI process and WebContent processes. It is expected that each tab
-of the browser will have its own WebContent process. This is all managed by the WebView layer.
+ViewImplementation is the main interface between the UI process and WebContent processes. A tab may have documents in
+several WebContent processes, because documents from different sites are kept apart. This is all managed by the WebView
+layer.
 
 Each UI port must also subclass `WebView::Application` to add any UI-specific command-line flags.
 
@@ -69,14 +66,13 @@ so  any platform that supports Unix domain sockets should be able to use the IPC
 
 ### Windows
 
-Over the years excitement about a native Windows port has waxed and waned. The main issue is that Ladybird is built on
-top of LibCore, which is a POSIX abstraction. Windows is not POSIX, and so a Windows port requires a significant amount
-of effort to implement.
+Ladybird is built on top of LibCore, which is a POSIX abstraction. Windows is not POSIX, and so the Windows port needs
+its own implementation of much of the platform-specific code.
 
-To limit the scope of the work, we have decided that a Windows port will need the following properties:
+To limit the scope of the work, we have decided that the Windows port will have the following properties:
 
 - Target x86_64-windows-msvc and arm64-windows-msvc only. We are not interested in accepting patches to make MinGW or MSYS2 work.
-- The port must use `clang-cl.exe` as the compiler. We are not interested in accepting patches to make MSVC work.
+- The port uses `clang-cl.exe` as the compiler. We are not interested in accepting patches to make MSVC work.
 - Platform `#ifdef`s must stay within AK and LibCore, with a few exceptions in LibWebView.
 - Prefer separate cpp files with the same interface to `#ifdef`s within a single file.
 - Avoid `#ifdef`s in headers, as much as possible.

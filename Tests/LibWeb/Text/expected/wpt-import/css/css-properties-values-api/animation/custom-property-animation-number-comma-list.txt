@@ -1,0 +1,11 @@
+Harness status: OK
+
+Found 6 tests
+
+6 Pass
+Pass	Animating a custom property of type <number>#
+Pass	Animating a custom property of type <number># with a single keyframe
+Pass	Animating a custom property of type <number># with additivity
+Pass	Animating a custom property of type <number># with a single keyframe and additivity
+Pass	Animating a custom property of type <number># with iterationComposite
+Pass	Animating a custom property of type <number># with different lengths is discrete

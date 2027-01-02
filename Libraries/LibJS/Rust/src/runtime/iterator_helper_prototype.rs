@@ -1,0 +1,94 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+use libjs_abi::Builtin;
+
+use crate::interpreter::vm::Vm;
+use crate::layout::cell::Gc;
+use crate::layout::object::Object;
+use crate::layout::value::Value;
+use crate::runtime::completion::{Completion, CompletionType, ThrowCompletionOr};
+use crate::runtime::generator_object::{GeneratorBrand, GeneratorState};
+use crate::runtime::iterator::create_iterator_result_object;
+use crate::runtime::iterator_helper::IteratorHelper;
+use crate::runtime::native_function::raw_native;
+use crate::runtime::object::define_prototype;
+use crate::runtime::prototype_object::typed_this_object;
+use crate::runtime::realm::Realm;
+use crate::runtime::static_properties::{method, static_property_table, string};
+
+define_prototype!(IteratorHelperPrototype, prototype: |vm, realm| realm.intrinsics().iterator_prototype(vm));
+
+const DISPLAY_NAME: &str = "IteratorHelper";
+
+impl IteratorHelperPrototype {
+    // 27.1.2.1 The %IteratorHelperPrototype% Object, https://tc39.es/ecma262/#sec-%iteratorhelperprototype%-object
+    fn initialize(object: &Object, vm: &Vm, _realm: Gc<Realm>) {
+        object.define_static_properties(
+            vm,
+            static_property_table!([
+                method("next", raw_native!(IteratorHelperPrototype::next), 0)
+                    .with_builtin(Builtin::IteratorHelperPrototypeNext),
+                method("return", raw_native!(IteratorHelperPrototype::return_), 0),
+                // 27.1.2.1.3 %IteratorHelperPrototype% [ %Symbol.toStringTag% ], https://tc39.es/ecma262/#sec-%iteratorhelperprototype%-%symbol.tostringtag%
+                string("@@toStringTag", "Iterator Helper"),
+            ]),
+        );
+    }
+
+    // 27.1.2.1.1 %IteratorHelperPrototype%.next ( ), https://tc39.es/ecma262/#sec-%iteratorhelperprototype%.next
+    fn next(vm: &Vm) -> ThrowCompletionOr<Value> {
+        let iterator = typed_this_object::<IteratorHelper>(vm, DISPLAY_NAME)?;
+
+        // 1. Return ? GeneratorResume(this value, undefined, "Iterator Helper").
+        let iteration_result = iterator.resume(vm, Value::UNDEFINED, GeneratorBrand::IteratorHelper)?;
+        Ok(iterator_result_object(
+            vm,
+            iteration_result.value,
+            iteration_result.done,
+        ))
+    }
+
+    // 27.1.2.1.2 %IteratorHelperPrototype%.return ( ), https://tc39.es/ecma262/#sec-%iteratorhelperprototype%.return
+    fn return_(vm: &Vm) -> ThrowCompletionOr<Value> {
+        // 1. Let O be this value.
+        // 2. Perform ? RequireInternalSlot(O, [[UnderlyingIterators]]).
+        let iterator = typed_this_object::<IteratorHelper>(vm, DISPLAY_NAME)?;
+
+        // 3. Assert: O has a [[GeneratorState]] slot.
+        // 4. If O.[[GeneratorState]] is suspended-start, then
+        if iterator.generator_state() == GeneratorState::SuspendedStart {
+            // a. Set O.[[GeneratorState]] to completed.
+            iterator.complete();
+
+            // b. NOTE: Once a generator enters the completed state it never leaves it and its associated execution context is never resumed. Any execution state associated with O can be discarded at this point.
+
+            // c. Perform ? IteratorCloseAll(O.[[UnderlyingIterators]], NormalCompletion(UNUSED)).
+            iterator.close_underlying_iterators(vm, Completion::normal(Value::UNDEFINED))?;
+
+            // d. Return CreateIterResultObject(undefined, true).
+            return Ok(iterator_result_object(vm, Value::UNDEFINED, true));
+        }
+
+        // 5. Let C be Completion { [[Type]]: return, [[Value]]: undefined, [[Target]]: empty }.
+        let completion = Completion::new(CompletionType::Return, Value::UNDEFINED);
+
+        // 6. Return ? GeneratorResumeAbrupt(O, C, "Iterator Helper").
+        let iteration_result = iterator.resume_abrupt(vm, completion, GeneratorBrand::IteratorHelper)?;
+        Ok(iterator_result_object(
+            vm,
+            iteration_result.value,
+            iteration_result.done,
+        ))
+    }
+}
+
+fn iterator_result_object(vm: &Vm, value: Value, done: bool) -> Value {
+    let realm = vm
+        .current_realm()
+        .expect("an iterator helper is resumed in an execution context with a realm");
+    Value::from_object(create_iterator_result_object(vm, realm, value, done))
+}

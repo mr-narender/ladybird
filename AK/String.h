@@ -35,7 +35,7 @@ class String : public Detail::StringBase {
     AK_MAKE_DEFAULT_MOVABLE(String);
 
 public:
-    AK_ALLOC_WITH_KMALLOC;
+    AK_ALLOC_WITH_KMALLOC_PARTITION(HeapPartition::Container);
 
     // NOTE: For short strings, we avoid heap allocations by storing them in the data pointer slot.
     static constexpr size_t MAX_SHORT_STRING_BYTE_COUNT = Detail::MAX_SHORT_STRING_BYTE_COUNT;
@@ -52,9 +52,10 @@ public:
 
     // Creates a new String using the replacement character for invalid bytes
     [[nodiscard]] static String from_utf8_with_replacement_character(StringView, WithBOMHandling = WithBOMHandling::Yes);
+    [[nodiscard]] static String from_wtf8_with_replacement_character(StringView);
 
     template<typename T>
-    requires(IsOneOf<RemoveCVReference<T>, ByteString, FlyString, String>)
+    requires(IsOneOf<RemoveCVReference<T>, ByteString, String>)
     static ErrorOr<String> from_utf8(T&&) = delete;
 
     [[nodiscard]] static String from_utf8_without_validation(ReadonlyBytes);
@@ -69,14 +70,6 @@ public:
         if (!is_short_string())
             data_without_union_member_assertion()->ref();
         return raw({});
-    }
-
-    [[nodiscard]] static String from_raw(FlatPtr raw)
-    {
-        auto string = adopt_raw(raw);
-        if (!string.is_short_string())
-            string.data_without_union_member_assertion()->ref();
-        return string;
     }
 
     static void unref_raw(FlatPtr raw)
@@ -130,7 +123,6 @@ public:
         Lower,
     };
     [[nodiscard]] static String bijective_base_from(size_t value, Case, unsigned base = 26, Optional<StringView> map = {});
-    [[nodiscard]] static String greek_letter_from(size_t value);
     [[nodiscard]] static String roman_number_from(size_t value, Case);
 
     // Creates a new String by case-transforming this String. Using these methods require linking LibUnicode into your application.
@@ -138,7 +130,6 @@ public:
     ErrorOr<String> to_uppercase(Optional<StringView> const& locale = {}) const;
     ErrorOr<String> to_titlecase(Optional<StringView> const& locale = {}, TrailingCodePointTransformation trailing_code_point_transformation = TrailingCodePointTransformation::Lowercase) const;
     ErrorOr<String> to_casefold() const;
-    ErrorOr<String> to_fullwidth() const;
 
     [[nodiscard]] String to_ascii_lowercase() const;
     [[nodiscard]] String to_ascii_uppercase() const;
@@ -195,7 +186,6 @@ public:
     Optional<size_t> find_byte_offset_ignoring_case(StringView, size_t from_byte_offset = 0) const;
 
     [[nodiscard]] bool operator==(String const&) const = default;
-    [[nodiscard]] bool operator==(FlyString const&) const;
     [[nodiscard]] bool operator==(StringView) const;
     [[nodiscard]] bool operator==(char const* cstring) const;
 
@@ -210,8 +200,6 @@ public:
 
     [[nodiscard]] bool contains(StringView, CaseSensitivity = CaseSensitivity::CaseSensitive) const;
     [[nodiscard]] bool contains(u32, CaseSensitivity = CaseSensitivity::CaseSensitive) const;
-
-    [[nodiscard]] u32 ascii_case_insensitive_hash() const;
 
     template<Integral T>
     [[nodiscard]] static String number(T);
@@ -253,7 +241,6 @@ public:
     static ErrorOr<String> from_byte_string(T&&) = delete;
 
 private:
-    friend class ::AK::FlyString;
     friend struct SentinelOptionalTraits<String>;
 
     using ShortString = Detail::ShortString;
@@ -304,11 +291,6 @@ struct Traits<String> : public DefaultTraits<String> {
 template<>
 struct Formatter<String> : Formatter<StringView> {
     ErrorOr<void> format(FormatBuilder&, String const&);
-};
-
-struct ASCIICaseInsensitiveStringTraits : public Traits<String> {
-    static unsigned hash(String const& s) { return s.ascii_case_insensitive_hash(); }
-    static bool equals(String const& a, String const& b) { return a.bytes_as_string_view().equals_ignoring_ascii_case(b.bytes_as_string_view()); }
 };
 
 }

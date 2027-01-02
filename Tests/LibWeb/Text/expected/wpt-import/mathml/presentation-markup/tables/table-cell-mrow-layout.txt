@@ -1,0 +1,7 @@
+Harness status: OK
+
+Found 2 tests
+
+2 Pass
+Pass	<mtd> relies on mrow algorithm to layout its children
+Pass	<mtable> layout does not change if children of <mtd> elements are wrapped in an explicit <mrow>

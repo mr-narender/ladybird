@@ -55,7 +55,7 @@ macro_rules! define_known_layout_constants {
 define_known_layout_constants! {
     Int32TagShifted => "INT32_TAG_SHIFTED";
     Int32Tag => "INT32_TAG";
-    BooleanTag => "BOOLEAN_TAG";
+    ObjectTag => "OBJECT_TAG";
     NanBaseTag => "NAN_BASE_TAG";
     UndefinedTag => "UNDEFINED_TAG";
     EmptyValue => "EMPTY_VALUE";
@@ -71,9 +71,16 @@ define_known_layout_constants! {
     ExecutionContextExecutable => "EXECUTION_CONTEXT_EXECUTABLE";
     ExecutionContextProgramCounter => "EXECUTION_CONTEXT_PROGRAM_COUNTER";
     ExecutableBytecodeData => "EXECUTABLE_BYTECODE_DATA";
+    ExecutableDispatchTableIndex => "EXECUTABLE_DISPATCH_TABLE_INDEX";
+    VmDispatchTables => "VM_DISPATCH_TABLES";
+    DispatchTableIndexMask => "DISPATCH_TABLE_INDEX_MASK";
     SizeOfExecutionContext => "SIZEOF_EXECUTION_CONTEXT";
     CanonicalNanBits => "CANON_NAN_BITS";
     HeapRegionOffsetMask => "HEAP_REGION_OFFSET_MASK";
+    SpillAreaOffset => "SPILL_AREA_OFFSET";
+    SpillAreaSlots => "SPILL_AREA_SLOTS";
+    FrameSavedFp => "FRAME_SAVED_FP";
+    FrameReturnIp => "FRAME_RETURN_IP";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -187,6 +194,11 @@ pub(crate) struct Field {
     pub(crate) nonnull: bool,
     pub(crate) embedded: bool,
     pub(crate) cell_pointer: bool,
+    /// Whether the cell pointer is stored compressed, as the cell's offset into the heap region in units of 8 bytes in
+    /// a u32 (0 for null), which loads decode with the heap region base.
+    pub(crate) compressed: bool,
+    /// Whether the runtime records every store into the field with a write barrier.
+    pub(crate) recorded: bool,
     pub(crate) pair: Option<String>,
     pub(crate) pinned_base: Option<String>,
     pub(crate) pinned_offset: Option<LayoutValue>,
@@ -202,6 +214,8 @@ struct UnresolvedField {
     nonnull: bool,
     embedded: bool,
     cell_pointer: bool,
+    compressed: bool,
+    recorded: bool,
     pair: Option<String>,
     pinned_base: Option<String>,
     pinned_offset: Option<String>,
@@ -282,9 +296,10 @@ impl LayoutDatabase {
                     ));
                 }
             };
-            let cell_pointer = match words[4] {
-                "cell" => true,
-                "scalar" => false,
+            let (cell_pointer, compressed) = match words[4] {
+                "cell" => (true, false),
+                "compressed" => (true, true),
+                "scalar" => (false, false),
                 representation => {
                     return Err(LayoutError::new(
                         line_number,
@@ -298,6 +313,12 @@ impl LayoutDatabase {
                     "embedded fields must use scalar representation",
                 ));
             }
+            if compressed && words.len() > 5 {
+                return Err(LayoutError::new(
+                    line_number,
+                    "compressed cell pointer fields take no modifiers",
+                ));
+            }
             if cell_pointer && ty.width() != Some(8) {
                 return Err(LayoutError::new(
                     line_number,
@@ -305,6 +326,7 @@ impl LayoutDatabase {
                 ));
             }
 
+            let mut recorded = false;
             let mut pair = None;
             let mut pinned_base = None;
             let mut pinned_offset = None;
@@ -330,6 +352,10 @@ impl LayoutDatabase {
                         stride = Some(words[cursor + 1].to_string());
                         cursor += 2;
                     }
+                    "recorded" if !recorded => {
+                        recorded = true;
+                        cursor += 1;
+                    }
                     value if pair.is_none() && is_identifier(value) => {
                         pair = Some(value.to_string());
                         cursor += 1;
@@ -352,6 +378,8 @@ impl LayoutDatabase {
                 nonnull,
                 embedded,
                 cell_pointer,
+                compressed,
+                recorded,
                 pair,
                 pinned_base,
                 pinned_offset,
@@ -370,6 +398,8 @@ impl LayoutDatabase {
                     nonnull: field.nonnull,
                     embedded: field.embedded,
                     cell_pointer: field.cell_pointer,
+                    compressed: field.compressed,
+                    recorded: field.recorded,
                     pair: field.pair,
                     pinned_base: field.pinned_base,
                     pinned_offset: field
@@ -392,13 +422,8 @@ impl LayoutDatabase {
         &self.fields
     }
 
-    #[cfg(test)]
     pub(crate) fn constants(&self) -> &LayoutConstants {
         &self.constants
-    }
-
-    pub(crate) fn into_constants(self) -> LayoutConstants {
-        self.constants
     }
 }
 
@@ -450,14 +475,19 @@ fn is_identifier(value: &str) -> bool {
 }
 
 fn parse_integer(value: &str) -> Result<i64, String> {
-    if let Some(value) = value.strip_prefix("0x") {
-        u64::from_str_radix(value, 16).map(|value| value as i64)
-    } else if let Some(value) = value.strip_prefix("0b") {
-        u64::from_str_radix(value, 2).map(|value| value as i64)
+    let (digits, radix) = if let Some(digits) = value.strip_prefix("0x") {
+        (digits, 16)
+    } else if let Some(digits) = value.strip_prefix("0b") {
+        (digits, 2)
     } else {
-        value.parse::<i64>()
+        return value.parse::<i64>().map_err(|error| error.to_string());
+    };
+    if !digits.chars().all(|character| character.is_digit(radix)) {
+        return Err(format!("invalid digit in {value}"));
     }
-    .map_err(|error| error.to_string())
+    u64::from_str_radix(digits, radix)
+        .map(|value| value as i64)
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -475,6 +505,31 @@ mod tests {
         assert_eq!(database.fields()[0].ty, Type::Shape);
         assert!(database.fields()[0].nonnull);
         assert!(database.fields()[0].cell_pointer);
+        assert!(!database.fields()[0].compressed);
+    }
+
+    #[test]
+    fn parses_compressed_cell_pointer_fields() {
+        let database = LayoutDatabase::parse(
+            "const ENVIRONMENT_OUTER = 16\nfield Environment.outer Environment ENVIRONMENT_OUTER nullable compressed\n",
+        )
+        .unwrap();
+
+        assert_eq!(database.fields()[0].ty, Type::Environment);
+        assert!(!database.fields()[0].nonnull);
+        assert!(database.fields()[0].cell_pointer);
+        assert!(database.fields()[0].compressed);
+
+        let error = LayoutDatabase::parse("field Environment.outer Environment 16 nullable compressed outer_pair\n")
+            .unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("compressed cell pointer fields take no modifiers")
+        );
+
+        let error = LayoutDatabase::parse("field Environment.declarative u8 0 nullable compressed\n").unwrap_err();
+        assert!(error.message.contains("cell pointer field must be 64 bits"));
     }
 
     #[test]

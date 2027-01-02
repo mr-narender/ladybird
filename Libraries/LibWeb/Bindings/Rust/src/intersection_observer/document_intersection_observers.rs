@@ -1,0 +1,521 @@
+/*
+ * Copyright (c) 2021, Tim Flynn <trflynn89@serenityos.org>
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The intersection observers of a document, the steps of the rendering update that update their observations, and
+//! the task that notifies them.
+
+use ak::time::MonotonicTime;
+use core::cell::{Cell, RefCell};
+
+use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, GcWeak, MarkedVec, Trace, Vm};
+use libsnapshot_rust::{SnapshotInParts, Writer};
+
+use super::intersection_observer::IntersectionObserver;
+use super::intersection_observer_entry::IntersectionObserverEntry;
+use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::interface::{Ref, Wrapped, allocate};
+use crate::bindings::promise::{TaskSource, queue_a_global_task};
+use crate::bindings::world::on_main_thread;
+use crate::dom::document::{CppDocument, document_of};
+use crate::geometry::dom_rect_read_only::DOMRectReadOnly;
+use crate::resize_observer::resize_observation::element_node_cell;
+use libcompositing_rust::css_pixels::CssPixelRect;
+use libweb_rust::dom::intersection_observation::{
+    IntersectionObserverCollector, ObservationFacts, ObserverGeometry, TargetGeometry,
+};
+use libweb_rust::dom::node::NodeCell;
+use libweb_rust::dom::node_core::DocumentCell;
+
+/// The node whose cell a Document is.
+fn document_node_cell(document: &CppDocument) -> &NodeCell {
+    // SAFETY: The Document is a live node, kept alive for as long as the reference.
+    unsafe { &*document.as_ptr().cast_const().cast::<NodeCell>() }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Rect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+impl From<CssPixelRect> for Rect {
+    fn from(rect: CssPixelRect) -> Self {
+        Self {
+            x: rect.x.to_double(),
+            y: rect.y.to_double(),
+            width: rect.width.to_double(),
+            height: rect.height.to_double(),
+        }
+    }
+}
+
+/// The geometry of a target, steps 2 to 10 of the update, with the index of the target in [[ObservationTargets]].
+struct ObservedTargetGeometry {
+    geometry: TargetGeometry,
+    observation_index: usize,
+}
+
+type WeakIntersectionObserver = GcWeak<EmbedderCell<Wrapped<IntersectionObserver>>>;
+
+/// The intersection observers whose root is in the DOM tree of a document, as references that do not keep them
+/// alive: their targets do that. The document holds this cell.
+#[derive(SnapshotInParts, Trace)]
+pub(crate) struct DocumentIntersectionObservers {
+    // NOTE: Not in the spec per se, but Document must be able to access all IntersectionObservers whose root is in the document.
+    #[gc(untraced = "the references are weak")]
+    #[snapshot(made_again = "in the order of the record of the document")]
+    observers: RefCell<Vec<WeakIntersectionObserver>>,
+
+    // https://www.w3.org/TR/intersection-observer/#document-intersectionobservertaskqueued
+    // Each document has an IntersectionObserverTaskQueued flag which is initialized to false.
+    #[gc(untraced)]
+    #[snapshot(waits_for = "entries of an IntersectionObserver that are still to be delivered")]
+    intersection_observer_task_queued: Cell<bool>,
+
+    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-load-intersection-observer
+    // Each Document has a lazy load intersection observer, initially set to null but can be set to an
+    // IntersectionObserver instance.
+    #[snapshot(made_again = "as lazy images wait again")]
+    pub(super) lazy_load_intersection_observer: GcRefCell<Option<Ref<IntersectionObserver>>>,
+    /// Observes which videos are in or near the viewport.
+    #[snapshot(refused = "a video")]
+    pub(super) video_intersection_observer: GcRefCell<Option<Ref<IntersectionObserver>>>,
+
+    // NB: The update reuses these lists, so that an update in which nothing changed allocates nothing. The observers
+    //     and the targets of the observer whose geometry is computed are kept alive in them for the update.
+    #[snapshot(made_again = "by each update")]
+    scratch_observers: GcRefCell<Vec<Ref<IntersectionObserver>>>,
+    #[snapshot(made_again = "by each update")]
+    scratch_targets: GcRefCell<Vec<CppCell>>,
+    #[gc(untraced)]
+    #[snapshot(made_again = "by each update")]
+    scratch_geometry: RefCell<Vec<ObservedTargetGeometry>>,
+}
+
+static DOCUMENT_INTERSECTION_OBSERVERS_CLASS: EmbedderClass<DocumentIntersectionObservers> =
+    EmbedderClass::new("DocumentIntersectionObservers");
+
+impl EmbedderValue for DocumentIntersectionObservers {
+    const CLASS: &'static EmbedderClass<Self> = &DOCUMENT_INTERSECTION_OBSERVERS_CLASS;
+}
+
+type DocumentIntersectionObserversRef = Gc<EmbedderCell<DocumentIntersectionObservers>>;
+
+pub(super) fn intersection_observers_of(document: &CppDocument) -> Option<DocumentIntersectionObserversRef> {
+    // SAFETY: The cell is of the class.
+    unsafe { document.embedder_cell(DocumentCell::IntersectionObservers) }
+}
+
+pub(crate) fn refuse_what_files_lack_of_intersection_observers(document: &CppDocument, writer: &mut Writer<'_>) {
+    if let Some(observers) = intersection_observers_of(document) {
+        observers.refuse_what_files_lack(writer);
+    }
+}
+
+/// Those that a file has, which scripts have made.
+pub(crate) fn live_intersection_observers_of_scripts<'vm>(
+    vm: &'vm Vm,
+    document: &CppDocument,
+) -> MarkedVec<'vm, Ref<IntersectionObserver>> {
+    let for_lazy_loading_elements =
+        intersection_observers_of(document).and_then(|own| *own.lazy_load_intersection_observer.borrow());
+    let live = live_intersection_observers_of(vm, document);
+    let of_scripts = MarkedVec::new(vm);
+    for &observer in live.values().iter() {
+        if Some(observer) != for_lazy_loading_elements {
+            of_scripts.push(observer);
+        }
+    }
+    of_scripts
+}
+
+fn live_intersection_observers_of<'vm>(
+    vm: &'vm Vm,
+    document: &CppDocument,
+) -> MarkedVec<'vm, Ref<IntersectionObserver>> {
+    let observers = MarkedVec::new(vm);
+    if let Some(registered) = intersection_observers_of(document) {
+        for observer in registered.observers.borrow().iter().filter_map(GcWeak::get) {
+            observers.push(observer);
+        }
+    }
+    observers
+}
+
+/// The intersection observers of the document, which has some from then on.
+pub(super) fn ensure_intersection_observers_of(vm: &Vm, document: &CppDocument) -> DocumentIntersectionObserversRef {
+    intersection_observers_of(document).unwrap_or_else(|| {
+        let intersection_observers =
+            DOCUMENT_INTERSECTION_OBSERVERS_CLASS.allocate(vm, |_| DocumentIntersectionObservers {
+                observers: RefCell::default(),
+                intersection_observer_task_queued: Cell::new(false),
+                lazy_load_intersection_observer: GcRefCell::default(),
+                video_intersection_observer: GcRefCell::default(),
+                scratch_observers: GcRefCell::default(),
+                scratch_targets: GcRefCell::default(),
+                scratch_geometry: RefCell::default(),
+            });
+        // SAFETY: The cell is of the class.
+        unsafe { document.set_embedder_cell(DocumentCell::IntersectionObservers, intersection_observers) };
+        intersection_observers
+    })
+}
+
+pub(super) fn register_intersection_observer(vm: &Vm, document: &CppDocument, observer: Ref<IntersectionObserver>) {
+    let intersection_observers = ensure_intersection_observers_of(vm, document);
+    let mut observers = intersection_observers.observers.borrow_mut();
+    // NB: Drop the references to the observers that are gone, as a weak set does. Doing so only when the list is
+    //     about to grow keeps registering an observer cheap.
+    if observers.len() == observers.capacity() {
+        observers.retain(|registered| registered.get().is_some());
+    }
+    observers.push(GcWeak::new(vm.heap(), observer));
+}
+
+fn dom_rect(vm: &Vm, rect: Rect) -> Ref<DOMRectReadOnly> {
+    allocate(vm, |_| DOMRectReadOnly::new(rect.x, rect.y, rect.width, rect.height))
+}
+
+/// When a rendering update observes intersections.
+struct ObservationUpdate {
+    /// The time of the entries it queues.
+    time: f64,
+    /// Its serial number, which targets that script began to observe beside it wait for a later one of.
+    rendering_update_serial: u64,
+    /// The time the compositor's animations are sampled at.
+    visual_animation_sample_time_ns: i64,
+}
+
+impl DocumentIntersectionObservers {
+    /// Whether `predicate` holds for an observer of the document.
+    pub(super) fn any_observer(&self, predicate: impl Fn(&IntersectionObserver) -> bool) -> bool {
+        self.observers
+            .borrow()
+            .iter()
+            .filter_map(|observer| observer.get())
+            .any(|observer| predicate(&observer))
+    }
+
+    // https://www.w3.org/TR/intersection-observer/#queue-an-intersection-observer-task
+    fn queue_intersection_observer_task(&self, vm: &Vm, document: &CppDocument) {
+        let Some(window) = document.window() else {
+            return;
+        };
+        let global = window.relevant_settings_object().global_object();
+
+        // 1. If document’s IntersectionObserverTaskQueued flag is set to true, return.
+        if self.intersection_observer_task_queued.get() {
+            return;
+        }
+
+        // 2. Set document’s IntersectionObserverTaskQueued flag to true.
+        self.intersection_observer_task_queued.set(true);
+
+        // 3. Queue a task on the IntersectionObserver task source associated with the document's event loop to notify intersection observers.
+        queue_a_global_task(
+            vm,
+            global,
+            TaskSource::IntersectionObserver,
+            document.clone(),
+            notify_intersection_observers,
+        );
+    }
+
+    // https://www.w3.org/TR/intersection-observer/#queue-an-intersectionobserverentry
+    #[allow(clippy::too_many_arguments, reason = "the algorithm takes these arguments")]
+    fn queue_an_intersection_observer_entry(
+        &self,
+        vm: &Vm,
+        document: &CppDocument,
+        observer: Ref<IntersectionObserver>,
+        time: f64,
+        root_bounds: Rect,
+        bounding_client_rect: Rect,
+        intersection_rect: Rect,
+        is_intersecting: bool,
+        intersection_ratio: f64,
+        target: CppCell,
+    ) {
+        // 1. Construct an IntersectionObserverEntry, passing in time, rootBounds, boundingClientRect, intersectionRect, isIntersecting, and target.
+        let root_bounds = dom_rect(vm, root_bounds);
+        let bounding_client_rect = dom_rect(vm, bounding_client_rect);
+        let intersection_rect = dom_rect(vm, intersection_rect);
+        let entry = allocate(vm, |_| {
+            IntersectionObserverEntry::new(
+                time,
+                Some(root_bounds),
+                bounding_client_rect,
+                intersection_rect,
+                is_intersecting,
+                intersection_ratio,
+                target,
+            )
+        });
+
+        // 2. Append it to observer’s internal [[QueuedEntries]] slot.
+        observer.queue_entry(vm, entry);
+
+        // 3. Queue an intersection observer task for document.
+        self.queue_intersection_observer_task(vm, document);
+    }
+
+    // https://www.w3.org/TR/intersection-observer/#run-the-update-intersection-observations-steps
+    fn run_the_update_intersection_observations_steps(
+        &self,
+        vm: &Vm,
+        document: &CppDocument,
+        update: &ObservationUpdate,
+    ) {
+        // 1. Let observer list be a list of all IntersectionObservers whose root is in the DOM tree of document.
+        //    For the top-level browsing context, this includes implicit root observers.
+        // 2. For each observer in observer list:
+
+        // NOTE: We make a copy of the intersection observers list to avoid modifying it while iterating.
+        {
+            let mut scratch_observers = self.scratch_observers.borrow_mut(vm);
+            scratch_observers.clear();
+            self.observers.borrow_mut().retain(|observer| {
+                let Some(observer) = observer.get() else {
+                    return false;
+                };
+                scratch_observers.push(observer);
+                true
+            });
+        }
+
+        // NB: C++ answers the facts of each document the update reads once.
+        let mut facts = ObservationFacts::default();
+        let observer_count = self.scratch_observers.borrow().len();
+        for observer_index in 0..observer_count {
+            let observer = self.scratch_observers.borrow()[observer_index];
+            self.update_observations_of(vm, document, observer, update, &mut facts);
+        }
+
+        self.scratch_observers.borrow_mut(vm).clear();
+    }
+
+    fn update_observations_of(
+        &self,
+        vm: &Vm,
+        document: &CppDocument,
+        observer: Ref<IntersectionObserver>,
+        update: &ObservationUpdate,
+        facts: &mut ObservationFacts,
+    ) {
+        observer.remove_dead_observation_targets();
+
+        let mut geometry = self.scratch_geometry.borrow_mut();
+        geometry.clear();
+        {
+            let mut scratch_targets = self.scratch_targets.borrow_mut(vm);
+            scratch_targets.clear();
+            for (index, observed_target) in observer.observation_targets().borrow().iter().enumerate() {
+                if observed_target.first_rendering_update > update.rendering_update_serial {
+                    continue;
+                }
+                let Some(target) = observed_target.target.get() else {
+                    continue;
+                };
+                geometry.push(ObservedTargetGeometry {
+                    geometry: TargetGeometry::default(),
+                    observation_index: index,
+                });
+                scratch_targets.push(target);
+            }
+        }
+
+        // NB: An observer with no targets has nothing to update.
+        if geometry.is_empty() {
+            return;
+        }
+
+        // NB: Queueing the entries of the last observer allocated, and only this document of those whose facts were
+        //     answered is known to be alive since.
+        let cx = on_main_thread(vm);
+        facts.forget_all_but(cx, document_node_cell(document));
+
+        // 1. Let rootBounds be observer’s root intersection rectangle.
+        // NB: The geometry of the root and of each target, steps 2 to 10, is read from layout.
+        let Some(observer_geometry) =
+            observer.with_view(|view| ObserverGeometry::of(cx, facts, view, update.visual_animation_sample_time_ns))
+        else {
+            self.scratch_targets.borrow_mut(vm).clear();
+            return;
+        };
+        let root_bounds = Rect::from(observer_geometry.root_bounds());
+        for (target, target_geometry) in self.scratch_targets.borrow().iter().zip(geometry.iter_mut()) {
+            target_geometry.geometry = observer_geometry.target_geometry(cx, facts, element_node_cell(target));
+        }
+
+        // 2. For each target in observer’s internal [[ObservationTargets]] slot, processed in the same order that
+        //    observe() was called on each target:
+        let thresholds = observer.thresholds_list();
+        for (target_index, target_geometry) in geometry.iter().enumerate() {
+            let index = target_geometry.observation_index;
+            let target_geometry = &target_geometry.geometry;
+            if target_geometry.skipped {
+                continue;
+            }
+
+            // 1. Let:
+            // thresholdIndex be 0.
+            let mut threshold_index = 0;
+
+            // isIntersecting be false.
+            let mut is_intersecting = false;
+
+            // SPEC ISSUE: It doesn’t pass in intersection ratio to "queue an IntersectionObserverEntry" despite needing it.
+            //             This is default 0, as isIntersecting is default false, see step 9.
+            let intersection_ratio = target_geometry.intersection_ratio;
+
+            if target_geometry.computed {
+                // 10. Set thresholdIndex to the index of the first entry in observer.thresholds whose value is greater
+                //     than intersectionRatio, or the length of observer.thresholds if intersectionRatio is greater than
+                //     or equal to the last entry in observer.thresholds.
+                // NB: Thresholds are sorted in ascending order, so we use binary search.
+                if target_geometry.intersects {
+                    threshold_index = thresholds.partition_point(|threshold| *threshold <= intersection_ratio);
+                }
+
+                // INTEROP: All other engines report isIntersecting as false when the intersection ratio is below the
+                //          first threshold. See https://github.com/w3c/IntersectionObserver/issues/432.
+                is_intersecting = threshold_index > 0;
+            }
+
+            // 11. Let intersectionObserverRegistration be the IntersectionObserverRegistration record in target’s
+            //     internal [[RegisteredIntersectionObservers]] slot whose observer property is equal to observer.
+            // NB: This implementation deviates from the spec's storage model. intersectionObserverRegistration here
+            //     aliases the observer-side observation target state, since target's registered observers only keep
+            //     the observer reference. This avoids an extra lookup through target on every update.
+            let (previous_threshold_index, previous_is_intersecting) = {
+                let observation_targets = observer.observation_targets().borrow();
+                let intersection_observer_registration = &observation_targets[index];
+
+                // 12. Let previousThresholdIndex be the intersectionObserverRegistration’s previousThresholdIndex property.
+                // 13. Let previousIsIntersecting be the intersectionObserverRegistration’s previousIsIntersecting property.
+                (
+                    intersection_observer_registration.previous_threshold_index,
+                    intersection_observer_registration.previous_is_intersecting,
+                )
+            };
+
+            // 14. If thresholdIndex does not equal previousThresholdIndex or if isIntersecting does not equal
+            //     previousIsIntersecting, queue an IntersectionObserverEntry, passing in observer, time,
+            //     rootBounds, targetRect, intersectionRect, isIntersecting, and target.
+            if previous_threshold_index != Some(threshold_index) || is_intersecting != previous_is_intersecting {
+                // SPEC ISSUE: It doesn't pass in intersectionRatio, but it's required.
+                let target = self.scratch_targets.borrow()[target_index].clone();
+                self.queue_an_intersection_observer_entry(
+                    vm,
+                    document,
+                    observer,
+                    update.time,
+                    root_bounds,
+                    Rect::from(target_geometry.target_rect),
+                    Rect::from(target_geometry.intersection_rect),
+                    is_intersecting,
+                    intersection_ratio,
+                    target,
+                );
+            }
+
+            let mut observation_targets = observer.observation_targets().borrow_mut();
+            let intersection_observer_registration = &mut observation_targets[index];
+
+            // 15. Assign thresholdIndex to intersectionObserverRegistration’s previousThresholdIndex property.
+            intersection_observer_registration.previous_threshold_index = Some(threshold_index);
+
+            // 16. Assign isIntersecting to intersectionObserverRegistration’s previousIsIntersecting property.
+            intersection_observer_registration.previous_is_intersecting = is_intersecting;
+        }
+
+        geometry.clear();
+        self.scratch_targets.borrow_mut(vm).clear();
+    }
+}
+
+// https://www.w3.org/TR/intersection-observer/#notify-intersection-observers
+fn notify_intersection_observers(vm: &Vm, document: CppDocument) {
+    let Some(intersection_observers) = intersection_observers_of(&document) else {
+        return;
+    };
+
+    // 1. Set document’s IntersectionObserverTaskQueued flag to false.
+    intersection_observers.intersection_observer_task_queued.set(false);
+
+    // 2. Let notify list be a list of all IntersectionObservers whose root is in the DOM tree of document.
+    let notify_list = live_intersection_observers_of(vm, &document);
+
+    // 3. For each IntersectionObserver object observer in notify list, run these steps:
+    for index in 0..notify_list.len() {
+        let observer = notify_list.get(index).expect("the index is in bounds");
+
+        // 2. Let queue be a copy of observer’s internal [[QueuedEntries]] slot.
+        // 3. Clear observer’s internal [[QueuedEntries]] slot.
+        let queue = observer.take_queued_entries(vm);
+
+        // 1. If observer’s internal [[QueuedEntries]] slot is empty, continue.
+        if queue.is_empty() {
+            continue;
+        }
+
+        // 4. Let callback be the value of observer’s internal [[callback]] slot.
+
+        // 5. Invoke callback with queue as the first argument, observer as the second argument, and observer as the callback this value. If this throws an exception, report the exception.
+        IntersectionObserver::invoke_callback(observer, vm, &queue);
+    }
+}
+
+/// Run the update intersection observations steps for the document.
+/// https://www.w3.org/TR/intersection-observer/#run-the-update-intersection-observations-steps
+pub(crate) fn run_the_update_intersection_observations_steps(
+    vm: &Vm,
+    document: &CppDocument,
+    time: f64,
+    rendering_update_serial: u64,
+) {
+    // AD-HOC: With no observer there is nothing to observe, and nothing to prepare the paint state for: the rendering
+    //         update prepares it when it paints.
+    let Some(observers) = intersection_observers_of(document) else {
+        return;
+    };
+    observers.run_the_update_intersection_observations_steps(
+        vm,
+        document,
+        &ObservationUpdate {
+            time,
+            rendering_update_serial,
+            // Every document the observers read is mapped with the compositor's animations sampled at one time, as the
+            // screen shows them then.
+            visual_animation_sample_time_ns: MonotonicTime::now().nanoseconds(),
+        },
+    );
+}
+
+/// See IntersectionObserverHooks::collect_observers.
+pub(super) fn collect_observers(document: &NodeCell, collector: &mut IntersectionObserverCollector<'_, '_, '_>) {
+    let Some(intersection_observers) = intersection_observers_of(&document_of(Vm::of_this_thread(), document)) else {
+        return;
+    };
+    for observer in intersection_observers.observers.borrow().iter() {
+        let Some(observer) = observer.get() else {
+            continue;
+        };
+        let observation_targets = observer.observation_targets().borrow();
+        if observation_targets.is_empty() {
+            continue;
+        }
+        observer.with_view(|view| collector.push_observer(view));
+        for observed_target in observation_targets.iter() {
+            if let Some(target) = observed_target.target.get() {
+                collector.push_target(element_node_cell(&target));
+            }
+        }
+    }
+}

@@ -164,10 +164,8 @@ pub fn generate_a_pattern_string(part_list: &[Part], options: &Options) -> Strin
         // 6. Let needs grouping be true if at least one of the following are true, otherwise let it be false:
         //     * part’s suffix is not the empty string.
         //     * part’s prefix is not the empty string and is not options’s prefix code point.
-        let mut needs_grouping = !part.suffix.is_empty()
-            || (!part.prefix.is_empty()
-                && (options.prefix_code_point.is_some()
-                    && part.prefix != options.prefix_code_point.unwrap().to_string()));
+        let has_other_prefix = !part.prefix.is_empty() && !part.prefix.chars().eq(options.prefix_code_point);
+        let mut needs_grouping = !part.suffix.is_empty() || has_other_prefix;
 
         // 7. If all of the following are true:
         //     * needs grouping is false; and
@@ -212,11 +210,9 @@ pub fn generate_a_pattern_string(part_list: &[Part], options: &Options) -> Strin
         //    then set needs grouping to true.
         if !needs_grouping
             && part.prefix.is_empty()
-            && previous_part.is_some()
-            && previous_part.unwrap().r#type == PartType::FixedText
-            && ((previous_part.unwrap().value.is_empty() && options.prefix_code_point.is_none())
-                || (options.prefix_code_point.is_some()
-                    && previous_part.unwrap().value == options.prefix_code_point.unwrap().to_string()))
+            && let Some(previous_part) = previous_part
+            && previous_part.r#type == PartType::FixedText
+            && previous_part.value.chars().next_back() == options.prefix_code_point
         {
             needs_grouping = true;
         }

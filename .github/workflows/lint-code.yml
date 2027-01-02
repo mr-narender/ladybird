@@ -2,36 +2,53 @@ name: Lint Code
 
 on:
   push:
-    branches: [master]
+    branches: [master, 'release/*']
   pull_request:
 
 jobs:
   lint:
     runs-on: blacksmith-2vcpu-ubuntu-2404
     if: github.repository == 'LadybirdBrowser/ladybird'
-    container:
-      image: ghcr.io/ladybirdbrowser/ladybird-ci:2026.08.28
+    container: &ci_container
+      image: ghcr.io/ladybirdbrowser/ladybird-ci:2026.12.28@sha256:0c98197051b9e1e3669684421a571fb78f285a4d8d7621faeb040b5d68b16480
 
     steps:
       - uses: actions/checkout@v7.0.1
 
       - name: Set Up Environment
-        uses: ./.github/actions/setup
+        uses: $/.github/actions/setup
         with:
           os: 'Linux'
           arch: 'x86_64'
           type: 'lint'
 
+      - name: Install the toolchain of the Rust GC lints
+        working-directory: Meta/RustLints
+        run: rustup toolchain install
+
       - name: Lint
         run: "${GITHUB_WORKSPACE}/Meta/lint-ci.sh"
+
+  lockfile:
+    permissions:
+      contents: read
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    if: github.repository == 'LadybirdBrowser/ladybird'
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify the actions lockfile
+        uses: github/gh-actions-lock@verify/v0.5.1
 
   flap:
     permissions:
       contents: read
     runs-on: blacksmith-2vcpu-ubuntu-2404
     if: github.repository == 'LadybirdBrowser/ladybird'
-    container:
-      image: ghcr.io/ladybirdbrowser/ladybird-ci:2026.08.28
+    container: *ci_container
 
     steps:
       - uses: actions/checkout@v7.0.1
@@ -39,7 +56,7 @@ jobs:
           persist-credentials: false
 
       - name: Set Up Environment
-        uses: ./.github/actions/setup
+        uses: $/.github/actions/setup
         with:
           os: 'Linux'
           arch: 'x86_64'

@@ -4,33 +4,27 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::layout::LayoutNodeArena;
 use crate::layout::node_data::{NodeKind, NodeSlotId};
-use crate::layout::node_facts;
+use crate::painting::paint_read::{GeometryRead, PaintRow};
+use libgfx_rust::WindingRule;
 
 pub(crate) const fn has_paintable(kind: NodeKind) -> bool {
     !matches!(
         kind,
         NodeKind::Unset
             | NodeKind::BreakNode
+            | NodeKind::WordBreakOpportunityNode
             | NodeKind::GeneratedTextNode
             | NodeKind::Node
-            | NodeKind::NodeWithStyle
             | NodeKind::TextNode
     )
 }
 
-pub(crate) fn is_fragmented_inline(arena: &LayoutNodeArena, node: NodeSlotId) -> bool {
-    arena
-        .node_data_if_live(node)
-        .is_some_and(|data| node_facts::node_is_fragmented_inline(data, arena.node_style_if_live(node)))
+pub(crate) fn is_fragmented_inline(arena: &impl GeometryRead, node: NodeSlotId) -> bool {
+    arena.node(node).is_some_and(PaintRow::is_fragmented_inline)
 }
 
-pub(crate) fn is_inline(arena: &LayoutNodeArena, node: NodeSlotId) -> bool {
-    is_fragmented_inline(arena, node)
-}
-
-pub(crate) fn has_lines(arena: &LayoutNodeArena, node: NodeSlotId) -> bool {
+pub(crate) fn has_lines(arena: &impl GeometryRead, node: NodeSlotId) -> bool {
     let Some(kind) = arena.node_kind_if_live(node) else {
         return false;
     };
@@ -59,6 +53,7 @@ pub(crate) const fn is_svg(kind: NodeKind) -> bool {
             | NodeKind::SVGImageBox
             | NodeKind::SVGMaskBox
             | NodeKind::SVGClipBox
+            | NodeKind::SVGMarkerBox
             | NodeKind::SVGPatternBox
     )
 }
@@ -70,18 +65,18 @@ pub(crate) const fn is_svg_path(kind: NodeKind) -> bool {
     )
 }
 
-pub(crate) const fn is_svg_paintable(kind: NodeKind) -> bool {
-    matches!(
-        kind,
-        NodeKind::SVGGraphicsBox
-            | NodeKind::SVGGeometryBox
-            | NodeKind::SVGTextBox
-            | NodeKind::SVGTextPathBox
-            | NodeKind::SVGImageBox
-            | NodeKind::SVGMaskBox
-            | NodeKind::SVGClipBox
-            | NodeKind::SVGPatternBox
-    )
+// https://svgwg.org/svg2-draft/text.html#TextRenderingOrder
+// Since the fill-rule property does not apply to SVG text elements, the specific order of the subpaths within the
+// equivalent path does not matter.
+// https://drafts.csswg.org/css-masking-1/#the-clip-rule
+// AD-HOC: CSS Masking applies clip-rule to graphics elements in a clipPath, but a text clip needs the same glyph
+//         interiors as painted text for web compatibility.
+pub(crate) fn svg_winding_rule(kind: NodeKind, rule: u8) -> WindingRule {
+    if kind == NodeKind::SVGGeometryBox && rule == crate::css::css_enums::fill_rule::EVENODD {
+        WindingRule::EvenOdd
+    } else {
+        WindingRule::Nonzero
+    }
 }
 
 pub(crate) const fn supports_svg_masking(kind: NodeKind) -> bool {
@@ -93,13 +88,7 @@ pub(crate) const fn supports_svg_masking(kind: NodeKind) -> bool {
             | NodeKind::SVGTextPathBox
             | NodeKind::SVGImageBox
             | NodeKind::SVGMaskBox
+            | NodeKind::SVGClipBox
             | NodeKind::SVGForeignObjectBox
-    )
-}
-
-pub(crate) const fn forms_unconnected_subtree(kind: NodeKind) -> bool {
-    matches!(
-        kind,
-        NodeKind::SVGMaskBox | NodeKind::SVGClipBox | NodeKind::SVGPatternBox
     )
 }

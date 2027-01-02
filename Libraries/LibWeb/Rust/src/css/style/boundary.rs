@@ -1,0 +1,188 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The plain writes of the DOM to a document's style engine, one row each in the table below: the change that the
+//! document's render state queues, and what applying it does to the engine, in the order the changes were made.
+
+use super::ReplacedContentInput;
+use super::StyleEngine;
+use super::TransitionBaselines;
+use super::bridge::{FfiFrameSetBorder, FfiFrameSetDimension};
+use super::index::StyleAtomID;
+use super::pipeline::rule_store::SheetID;
+use super::tree::{FrameSetLayout, StyleNodeID, TableSpans, TreeScopeID};
+
+/// The record a host's element installed, or none, which the change holds a reference to of its own.
+pub(crate) struct HeldHostRecord(Option<std::sync::Arc<super::pipeline::Record>>);
+
+impl HeldHostRecord {
+    pub(crate) fn record(&self) -> Option<&std::sync::Arc<super::pipeline::Record>> {
+        self.0.as_ref()
+    }
+}
+
+impl From<Option<std::sync::Arc<super::pipeline::Record>>> for HeldHostRecord {
+    fn from(record: Option<std::sync::Arc<super::pipeline::Record>>) -> Self {
+        Self(record)
+    }
+}
+
+/// The record a host's pseudo-element let go of as it installed another, or none, which the change holds a reference
+/// to until it applies: what the render side reads of the pseudo-element by its identity until then, as the layout
+/// node's move, stays the record it names.
+pub(crate) struct ReleasedHostRecord(
+    #[allow(dead_code, reason = "held until the change applies")] Option<std::sync::Arc<super::pipeline::Record>>,
+);
+
+impl From<Option<std::sync::Arc<super::pipeline::Record>>> for ReleasedHostRecord {
+    fn from(record: Option<std::sync::Arc<super::pipeline::Record>>) -> Self {
+        Self(record)
+    }
+}
+
+/// The fills of the faces that loaded into the frozen cascades that waited on them: what filling each cascade toward the
+/// one the newer @font-face table resolves its request to takes.
+pub(crate) struct LoadedFontFaceFills {
+    /// The addresses of the cascades the fills fill in, as the styles naming them hold them.
+    pub(crate) font_lists: Box<[u64]>,
+    pub(crate) fills: Vec<libgfx_rust::font::FrozenFontFills>,
+}
+
+macro_rules! style_changes {
+    (
+        |$engine:ident|
+        $($Change:ident $({ $($field:ident: $type:ty),+ })? => $apply:expr;)*
+    ) => {
+        /// A write to the document's style engine, which the render state applies to it.
+        pub(crate) enum StyleChange {
+            $($Change $({ $($field: $type),+ })?,)*
+        }
+
+        impl StyleChange {
+            pub(crate) fn apply(self, $engine: &mut StyleEngine) {
+                match self {
+                    $(Self::$Change $({ $($field),+ })? => $apply,)*
+                }
+            }
+        }
+    };
+}
+
+style_changes! {
+    |engine|
+
+    SetFoldIdAndClassNameCase { fold: bool } => engine.set_fold_id_and_class_name_case(fold);
+    MarkRelationOnlyStyleNode { node: StyleNodeID } => engine.mark_relation_only_style_node(node);
+    SetElementUniqueNodeId { node: StyleNodeID, unique_node_id: i64 } =>
+        engine.set_element_unique_node_id(node, unique_node_id);
+    Flush => engine.flush_without_document_root();
+    RecordEnvironmentChange { changes: u8 } => engine.record_environment_change(changes);
+    RecordDerivedElementStyleInput { node: StyleNodeID, reaction: u8, inherited_style_groups: u8 } =>
+        engine.record_derived_element_style_input(node, reaction, inherited_style_groups);
+    EndDeferredGeometryTransactionFlush => engine.end_deferred_geometry_transaction_flush();
+    SetElementReplacedContentInput { node: StyleNodeID, input: ReplacedContentInput } =>
+        engine.set_element_replaced_content_input(node, input);
+    SetNodeDomPaintFacts { node: StyleNodeID, facts: u8 } => engine.set_node_dom_paint_facts(node, facts);
+    SetPseudoElementCaptured { element: StyleNodeID, generated_for: u8, value: bool } =>
+        engine.set_pseudo_element_captured(element, generated_for, value);
+    RecordCustomPropertyRegistrationChange => engine.record_custom_property_registration_change();
+    BeginStyleRecordViewEpoch => engine.begin_style_record_view_epoch();
+    EndStyleRecordViewEpoch => engine.end_style_record_view_epoch();
+    NoteSizeContainerNeedsEvaluationAfterLayout { node: StyleNodeID } =>
+        engine.note_size_container_needs_evaluation_after_layout(node);
+    EvaluateSizeContainersNeedingEvaluationAfterLayout =>
+        engine.evaluate_size_containers_needing_evaluation_after_layout();
+    RecordSizeContainerQueryDependents { container: StyleNodeID } =>
+        engine.record_size_container_query_dependents(container);
+    RecordContainerQueryInput { node: StyleNodeID } => engine.record_container_query_input(node);
+    RecordTransitionBaseline { node: StyleNodeID, pseudo_kind: u8, style_record: HeldHostRecord } =>
+        engine.record_transition_baseline(node, pseudo_kind, style_record.0);
+    RecordFirstPassTransitionBaselines { baselines: TransitionBaselines } =>
+        engine.record_first_pass_transition_baselines(&baselines);
+    ReleaseTransitionBaselines => engine.release_transition_baselines();
+    ReleaseStartingStyle { node: StyleNodeID } => engine.release_starting_style(node);
+    SetElementSizeContainerQueryFacts {
+        node: StyleNodeID, is_queried_container: bool, depends_on_size_container_query: bool
+    } => engine.set_element_size_container_query_facts(node, is_queried_container, depends_on_size_container_query);
+    SetHeldStyleRecord { node: StyleNodeID, record: HeldHostRecord } => engine.set_held_style_record(node, record.0);
+    SetHeldPseudoStyleRecord {
+        node: StyleNodeID, pseudo_kind: u8, highlight_name: StyleAtomID, style_record: u64, released: ReleasedHostRecord
+    } => {
+        let target = super::pipeline::PseudoElementTarget {
+            kind: pseudo_kind,
+            name: highlight_name,
+        };
+        engine.set_held_pseudo_style_record(node, target, style_record);
+        drop(released);
+    };
+    SetHighlightObservingElements { kind: u8, nodes: Box<[StyleNodeID]> } =>
+        engine.set_highlight_observing_elements(kind, &nodes);
+    SetCustomHighlightObservingElements { nodes: Box<[StyleNodeID]>, names: Box<[StyleAtomID]> } =>
+        engine.set_custom_highlight_observing_elements(&nodes, &names);
+    SetViewTransitionClasses {
+        document_element: Option<StyleNodeID>, names: Box<[StyleAtomID]>, classes: Box<[StyleAtomID]>
+    } => engine.set_view_transition_classes(document_element, &names, &classes);
+    SetElementScrollState { node: StyleNodeID, stuck: u8, snapped: u8, scrollable: u8, scrolled: u8 } =>
+        engine.set_element_scroll_state(node, stuck, snapped, scrollable, scrolled);
+    SetHtmlElementNamespace { namespace_atom: StyleAtomID } => engine.set_html_element_namespace(namespace_atom);
+    SetCounterStyleEnvironmentIdentity { tree_scope: TreeScopeID, identity: u64 } =>
+        engine.set_counter_style_environment_identity(tree_scope, identity);
+    FinishSheetRulesReplacement { sheet: SheetID, declaration_block: u32 } =>
+        engine.finish_sheet_rules_replacement(sheet, declaration_block);
+    AttachSheet { sheet: SheetID, tree_scope: TreeScopeID, before_sheet: Option<SheetID> } =>
+        engine.attach_sheet_before_sheet(sheet, before_sheet, tree_scope);
+    AttachSheetOccurrence { sheet: SheetID, tree_scope: TreeScopeID, identity: u64, before: u64, conditions_hold: bool } =>
+        engine.attach_sheet_occurrence(sheet, tree_scope, identity, before, conditions_hold);
+    SetSheetOccurrenceConditions { tree_scope: TreeScopeID, identity: u64, conditions_hold: bool } =>
+        engine.set_sheet_occurrence_conditions(tree_scope, identity, conditions_hold);
+    DetachSheet { sheet: SheetID, tree_scope: TreeScopeID } => engine.detach_sheet(sheet, tree_scope);
+    DetachSheetOccurrence { tree_scope: TreeScopeID, identity: u64 } =>
+        engine.detach_sheet_occurrence(tree_scope, identity);
+    SetSheetConditionsHold { sheet: SheetID, conditions_hold: bool } =>
+        engine.set_sheet_conditions_hold(sheet, conditions_hold);
+    ConsumeElementStyleInput { node: StyleNodeID } => engine.consume_element_style_input(node);
+    SetElementTableSpans { node: StyleNodeID, spans: TableSpans } => engine.set_element_table_spans(node, spans);
+    SetTopLayerElements { members: Box<[StyleNodeID]> } => engine.set_top_layer_elements(&members);
+    UnlinkStyleNodeFromDomOrder { node: StyleNodeID, parent: Option<StyleNodeID> } =>
+        engine.unlink_style_node_from_dom_order(node, parent);
+    RecordFontInputChanges { families: Box<[Box<[u16]>]>, font_lists: Box<[u64]> } =>
+        engine.record_font_input_changes(&families, &font_lists);
+    FillLoadedFontFaces { fills: LoadedFontFaceFills } => engine.fill_loaded_font_faces(fills);
+    SetTreeScopeUsesDocumentSheets { tree_scope: TreeScopeID } =>
+        engine.set_tree_scope_uses_document_sheets(tree_scope);
+    SetElementFrameSetLayout {
+        node: StyleNodeID,
+        columns: Box<[FfiFrameSetDimension]>,
+        rows: Box<[FfiFrameSetDimension]>,
+        borders: Box<[FfiFrameSetBorder]>,
+        border_thickness: u32
+    } => {
+        let (column_borders, row_borders) = borders.split_at(columns.len());
+        let (column_borders, row_borders) = (column_borders.into(), row_borders.into());
+        engine.set_element_frameset_layout(node, FrameSetLayout { columns, rows, column_borders, row_borders, border_thickness });
+    };
+}
+
+impl StyleChange {
+    /// Whether the change only keeps the engine from reclaiming records: it notes the record a pseudo-element holds,
+    /// begins or ends an epoch of style record views, or releases an element's starting style. It changes nothing the
+    /// paint properties are prepared from.
+    pub(crate) fn only_keeps_records_alive(&self) -> bool {
+        matches!(
+            self,
+            Self::BeginStyleRecordViewEpoch
+                | Self::EndStyleRecordViewEpoch
+                | Self::SetHeldPseudoStyleRecord { .. }
+                | Self::ReleaseStartingStyle { .. }
+        )
+    }
+
+    /// Neither keeping a record alive nor unlinking a node from DOM order stages a style
+    /// input or touches a layout box. The change to the style tree is published separately.
+    pub(crate) fn may_move_facts(&self) -> bool {
+        !self.only_keeps_records_alive() && !matches!(self, Self::UnlinkStyleNodeFromDomOrder { .. })
+    }
+}

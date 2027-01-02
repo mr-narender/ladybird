@@ -1,0 +1,4 @@
+settled before adoption: false
+adopted into inactive document: rejected: EncodingError
+settled before adoption: false
+adopted into active document: rejected: EncodingError

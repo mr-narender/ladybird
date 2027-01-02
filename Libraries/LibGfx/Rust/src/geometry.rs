@@ -4,16 +4,20 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use libipc_rust::wire::{Decode, Encode};
 use std::ops::{Add, Mul, Neg, Sub};
+use zerocopy::{Immutable, IntoBytes, TryFromBytes};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode, Immutable, IntoBytes, TryFromBytes)]
 #[repr(C)]
 pub struct IntPoint {
     pub x: i32,
     pub y: i32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Encode, Decode, liballocator::Element, Immutable, IntoBytes, TryFromBytes,
+)]
 #[repr(C)]
 pub struct FloatPoint {
     pub x: f32,
@@ -28,21 +32,33 @@ pub struct FloatVector3 {
     pub z: f32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode, Immutable, IntoBytes, TryFromBytes)]
 #[repr(C)]
 pub struct IntSize {
     pub width: i32,
     pub height: i32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+impl IntSize {
+    pub fn is_empty(self) -> bool {
+        self.width <= 0 || self.height <= 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Encode, Decode, Immutable, IntoBytes, TryFromBytes)]
 #[repr(C)]
 pub struct FloatSize {
     pub width: f32,
     pub height: f32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+impl FloatSize {
+    pub fn is_empty(self) -> bool {
+        self.width <= 0.0 || self.height <= 0.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode, Immutable, IntoBytes, TryFromBytes)]
 #[repr(C)]
 pub struct IntRect {
     pub x: i32,
@@ -51,7 +67,7 @@ pub struct IntRect {
     pub height: i32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Encode, Decode, Immutable, IntoBytes, TryFromBytes)]
 #[repr(C)]
 pub struct FloatRect {
     pub x: f32,
@@ -66,6 +82,98 @@ pub enum Orientation {
     #[default]
     Horizontal,
     Vertical,
+}
+
+/// How a glyph run is set along its line: as horizontal text, or turned a quarter turn clockwise to run down a vertical
+/// line, or a quarter turn counterclockwise to run up one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(i32)]
+pub enum GlyphRunOrientation {
+    #[default]
+    Horizontal,
+    Vertical,
+    VerticalCounterclockwise,
+}
+
+impl FloatPoint {
+    pub fn primary_offset_for_orientation(self, orientation: Orientation) -> f32 {
+        match orientation {
+            Orientation::Horizontal => self.x,
+            Orientation::Vertical => self.y,
+        }
+    }
+
+    pub fn set_primary_offset_for_orientation(&mut self, orientation: Orientation, value: f32) {
+        match orientation {
+            Orientation::Horizontal => self.x = value,
+            Orientation::Vertical => self.y = value,
+        }
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.x == 0.0 && self.y == 0.0
+    }
+
+    pub fn translate_by(&mut self, delta: Self) {
+        self.x += delta.x;
+        self.y += delta.y;
+    }
+
+    pub fn scaled(self, factor: f32) -> Self {
+        Self {
+            x: self.x * factor,
+            y: self.y * factor,
+        }
+    }
+
+    #[inline]
+    pub fn distance_from(self, other: Self) -> f32 {
+        if self == other {
+            return 0.0;
+        }
+        vector_length(self.x - other.x, self.y - other.y)
+    }
+}
+
+#[inline]
+pub(crate) fn vector_length(x: f32, y: f32) -> f32 {
+    // Both squares are exact in double precision. Only their sum and the
+    // square root round. Near a float midpoint this can change the last bit.
+    let a = f64::from(x);
+    let b = f64::from(y);
+    let length = (a * a + b * b).sqrt();
+
+    // Conversion to a normal float discards 29 bits. The midpoint is 1 << 28
+    // in those bits. Add one and ignore the lowest two bits to include the
+    // adjacent doubles in the fallback as well.
+    let near_midpoint = length.to_bits().wrapping_add(1) & 0x1fff_fffc == 1 << 28;
+    if length >= f64::from(f32::MIN_POSITIVE) && !near_midpoint {
+        length as f32
+    } else {
+        ak::math::hypot(x, y)
+    }
+}
+
+impl Add for FloatPoint {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            x: self.x + other.x,
+            y: self.y + other.y,
+        }
+    }
+}
+
+impl Sub for FloatPoint {
+    type Output = Self;
+
+    fn sub(self, other: Self) -> Self {
+        Self {
+            x: self.x - other.x,
+            y: self.y - other.y,
+        }
+    }
 }
 
 impl FloatVector3 {
@@ -135,6 +243,20 @@ impl Neg for FloatVector3 {
 }
 
 impl IntRect {
+    pub fn primary_offset_for_orientation(self, orientation: Orientation) -> i32 {
+        match orientation {
+            Orientation::Horizontal => self.x,
+            Orientation::Vertical => self.y,
+        }
+    }
+
+    pub fn primary_size_for_orientation(self, orientation: Orientation) -> i32 {
+        match orientation {
+            Orientation::Horizontal => self.width,
+            Orientation::Vertical => self.height,
+        }
+    }
+
     pub const fn new(x: i32, y: i32, width: i32, height: i32) -> Self {
         Self { x, y, width, height }
     }
@@ -164,6 +286,9 @@ impl IntRect {
     pub const fn inflated(self, w: i32, h: i32) -> Self {
         Self::new(self.x - w / 2, self.y - h / 2, self.width + w, self.height + h)
     }
+    pub const fn translated(self, dx: i32, dy: i32) -> Self {
+        Self::new(self.x + dx, self.y + dy, self.width, self.height)
+    }
     pub const fn inflated_edges(self, top: i32, right: i32, bottom: i32, left: i32) -> Self {
         Self::new(
             self.x - left,
@@ -172,6 +297,7 @@ impl IntRect {
             self.height + top + bottom,
         )
     }
+    #[inline]
     pub fn united(self, other: Self) -> Self {
         if self.is_empty() {
             return other;
@@ -185,6 +311,7 @@ impl IntRect {
         let bottom = self.bottom().max(other.bottom());
         Self::new(left, top, right - left, bottom - top)
     }
+    #[inline]
     pub fn intersected(self, other: Self) -> Self {
         let left = self.x.max(other.x);
         let right = self.right().min(other.right());
@@ -201,6 +328,14 @@ impl IntRect {
 }
 
 impl FloatRect {
+    pub fn contains_vertically(self, y: f32) -> bool {
+        y >= self.y && y < self.bottom()
+    }
+
+    pub fn contains_horizontally(self, x: f32) -> bool {
+        x >= self.x && x < self.right()
+    }
+
     pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
         Self { x, y, width, height }
     }
@@ -222,6 +357,16 @@ impl FloatRect {
     }
     pub fn is_empty(self) -> bool {
         self.width <= 0.0 || self.height <= 0.0
+    }
+    pub fn intersected(self, other: Self) -> Self {
+        let left = self.x.max(other.x);
+        let right = self.right().min(other.right());
+        let top = self.y.max(other.y);
+        let bottom = self.bottom().min(other.bottom());
+        if left > right || top > bottom {
+            return Self::default();
+        }
+        Self::new(left, top, right - left, bottom - top)
     }
     pub fn united(self, other: Self) -> Self {
         if self.is_empty() {
@@ -291,5 +436,13 @@ pub fn enclosing_int_rect(rect: FloatRect) -> IntRect {
     let y = rect.y.floor();
     let right = rect.right().ceil();
     let bottom = rect.bottom().ceil();
+    IntRect::new(x as i32, y as i32, (right - x) as i32, (bottom - y) as i32)
+}
+
+pub fn enclosed_int_rect(rect: FloatRect) -> IntRect {
+    let x = rect.x.ceil();
+    let y = rect.y.ceil();
+    let right = rect.right().floor();
+    let bottom = rect.bottom().floor();
     IntRect::new(x as i32, y as i32, (right - x) as i32, (bottom - y) as i32)
 }

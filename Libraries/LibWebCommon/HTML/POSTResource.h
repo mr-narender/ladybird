@@ -8,10 +8,11 @@
 
 #include <AK/ByteBuffer.h>
 #include <AK/Optional.h>
+#include <AK/String.h>
 #include <AK/Utf16String.h>
 #include <AK/Variant.h>
 #include <AK/Vector.h>
-#include <LibIPC/Forward.h>
+#include <LibGC/Forward.h>
 #include <LibWebCommon/Export.h>
 
 namespace Web::HTML {
@@ -46,20 +47,11 @@ struct POSTResource {
 
 using DocumentResource = Variant<Empty, Utf16String, POSTResource>;
 
-}
-
-namespace IPC {
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::POSTResource::Directive const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::POSTResource::Directive> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::POSTResource const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::POSTResource> decode(Decoder&);
+// The `Content-Type` of a request whose body is the POST resource's request body.
+WEBCOMMON_API String request_content_type_header_value(POSTResource const&);
 
 }
+
+GC_UNTRACED_CAPTURE(Web::HTML::POSTResource);
+
+#include <LibWebCommon/HTML/POSTResourceCodecs.h>

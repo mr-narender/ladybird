@@ -1,0 +1,21 @@
+{
+    "manifest_version": 2,
+    "name": "Unload test extension",
+    "version": "1.0",
+    "permissions": ["storage", "webRequest", "webRequestBlocking", "*://*.unload.localhost/*"],
+    "background": {
+        "scripts": ["background.js"]
+    },
+    "content_scripts": [
+        {
+            "matches": ["*://page.unload.localhost/*pending-injection-page-*"],
+            "js": ["pending-injection.js"],
+            "run_at": "document_end"
+        },
+        {
+            "matches": ["*://*.unload.localhost/*"],
+            "js": ["content.js"]
+        }
+    ],
+    "web_accessible_resources": ["war/*"]
+}

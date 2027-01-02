@@ -33,7 +33,7 @@ class [[nodiscard]] Utf16String : public Detail::Utf16StringBase {
     AK_MAKE_DEFAULT_MOVABLE(Utf16String);
 
 public:
-    AK_ALLOC_WITH_KMALLOC;
+    AK_ALLOC_WITH_KMALLOC_PARTITION(HeapPartition::Container);
 
     using Utf16StringBase::Utf16StringBase;
     ALWAYS_INLINE ~Utf16String() = default;
@@ -43,18 +43,9 @@ public:
     {
     }
 
-    ALWAYS_INLINE static Utf16String from_utf8(StringView utf8_string)
-    {
-        VERIFY(Utf8View { utf8_string }.validate());
-        return from_utf8_without_validation(utf8_string);
-    }
+    static Utf16String from_utf8(StringView);
 
     ALWAYS_INLINE static Utf16String from_utf8(String const& utf8_string)
-    {
-        return from_utf8_without_validation(utf8_string);
-    }
-
-    ALWAYS_INLINE static Utf16String from_utf8(FlyString const& utf8_string)
     {
         return from_utf8_without_validation(utf8_string);
     }
@@ -64,13 +55,13 @@ public:
         Yes,
     };
     static Utf16String from_utf8_with_replacement_character(StringView, WithBOMHandling = WithBOMHandling::Yes);
+    static Utf16String from_wtf8_with_replacement_character(StringView);
 
-    ALWAYS_INLINE static ErrorOr<Utf16String> try_from_utf8(StringView utf8_string)
-    {
-        if (!Utf8View { utf8_string }.validate())
-            return Error::from_string_literal("Input was not valid UTF-8");
-        return from_utf8_without_validation(utf8_string);
-    }
+    static ErrorOr<Utf16String> try_from_utf8(StringView);
+
+    // Returns an empty Optional if the input is not well-formed UTF-8. Unlike try_from_utf8(), this also rejects WTF-8
+    // input that encodes lone surrogates.
+    static Optional<Utf16String> from_well_formed_utf8(StringView);
 
     static Utf16String from_utf8_without_validation(StringView);
     static Utf16String from_ascii_without_validation(ReadonlyBytes);
@@ -120,13 +111,6 @@ public:
     template<typename T>
     requires(IsOneOf<RemoveCVReference<T>, Utf16String, Utf16FlyString>)
     static Utf16String from_utf16(T&&) = delete;
-
-    ALWAYS_INLINE static constexpr Utf16String from_ascii_character(u8 character)
-    {
-        auto short_string = Detail::ShortString::create_with_byte_count(1);
-        short_string.storage[0] = character;
-        return Utf16String { short_string };
-    }
 
     [[nodiscard]] static constexpr Utf16String from_ascii_short_string_without_validation(char const* data, size_t length)
     {
@@ -195,7 +179,6 @@ public:
 
     static Utf16String repeated(u32 code_point, size_t count);
 
-    Utf16String to_well_formed() const;
     String to_well_formed_utf8() const;
 
     // These methods require linking LibUnicode.
@@ -203,14 +186,13 @@ public:
     Utf16String to_uppercase(Optional<Utf16View> const& locale = {}) const;
     Utf16String to_titlecase(Optional<Utf16View> const& locale = {}, TrailingCodePointTransformation trailing_code_point_transformation = TrailingCodePointTransformation::Lowercase) const;
     Utf16String to_casefold() const;
-    Utf16String to_fullwidth() const;
 
     ALWAYS_INLINE Utf16String to_ascii_lowercase() const
     {
         auto view = utf16_view();
 
-        if (view.has_ascii_storage()) {
-            if (!any_of(view.ascii_span(), is_ascii_upper_alpha))
+        if (view.has_latin1_storage()) {
+            if (!any_of(view.latin1_span(), is_ascii_upper_alpha))
                 return *this;
         } else {
             if (!any_of(view.utf16_span(), is_ascii_upper_alpha))
@@ -224,8 +206,8 @@ public:
     {
         auto view = utf16_view();
 
-        if (view.has_ascii_storage()) {
-            if (!any_of(view.ascii_span(), is_ascii_lower_alpha))
+        if (view.has_latin1_storage()) {
+            if (!any_of(view.latin1_span(), is_ascii_lower_alpha))
                 return *this;
         } else {
             if (!any_of(view.utf16_span(), is_ascii_lower_alpha))
@@ -233,11 +215,6 @@ public:
         }
 
         return view.to_ascii_uppercase();
-    }
-
-    ALWAYS_INLINE Utf16String to_ascii_titlecase() const
-    {
-        return utf16_view().to_ascii_titlecase();
     }
 
     ALWAYS_INLINE Utf16String replace(char16_t needle, Utf16View const& replacement, ReplaceMode replace_mode) const
@@ -281,10 +258,8 @@ public:
         return trim(" \n\t\v\f\r"sv, mode);
     }
 
-    ALWAYS_INLINE Utf16String escape_html_entities() const { return utf16_view().escape_html_entities(); }
-
     static Utf16String from_string_builder(Badge<Utf16StringBuilder>, Utf16StringBuilder& builder);
-    static ErrorOr<Utf16String> from_ipc_stream(Stream&, size_t length_in_code_units, bool is_ascii);
+    static ErrorOr<Utf16String> from_ipc_stream(Stream&, size_t length_in_code_units, bool has_latin1_storage);
 
     template<typename Callback>
     static Utf16String create_uninitialized_ascii(size_t length_in_code_units, Callback callback)

@@ -1,0 +1,131 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+use crate::interpreter::vm::Vm;
+use crate::layout::cell::Gc;
+use crate::layout::object::Object;
+use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
+use crate::runtime::completion::{Must, ThrowCompletionOr};
+use crate::runtime::intl::relative_time_format::{
+    RelativeTimeFormat, format_relative_time, format_relative_time_to_parts,
+};
+use crate::runtime::native_function::raw_native;
+use crate::runtime::object::define_prototype;
+use crate::runtime::property_key::PropertyKey;
+use crate::runtime::prototype_object::typed_this_object;
+use crate::runtime::realm::Realm;
+use crate::runtime::static_properties::{intrinsic, method, static_property_table, string};
+use crate::utf16::Utf16View;
+
+// 18.3 Properties of the Intl.RelativeTimeFormat Prototype Object, https://tc39.es/ecma402/#sec-properties-of-intl-relativetimeformat-prototype-object
+define_prototype!(RelativeTimeFormatPrototype);
+
+fn typed_this_relative_time_format(vm: &Vm) -> ThrowCompletionOr<Gc<RelativeTimeFormat>> {
+    typed_this_object::<RelativeTimeFormat>(vm, "Intl.RelativeTimeFormat")
+}
+
+impl RelativeTimeFormatPrototype {
+    fn initialize(object: &Object, vm: &Vm, _realm: Gc<Realm>) {
+        object.define_static_properties(
+            vm,
+            static_property_table!([
+                // 18.3.5 Intl.RelativeTimeFormat.prototype [ %Symbol.toStringTag% ], https://tc39.es/ecma402/#sec-Intl.RelativeTimeFormat.prototype-toStringTag
+                string("@@toStringTag", "Intl.RelativeTimeFormat"),
+                method(
+                    "resolvedOptions",
+                    raw_native!(RelativeTimeFormatPrototype::resolved_options),
+                    0
+                ),
+                method("format", raw_native!(RelativeTimeFormatPrototype::format), 2),
+                method(
+                    "formatToParts",
+                    raw_native!(RelativeTimeFormatPrototype::format_to_parts),
+                    2
+                ),
+                intrinsic("constructor", |vm, realm| {
+                    Value::from_object(realm.intrinsics().intl_relative_time_format_constructor(vm))
+                }),
+            ]),
+        );
+    }
+
+    // 18.3.2 Intl.RelativeTimeFormat.prototype.resolvedOptions ( ), https://tc39.es/ecma402/#sec-intl.relativetimeformat.prototype.resolvedoptions
+    fn resolved_options(vm: &Vm) -> ThrowCompletionOr<Value> {
+        let realm = vm.current_realm().expect("a built-in function runs in a realm");
+        let names = &NAMES;
+
+        // 1. Let relativeTimeFormat be the this value.
+        // 2. Perform ? RequireInternalSlot(relativeTimeFormat, [[InitializedRelativeTimeFormat]]).
+        let relative_time_format = typed_this_relative_time_format(vm)?;
+
+        // 3. Let options be OrdinaryObjectCreate(%Object.prototype%).
+        let options = Object::create(vm, realm, Some(realm.object_prototype()));
+        let create_data_property = |property: &PropertyKey, value: Value| {
+            options.create_data_property_or_throw(vm, property, value).must();
+        };
+
+        // 4. For each row of Table 33, except the header row, in table order, do
+        //     a. Let p be the Property value of the current row.
+        //     b. Let v be the value of relativeTimeFormat's internal slot whose name is the Internal Slot value of the current row.
+        //     c. Assert: v is not undefined.
+        //     d. Perform ! CreateDataPropertyOrThrow(options, p, v).
+        create_data_property(
+            &names.locale,
+            Value::from_utf16_string(vm, relative_time_format.locale()),
+        );
+        create_data_property(&names.style, Value::from_utf8(vm, relative_time_format.style_string()));
+        create_data_property(
+            &names.numeric,
+            Value::from_utf8(vm, relative_time_format.numeric_string()),
+        );
+        create_data_property(
+            &names.numberingSystem,
+            Value::from_utf16_string(vm, relative_time_format.numbering_system()),
+        );
+
+        // 5. Return options.
+        Ok(Value::from_object(options))
+    }
+
+    // 18.3.3 Intl.RelativeTimeFormat.prototype.format ( value, unit ), https://tc39.es/ecma402/#sec-Intl.RelativeTimeFormat.prototype.format
+    fn format(vm: &Vm) -> ThrowCompletionOr<Value> {
+        // 1. Let relativeTimeFormat be the this value.
+        // 2. Perform ? RequireInternalSlot(relativeTimeFormat, [[InitializedRelativeTimeFormat]]).
+        let relative_time_format = typed_this_relative_time_format(vm)?;
+
+        // 3. Let value be ? ToNumber(value).
+        let value = vm.argument(0).to_number(vm)?;
+
+        // 4. Let unit be ? ToString(unit).
+        let unit = vm.argument(1).to_utf16_string(vm)?;
+
+        // 5. Return ? FormatRelativeTime(relativeTimeFormat, value, unit).
+        let formatted = format_relative_time(vm, &relative_time_format, value.as_f64(), Utf16View::of_string(&unit))?;
+        Ok(Value::from_utf16_string(vm, formatted))
+    }
+
+    // 18.3.4 Intl.RelativeTimeFormat.prototype.formatToParts ( value, unit ), https://tc39.es/ecma402/#sec-Intl.RelativeTimeFormat.prototype.formatToParts
+    fn format_to_parts(vm: &Vm) -> ThrowCompletionOr<Value> {
+        // 1. Let relativeTimeFormat be the this value.
+        // 2. Perform ? RequireInternalSlot(relativeTimeFormat, [[InitializedRelativeTimeFormat]]).
+        let relative_time_format = typed_this_relative_time_format(vm)?;
+
+        // 3. Let value be ? ToNumber(value).
+        let value = vm.argument(0).to_number(vm)?;
+
+        // 4. Let unit be ? ToString(unit).
+        let unit = vm.argument(1).to_utf16_string(vm)?;
+
+        // 5. Return ? FormatRelativeTimeToParts(relativeTimeFormat, value, unit).
+        Ok(Value::from_object(format_relative_time_to_parts(
+            vm,
+            &relative_time_format,
+            value.as_f64(),
+            Utf16View::of_string(&unit),
+        )?))
+    }
+}

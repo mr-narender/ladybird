@@ -1,0 +1,175 @@
+/*
+ * Copyright (c) 2024, Shannon Booth <shannon@serenityos.org>
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+use libjs_rust::api::Trace;
+use libweb_webaudio::rendering::render_nodes::create_passthrough_render_node;
+
+use super::audio_node::{
+    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, inherits_audio_node,
+};
+use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
+use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
+use crate::bindings::WebIdlResult;
+use crate::bindings::interface::{Ref, allocate};
+use crate::bindings::world::BrandedCallContext;
+
+// https://webaudio.github.io/web-audio-api/#DynamicsCompressorNode
+#[derive(Trace)]
+#[repr(C)]
+pub(crate) struct DynamicsCompressorNode {
+    node: AudioNode,
+
+    // https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-threshold
+    threshold: Ref<AudioParam>,
+
+    // https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-knee
+    knee: Ref<AudioParam>,
+
+    // https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-ratio
+    ratio: Ref<AudioParam>,
+
+    // https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-attack
+    attack: Ref<AudioParam>,
+
+    // https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-release
+    release: Ref<AudioParam>,
+
+    // https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-internal-reduction-slot
+    reduction: f32, // [[internal reduction]]
+}
+
+inherits_audio_node!(DynamicsCompressorNode, AudioNode);
+
+pub(crate) struct DynamicsCompressorOptions {
+    pub parent: AudioNodeOptions,
+    pub threshold: f32,
+    pub knee: f32,
+    pub ratio: f32,
+    pub attack: f32,
+    pub release: f32,
+}
+
+impl DynamicsCompressorNode {
+    // https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-dynamicscompressornode
+    pub(crate) fn construct(
+        cx: &BrandedCallContext<'_>,
+        context: AnyBaseAudioContext,
+        options: DynamicsCompressorOptions,
+    ) -> WebIdlResult<Ref<Self>> {
+        Self::create(cx, context, &options)
+    }
+
+    pub(crate) fn create(
+        cx: &BrandedCallContext<'_>,
+        context: AnyBaseAudioContext,
+        options: &DynamicsCompressorOptions,
+    ) -> WebIdlResult<Ref<Self>> {
+        // Create the node and allocate memory
+        let node = allocate(cx.vm(), |defer_gc| Self {
+            node: AudioNode::new(defer_gc, context, 2),
+            threshold: AudioParam::create(
+                cx.vm(),
+                context,
+                None,
+                options.threshold,
+                -100.,
+                0.,
+                AutomationRate::KRate,
+                FixedAutomationRate::Yes,
+            ),
+            knee: AudioParam::create(
+                cx.vm(),
+                context,
+                None,
+                options.knee,
+                0.,
+                40.,
+                AutomationRate::KRate,
+                FixedAutomationRate::Yes,
+            ),
+            ratio: AudioParam::create(
+                cx.vm(),
+                context,
+                None,
+                options.ratio,
+                1.,
+                20.,
+                AutomationRate::KRate,
+                FixedAutomationRate::Yes,
+            ),
+            attack: AudioParam::create(
+                cx.vm(),
+                context,
+                None,
+                options.attack,
+                0.,
+                1.,
+                AutomationRate::KRate,
+                FixedAutomationRate::Yes,
+            ),
+            release: AudioParam::create(
+                cx.vm(),
+                context,
+                None,
+                options.release,
+                0.,
+                1.,
+                AutomationRate::KRate,
+                FixedAutomationRate::Yes,
+            ),
+            reduction: 0.,
+        });
+        node.node.set_this(AnyAudioNode::DynamicsCompressorNode(node));
+        node.threshold.set_owner(AnyAudioNode::DynamicsCompressorNode(node));
+        node.knee.set_owner(AnyAudioNode::DynamicsCompressorNode(node));
+        node.ratio.set_owner(AnyAudioNode::DynamicsCompressorNode(node));
+        node.attack.set_owner(AnyAudioNode::DynamicsCompressorNode(node));
+        node.release.set_owner(AnyAudioNode::DynamicsCompressorNode(node));
+
+        // Default options for channel count and interpretation
+        // https://webaudio.github.io/web-audio-api/#DynamicsCompressorNode
+        let default_options = AudioNodeDefaultOptions {
+            channel_count_mode: ChannelCountMode::ClampedMax,
+            ..Default::default()
+        };
+
+        // FIXME: Set tail-time to yes
+        node.node
+            .initialize_audio_node_options(cx, &options.parent, &default_options)?;
+
+        // FIXME: Implement actual dynamics compression; for now the signal passes through unchanged.
+        node.node.queue_render_node_creation(create_passthrough_render_node(
+            node.node.node_id(),
+            BaseAudioContext::RENDER_QUANTUM_SIZE as usize,
+        ));
+        Ok(node)
+    }
+
+    pub(crate) fn threshold(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioParam>> {
+        Ok(self.threshold)
+    }
+
+    pub(crate) fn knee(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioParam>> {
+        Ok(self.knee)
+    }
+
+    pub(crate) fn ratio(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioParam>> {
+        Ok(self.ratio)
+    }
+
+    pub(crate) fn attack(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioParam>> {
+        Ok(self.attack)
+    }
+
+    pub(crate) fn release(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioParam>> {
+        Ok(self.release)
+    }
+
+    pub(crate) fn reduction(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f32> {
+        Ok(self.reduction)
+    }
+}

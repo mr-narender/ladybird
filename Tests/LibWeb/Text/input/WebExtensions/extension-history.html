@@ -1,0 +1,99 @@
+<!doctype html>
+<script src="../include.js"></script>
+<script>
+    // An extension with the history permission searches the history and hears of its changes. One without it has no
+    // history API.
+    promiseTest(() => httpTestServer().withLock("extension-history", runTest));
+
+    async function runTest() {
+        const own = JSON.parse(await internals.loadTestExtension("history"));
+        const none = JSON.parse(await internals.loadTestExtension("history-none"));
+        const prefix = `h${uniqueID()}`.toLowerCase();
+        const pageA = `http://${prefix}.history.test/a`;
+        const pageB = `http://${prefix}.history.test/b`;
+        const messages = [];
+        let waiter = null;
+        addEventListener("message", event => {
+            messages.push(event.data);
+            waiter?.();
+        });
+        const nextMessage = async predicate => {
+            for (;;) {
+                const index = messages.findIndex(predicate);
+                if (index !== -1) return messages.splice(index, 1)[0];
+                await new Promise(resolve => (waiter = resolve));
+            }
+        };
+        const frame = async uuid => {
+            const iframe = document.createElement("iframe");
+            iframe.src = `moz-extension://${uuid}/history-page.html`;
+            document.body.appendChild(iframe);
+            await nextMessage(message => message.ready);
+            return iframe.contentWindow;
+        };
+        let nextId = 0;
+        const search = async (target, query) => {
+            const id = ++nextId;
+            target.postMessage({ id, query }, "*");
+            const message = await nextMessage(message => message.id === id);
+            if (message.error !== undefined) return `error: ${message.error}`;
+            return message.result
+                .map(item => `${item.url} "${item.title}" visits=${item.visitCount} typed=${item.typedCount} at=${item.lastVisitTime}`.replaceAll(prefix, "<prefix>"))
+                .sort()
+                .join(" | ");
+        };
+        const ownPage = await frame(own.uuid);
+        const nonePage = await frame(none.uuid);
+
+        println(`without permission: ${await search(nonePage, { text: "" })}`);
+
+        const visit = async (url, title, time, typed = false) => {
+            println(`visit: ${await internals.changeHistoryForTesting("history-visit", JSON.stringify({ url, title, time, typed }))}`);
+            const { visited } = await nextMessage(message => message.visited?.url === url);
+            println(`onVisited: ${visited.url} "${visited.title}" visits=${visited.visitCount} typed=${visited.typedCount} at=${visited.lastVisitTime} id=${typeof visited.id}`.replaceAll(prefix, "<prefix>"));
+            return visited.id;
+        };
+        const idA = await visit(pageA, "Page A", 1000, true);
+        const idB = await visit(pageB, "Page B", 2000);
+        await visit(pageA, `Page A again ${prefix}`, 3000);
+
+        println(`all: ${await search(ownPage, { text: prefix, startTime: 0 })}`);
+        println(`by title: ${await search(ownPage, { text: `again ${prefix}`, startTime: new Date(0), endTime: 3000 })}`);
+        println(`each word: ${await search(ownPage, { text: `${prefix}  AGAIN`, startTime: 0 })}`);
+        println(`most recent: ${await search(ownPage, { text: prefix, startTime: 0, maxResults: 1 })}`);
+        println(`since 2500: ${await search(ownPage, { text: prefix, startTime: "2500" })}`);
+        println(`last day: ${await search(ownPage, { text: prefix })}`);
+        println(`reversed: ${await search(ownPage, { text: prefix, startTime: 2, endTime: 1 })}`);
+        println(`no text: ${await search(ownPage, { startTime: 0 })}`);
+        println(`zero results: ${await search(ownPage, { text: prefix, maxResults: 0 })}`);
+
+        println(`wrong property: ${await search(ownPage, { text: prefix, maxResult: 1 })}`);
+        println(`non-finite limit: ${await search(ownPage, { text: prefix, maxResults: NaN })}`);
+        for (const startTime of [true, [1], -1, 1.5])
+            println(`startTime ${JSON.stringify(startTime)}: ${await search(ownPage, { text: prefix, startTime })}`);
+        println(`invalid date: ${await search(ownPage, { text: prefix, endTime: new Date(NaN) })}`);
+        println(`ISO date: ${await search(ownPage, { text: prefix, startTime: "1970-01-01T00:00:02.500Z" })}`);
+
+        const changeTitle = async (url, title) => {
+            const error = await internals.changeHistoryForTesting("history-title", JSON.stringify({ url, title }));
+            if (error) throw new Error(error);
+        };
+        await changeTitle(pageB, "Page B");
+        const missing = `http://${prefix}.history.test/missing`;
+        await changeTitle(missing, "Never visited");
+        await changeTitle(pageB, "Changed");
+        const { titleChanged } = await nextMessage(message => message.titleChanged?.url === pageB);
+        println(`onTitleChanged: ${titleChanged.title}, same id: ${titleChanged.id === idB}, keys: ${Object.keys(titleChanged).sort()}`);
+        println(`updated: ${await search(ownPage, { text: `${prefix} Changed`, startTime: 0 })}`);
+        println(`title for missing page: ${messages.some(message => message.titleChanged?.url === missing)}`);
+        const titles = messages.filter(message => message.titleChanged?.url === pageA).map(message => message.titleChanged);
+        println(`titles on revisiting: ${titles.length}, same id: ${titles[0]?.id === idA}, title: ${titles[0]?.title.replace(prefix, "<prefix>")}`);
+
+        for (const url of [pageA, pageB]) {
+            println(`remove: ${await internals.changeHistoryForTesting("history-remove", JSON.stringify({ url }))}`);
+            const { removed } = await nextMessage(message => message.removed?.urls?.includes(url));
+            println(`onVisitRemoved: all=${removed.allHistory} ${removed.urls.map(url => url.replace(prefix, "<prefix>")).join(" ")}`);
+        }
+        println(`after removal: ${await search(ownPage, { text: prefix, startTime: 0 })}`);
+    }
+</script>

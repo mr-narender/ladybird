@@ -7,7 +7,6 @@
 #include <AK/ByteBuffer.h>
 #include <AK/ByteString.h>
 #include <AK/Enumerate.h>
-#include <AK/FlyString.h>
 #include <AK/Function.h>
 #include <AK/String.h>
 #include <AK/StringBuilder.h>
@@ -20,12 +19,6 @@
 namespace AK {
 
 StringView::StringView(String const& string)
-    : m_characters(reinterpret_cast<char const*>(string.bytes().data()))
-    , m_length(string.bytes().size())
-{
-}
-
-StringView::StringView(FlyString const& string)
     : m_characters(reinterpret_cast<char const*>(string.bytes().data()))
     , m_length(string.bytes().size())
 {
@@ -153,16 +146,6 @@ bool StringView::ends_with(StringView str, CaseSensitivity case_sensitivity) con
     return StringUtils::ends_with(*this, str, case_sensitivity);
 }
 
-bool StringView::matches(StringView mask, Vector<MaskSpan>& mask_spans, CaseSensitivity case_sensitivity) const
-{
-    return StringUtils::matches(*this, mask, case_sensitivity, &mask_spans);
-}
-
-bool StringView::matches(StringView mask, CaseSensitivity case_sensitivity) const
-{
-    return StringUtils::matches(*this, mask, case_sensitivity);
-}
-
 bool StringView::contains(char needle) const
 {
     return memchr(m_characters, static_cast<unsigned char>(needle), m_length) != nullptr;
@@ -216,35 +199,6 @@ String StringView::to_ascii_lowercase_string() const
     return result;
 }
 
-String StringView::to_ascii_uppercase_string() const
-{
-    VERIFY(Utf8View { *this }.validate());
-
-    String result;
-
-    MUST(result.replace_with_new_string(Badge<StringView> {}, length(), [&](Bytes buffer) -> ErrorOr<void> {
-        for (auto [i, character] : enumerate(bytes()))
-            buffer[i] = static_cast<u8>(AK::to_ascii_uppercase(character));
-        return {};
-    }));
-
-    return result;
-}
-
-String StringView::to_ascii_titlecase_string() const
-{
-    return StringUtils::to_titlecase(*this);
-}
-
-StringView StringView::substring_view_starting_from_substring(StringView substring) const
-{
-    char const* remaining_characters = substring.characters_without_null_termination();
-    VERIFY(remaining_characters >= m_characters);
-    VERIFY(remaining_characters <= m_characters + m_length);
-    size_t remaining_length = m_length - (remaining_characters - m_characters);
-    return { remaining_characters, remaining_length };
-}
-
 StringView StringView::substring_view_starting_after_substring(StringView substring) const
 {
     char const* remaining_characters = substring.characters_without_null_termination() + substring.length();
@@ -276,11 +230,6 @@ ByteString StringView::to_byte_string() const { return ByteString { *this }; }
 ByteString StringView::replace(StringView needle, StringView replacement, ReplaceMode replace_mode) const
 {
     return StringUtils::replace(*this, needle, replacement, replace_mode);
-}
-
-Vector<size_t> StringView::find_all(StringView needle) const
-{
-    return StringUtils::find_all(*this, needle);
 }
 
 Vector<StringView> StringView::split_view_if(Function<bool(char)> const& predicate, SplitBehavior split_behavior) const

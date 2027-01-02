@@ -11,12 +11,32 @@
 #include <AK/Time.h>
 #include <AK/Variant.h>
 #include <AK/Vector.h>
-#include <LibIPC/Forward.h>
-#include <LibJS/ConsoleLogLevel.h>
 #include <LibWebCommon/Export.h>
 #include <LibWebCommon/Forward.h>
 
 namespace WebView {
+
+// https://console.spec.whatwg.org/#logger
+// These are not really levels, but that's the term used in the spec.
+// NB: The order is that of the ConsoleLogLevel of LibJS, whose levels the consoles of LibWeb send as numbers.
+enum class ConsoleLogLevel : u8 {
+    Assert,
+    Count,
+    CountReset,
+    Debug,
+    Dir,
+    DirXML,
+    Error,
+    Group,
+    GroupCollapsed,
+    Info,
+    Log,
+    TimeEnd,
+    TimeLog,
+    Table,
+    Trace,
+    Warn,
+};
 
 enum class ConsoleLogType : u8 {
     ConsoleAPI,
@@ -32,7 +52,7 @@ struct WEBCOMMON_API StackFrame {
 };
 
 struct WEBCOMMON_API ConsoleLog {
-    JS::ConsoleLogLevel level;
+    ConsoleLogLevel level;
     Vector<JsonValue> arguments;
     ConsoleLogType type { ConsoleLogType::ConsoleAPI };
     Optional<StackFrame> location;
@@ -51,43 +71,15 @@ struct WEBCOMMON_API ConsoleTrace {
     Vector<StackFrame> stack;
 };
 
+// The end of the group that the latest console.group() or console.groupCollapsed() started.
+struct WEBCOMMON_API ConsoleGroupEnd {
+};
+
 struct WEBCOMMON_API ConsoleOutput {
     UnixDateTime timestamp;
-    Variant<ConsoleLog, ConsoleError, ConsoleTrace> output;
+    Variant<ConsoleLog, ConsoleError, ConsoleTrace, ConsoleGroupEnd> output;
 };
 
 }
 
-namespace IPC {
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::ConsoleLog const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::ConsoleLog> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::StackFrame const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::StackFrame> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::ConsoleError const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::ConsoleError> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::ConsoleTrace const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::ConsoleTrace> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::ConsoleOutput const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::ConsoleOutput> decode(Decoder&);
-
-}
+#include <LibWebCommon/WebView/ConsoleOutputCodecs.h>

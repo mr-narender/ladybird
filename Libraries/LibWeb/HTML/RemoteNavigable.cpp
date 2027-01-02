@@ -6,33 +6,34 @@
 
 #include <AK/NeverDestroyed.h>
 #include <LibGC/Heap.h>
-#include <LibWeb/Bindings/MainThreadVM.h>
+#include <LibURL/RustIntegration.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/PreparedNavigationDescriptor.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
-#include <LibWeb/HTML/RemoteWindow.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/FetchClient.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowProxy.h>
-#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWebCommon/HTML/PostedMessageDescriptor.h>
 
 namespace Web::HTML {
 
 GC_DEFINE_ALLOCATOR(RemoteNavigable);
 
-HashTable<GC::RawRef<RemoteNavigable>>& all_remote_navigables()
+GC::WeakHashSet<RemoteNavigable>& all_remote_navigables()
 {
-    static NeverDestroyed<HashTable<GC::RawRef<RemoteNavigable>>> set;
+    // NB: Worker agents have no navigables, and these are cells of the window agent's heap.
+    static thread_local NeverDestroyed<GC::WeakHashSet<RemoteNavigable>> set;
     return *set;
 }
 
 GC::Ptr<RemoteNavigable> remote_navigable_with_id(Page const& page, CrossProcessId id)
 {
     for (auto& navigable : all_remote_navigables()) {
-        if (navigable->id() == id && &navigable->page() == &page)
+        if (navigable.id() == id && &navigable.page() == &page)
             return navigable;
     }
     return nullptr;
@@ -44,7 +45,7 @@ GC::Ref<RemoteNavigable> RemoteNavigable::create(GC::Ref<Page> page, CrossProces
 }
 
 RemoteNavigable::RemoteNavigable(GC::Ref<Page> page, CrossProcessId id, GC::Ptr<Navigable> parent, ReplicatedNavigableState replicated_state)
-    : Navigable(page)
+    : Navigable(page, IsLocal::No)
     , m_replicated_state(move(replicated_state))
 {
     set_id(id);
@@ -53,12 +54,6 @@ RemoteNavigable::RemoteNavigable(GC::Ref<Page> page, CrossProcessId id, GC::Ptr<
 }
 
 RemoteNavigable::~RemoteNavigable() = default;
-
-void RemoteNavigable::finalize()
-{
-    all_remote_navigables().remove(*this);
-    Base::finalize();
-}
 
 void RemoteNavigable::remove_from_all_remote_navigables()
 {
@@ -70,8 +65,6 @@ void RemoteNavigable::visit_edges(Cell::Visitor& visitor)
     Base::visit_edges(visitor);
     visitor.visit(m_children);
     visitor.visit(m_window_proxy);
-    visitor.visit(m_active_window);
-    visitor.visit(m_active_browsing_context_opener_window_proxy);
     visitor.visit(m_provisional_navigable);
 }
 
@@ -96,116 +89,112 @@ void RemoteNavigable::replace_child(Navigable& child, GC::Ref<Navigable> replace
     m_children[*index] = replacement;
 }
 
+// The WindowProxy of a navigable hosted by another process answers every access on the cross-origin path, so it
+// belongs to no realm.
 GC::Ptr<WindowProxy> RemoteNavigable::active_window_proxy()
 {
-    // The WindowProxy of a navigable hosted by another process answers every access on the cross-origin path. It lives
-    // in the realm of a document this page hosts, or in the realm of the script asking for it when the page only
-    // represents an opener's tab and hosts no document.
     if (!m_window_proxy) {
-        auto local_roots = page().local_roots();
-        if (local_roots.is_empty()) {
-            m_window_proxy = WindowProxy::create(*Bindings::main_thread_vm().current_realm());
-        } else {
-            auto window = local_roots.first()->active_window();
-            VERIFY(window);
-            m_window_proxy = WindowProxy::create(relevant_realm(*window));
-        }
-        m_window_proxy->set_window(active_window());
+        m_window_proxy = WindowProxy::create(*this);
     }
     return m_window_proxy;
 }
 
-GC::Ptr<WindowProxy> RemoteNavigable::active_browsing_context_opener_window_proxy() const
+GC::Ptr<Navigable> RemoteNavigable::active_browsing_context_opener_navigable() const
 {
-    // NB: The active browsing context is in the process hosting this navigable, which replicates its opener browsing
-    //     context as the navigable that browsing context is active in. The opener can be in another tab, which this
-    //     process holds in a page of its own.
-    if (!m_replicated_state.active_browsing_context_has_opener)
+    if (!m_replicated_state.opener_navigable_id.has_value())
         return nullptr;
-    if (auto const& opener_navigable_id = m_replicated_state.opener_navigable_id; opener_navigable_id.has_value()) {
-        for (auto& local_navigable : all_local_navigables()) {
-            if (local_navigable->id() == *opener_navigable_id && !local_navigable->has_been_destroyed())
-                return m_active_browsing_context_opener_window_proxy = local_navigable->active_window_proxy();
-        }
-        for (auto& remote_navigable : all_remote_navigables()) {
-            if (remote_navigable->id() == *opener_navigable_id && !remote_navigable->has_been_destroyed())
-                return m_active_browsing_context_opener_window_proxy = remote_navigable->active_window_proxy();
-        }
+    return navigable_with_id_in_any_page(page(), *m_replicated_state.opener_navigable_id);
+}
+
+GC::Ptr<Navigable> RemoteNavigable::active_browsing_context_one_permitted_sandboxed_navigator() const
+{
+    if (!m_replicated_state.one_permitted_sandboxed_navigator_navigable_id.has_value())
+        return nullptr;
+    return navigable_with_id_in_any_page(page(), *m_replicated_state.one_permitted_sandboxed_navigator_navigable_id);
+}
+
+static Optional<EnvironmentId> environment_of_another_shown_document_same_origin_with(EnvironmentSettingsObject const& settings)
+{
+    for (auto& navigable : all_local_navigables()) {
+        auto document = navigable.active_document();
+        if (!document || navigable.is_in_a_destroyed_subtree() || !document->origin().is_same_origin(settings.origin()))
+            continue;
+        auto const& document_settings = document->relevant_settings_object();
+        if (document_settings.id() != settings.id())
+            return document_settings.id();
     }
-
-    // NB: A browsing context keeps its opener browsing context once that is discarded, and its window is closed. The
-    //     opener's navigable is not replicated then, and the WindowProxy found for it before stands for it.
-    return m_active_browsing_context_opener_window_proxy;
+    return {};
 }
 
-GC::Ref<RemoteWindow> RemoteNavigable::active_window()
-{
-    if (!m_active_window)
-        m_active_window = RemoteWindow::create(*this);
-    return *m_active_window;
-}
+extern "C" void web_window_post_message_send_remote(RemoteNavigable* target, EnvironmentSettingsObject* settings, SerializedTransferRecord* record, URL::FFI::FfiOrigin const* target_origin, WindowProxy* source);
 
-Vector<GC::Root<Navigable>> RemoteNavigable::document_tree_child_navigables()
+void web_window_post_message_send_remote(RemoteNavigable* target, EnvironmentSettingsObject* settings, SerializedTransferRecord* record, URL::FFI::FfiOrigin const* target_origin, WindowProxy* source)
 {
-    // NB: The children are in the order the UI process learned of their creation, not in tree order.
-    Vector<GC::Root<Navigable>> navigables;
-    for (auto& child : m_children) {
-        if (child->container_is_in_document_tree())
-            navigables.append(*child);
+    Optional<CrossProcessId> source_navigable_id;
+    // AD-HOC: The UI process takes the source only from a navigable this process hosts, so a source whose [[Window]] is
+    //         in another process is null.
+    // NB: A navigable in a destroyed subtree is discarded, like it is for the source's window.parent.
+    if (auto window = source->window()) {
+        if (auto source_navigable = window->navigable(); source_navigable && !source_navigable->is_in_a_destroyed_subtree())
+            source_navigable_id = source_navigable->id();
     }
-    return navigables;
-}
-
-Vector<GC::Root<Navigable>> RemoteNavigable::active_document_inclusive_descendant_navigables()
-{
-    // The navigable's subtree as the UI process replicates it: itself, then each child's inclusive descendants.
-    Vector<GC::Root<Navigable>> navigables;
-    navigables.append(*this);
-    for (auto& child : m_children)
-        navigables.extend(child->active_document_inclusive_descendant_navigables());
-    return navigables;
+    Variant<Utf16String, URL::Origin> target_origin_value = u"*"_utf16;
+    if (target_origin)
+        target_origin_value = URL::RustIntegration::origin_from_ffi(*target_origin);
+    PostedMessageDescriptor posted_message {
+        .serialize_with_transfer_result = move(*record),
+        .target_origin = move(target_origin_value),
+        .incumbent_settings_id = settings->id(),
+        .same_origin_settings_id = environment_of_another_shown_document_same_origin_with(*settings),
+        .source_navigable_id = source_navigable_id,
+    };
+    target->page().client().request_post_message_to_remote_navigable(*target, move(posted_message));
 }
 
 void RemoteNavigable::set_replicated_state(ReplicatedNavigableState state)
 {
     auto was_delaying_the_load_event_of_its_container = m_replicated_state.delays_the_load_event_of_its_container;
     auto previous_compositor_context_id = m_replicated_state.compositor_context_id;
-    if (!state.active_browsing_context_has_opener || (state.opener_navigable_id.has_value() && state.opener_navigable_id != m_replicated_state.opener_navigable_id))
-        m_active_browsing_context_opener_window_proxy = nullptr;
+    auto previous_natural_size = m_replicated_state.natural_size_of_active_document;
     m_replicated_state = move(state);
-
-    // The documents of the navigable's children hosted here composite into the context its document is painted
-    // through, wherever that document is hosted.
-    if (previous_compositor_context_id != m_replicated_state.compositor_context_id) {
-        for (auto& child : m_children) {
-            if (auto* local_child = as_if<LocalNavigable>(*child))
-                local_child->set_parent_compositor_context(m_replicated_state.compositor_context_id);
-        }
-    }
+    DOM::Document::invalidate_full_activity();
 
     // A container here hears from the document through the replicated state what a document here tells it directly.
     auto container = this->container();
     if (!container)
         return;
-    if (previous_compositor_context_id != m_replicated_state.compositor_context_id) {
-        if (auto* layout_node = container->unsafe_layout_node())
-            layout_node->refresh_dom_paint_facts();
-        container->set_needs_repaint();
-    }
-    if (was_delaying_the_load_event_of_its_container && !m_replicated_state.delays_the_load_event_of_its_container)
-        container->document().schedule_html_parser_end_check();
+    if (previous_compositor_context_id != m_replicated_state.compositor_context_id)
+        DOM::RustFFI::rust_html_content_navigable_changed(container.ptr());
+    if (was_delaying_the_load_event_of_its_container != m_replicated_state.delays_the_load_event_of_its_container)
+        DOM::RustFFI::rust_html_navigable_container_schedule_parser_end_check(container.ptr());
+    if (previous_natural_size != m_replicated_state.natural_size_of_active_document)
+        give_natural_size_to_container();
+}
+
+void RemoteNavigable::give_natural_size_to_container()
+{
+    if (auto container = this->container())
+        set_natural_size_of_content_document(*container, m_replicated_state.natural_size_of_active_document);
 }
 
 ReplicatedContainerState RemoteNavigable::container_state() const
 {
     if (auto container = this->container())
-        return container->replicated_container_state();
+        return replicated_container_state(*container);
     return m_replicated_state.container;
 }
 
-bool RemoteNavigable::has_session_history_entry_and_ready_for_navigation() const
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#script-closable
+bool RemoteNavigable::is_script_closable()
 {
-    return m_replicated_state.has_session_history_entry_and_ready_for_navigation;
+    // A navigable is script-closable if it is a top-level traversable, and any of the following are true:
+    // - its is created by web content is true; or
+    // - its session history entries's size is 1.
+    if (!is_top_level_traversable())
+        return false;
+
+    return m_replicated_state.top_level_is_created_by_web_content
+        || m_replicated_state.top_level_session_history_entry_count == 1;
 }
 
 bool RemoteNavigable::delays_the_load_event_of_its_container() const
@@ -214,30 +203,22 @@ bool RemoteNavigable::delays_the_load_event_of_its_container() const
     return !has_been_destroyed() && m_replicated_state.delays_the_load_event_of_its_container;
 }
 
-// https://html.spec.whatwg.org/multipage/interaction.html#currently-focused-area-of-a-top-level-traversable
-GC::Ptr<DOM::Node> RemoteNavigable::currently_focused_area()
-{
-    // 1. If traversable does not have system focus, then return null.
-    // 2. Let candidate be traversable's active document.
-    // 3. While candidate's focused area is a navigable container with a non-null content navigable: set candidate to
-    //    the active document of that navigable container's content navigable.
-    // 4. If candidate's focused area is non-null, set candidate to candidate's focused area.
-    // 5. Return candidate.
-    // NB: The active document is in the process hosting this navigable. The tab's focused navigable shows where the
-    //     walk goes below it.
-    return currently_focused_area_shown_by_focused_navigable();
-}
-
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-WebIDL::ExceptionOr<void> RemoteNavigable::continue_navigation_in_active_document_agent(PreparedNavigation navigation)
+void RemoteNavigable::continue_navigation_in_active_document_agent(PreparedNavigation navigation)
 {
-    // 8. If the surrounding agent is equal to navigable's active document's relevant agent, then continue these
+    // 9. If the surrounding agent is equal to navigable's active document's relevant agent, then continue these
     //    steps. Otherwise, queue a global task on the navigation and traversal task source given navigable's active
     //    window to continue these steps.
     // NB: The active window lives in the process hosting the active document, so the task is a request to the UI
     //     process, which forwards it to that process.
-    page().client().request_navigation_of_navigable(*this, create_prepared_navigation_descriptor(navigation));
-    return {};
+    auto fetch_client = settings_object_of_fetch_client(navigation.source_snapshot_params->fetch_client);
+    if (!fetch_client)
+        return;
+    auto& source_document = as_if<HTML::Window>(fetch_client->global_object_impl())->associated_document();
+    auto source_navigable = source_document.navigable();
+    if (!source_navigable)
+        return;
+    page().client().request_navigation_of_navigable(*this, *source_navigable, source_document, create_prepared_navigation_descriptor(navigation));
 }
 
 }

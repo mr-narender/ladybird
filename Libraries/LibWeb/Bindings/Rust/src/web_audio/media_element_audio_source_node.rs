@@ -1,0 +1,60 @@
+/*
+ * Copyright (c) 2025, Tim Ledbetter <tim.ledbetter@ladybird.org>
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+use libjs_rust::api::Trace;
+
+use super::audio_context::AudioContext;
+use super::audio_node::{AnyAudioNode, AudioNode, inherits_audio_node};
+use super::base_audio_context::AnyBaseAudioContext;
+use crate::bindings::WebIdlResult;
+use crate::bindings::conversions::CppInterface;
+use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::interface::{Ref, allocate};
+use crate::bindings::world::BrandedCallContext;
+use crate::css::css_rule::wrap_cpp_cell;
+
+// https://webaudio.github.io/web-audio-api/#MediaElementAudioSourceNode
+#[derive(Trace)]
+#[repr(C)]
+pub(crate) struct MediaElementAudioSourceNode {
+    node: AudioNode,
+    media_element: CppCell,
+}
+
+inherits_audio_node!(MediaElementAudioSourceNode, AudioNode);
+
+pub(crate) struct MediaElementAudioSourceOptions {
+    pub media_element: CppInterface,
+}
+
+impl MediaElementAudioSourceNode {
+    pub(crate) fn create(
+        cx: &BrandedCallContext<'_>,
+        context: Ref<AudioContext>,
+        media_element: CppInterface,
+    ) -> WebIdlResult<Ref<Self>> {
+        let media_element = media_element.cell();
+        let node = allocate(cx.vm(), |defer_gc| Self {
+            node: AudioNode::new(defer_gc, AnyBaseAudioContext::AudioContext(context), 2),
+            media_element,
+        });
+        node.node.set_this(AnyAudioNode::MediaElementAudioSourceNode(node));
+        Ok(node)
+    }
+
+    pub(crate) fn construct(
+        cx: &BrandedCallContext<'_>,
+        context: Ref<AudioContext>,
+        options: MediaElementAudioSourceOptions,
+    ) -> WebIdlResult<Ref<Self>> {
+        Self::create(cx, context, options.media_element)
+    }
+
+    pub(crate) fn media_element(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
+        Ok(wrap_cpp_cell(cx, &self.media_element))
+    }
+}

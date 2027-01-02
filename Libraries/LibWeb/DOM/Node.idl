@@ -13,18 +13,18 @@ interface Node : EventTarget {
     const unsigned short DOCUMENT_TYPE_NODE = 10;
     const unsigned short DOCUMENT_FRAGMENT_NODE = 11;
     const unsigned short NOTATION_NODE = 12; // legacy
-    readonly attribute unsigned short nodeType;
+    [DirectGetter=node_type] readonly attribute unsigned short nodeType;
     readonly attribute DOMString nodeName;
 
     readonly attribute USVString baseURI;
 
-    readonly attribute boolean isConnected;
-    readonly attribute Document? ownerDocument;
+    [DirectGetter] readonly attribute boolean isConnected;
+    [DirectGetter] readonly attribute Document? ownerDocument;
     Node getRootNode(optional GetRootNodeOptions options = {});
     [DirectGetter] readonly attribute Node? parentNode;
-    readonly attribute Element? parentElement;
-    boolean hasChildNodes();
-    [SameObject] readonly attribute NodeList childNodes;
+    [DirectGetter] readonly attribute Element? parentElement;
+    [DirectGetter] boolean hasChildNodes();
+    [SameObject, DirectGetter] readonly attribute NodeList childNodes;
     [DirectGetter] readonly attribute Node? firstChild;
     [DirectGetter] readonly attribute Node? lastChild;
     [DirectGetter] readonly attribute Node? previousSibling;
@@ -51,10 +51,10 @@ interface Node : EventTarget {
     DOMString? lookupNamespaceURI(DOMString? prefix);
     boolean isDefaultNamespace(DOMString? namespace);
 
-    [CEReactions, ImplementedAs=pre_insert] Node insertBefore(Node node, Node? child);
+    [CEReactions] Node insertBefore(Node node, Node? child);
     [CEReactions] Node appendChild(Node node);
     [CEReactions] Node replaceChild(Node node, Node child);
-    [CEReactions, ImplementedAs=pre_remove] Node removeChild(Node child);
+    [CEReactions] Node removeChild(Node child);
 };
 
 dictionary GetRootNodeOptions {

@@ -131,8 +131,6 @@ public:
     // A URL has an opaque path if its path is a URL path segment.
     bool has_an_opaque_path() const { return m_components.has_opaque_path; }
 
-    bool cannot_have_a_username_or_password_or_port() const;
-
     bool includes_credentials() const;
     bool is_special() const { return m_components.scheme_type != FFI::SchemeType::NotSpecial; }
 
@@ -173,10 +171,6 @@ public:
     void set_from_rust(FFI::RustUrl const&);
     static void set_from_rust_callback(void* url, FFI::RustUrl const*);
 
-private:
-    StringView view(u32 start, u32 end) const { return m_serialization.bytes_as_string_view().substring_view(start, end - start); }
-    u32 path_end() const;
-
     struct BlobURLEntryStorage : public RefCounted<BlobURLEntryStorage> {
         explicit BlobURLEntryStorage(BlobURLEntry entry)
             : entry(move(entry))
@@ -185,6 +179,10 @@ private:
 
         BlobURLEntry entry;
     };
+
+private:
+    StringView view(u32 start, u32 end) const { return m_serialization.bytes_as_string_view().substring_view(start, end - start); }
+    u32 path_end() const;
 
     String m_serialization;
     FFI::UrlComponents m_components {
@@ -208,7 +206,6 @@ private:
 };
 
 void set_file_scheme_urls_have_tuple_origins();
-bool file_scheme_urls_have_tuple_origins();
 
 Optional<URL> create_with_url_or_path(ByteString const&);
 Optional<URL> create_with_file_scheme(ByteString const& path, ByteString const& fragment = {}, ByteString const& hostname = {});

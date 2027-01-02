@@ -7,7 +7,6 @@
 #pragma once
 
 #include <AK/Optional.h>
-#include <LibIPC/Forward.h>
 #include <LibWebCommon/Export.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 #include <LibWebCommon/HTML/Scripting/SerializedEnvironmentSettingsObject.h>
@@ -23,18 +22,12 @@ struct NavigationSourceSnapshot {
     bool allows_downloading { true };
     Optional<SerializedEnvironmentSettingsObject> fetch_client;
     SerializedPolicyContainer source_policy_container;
+    bool browsing_context_group_has_multiple_contexts { false };
+    bool browsing_context_group_has_remote_contexts { false };
 };
 
 WEBCOMMON_API NavigationSourceSnapshot create_navigation_source_snapshot_without_a_source_document();
 
 }
 
-namespace IPC {
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationSourceSnapshot const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::NavigationSourceSnapshot> decode(Decoder&);
-
-}
+#include <LibWebCommon/HTML/NavigationSourceSnapshotCodecs.h>

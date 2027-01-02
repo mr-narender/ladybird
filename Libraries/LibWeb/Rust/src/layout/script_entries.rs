@@ -1,0 +1,777 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The entries script APIs call for an element's geometry: its boxes and client rects, and the rects of a text range
+//! and of a caret. Each spends the one forced read of the script call that
+//! reached it, and answers from the rows the document's render state published, which the host asks for again only
+//! where it wrote them since.
+
+use super::FfiCssPixelRect;
+use super::node_data::NodeSlotId;
+use super::query::inline_cursor::{self, CaretPosition, CaretRect, InlineCursor};
+use super::used_values::{FfiCssPixelPoint, FfiCssPixelSize};
+use crate::css::computed_value_views::ComputedValuesView;
+use crate::css::css_enums::{direction, writing_mode};
+use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels};
+use crate::css::style::style_nodes::node_for_style_node;
+use crate::css::style::tree::StyleNodeID;
+use crate::css::style_value::RetainedStyleValueData;
+use crate::dom::flat_tree::Document;
+use crate::dom::node_class::NodeClassId;
+use crate::dom::node_ref::NodeRef;
+use crate::dom::queries::is_before;
+use crate::html::focus::is_inert;
+use crate::painting::chrome_geometry::{PhysicalAxes, is_chrome_mirrored, physical_resize_axes};
+use crate::painting::ffi::FfiBoxModelMetrics;
+use crate::painting::host::FfiCaretPaintKind;
+use crate::painting::paint_read::{GeometryRead, PaintRead, PaintSource};
+use crate::painting::space::{PageRect, PlacedContext};
+use crate::painting::text_fragment::{CaretMatch, caret_match, for_each_unelided_fragment_of_nodes};
+use crate::painting::viewport_mapping::{ResolvedViewportMapping, ViewportMapping, ViewportSpace};
+use crate::render_state::{DocumentHost, ScriptForcedRead};
+use crate::stage::MainThread;
+use core::cmp::Ordering;
+
+/// Mints the forced read of a script call that reaches the host through one of this module's entries.
+pub(crate) struct ScriptEntry {
+    _private: (),
+}
+
+const SCRIPT_ENTRY: ScriptEntry = ScriptEntry { _private: () };
+
+/// Answers `read` from the rows of `host`'s document as of every write the host made, spending the script call's
+/// forced read. Every entry here is called with a live document host, on its document's thread.
+fn read_rows<R>(host: &DocumentHost, read: impl FnOnce(&PaintSource<'_>) -> R) -> R {
+    host.read_rows(ScriptForcedRead::at_script_entry(&SCRIPT_ENTRY), false, read)
+}
+
+/// The part of a text node that a range selects, see [`text_range_rects`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TextRange {
+    /// How the range selects the node, a selection state.
+    pub(crate) selection_state: u8,
+    pub(crate) range_start_offset: usize,
+    pub(crate) range_end_offset: usize,
+    /// The DOM offsets in the node outside which a fragment of it is left out.
+    pub(crate) filter_dom_start: usize,
+    pub(crate) filter_dom_end: usize,
+}
+
+/// Hands `push_rect` the rects of the part of the text node `primary` that `range` selects, in the coordinates of the
+/// viewport that `viewport_mapping` maps to.
+pub(crate) fn text_range_rects(
+    arena: &PaintSource<'_>,
+    primary: NodeSlotId,
+    range: TextRange,
+    viewport_mapping: &crate::painting::viewport_mapping::ViewportMapping<'_>,
+    mut push_rect: impl FnMut(CssPixelRect),
+) {
+    let TextRange {
+        selection_state,
+        range_start_offset,
+        range_end_offset,
+        filter_dom_start,
+        filter_dom_end,
+    } = range;
+    let paintable_rows = arena;
+    let fragments = arena.text_fragments(primary);
+    let node_slots = fragments.as_slice();
+
+    // A collapsed range has the rect of the caret it is in text, with no width.
+    if selection_state == crate::painting::paintable_data::SELECTION_STATE_START_AND_END
+        && range_start_offset == range_end_offset
+    {
+        let mut fragment_at_caret = None;
+        for_each_unelided_fragment_of_nodes(arena, node_slots, |root, fragment| {
+            match caret_match(fragment, range_start_offset, true) {
+                CaretMatch::None => true,
+                CaretMatch::SoftWrapFallback if !arena.text_precedes_writing_suggestion(fragment.layout_node) => {
+                    fragment_at_caret.get_or_insert_with(|| (root, fragment.clone()));
+                    true
+                }
+                CaretMatch::SoftWrapFallback | CaretMatch::Direct => {
+                    fragment_at_caret = Some((root, fragment.clone()));
+                    false
+                }
+            }
+        });
+        if let Some((root, fragment)) = fragment_at_caret {
+            let caret = InlineCursor::new(arena).caret_rect_in_fragment(root, &fragment, range_start_offset, true);
+            push_rect(caret_rect_without_width(arena, caret, viewport_mapping));
+        }
+        return;
+    }
+
+    for_each_unelided_fragment_of_nodes(paintable_rows, node_slots, |block, fragment| {
+        let fragment_dom_start = fragment.dom_start_offset_in_node();
+        let fragment_dom_end = fragment.dom_end_offset_in_node();
+        if fragment_dom_end <= filter_dom_start || fragment_dom_start >= filter_dom_end {
+            return true;
+        }
+
+        let rect = crate::painting::text_fragment::range_rect(
+            paintable_rows,
+            fragment,
+            selection_state,
+            range_start_offset,
+            range_end_offset,
+        );
+
+        let rect_in_viewport_space = if arena.slot_is_live(block) {
+            viewport_mapping.line_content_rect_to_viewport(
+                paintable_rows,
+                block,
+                fragment.layout_node,
+                rect,
+                ViewportSpace::LayoutViewport,
+            )
+        } else {
+            rect.on_page()
+        };
+
+        push_rect(rect_in_viewport_space);
+        true
+    });
+}
+
+/// The rect, which has no width, of the text of the text node `primary` from the DOM offset `offset` on, if that renders
+/// nothing, in the coordinates of the viewport that `viewport_mapping` maps to.
+pub(crate) fn unrendered_text_rect(
+    arena: &PaintSource<'_>,
+    primary: NodeSlotId,
+    offset: usize,
+    viewport_mapping: &crate::painting::viewport_mapping::ViewportMapping<'_>,
+) -> Option<CssPixelRect> {
+    let caret = InlineCursor::new(arena).caret_rect_for_unrendered_text(primary, offset)?;
+    Some(caret_rect_without_width(arena, caret, viewport_mapping))
+}
+
+/// The rect of `caret` with no size along its line, in the coordinates of the viewport that `viewport_mapping` maps to.
+fn caret_rect_without_width(
+    arena: &PaintSource<'_>,
+    caret: CaretRect,
+    viewport_mapping: &crate::painting::viewport_mapping::ViewportMapping<'_>,
+) -> CssPixelRect {
+    let is_vertical = arena
+        .node_style_if_live(caret.style_source)
+        .is_some_and(|style| style.writing_mode() != crate::css::css_enums::writing_mode::HORIZONTAL_TB);
+    let rect = caret.rect.map(|rect| {
+        if is_vertical {
+            CssPixelRect {
+                height: CssPixels::default(),
+                ..rect
+            }
+        } else {
+            CssPixelRect {
+                width: CssPixels::default(),
+                ..rect
+            }
+        }
+    });
+    viewport_mapping.line_content_rect_to_viewport(arena, caret.owner, caret.node, rect, ViewportSpace::LayoutViewport)
+}
+
+/// Calls `push_source` with what the character geometry of the text node `primary` is computed from: for each of its
+/// layout nodes, a reference to its containing block's line content, and the raw position of that block on the page.
+/// The same line content at the same positions means the same geometry. Returns false when the geometry depends
+/// on more than this: when a block is fragmented, or holds no line content.
+pub(crate) fn text_geometry_sources(
+    arena: &PaintSource<'_>,
+    primary: NodeSlotId,
+    mut push_source: impl FnMut(std::sync::Arc<crate::layout::inline_content::InlineContent>, i32, i32),
+) -> bool {
+    let fragments = arena.text_fragments(primary);
+    let node_slots = fragments.as_slice();
+    if node_slots.is_empty() {
+        return false;
+    }
+    for &node in node_slots {
+        let Some(block) = crate::painting::text_fragment::containing_block_paintable_of_node(arena, node) else {
+            return false;
+        };
+        let side_data = arena.committed_side_data(block);
+        let Some(content) = side_data.inline_content.as_ref() else {
+            return false;
+        };
+        // Lines in different fragments of a block can each move on their own.
+        if side_data.box_fragments().len() > 1 {
+            return false;
+        }
+        let position = crate::painting::paintable_geometry::page_line_root_position(arena, block, 0).on_page();
+        push_source(content.clone(), position.x.raw_value(), position.y.raw_value());
+    }
+    true
+}
+
+/// Calls `push_position` with each DOM offset (in UTF-16 code units) of the text node `primary` that one of its
+/// horizontal fragments renders, along with the x coordinate on the page where that offset's character starts,
+/// read from the fragment's shaped glyph run. `is_fragment_end` marks the offset one past a fragment's last character,
+/// whose x is where that fragment's text ends.
+pub(crate) fn text_character_x_positions(
+    arena: &PaintSource<'_>,
+    primary: NodeSlotId,
+    mut push_position: impl FnMut(usize, f32, bool),
+) {
+    let fragments = arena.text_fragments(primary);
+    crate::painting::text_fragment::for_each_fragment_of_nodes(arena, fragments.as_slice(), |_, _, fragment| {
+        let end = fragment.dom_end_offset_in_node();
+        crate::painting::text_fragment::for_each_dom_offset_x(arena, fragment, |dom_offset, x| {
+            push_position(dom_offset, x, dom_offset == end);
+        });
+        true
+    });
+}
+
+/// The DOM offsets a line renders of a DOM text, and the rect on the page of the caret in front of the first.
+pub(crate) struct VisualLine {
+    pub(crate) start_offset: usize,
+    pub(crate) end_offset: usize,
+    pub(crate) start_caret_rect: CssPixelRect,
+}
+
+/// The lines that hold rendered text of the DOM text whose layout node is `primary`, in DOM order, but for a line with
+/// no caret in front of its first offset.
+pub(crate) fn text_visual_lines(arena: &PaintSource<'_>, primary: NodeSlotId) -> Vec<VisualLine> {
+    let cursor = InlineCursor::new(arena);
+    let mut lines = cursor.lines_of_text(primary);
+    lines.retain(|line| line.has_fragments);
+    let caret_rects = cursor.caret_rects_at_line_starts(primary, &lines);
+    lines
+        .iter()
+        .zip(caret_rects)
+        .filter_map(|(line, caret_rect)| {
+            Some(VisualLine {
+                start_offset: line.start_offset,
+                end_offset: line.end_offset,
+                start_caret_rect: caret_rect?.on_page(),
+            })
+        })
+        .collect()
+}
+
+/// A caret position as the DOM names it: `offset` in the DOM text whose layout node is `node`, or, where `node` is the
+/// box of an element, the position between the children of the element whose boxes are `child_before` and
+/// `child_after` (`NodeSlotId::INVALID` for none), where the DOM text of `child_before` is `child_before_length` long.
+#[derive(Clone, Copy)]
+pub(crate) struct CaretPositionInLayout {
+    pub(crate) node: NodeSlotId,
+    pub(crate) offset: usize,
+    pub(crate) downstream: bool,
+    pub(crate) child_before: NodeSlotId,
+    pub(crate) child_before_length: usize,
+    pub(crate) child_after: NodeSlotId,
+}
+
+impl CaretPositionInLayout {
+    /// The caret positions the position can take, in the order to try them.
+    pub(crate) fn candidates(&self, arena: &impl PaintRead) -> impl Iterator<Item = CaretPosition> {
+        let is_text = arena
+            .node_kind_if_live(self.node)
+            .is_some_and(super::node_facts::kind_is_text);
+        let text = is_text.then_some(CaretPosition::Text {
+            text: self.node,
+            offset: self.offset,
+            downstream: self.downstream,
+        });
+        let between_children = (!is_text)
+            .then(|| {
+                inline_cursor::caret_positions_between_children(
+                    arena,
+                    self.node,
+                    self.child_before,
+                    self.child_before_length,
+                    self.child_after,
+                )
+            })
+            .into_iter()
+            .flatten();
+        text.into_iter().chain(between_children)
+    }
+}
+
+/// The caret layout gives a position, on the page and in the layout viewport.
+pub(crate) struct Caret {
+    pub(crate) paint: FfiCaretPaintKind,
+    pub(crate) block: NodeSlotId,
+    pub(crate) owner: NodeSlotId,
+    pub(crate) rect: CssPixelRect,
+    pub(crate) viewport_rect: CssPixelRect,
+    pub(crate) style_source: NodeSlotId,
+}
+
+pub(crate) fn caret_in_layout(
+    host: &DocumentHost,
+    position: CaretPositionInLayout,
+    viewport_mapping: &ResolvedViewportMapping,
+) -> Option<Caret> {
+    read_rows(host, |arena| {
+        let cursor = InlineCursor::new(arena);
+        let caret = position
+            .candidates(arena)
+            .find_map(|candidate| cursor.caret_rect(candidate))?;
+        // A box with no line content around the caret paints the caret itself.
+        let at_start_of_box = caret.owner == caret.node;
+        Some(Caret {
+            paint: if at_start_of_box && crate::painting::node_painting::is_fragmented_inline(arena, caret.owner) {
+                FfiCaretPaintKind::EmptyInline
+            } else {
+                FfiCaretPaintKind::InBlock
+            },
+            block: caret.owner,
+            owner: crate::painting::fragment_ownership::nearest_self_painting_inline_box(arena, caret.node)
+                .filter(|_| !at_start_of_box)
+                .unwrap_or(NodeSlotId::INVALID),
+            rect: caret.rect.on_page(),
+            viewport_rect: viewport_mapping.mapping().line_content_rect_to_viewport(
+                arena,
+                caret.owner,
+                caret.node,
+                caret.rect,
+                ViewportSpace::LayoutViewport,
+            ),
+            style_source: caret.style_source,
+        })
+    })
+}
+
+pub(crate) fn page_padding_box_rect(host: &DocumentHost, slot: NodeSlotId) -> PageRect {
+    read_rows(host, |rows| {
+        if !rows.paintable_row_is_populated(slot) {
+            return PageRect::default();
+        }
+        crate::painting::paintable_geometry::page_first_fragment_padding_box_rect(rows, slot)
+    })
+}
+
+pub(crate) fn paintable_box_fragment_count(host: &DocumentHost, slot: NodeSlotId) -> usize {
+    read_rows(host, |arena| {
+        if !arena.paintable_row_is_populated(slot) {
+            return 0;
+        }
+        crate::painting::paintable_geometry::fragment_count(arena, slot)
+    })
+}
+
+pub(crate) fn paintable_unbroken_border_box_size(host: &DocumentHost, slot: NodeSlotId) -> FfiCssPixelSize {
+    read_rows(host, |arena| {
+        if !arena.paintable_row_is_populated(slot) {
+            return FfiCssPixelSize::default();
+        }
+        crate::painting::paintable_geometry::unbroken_border_box_size(arena, slot)
+    })
+}
+
+/// Whether the forced break `forced_break` ends an empty line of `block`.
+pub(crate) fn layout_script_forced_break_ends_empty_line(
+    host: &DocumentHost,
+    block: NodeSlotId,
+    forced_break: NodeSlotId,
+) -> bool {
+    read_rows(host, |arena| {
+        arena.paintable_row_is_populated(block)
+            && arena.committed_side_data(block).lines().iter().any(|line| {
+                line.fragment_count == 0 && line.forced_break.is_some_and(|position| position.node == forced_break)
+            })
+    })
+}
+
+/// What an auto scroll of a selection drag over the scroll container whose box is in `slot` does with the pointer, see
+/// layout_script_auto_scroll_step().
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FfiAutoScrollStep {
+    /// The scrollport of the scroll container, in the coordinates of the viewport, which keeps the pointer of the
+    /// selection it scrolls for.
+    pub scrollport: FfiCssPixelRect,
+    /// Whether the pointer is past the auto scroll edge of the scrollport, which scrolls it.
+    pub scrolls: bool,
+    /// The scroll speed along each axis, in CSS pixels per second.
+    pub speed: FfiCssPixelPoint,
+}
+
+/// Works out what an auto scroll of a selection drag does with the pointer at `mouse`, in the coordinates of the
+/// viewport, which is `viewport_size` large, over the scroll container whose box is in `slot`. Answers none where the
+/// scroll container has no scrollport the pointer can be constrained to.
+pub(crate) fn auto_scroll_step(
+    host: &DocumentHost,
+    slot: NodeSlotId,
+    viewport_mapping: &ResolvedViewportMapping,
+    viewport_size: &FfiCssPixelSize,
+    mouse: CssPixelPoint,
+) -> Option<FfiAutoScrollStep> {
+    let auto_scroll_edge_threshold = CssPixels::from_integer(7);
+    let viewport_edge_inset = CssPixels::from_integer(25);
+    let zero = CssPixels::from_raw(0);
+
+    let scrollport = read_rows(host, |rows| {
+        if !rows.paintable_row_is_populated(slot) {
+            return None;
+        }
+        let scrollport = crate::painting::paintable_geometry::page_first_fragment_padding_box_rect(rows, slot);
+        let scrollport = if rows.node_kind_if_live(slot) == Some(super::node_data::NodeKind::Viewport) {
+            // The viewport's scrollport is already in viewport coordinates.
+            scrollport.on_page()
+        } else {
+            viewport_mapping
+                .mapping()
+                .rect_to_viewport(rows, slot, scrollport, ViewportSpace::VisualViewport)
+        };
+
+        // A scrollport smaller than a pixel has no point the mouse can be constrained to.
+        let one = CssPixels::from_integer(1);
+        (scrollport.width >= one && scrollport.height >= one).then_some(scrollport)
+    })?;
+
+    // The scrollport shrunk by per-side effective auto scroll edge thresholds. Sides close to a viewport edge get a
+    // larger inset so the distance-based speed ramp works predictably, even if the user's mouse is limited in reach (e.g.
+    // by the window/screen boundary).
+    let viewport_rect = CssPixelRect::new(zero, zero, viewport_size.width, viewport_size.height);
+    let effective = |distance_to_viewport_edge: CssPixels| {
+        auto_scroll_edge_threshold + zero.max(viewport_edge_inset - distance_to_viewport_edge)
+    };
+    let edge = scrollport.shrunken(
+        effective(scrollport.y - viewport_rect.y),
+        effective(viewport_rect.right() - scrollport.right()),
+        effective(viewport_rect.bottom() - scrollport.bottom()),
+        effective(scrollport.x - viewport_rect.x),
+    );
+    let scrolls = !edge.contains_point(mouse);
+
+    // The scroll speed in CSS pixels per second for each axis, based on how far the mouse is past the auto scroll edge.
+    let distance_to_speed_factor = CssPixels::from_integer(100);
+    let max_speed_per_second = CssPixels::from_integer(5000);
+    let axis_speed = |mouse_position: CssPixels, edge_start: CssPixels, edge_end: CssPixels| {
+        if mouse_position < edge_start {
+            let distance = edge_start - mouse_position;
+            return -(distance * distance_to_speed_factor).min(max_speed_per_second);
+        }
+        if mouse_position > edge_end {
+            let distance = mouse_position - edge_end;
+            return (distance * distance_to_speed_factor).min(max_speed_per_second);
+        }
+        zero
+    };
+
+    Some(FfiAutoScrollStep {
+        scrollport: scrollport.into(),
+        scrolls,
+        speed: FfiCssPixelPoint {
+            x: axis_speed(mouse.x, edge.x, edge.x + edge.width),
+            y: axis_speed(mouse.y, edge.y, edge.y + edge.height),
+        },
+    })
+}
+
+/// https://drafts.csswg.org/css-ui#resize
+pub(crate) fn resized_size(
+    host: &DocumentHost,
+    slot: NodeSlotId,
+    initial_border_box_size: FfiCssPixelSize,
+    mapping: &ViewportMapping<'_>,
+    origin: CssPixelPoint,
+    position: CssPixelPoint,
+) -> Option<(FfiCssPixelSize, PhysicalAxes, CssPixelPoint)> {
+    use crate::css::css_enums::box_sizing;
+    use crate::painting::hit_test::to_css_point;
+    use crate::painting::visual_context::ClipBehavior;
+
+    read_rows(host, |rows| {
+        if !rows.paintable_row_is_populated(slot) {
+            return None;
+        }
+        let style = rows.node_style_if_live(slot)?;
+        let axes = physical_resize_axes(rows, slot);
+        if !axes.horizontal && !axes.vertical {
+            return None;
+        }
+
+        let context = PlacedContext::of_box(rows, slot);
+        let local_point = |point| {
+            mapping
+                .point_to_page(context, point, ViewportSpace::VisualViewport, ClipBehavior::Ignore)
+                .map(to_css_point)
+        };
+        let start = local_point(origin)?;
+        let end = local_point(position)?;
+        let delta = CssPixelPoint::new(end.x - start.x, end.y - start.y);
+        let dx = if is_chrome_mirrored(rows, slot) {
+            -delta.x
+        } else {
+            delta.x
+        };
+        // NB: The element stays at least as large as its resizer is without zoom, as ChromeMetrics sizes it.
+        let zoom_invariant_resize_gripper_size = CssPixels::from_integer(12);
+        let mut width = zoom_invariant_resize_gripper_size.max(initial_border_box_size.width + dx);
+        let mut height = zoom_invariant_resize_gripper_size.max(initial_border_box_size.height + delta.y);
+
+        if let Some(containing_block) = rows.node_containing_block_if_live(slot)
+            && rows.paintable_row_is_populated(containing_block)
+        {
+            let reference_basis =
+                crate::painting::paintable_geometry::page_first_fragment_padding_box_rect(rows, containing_block);
+            let sizing = style.sizing();
+            if sizing.min_width.is_length_percentage() {
+                width = width.max(sizing.min_width.to_px(reference_basis.width()));
+            }
+            if sizing.min_height.is_length_percentage() {
+                height = height.max(sizing.min_height.to_px(reference_basis.height()));
+            }
+        }
+        if style.box_sizing() == box_sizing::CONTENT_BOX {
+            let (_, padding, _) = crate::painting::paintable_geometry::unbroken_box_model(rows, slot);
+            width -= padding.left + padding.right + style.border_left_width() + style.border_right_width();
+            height -= padding.top + padding.bottom + style.border_top_width() + style.border_bottom_width();
+        }
+
+        Some((FfiCssPixelSize { width, height }, axes, delta))
+    })
+}
+
+pub(crate) fn box_model(host: &DocumentHost, slot: NodeSlotId) -> FfiBoxModelMetrics {
+    read_rows(host, |arena| {
+        if !arena.paintable_row_is_populated(slot) {
+            return FfiBoxModelMetrics::default();
+        }
+        let (margin, padding, border) = crate::painting::paintable_geometry::unbroken_box_model(arena, slot);
+        FfiBoxModelMetrics {
+            margin,
+            padding,
+            border,
+            inset: crate::painting::paintable_geometry::committed_inset(arena, slot),
+        }
+    })
+}
+
+pub(crate) fn content_size(host: &DocumentHost, slot: NodeSlotId) -> FfiCssPixelSize {
+    read_rows(host, |arena| {
+        if !arena.paintable_row_is_populated(slot) {
+            return FfiCssPixelSize::default();
+        }
+        crate::painting::paintable_geometry::unbroken_content_size(arena, slot)
+    })
+}
+
+/// Answers `read` of the layout arena of `host`'s document, spending the script call's forced read.
+fn read_arena<R>(host: &DocumentHost, read: impl FnOnce(&mut crate::layout::LayoutNodeArena) -> R) -> R {
+    host.ask(ScriptForcedRead::at_script_entry(&SCRIPT_ENTRY), |state| {
+        read(state.arena_mut())
+    })
+}
+
+/// The text the rows of the text node whose primary row is `primary` render, which must be a live text row with a styled
+/// parent, on the document's thread.
+pub(crate) fn rendered_text_of_text_row(host: &DocumentHost, primary: NodeSlotId) -> Vec<u16> {
+    // The rows carry the text each text row renders, unless the row waits for its text to be rendered again, which only
+    // the render state does.
+    let from_rows = host.read_rows_with_snapshot(ScriptForcedRead::at_script_entry(&SCRIPT_ENTRY), |snapshot, rows| {
+        crate::layout::text_queries::rendered_text_of_rows(rows, snapshot.text_awaiting_render(), primary)
+    });
+    match from_rows {
+        Some(text) => text,
+        None => read_arena(host, |arena| crate::layout::text_queries::rendered_text(arena, primary)),
+    }
+}
+
+/// The rendered text of the live text row `primary` and its rendered-to-DOM UTF-16 offset mapping, on the document's
+/// thread.
+pub(crate) fn rendered_text_with_dom_offsets_of_text_row(
+    host: &DocumentHost,
+    primary: NodeSlotId,
+) -> (Vec<u16>, Vec<(usize, usize)>) {
+    read_arena(host, |arena| {
+        crate::layout::text_queries::rendered_text_with_dom_offsets(arena, primary)
+    })
+}
+
+/// The text the pseudo-element `owner` resolved its generated content to when its box was built.
+pub(crate) fn generated_content_accessible_text(
+    host: &DocumentHost,
+    owner: crate::layout::counters::CounterOwner,
+) -> Vec<u16> {
+    read_arena(host, |arena| arena.generated_content().accessible_text(owner).to_vec())
+}
+
+/// The start and the end of the range of a match of a search.
+pub(crate) struct TextMatch {
+    pub(crate) start: (NodeRef, u32),
+    pub(crate) end: (NodeRef, u32),
+}
+
+/// Where `query` occurs in the searchable text of `document`, whose layout is up to date, each match the start and the
+/// end of a range between two connected text nodes of one tree. Inert text is excluded from find-in-page. With a
+/// `search_start`, a match that starts before it in the flat tree is left out, and where `first_match_only` is set, so
+/// is every match but the first.
+///
+/// With a `search_start`, the assigned nodes of every slot of the document must be up to date.
+pub(crate) fn find_matching_text(
+    main_thread: &MainThread<'_>,
+    host: &DocumentHost,
+    document: NodeRef,
+    query: &[u16],
+    case_sensitive: bool,
+    search_start: Option<(NodeRef, u32)>,
+    first_match_only: bool,
+) -> Vec<TextMatch> {
+    let mut matches = Vec::new();
+    let Some(viewport) = host
+        .row_identities(ScriptForcedRead::at_script_entry(&SCRIPT_ENTRY))
+        .bound_viewport_row()
+    else {
+        return matches;
+    };
+    if query.is_empty() {
+        return matches;
+    }
+    let text_node =
+        |identity: u32| node_for_style_node(document, identity).filter(|node| node.class_id().is_a(NodeClassId::Text));
+    let candidates = read_arena(host, |arena| {
+        crate::layout::text_queries::search_candidates(arena, viewport)
+    });
+    let mut excluded: Vec<StyleNodeID> = candidates
+        .into_iter()
+        .filter(|text| !text_node(text.raw()).is_some_and(|text| !is_inert(text)))
+        .collect();
+    excluded.sort_unstable();
+    let mut search = crate::layout::text_queries::TextSearch::new(query, case_sensitive);
+    let mut compare = |identity, offset: usize| {
+        let (search_start, search_start_offset) = search_start.expect("a search start is compared to");
+        text_node(identity)
+            .and_then(|text| Document::Rendered.compare((text, offset as u32), (search_start, search_start_offset)))
+            .unwrap_or(Ordering::Greater)
+    };
+    let mut start_position_at = |candidate: &crate::layout::text_queries::TextMatchCandidate, offset| {
+        read_arena(host, |arena| {
+            crate::layout::text_queries::start_position_at(arena, candidate, offset)
+        })
+    };
+    let search_start_comparison = search_start
+        .is_some()
+        .then_some(crate::layout::text_queries::SearchStart {
+            compare: &mut compare,
+            start_position_at: &mut start_position_at,
+        });
+    let length = |text: NodeRef| text.read(main_thread).data().units().len();
+    crate::layout::text_queries::select_matches(
+        |position, limit| {
+            read_arena(host, |arena| {
+                search.candidates(arena, viewport, &excluded, position, limit)
+            })
+        },
+        search_start_comparison,
+        first_match_only,
+        |range| {
+            let (Some(start), Some(end)) = (text_node(range.start_text_node), text_node(range.end_text_node)) else {
+                return false;
+            };
+            if start.root() != end.root()
+                || !start.is_connected()
+                || !end.is_connected()
+                || range.start_offset > length(start)
+                || range.end_offset > length(end)
+            {
+                return false;
+            }
+            if start != end && !is_before(start, end) {
+                return false;
+            }
+            matches.push(TextMatch {
+                start: (start, range.start_offset as u32),
+                end: (end, range.end_offset as u32),
+            });
+            true
+        },
+    );
+    matches
+}
+
+/// A min or max sizing property, whose anchor-size() functions the abspos engine resolves.
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub enum FfiAnchorSizedProperty {
+    MinWidth,
+    MinHeight,
+    MaxWidth,
+    MaxHeight,
+}
+
+/// The number of the position option that the committed layout of the absolutely positioned box `slot` uses, or none
+/// where it uses the base styles. The first position-try-fallbacks entry that makes an option makes number 1.
+fn position_try_fallback_in_use(arena: &PaintSource<'_>, slot: NodeSlotId) -> Option<usize> {
+    if !arena.paintable_row_is_populated(slot) {
+        return None;
+    }
+    arena.with_committed_fragment_link(slot, |link| {
+        let choice = link?.placement.abspos_layout_inputs()?.position_option?;
+        (choice.option != 0).then_some(choice.option as usize)
+    })
+}
+
+/// Whether the committed layout of the absolutely positioned box `slot` uses one of its position-try-fallbacks
+/// entries rather than its base styles.
+pub fn layout_script_uses_position_try_fallback(host: &DocumentHost, slot: NodeSlotId) -> bool {
+    read_rows(host, |arena| position_try_fallback_in_use(arena, slot).is_some())
+}
+
+/// The computed value of `property` that the position-try-fallbacks entry in use gives the absolutely positioned box
+/// `slot`, or none where its committed layout uses the base styles.
+pub(crate) fn layout_script_position_try_fallback_value(
+    host: &DocumentHost,
+    slot: NodeSlotId,
+    containing_block: Option<ComputedValuesView<'_>>,
+    property: u16,
+) -> Option<RetainedStyleValueData> {
+    let (writing_mode, direction) = containing_block.map_or((writing_mode::HORIZONTAL_TB, direction::LTR), |style| {
+        (style.writing_mode(), style.direction())
+    });
+    let option = read_rows(host, |arena| position_try_fallback_in_use(arena, slot))?;
+    host.ask(ScriptForcedRead::at_script_entry(&SCRIPT_ENTRY), |state| {
+        let (engine, arena) = state.engine_and_arena();
+        let node = arena.node_style_node(slot)?;
+        let record = arena.node_style_record(slot);
+        let (entry, _) = *engine.position_option_entries(node, record, option).get(option - 1)?;
+        engine.position_option_value(node, record, entry, writing_mode, direction, property)
+    })
+}
+
+/// Writes the size `property` of the absolutely positioned box `slot` resolved to in the committed layout to `out`,
+/// when its anchor-size() functions resolved against an anchor box.
+pub fn layout_script_anchor_resolved_size(
+    host: &DocumentHost,
+    slot: NodeSlotId,
+    property: FfiAnchorSizedProperty,
+    out: &mut crate::css::css_pixels::CssPixels,
+) -> bool {
+    use super::style_values::ResolvedSizeOverride;
+    let resolved = read_rows(host, |arena| {
+        if !arena.paintable_row_is_populated(slot) {
+            return None;
+        }
+        arena.with_committed_fragment_link(slot, |link| {
+            let link = link?;
+            let inputs = link.placement.abspos_layout_inputs()?;
+            let sizes = inputs.resolved_anchor_sizes;
+            // NB: The sizes lie in the frame the box was laid out in, whose axes a vertical writing mode transposes.
+            let (physical_width, physical_height) = if inputs.frame.is_transposed() {
+                ((sizes.min_height, sizes.max_height), (sizes.min_width, sizes.max_width))
+            } else {
+                ((sizes.min_width, sizes.max_width), (sizes.min_height, sizes.max_height))
+            };
+            match property {
+                FfiAnchorSizedProperty::MinWidth => physical_width.0,
+                FfiAnchorSizedProperty::MaxWidth => physical_width.1,
+                FfiAnchorSizedProperty::MinHeight => physical_height.0,
+                FfiAnchorSizedProperty::MaxHeight => physical_height.1,
+            }
+        })
+    });
+    // NB: A size resolved to a keyword holds an anchor function with neither an anchor box nor a fallback value, which
+    //     makes the declaration invalid at computed-value time however its other functions resolve.
+    let Some(ResolvedSizeOverride::Length(px)) = resolved else {
+        return false;
+    };
+    *out = px;
+    true
+}

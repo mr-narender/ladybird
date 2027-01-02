@@ -1,0 +1,56 @@
+<!doctype html>
+<style>
+    p {
+        color: rgb(1, 2, 3);
+    }
+</style>
+<p style="background-color: rgb(4, 5, 6)" onclick="clicks.push('clicked')">text</p>
+<script>
+    const clicks = [];
+    const violations = [];
+    const held = {};
+    addEventListener("securitypolicyviolation", event => {
+        violations.push(`${event.effectiveDirective}, ${event.disposition}`);
+        held.event ??= event;
+    });
+    const attributesOfHeldEvent = () => {
+        const names = Object.keys(SecurityPolicyViolationEvent.prototype);
+        return JSON.stringify(names.map(name => [name, held.event[name]]));
+    };
+    const state = () => {
+        const paragraph = document.querySelector("p");
+        const { color, backgroundColor } = getComputedStyle(paragraph);
+        paragraph.click();
+        return { color, backgroundColor, "handler of an attribute": clicks.splice(0), origin };
+    };
+
+    function beforeSave() {
+        held.attributes = attributesOfHeldEvent();
+    }
+    function afterLoad() {
+        const { event, attributes } = held;
+        return {
+            "violations while loading the page": violations.splice(0),
+            "event of a violation": [event.constructor.name, event.blockedURI, event.target.localName],
+            "the event is as it was": attributesOfHeldEvent() === attributes,
+            ...state(),
+        };
+    }
+    function later() {
+        const violationsSince = violations.splice(0);
+        let result;
+        try {
+            result = eval("1");
+        } catch ({ name }) {
+            result = name;
+        }
+        document.body.append(document.querySelector("style").cloneNode(true));
+        return { "violations since the page was saved": violationsSince, eval: result };
+    }
+    function isReadyFor(step) {
+        return step !== "evenLater" || violations.length === 3;
+    }
+    function evenLater() {
+        return { violations: violations.sort(), ...state() };
+    }
+</script>

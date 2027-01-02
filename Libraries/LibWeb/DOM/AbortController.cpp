@@ -1,46 +1,40 @@
 /*
  * Copyright (c) 2021, Luke Wilde <lukew@serenityos.org>
+ * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibGC/Heap.h>
 #include <LibWeb/DOM/AbortController.h>
-#include <LibWeb/DOM/AbortSignal.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/StructuredSerializeTypes.h>
 
 namespace Web::DOM {
 
-GC_DEFINE_ALLOCATOR(AbortController);
+extern "C" {
+void* web_rust_abort_controller_create();
+AbortSignal* web_rust_abort_controller_signal(AbortController const*);
+void web_rust_abort_controller_abort_with_serialized_reason(HTML::EnvironmentSettingsObject&, AbortController*, HTML::IPCSerializationRecord const* abort_reason);
+}
 
 GC::Ref<AbortController> AbortController::create()
 {
-    auto signal = AbortSignal::create();
-    return GC::Heap::the().allocate<AbortController>(move(signal));
+    return *static_cast<AbortController*>(web_rust_abort_controller_create());
 }
 
-// https://dom.spec.whatwg.org/#dom-abortcontroller-abortcontroller
-AbortController::AbortController(GC::Ref<AbortSignal> signal)
-    : m_signal(move(signal))
+GC::Ref<AbortSignal> AbortController::signal() const
 {
+    return *web_rust_abort_controller_signal(this);
 }
 
-AbortController::~AbortController() = default;
-
-void AbortController::visit_edges(GC::Cell::Visitor& visitor)
+void AbortController::abort_with_serialized_reason(HTML::EnvironmentSettingsObject& settings, Optional<ByteBuffer> const& serialized_abort_reason)
 {
-    Base::visit_edges(visitor);
-    visitor.visit(m_signal);
-}
-
-// https://dom.spec.whatwg.org/#dom-abortcontroller-abort
-void AbortController::abort(JS::Realm& realm, Optional<JS::Value> reason)
-{
-    // The abort(reason) method steps are to signal abort on this’s signal with reason if it is given.
-    auto abort_reason = reason.value_or(JS::js_undefined());
-    if (abort_reason.is_undefined())
-        abort_reason = throw_completion(realm, WebIDL::AbortError::create("Aborted without reason"_utf16)).value();
-
-    m_signal->signal_abort(abort_reason, realm.global_object());
+    Optional<HTML::IPCSerializationRecord> record;
+    if (serialized_abort_reason.has_value()) {
+        record = HTML::IPCSerializationRecord {};
+        record->data.append(serialized_abort_reason->data(), serialized_abort_reason->size());
+    }
+    web_rust_abort_controller_abort_with_serialized_reason(settings, this, record.has_value() ? &*record : nullptr);
 }
 
 }

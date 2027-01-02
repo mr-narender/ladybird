@@ -24,11 +24,6 @@ Utf8CodePointIterator Utf8View::iterator_at_byte_offset(size_t byte_offset) cons
     return end();
 }
 
-Utf8CodePointIterator Utf8View::iterator_at_byte_offset_without_validation(size_t byte_offset) const
-{
-    return Utf8CodePointIterator { reinterpret_cast<u8 const*>(m_string.characters_without_null_termination()) + byte_offset, m_string.length() - byte_offset };
-}
-
 size_t Utf8View::code_point_offset_of(size_t byte_offset) const
 {
     VERIFY(byte_offset <= byte_length());
@@ -105,24 +100,6 @@ size_t Utf8View::calculate_length() const
     return length;
 }
 
-bool Utf8View::starts_with(Utf8View const& start) const
-{
-    if (start.is_empty())
-        return true;
-    if (is_empty())
-        return false;
-    if (start.length() > length())
-        return false;
-    if (begin_ptr() == start.begin_ptr())
-        return true;
-
-    for (auto k = begin(), l = start.begin(); l != start.end(); ++k, ++l) {
-        if (*k != *l)
-            return false;
-    }
-    return true;
-}
-
 bool Utf8View::contains(u32 needle) const
 {
     if (needle <= 0x7f) {
@@ -135,18 +112,6 @@ bool Utf8View::contains(u32 needle) const
         if (code_point == needle)
             return true;
     }
-    return false;
-}
-
-bool Utf8View::contains_any_of(ReadonlySpan<u32> needles) const
-{
-    for (u32 const code_point : *this) {
-        for (auto needle : needles) {
-            if (code_point == needle)
-                return true;
-        }
-    }
-
     return false;
 }
 
@@ -184,20 +149,20 @@ Utf8View Utf8View::trim(Utf8View const& characters, TrimMode mode) const
 
 bool Utf8View::validate(size_t& valid_bytes, AllowLonelySurrogates allow_lonely_surrogates) const
 {
-    auto result = simdutf::validate_utf8_with_errors(m_string.characters_without_null_termination(), m_string.length());
-    valid_bytes = result.count;
+    valid_bytes = 0;
 
-    if (result.error == simdutf::SURROGATE && allow_lonely_surrogates == AllowLonelySurrogates::Yes) {
-        valid_bytes += 3; // All surrogates have a UTF-8 byte length of 3.
+    while (true) {
+        auto remaining = m_string.substring_view(valid_bytes);
+        auto result = simdutf::validate_utf8_with_errors(remaining.characters_without_null_termination(), remaining.length());
+        valid_bytes += result.count;
 
-        size_t substring_valid_bytes = 0;
-        auto is_valid = substring_view(valid_bytes).validate(substring_valid_bytes, allow_lonely_surrogates);
+        if (result.error == simdutf::SURROGATE && allow_lonely_surrogates == AllowLonelySurrogates::Yes) {
+            valid_bytes += 3; // All surrogates have a UTF-8 byte length of 3.
+            continue;
+        }
 
-        valid_bytes += substring_valid_bytes;
-        return is_valid;
+        return result.error == simdutf::SUCCESS;
     }
-
-    return result.error == simdutf::SUCCESS;
 }
 
 Optional<u32> Utf8CodePointIterator::peek(size_t offset) const

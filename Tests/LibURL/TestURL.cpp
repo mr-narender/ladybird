@@ -9,6 +9,7 @@
 #include <AK/HashMap.h>
 #include <LibTest/TestCase.h>
 
+#include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
 #include <LibURL/URL.h>
 
@@ -94,6 +95,19 @@ TEST_CASE(basic)
         EXPECT_EQ(url->query(), "foo=1&bar=2&baz=/?");
         EXPECT_EQ(url->fragment(), "frag/ment?test#");
     }
+}
+
+TEST_CASE(set_port_of_every_magnitude)
+{
+    auto url = URL::Parser::basic_parse("http://example.com/"sv);
+    VERIFY(url.has_value());
+    for (auto port : { 8080, 32767, 32768, 40000, 65535 }) {
+        url->set_port(port);
+        EXPECT_EQ(url->port_or_default(), port);
+        EXPECT_EQ(url->serialize(), MUST(String::formatted("http://example.com:{}/", port)));
+    }
+    url->set_port({});
+    EXPECT_EQ(url->serialize(), "http://example.com/"sv);
 }
 
 TEST_CASE(some_bad_urls)
@@ -208,6 +222,32 @@ TEST_CASE(about_url)
     EXPECT(!url->query().has_value());
     EXPECT(!url->fragment().has_value());
     EXPECT_EQ(url->serialize(), "about:blank");
+}
+
+TEST_CASE(webui_url)
+{
+    auto is_webui_url = [](StringView url) {
+        return URL::is_webui_url(URL::Parser::basic_parse(url).release_value());
+    };
+
+    EXPECT(is_webui_url("about:settings"sv));
+    EXPECT(is_webui_url("about:settings#"sv));
+    EXPECT(is_webui_url("about:settings#privacy"sv));
+    EXPECT(is_webui_url("about:settings?query"sv));
+    EXPECT(is_webui_url("about:settings?query#privacy"sv));
+    EXPECT(is_webui_url("about:devtools"sv));
+
+    EXPECT(!is_webui_url("about:blank"sv));
+    EXPECT(!is_webui_url("about:blank#settings"sv));
+    EXPECT(!is_webui_url("about:srcdoc"sv));
+    EXPECT(!is_webui_url("about:error"sv));
+    EXPECT(!is_webui_url("about:settings/privacy"sv));
+    EXPECT(!is_webui_url("about:/settings"sv));
+    EXPECT(!is_webui_url("about://settings"sv));
+    EXPECT(!is_webui_url("about://example.com/settings"sv));
+    EXPECT(!is_webui_url("data:settings"sv));
+    EXPECT(!is_webui_url("https://settings/"sv));
+    EXPECT(!is_webui_url("https://example.com/#about:settings"sv));
 }
 
 TEST_CASE(mailto_url)
@@ -749,6 +789,18 @@ TEST_CASE(resource_url_origin)
 
     // resource:// and an opaque origin are never same-origin.
     EXPECT(!url_a.origin().is_same_origin(URL::Origin::create_opaque()));
+}
+
+TEST_CASE(file_url_origin_has_a_file_precursor)
+{
+    auto file_origin = URL::Parser::basic_parse("file:///home/user/page.html"sv).value().origin();
+    EXPECT(file_origin.is_opaque_file_origin());
+    EXPECT_EQ(file_origin.precursor_origin()->scheme(), "file"sv);
+    EXPECT(!file_origin.precursor_origin()->precursor_origin().has_value());
+
+    auto derived_origin = URL::Origin::create_an_opaque_origin(file_origin);
+    EXPECT(!derived_origin.is_file_origin());
+    EXPECT(derived_origin.precursor_origin()->is_same_origin(*file_origin.precursor_origin()));
 }
 
 TEST_CASE(authority_state_lots_of_at_symbols)

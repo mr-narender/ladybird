@@ -4,11 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::rc::Rc;
 
-use libregex_rust::ast::Flags;
+use libregex_compiler::ast::Flags;
 use libregex_rust::regex::Regex;
 use libregex_rust::vm::VmResult;
 
@@ -59,7 +58,7 @@ pub enum GroupMatch {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Result {
     pub input: String,
-    pub groups: BTreeMap<String, GroupMatch>,
+    pub groups: Vec<(String, GroupMatch)>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -103,8 +102,9 @@ impl Component {
 
         // 6. Let regular expression be RegExpCreate(regular expression string, flags). If this throws an exception, catch
         //    it, and throw a TypeError.
-        let regex = Regex::compile(&regular_expression_string, flags)
-            .map_err(|error| ErrorInfo::new(format!("RegExp compile error: {error}")))?;
+        let regex = Regex::compile(&regular_expression_string, flags, |error| {
+            ErrorInfo::new(format!("RegExp compile error: {error}"))
+        })?;
 
         // 7. Let pattern string be the result of running generate a pattern string given part list and options.
         let pattern_string = generate_a_pattern_string(&part_list, options);
@@ -141,7 +141,7 @@ impl Component {
         };
 
         // 3. Let groups be a record<USVString, (USVString or undefined)>.
-        let mut groups = BTreeMap::new();
+        let mut groups = Vec::with_capacity(self.group_name_list.len());
 
         // 4. Let index be 1.
         // 5. While index is less than or equal to component’s group name list’s size:
@@ -154,9 +154,9 @@ impl Component {
             // 3. Set groups[name] to value.
             let capture = &exec_result.captures[index - 1];
             if let Some(capture) = capture {
-                groups.insert(name, GroupMatch::String(capture.clone()));
+                groups.push((name, GroupMatch::String(capture.clone())));
             } else {
-                groups.insert(name, GroupMatch::Empty);
+                groups.push((name, GroupMatch::Empty));
             }
 
             // 4. Increment index by 1.

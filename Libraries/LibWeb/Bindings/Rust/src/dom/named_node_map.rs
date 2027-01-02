@@ -1,0 +1,204 @@
+/*
+ * Copyright (c) 2021, Tim Flynn <trflynn89@serenityos.org>
+ * Copyright (c) 2022, Andreas Kling <andreas@ladybird.org>
+ * Copyright (c) 2022, Alexander Narsudinov <a.narsudinov@gmail.com>
+ * Copyright (c) 2023, Luke Wilde <lukew@serenityos.org>
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! NamedNodeMap, https://dom.spec.whatwg.org/#interface-namednodemap
+
+use core::ffi::c_void;
+use core::ptr::NonNull;
+
+use ak::Utf16String;
+use libjs_rust::api::{Trace, Vm, utf16_formatted};
+use libweb_rust::dom::bindings::{
+    self as dom_bindings, HookException, NAMED_NODE_MAP_CORE_OFFSET, NamedNodeMapCore, OnMainThreadByContract,
+    SetAnAttributeResult,
+};
+use libweb_rust::dom::node::NodeCell;
+use libweb_rust::dom::node_ref::NodeRef;
+
+use crate::bindings::conversions::CppInterface;
+use crate::bindings::dom_node::{hook_exception, wrap_node};
+use crate::bindings::interface::{Wrappable, Wrapped, allocate, cell_into_abi};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
+use crate::dom::node::node_of;
+use crate::dom::node_iterator::node_of_wrapper;
+
+fn attr_to_js(cx: &BrandedCallContext<'_>, attr: NodeRef) -> CppInterface {
+    // SAFETY: The wrapper is a wrapper of an Attr.
+    unsafe { CppInterface::from_wrapper(wrap_node(cx, node_of(attr))) }
+}
+
+// https://dom.spec.whatwg.org/#interface-namednodemap
+#[derive(Trace)]
+#[repr(C)]
+pub(crate) struct NamedNodeMap {
+    core: NamedNodeMapCore,
+}
+
+const _: () = assert!(Wrapped::<NamedNodeMap>::IMPLEMENTATION_OFFSET_IN_CELL == NAMED_NODE_MAP_CORE_OFFSET);
+
+impl Wrappable for NamedNodeMap {
+    // AD-HOC: DOM lists only lowercase property names for HTML elements in HTML documents, but sites also read
+    //         attributes by mixed-case names. Apply the same lookup as getNamedItem() when looking up a single property.
+}
+
+impl NamedNodeMap {
+    pub(crate) fn is_supported_property_name(&self, cx: &BrandedCallContext<'_>, name: &Utf16String) -> bool {
+        dom_bindings::has_attribute(cx, self.element(), name)
+    }
+
+    // https://dom.spec.whatwg.org/#concept-namednodemap-element
+    #[inline(always)]
+    pub(crate) fn element(&self) -> &NodeCell {
+        dom_bindings::named_node_map_element(&self.core)
+    }
+
+    // https://dom.spec.whatwg.org/#ref-for-dfn-supported-property-names%E2%91%A0
+    pub(crate) fn supported_property_names(&self, cx: &BrandedCallContext<'_>) -> Vec<Utf16String> {
+        dom_bindings::named_node_map_supported_property_names(cx, self.element())
+            .into_iter()
+            .map(Utf16String::from)
+            .collect()
+    }
+
+    // https://dom.spec.whatwg.org/#dom-namednodemap-length
+    pub(crate) fn length(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
+        // The length getter steps are to return the attribute list’s size.
+        let size = dom_bindings::attribute_list_size(cx, self.element());
+        Ok(u32::try_from(size).expect("an attribute list stores its size as a u32"))
+    }
+
+    // https://dom.spec.whatwg.org/#dom-namednodemap-item
+    pub(crate) fn item(&self, cx: &BrandedCallContext<'_>, index: u32) -> WebIdlResult<Option<CppInterface>> {
+        Ok(dom_bindings::named_node_map_item(cx, self.element(), index).map(|attr| attr_to_js(cx, attr)))
+    }
+
+    // https://dom.spec.whatwg.org/#dom-namednodemap-getnameditem
+    pub(crate) fn get_named_item(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        qualified_name: Utf16String,
+    ) -> WebIdlResult<Option<CppInterface>> {
+        // The getNamedItem(qualifiedName) method steps are to return the result of getting an attribute given
+        // qualifiedName and element.
+        Ok(dom_bindings::get_attribute_node(cx, self.element(), &qualified_name).map(|attr| attr_to_js(cx, attr)))
+    }
+
+    // https://dom.spec.whatwg.org/#dom-namednodemap-getnameditemns
+    pub(crate) fn get_named_item_ns(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        namespace: Option<Utf16String>,
+        local_name: Utf16String,
+    ) -> WebIdlResult<Option<CppInterface>> {
+        // The getNamedItemNS(namespace, localName) method steps are to return the result of getting an attribute given
+        // namespace, localName, and element.
+        Ok(
+            dom_bindings::get_attribute_node_ns(cx, self.element(), namespace.as_ref(), &local_name)
+                .map(|attr| attr_to_js(cx, attr)),
+        )
+    }
+
+    // https://dom.spec.whatwg.org/#dom-namednodemap-setnameditem
+    pub(crate) fn set_named_item(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        attr: CppInterface,
+    ) -> WebIdlResult<Option<CppInterface>> {
+        // The setNamedItem(attr) and setNamedItemNS(attr) method steps are to return the result of setting an attribute
+        // given attr and element.
+        let attr = node_of_wrapper(attr);
+        let mut exception = HookException::None;
+        match dom_bindings::set_attribute_node(cx, self.element(), attr.cell(), &mut exception) {
+            Ok(old_attr) => Ok(old_attr.map(|attr| attr_to_js(cx, attr))),
+            Err(SetAnAttributeResult::InUseAttribute) => Err(Exception::dom(
+                "InUseAttributeError",
+                "Attribute must not already be in use",
+            )),
+            Err(SetAnAttributeResult::Thrown) => Err(hook_exception(exception)),
+            Err(SetAnAttributeResult::Done) => unreachable!("setting an attribute that ends returns the old attribute"),
+        }
+    }
+
+    // https://dom.spec.whatwg.org/#dom-namednodemap-setnameditemns
+    pub(crate) fn set_named_item_ns(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        attr: CppInterface,
+    ) -> WebIdlResult<Option<CppInterface>> {
+        self.set_named_item(cx, attr)
+    }
+
+    // https://dom.spec.whatwg.org/#dom-namednodemap-removenameditem
+    pub(crate) fn remove_named_item(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        qualified_name: Utf16String,
+    ) -> WebIdlResult<CppInterface> {
+        // 1. Let attr be the result of removing an attribute given qualifiedName and element.
+        let attr = dom_bindings::remove_attribute_node_by_name(cx, self.element(), &qualified_name);
+
+        // 2. If attr is null, then throw a "NotFoundError" DOMException.
+        let Some(attr) = attr else {
+            return Err(Exception::Dom(
+                "NotFoundError",
+                utf16_formatted("Attribute with name '{}' not found", &[&qualified_name]),
+            ));
+        };
+
+        // 3. Return attr.
+        Ok(attr_to_js(cx, attr))
+    }
+
+    // https://dom.spec.whatwg.org/#dom-namednodemap-removenameditemns
+    pub(crate) fn remove_named_item_ns(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        namespace: Option<Utf16String>,
+        local_name: Utf16String,
+    ) -> WebIdlResult<CppInterface> {
+        // 1. Let attr be the result of removing an attribute given namespace, localName, and element.
+        let attr = dom_bindings::remove_attribute_node_by_namespace_and_local_name(
+            cx,
+            self.element(),
+            namespace.as_ref(),
+            &local_name,
+        );
+
+        // 2. If attr is null, then throw a "NotFoundError" DOMException.
+        let Some(attr) = attr else {
+            // NB: The message names a null namespace as AK formats an empty Optional.
+            let namespace = namespace.unwrap_or_else(|| Utf16String::from_utf8("None"));
+            return Err(Exception::Dom(
+                "NotFoundError",
+                utf16_formatted(
+                    "Attribute with namespace '{}' and local name '{}' not found",
+                    &[&namespace, &local_name],
+                ),
+            ));
+        };
+
+        // 3. Return attr.
+        Ok(attr_to_js(cx, attr))
+    }
+}
+
+/// Makes the NamedNodeMap of the element, which has none, and which keeps it from then on.
+#[cold]
+#[inline(never)]
+pub(crate) fn make_attribute_map(element: &NodeCell) -> NonNull<c_void> {
+    let map = allocate(Vm::of_this_thread(), |_| NamedNodeMap {
+        core: NamedNodeMapCore::new(element),
+    });
+    let map = NonNull::new(cell_into_abi(map)).expect("a cell has an address");
+    // SAFETY: An element is only used on the main thread, and the map is that of the element.
+    unsafe { dom_bindings::set_attribute_map(OnMainThreadByContract::new(), element, map) };
+    map
+}

@@ -27,6 +27,9 @@ namespace AK {
 namespace Detail {
 
 static constexpr inline auto UTF16_FLAG = NumericLimits<size_t>::digits() - 1;
+// Set for Latin-1 storage that may hold a code unit above U+007F. Without it, Latin-1 storage is known to be ASCII.
+static constexpr inline auto NON_ASCII_FLAG = UTF16_FLAG - 1;
+static constexpr inline size_t STORAGE_FLAGS = (1uz << UTF16_FLAG) | (1uz << NON_ASCII_FLAG);
 class Utf16StringBase;
 
 }
@@ -43,8 +46,8 @@ public:
         auto remaining_code_units = this->remaining_code_units();
         VERIFY(remaining_code_units > 0);
 
-        if (has_ascii_storage()) {
-            ++m_iterator.ascii;
+        if (has_latin1_storage()) {
+            ++m_iterator.latin1;
             --m_remaining_code_units;
         } else {
             auto length = min(length_in_code_units(), remaining_code_units);
@@ -61,8 +64,8 @@ public:
         auto remaining_code_units = this->remaining_code_units();
         VERIFY(remaining_code_units > 0);
 
-        if (has_ascii_storage())
-            return *m_iterator.ascii;
+        if (has_latin1_storage())
+            return static_cast<u8>(*m_iterator.latin1);
 
         auto code_unit = *m_iterator.utf16;
 
@@ -103,14 +106,14 @@ public:
         if (m_remaining_code_units != other.m_remaining_code_units)
             return false;
 
-        if (has_ascii_storage())
-            return m_iterator.ascii == other.m_iterator.ascii;
+        if (has_latin1_storage())
+            return m_iterator.latin1 == other.m_iterator.latin1;
         return m_iterator.utf16 == other.m_iterator.utf16;
     }
 
     [[nodiscard]] constexpr size_t length_in_code_units()
     {
-        if (has_ascii_storage())
+        if (has_latin1_storage())
             return 1;
         return UnicodeUtils::code_unit_length_for_code_point(**this);
     }
@@ -119,7 +122,7 @@ private:
     friend Utf16View;
 
     constexpr Utf16CodePointIterator(char const* iterator, size_t length)
-        : m_iterator { .ascii = iterator }
+        : m_iterator { .latin1 = iterator }
         , m_remaining_code_units(length)
     {
     }
@@ -131,15 +134,15 @@ private:
         m_remaining_code_units |= 1uz << Detail::UTF16_FLAG;
     }
 
-    constexpr bool has_ascii_storage() const { return m_remaining_code_units >> Detail::UTF16_FLAG == 0; }
+    constexpr bool has_latin1_storage() const { return m_remaining_code_units >> Detail::UTF16_FLAG == 0; }
     constexpr size_t remaining_code_units() const { return m_remaining_code_units & ~(1uz << Detail::UTF16_FLAG); }
 
     union {
-        char const* ascii;
+        char const* latin1;
         char16_t const* utf16;
-    } m_iterator { .ascii = nullptr };
+    } m_iterator { .latin1 = nullptr };
 
-    // Just like Utf16StringData, we store whether this string has ASCII or UTF-16 storage by setting the most
+    // Just like Utf16StringData, we store whether this string has Latin-1 or UTF-16 storage by setting the most
     // significant bit of m_remaining_code_units for UTF-16 storage.
     size_t m_remaining_code_units { 0 };
 };
@@ -149,7 +152,7 @@ public:
     using Iterator = Utf16CodePointIterator;
 
     constexpr Utf16View()
-        : m_string { .ascii = "" }
+        : m_string { .latin1 = "" }
     {
     }
     ~Utf16View() = default;
@@ -162,11 +165,29 @@ public:
         m_length_in_code_units |= 1uz << Detail::UTF16_FLAG;
     }
 
-    constexpr Utf16View(StringView string)
-        : m_string { .ascii = string.characters_without_null_termination() }
+    // A view of ASCII text known at compile time, such as a string literal. Use from_ascii() for text known only at run
+    // time.
+    consteval Utf16View(StringView string)
+        : m_string { .latin1 = string.characters_without_null_termination() }
         , m_length_in_code_units(string.length())
     {
         VERIFY(all_of(string, AK::is_ascii));
+    }
+
+    // A view of text that holds nothing but ASCII, one code unit per byte. Text that may hold anything else has to be
+    // converted to UTF-16 instead.
+    static constexpr Utf16View from_ascii(StringView string)
+    {
+        VERIFY(all_of(string, AK::is_ascii));
+        return { string.characters_without_null_termination(), string.length(), true };
+    }
+
+    // A view of Latin-1 bytes, one per code unit. Unless is_ascii is set, they may include code units above U+007F.
+    static ALWAYS_INLINE Utf16View from_latin1(ReadonlyBytes bytes, bool is_ascii)
+    {
+        if (bytes.is_empty())
+            return {};
+        return { reinterpret_cast<char const*>(bytes.data()), bytes.size(), is_ascii };
     }
 
     ErrorOr<String> to_utf8(AllowLonelySurrogates = AllowLonelySurrogates::Yes) const;
@@ -180,48 +201,35 @@ public:
 
     Utf16String to_ascii_lowercase() const;
     Utf16String to_ascii_uppercase() const;
-    Utf16String to_ascii_titlecase() const;
 
-    [[nodiscard]] u32 ascii_case_insensitive_hash() const
+    // Latin-1 storage holds one byte per code unit, so it can hold any code unit up to U+00FF.
+    [[nodiscard]] constexpr bool has_latin1_storage() const { return m_length_in_code_units >> Detail::UTF16_FLAG == 0; }
+
+    // ASCII storage is Latin-1 storage that is known to hold only code units up to U+007F.
+    [[nodiscard]] constexpr bool has_ascii_storage() const { return m_length_in_code_units >> Detail::NON_ASCII_FLAG == 0; }
+
+    [[nodiscard]] ALWAYS_INLINE ReadonlyBytes latin1_span() const
     {
-        if (has_ascii_storage())
-            return case_insensitive_string_hash(reinterpret_cast<char const*>(bytes().data()), bytes().size());
-
-        auto to_lowercase = [](char16_t code_unit) -> u32 {
-            if (code_unit >= 'A' && code_unit <= 'Z')
-                return static_cast<u32>(code_unit) + 0x20;
-            return static_cast<u32>(code_unit);
-        };
-
-        u32 hash = 0;
-        for (auto code_unit : utf16_span()) {
-            hash += to_lowercase(code_unit);
-            hash += (hash << 10);
-            hash ^= (hash >> 6);
-        }
-        hash += hash << 3;
-        hash ^= hash >> 11;
-        hash += hash << 15;
-        return hash;
+        VERIFY(has_latin1_storage());
+        return { reinterpret_cast<u8 const*>(m_string.latin1), length_in_code_units() };
     }
 
-    [[nodiscard]] constexpr bool has_ascii_storage() const { return m_length_in_code_units >> Detail::UTF16_FLAG == 0; }
-
-    [[nodiscard]] ALWAYS_INLINE ReadonlyBytes bytes() const
+    // NB: A substring of Latin-1 storage that is not ASCII may still be ASCII itself, which these check.
+    [[nodiscard]] ALWAYS_INLINE ReadonlyBytes ascii_bytes() const
     {
-        VERIFY(has_ascii_storage());
-        return { m_string.ascii, length_in_code_units() };
+        VERIFY(has_ascii_storage() || (has_latin1_storage() && is_ascii()));
+        return { reinterpret_cast<u8 const*>(m_string.latin1), length_in_code_units() };
     }
 
     [[nodiscard]] constexpr ReadonlySpan<char> ascii_span() const
     {
-        VERIFY(has_ascii_storage());
-        return { m_string.ascii, length_in_code_units() };
+        VERIFY(has_ascii_storage() || (has_latin1_storage() && is_ascii()));
+        return { m_string.latin1, length_in_code_units() };
     }
 
     [[nodiscard]] constexpr ReadonlySpan<char16_t> utf16_span() const
     {
-        VERIFY(!has_ascii_storage());
+        VERIFY(!has_latin1_storage());
         return { m_string.utf16, length_in_code_units() };
     }
 
@@ -229,7 +237,7 @@ public:
     ALWAYS_INLINE Optional<T> to_number(TrimWhitespace trim_whitespace = TrimWhitespace::Yes, int base = 10) const
     {
         if (has_ascii_storage())
-            return parse_number<T>(bytes(), trim_whitespace, base);
+            return parse_number<T>(ascii_bytes(), trim_whitespace, base);
         return parse_number<T>(*this, trim_whitespace, base);
     }
 
@@ -238,9 +246,9 @@ public:
         if (length_in_code_units() != other.length_in_code_units())
             return false;
 
-        if (has_ascii_storage() && other.has_ascii_storage())
-            return TypedTransfer<char>::compare(m_string.ascii, other.m_string.ascii, length_in_code_units());
-        if (!has_ascii_storage() && !other.has_ascii_storage())
+        if (has_latin1_storage() && other.has_latin1_storage())
+            return TypedTransfer<char>::compare(m_string.latin1, other.m_string.latin1, length_in_code_units());
+        if (!has_latin1_storage() && !other.has_latin1_storage())
             return TypedTransfer<char16_t>::compare(m_string.utf16, other.m_string.utf16, length_in_code_units());
 
         for (size_t i = 0; i < length_in_code_units(); ++i) {
@@ -254,10 +262,10 @@ public:
     [[nodiscard]] constexpr bool operator==(StringView other) const
     {
         if (has_ascii_storage())
-            return StringView { m_string.ascii, length_in_code_units() } == other;
+            return StringView { ascii_span().data(), length_in_code_units() } == other;
 
         if (other.is_ascii())
-            return *this == Utf16View { other.characters_without_null_termination(), other.length() };
+            return *this == Utf16View { other.characters_without_null_termination(), other.length(), true };
 
         Utf8View other_utf8 { other };
 
@@ -280,8 +288,8 @@ public:
         size_t length = min(length_in_code_units(), other.length_in_code_units());
         int result = 0;
 
-        if (has_ascii_storage() && other.has_ascii_storage()) {
-            result = __builtin_memcmp(m_string.ascii, other.m_string.ascii, length);
+        if (has_latin1_storage() && other.has_latin1_storage()) {
+            result = __builtin_memcmp(m_string.latin1, other.m_string.latin1, length);
         } else {
             for (size_t i = 0; i < length; ++i) {
                 auto this_code_unit = code_unit_at(i);
@@ -307,12 +315,6 @@ public:
         }
 
         return result;
-    }
-
-    [[nodiscard]] constexpr bool equals_ignoring_case(Utf16View const& other) const
-    {
-        // FIXME: Handle non-ASCII case insensitive comparisons.
-        return equals_ignoring_ascii_case(other);
     }
 
     [[nodiscard]] constexpr bool equals_ignoring_ascii_case(Utf16View const& other) const
@@ -349,18 +351,12 @@ public:
         return (this->operator==(forward<Ts>(strings)) || ...);
     }
 
-    template<typename... Ts>
-    [[nodiscard]] constexpr bool is_one_of_ignoring_ascii_case(Ts&&... strings) const
-    {
-        return (this->equals_ignoring_ascii_case(forward<Ts>(strings)) || ...);
-    }
-
     [[nodiscard]] constexpr u32 hash() const
     {
         if (is_empty())
             return 0;
-        if (has_ascii_storage())
-            return string_hash(m_string.ascii, length_in_code_units());
+        if (has_latin1_storage())
+            return string_hash(reinterpret_cast<u8 const*>(m_string.latin1), length_in_code_units());
         return string_hash(m_string.utf16, length_in_code_units());
     }
 
@@ -370,8 +366,8 @@ public:
 
     [[nodiscard]] constexpr bool is_ascii_whitespace() const
     {
-        if (has_ascii_storage())
-            return all_of(ascii_span(), AK::is_ascii_space);
+        if (has_latin1_storage())
+            return all_of(latin1_span(), AK::is_ascii_space);
         return all_of(utf16_span(), AK::is_ascii_space);
     }
 
@@ -379,12 +375,12 @@ public:
     [[nodiscard]] bool validate() const;
     [[nodiscard]] bool validate(size_t& valid_code_units) const;
 
-    [[nodiscard]] constexpr size_t length_in_code_units() const { return m_length_in_code_units & ~(1uz << Detail::UTF16_FLAG); }
+    [[nodiscard]] constexpr size_t length_in_code_units() const { return m_length_in_code_units & ~Detail::STORAGE_FLAGS; }
 
     [[nodiscard]] ALWAYS_INLINE size_t length_in_code_points() const
     {
-        if (has_ascii_storage())
-            return m_length_in_code_units;
+        if (has_latin1_storage())
+            return length_in_code_units();
 
         if (m_length_in_code_points == NumericLimits<size_t>::max())
             m_length_in_code_points = calculate_length_in_code_points();
@@ -395,8 +391,8 @@ public:
     {
         VERIFY(index < length_in_code_units());
 
-        if (has_ascii_storage())
-            return m_string.ascii[index];
+        if (has_latin1_storage())
+            return static_cast<u8>(m_string.latin1[index]);
         return m_string.utf16[index];
     }
 
@@ -432,29 +428,29 @@ public:
 
     [[nodiscard]] constexpr Utf16CodePointIterator begin() const
     {
-        if (has_ascii_storage())
-            return { m_string.ascii, length_in_code_units() };
+        if (has_latin1_storage())
+            return { m_string.latin1, length_in_code_units() };
         return { m_string.utf16, length_in_code_units() };
     }
 
     [[nodiscard]] constexpr Utf16CodePointIterator end() const
     {
-        if (has_ascii_storage())
-            return { m_string.ascii + length_in_code_units(), 0 };
+        if (has_latin1_storage())
+            return { m_string.latin1 + length_in_code_units(), 0 };
         return { m_string.utf16 + length_in_code_units(), 0 };
     }
 
     [[nodiscard]] constexpr size_t iterator_offset(Utf16CodePointIterator const& it) const
     {
-        if (has_ascii_storage()) {
-            VERIFY(it.has_ascii_storage());
-            VERIFY(it.m_iterator.ascii >= m_string.ascii);
-            VERIFY(it.m_iterator.ascii <= m_string.ascii + length_in_code_units());
+        if (has_latin1_storage()) {
+            VERIFY(it.has_latin1_storage());
+            VERIFY(it.m_iterator.latin1 >= m_string.latin1);
+            VERIFY(it.m_iterator.latin1 <= m_string.latin1 + length_in_code_units());
 
-            return it.m_iterator.ascii - m_string.ascii;
+            return it.m_iterator.latin1 - m_string.latin1;
         }
 
-        VERIFY(!it.has_ascii_storage());
+        VERIFY(!it.has_latin1_storage());
         VERIFY(it.m_iterator.utf16 >= m_string.utf16);
         VERIFY(it.m_iterator.utf16 <= m_string.utf16 + length_in_code_units());
 
@@ -465,21 +461,20 @@ public:
     {
         VERIFY(code_unit_offset <= length_in_code_units());
 
-        if (has_ascii_storage())
-            return { m_string.ascii + code_unit_offset, length_in_code_units() - code_unit_offset };
+        if (has_latin1_storage())
+            return { m_string.latin1 + code_unit_offset, length_in_code_units() - code_unit_offset };
         return { m_string.utf16 + code_unit_offset, length_in_code_units() - code_unit_offset };
     }
 
     Utf16String replace(char16_t needle, Utf16View const& replacement, ReplaceMode) const;
     Utf16String replace(Utf16View const& needle, Utf16View const& replacement, ReplaceMode) const;
-    Utf16String escape_html_entities() const;
 
     [[nodiscard]] constexpr Utf16View substring_view(size_t code_unit_offset, size_t code_unit_length) const
     {
         VERIFY(code_unit_offset + code_unit_length <= length_in_code_units());
 
-        if (has_ascii_storage())
-            return { m_string.ascii + code_unit_offset, code_unit_length };
+        if (has_latin1_storage())
+            return { m_string.latin1 + code_unit_offset, code_unit_length, has_ascii_storage() };
         return { m_string.utf16 + code_unit_offset, code_unit_length };
     }
 
@@ -529,9 +524,9 @@ public:
 
     constexpr Optional<size_t> find_code_unit_offset(Utf16View const& needle, size_t start_offset = 0) const
     {
-        if (has_ascii_storage() && needle.has_ascii_storage())
-            return ascii_span().index_of(needle.ascii_span(), start_offset);
-        if (!has_ascii_storage() && !needle.has_ascii_storage())
+        if (has_latin1_storage() && needle.has_latin1_storage())
+            return latin1_span().index_of(needle.latin1_span(), start_offset);
+        if (!has_latin1_storage() && !needle.has_latin1_storage())
             return utf16_span().index_of(needle.utf16_span(), start_offset);
 
         Checked maximum_offset { start_offset };
@@ -545,28 +540,6 @@ public:
         for (size_t index = start_offset; index <= length_in_code_units() - needle.length_in_code_units();) {
             auto slice = substring_view(index, needle.length_in_code_units());
             if (slice == needle)
-                return index;
-
-            index += slice.begin().length_in_code_units();
-        }
-
-        return {};
-    }
-
-    constexpr Optional<size_t> find_code_unit_offset_ignoring_case(Utf16View const& needle, size_t start_offset = 0) const
-    {
-        Checked maximum_offset { start_offset };
-        maximum_offset += needle.length_in_code_units();
-        if (maximum_offset.has_overflow() || maximum_offset.value() > length_in_code_units())
-            return {};
-
-        if (needle.is_empty())
-            return start_offset;
-
-        size_t index = start_offset;
-        while (index <= length_in_code_units() - needle.length_in_code_units()) {
-            auto slice = substring_view(index, needle.length_in_code_units());
-            if (slice.equals_ignoring_case(needle))
                 return index;
 
             index += slice.begin().length_in_code_units();
@@ -635,21 +608,6 @@ public:
         return true;
     }
 
-    [[nodiscard]] bool starts_with_ignoring_ascii_case(StringView needle) const
-    {
-        Utf8View needle_utf8 { needle };
-
-        auto this_it = begin();
-        auto needle_it = needle_utf8.begin();
-
-        for (; needle_it != needle_utf8.end(); ++this_it, ++needle_it) {
-            if (this_it == end() || AK::to_ascii_lowercase(*this_it) != AK::to_ascii_lowercase(*needle_it))
-                return false;
-        }
-
-        return true;
-    }
-
     [[nodiscard]] constexpr bool ends_with(char16_t needle) const
     {
         if (is_empty())
@@ -708,43 +666,32 @@ public:
             callback(view);
     }
 
-    // https://infra.spec.whatwg.org/#code-unit-less-than
-    [[nodiscard]] constexpr bool is_code_unit_less_than(Utf16View const& other) const
-    {
-        auto common_length = min(length_in_code_units(), other.length_in_code_units());
-
-        for (size_t position = 0; position < common_length; ++position) {
-            auto this_code_unit = code_unit_at(position);
-            auto other_code_unit = other.code_unit_at(position);
-
-            if (this_code_unit != other_code_unit)
-                return this_code_unit < other_code_unit;
-        }
-
-        return length_in_code_units() < other.length_in_code_units();
-    }
-
 private:
     friend StringBuilder;
     friend Utf16StringBuilder;
     friend Detail::Utf16StringBase;
     friend Detail::Utf16StringData;
 
-    constexpr Utf16View(char const* string, size_t length_in_code_units)
-        : m_string { .ascii = string }
+    constexpr Utf16View(char const* string, size_t length_in_code_units, bool is_ascii)
+        : m_string { .latin1 = string }
         , m_length_in_code_units(length_in_code_units)
     {
+        if (!is_ascii)
+            m_length_in_code_units |= 1uz << Detail::NON_ASCII_FLAG;
     }
 
     [[nodiscard]] size_t calculate_length_in_code_points() const;
 
+    // NB: Latin-1 storage is read through u8, so that code units above U+007F are not sign extended. It is kept as char
+    //     so that a view of a StringView can be made in a constant expression.
     union {
-        char const* ascii;
+        char const* latin1;
         char16_t const* utf16;
-    } m_string { .ascii = nullptr };
+    } m_string { .latin1 = nullptr };
 
-    // Just like Utf16StringData, we store whether this string has ASCII or UTF-16 storage by setting the most
-    // significant bit of m_length_in_code_units for UTF-16 storage.
+    // Just like Utf16StringData, we store whether this string has Latin-1 or UTF-16 storage by setting the most
+    // significant bit of m_length_in_code_units for UTF-16 storage. The next bit marks Latin-1 storage that may not
+    // be ASCII.
     size_t m_length_in_code_units { 0 };
     mutable size_t m_length_in_code_points { NumericLimits<size_t>::max() };
 };

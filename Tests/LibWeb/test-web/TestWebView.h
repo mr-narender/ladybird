@@ -21,13 +21,22 @@ namespace TestWeb {
 class TestWebView final : public WebView::HeadlessWebView {
 public:
     static NonnullOwnPtr<TestWebView> create(Core::AnonymousBuffer theme, Web::DevicePixelSize window_size);
+    static NonnullOwnPtr<TestWebView> create_like(TestWebView const&);
+
+    using ViewImplementation::discard_document;
 
     void clear_content_blockers();
     void reset_force_dark();
     void reset_line_box_borders();
+    void reset_user_style();
     void reset_geolocation_emulated_position();
-    NonnullRefPtr<Core::Promise<Empty>> reset_session_history();
-    pid_t web_content_pid() const;
+    void reset_permissions();
+    void reset_notifications();
+    void reset_extension_test_ui();
+    void reset_display_capture_choice();
+    void reset_virtual_authenticators();
+    void reset_service_workers();
+    NonnullRefPtr<Core::Promise<Empty>> reset_state_for_next_test();
 
     NonnullRefPtr<Core::Promise<RefPtr<Gfx::Bitmap const>>> take_screenshot();
 
@@ -41,7 +50,7 @@ private:
     virtual Web::Clipboard::SystemClipboardItem clipboard_item() const override { return m_clipboard_item; }
     virtual void insert_clipboard_item(Web::Clipboard::SystemClipboardItem item) override { m_clipboard_item = move(item); }
 
-    virtual void did_receive_screenshot(Badge<WebView::WebContentPage>, Gfx::ShareableBitmap const& screenshot) override;
+    virtual void did_receive_screenshot(Badge<WebView::ViewImplementation>, Gfx::ShareableBitmap const& screenshot) override;
     RefPtr<Core::Promise<RefPtr<Gfx::Bitmap const>>> m_pending_screenshot;
 
     Web::Clipboard::SystemClipboardItem m_clipboard_item;

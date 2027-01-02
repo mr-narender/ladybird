@@ -1,0 +1,301 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The editing state a document owns: its editing history, see history.rs, its spellchecker and spelling markers, see
+//! spelling.rs, its writing suggestions, see writing_suggestions.rs, and its input method composition, see
+//! composition.rs.
+//!
+//! The document's core holds a DocumentEditingField, which allocates the state the first time any part of it is needed,
+//! and traces the nodes it holds as owned slots. The spellchecker and the writing suggestions ask the UI process for
+//! answers that arrive later: each request has an id, and the page hands the answer back with that id, which finds the
+//! request here, or nothing if the document dropped it since.
+//!
+//! The page tells whether it can check spelling or suggest text and whether the window has transient activation, as
+//! EDITING_SERVICE_* flags. The tasks the spellchecker and the writing suggestions want queued go back out as
+//! EDITING_TASK_* flags, which the page queues as global tasks on the user interaction task source, and which run
+//! through run_task().
+
+use core::cell::Cell;
+use core::ffi::c_void;
+
+use libgc_api::{Trace, Visitor};
+use libsnapshot_rust::{SnapshotInParts, Writer};
+
+use crate::dom::bindings::{OnMainThread, may_run_script_and_node};
+use crate::dom::hooks;
+use crate::dom::node::NodeCell;
+use crate::dom::node_core::{DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN, DOCUMENT_STYLE_EDITING_FOLLOWS_CARET};
+use crate::dom::node_ref::NodeRef;
+use crate::dom::page_snapshot::saved_focus::SavedFocus;
+use crate::editing::composition::Composition;
+use crate::editing::history::EditingHistory;
+use crate::editing::spelling::{self, Spelling};
+use crate::editing::writing_suggestions::{self, WritingSuggestions};
+use crate::html::focus::focused_area;
+use crate::html::key_input::editing_follows_caret;
+use crate::html::navigable_container::node_navigable;
+use crate::html::text_control;
+use crate::page;
+use crate::selection::core as selection_core;
+use crate::stage::MainThread;
+use crate::stage::MayRunScript;
+
+// The services the editing state uses, a bit each in a services byte.
+
+/// The page can check spelling.
+pub const EDITING_SERVICE_SPELL_CHECKING: u8 = 1 << 0;
+/// The page can suggest how the text at the caret continues.
+pub const EDITING_SERVICE_WRITING_SUGGESTIONS: u8 = 1 << 1;
+/// The document's window has transient activation.
+pub const EDITING_SERVICE_TRANSIENT_ACTIVATION: u8 = 1 << 2;
+
+// The global tasks the editing state wants queued, a bit each in a tasks byte, in the order the page queues them.
+
+/// Run the spellchecker's check of the paragraph around the caret.
+pub const EDITING_TASK_SPELL_TYPING_CHECK: u8 = 1 << 0;
+/// Check whether the caret left the word the user was typing.
+pub const EDITING_TASK_SPELL_EXEMPT_WORD_CHECK: u8 = 1 << 1;
+/// Ask for a writing suggestion for the text at the caret.
+pub const EDITING_TASK_WRITING_SUGGESTION_REQUEST: u8 = 1 << 2;
+/// Check whether the caret left the writing suggestion that shows.
+pub const EDITING_TASK_WRITING_SUGGESTION_SELECTION_CHECK: u8 = 1 << 3;
+
+/// The editing state of a document.
+#[derive(SnapshotInParts)]
+pub(crate) struct DocumentEditing {
+    #[snapshot(in_part = SavedFocus::control_selection_set_by_script)]
+    pub(crate) focused_control_selection_set_by_script: Cell<bool>,
+    #[snapshot(in_parts)]
+    pub(crate) history: EditingHistory,
+    #[snapshot(made_again = "as the document is told of its focus")]
+    pub(crate) spelling: Spelling,
+    #[snapshot(made_again = "as the user types")]
+    pub(crate) suggestions: WritingSuggestions,
+    #[snapshot(refused = "text that an input method composes")]
+    pub(crate) composition: Composition,
+}
+
+/// The field of a document's core that owns its editing state, allocated the first time it is needed.
+#[repr(C)]
+pub struct DocumentEditingField {
+    editing: Cell<*mut c_void>,
+}
+
+impl SnapshotInParts for DocumentEditingField {
+    fn refuse_what_files_lack(&self, writer: &mut Writer<'_>) {
+        if let Some(editing) = self.get() {
+            editing.refuse_what_files_lack(writer);
+        }
+    }
+}
+
+const _: () = assert!(size_of::<DocumentEditingField>() == 8 && align_of::<DocumentEditingField>() == 8);
+
+impl DocumentEditingField {
+    pub(crate) const fn null() -> Self {
+        Self {
+            editing: Cell::new(core::ptr::null_mut()),
+        }
+    }
+
+    /// The editing state, if the document has one.
+    pub(crate) fn get(&self) -> Option<&DocumentEditing> {
+        // SAFETY: The field points at a state that only this module allocates, and that lives as long as the document
+        //         whose core holds the field.
+        unsafe { self.editing.get().cast::<DocumentEditing>().as_ref() }
+    }
+
+    /// The editing state, which is allocated if the document has none yet.
+    pub(crate) fn ensure(&self) -> &DocumentEditing {
+        if self.editing.get().is_null() {
+            let editing = Box::new(DocumentEditing {
+                focused_control_selection_set_by_script: Cell::new(false),
+                history: EditingHistory::new(),
+                spelling: Spelling::new(),
+                suggestions: WritingSuggestions::new(),
+                composition: Composition::default(),
+            });
+            self.editing.set(Box::into_raw(editing).cast());
+        }
+        self.get().expect("the editing state was allocated")
+    }
+
+    /// Frees the editing state, as the document is destroyed.
+    ///
+    /// # Safety
+    ///
+    /// Nothing may read the editing state after this.
+    pub(crate) unsafe fn release(&self) {
+        let editing = self.editing.replace(core::ptr::null_mut());
+        if !editing.is_null() {
+            // SAFETY: The state was allocated as a Box, and nothing reads it anymore.
+            drop(unsafe { Box::from_raw(editing.cast::<DocumentEditing>()) });
+        }
+    }
+}
+
+// SAFETY: Visits the nodes of the editing state in place, in the allocation the document owns, which only the methods
+//         of its parts grow, write and free while it lives, never a finalizer or sweep callback.
+unsafe impl Trace for DocumentEditingField {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        let Some(editing) = self.get() else {
+            return;
+        };
+        // SAFETY: See above.
+        unsafe {
+            editing.history.trace_owned_slots(visitor);
+            editing.spelling.trace_owned_slots(visitor);
+            editing.suggestions.trace_owned_slots(visitor);
+            editing.composition.trace_owned_slots(visitor);
+        }
+    }
+}
+
+/// The editing state of `document`, if it has one.
+pub(crate) fn editing_of(document: &NodeRef) -> Option<&DocumentEditing> {
+    document.document_core().editing().get()
+}
+
+/// The editing state of `document`, which is allocated if it has none yet.
+pub(crate) fn ensure_editing(document: &NodeRef) -> &DocumentEditing {
+    document.document_core().editing().ensure()
+}
+
+/// The host of the outermost user-agent shadow tree that `node` is in, or `node` itself where it is in none.
+pub(crate) fn host_outside_user_agent_shadow_trees(node: NodeRef) -> NodeRef {
+    let mut current = node;
+    while current.root().is_user_agent_internal_shadow_root() {
+        // NB: A host can drop its shadow tree, which a range can still be in.
+        let Some(host) = current.root().host() else {
+            break;
+        };
+        current = host;
+    }
+    current
+}
+
+/// Notes in `scheduled` that a task is queued, and answers `task` where none was.
+pub(super) fn schedule_task(scheduled: &mut bool, task: u8) -> u8 {
+    if core::mem::replace(scheduled, true) { 0 } else { task }
+}
+
+/// Notes whether the spellchecker or the writing suggestions of `document` follow the caret.
+pub(crate) fn update_follows_caret(document: NodeRef) {
+    let follows = editing_of(&document)
+        .is_some_and(|editing| editing.spelling.follows_caret() || editing.suggestions.follows_caret());
+    document
+        .document_core()
+        .set_rust_style_flag(DOCUMENT_STYLE_EDITING_FOLLOWS_CARET, follows);
+}
+
+/// Where the user's caret is in text.
+#[derive(Clone, Copy)]
+pub(crate) struct CaretTextPosition {
+    pub(crate) text: NodeRef,
+    pub(crate) offset: usize,
+    pub(crate) is_collapsed: bool,
+}
+
+/// Where the user's caret is in text: The focused text control's selection end, or else the selection's focus.
+pub(crate) fn caret_text_position(main_thread: &mut MainThread<'_>, document: NodeRef) -> Option<CaretTextPosition> {
+    let focused = focused_area(document);
+    if let Some(control) = focused
+        && text_control::is_text_control(&control)
+    {
+        let text = text_control::text_node(&control)?;
+        let core = text_control::text_control_core(&control);
+        let offset = (core.selection_end() as usize).min(text.read(main_thread).length());
+        return Some(CaretTextPosition {
+            text,
+            offset,
+            is_collapsed: core.selection_start() == core.selection_end(),
+        });
+    }
+    let selection = selection_core::get_selection(document)?;
+    let (focus_node, focus_offset) = selection.focus_point(main_thread)?;
+    if !crate::editing::algorithms::is_text(focus_node) {
+        return None;
+    }
+    Some(CaretTextPosition {
+        text: focus_node,
+        offset: focus_offset as usize,
+        is_collapsed: selection.is_collapsed_steps(main_thread),
+    })
+}
+
+/// Runs the global task `task`, one of EDITING_TASK_*, that the editing state of `document` wanted queued, and
+/// answers the tasks it wants queued next.
+pub fn run_task(cx: impl OnMainThread, document: &NodeCell, task: u8) -> u8 {
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
+    let main_thread = &mut main_thread;
+    let tasks = match task {
+        EDITING_TASK_SPELL_TYPING_CHECK => spelling::run_typing_check(main_thread, document),
+        EDITING_TASK_SPELL_EXEMPT_WORD_CHECK => spelling::run_exempt_word_check(main_thread, document),
+        EDITING_TASK_WRITING_SUGGESTION_REQUEST => {
+            writing_suggestions::run_request(main_thread, document, page::editing_services(document));
+            0
+        }
+        EDITING_TASK_WRITING_SUGGESTION_SELECTION_CHECK => {
+            writing_suggestions::run_selection_check(main_thread, document);
+            0
+        }
+        _ => 0,
+    };
+    update_follows_caret(document);
+    tasks
+}
+
+/// Notes that the user changed the content of an editing host or a text control in `document`, which they would lose if
+/// the document were unloaded without asking them, unless a script edits on its own.
+pub(crate) fn did_make_user_edit(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    let core = document.document_core();
+    if core.had_user_edits() || core.has_editing_flag(DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN) {
+        return;
+    }
+    core.set_had_user_edits();
+    hooks::had_user_edits_changed(main_thread, document);
+}
+
+/// Tells the editing state of `document` that a user edit changed the text of the editable that contains `node`, given
+/// what `services` says of the services it uses, and answers the tasks it wants queued.
+pub(crate) fn did_user_edit(main_thread: &mut MayRunScript<'_>, document: NodeRef, node: NodeRef, services: u8) -> u8 {
+    let tasks = spelling::did_user_edit(main_thread, document, node, services)
+        | writing_suggestions::did_user_edit(main_thread, document, services);
+    update_follows_caret(document);
+    tasks
+}
+
+/// Tells the editing state of `document` that focus moved to `focused`, or away.
+pub(crate) fn did_focus(main_thread: &mut MayRunScript<'_>, document: NodeRef, focused: Option<NodeRef>) {
+    // NB: The spellchecker hears of focus only in a document with a navigable, and the writing suggestion only drops
+    //     what shows or is on its way.
+    let mut services = page::editing_services(document);
+    if node_navigable(document).is_none() {
+        services &= !EDITING_SERVICE_SPELL_CHECKING;
+    }
+    if services & EDITING_SERVICE_SPELL_CHECKING != 0 {
+        spelling::did_focus(main_thread, document, focused, services);
+    } else if !editing_follows_caret(document) {
+        return;
+    }
+    writing_suggestions::did_focus(main_thread, document);
+    update_follows_caret(document);
+}
+
+/// Tells the editing state of `document`, which follows the caret, that its selection changed, and answers the tasks it
+/// wants queued.
+pub(crate) fn did_change_selection(document: NodeRef) -> u8 {
+    spelling::did_change_selection(document) | writing_suggestions::did_change_selection(document)
+}
+
+/// Tells the editing state of `document` that an input method composition ended.
+pub(crate) fn did_end_composition(document: NodeRef) {
+    let services = page::editing_services(document);
+    let tasks = spelling::did_end_composition(document, services)
+        | writing_suggestions::did_end_composition(document, services);
+    update_follows_caret(document);
+    page::queue_editing_tasks(document, tasks);
+}

@@ -6,7 +6,6 @@
 
 #pragma once
 
-#include <LibJS/Heap/Cell.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 
 namespace Web::HTML {
@@ -16,26 +15,20 @@ class WindowEnvironmentSettingsObject final : public EnvironmentSettingsObject {
     GC_DECLARE_ALLOCATOR(WindowEnvironmentSettingsObject);
 
 public:
-    static WEB_API void setup(Page&, URL::URL const& creation_url, NonnullOwnPtr<JS::ExecutionContext>, GC::Ptr<Environment>, URL::URL top_level_creation_url, URL::Origin top_level_origin, Optional<u64> agent_cluster_id);
+    static WEB_API void setup(Page&, URL::URL const& creation_url, GC::Ref<GC::Cell>, URL::URL const& top_level_creation_url, URL::Origin const& top_level_origin, Optional<u64> agent_cluster_id, CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode, Optional<EnvironmentId> environment_id = {});
 
     virtual ~WindowEnvironmentSettingsObject() override;
 
     virtual GC::Ptr<DOM::Document> responsible_document() override;
-    virtual URL::URL api_base_url() const override;
-    virtual URL::Origin origin() const override;
-    virtual bool has_cross_site_ancestor() const override;
-    virtual GC::Ref<PolicyContainer> policy_container() const override;
-    virtual CanUseCrossOriginIsolatedAPIs cross_origin_isolated_capability() const override;
-    virtual Optional<u64> agent_cluster_id() const override { return m_agent_cluster_id; }
-    virtual double time_origin() const override;
+    virtual NonnullRefPtr<PolicyContainer> policy_container() const override;
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#is-origin-keyed
+    bool agent_cluster_is_origin_keyed() const { return m_core.agent_cluster_is_origin_keyed; }
 
 private:
-    WindowEnvironmentSettingsObject(Window&, NonnullOwnPtr<JS::ExecutionContext>);
+    WindowEnvironmentSettingsObject(GC::Ref<Page>, Window&, GC::Ref<GC::Cell>, Optional<u64> agent_cluster_id, CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode);
 
-    virtual void visit_edges(JS::Cell::Visitor&) override;
-
-    GC::Ptr<Window> m_window;
-    Optional<u64> m_agent_cluster_id;
+    Window& window() const;
 };
 
 }

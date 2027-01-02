@@ -1,0 +1,23 @@
+<!DOCTYPE quirks>
+<script src="include.js"></script>
+<script src="table/legacy-markup-interop-cases.js"></script>
+<!-- 57: table height=100% and td height=100% inside a fixed-height block -->
+<div class="case"><div style="height: 300px; width: 300px"><table class="m" height="100%" width="100%" cellspacing="0" cellpadding="0"><tr class="m"><td class="m" height="100%"><div class="m" style="height: 100%"><div style="height: 10px"></div></div></td></tr><tr class="m"><td class="m"><div style="height: 30px"></div></td></tr></table></div></div>
+
+<!-- 58: table height=100% through an auto-height block -->
+<div class="case"><div style="height: 200px; width: 300px"><div><table class="m" height="100%" width="100%" cellspacing="0" cellpadding="0"><tr class="m"><td><div style="height: 10px"></div></td></tr></table></div></div></div>
+
+<!-- 59: percentage td heights in a table with a height attribute -->
+<div class="case"><table class="m" height="200" width="200" cellspacing="0" cellpadding="0"><tr class="m"><td height="25%"><div style="height: 10px"></div></td></tr><tr class="m"><td><div style="height: 10px"></div></td></tr></table></div>
+
+<!-- 60: inline image alone in a cell -->
+<div class="case"><table class="m" cellspacing="0" cellpadding="0"><tr><td class="m"><img class="m" width="60" height="30" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="></td><td class="m"><img class="m" width="20" height="50" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="></td></tr></table></div>
+
+<!-- 61: inline image in a cell with a percentage-height block child -->
+<div class="case"><div style="height: 150px"><table class="m" height="100%" cellspacing="0" cellpadding="0"><tr><td class="m"><div class="m" style="height: 50%; width: 40px"></div></td></tr></table></div></div>
+
+<!-- 62: percentage-height div in a td without height in quirks mode -->
+<div class="case"><table class="m" cellspacing="0" cellpadding="0"><tr><td class="m"><div style="height: 80px; width: 10px"></div></td><td class="m"><div class="m" style="height: 100%; width: 20px"></div></td></tr></table></div>
+<script>
+    test(printTableRects);
+</script>

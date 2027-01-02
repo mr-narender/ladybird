@@ -50,12 +50,15 @@ public:
     virtual void cancel_current_position_request(RequestId) override;
     virtual ErrorOr<WatchId, GeolocationError> start_watching_position(SuccessCallback, ErrorCallback) override;
     virtual void stop_watching_position(WatchId) override;
+    virtual GeolocationAuthorization authorization() const override;
 
     void did_update_locations(NSArray<CLLocation*>*);
     void did_fail_with_error(NSError*);
     void did_change_authorization();
 
 private:
+    void ask_for_authorization();
+
     struct PositionRequest {
         SuccessCallback on_success;
         ErrorCallback on_error;
@@ -194,7 +197,7 @@ ErrorOr<GeolocationProvider::RequestId, GeolocationError> GeolocationProviderCor
     m_current_position_requests.set(request_id, PositionRequest { move(on_success), move(on_error) });
 
     if (m_location_manager.authorizationStatus == kCLAuthorizationStatusNotDetermined)
-        [m_location_manager requestWhenInUseAuthorization];
+        ask_for_authorization();
     else if (should_request_location)
         [m_location_manager requestLocation];
 
@@ -224,7 +227,7 @@ ErrorOr<GeolocationProvider::WatchId, GeolocationError> GeolocationProviderCoreL
     m_watchers.set(watch_id, PositionRequest { move(on_success), move(on_error) });
 
     if (authorization_status == kCLAuthorizationStatusNotDetermined)
-        [m_location_manager requestWhenInUseAuthorization];
+        ask_for_authorization();
     else if (should_start_updating_location)
         [m_location_manager startUpdatingLocation];
     return watch_id;
@@ -273,13 +276,42 @@ void GeolocationProviderCoreLocation::did_fail_with_error(NSError* error)
     }
 }
 
+GeolocationAuthorization GeolocationProviderCoreLocation::authorization() const
+{
+    if (![CLLocationManager locationServicesEnabled])
+        return GeolocationAuthorization::Denied;
+    if (m_location_manager.authorizationStatus == kCLAuthorizationStatusNotDetermined)
+        return GeolocationAuthorization::NotDetermined;
+    return location_access_authorized() ? GeolocationAuthorization::Authorized : GeolocationAuthorization::Denied;
+}
+
+void GeolocationProviderCoreLocation::ask_for_authorization()
+{
+    if (on_system_prompt_change)
+        on_system_prompt_change(true);
+    [m_location_manager requestWhenInUseAuthorization];
+}
+
 void GeolocationProviderCoreLocation::did_change_authorization()
 {
-    if (!location_access_authorized()) {
+    if (on_system_prompt_change && authorization() != GeolocationAuthorization::NotDetermined)
+        on_system_prompt_change(false);
+    if (on_authorization_change)
+        on_authorization_change();
+
+    // NB: CoreLocation reports the authorization as soon as the location manager exists, before the user has answered
+    //     the system's prompt, so a request made then waits for the answer rather than failing.
+    switch (action_for_authorization(authorization())) {
+    case GeolocationAuthorizationAction::Wait:
+        return;
+    case GeolocationAuthorizationAction::Fail: {
         auto error = location_access_not_authorized_error();
         fail_current_position_requests(error);
         fail_all_watchers(move(error));
         return;
+    }
+    case GeolocationAuthorizationAction::Proceed:
+        break;
     }
 
     if (!m_current_position_requests.is_empty())

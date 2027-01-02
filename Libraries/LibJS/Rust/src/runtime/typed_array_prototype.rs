@@ -1,0 +1,1541 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+use ak::Utf16String;
+
+use crate::interpreter::vm::Vm;
+use crate::layout::cell::Gc;
+use crate::layout::object::Object;
+use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
+use crate::runtime::abstract_operations::{
+    checked_js_string_length_product, checked_js_string_length_sum, clamp_relative_index, max_js_string_length,
+    species_constructor,
+};
+use crate::runtime::array::{Array, ArraySearch, sort_items_with_comparator};
+use crate::runtime::array_buffer::{
+    ArrayBuffer, ElementOrder, ElementType, Order, clone_array_buffer, copy_typed_array_values,
+    number_from_element_bits, numeric_to_raw_bytes,
+};
+use crate::runtime::array_iterator::ArrayIterator;
+use crate::runtime::array_prototype::join_builder;
+use crate::runtime::canonical_index::CanonicalIndexType;
+use crate::runtime::common_property_names::NAMES;
+use crate::runtime::completion::{Must, ThrowCompletionOr};
+use crate::runtime::error::ErrorKind;
+use crate::runtime::error_types::{AkDouble, ErrorType};
+use crate::runtime::function_object::FunctionObject;
+use crate::runtime::native_function::raw_native;
+use crate::runtime::object::{PropertyKind, define_prototype};
+use crate::runtime::primitive_string::PrimitiveString;
+use crate::runtime::property_key::PropertyKey;
+use crate::runtime::realm::Realm;
+use crate::runtime::static_properties::{alias, getter, intrinsic, javascript_method, method, static_property_table};
+use crate::runtime::typed_array::{
+    TypedArrayBase, canonical_index_from_double, initialize_typed_array_from_array_buffer, typed_array_create,
+    typed_array_create_same_type, typed_array_from, typed_array_of_object, typed_array_set_element,
+};
+use crate::runtime::value::{DecimalDigits, append_number_to_string};
+use crate::runtime::value_conversions::MAX_ARRAY_LIKE_INDEX;
+use crate::utf16::{Utf16StringBuilder, Utf16View};
+
+#[cfg(feature = "jit")]
+use crate::bytecode::executable::StaticPropertyLookupCacheSite;
+#[cfg(feature = "jit")]
+use crate::bytecode::property_access::cached_named_property_slot;
+#[cfg(feature = "jit")]
+use crate::runtime::abstract_operations::cached_species_getter_is_builtin;
+#[cfg(feature = "jit")]
+use crate::runtime::typed_array::typed_array_constructor_kind;
+
+define_prototype!(TypedArrayPrototype);
+
+fn typed_array_from_this(vm: &Vm) -> ThrowCompletionOr<Gc<TypedArrayBase>> {
+    let this_value = vm.this_value();
+    typed_array_from(vm, this_value)
+}
+
+/// SortIndexedProperties and writeback for sort and toSorted. The source has just been validated
+/// for `length` elements and the target is either the source itself or a fresh array of its kind.
+fn sort_typed_array(
+    vm: &Vm,
+    source: Gc<TypedArrayBase>,
+    target: Gc<TypedArrayBase>,
+    length: usize,
+    comparefn: Option<Gc<FunctionObject>>,
+) -> ThrowCompletionOr<()> {
+    let Some(comparefn) = comparefn else {
+        // OPTIMIZATION: Sort in the result itself unless another agent could
+        //               observe the intermediate swaps. In that case write the
+        //               sorted values back to the shared view in index order.
+        let result = if target.viewed_array_buffer().is_shared_array_buffer() {
+            typed_array_create_same_type(vm, &target, length)?
+        } else {
+            target
+        };
+        if source != result {
+            copy_typed_array_values(&source, &result, 0..length, ElementOrder::Forward);
+        }
+        result
+            .viewed_array_buffer()
+            .sort_elements(result.byte_offset(), result.kind().element_type(), length);
+        if result != target {
+            copy_typed_array_values(&result, &target, 0..length, ElementOrder::Forward);
+        }
+        return Ok(());
+    };
+
+    // NB: Snapshot the values before the comparator can mutate the source.
+    let items = source.element_list(vm, length);
+    let items = sort_items_with_comparator(vm, items, comparefn)?;
+
+    // NB: The comparator may have detached or shrunk the buffer.
+    let count = length.min(target.length_or_zero());
+    target.set_from_list(vm, &items.values()[..count])
+}
+
+fn index_value(index: usize) -> Value {
+    Value::from_f64(index as f64)
+}
+
+// 23.2.4.1 TypedArraySpeciesCreate ( exemplar, argumentList ), https://tc39.es/ecma262/#typedarray-species-create
+//
+// OPTIMIZATION: When the resolved species constructor is the default intrinsic (the common case), `default_construct`
+// is invoked to build the result directly, bypassing the user-observable Construct(...) call.
+fn typed_array_species_create(
+    vm: &Vm,
+    exemplar: &TypedArrayBase,
+    default_construct: impl FnOnce() -> ThrowCompletionOr<Gc<TypedArrayBase>>,
+    slow_path_arguments: &[Value],
+) -> ThrowCompletionOr<Gc<TypedArrayBase>> {
+    let realm = vm.current_realm().expect("a typed array is created in a realm");
+
+    // 1. Let defaultConstructor be the intrinsic object listed in column one of Table 72 for exemplar.[[TypedArrayName]].
+    let default_constructor = exemplar.intrinsic_constructor(vm, realm);
+
+    // 2. Let constructor be ? SpeciesConstructor(exemplar, defaultConstructor).
+    let constructor = species_constructor(vm, exemplar, default_constructor)?;
+
+    let result = if constructor == default_constructor {
+        // OPTIMIZATION: Same outcome as `Construct(defaultConstructor, argumentList)` would produce, but without the
+        //               constructor invocation overhead.
+        default_construct()?
+    } else {
+        // 3. Let result be ? TypedArrayCreate(constructor, argumentList).
+        typed_array_create(vm, constructor, slow_path_arguments)?
+    };
+
+    // 4. Assert: result has [[TypedArrayName]] and [[ContentType]] internal slots.
+    // 5. If result.[[ContentType]] ≠ exemplar.[[ContentType]], throw a TypeError exception.
+    if result.content_type() != exemplar.content_type() {
+        return vm.throw_completion(
+            ErrorKind::TypeError,
+            ErrorType::TypedArrayContentTypeMismatch,
+            &[&result.class_name(), &exemplar.class_name()],
+        );
+    }
+
+    // 6. Return result.
+    Ok(result)
+}
+
+/// The steps of %TypedArray%.prototype.fill after it converted its arguments, for a `value` of the content type of the
+/// typed array O, which JIT code also takes: false where they throw, having written nothing.
+pub(crate) fn fill_typed_array(vm: &Vm, typed_array: &TypedArrayBase, value: Value, k: usize, final_: usize) -> bool {
+    // 14. Set taRecord to MakeTypedArrayWithBufferWitnessRecord(O, seq-cst).
+    // 15. If IsTypedArrayOutOfBounds(taRecord) is true, throw a TypeError exception.
+    // 16. Set len to TypedArrayLength(taRecord).
+    let Some(length) = typed_array.length_if_in_bounds(Order::SeqCst) else {
+        return false;
+    };
+
+    // 17. Set final to min(final, len).
+    let final_ = final_.min(length);
+
+    // OPTIMIZATION: All stores use the same bytes. Convert once, even when the
+    //               buffer is shared and each element needs an atomic store.
+    if k < final_ {
+        let element_type = typed_array.kind().element_type();
+        let size = element_type.size();
+        let bits = numeric_to_raw_bytes(vm, element_type, value, true);
+        let offset = typed_array.byte_offset() + k * size;
+        typed_array
+            .viewed_array_buffer()
+            .fill_elements(offset, size, bits, final_ - k);
+    }
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetError {
+    /// The target or the source is out of bounds.
+    OutOfBounds,
+    /// The target offset is +∞.
+    InfiniteTargetOffset,
+    /// The target offset is past the largest index of an array-like.
+    TargetOffsetTooLarge,
+    /// The target has fewer elements from the target offset on than the source has.
+    TargetTooShort,
+    /// The target and the source have different content types.
+    ContentTypeMismatch,
+}
+
+impl SetError {
+    /// Throws the error, of a set into `target` from `source`, which is a typed array for the errors of content types.
+    #[cold]
+    fn throw(self, vm: &Vm, target: &TypedArrayBase, source: Option<&TypedArrayBase>) -> ThrowCompletionOr<()> {
+        match self {
+            SetError::OutOfBounds => {
+                vm.throw_completion(ErrorKind::TypeError, ErrorType::BufferOutOfBounds, &[&"TypedArray"])
+            }
+            SetError::InfiniteTargetOffset => vm.throw_completion(
+                ErrorKind::RangeError,
+                ErrorType::TypedArrayInvalidTargetOffset,
+                &[&"finite"],
+            ),
+            SetError::TargetOffsetTooLarge => vm.throw_completion(
+                ErrorKind::RangeError,
+                ErrorType::TypedArrayOverflowOrOutOfBounds,
+                &[&"target offset"],
+            ),
+            SetError::TargetTooShort => vm.throw_completion(
+                ErrorKind::RangeError,
+                ErrorType::TypedArrayOverflowOrOutOfBounds,
+                &[&"target length"],
+            ),
+            SetError::ContentTypeMismatch => {
+                let source = source.expect("only typed arrays have content types to mismatch");
+                vm.throw_completion(
+                    ErrorKind::TypeError,
+                    ErrorType::TypedArrayInvalidCopy,
+                    &[&target.class_name(), &source.class_name()],
+                )
+            }
+        }
+    }
+}
+
+/// The steps of SetTypedArrayFromTypedArray and SetTypedArrayFromArrayLike that check the target offset, and that
+/// `source_length` elements fit in the target of `target_length` elements from the target offset on.
+fn check_set_target_range(target_offset: f64, source_length: usize, target_length: usize) -> Result<(), SetError> {
+    if target_offset == f64::INFINITY {
+        return Err(SetError::InfiniteTargetOffset);
+    }
+    if target_offset > MAX_ARRAY_LIKE_INDEX {
+        return Err(SetError::TargetOffsetTooLarge);
+    }
+    let checked = source_length.checked_add(target_offset as usize);
+    if checked.is_none_or(|checked| checked > target_length) {
+        return Err(SetError::TargetTooShort);
+    }
+    Ok(())
+}
+
+/// How `set_typed_array_from_typed_array_with()` failed: with an error of its steps, or with the error of its clone of
+/// the source buffer.
+enum SetFromTypedArrayFailure<E> {
+    Steps(SetError),
+    Clone(E),
+}
+
+impl<E> From<SetError> for SetFromTypedArrayFailure<E> {
+    fn from(error: SetError) -> Self {
+        SetFromTypedArrayFailure::Steps(error)
+    }
+}
+
+// 23.2.3.26.2 SetTypedArrayFromTypedArray ( target, targetOffset, source ), https://tc39.es/ecma262/#sec-settypedarrayfromtypedarray
+fn set_typed_array_from_typed_array(
+    vm: &Vm,
+    target: &TypedArrayBase,
+    target_offset: f64,
+    source: &TypedArrayBase,
+) -> ThrowCompletionOr<()> {
+    let clone_source = |buffer, byte_offset, byte_length| clone_array_buffer(vm, buffer, byte_offset, byte_length);
+    match set_typed_array_from_typed_array_with(target, target_offset, source, clone_source) {
+        Ok(()) => Ok(()),
+        Err(SetFromTypedArrayFailure::Steps(error)) => error.throw(vm, target, Some(source)),
+        Err(SetFromTypedArrayFailure::Clone(error)) => Err(error),
+    }
+}
+
+/// The steps of SetTypedArrayFromTypedArray, which JIT code also takes, with the CloneArrayBuffer of step 17 left to
+/// `clone_source`: it gets the source buffer, the source byte offset and the source byte length. They run no code, and
+/// write nothing where they fail.
+#[inline(always)]
+fn set_typed_array_from_typed_array_with<E>(
+    target: &TypedArrayBase,
+    target_offset: f64,
+    source: &TypedArrayBase,
+    clone_source: impl FnOnce(Gc<ArrayBuffer>, usize, usize) -> Result<Gc<ArrayBuffer>, E>,
+) -> Result<(), SetFromTypedArrayFailure<E>> {
+    // 1. Let targetBuffer be target.[[ViewedArrayBuffer]].
+    let target_buffer = target.viewed_array_buffer();
+
+    // 2. Let targetRecord be ? ValidateTypedArrayBounds(target, seq-cst).
+    // 3. Let targetLength be TypedArrayLength(targetRecord).
+    let target_length = target.length_if_in_bounds(Order::SeqCst).ok_or(SetError::OutOfBounds)?;
+
+    // 4. Let sourceBuffer be source.[[ViewedArrayBuffer]].
+    let mut source_buffer = source.viewed_array_buffer();
+
+    // 5. Let sourceRecord be ? ValidateTypedArrayBounds(source, seq-cst).
+    // 6. Let sourceLength be TypedArrayLength(sourceRecord).
+    let source_length = source.length_if_in_bounds(Order::SeqCst).ok_or(SetError::OutOfBounds)?;
+
+    // 7. Let targetType be TypedArrayElementType(target).
+    let target_type = target.kind().element_type();
+
+    // 8. Let targetElementSize be TypedArrayElementSize(target).
+    let target_element_size = target_type.size();
+
+    // 9. Let targetByteOffset be target.[[ByteOffset]].
+    let target_byte_offset = target.byte_offset();
+
+    // 10. Let sourceType be TypedArrayElementType(source).
+    let source_type = source.kind().element_type();
+
+    // 12. Let sourceByteOffset be source.[[ByteOffset]].
+    let source_byte_offset = source.byte_offset();
+
+    // 13. If targetOffset = +∞, throw a RangeError exception.
+    // 14. If sourceLength + targetOffset > targetLength, throw a RangeError exception.
+    check_set_target_range(target_offset, source_length, target_length)?;
+
+    // 15. If target.[[ContentType]] is not source.[[ContentType]], throw a TypeError exception.
+    if target.content_type() != source.content_type() {
+        return Err(SetError::ContentTypeMismatch.into());
+    }
+
+    // NB: The checked range fits in the target view, so the byte index
+    //     and the byte count are bounded by its buffer's byte length.
+    let target_byte_index = target_byte_offset + target_offset as usize * target_element_size;
+    let mut source_byte_index = source_byte_offset;
+
+    // 16. If IsSharedArrayBuffer(sourceBuffer) is true, IsSharedArrayBuffer(targetBuffer) is true, and sourceBuffer.[[ArrayBufferData]] is targetBuffer.[[ArrayBufferData]], let sameSharedArrayBuffer be true; else let sameSharedArrayBuffer be false.
+    let same_shared_array_buffer = source_buffer.is_shared_array_buffer()
+        && target_buffer.is_shared_array_buffer()
+        && source_buffer.shares_storage_with(&target_buffer);
+
+    // 17. If SameValue(sourceBuffer, targetBuffer) is true or sameSharedArrayBuffer is true, then
+    if source_buffer == target_buffer || same_shared_array_buffer {
+        // OPTIMIZATION: Moving the bytes has the same effect as copying from a
+        //               snapshot when there is no conversion or shared access.
+        if !source_buffer.is_shared_array_buffer() && source_type.has_same_bit_encoding_as(target_type) {
+            source_buffer.move_data(
+                target_byte_index,
+                source_byte_offset,
+                source_length * target_element_size,
+            );
+            return Ok(());
+        }
+
+        // a. Let sourceByteLength be TypedArrayByteLength(sourceRecord).
+        let source_byte_length = source_length * source_type.size();
+
+        // b. Set sourceBuffer to ? CloneArrayBuffer(sourceBuffer, sourceByteOffset, sourceByteLength).
+        source_buffer = clone_source(source_buffer, source_byte_offset, source_byte_length)
+            .map_err(SetFromTypedArrayFailure::Clone)?;
+
+        // c. Let sourceByteIndex be 0.
+        source_byte_index = 0;
+    }
+
+    source_buffer.copy_elements_to(
+        &target_buffer,
+        source_byte_index,
+        source_type,
+        target_byte_index,
+        target_type,
+        source_length,
+    );
+    Ok(())
+}
+
+// 23.2.3.26.2 SetTypedArrayFromArrayLike ( target, targetOffset, source ), https://tc39.es/ecma262/#sec-settypedarrayfromarraylike
+fn set_typed_array_from_array_like(
+    vm: &Vm,
+    target: &TypedArrayBase,
+    target_offset: f64,
+    source: Value,
+) -> ThrowCompletionOr<()> {
+    // 1. Let targetRecord be MakeTypedArrayWithBufferWitnessRecord(target, seq-cst)
+    // 2. If IsTypedArrayOutOfBounds(targetRecord) is true, throw a TypeError exception.
+    // 3. Let targetLength be TypedArrayLength(targetRecord).
+    let target_length = target.validated_length(vm)?;
+
+    // 4. Let src be ? ToObject(source).
+    let source_object = source.to_object(vm)?;
+
+    // 5. Let srcLength be ? LengthOfArrayLike(src).
+    let source_length = crate::runtime::abstract_operations::length_of_array_like(vm, &source_object)? as usize;
+
+    // 6. If targetOffset = +∞, throw a RangeError exception.
+    // 7. If srcLength + targetOffset > targetLength, throw a RangeError exception.
+    if let Err(error) = check_set_target_range(target_offset, source_length, target_length) {
+        return error.throw(vm, target, None);
+    }
+
+    // OPTIMIZATION: Getting the elements of a packed array cannot run code.
+    if let Some(array) = source_object.downcast::<Array>()
+        && try_set_from_packed_array(vm, target, target_offset as usize, &array, source_length)
+    {
+        return Ok(());
+    }
+
+    // 8. Let k be 0.
+    // 9. Repeat, while k < srcLength,
+    for k in 0..source_length {
+        // a. Let Pk be ! ToString(𝔽(k)).
+        let property_key = PropertyKey::from_number(k as u64);
+
+        // b. Let value be ? Get(src, Pk).
+        let value = source_object.get(vm, &property_key)?;
+
+        // c. Let targetIndex be 𝔽(targetOffset + k).
+        // NOTE: We verify above that target_offset + source_length is valid, so this cannot fail.
+        let target_index = canonical_index_from_double(vm, CanonicalIndexType::Index, target_offset + k as f64).must();
+
+        // d. Perform ? TypedArraySetElement(target, targetIndex, value).
+        typed_array_set_element(vm, target, target_index, value)?;
+
+        // e. Set k to k + 1.
+    }
+
+    // 10. Return unused.
+    Ok(())
+}
+
+fn try_set_from_packed_array(vm: &Vm, target: &TypedArrayBase, offset: usize, source: &Array, length: usize) -> bool {
+    if !source.is_simple_packed_array() {
+        return false;
+    }
+    // SAFETY: try_set_from_list only writes to the typed array and never runs script.
+    unsafe {
+        source.with_dense_elements(|values| values.len() == length && target.try_set_from_list(vm, offset, values))
+    }
+}
+
+/// %TypedArray%.prototype.set(source, targetOffset) of the typed array `target`, for a nonnegative targetOffset, whose
+/// ToIntegerOrInfinity runs no code, as JIT code takes it: false, having done nothing, where the steps would run code,
+/// clone a buffer or throw.
+#[cfg(feature = "jit")]
+pub(crate) fn set_typed_array_without_running_code(
+    vm: &Vm,
+    target: &TypedArrayBase,
+    target_offset: usize,
+    source: Value,
+) -> bool {
+    if !source.is_object() {
+        return false;
+    }
+    let source = source.as_object();
+    if source.is::<TypedArrayBase>() {
+        return set_typed_array_from_typed_array_with(
+            target,
+            target_offset as f64,
+            typed_array_of_object(&source),
+            |_, _, _| Err(()),
+        )
+        .is_ok();
+    }
+    // NB: SetTypedArrayFromArrayLike runs no code for an array, whose ToObject is itself and whose LengthOfArrayLike
+    //     reads its length, before its Gets.
+    let Some(array) = source.downcast::<Array>() else {
+        return false;
+    };
+    let source_length = array.indexed_array_like_size() as usize;
+    let Some(length) = target.length_if_in_bounds(Order::SeqCst) else {
+        return false;
+    };
+    check_set_target_range(target_offset as f64, source_length, length).is_ok()
+        && try_set_from_packed_array(vm, target, target_offset, &array, source_length)
+}
+
+/// The argumentsList of the TypedArraySpeciesCreate of %TypedArray%.prototype.subarray.
+struct SubarrayArguments {
+    buffer: Gc<ArrayBuffer>,
+    begin_byte_offset: usize,
+    /// The newLength, which argumentsList has unless O.[[ArrayLength]] is auto and end is undefined.
+    new_length: Option<usize>,
+}
+
+/// Steps 9 to 16 of %TypedArray%.prototype.subarray, after the conversion of begin and end (None if it is undefined):
+/// the argumentsList, which JIT code also finds.
+fn subarray_arguments(
+    typed_array: &TypedArrayBase,
+    source_length: usize,
+    relative_begin: f64,
+    relative_end: Option<f64>,
+) -> SubarrayArguments {
+    // 4. Let buffer be O.[[ViewedArrayBuffer]].
+    let buffer = typed_array.viewed_array_buffer();
+
+    // 7. If relativeBegin = -∞, let beginIndex be 0.
+    // 8. Else if relativeBegin < 0, let beginIndex be max(srcLength + relativeBegin, 0).
+    // 9. Else, let beginIndex be min(relativeBegin, srcLength).
+    let begin_index = clamp_relative_index(relative_begin, source_length as f64) as usize;
+
+    // 12. Let elementSize be TypedArrayElementSize(O).
+    let element_size = typed_array.element_size();
+
+    // 13. Let srcByteOffset be O.[[ByteOffset]].
+    let source_byte_offset = typed_array.byte_offset();
+
+    // 14. Let beginByteOffset be srcByteOffset + beginIndex × elementSize.
+    let begin_byte_offset = source_byte_offset + begin_index * element_size;
+
+    // 15. If O.[[ArrayLength]] is auto and end is undefined, then
+    if typed_array.array_length().is_auto() && relative_end.is_none() {
+        // a. Let argumentsList be « buffer, 𝔽(beginByteOffset) ».
+        return SubarrayArguments {
+            buffer,
+            begin_byte_offset,
+            new_length: None,
+        };
+    }
+
+    // 16. Else,
+    // a. If end is undefined, let relativeEnd be srcLength; else let relativeEnd be ? ToIntegerOrInfinity(end).
+    let relative_end = relative_end.unwrap_or(source_length as f64);
+
+    // 11. If relativeEnd = -∞, let endIndex be 0.
+    // 12. Else if relativeEnd < 0, let endIndex be max(srcLength + relativeEnd, 0).
+    // 13. Else, let endIndex be min(relativeEnd, srcLength).
+    let end_index = clamp_relative_index(relative_end, source_length as f64) as usize;
+
+    // e. Let newLength be max(endIndex - beginIndex, 0).
+    // f. Let argumentsList be « buffer, 𝔽(beginByteOffset), 𝔽(newLength) ».
+    SubarrayArguments {
+        buffer,
+        begin_byte_offset,
+        new_length: Some(end_index.saturating_sub(begin_index)),
+    }
+}
+
+/// The view that the default constructor of `realm` for the typed array O constructs from `arguments` in the
+/// TypedArraySpeciesCreate of %TypedArray%.prototype.subarray.
+fn create_subarray(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    typed_array: &TypedArrayBase,
+    arguments: &SubarrayArguments,
+) -> ThrowCompletionOr<Gc<TypedArrayBase>> {
+    let view = typed_array.create_default_view_on_buffer(vm, realm, arguments.buffer);
+    initialize_typed_array_from_array_buffer(
+        vm,
+        &view,
+        arguments.buffer,
+        index_value(arguments.begin_byte_offset),
+        arguments.new_length.map_or(Value::UNDEFINED, index_value),
+    )?;
+    Ok(view)
+}
+
+/// Whether SpeciesConstructor(O, defaultConstructor) of the typed array O gives the default constructor of `realm`, as
+/// the lookup caches of its Gets find without running code, creating anything or watching anything: they hold entries
+/// for the shapes of O and of the constructor they find in it, which is the constructor of the kind of O of `realm`, a
+/// data property, whose @@species is the builtin getter, which returns its this value. False is always safe.
+#[cfg(feature = "jit")]
+fn typed_array_species_is_known_default(vm: &Vm, realm: Gc<Realm>, typed_array: Gc<TypedArrayBase>) -> bool {
+    let constructor_cache =
+        vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::SpeciesConstructorConstructor);
+    // NB: An accessor is no object.
+    let Some(constructor) = cached_named_property_slot(vm, typed_array.upcast(), &NAMES.constructor, constructor_cache)
+    else {
+        return false;
+    };
+    if !constructor.is_object() {
+        return false;
+    }
+    let constructor = constructor.as_object();
+    let species_cache = vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::SpeciesConstructorSpecies);
+    typed_array_constructor_kind(&constructor) == Some(typed_array.kind())
+        && constructor
+            .downcast::<FunctionObject>()
+            .and_then(|function| function.realm())
+            == Some(realm)
+        && cached_species_getter_is_builtin(vm, constructor, species_cache)
+}
+
+/// %TypedArray%.prototype.subarray(begin, end) of the typed array O for int32 arguments (and an undefined end for
+/// None), as JIT code takes it in `realm`, the realm of the builtin: the new view, or None, having done nothing
+/// observable, where the steps would throw or construct it with another constructor than the default one of `realm`.
+#[cfg(feature = "jit")]
+pub(crate) fn subarray_without_running_code(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    typed_array: Gc<TypedArrayBase>,
+    begin: i32,
+    end: Option<i32>,
+) -> Option<Gc<TypedArrayBase>> {
+    // NB: InitializeTypedArrayFromArrayBuffer throws only for views out of bounds, whose srcLength is 0.
+    let length = typed_array.length_if_in_bounds(Order::SeqCst)?;
+    if !typed_array_species_is_known_default(vm, realm, typed_array) {
+        return None;
+    }
+    let arguments = subarray_arguments(&typed_array, length, f64::from(begin), end.map(f64::from));
+    create_subarray(vm, realm, &typed_array, &arguments).ok()
+}
+
+/// The steps of get %TypedArray%.prototype[@@toStringTag] after step 1, for the this value O, which JIT code also takes.
+pub(crate) fn typed_array_to_string_tag_value(vm: &Vm, this_value: Value) -> Value {
+    // 2. If O is not an Object, return undefined.
+    if !this_value.is_object() {
+        return Value::UNDEFINED;
+    }
+
+    let this_object = this_value.as_object();
+
+    // 3. If O does not have a [[TypedArrayName]] internal slot, return undefined.
+    if !this_object.is_typed_array() {
+        return Value::UNDEFINED;
+    }
+
+    // 4. Let name be O.[[TypedArrayName]].
+    // 5. Assert: name is a String.
+    // 6. Return name.
+    Value::from_string(PrimitiveString::create_from_fly_string(
+        vm,
+        &typed_array_of_object(&this_object).element_name(),
+    ))
+}
+
+/// The native getter of %TypedArray%.prototype.length, which JIT code knows.
+pub(crate) static LENGTH_GETTER: RawNativeFunctionPointer = raw_native!(TypedArrayPrototype::length_getter);
+/// %TypedArray%.prototype.entries, keys and values, which is also %TypedArray%.prototype[@@iterator], which JIT code
+/// calls through runtime helpers.
+pub(crate) static ENTRIES_FUNCTION: RawNativeFunctionPointer = raw_native!(TypedArrayPrototype::entries);
+pub(crate) static KEYS_FUNCTION: RawNativeFunctionPointer = raw_native!(TypedArrayPrototype::keys);
+pub(crate) static VALUES_FUNCTION: RawNativeFunctionPointer = raw_native!(TypedArrayPrototype::values);
+/// The native getter of %TypedArray%.prototype.byteLength, which JIT code calls through a runtime helper.
+pub(crate) static BYTE_LENGTH_GETTER: RawNativeFunctionPointer = raw_native!(TypedArrayPrototype::byte_length_getter);
+/// The native getter of %TypedArray%.prototype.buffer, which JIT code calls through a runtime helper.
+pub(crate) static BUFFER_GETTER: RawNativeFunctionPointer = raw_native!(TypedArrayPrototype::buffer_getter);
+/// The native getter of %TypedArray%.prototype[@@toStringTag], which JIT code calls through a runtime helper.
+pub(crate) static TO_STRING_TAG_GETTER: RawNativeFunctionPointer =
+    raw_native!(TypedArrayPrototype::to_string_tag_getter);
+/// %TypedArray%.prototype.set, fill and subarray, which JIT code calls through runtime helpers.
+pub(crate) static SET_FUNCTION: RawNativeFunctionPointer = raw_native!(TypedArrayPrototype::set);
+pub(crate) static FILL_FUNCTION: RawNativeFunctionPointer = raw_native!(TypedArrayPrototype::fill);
+pub(crate) static SUBARRAY_FUNCTION: RawNativeFunctionPointer = raw_native!(TypedArrayPrototype::subarray);
+/// The native getter of %TypedArray%.prototype.byteOffset, which JIT code calls through a runtime helper.
+pub(crate) static BYTE_OFFSET_GETTER: RawNativeFunctionPointer = raw_native!(TypedArrayPrototype::byte_offset_getter);
+
+/// The steps of get %TypedArray%.prototype.byteLength after its check of the this value, for the typed array O, which
+/// JIT code also takes.
+pub(crate) fn typed_array_byte_length_value(typed_array: &TypedArrayBase) -> Value {
+    // 4. Let taRecord be MakeTypedArrayWithBufferWitnessRecord(O, seq-cst).
+    // 5. Let size be TypedArrayByteLength(taRecord).
+    let size = typed_array.length_or_zero() * typed_array.element_size();
+
+    // 6. Return 𝔽(size).
+    index_value(size)
+}
+
+/// The steps of get %TypedArray%.prototype.byteOffset after its check of the this value, for the typed array O, which
+/// JIT code also takes.
+pub(crate) fn typed_array_byte_offset_value(typed_array: &TypedArrayBase) -> Value {
+    // 4. Let taRecord be MakeTypedArrayWithBufferWitnessRecord(O, seq-cst).
+    // 5. If IsTypedArrayOutOfBounds(taRecord) is true, return +0𝔽.
+    if typed_array.length_if_in_bounds(Order::SeqCst).is_none() {
+        return Value::from_i32(0);
+    }
+
+    // 6. Let offset be O.[[ByteOffset]].
+    let offset = typed_array.byte_offset();
+
+    // 7. Return 𝔽(offset).
+    index_value(offset)
+}
+
+/// The methods that call back into JavaScript, all of length 1. Written in JavaScript, their callbacks are ordinary calls
+/// from bytecode.
+const JAVASCRIPT_FUNCTIONS: &str = include_str!("../../../Runtime/JavaScriptImplementations/TypedArrayPrototype.js");
+
+/// ValidateTypedArray ( obj, seq-cst ), for builtin files. Its result is the TypedArrayLength of the record.
+pub(crate) fn validate_typed_array_abstract_operation(vm: &Vm) -> ThrowCompletionOr<Value> {
+    let typed_array = typed_array_from(vm, vm.argument(0))?;
+    Ok(index_value(typed_array.validated_length(vm)?))
+}
+
+/// TypedArraySpeciesCreate ( exemplar, « 𝔽(length) » ), for builtin files.
+pub(crate) fn typed_array_species_create_abstract_operation(vm: &Vm) -> ThrowCompletionOr<Value> {
+    let exemplar = typed_array_from(vm, vm.argument(0))?;
+    let length = vm.argument(1);
+    let realm = vm.current_realm().expect("a builtin runs in a realm");
+    let result = typed_array_species_create(
+        vm,
+        &exemplar,
+        || exemplar.create_default(vm, realm, length.as_f64() as usize),
+        &[length],
+    )?;
+    Ok(Value::from_object(result))
+}
+
+impl TypedArrayPrototype {
+    fn initialize(object: &Object, vm: &Vm, _realm: Gc<Realm>) {
+        object.define_static_properties(
+            vm,
+            static_property_table!([
+                getter("buffer", BUFFER_GETTER),
+                getter("byteLength", BYTE_LENGTH_GETTER),
+                getter("byteOffset", BYTE_OFFSET_GETTER),
+                getter("length", LENGTH_GETTER),
+                method("at", raw_native!(TypedArrayPrototype::at), 1),
+                method("copyWithin", raw_native!(TypedArrayPrototype::copy_within), 2),
+                method("entries", ENTRIES_FUNCTION, 0),
+                method("fill", FILL_FUNCTION, 1),
+                method("includes", raw_native!(TypedArrayPrototype::includes), 1),
+                method("indexOf", raw_native!(TypedArrayPrototype::index_of), 1),
+                method("join", raw_native!(TypedArrayPrototype::join), 1),
+                method("keys", KEYS_FUNCTION, 0),
+                method("lastIndexOf", raw_native!(TypedArrayPrototype::last_index_of), 1),
+                method("reverse", raw_native!(TypedArrayPrototype::reverse), 0),
+                method("set", SET_FUNCTION, 1),
+                method("slice", raw_native!(TypedArrayPrototype::slice), 2),
+                method("sort", raw_native!(TypedArrayPrototype::sort), 1),
+                method("subarray", SUBARRAY_FUNCTION, 2),
+                method("toLocaleString", raw_native!(TypedArrayPrototype::to_locale_string), 0),
+                method("toReversed", raw_native!(TypedArrayPrototype::to_reversed), 0),
+                method("toSorted", raw_native!(TypedArrayPrototype::to_sorted), 1),
+                method("with", raw_native!(TypedArrayPrototype::with), 2),
+                method("values", VALUES_FUNCTION, 0),
+                javascript_method("every", JAVASCRIPT_FUNCTIONS, 1),
+                javascript_method("filter", JAVASCRIPT_FUNCTIONS, 1),
+                javascript_method("find", JAVASCRIPT_FUNCTIONS, 1),
+                javascript_method("findIndex", JAVASCRIPT_FUNCTIONS, 1),
+                javascript_method("findLast", JAVASCRIPT_FUNCTIONS, 1),
+                javascript_method("findLastIndex", JAVASCRIPT_FUNCTIONS, 1),
+                javascript_method("forEach", JAVASCRIPT_FUNCTIONS, 1),
+                javascript_method("map", JAVASCRIPT_FUNCTIONS, 1),
+                javascript_method("reduce", JAVASCRIPT_FUNCTIONS, 1),
+                javascript_method("reduceRight", JAVASCRIPT_FUNCTIONS, 1),
+                javascript_method("some", JAVASCRIPT_FUNCTIONS, 1),
+                // 23.2.3.34 %TypedArray%.prototype.toString ( ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.tostring
+                intrinsic("toString", |vm, realm| {
+                    Value::from_object(realm.intrinsics().array_prototype_to_string_function(vm))
+                }),
+                intrinsic("constructor", |vm, realm| {
+                    Value::from_object(realm.intrinsics().typed_array_constructor(vm))
+                }),
+                getter("@@toStringTag", TO_STRING_TAG_GETTER),
+                // 23.2.3.37 %TypedArray%.prototype [ @@iterator ] ( ), https://tc39.es/ecma262/#sec-%typedarray%.prototype-@@iterator
+                alias("@@iterator", "values"),
+            ]),
+        );
+    }
+
+    // 23.2.3.1 %TypedArray%.prototype.at ( index ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.at
+    fn at(vm: &Vm) -> ThrowCompletionOr<Value> {
+        let index = vm.argument(0);
+
+        // 1. Let O be the this value.
+        let typed_array = typed_array_from_this(vm)?;
+
+        // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
+        // 3. Let len be TypedArrayLength(taRecord).
+        let length = typed_array.validated_length(vm)? as f64;
+
+        // 4. Let relativeIndex be ? ToIntegerOrInfinity(index).
+        let relative_index = index.to_integer_or_infinity(vm)?;
+
+        if relative_index.is_infinite() {
+            return Ok(Value::UNDEFINED);
+        }
+
+        // 5. If relativeIndex ≥ 0, then
+        let k = if relative_index >= 0.0 {
+            // a. Let k be relativeIndex.
+            relative_index
+        }
+        // 6. Else,
+        else {
+            // a. Let k be len + relativeIndex.
+            length + relative_index
+        };
+
+        // 7. If k < 0 or k ≥ len, return undefined.
+        if k < 0.0 || k >= length {
+            return Ok(Value::UNDEFINED);
+        }
+
+        // 8. Return ! Get(O, ! ToString(𝔽(k))).
+        Ok(typed_array.get_element(vm, k as usize))
+    }
+
+    // 23.2.3.2 get %TypedArray%.prototype.buffer, https://tc39.es/ecma262/#sec-get-%typedarray%.prototype.buffer
+    fn buffer_getter(vm: &Vm) -> ThrowCompletionOr<Value> {
+        // 1. Let O be the this value.
+        // 2. Perform ? RequireInternalSlot(O, [[TypedArrayName]]).
+        // 3. Assert: O has a [[ViewedArrayBuffer]] internal slot.
+        let typed_array = typed_array_from_this(vm)?;
+
+        // 4. Let buffer be O.[[ViewedArrayBuffer]].
+        let buffer = typed_array.viewed_array_buffer();
+
+        // 5. Return buffer.
+        Ok(Value::from_object(buffer))
+    }
+
+    // 23.2.3.3 get %TypedArray%.prototype.byteLength, https://tc39.es/ecma262/#sec-get-%typedarray%.prototype.bytelength
+    fn byte_length_getter(vm: &Vm) -> ThrowCompletionOr<Value> {
+        // 1. Let O be the this value.
+        // 2. Perform ? RequireInternalSlot(O, [[TypedArrayName]]).
+        // 3. Assert: O has a [[ViewedArrayBuffer]] internal slot.
+        let typed_array = typed_array_from_this(vm)?;
+        Ok(typed_array_byte_length_value(&typed_array))
+    }
+
+    // 23.2.3.4 get %TypedArray%.prototype.byteOffset, https://tc39.es/ecma262/#sec-get-%typedarray%.prototype.byteoffset
+    fn byte_offset_getter(vm: &Vm) -> ThrowCompletionOr<Value> {
+        // 1. Let O be the this value.
+        // 2. Perform ? RequireInternalSlot(O, [[TypedArrayName]]).
+        // 3. Assert: O has a [[ViewedArrayBuffer]] internal slot.
+        let typed_array = typed_array_from_this(vm)?;
+        Ok(typed_array_byte_offset_value(&typed_array))
+    }
+
+    // 23.2.3.6 %TypedArray%.prototype.copyWithin ( target, start [ , end ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.copywithin
+    fn copy_within(vm: &Vm) -> ThrowCompletionOr<Value> {
+        let target = vm.argument(0);
+        let start = vm.argument(1);
+        let end = vm.argument(2);
+
+        // 1. Let O be the this value.
+        let typed_array = typed_array_from_this(vm)?;
+
+        // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
+        // 3. Let len be TypedArrayLength(taRecord).
+        let mut length = typed_array.validated_length(vm)? as f64;
+
+        // 4. Let relativeTarget be ? ToIntegerOrInfinity(target).
+        let relative_target = target.to_integer_or_infinity(vm)?;
+
+        // 5. If relativeTarget = -∞, let targetIndex be 0.
+        // 6. Else if relativeTarget < 0, let targetIndex be max(len + relativeTarget, 0).
+        // 7. Else, let targetIndex be min(relativeTarget, len).
+        let target_index = clamp_relative_index(relative_target, length);
+
+        // 8. Let relativeStart be ? ToIntegerOrInfinity(start).
+        let relative_start = start.to_integer_or_infinity(vm)?;
+
+        // 9. If relativeStart = -∞, let startIndex be 0.
+        // 10. Else if relativeStart < 0, let startIndex be max(len + relativeStart, 0).
+        // 11. Else, let startIndex be min(relativeStart, len).
+        let start_index = clamp_relative_index(relative_start, length);
+
+        // 12. If end is undefined, let relativeEnd be len; else let relativeEnd be ? ToIntegerOrInfinity(end).
+        let relative_end = if end.is_undefined() {
+            length
+        } else {
+            end.to_integer_or_infinity(vm)?
+        };
+
+        // 13. If relativeEnd = -∞, let endIndex be 0.
+        // 14. Else if relativeEnd < 0, let endIndex be max(len + relativeEnd, 0).
+        // 15. Else, let endIndex be min(relativeEnd, len).
+        let end_index = clamp_relative_index(relative_end, length);
+
+        // 16. Let count be min(endIndex - startIndex, len - targetIndex).
+        let mut count = (end_index - start_index).min(length - target_index);
+
+        // 17. If count > 0, then
+        if count > 0.0 {
+            // a. NOTE: The copying must be performed in a manner that preserves the bit-level encoding of the source data.
+
+            // b. Let buffer be O.[[ViewedArrayBuffer]].
+            let buffer = typed_array.viewed_array_buffer();
+
+            // c. Set taRecord to MakeTypedArrayWithBufferWitnessRecord(O, SEQ-CST).
+            // d. If IsTypedArrayOutOfBounds(taRecord) is true, throw a TypeError exception.
+            // e. Set len to TypedArrayLength(taRecord).
+            length = typed_array.validated_length(vm)? as f64;
+
+            // f. NOTE: Side-effects of the above steps may have reduced the size of O, in which case copying should proceed
+            //    with the longest still-applicable prefix.
+
+            // g. Set count to min(count, len - startIndex, len - targetIndex).
+            count = count.min((length - start_index).min(length - target_index));
+
+            // NB: If a coercion side effect shrank the buffer, count may be non-positive. Return before attempting
+            //     conversion to an unsigned type.
+            if count <= 0.0 {
+                return Ok(Value::from_object(typed_array));
+            }
+
+            // h. Let elementSize be TypedArrayElementSize(O).
+            let element_size = typed_array.element_size();
+
+            // i. Let byteOffset be O.[[ByteOffset]].
+            let byte_offset = typed_array.byte_offset();
+
+            // j. Let toByteIndex be (targetIndex × elementSize) + byteOffset.
+            let to_byte_index = target_index as usize * element_size + byte_offset;
+
+            // k. Let fromByteIndex be (startIndex × elementSize) + byteOffset.
+            let from_byte_index = start_index as usize * element_size + byte_offset;
+
+            // l. Let countBytes be count × elementSize.
+            let count_bytes = count as usize * element_size;
+
+            buffer.move_data(to_byte_index, from_byte_index, count_bytes);
+        }
+
+        // 18. Return O.
+        Ok(Value::from_object(typed_array))
+    }
+
+    // 23.2.3.7 %TypedArray%.prototype.entries ( ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.entries
+    fn entries(vm: &Vm) -> ThrowCompletionOr<Value> {
+        let realm = vm.current_realm().expect("a builtin runs in a realm");
+
+        // 1. Let O be the this value.
+        let typed_array = typed_array_from_this(vm)?;
+
+        // 2. Perform ? ValidateTypedArray(O, seq-cst).
+        typed_array.validated_length(vm)?;
+
+        // 3. Return CreateArrayIterator(O, key+value).
+        Ok(Value::from_object(ArrayIterator::create(
+            vm,
+            realm,
+            Value::from_object(typed_array),
+            PropertyKind::KeyAndValue,
+        )))
+    }
+
+    // 23.2.3.9 %TypedArray%.prototype.fill ( value [ , start [ , end ] ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.fill
+    fn fill(vm: &Vm) -> ThrowCompletionOr<Value> {
+        let value = vm.argument(0);
+        let start = vm.argument(1);
+        let end = vm.argument(2);
+
+        // 1. Let O be the this value.
+        let typed_array = typed_array_from_this(vm)?;
+
+        // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
+        // 3. Let len be TypedArrayLength(taRecord).
+        let length = typed_array.validated_length(vm)?;
+
+        // 4. If O.[[ContentType]] is BigInt, set value to ? ToBigInt(value).
+        // 5. Otherwise, set value to ? ToNumber(value).
+        let value = typed_array.to_numeric_value(vm, value)?;
+
+        // 6. Let relativeStart be ? ToIntegerOrInfinity(start).
+        let relative_start = start.to_integer_or_infinity(vm)?;
+
+        // 7. If relativeStart = -∞, let k be 0.
+        // 8. Else if relativeStart < 0, let k be max(len + relativeStart, 0).
+        // 9. Else, let k be min(relativeStart, len).
+        let k = clamp_relative_index(relative_start, length as f64) as usize;
+
+        // 10. If end is undefined, let relativeEnd be len; else let relativeEnd be ? ToIntegerOrInfinity(end).
+        let relative_end = if end.is_undefined() {
+            length as f64
+        } else {
+            end.to_integer_or_infinity(vm)?
+        };
+
+        // 11. If relativeEnd = -∞, let final be 0.
+        // 12. Else if relativeEnd < 0, let final be max(len + relativeEnd, 0).
+        // 13. Else, let final be min(relativeEnd, len).
+        let final_ = clamp_relative_index(relative_end, length as f64) as usize;
+
+        if !fill_typed_array(vm, &typed_array, value, k, final_) {
+            return vm.throw_completion(ErrorKind::TypeError, ErrorType::BufferOutOfBounds, &[&"TypedArray"]);
+        }
+
+        // 19. Return O.
+        Ok(Value::from_object(typed_array))
+    }
+
+    // 23.2.3.16 %TypedArray%.prototype.includes ( searchElement [ , fromIndex ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.includes
+    fn includes(vm: &Vm) -> ThrowCompletionOr<Value> {
+        Self::search(vm, ArraySearch::Includes)
+    }
+
+    // 23.2.3.17 %TypedArray%.prototype.indexOf ( searchElement [ , fromIndex ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.indexof
+    fn index_of(vm: &Vm) -> ThrowCompletionOr<Value> {
+        Self::search(vm, ArraySearch::IndexOf)
+    }
+
+    // 23.2.3.20 %TypedArray%.prototype.lastIndexOf ( searchElement [ , fromIndex ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.lastindexof
+    fn last_index_of(vm: &Vm) -> ThrowCompletionOr<Value> {
+        Self::search(vm, ArraySearch::LastIndexOf)
+    }
+
+    fn search(vm: &Vm, search: ArraySearch) -> ThrowCompletionOr<Value> {
+        let needle = vm.argument(0);
+        let from_index = vm.argument(1);
+
+        // 1. Let obj be the this value.
+        let typed_array = typed_array_from_this(vm)?;
+
+        // 2. Let taRecord be ? ValidateTypedArray(obj, seq-cst).
+        // 3. Let length be TypedArrayLength(taRecord).
+        let length = typed_array.validated_length(vm)?;
+
+        // NB: All three methods return before converting fromIndex on an empty view.
+        if length == 0 {
+            return Ok(search.result(None));
+        }
+
+        let (start, end) = if search == ArraySearch::LastIndexOf {
+            // 5. If fromIndex is not present, let k be length - 1; else let k be min(? ToAbsoluteIndex(fromIndex, length), length - 1).
+            let mut k = (length - 1) as f64;
+            if vm.argument_count() > 1 {
+                let n = from_index.to_integer_or_infinity(vm)?;
+                k = if n < 0.0 { length as f64 + n } else { n.min(k) };
+            }
+            (0, (k + 1.0).max(0.0) as usize)
+        } else {
+            // 5. Let k be ? ToClampedIndex(fromIndex, length).
+            let k = clamp_relative_index(from_index.to_integer_or_infinity(vm)?, length as f64);
+            (k as usize, length)
+        };
+
+        // OPTIMIZATION: Converting fromIndex may shrink or detach the buffer. HasProperty skips
+        //               the missing suffix, but includes reads undefined there. No further step
+        //               can run script, so the remaining indices are all present.
+        let limit = end.min(typed_array.length_or_zero());
+        if search == ArraySearch::Includes && needle.is_undefined() {
+            return Ok(Value::from_bool(start < end && limit < end));
+        }
+        if start >= limit {
+            return Ok(search.result(None));
+        }
+        let offset = typed_array.byte_offset() + start * typed_array.element_size();
+        let index = typed_array.viewed_array_buffer().find_element(
+            search,
+            offset,
+            typed_array.kind().element_type(),
+            limit - start,
+            needle,
+        );
+        Ok(search.result(index.map(|i| start + i)))
+    }
+
+    // 23.2.3.18 %TypedArray%.prototype.join ( separator ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.join
+    fn join(vm: &Vm) -> ThrowCompletionOr<Value> {
+        let separator = vm.argument(0);
+
+        // 1. Let O be the this value.
+        let typed_array = typed_array_from_this(vm)?;
+
+        // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
+        // 3. Let len be TypedArrayLength(taRecord).
+        let length = typed_array.validated_length(vm)?;
+
+        // 4. If separator is undefined, let sep be ",".
+        let sep = if separator.is_undefined() {
+            Utf16String::from_utf8(",")
+        }
+        // 5. Else, let sep be ? ToString(separator).
+        else {
+            separator.to_utf16_string(vm)?
+        };
+
+        // OPTIMIZATION: Coercing the separator can shrink or detach the buffer.
+        //               After that, no user code can run and each surviving
+        //               number can go straight into the result string.
+        let count = length.min(typed_array.length_or_zero());
+        let separator = Utf16View::of_string(&sep);
+        let separator_length = separator.length_in_code_units();
+        let separators = checked_js_string_length_product(
+            vm,
+            length.saturating_sub(1),
+            separator_length,
+            ErrorType::StringSizeMustNotOverflow,
+        )?;
+        let single_unit = (separator_length == 1).then(|| separator.code_unit_at(0));
+        let mut builder = join_builder(length as u64, separator);
+        let element_type = typed_array.kind().element_type();
+        let size = element_type.size();
+        let offset = typed_array.byte_offset();
+        let fits = typed_array.viewed_array_buffer().with_data_block(|block| {
+            use ElementType::*;
+            let mut limit = max_js_string_length() - separators;
+            for k in 0..count {
+                if k > 0 {
+                    if let Some(unit) = single_unit {
+                        builder.append_code_unit(unit);
+                    } else if !separator.is_empty() {
+                        builder.append(separator);
+                    }
+                    limit += separator_length;
+                }
+                let bits = block.load_typed_element(offset + k * size, size);
+                match element_type {
+                    Float16 | Float32 | Float64 => {
+                        append_number_to_string(&mut builder, number_from_element_bits(element_type, bits));
+                    }
+                    _ => {
+                        let digits = match element_type {
+                            Int8 => DecimalDigits::new_signed(i64::from(bits as i8)),
+                            Int16 => DecimalDigits::new_signed(i64::from(bits as i16)),
+                            Int32 => DecimalDigits::new_signed(i64::from(bits as i32)),
+                            BigInt64 => DecimalDigits::new_signed(bits as i64),
+                            _ => DecimalDigits::new(bits),
+                        };
+                        builder.append_ascii_bytes(digits.as_bytes());
+                    }
+                }
+                if builder.len() > limit {
+                    return false;
+                }
+            }
+            true
+        });
+        if !fits {
+            return vm.throw_completion(ErrorKind::RangeError, ErrorType::StringSizeMustNotOverflow, &[]);
+        }
+
+        // NB: Missing elements are undefined and contribute only their separators.
+        builder.append_repeated(separator, length.saturating_sub(count.max(1)));
+
+        // 9. Return R.
+        Ok(Value::from_string(PrimitiveString::create_from_builder(vm, builder)))
+    }
+
+    // 23.2.3.19 %TypedArray%.prototype.keys ( ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.keys
+    fn keys(vm: &Vm) -> ThrowCompletionOr<Value> {
+        let realm = vm.current_realm().expect("a builtin runs in a realm");
+
+        // 1. Let O be the this value.
+        let typed_array = typed_array_from_this(vm)?;
+
+        // 2. Perform ? ValidateTypedArray(O, seq-cst).
+        typed_array.validated_length(vm)?;
+
+        // 3. Return CreateArrayIterator(O, key).
+        Ok(Value::from_object(ArrayIterator::create(
+            vm,
+            realm,
+            Value::from_object(typed_array),
+            PropertyKind::Key,
+        )))
+    }
+
+    // 23.2.3.21 get %TypedArray%.prototype.length, https://tc39.es/ecma262/#sec-get-%typedarray%.prototype.length
+    fn length_getter(vm: &Vm) -> ThrowCompletionOr<Value> {
+        // 1. Let O be the this value.
+        // 2. Perform ? RequireInternalSlot(O, [[TypedArrayName]]).
+        // 3. Assert: O has [[ViewedArrayBuffer]] and [[ArrayLength]] internal slots.
+        let typed_array = typed_array_from_this(vm)?;
+
+        // 4. Let taRecord be MakeTypedArrayWithBufferWitnessRecord(O, seq-cst).
+        // 5. If IsTypedArrayOutOfBounds(taRecord) is true, return +0𝔽.
+        // 6. Let length be TypedArrayLength(taRecord).
+        // 7. Return 𝔽(length).
+        Ok(index_value(typed_array.length_or_zero()))
+    }
+
+    // 23.2.3.25 %TypedArray%.prototype.reverse ( ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.reverse
+    fn reverse(vm: &Vm) -> ThrowCompletionOr<Value> {
+        // 1. Let O be the this value.
+        let typed_array = typed_array_from_this(vm)?;
+
+        // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
+        // 3. Let len be TypedArrayLength(taRecord).
+        let length = typed_array.validated_length(vm)?;
+
+        // OPTIMIZATION: All the indices are present and exchanging two elements of
+        //               the same kind needs no conversion, including for BigInt.
+        typed_array.viewed_array_buffer().reverse_elements(
+            typed_array.byte_offset(),
+            typed_array.element_size(),
+            length,
+        );
+
+        // 7. Return O.
+        Ok(Value::from_object(typed_array))
+    }
+
+    // 23.2.3.26 %TypedArray%.prototype.set ( source [ , offset ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.set
+    fn set(vm: &Vm) -> ThrowCompletionOr<Value> {
+        let source = vm.argument(0);
+        let offset = vm.argument(1);
+
+        // 1. Let target be the this value.
+        // 2. Perform ? RequireInternalSlot(target, [[TypedArrayName]]).
+        // 3. Assert: target has a [[ViewedArrayBuffer]] internal slot.
+        let typed_array = typed_array_from_this(vm)?;
+
+        // 4. Let targetOffset be ? ToIntegerOrInfinity(offset).
+        let target_offset = offset.to_integer_or_infinity(vm)?;
+
+        // 5. If targetOffset < 0, throw a RangeError exception.
+        if target_offset < 0.0 {
+            return vm.throw_completion(
+                ErrorKind::RangeError,
+                ErrorType::TypedArrayInvalidTargetOffset,
+                &[&"positive"],
+            );
+        }
+
+        // 6. If source is an Object that has a [[TypedArrayName]] internal slot, then
+        if source.is_object() && source.as_object().is::<TypedArrayBase>() {
+            // a. Perform ? SetTypedArrayFromTypedArray(target, targetOffset, source).
+            let source_object = source.as_object();
+            set_typed_array_from_typed_array(vm, &typed_array, target_offset, typed_array_of_object(&source_object))?;
+        }
+        // 7. Else,
+        else {
+            // a. Perform ? SetTypedArrayFromArrayLike(target, targetOffset, source).
+            set_typed_array_from_array_like(vm, &typed_array, target_offset, source)?;
+        }
+
+        // 8. Return undefined.
+        Ok(Value::UNDEFINED)
+    }
+
+    // 23.2.3.27 %TypedArray%.prototype.slice ( start, end ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.slice
+    fn slice(vm: &Vm) -> ThrowCompletionOr<Value> {
+        let start = vm.argument(0);
+        let end = vm.argument(1);
+
+        // 1. Let O be the this value.
+        let typed_array = typed_array_from_this(vm)?;
+
+        // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
+        // 3. Let len be TypedArrayLength(taRecord).
+        let mut length = typed_array.validated_length(vm)?;
+
+        // 4. Let relativeStart be ? ToIntegerOrInfinity(start).
+        let relative_start = start.to_integer_or_infinity(vm)?;
+
+        // 5. If relativeStart = -∞, let k be 0.
+        // 6. Else if relativeStart < 0, let k be max(len + relativeStart, 0).
+        // 7. Else, let k be min(relativeStart, len).
+        let k = clamp_relative_index(relative_start, length as f64) as usize;
+
+        // 8. If end is undefined, let relativeEnd be len; else let relativeEnd be ? ToIntegerOrInfinity(end).
+        let relative_end = if end.is_undefined() {
+            length as f64
+        } else {
+            end.to_integer_or_infinity(vm)?
+        };
+
+        // 9. If relativeEnd is -∞, let final be 0.
+        // 10. Else if relativeEnd < 0, let final be max(len + relativeEnd, 0).
+        // 11. Else, let final be min(relativeEnd, len).
+        let mut final_ = clamp_relative_index(relative_end, length as f64) as usize;
+
+        // 12. Let count be max(final - k, 0).
+        let mut count = final_.saturating_sub(k);
+
+        // 13. Let A be ? TypedArraySpeciesCreate(O, « 𝔽(count) »).
+        let realm = vm.current_realm().expect("a builtin runs in a realm");
+        let array = typed_array_species_create(
+            vm,
+            &typed_array,
+            || typed_array.create_default(vm, realm, count),
+            &[index_value(count)],
+        )?;
+
+        // 14. If count > 0, then
+        if count > 0 {
+            // a. Set taRecord to MakeTypedArrayWithBufferWitnessRecord(O, seq-cst).
+            // b. If IsTypedArrayOutOfBounds(taRecord) is true, throw a TypeError exception.
+            // c. Set len to TypedArrayLength(taRecord).
+            length = typed_array.validated_length(vm)?;
+
+            // d. Set final to min(final, len).
+            final_ = final_.min(length);
+
+            // e. Set count to max(final - k, 0).
+            count = final_.saturating_sub(k);
+
+            // OPTIMIZATION: Copy in ascending order even if the species constructor
+            //               returned another view of the same buffer.
+            typed_array.viewed_array_buffer().copy_elements_to(
+                &array.viewed_array_buffer(),
+                typed_array.byte_offset() + k * typed_array.element_size(),
+                typed_array.kind().element_type(),
+                array.byte_offset(),
+                array.kind().element_type(),
+                count,
+            );
+        }
+
+        // 15. Return A.
+        Ok(Value::from_object(array))
+    }
+
+    // 23.2.3.29 %TypedArray%.prototype.sort ( comparefn ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.sort
+    fn sort(vm: &Vm) -> ThrowCompletionOr<Value> {
+        let compare_function = vm.argument(0);
+
+        // 1. If comparefn is not undefined and IsCallable(comparefn) is false, throw a TypeError exception.
+        if !compare_function.is_undefined() && !compare_function.is_function() {
+            return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAFunction, &[&compare_function]);
+        }
+
+        // 2. Let obj be the this value.
+        let typed_array = typed_array_from_this(vm)?;
+
+        // 3. Let taRecord be ? ValidateTypedArray(obj, seq-cst).
+        // 4. Let len be TypedArrayLength(taRecord).
+        let length = typed_array.validated_length(vm)?;
+
+        // 5. NOTE: The following closure performs a numeric comparison rather than the string comparison used in 23.1.3.30.
+        // 6. Let SortCompare be a new Abstract Closure with parameters (x, y) that captures comparefn and performs the following steps when called:
+        let comparefn = (!compare_function.is_undefined()).then(|| compare_function.as_function());
+
+        // 7. Let sortedList be ? SortIndexedProperties(obj, len, SortCompare, read-through-holes).
+        // NB: The helper makes SortCompare, and also writes the sorted elements back to the original view.
+        sort_typed_array(vm, typed_array, typed_array, length, comparefn)?;
+
+        // 10. Return obj.
+        Ok(Value::from_object(typed_array))
+    }
+
+    // 23.2.3.30 %TypedArray%.prototype.subarray ( begin, end ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.subarray
+    fn subarray(vm: &Vm) -> ThrowCompletionOr<Value> {
+        let begin = vm.argument(0);
+        let end = vm.argument(1);
+
+        // 1. Let O be the this value.
+        // 2. Perform ? RequireInternalSlot(O, [[TypedArrayName]]).
+        // 3. Assert: O has a [[ViewedArrayBuffer]] internal slot.
+        let typed_array = typed_array_from_this(vm)?;
+
+        // 5. Let srcRecord be MakeTypedArrayWithBufferWitnessRecord(O, seq-cst).
+        // 6. If IsTypedArrayOutOfBounds(srcRecord) is true, then
+        //     a. Let srcLength be 0.
+        // 7. Else,
+        //     a. Let srcLength be TypedArrayLength(srcRecord).
+        let source_length = typed_array.length_or_zero();
+
+        // 8. Let relativeBegin be ? ToIntegerOrInfinity(begin).
+        let relative_begin = begin.to_integer_or_infinity(vm)?;
+
+        // NB: Only the steps that use end convert it, unless it is undefined.
+        let relative_end = if end.is_undefined() {
+            None
+        } else {
+            Some(end.to_integer_or_infinity(vm)?)
+        };
+        let arguments = subarray_arguments(&typed_array, source_length, relative_begin, relative_end);
+
+        // NB: The arguments live on the stack, where the collector sees them.
+        let argument_values = [
+            Value::from_object(arguments.buffer),
+            index_value(arguments.begin_byte_offset),
+            arguments.new_length.map_or(Value::UNDEFINED, index_value),
+        ];
+        let argument_count = if arguments.new_length.is_some() { 3 } else { 2 };
+
+        let realm = vm.current_realm().expect("a builtin runs in a realm");
+
+        // 17. Return ? TypedArraySpeciesCreate(O, argumentsList).
+        let result = typed_array_species_create(
+            vm,
+            &typed_array,
+            || create_subarray(vm, realm, &typed_array, &arguments),
+            &argument_values[..argument_count],
+        )?;
+        Ok(Value::from_object(result))
+    }
+
+    // 23.2.3.31 %TypedArray%.prototype.toLocaleString ( [ reserved1 [ , reserved2 ] ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.tolocalestring
+    // 19.5.1 Array.prototype.toLocaleString ( [ locales [ , options ] ] ), https://tc39.es/ecma402/#sup-array.prototype.tolocalestring
+    fn to_locale_string(vm: &Vm) -> ThrowCompletionOr<Value> {
+        let locales = vm.argument(0);
+        let options = vm.argument(1);
+
+        // This function is not generic. ValidateTypedArray is applied to the this value prior to evaluating the algorithm.
+        // If its result is an abrupt completion that exception is thrown instead of evaluating the algorithm.
+
+        // 1. Let array be ? ToObject(this value).
+        let typed_array = typed_array_from_this(vm)?;
+
+        // 2. Let len be ? ToLength(? Get(array, "length")).
+        // The implementation of the algorithm may be optimized with the knowledge that the this value is an object that
+        // has a fixed length and whose integer-indexed properties are not sparse.
+        let length = typed_array.validated_length(vm)?;
+
+        // 3. Let separator be the implementation-defined list-separator String value appropriate for the host environment's current locale (such as ", ").
+        const SEPARATOR: &str = ",";
+
+        // 4. Let R be the empty String.
+        let mut builder = Utf16StringBuilder::new();
+        let mut result_length = 0usize;
+
+        // 5. Let k be 0.
+        // 6. Repeat, while k < len,
+        for k in 0..length {
+            // a. If k > 0, then
+            if k > 0 {
+                // i. Set R to the string-concatenation of R and separator.
+                result_length =
+                    checked_js_string_length_sum(vm, result_length, 1, ErrorType::StringSizeMustNotOverflow)?;
+                builder.append_ascii(SEPARATOR);
+            }
+
+            // b. Let nextElement be ? Get(array, ! ToString(k)).
+            let next_element = typed_array.get_element(vm, k);
+
+            // c. If nextElement is not undefined or null, then
+            if !next_element.is_nullish() {
+                // i. Let S be ? ToString(? Invoke(nextElement, "toLocaleString", « locales, options »)).
+                let locale_string_value = next_element.invoke(vm, &NAMES.toLocaleString, &[locales, options])?;
+                let locale_string = locale_string_value.to_utf16_string(vm)?;
+
+                // ii. Set R to the string-concatenation of R and S.
+                result_length = checked_js_string_length_sum(
+                    vm,
+                    result_length,
+                    Utf16View::of_string(&locale_string).length_in_code_units(),
+                    ErrorType::StringSizeMustNotOverflow,
+                )?;
+                builder.append(Utf16View::of_string(&locale_string));
+            }
+
+            // d. Set k to k + 1.
+        }
+
+        // 7. Return R.
+        Ok(Value::from_string(PrimitiveString::create_from_builder(vm, builder)))
+    }
+
+    // 23.2.3.32 %TypedArray%.prototype.toReversed ( ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.toreversed
+    fn to_reversed(vm: &Vm) -> ThrowCompletionOr<Value> {
+        // 1. Let O be the this value.
+        let typed_array = typed_array_from_this(vm)?;
+
+        // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
+        // 3. Let length be TypedArrayLength(taRecord).
+        let length = typed_array.validated_length(vm)?;
+
+        // 4. Let A be ? TypedArrayCreateSameType(O, « 𝔽(length) »).
+        let array = typed_array_create_same_type(vm, &typed_array, length)?;
+
+        copy_typed_array_values(&typed_array, &array, 0..length, ElementOrder::Reversed);
+
+        // 7. Return A.
+        Ok(Value::from_object(array))
+    }
+
+    // 23.2.3.33 %TypedArray%.prototype.toSorted ( comparefn ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.tosorted
+    fn to_sorted(vm: &Vm) -> ThrowCompletionOr<Value> {
+        let compare_function = vm.argument(0);
+
+        // 1. If comparefn is not undefined and IsCallable(comparefn) is false, throw a TypeError exception.
+        if !compare_function.is_undefined() && !compare_function.is_function() {
+            return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAFunction, &[&compare_function]);
+        }
+
+        // 2. Let O be the this value.
+        let typed_array = typed_array_from_this(vm)?;
+
+        // 3. Let taRecord be ? ValidateTypedArray(O, seq-cst).
+        // 4. Let len be TypedArrayLength(taRecord).
+        let length = typed_array.validated_length(vm)?;
+
+        // 5. Let A be ? TypedArrayCreateSameType(O, « 𝔽(len) »).
+        let array = typed_array_create_same_type(vm, &typed_array, length)?;
+
+        // 6. NOTE: The following closure performs a numeric comparison rather than the string comparison used in 23.1.3.34.
+        let comparefn = (!compare_function.is_undefined()).then(|| compare_function.as_function());
+
+        // 8. Let sortedList be ? SortIndexedProperties(O, len, SortCompare, read-through-holes).
+        // NB: The helper makes SortCompare, and also writes the sorted elements to the new view.
+        sort_typed_array(vm, typed_array, array, length, comparefn)?;
+
+        // 11. Return A.
+        Ok(Value::from_object(array))
+    }
+
+    // 23.2.3.35 %TypedArray%.prototype.values ( ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.values
+    fn values(vm: &Vm) -> ThrowCompletionOr<Value> {
+        let realm = vm.current_realm().expect("a builtin runs in a realm");
+
+        // 1. Let O be the this value.
+        let typed_array = typed_array_from_this(vm)?;
+
+        // 2. Perform ? ValidateTypedArray(O, seq-cst).
+        typed_array.validated_length(vm)?;
+
+        // 3. Return CreateArrayIterator(O, value).
+        Ok(Value::from_object(ArrayIterator::create(
+            vm,
+            realm,
+            Value::from_object(typed_array),
+            PropertyKind::Value,
+        )))
+    }
+
+    // 23.2.3.36 %TypedArray%.prototype.with ( index, value ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.with
+    fn with(vm: &Vm) -> ThrowCompletionOr<Value> {
+        let index = vm.argument(0);
+        let value = vm.argument(1);
+
+        // 1. Let O be the this value.
+        let typed_array = typed_array_from_this(vm)?;
+
+        // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
+        // 3. Let len be TypedArrayLength(taRecord).
+        let length = typed_array.validated_length(vm)?;
+
+        // 4. Let relativeIndex be ? ToIntegerOrInfinity(index).
+        let relative_index = index.to_integer_or_infinity(vm)?;
+
+        // 5. If relativeIndex ≥ 0, let actualIndex be relativeIndex.
+        let actual_index = if relative_index >= 0.0 {
+            relative_index
+        }
+        // 6. Else, let actualIndex be len + relativeIndex.
+        else {
+            length as f64 + relative_index
+        };
+
+        // 7. If O.[[ContentType]] is BigInt, let numericValue be ? ToBigInt(value).
+        // 8. Else, let numericValue be ? ToNumber(value).
+        let numeric_value = typed_array.to_numeric_value(vm, value)?;
+
+        // 9. If IsValidIntegerIndex(O, 𝔽(actualIndex)) is false, throw a RangeError exception.
+        let current_length = typed_array.length_or_zero();
+        if actual_index < 0.0 || actual_index >= current_length as f64 {
+            return vm.throw_completion(
+                ErrorKind::RangeError,
+                ErrorType::TypedArrayInvalidIntegerIndex,
+                &[&AkDouble(actual_index)],
+            );
+        }
+
+        // 10. Let A be ? TypedArrayCreateSameType(O, « 𝔽(len) »).
+        let array = typed_array_create_same_type(vm, &typed_array, length)?;
+
+        // NB: Copy around the replacement without reading it on a shared
+        //     buffer. Growth can make an index valid but outside the result.
+        let count = current_length.min(length);
+        let index = actual_index as usize;
+        copy_typed_array_values(&typed_array, &array, 0..index.min(count), ElementOrder::Forward);
+        if index < length {
+            array.set_value_in_buffer(vm, index * array.element_size(), numeric_value, Order::Unordered);
+            copy_typed_array_values(&typed_array, &array, index + 1..count, ElementOrder::Forward);
+        }
+
+        // NB: Coercion can shrink the source. Missing elements become undefined, whose
+        //     conversion throws for BigInt arrays and produces NaN for Number arrays.
+        if count < length {
+            let missing = array.to_numeric_value(vm, Value::UNDEFINED)?;
+            fill_typed_array(vm, &array, missing, count, length);
+        }
+
+        // 13. Return A.
+        Ok(Value::from_object(array))
+    }
+
+    // 23.2.3.38 get %TypedArray%.prototype [ @@toStringTag ], https://tc39.es/ecma262/#sec-get-%typedarray%.prototype-@@tostringtag
+    #[allow(clippy::unnecessary_wraps, reason = "native functions return a completion")]
+    fn to_string_tag_getter(vm: &Vm) -> ThrowCompletionOr<Value> {
+        // 1. Let O be the this value.
+        Ok(typed_array_to_string_tag_value(vm, vm.this_value()))
+    }
+}

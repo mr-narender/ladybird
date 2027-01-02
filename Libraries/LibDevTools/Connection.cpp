@@ -4,62 +4,105 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Checked.h>
+#include <AK/Array.h>
 #include <AK/Debug.h>
-#include <AK/JsonObject.h>
-#include <AK/JsonValue.h>
+#include <AK/Format.h>
+#include <AK/GenericShorthands.h>
 #include <LibCore/EventLoop.h>
 #include <LibDevTools/Connection.h>
+#include <errno.h>
 
 namespace DevTools {
 
-NonnullRefPtr<Connection> Connection::create(NonnullOwnPtr<Core::BufferedTCPSocket> socket)
+NonnullRefPtr<Connection> Connection::create(NonnullOwnPtr<Core::TCPSocket> socket)
 {
     return adopt_ref(*new Connection(move(socket)));
 }
 
-Connection::Connection(NonnullOwnPtr<Core::BufferedTCPSocket> socket)
+Connection::Connection(NonnullOwnPtr<Core::TCPSocket> socket)
     : m_socket(move(socket))
+    , m_write_notifier(Core::Notifier::construct(m_socket->handle(), Core::Notifier::Type::Write))
 {
     (void)m_socket->set_blocking(false);
 
-    m_socket->on_ready_to_read = [this]() {
-        if (auto result = on_ready_to_read(); result.is_error()) {
-            if (on_connection_closed)
-                on_connection_closed();
-        }
+    m_socket->on_ready_to_read = [this] {
+        NonnullRefPtr protect { *this };
+        if (auto result = read_available_data(); result.is_error())
+            close();
+    };
+
+    m_write_notifier->set_enabled(false);
+    m_write_notifier->on_activation = [this] {
+        NonnullRefPtr protect { *this };
+        if (auto result = write_outgoing_packets(); result.is_error())
+            close();
     };
 }
 
 Connection::~Connection() = default;
 
-// https://firefox-source-docs.mozilla.org/devtools/backend/protocol.html#packets
-void Connection::send_message(JsonValue const& message)
+void Connection::close()
 {
-    auto serialized = message.serialized();
+    m_is_closed = true;
+    m_outgoing_packets.clear();
+    m_outgoing_packet_offset = 0;
+    m_write_notifier->set_enabled(false);
+    m_socket->on_ready_to_read = nullptr;
+    // NB: The server may be in the middle of sending a packet.
+    Core::deferred_invoke([self = NonnullRefPtr { *this }] {
+        if (auto on_closed = move(self->on_closed))
+            on_closed();
+    });
+}
 
-    if constexpr (DEVTOOLS_DEBUG) {
-        if (message.is_object() && message.as_object().get("error"sv).has_value())
-            dbgln("\x1b[1;31m<<\x1b[0m {}", serialized);
-        else
-            dbgln("\x1b[1;32m<<\x1b[0m {}", serialized);
+void Connection::send_packet(ReadonlyBytes packet)
+{
+    // NB: The server hears that the client is gone only later, and may answer requests until then.
+    if (m_is_closed)
+        return;
+    NonnullRefPtr protect { *this };
+    dbgln_if(DEVTOOLS_DEBUG, "\x1b[1;32m<<\x1b[0m {}", StringView { packet });
+
+    auto was_idle = m_outgoing_packets.is_empty();
+    m_outgoing_packets.enqueue(MUST(ByteBuffer::copy(packet)));
+    if (!was_idle)
+        return;
+    if (auto result = write_outgoing_packets(); result.is_error())
+        close();
+}
+
+ErrorOr<void> Connection::write_outgoing_packets()
+{
+    while (!m_outgoing_packets.is_empty()) {
+        auto const& packet = m_outgoing_packets.head();
+        auto result = m_socket->write_some(packet.bytes().slice(m_outgoing_packet_offset));
+        if (result.is_error()) {
+            auto error = result.release_error();
+            if (error.is_errno() && first_is_one_of(error.code(), EAGAIN, EWOULDBLOCK, EINTR)) {
+                m_write_notifier->set_enabled(true);
+                return {};
+            }
+            warnln("DevTools: Failed to send a packet of {} bytes: {}", packet.size(), error);
+            return error;
+        }
+
+        m_outgoing_packet_offset += result.value();
+        if (m_outgoing_packet_offset == packet.size()) {
+            (void)m_outgoing_packets.dequeue();
+            m_outgoing_packet_offset = 0;
+            ++m_sent_packet_count;
+            if (on_packets_sent)
+                on_packets_sent(m_sent_packet_count);
+        }
     }
 
-    // Temporarily enable blocking mode for large writes to avoid EAGAIN
-    (void)m_socket->set_blocking(true);
-    auto result = m_socket->write_until_depleted(MUST(String::formatted("{}:{}", serialized.byte_count(), serialized)));
-    (void)m_socket->set_blocking(false);
-
-    if (result.is_error()) {
-        warnln("DevTools: Failed to send message ({} bytes): {}", serialized.byte_count(), result.error());
-        if (on_connection_closed)
-            on_connection_closed();
-    }
+    m_write_notifier->set_enabled(false);
+    return {};
 }
 
 ErrorOr<void> Connection::read_available_data()
 {
-    auto buffer = TRY(ByteBuffer::create_uninitialized(4096));
+    Array<u8, 4096> buffer;
 
     while (TRY(m_socket->can_read_without_blocking())) {
         auto bytes = TRY(m_socket->read_some(buffer));
@@ -69,71 +112,9 @@ ErrorOr<void> Connection::read_available_data()
             break;
         }
 
-        TRY(m_incoming_buffer.try_append(bytes));
+        dbgln_if(DEVTOOLS_DEBUG, "\x1b[1;33m>>\x1b[0m {}", StringView { bytes });
+        on_bytes_received(bytes);
     }
-
-    return {};
-}
-
-// https://firefox-source-docs.mozilla.org/devtools/backend/protocol.html#packets
-ErrorOr<Optional<JsonValue>> Connection::read_message()
-{
-    auto const packet = StringView { m_incoming_buffer };
-    auto colon_offset = packet.find(':');
-    if (!colon_offset.has_value())
-        return Optional<JsonValue> {};
-
-    auto length = packet.substring_view(0, *colon_offset).to_number<size_t>();
-    if (!length.has_value())
-        return Error::from_string_literal("Could not read message length from DevTools client");
-
-    auto const message_offset = *colon_offset + 1;
-    if (Checked<size_t>::addition_would_overflow(message_offset, *length))
-        return Error::from_string_literal("DevTools message length is too large");
-
-    auto const packet_size = message_offset + *length;
-    if (m_incoming_buffer.size() < packet_size)
-        return Optional<JsonValue> {};
-
-    auto message = TRY(JsonValue::from_string(packet.substring_view(message_offset, *length)));
-
-    dbgln_if(DEVTOOLS_DEBUG, "\x1b[1;33m>>\x1b[0m {}", message);
-
-    if (packet_size == m_incoming_buffer.size()) {
-        m_incoming_buffer.clear();
-    } else {
-        m_incoming_buffer = TRY(m_incoming_buffer.slice(packet_size, m_incoming_buffer.size() - packet_size));
-    }
-
-    return message;
-}
-
-ErrorOr<void> Connection::on_ready_to_read()
-{
-    TRY(read_available_data());
-
-    // https://firefox-source-docs.mozilla.org/devtools/backend/protocol.html#the-request-reply-pattern
-    // Note that it is correct for a client to send several requests to a request/reply actor without waiting for a
-    // reply to each request before sending the next; requests can be pipelined.
-    while (true) {
-        auto message = TRY(read_message());
-        if (!message.has_value())
-            break;
-
-        auto value = message.release_value();
-        if (!value.is_object())
-            continue;
-
-        Core::deferred_invoke([weak_self = make_weak_ptr<Connection>(), message = move(value)]() mutable {
-            auto self = weak_self.strong_ref();
-            if (!self)
-                return;
-
-            if (self->on_message_received)
-                self->on_message_received(move(message.as_object()));
-        });
-    }
-
     return {};
 }
 

@@ -29,7 +29,7 @@ struct EmptyArrayStorage {
 
 template<typename T, size_t Size>
 struct Array {
-    AK_ALLOC_WITH_KMALLOC;
+    AK_ALLOC_WITH_KMALLOC_PARTITION(ArrayHeapPartition<T>);
 
     using ValueType = T;
 
@@ -39,13 +39,6 @@ struct Array {
         Array array;
         VERIFY(span.size() == Size);
         TypedTransfer<T>::copy(array.data(), span.data(), Size);
-        return array;
-    }
-
-    static constexpr Array from_repeated_value(T const& value)
-    {
-        Array array;
-        array.fill(value);
         return array;
     }
 
@@ -118,17 +111,6 @@ struct Array {
         T value = __data[0];
         for (size_t i = 1; i < Size; ++i)
             value = AK::max(__data[i], value);
-        return value;
-    }
-
-    [[nodiscard]] constexpr T min() const
-    requires(requires(T x, T y) { x > y; })
-    {
-        static_assert(Size > 0, "No values to min() over");
-
-        T value = __data[0];
-        for (size_t i = 1; i < Size; ++i)
-            value = AK::min(__data[i], value);
         return value;
     }
 

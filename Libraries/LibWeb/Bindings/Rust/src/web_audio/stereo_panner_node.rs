@@ -1,0 +1,92 @@
+/*
+ * Copyright (c) 2025, Tim Ledbetter <tim.ledbetter@ladybird.org>
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+use std::sync::Arc;
+
+use libjs_rust::api::Trace;
+use libweb_webaudio::rendering::render_nodes::create_stereo_panner_render_node;
+
+use super::audio_node::{
+    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, inherits_audio_node,
+};
+use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
+use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
+use crate::bindings::WebIdlResult;
+use crate::bindings::interface::{Ref, allocate};
+use crate::bindings::world::BrandedCallContext;
+
+// https://webaudio.github.io/web-audio-api/#stereopannernode
+#[derive(Trace)]
+#[repr(C)]
+pub(crate) struct StereoPannerNode {
+    node: AudioNode,
+
+    // https://webaudio.github.io/web-audio-api/#dom-stereopannernode-pan
+    pan: Ref<AudioParam>,
+}
+
+inherits_audio_node!(StereoPannerNode, AudioNode);
+
+pub(crate) struct StereoPannerOptions {
+    pub parent: AudioNodeOptions,
+    pub pan: f32,
+}
+
+impl StereoPannerNode {
+    // https://webaudio.github.io/web-audio-api/#dom-stereopannernode-stereopannernode
+    pub(crate) fn construct(
+        cx: &BrandedCallContext<'_>,
+        context: AnyBaseAudioContext,
+        options: StereoPannerOptions,
+    ) -> WebIdlResult<Ref<Self>> {
+        Self::create(cx, context, &options)
+    }
+
+    pub(crate) fn create(
+        cx: &BrandedCallContext<'_>,
+        context: AnyBaseAudioContext,
+        options: &StereoPannerOptions,
+    ) -> WebIdlResult<Ref<Self>> {
+        // Create the node and allocate memory
+        let node = allocate(cx.vm(), |defer_gc| Self {
+            node: AudioNode::new(defer_gc, context, 2),
+            pan: AudioParam::create(
+                cx.vm(),
+                context,
+                None,
+                options.pan,
+                -1.,
+                1.,
+                AutomationRate::ARate,
+                FixedAutomationRate::No,
+            ),
+        });
+        node.node.set_this(AnyAudioNode::StereoPannerNode(node));
+        node.pan.set_owner(AnyAudioNode::StereoPannerNode(node));
+
+        // Default options for channel count and interpretation
+        // https://webaudio.github.io/web-audio-api/#stereopannernode
+        let default_options = AudioNodeDefaultOptions {
+            channel_count_mode: ChannelCountMode::ClampedMax,
+            ..Default::default()
+        };
+
+        // FIXME: Set tail-time to no
+        node.node
+            .initialize_audio_node_options(cx, &options.parent, &default_options)?;
+        node.node.queue_render_node_creation(create_stereo_panner_render_node(
+            node.node.node_id(),
+            BaseAudioContext::RENDER_QUANTUM_SIZE as usize,
+            Arc::clone(node.pan.render_param()),
+        ));
+        Ok(node)
+    }
+
+    pub(crate) fn pan(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioParam>> {
+        Ok(self.pan)
+    }
+}

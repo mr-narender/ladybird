@@ -1,65 +1,46 @@
 /*
  * Copyright (c) 2024, Tim Ledbetter <tim.ledbetter@ladybird.org>
  * Copyright (c) 2024, Jamie Mansfield <jmansfield@cadixdev.org>
+ * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
 #pragma once
 
-#include <LibWeb/Bindings/ServiceWorkerContainer.h>
-#include <LibWeb/Bindings/ServiceWorkerRegistration.h>
-#include <LibWeb/Bindings/Worker.h>
-#include <LibWeb/DOM/EventTarget.h>
+#include <LibGC/Ptr.h>
+#include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Export.h>
-#include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/TrustedTypes/TrustedScript.h>
-#include <LibWeb/TrustedTypes/TrustedScriptURL.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
-#include <LibWeb/WebIDL/Promise.h>
-
-#define ENUMERATE_SERVICE_WORKER_CONTAINER_EVENT_HANDLERS(E)  \
-    E(oncontrollerchange, HTML::EventNames::controllerchange) \
-    E(onmessage, HTML::EventNames::message)                   \
-    E(onmessageerror, HTML::EventNames::messageerror)
+#include <LibWeb/Forward.h>
+#include <LibWebCommon/HTML/SerializationRecords.h>
+#include <LibWebCommon/ServiceWorker/ServiceWorkerTypes.h>
 
 namespace Web::ServiceWorker {
 
-using RegistrationOptions = Bindings::RegistrationOptions;
+WEB_API void service_worker_registration_state_changed(ServiceWorkerRegistrationId, ServiceWorkerRegistrationSlot target, Optional<ServiceWorkerDescriptor> source);
+WEB_API void service_worker_state_changed(ServiceWorkerDescriptor);
+WEB_API void service_worker_update_found(ServiceWorkerRegistrationId);
+WEB_API void service_worker_registration_update_via_cache_changed(ServiceWorkerRegistrationId, ServiceWorkerUpdateViaCache);
+WEB_API void service_worker_message_to_client(HTML::EnvironmentId const& client_id, ServiceWorkerDescriptor source, URL::Origin const&, HTML::SerializedTransferRecord);
+WEB_API void service_worker_controller_changed(HTML::EnvironmentId const& client_id, ServiceWorkerDescriptor controller);
+WEB_API void enable_client_message_queue(HTML::EnvironmentSettingsObject&);
 
-class ServiceWorkerContainer : public DOM::EventTarget {
-    WEB_WRAPPABLE(ServiceWorkerContainer, DOM::EventTarget);
-    GC_DECLARE_ALLOCATOR(ServiceWorkerContainer);
+WEB_API void dispatch_lifecycle_event(ServiceWorkerGlobalScope&, ServiceWorkerLifecycleEvent, void* ctx, void (*on_finished)(void*, bool failed));
+WEB_API void time_out_lifecycle_event();
 
-public:
-    [[nodiscard]] static GC::Ref<ServiceWorkerContainer> create(HTML::EnvironmentSettingsObject&);
-    virtual ~ServiceWorkerContainer() override;
+// Returns the id of the event in the worker's set of extended events, or 0 if the event is not in the set.
+WEB_API u64 dispatch_message_event(ServiceWorkerGlobalScope&, ServiceWorkerMessageSource const&, URL::Origin const&, HTML::SerializedTransferRecord, void* ctx, void (*on_pending_events_changed)(void*, bool has_pending_events));
+WEB_API u64 dispatch_fetch_event(ServiceWorkerGlobalScope&, Fetch::Request&, ReadonlyBytes client_id, ReadonlyBytes resulting_client_id, ReadonlyBytes replaces_client_id, WebIDL::Promise* preload_response, void* ctx, void (*on_settled)(void*, u8 outcome, void* response, void* response_body_reader), void (*on_ended)(void*), void* pending_events_ctx, void (*on_pending_events_changed)(void*, bool));
+WEB_API void time_out_extended_event(u64 event_id);
 
-    GC::Ref<WebIDL::Promise> ready();
-    void register_(JS::Realm&, TrustedTypes::TrustedScriptURLOrString script_url, RegistrationOptions const&, GC::Ref<WebIDL::Promise>);
-    void get_registration(JS::Realm&, Utf16String const& client_url, GC::Ref<WebIDL::Promise>);
-    void get_registrations(JS::Realm&, GC::Ref<WebIDL::Promise>);
+// The callback is called on the thread of the worker's agent, until that agent goes away.
+WEB_API void set_on_extended_event_left_set(void* ctx, void (*on_extended_event_left_set)(void*, u64 event_id));
 
-    void start_ready_promise_steps(GC::Ref<WebIDL::Promise>);
-    HTML::EnvironmentSettingsObject& service_worker_client() { return m_service_worker_client; }
+WEB_API ServiceWorkerId service_worker_id(ServiceWorker const&);
+WEB_API Vector<ServiceWorkerClientSnapshot> service_worker_client_snapshots(Vector<HTML::EnvironmentId> const&);
 
-#undef __ENUMERATE
-#define __ENUMERATE(attribute_name, event_name)       \
-    void set_##attribute_name(WebIDL::CallbackType*); \
-    WebIDL::CallbackType* attribute_name();
-    ENUMERATE_SERVICE_WORKER_CONTAINER_EVENT_HANDLERS(__ENUMERATE)
-#undef __ENUMERATE
-
-private:
-    explicit ServiceWorkerContainer(HTML::EnvironmentSettingsObject&);
-
-    virtual void visit_edges(Cell::Visitor&) override;
-
-    void start_register(JS::Realm&, Optional<URL::URL> scope_url, Optional<URL::URL> script_url,
-        GC::Ref<WebIDL::Promise>, HTML::EnvironmentSettingsObject&, URL::URL referrer,
-        WorkerType, ServiceWorkerUpdateViaCache);
-
-    GC::Ref<HTML::EnvironmentSettingsObject> m_service_worker_client;
-};
+// A fragment navigation finishes without a navigation ID.
+using WindowClientNavigationCallback = GC::Ref<GC::Function<void(Optional<ServiceWorkerJobError>, Optional<Utf16String> started_navigation_id)>>;
+WEB_API void navigate_window_client(HTML::EnvironmentId const&, URL::URL const&, WindowClientNavigationCallback);
 
 }

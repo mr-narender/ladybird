@@ -23,25 +23,54 @@ test("invalid values", () => {
     });
 });
 
-test.xfail("automatic removal of garbage-collected values", () => {
+const liveKey = Symbol("key");
+const map = new WeakMap();
+map.set({}, 1);
+map.set(Symbol("key"), 2);
+map.set(liveKey, 3);
+
+runAfterMovingCollection(() => {
+    test("only the live key is still in the map after collection", () => {
+        expect(getWeakMapSize(map)).toBe(1);
+        expect(map.get(liveKey)).toBe(3);
+        expect(map.delete(liveKey)).toBeTrue();
+    });
+});
+
+test("a value stays alive while its key is reachable through another entry", () => {
     const weakMap = new WeakMap();
-    const objectKey = { e: 3 };
+    const first = {};
+    let second = {};
+    weakMap.set(first, second);
+    weakMap.set(second, { marker: 42 });
+    (() => second)();
 
-    expect(weakMap.set(objectKey, 1)).toBe(weakMap);
-    expect(getWeakMapSize(weakMap)).toBe(1);
-
-    markAsGarbage("objectKey");
+    markAsGarbage("second");
     gc();
 
-    expect(getWeakMapSize(weakMap)).toBe(0);
+    expect(getWeakMapSize(weakMap)).toBe(2);
+    expect(weakMap.get(weakMap.get(first)).marker).toBe(42);
+});
 
-    const symbolKey = Symbol("foo");
+// NB: Fill the map in a function of its own, so that no key stays in a binding or register of this frame.
+const weakMapWithCycle = (() => {
+    const weakMap = new WeakMap();
+    const key = {};
+    weakMap.set(key, { key });
 
-    expect(weakMap.set(symbolKey, "bar")).toBe(weakMap);
-    expect(getWeakMapSize(weakMap)).toBe(1);
+    // The first key's value is the second key, whose value refers back to the first.
+    const first = {};
+    const second = {};
+    weakMap.set(first, second);
+    weakMap.set(second, { first });
+    return weakMap;
+})();
+const sizeOfWeakMapWithCycle = getWeakMapSize(weakMapWithCycle);
 
-    markAsGarbage("symbolKey");
-    gc();
-
-    expect(getWeakMapSize(weakMap)).toBe(0);
+// NB: The collection before the callback does not scan the stack, which can hold old copies of the keys.
+runAfterMovingCollection(() => {
+    test("a value does not keep its own key alive", () => {
+        expect(sizeOfWeakMapWithCycle).toBe(3);
+        expect(getWeakMapSize(weakMapWithCycle)).toBe(0);
+    });
 });

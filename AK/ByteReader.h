@@ -23,31 +23,9 @@ struct ByteReader {
         __builtin_memcpy(&value, addr, sizeof(T));
     }
 
-    template<typename T>
-    static T* load_pointer(u8 const* address)
-    {
-        FlatPtr value;
-        load<FlatPtr>(address, value);
-        return reinterpret_cast<T*>(value);
-    }
-
-    static u16 load16(u8 const* address)
-    {
-        u16 value;
-        load(address, value);
-        return value;
-    }
-
     static u32 load32(u8 const* address)
     {
         u32 value;
-        load(address, value);
-        return value;
-    }
-
-    static u64 load64(u8 const* address)
-    {
-        u64 value;
         load(address, value);
         return value;
     }

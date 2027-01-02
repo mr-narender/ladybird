@@ -107,22 +107,6 @@ public:
         return callback();
     }
 
-    template<typename Callback, typename O = T, typename Self>
-    [[nodiscard]] ALWAYS_INLINE constexpr ErrorOr<O> try_value_or_lazy_evaluated(this Self&& self, Callback callback)
-    {
-        if (self.has_value())
-            return forward<Self>(self).value();
-        return TRY(callback());
-    }
-
-    template<typename Callback, typename O = T, typename Self>
-    [[nodiscard]] ALWAYS_INLINE constexpr ErrorOr<Optional<O>> try_value_or_lazy_evaluated_optional(this Self&& self, Callback callback)
-    {
-        if (self.has_value())
-            return forward<Self>(self);
-        return TRY(callback());
-    }
-
     template<typename Callable, typename Self>
     [[nodiscard]] ALWAYS_INLINE constexpr T& ensure(this Self& self, Callable callable)
     {
@@ -164,7 +148,7 @@ requires(!IsLvalueReference<T>) class [[nodiscard]] Optional<T> : public Optiona
     static_assert(!IsLvalueReference<T> && !IsRvalueReference<T>);
 
 public:
-    AK_ALLOC_WITH_KMALLOC;
+    AK_ALLOC_WITH_KMALLOC_PARTITION(HeapPartition::Container);
 
     using ValueType = T;
 
@@ -186,12 +170,28 @@ public:
         return *this;
     }
 
-    AK_MAKE_CONDITIONALLY_COPYABLE(Optional, <T>);
-    AK_MAKE_CONDITIONALLY_MOVABLE(Optional, <T>);
+    AK_MAKE_CONDITIONALLY_NONCOPYABLE(Optional, <T>);
+    AK_MAKE_CONDITIONALLY_NONMOVABLE(Optional, <T>);
     AK_MAKE_CONDITIONALLY_DESTRUCTIBLE(Optional, <T>);
 
+    Optional(Optional const&)
+    requires(IsTriviallyCopyConstructible<T>)
+    = default;
+
+    Optional(Optional&&)
+    requires(IsTriviallyMoveConstructible<T>)
+    = default;
+
+    Optional& operator=(Optional const&)
+    requires(IsTriviallyCopyConstructible<T> && IsTriviallyDestructible<T>)
+    = default;
+
+    Optional& operator=(Optional&&)
+    requires(IsTriviallyMoveConstructible<T> && IsTriviallyDestructible<T> && (IsTriviallyMoveAssignable<T> || !IsMoveAssignable<T>))
+    = default;
+
     ALWAYS_INLINE constexpr Optional(Optional const& other)
-    requires(!IsTriviallyCopyConstructible<T>)
+    requires(IsCopyConstructible<T> && !IsTriviallyCopyConstructible<T>)
         : m_has_value(other.m_has_value)
     {
         if (other.has_value())
@@ -201,7 +201,7 @@ public:
     }
 
     ALWAYS_INLINE constexpr Optional(Optional&& other)
-    requires(!IsTriviallyMoveConstructible<T>)
+    requires(IsMoveConstructible<T> && !IsTriviallyMoveConstructible<T>)
         : m_has_value(other.m_has_value)
     {
         if (other.has_value())
@@ -240,7 +240,7 @@ public:
     }
 
     ALWAYS_INLINE constexpr Optional& operator=(Optional const& other)
-    requires(!IsTriviallyCopyConstructible<T> || !IsTriviallyDestructible<T>)
+    requires(IsCopyConstructible<T> && IsDestructible<T> && (!IsTriviallyCopyConstructible<T> || !IsTriviallyDestructible<T>))
     {
         if (this != &other) {
             clear();
@@ -259,7 +259,7 @@ public:
     // The only (observable) difference between this overload and the next one is that this one calls the move assignment operator when both `this` and `other` have a value.
     // The other overload just unconditionally calls the move constructor.
     ALWAYS_INLINE constexpr Optional& operator=(Optional&& other)
-    requires(IsMoveAssignable<T> && IsMoveConstructible<T> && (!IsTriviallyMoveAssignable<T> || !IsTriviallyMoveConstructible<T> || !IsTriviallyDestructible<T>))
+    requires(IsMoveAssignable<T> && IsMoveConstructible<T> && IsDestructible<T> && (!IsTriviallyMoveAssignable<T> || !IsTriviallyMoveConstructible<T> || !IsTriviallyDestructible<T>))
     {
         if (this != &other) {
             if (has_value() && other.has_value()) {
@@ -278,7 +278,7 @@ public:
     // Allow for move constructible but non-move assignable types, such as those containing const or reference fields,
     // Note: This overload can also handle move assignable types perfectly fine, but the behaviour would be slightly different.
     ALWAYS_INLINE constexpr Optional& operator=(Optional&& other)
-    requires(!IsMoveAssignable<T> && IsMoveConstructible<T> && (!IsTriviallyMoveConstructible<T> || !IsTriviallyDestructible<T>))
+    requires(!IsMoveAssignable<T> && IsMoveConstructible<T> && IsDestructible<T> && (!IsTriviallyMoveConstructible<T> || !IsTriviallyDestructible<T>))
     {
         if (this != &other) {
             clear();
@@ -329,14 +329,6 @@ public:
         construct_at<RemoveConst<T>>(&m_storage, forward<Parameters>(parameters)...);
     }
 
-    template<typename Callable>
-    ALWAYS_INLINE constexpr void lazy_emplace(Callable callable)
-    {
-        clear();
-        m_has_value = true;
-        construct_at<RemoveConst<T>>(&m_storage, callable());
-    }
-
     [[nodiscard]] ALWAYS_INLINE constexpr bool has_value() const { return m_has_value; }
 
     template<typename Self>
@@ -358,13 +350,6 @@ public:
         value().~T();
         m_has_value = false;
         return released_value;
-    }
-
-    template<typename Self>
-    [[nodiscard]] ALWAYS_INLINE constexpr auto& unchecked_value(this Self& self)
-    {
-        ASSERT(self.m_has_value);
-        return self.m_storage;
     }
 
 private:
@@ -590,22 +575,6 @@ public:
     }
 
     template<typename Callback>
-    [[nodiscard]] ALWAYS_INLINE constexpr ErrorOr<T> try_value_or_lazy_evaluated(Callback callback) const
-    {
-        if (m_pointer != nullptr)
-            return value();
-        return TRY(callback());
-    }
-
-    template<typename Callback>
-    [[nodiscard]] ALWAYS_INLINE constexpr ErrorOr<Optional<T>> try_value_or_lazy_evaluated_optional(Callback callback) const
-    {
-        if (m_pointer != nullptr)
-            return value();
-        return TRY(callback());
-    }
-
-    template<typename Callback>
     [[nodiscard]] ALWAYS_INLINE constexpr T ensure(Callback callback) &
     {
         if (m_pointer == nullptr)
@@ -714,13 +683,6 @@ public:
     [[nodiscard]] constexpr T value() &&
     {
         return release_value();
-    }
-
-    template<typename Self>
-    [[nodiscard]] constexpr auto& unchecked_value(this Self& self)
-    {
-        ASSERT(self.has_value());
-        return self.m_value;
     }
 
     [[nodiscard]] constexpr T release_value()

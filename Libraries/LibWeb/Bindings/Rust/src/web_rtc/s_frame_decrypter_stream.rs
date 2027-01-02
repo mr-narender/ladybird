@@ -1,0 +1,42 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! SFrameDecrypterStream, https://w3c.github.io/webrtc-encoded-transform/#sframedecrypterstream
+
+use core::ffi::c_void;
+use core::ptr::NonNull;
+
+use libjs_rust::api::Trace;
+
+use crate::bindings::WebIdlResult;
+use crate::bindings::event_target::CppEventTarget;
+use crate::bindings::interface::{Ref, Wrappable, allocate};
+use crate::bindings::world::BrandedCallContext;
+use crate::web_rtc::rtcs_frame_sender_transform::SFrameTransformOptions;
+
+// https://w3c.github.io/webrtc-encoded-transform/#sframedecrypterstream
+// NB: Only its constructor makes one, which keeps none of the options yet.
+#[derive(Trace)]
+pub(crate) struct SFrameDecrypterStream {
+    event_target: CppEventTarget,
+}
+
+impl Wrappable for SFrameDecrypterStream {
+    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
+        self.event_target.as_cpp_parent()
+    }
+}
+
+impl SFrameDecrypterStream {
+    pub(crate) fn construct(
+        cx: &BrandedCallContext<'_>,
+        _options: SFrameTransformOptions,
+    ) -> WebIdlResult<Ref<SFrameDecrypterStream>> {
+        Ok(allocate(cx.vm(), |_| SFrameDecrypterStream {
+            event_target: CppEventTarget::new(),
+        }))
+    }
+}

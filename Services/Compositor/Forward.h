@@ -6,10 +6,18 @@
 
 #pragma once
 
+namespace Gfx {
+
+class PaintingSurface;
+class SkiaBackendContext;
+
+}
+
 namespace Compositor {
 
-class ConnectionFromClient;
-class ConnectionFromWebContent;
+class CanvasHost;
 class CompositorState;
+class DisplayListRasterCache;
+class SkiaPainter;
 
 }

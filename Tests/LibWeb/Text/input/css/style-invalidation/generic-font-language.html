@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<script src="../../include.js"></script>
+<div lang="en" style="font: 31px sans-serif"><span id="child"><span>Text</span></span></div>
+<script>
+    test(() => {
+        const child = document.getElementById("child");
+        const languagesHaveFonts = /^(Mac|Win)/.test(navigator.platform);
+        function requests() {
+            child.getBoundingClientRect();
+            return internals.styleEngineCounters().fontResolutionRequests;
+        }
+
+        const before = requests();
+        child.lang = "ja";
+        const japanese = requests();
+        child.lang = "zh-Hant-CN";
+        const traditional = requests();
+        child.lang = "zh-HK";
+        const hongKong = requests();
+
+        const japaneseIsRight = japanese > before === languagesHaveFonts;
+        const traditionalIsRight = traditional > japanese === languagesHaveFonts;
+        println(`Japanese requests a different font on macOS and Windows: ${japaneseIsRight}`);
+        println(`Traditional Chinese requests another font on macOS and Windows: ${traditionalIsRight}`);
+        println(`Hong Kong reuses the Traditional Chinese font: ${hongKong === traditional}`);
+    });
+</script>

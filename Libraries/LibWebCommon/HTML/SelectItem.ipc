@@ -1,0 +1,31 @@
+// Copyright (c) 2026-present, the Ladybird developers.
+
+struct Web::HTML::SelectItemOption {
+    u32 id;
+    bool selected;
+    bool disabled;
+    Utf16String label;
+    Utf16String value;
+}
+
+struct Web::HTML::SelectItemOptionGroup {
+    Utf16String label;
+    Vector<Web::HTML::SelectItemOption> items;
+}
+
+struct Web::HTML::SelectItemSeparator {
+}
+
+struct Web::HTML::DataListSuggestion {
+    u32 id;
+    Utf16String value;
+    Utf16String label;
+    bool highlighted;
+}
+
+variant Web::HTML::SelectItem {
+    Option Web::HTML::SelectItemOption,
+    OptionGroup Web::HTML::SelectItemOptionGroup,
+    Separator Web::HTML::SelectItemSeparator,
+    DataListSuggestion Web::HTML::DataListSuggestion,
+}

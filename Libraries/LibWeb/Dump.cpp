@@ -6,217 +6,78 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/StringBuilder.h>
-#include <LibWeb/CSS/CSSDescriptors.h>
-#include <LibWeb/CSS/CSSFontFaceRule.h>
-#include <LibWeb/CSS/CSSImportRule.h>
-#include <LibWeb/CSS/CSSKeyframeRule.h>
-#include <LibWeb/CSS/CSSKeyframesRule.h>
-#include <LibWeb/CSS/CSSLayerBlockRule.h>
-#include <LibWeb/CSS/CSSLayerStatementRule.h>
-#include <LibWeb/CSS/CSSMarginRule.h>
-#include <LibWeb/CSS/CSSMediaRule.h>
-#include <LibWeb/CSS/CSSNamespaceRule.h>
-#include <LibWeb/CSS/CSSNestedDeclarations.h>
-#include <LibWeb/CSS/CSSPageRule.h>
-#include <LibWeb/CSS/CSSPropertyRule.h>
-#include <LibWeb/CSS/CSSRule.h>
-#include <LibWeb/CSS/CSSStyleProperties.h>
-#include <LibWeb/CSS/CSSStyleRule.h>
-#include <LibWeb/CSS/CSSSupportsRule.h>
-#include <LibWeb/CSS/PropertyID.h>
-#include <LibWeb/CSS/StyleSheetState.h>
+#include <AK/GenericShorthands.h>
+#include <AK/JsonValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
-#include <LibWeb/DOM/ShadowRoot.h>
-#include <LibWeb/DOM/Text.h>
 #include <LibWeb/Dump.h>
-#include <LibWeb/HTML/DocumentState.h>
-#include <LibWeb/HTML/HTMLImageElement.h>
-#include <LibWeb/HTML/HTMLTemplateElement.h>
-#include <LibWeb/HTML/ImageRequest.h>
-#include <LibWeb/HTML/LocalNavigable.h>
-#include <LibWeb/HTML/Navigation.h>
-#include <LibWeb/HTML/NavigationHistoryEntry.h>
-#include <LibWeb/HTML/SessionHistoryEntry.h>
-#include <LibWeb/HTML/Window.h>
-#include <LibWeb/Namespace.h>
 #include <LibWeb/Painting/PaintingRustBridge.h>
-#include <LibWeb/SVG/SVGDecodedImageData.h>
+#include <LibWeb/WebDriver/JSON.h>
 
 namespace Web {
 
-static void dump_session_history_entry(StringBuilder& builder, HTML::SessionHistoryEntry const& session_history_entry)
+// NB: Implemented in Libraries/LibWeb/Bindings/Rust/src/css/devtools_inspection.rs.
+extern "C" void web_css_inspect_element(DOM::Node const&, u32 pseudo_element, u32 asked, bool include_inherited_rules, bool include_user_agent_rules, bool tell_rule_identity, WebDriver::JSONBuilder&);
+
+// NB: Implemented in Libraries/LibWeb/Bindings/Rust/src/css/devtools_requests.rs.
+extern "C" FlatPtr web_devtools_answer_request(DOM::Node const& document, FlatPtr request);
+
+// NB: Implemented in Libraries/LibWeb/Bindings/Rust/src/html/storage.rs.
+extern "C" void web_html_inspect_storage(DOM::Document const&, bool is_local, WebDriver::JSONBuilder&);
+
+Optional<Utf16String> dump_layout_tree(DOM::Node const& node)
 {
-    builder.appendff("step=({}) url=({})", session_history_entry.step().get<int>(), session_history_entry.url());
-    if (session_history_entry.scroll_position_data().viewport_scroll_position.has_value()) {
-        auto const& viewport_scroll_position = *session_history_entry.scroll_position_data().viewport_scroll_position;
-        builder.appendff(" viewport-scroll=({}, {})", viewport_scroll_position.x(), viewport_scroll_position.y());
-    }
-    builder.append('\n');
+    auto dump = Layout::RustFFI::rust_dom_node_dump_layout_tree(&node);
+    if (!dump)
+        return {};
+    return Utf16String::adopt_raw(dump);
 }
 
-void dump_tree(HTML::LocalNavigable& navigable)
+JsonValue inspect_element(DOM::Element const& element, Optional<CSS::PseudoElement> pseudo_element, WebView::DOMNodeProperties::Type asked, bool include_inherited_rules, bool include_user_agent_rules, bool tell_rule_identity)
 {
-    StringBuilder builder;
-    if (auto window = navigable.active_window()) {
-        for (auto const& entry : window->navigation()->entries())
-            dump_session_history_entry(builder, entry->session_history_entry());
-    }
-    dbgln("{}", builder.string_view());
+    return WebDriver::build_json_value([&](WebDriver::JSONBuilder& builder) {
+        web_css_inspect_element(element, pseudo_element.has_value() ? to_underlying(*pseudo_element) : NumericLimits<u8>::max(),
+            to_underlying(asked), include_inherited_rules, include_user_agent_rules, tell_rule_identity, builder);
+    });
 }
 
-void dump_tree(DOM::Node const& node)
+JsonValue inspect_storage(DOM::Document const& document, StorageAPI::StorageEndpointType storage_endpoint)
 {
-    StringBuilder builder;
-    dump_tree(builder, node);
-    dbgln("{}", builder.string_view());
+    VERIFY(first_is_one_of(storage_endpoint, StorageAPI::StorageEndpointType::LocalStorage, StorageAPI::StorageEndpointType::SessionStorage));
+    return WebDriver::build_json_value([&](WebDriver::JSONBuilder& builder) {
+        web_html_inspect_storage(document, storage_endpoint == StorageAPI::StorageEndpointType::LocalStorage, builder);
+    });
 }
 
-void dump_tree(StringBuilder& builder, DOM::Node const& node)
+Utf16String inspect_dom_tree(DOM::Document const& document)
 {
-    static int indent = 0;
-    for (int i = 0; i < indent; ++i)
-        builder.append("  "sv);
-    if (auto const* element = as_if<DOM::Element>(node)) {
-        auto namespace_prefix = [&] -> Utf16FlyString {
-            auto const& namespace_uri = element->namespace_uri();
-            if (!namespace_uri.has_value() || node.document().is_default_namespace(namespace_uri->view()))
-                return ""_utf16_fly_string;
-            if (namespace_uri == Namespace::HTML)
-                return "html:"_utf16_fly_string;
-            if (namespace_uri == Namespace::SVG)
-                return "svg:"_utf16_fly_string;
-            if (namespace_uri == Namespace::MathML)
-                return "mathml:"_utf16_fly_string;
-            return *namespace_uri;
-        }();
-
-        builder.appendff("<{}{}", namespace_prefix, element->local_name());
-        element->for_each_attribute([&](Utf16FlyString const& name, Utf16View value) {
-            builder.appendff(" {}={}", name, value);
-        });
-        builder.append(">\n"sv);
-        if (element->associated_shadow_host_pseudo_element().has_value()) {
-            for (int i = 0; i < indent; ++i)
-                builder.append("  "sv);
-            builder.appendff("  (pseudo-element: {})\n", CSS::pseudo_element_name(element->associated_shadow_host_pseudo_element().value()));
-        }
-    } else if (auto const* text = as_if<DOM::Text>(node)) {
-        builder.appendff("\"{}\"\n", text->data());
-    } else {
-        builder.appendff("{}\n", node.node_name());
-    }
-    ++indent;
-    if (auto const* element = as_if<DOM::Element>(node); element && element->shadow_root())
-        dump_tree(builder, *element->shadow_root());
-    if (auto const* image = as_if<HTML::HTMLImageElement>(node)) {
-        if (auto const* svg_data = as_if<SVG::SVGDecodedImageData>(image->current_request().image_data().ptr())) {
-            ++indent;
-            for (int i = 0; i < indent; ++i)
-                builder.append("  "sv);
-            builder.append("(SVG-as-image isolated context)\n"sv);
-            dump_tree(builder, svg_data->svg_document());
-            --indent;
-        }
-    }
-    if (auto const* template_element = as_if<HTML::HTMLTemplateElement>(node)) {
-        for (int i = 0; i < indent; ++i)
-            builder.append("  "sv);
-        builder.append("(template content)\n"sv);
-        dump_tree(builder, template_element->content());
-        builder.append("(template normal subtree)\n"sv);
-    }
-    if (auto const* parent_node = as_if<DOM::ParentNode>(node)) {
-        parent_node->for_each_child([&](auto const& child) {
-            dump_tree(builder, child);
-            return IterationDecision::Continue;
-        });
-    }
-    --indent;
+    return Utf16String::adopt_raw(DOM::RustFFI::rust_devtools_inspect_dom_tree(&document));
 }
 
-void dump_tree(Layout::Node const& layout_node)
+String answer_devtools_request(DOM::Document const& document, StringView request)
 {
-    StringBuilder builder;
-    dump_tree(builder, layout_node, true);
-    dbgln("{}", builder.string_view());
+    auto raw_request = Utf16String::from_utf8(request);
+    return Utf16String::adopt_raw(web_devtools_answer_request(document, move(raw_request).into_raw())).to_utf8();
 }
 
-void dump_tree(StringBuilder& builder, Layout::Node const& layout_node, bool interactive)
+static JsonValue parse_raw_json(size_t raw)
 {
-    Painting::dump_layout_tree(builder, layout_node, interactive);
+    return MUST(JsonValue::from_string(Utf16String::adopt_raw(raw).to_utf8()));
 }
 
-void dump_selector(CSS::Selector const& selector)
+JsonValue inspect_grid_layouts(DOM::Node const& root)
 {
-    StringBuilder builder;
-    dump_selector(builder, selector);
-    dbgln("{}", builder.string_view());
+    return parse_raw_json(DOM::RustFFI::rust_devtools_inspect_grid_layouts(&root));
 }
 
-void dump_selector(StringBuilder& builder, CSS::Selector const& selector, int indent_levels)
+JsonValue inspect_current_grid(DOM::Node const& node)
 {
-    dump_serialized_selector(builder, selector.serialize().to_utf8(), indent_levels);
-}
-void dump_rule(CSS::CSSRule const& rule)
-{
-    StringBuilder builder;
-    dump_rule(builder, rule);
-    dbgln("{}", builder.string_view());
+    return parse_raw_json(DOM::RustFFI::rust_devtools_inspect_current_grid(&node));
 }
 
-void dump_rule(StringBuilder& builder, CSS::CSSRule const& rule, int indent_levels)
+JsonValue inspect_current_flexbox(DOM::Node const& node, bool only_look_at_parents)
 {
-    rule.dump(builder, indent_levels);
-}
-
-void dump_style_properties(StringBuilder& builder, CSS::CSSStyleProperties const& declaration, int indent_levels)
-{
-    dump_indent(builder, indent_levels);
-    builder.appendff("Declarations ({}):\n", declaration.length());
-    for (auto& property : declaration.properties()) {
-        dump_indent(builder, indent_levels);
-        builder.appendff("  {}: '{}'", CSS::string_from_property_id(property.property_id), property.value->to_string(CSS::SerializationMode::Normal));
-        if (property.important == CSS::Important::Yes)
-            builder.append(" \033[31;1m!important\033[0m"sv);
-        builder.append('\n');
-    }
-    for (auto& property : declaration.custom_properties()) {
-        dump_indent(builder, indent_levels);
-        builder.appendff("  {}: '{}'", property.key, property.value.value->to_string(CSS::SerializationMode::Normal));
-        if (property.value.important == CSS::Important::Yes)
-            builder.append(" \033[31;1m!important\033[0m"sv);
-        builder.append('\n');
-    }
-}
-
-void dump_descriptors(StringBuilder& builder, CSS::CSSDescriptors const& descriptors, int indent_levels)
-{
-    dump_indent(builder, indent_levels);
-    builder.appendff("Declarations ({}):\n", descriptors.length());
-    for (size_t index = 0; index < descriptors.length(); ++index) {
-        auto name = descriptors.item(index);
-        dump_indent(builder, indent_levels);
-        builder.appendff("  {}: '{}'", name, descriptors.get_property_value(Utf16FlyString::from_utf16(name.utf16_view())));
-        builder.append('\n');
-    }
-}
-
-void dump_sheet(CSS::StyleSheetState const& sheet)
-{
-    StringBuilder builder;
-    dump_sheet(builder, sheet);
-    dbgln("{}", builder.string_view());
-}
-
-void dump_sheet(StringBuilder& builder, CSS::StyleSheetState const& sheet, int indent_levels)
-{
-    dump_indent(builder, indent_levels);
-    builder.appendff("CSSStyleSheet{{{}}}: {} rule(s)\n", &sheet, sheet.rules().length());
-
-    for (auto& rule : sheet.rules())
-        dump_rule(builder, rule, indent_levels + 1);
+    return parse_raw_json(DOM::RustFFI::rust_devtools_inspect_current_flexbox(&node, only_look_at_parents));
 }
 
 }

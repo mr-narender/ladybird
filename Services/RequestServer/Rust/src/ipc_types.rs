@@ -1,0 +1,280 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The service's IPC endpoints, and the types that they use. The IPC compiler generates the endpoints and most of the
+//! types. The others are encoded exactly like their C++ namesakes.
+
+#![allow(non_camel_case_types)]
+
+use ak::time::UnixDateTime;
+use libhttp_rust::cache::CacheMode;
+pub use libhttp_rust::ipc_types::*;
+pub use libipc_rust::url::Url as URL_URL;
+use libipc_rust::wire::{
+    ByteString, Decode, DecodeError, Decoder, Encode, EncodeError, Encoder, File, Utf8String, Utf16String,
+};
+
+include!(concat!(env!("OUT_DIR"), "/CacheSizes.rs"));
+include!(concat!(env!("OUT_DIR"), "/NetworkUsage.rs"));
+include!(concat!(env!("OUT_DIR"), "/RequestTimingInfo.rs"));
+include!(concat!(env!("OUT_DIR"), "/RequestClient.rs"));
+include!(concat!(env!("OUT_DIR"), "/RequestServer.rs"));
+include!(concat!(env!("OUT_DIR"), "/RequestServerControl.rs"));
+include!(concat!(env!("OUT_DIR"), "/RequestServerControlClient.rs"));
+
+#[expect(clippy::derivable_impls, reason = "the IPC compiler generates the enum")]
+impl Default for Requests_ALPNHttpVersion {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+/// Converts a file into one that can be sent to another process.
+pub fn file_to_send(file: std::fs::File) -> File {
+    #[cfg(unix)]
+    return File(file.into());
+    #[cfg(windows)]
+    File(std::os::windows::io::OwnedHandle::from(file).into())
+}
+
+/// `HTTP::CacheMode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HTTP_CacheMode(pub CacheMode);
+
+impl Encode for HTTP_CacheMode {
+    fn encode(&self, encoder: &mut Encoder) -> Result<(), EncodeError> {
+        encoder.encode(&(self.0 as u8))
+    }
+}
+
+impl Decode for HTTP_CacheMode {
+    const MIN_ENCODED_SIZE: usize = size_of::<u8>();
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let value = decoder.decode::<u8>()?;
+        let cache_mode = CacheMode::from_u8(value);
+        if cache_mode as u8 != value {
+            return Err(DecodeError::InvalidValue("cache mode"));
+        }
+        Ok(Self(cache_mode))
+    }
+}
+
+fn is_valid_site(site: &Utf16String) -> bool {
+    !site.0.is_empty() && !site.0.contains(&u16::from(b' '))
+}
+
+/// `HTTP::NetworkIsolationKey`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct HTTP_NetworkIsolationKey {
+    pub top_level_site: Utf16String,
+    pub frame_site: Option<Utf16String>,
+    pub is_subframe_document: bool,
+    pub is_cross_site_main_frame_navigation: bool,
+    pub has_cross_site_ancestor: bool,
+}
+
+impl Encode for HTTP_NetworkIsolationKey {
+    fn encode(&self, encoder: &mut Encoder) -> Result<(), EncodeError> {
+        encoder.encode(&self.top_level_site)?;
+        encoder.encode(&self.frame_site)?;
+        encoder.encode(&self.is_subframe_document)?;
+        encoder.encode(&self.is_cross_site_main_frame_navigation)?;
+        encoder.encode(&self.has_cross_site_ancestor)
+    }
+}
+
+impl Decode for HTTP_NetworkIsolationKey {
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let top_level_site: Utf16String = decoder.decode()?;
+        let frame_site: Option<Utf16String> = decoder.decode()?;
+        let is_subframe_document = decoder.decode()?;
+        let is_cross_site_main_frame_navigation = decoder.decode()?;
+        let mut has_cross_site_ancestor = decoder.decode()?;
+
+        if !is_valid_site(&top_level_site) || frame_site.as_ref().is_some_and(|site| !is_valid_site(site)) {
+            return Err(DecodeError::InvalidValue("network isolation key with an invalid site"));
+        }
+
+        // NB: The top-level document is an ancestor of every other document under it, so a document of another site
+        //     has a cross-site ancestor, whatever the sender claims. Otherwise a process could use the unpartitioned
+        //     cookies of the top-level site in a frame of its own site.
+        if frame_site.as_ref().is_some_and(|site| *site != top_level_site) {
+            has_cross_site_ancestor = true;
+        }
+
+        Ok(Self {
+            top_level_site,
+            frame_site,
+            is_subframe_document,
+            is_cross_site_main_frame_navigation,
+            has_cross_site_ancestor,
+        })
+    }
+}
+
+/// Whether a client may make requests with any network isolation key, or only with the keys of the sites that the UI
+/// process binds it to. Only the UI process's own clients are unrestricted.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+pub enum RequestServer_SiteBinding {
+    Unrestricted,
+    Bound,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+pub enum RequestServer_IsPrivate {
+    No,
+    Yes,
+}
+
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+pub enum RequestServer_CacheLevel {
+    ResolveOnly,
+    CreateConnection,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+pub enum Requests_CacheState {
+    NotCached,
+    Local,
+    Validated,
+}
+
+/// `Requests::CertificateError`: the errors of a certificate, each a bit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+pub struct Requests_CertificateError(pub u8);
+
+impl Requests_CertificateError {
+    pub const NONE: Self = Self(0);
+    pub const SELF_SIGNED: Self = Self(1 << 0);
+    pub const UNKNOWN_ISSUER: Self = Self(1 << 1);
+    pub const EXPIRED: Self = Self(1 << 2);
+    pub const NOT_YET_VALID: Self = Self(1 << 3);
+    pub const NAME_MISMATCH: Self = Self(1 << 4);
+    pub const OTHER: Self = Self(1 << 5);
+
+    pub const fn is_none(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether every error of `flags` is among these errors.
+    pub const fn has_flag(self, flags: Self) -> bool {
+        self.0 & flags.0 == flags.0
+    }
+
+    /// Whether any error of `flags` is among these errors.
+    pub const fn has_any_flag(self, flags: Self) -> bool {
+        self.0 & flags.0 != 0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// These errors without those of `other`.
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    pub const fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    // NB: Devices on a local network often come with a self-signed certificate for another name, such as localhost.
+    pub const fn is_only_self_signed(self) -> bool {
+        self.has_flag(Self::SELF_SIGNED) && self.difference(Self::SELF_SIGNED.union(Self::NAME_MISMATCH)).is_none()
+    }
+
+    /// The network error that a request fails with when the certificate of its server has these errors.
+    pub const fn network_error(self) -> Requests_NetworkError {
+        if self.is_only_self_signed() {
+            return Requests_NetworkError::SSLSelfSignedCertificate;
+        }
+        if self.has_flag(Self::EXPIRED) {
+            return Requests_NetworkError::SSLCertificateExpired;
+        }
+        if self.has_flag(Self::NOT_YET_VALID) {
+            return Requests_NetworkError::SSLCertificateNotYetValid;
+        }
+        if self.has_any_flag(Self::SELF_SIGNED.union(Self::UNKNOWN_ISSUER)) {
+            return Requests_NetworkError::SSLCertificateUnknownIssuer;
+        }
+        if self.has_flag(Self::NAME_MISMATCH) {
+            return Requests_NetworkError::SSLCertificateNameMismatch;
+        }
+        Requests_NetworkError::SSLCertificateInvalid
+    }
+}
+
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+pub enum Requests_NetworkError {
+    UnableToResolveProxy,
+    UnableToResolveHost,
+    UnableToConnect,
+    TimeoutReached,
+    TooManyRedirects,
+    SSLHandshakeFailed,
+    SSLVerificationFailed,
+    SSLSelfSignedCertificate,
+    SSLCertificateUnknownIssuer,
+    SSLCertificateExpired,
+    SSLCertificateNotYetValid,
+    SSLCertificateNameMismatch,
+    SSLCertificateInvalid,
+    SSLRootCertificatesUnavailable,
+    ProxyCertificateInvalid,
+    MalformedUrl,
+    IncompleteContent,
+    InvalidContentEncoding,
+    RequestServerDied,
+    CacheReadFailed,
+    CanceledByEmbedder,
+    BlockedPort,
+    BlockedAsMixedContent,
+    BlockedByContentSecurityPolicy,
+    BlockedByIntegrityPolicy,
+    BlockedByContentBlocker,
+    Unknown,
+}
+
+/// `Requests::ExportedRequest`: a response on its way from the RequestServer that fetched it to the one whose site
+/// navigates to it.
+#[derive(Debug, Encode, Decode)]
+pub struct Requests_ExportedRequest {
+    pub network_isolation_key: Option<HTTP_NetworkIsolationKey>,
+    pub url: URL_URL,
+    pub method: ByteString,
+    pub request_headers: Vec<HTTP_Header>,
+    pub request_start_time: UnixDateTime,
+    pub status_code: Option<u32>,
+    pub reason_phrase: Option<Utf8String>,
+    pub response_headers: Vec<HTTP_Header>,
+    pub may_rely_on_certificate_exception: bool,
+    pub is_changed_by_extension: bool,
+    pub sent_stored_authorization: bool,
+    pub body: Requests_ExportedRequestBody,
+}
+
+/// `Requests::ExportedRequest`'s body: a pipe that streams it and a pipe for the transfer's outcome, or the file that
+/// holds a complete response from the disk cache.
+#[derive(Debug, Encode, Decode)]
+pub enum Requests_ExportedRequestBody {
+    Streamed {
+        body: File,
+        status: File,
+    },
+    File {
+        file: File,
+        offset: u64,
+        size: u64,
+        timing_info: Requests_RequestTimingInfo,
+    },
+}
