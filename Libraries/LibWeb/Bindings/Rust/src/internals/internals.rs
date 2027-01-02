@@ -3432,6 +3432,11 @@ impl Internals {
         Ok(())
     }
 
+    pub(crate) fn disconnect_stores(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        crate::indexed_db::client::lose_connections_for_testing();
+        Ok(())
+    }
+
     pub(crate) fn dump_accessibility_tree(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(dom_bindings::accessibility_report(
             cx,
